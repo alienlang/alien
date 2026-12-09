@@ -614,6 +614,8 @@ pub fn xa_air_h2l_is_f64_box_cand_p(op: Val, args: Val, orig_args: Val, dsts: Va
                 true
             } else if (!ca.is_none()) {
                 None
+            } else if al_truthy(&(xa_air_h2l_fma_inline_p(cname, args, orig_args, kmap))) {
+                true
             } else if ((!xa_air_h2l_f64_bin_lop(cname).is_none()) &&
                 (xa_list_len(args) == 3) &&
                 (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
@@ -762,12 +764,11 @@ pub fn xa_air_h2l_scan_f64_uses_insts(insts: Val, i: Val, n: Val, b: Val, valtbl
         let dsts = xa_air_inst_dsts(ins);
         let orig_args = xa_air_inst_args(ins);
         let args = xa_air_h2l_subst_ops(orig_args, subst);
-        let ckind = if ((op == "h.check") &&
-                al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))) {
-            sym("skip")
-        } else {
-            xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl)
-        };
+        let ckind = (if ((op == "h.check") &&
+            al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))) { sym("skip") } else { (if ((op == "call.rt") &&
+            pairp(dsts) &&
+            (xa_air_v_get_attr(xa_air_inst_attrs(ins), "cap")).is_none() &&
+            al_truthy(&(xa_air_h2l_fma_inline_p(xa_air_v_callee_name(args), args, orig_args, kmap)))) { sym("fma") } else { xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl) }) });
         let nmb = (if al_eq(ckind, sym("skip")) { must_box } else { (if al_eq(ckind, sym("unbox")) { xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("sqrt")) { xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("f64-to-str")) { xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("f64-set")) { {
             let mb1 = xa_air_h2l_mark_vars_stk(vec![nth(1, orig_args), nth(2, orig_args)], subst, must_box);
             xa_air_h2l_mark_f64_arg(nth(3, args), nth(3, orig_args), b, None, None, None, def_blk, kmap, pbox, mb1)
@@ -777,10 +778,10 @@ pub fn xa_air_h2l_scan_f64_uses_insts(insts: Val, i: Val, n: Val, b: Val, valtbl
         } } else { (if (al_eq(ckind, sym("f64-sc1")) || al_eq(ckind, sym("f64-sc2"))) { {
             let si = xa_air_h2l_f64v_sc_idx(ckind);
             xa_air_h2l_mark_f64_arg(nth(si, args), nth(si, orig_args), b, None, None, None, def_blk, kmap, pbox, xa_air_h2l_mark_vars_stk(xa_air_h2l_f64v_sc_rest(ckind, orig_args), subst, must_box))
-        } } else { (if al_eq(ckind, sym("bin")) { {
+        } } else { (if al_eq(ckind, sym("fma")) { xa_air_h2l_mark_fma_args(tail(args), tail(orig_args), b, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("bin")) { {
             let mb1 = xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), true, def_blk, kmap, pbox, must_box);
             xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), true, def_blk, kmap, pbox, mb1)
-        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) }) });
+        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) }) }) });
         xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
     }
 }
@@ -3316,7 +3317,14 @@ pub fn xa_air_h2l_bce_inb_p(r: Val, i: Val, ml: Val) -> Val {
 /// Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
 /// in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
 pub fn xa_air_h2l_bce_inst(op: Val, ins: Val, subst: Val, valtbl: Val, blocks: Val, ml: Val, acc: Val) -> Val {
-    let ml1 = xa_air_h2l_bce_add_fact(op, ins, subst, valtbl, blocks, ml);
+    let ml1 = xa_air_wproof_lin_add_off(
+        op,
+        ins,
+        subst,
+        valtbl,
+        blocks,
+        xa_air_h2l_bce_add_fact(op, ins, subst, valtbl, blocks, ml)
+    );
     let vr = xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks);
     if ((!vr.is_none()) && al_truthy(&(xa_air_h2l_bce_inb_p(head(vr), tail(vr), ml1)))) {
         cons(ml1, vec_set(acc, 1, xa_sb_put(head(head(xa_air_inst_dsts(ins))), true, acc[1])))
@@ -3466,14 +3474,12 @@ pub fn xa_air_h2l_bce_obl_fail(obl: Val, subst: Val, valtbl: Val, blocks: Val, e
 }
 
 /// True when `n` is an exact integer within the H2L linear arithmetic budget.
-// local
-fn xa_air_lin_ok_p(n: Val) -> Val {
+pub fn xa_air_lin_ok_p(n: Val) -> Val {
     (numberp(n) && ((!f64p(n)) && ((n >= -268435454) && (n <= 268435454))))
 }
 
 /// Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms.
-// local
-fn xa_air_lin_add_term(root: Val, sc: Val, ts: Val, acc: Val) -> Val {
+pub fn xa_air_lin_add_term(root: Val, sc: Val, ts: Val, acc: Val) -> Val {
     if (sc == 0) {
         xa_rev_prepend(acc, ts)
     } else if ts.is_none() {
@@ -3525,8 +3531,7 @@ fn xa_air_lin_arith_op(ins: Val) -> Val {
 }
 
 /// Tail-recursively resolve worklist `stk` of `(scale operand depth)` into `(c0 . terms)` over exact promoting arithmetic.
-// local
-fn xa_air_lin_eval_stk(stk: Val, c0: Val, ts: Val, steps: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val) -> Val {
+pub fn xa_air_lin_eval_stk(stk: Val, c0: Val, ts: Val, steps: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val) -> Val {
     if stk.is_none() {
         cons(c0, ts)
     } else {
@@ -3593,8 +3598,7 @@ fn xa_air_lin_eval_stk(stk: Val, c0: Val, ts: Val, steps: Val, subst: Val, valtb
 }
 
 /// Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms.
-// local
-fn xa_air_lin_sub_ts(bts: Val, ts: Val) -> Val {
+pub fn xa_air_lin_sub_ts(bts: Val, ts: Val) -> Val {
     if (bts.is_none() || al_eq(ts, sym("bad"))) {
         ts
     } else {
@@ -3608,8 +3612,7 @@ fn xa_air_lin_sub_ts(bts: Val, ts: Val) -> Val {
 }
 
 /// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
-// local
-fn xa_air_lin_sub(ea: Val, eb: Val, cshift: Val) -> Val {
+pub fn xa_air_lin_sub(ea: Val, eb: Val, cshift: Val) -> Val {
     let c0 = ((head(ea) - head(eb)) - cshift);
     let ts = if al_truthy(&(xa_air_lin_ok_p(c0))) {
         xa_air_lin_sub_ts(tail(eb), tail(ea))
@@ -3663,7 +3666,7 @@ fn xa_air_lin_rec_neg(p: Val, cp: Val, c: Val, neg: Val, ml: Val) -> Val {
         let dq = tail(it);
         let ml1 = if ((dq >= cp) && (!(p == q))) {
             {
-                let ml0 = xa_air_lin_put_ge(p, q, ml);
+                let ml0 = xa_air_wproof_lin_put_off(p, q, (if (cp == 1) { c } else { 0 }), xa_air_lin_put_ge(p, q, ml));
                 let mq = xa_air_h2l_bce_minlen(q, ml0);
                 let mp = (if mq.is_none() { None } else { (mq + al_wrap(al_div(c, cp))) });
                 if ((!mp.is_none()) && al_truthy(&(xa_air_lin_ok_p(mp)))) {
@@ -3680,8 +3683,7 @@ fn xa_air_lin_rec_neg(p: Val, cp: Val, c: Val, neg: Val, ml: Val) -> Val {
 }
 
 /// Record bounds from exact inequality `c0 + sum(ci * len(ri)) >= 0`: single positive term and non-negative offset only.
-// local
-fn xa_air_lin_record_ge(diff: Val, ml: Val) -> Val {
+pub fn xa_air_lin_record_ge(diff: Val, ml: Val) -> Val {
     if diff.is_none() {
         ml
     } else {
@@ -3887,7 +3889,7 @@ fn xa_air_lin_induct_param(preds: Val, j: Val, pn: Val, bname: Val, blocks: Val,
 /// Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
 /// (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
 /// length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
-/// one equal-length class. `cls` accumulates `(ID . first-param)`.
+/// one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
 pub fn xa_air_h2l_bce_param_facts(ps: Val, cls: Val, ml: Val) -> Val {
     if ps.is_none() {
         ml
@@ -3915,6 +3917,8 @@ pub fn xa_air_h2l_bce_param_fact_list(fs: Val, pn: Val, cls: Val, ml: Val) -> Va
             xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_h2l_bce_add_ge0(pn, ml))
         } else if ((hd == "len-is") && (n == 2) && numberp(nth(1, f)) && (nth(1, f) >= 0)) {
             xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_h2l_vs_set_exact(pn, "gen", nth(1, f), xa_air_h2l_vs_raise(pn, nth(1, f), ml)))
+        } else if ((hd == "cert") && (n == 2)) {
+            xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_wproof_seed_cert(pn, nth(1, f), ml))
         } else if ((hd == "len-class") && (n == 2)) {
             let id = (nth(1, f)).to_string();
             let hit = xa_sb_get_val(id, cls);
@@ -4519,7 +4523,7 @@ pub fn xa_air_h2l_vs_leave(b: Val, st: Val) -> Val {
 /// Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
 /// (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
 pub fn xa_air_h2l_fn_with_data(fn0: Val, data_map: Val) -> Val {
-    let fn_ = xa_air_sbf_fn(fn0);
+    let fn_ = xa_air_sbf_fn(xa_air_wproof_gate(fn0, data_map));
     let fparams = xa_air_fn_params(fn_);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
@@ -4583,19 +4587,21 @@ pub fn xa_air_h2l_fn_with_data(fn0: Val, data_map: Val) -> Val {
     let st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, fp, seed, st0);
     let tt = xa_air_h2l_st_traptype(st1);
     let st2 = (if pairp(tt) { xa_air_h2l_emit_shared_trap_blks(tt, st1) } else { st1 });
-    let raw_blks = reverse(xa_air_h2l_st_fblks(st2));
+    let raw_blks = xa_air_wproof_strip_raw(reverse(xa_air_h2l_st_fblks(st2)));
     let bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, HashMap::new(), None, 0, HashMap::new());
-    xa_air_mk_fn(
-        xa_air_fn_name(fn_),
-        fparams,
-        xa_air_fn_rets(fn_),
-        xa_air_fn_effects(fn_),
-        xa_air_fn_caps(fn_),
-        xa_air_list_to_vec(nth(0, bi)),
-        nth(1, bi),
-        nth(2, bi),
-        nth(3, bi),
-        xa_air_fn_attrs(fn_)
+    xa_air_h2l_contract_fn(
+        xa_air_mk_fn(
+            xa_air_fn_name(fn_),
+            xa_air_wproof_strip_ps(fparams),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            xa_air_list_to_vec(nth(0, bi)),
+            nth(1, bi),
+            nth(2, bi),
+            nth(3, bi),
+            xa_air_fn_attrs(fn_)
+        )
     )
 }
 
@@ -4616,8 +4622,11 @@ pub fn xa_air_h2l_fns_loop(fns: Val, data_map: Val, acc: Val) -> Val {
 /// Legalize an entire AIR-H module into AIR-L and recompute exact interprocedural effect summaries on the
 /// lowered functions.
 pub fn xa_air_h2l_mod(hmod: Val) -> Val {
-    let data_map = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
-    let fns1 = xa_air_h2l_fns_loop(xa_air_mod_funcs(hmod), data_map, None);
+    let wcr = xa_air_wproof_certify_fns(
+        xa_air_mod_funcs(hmod),
+        xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), HashMap::new())
+    );
+    let fns1 = xa_air_h2l_fns_loop(head(wcr), tail(wcr), None);
     let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod), "privileged");
     let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
     xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)))

@@ -758,10 +758,126 @@
                 d)
           acc)))))
 
+;; True when a symbol/reloc section tag denotes `.bss`.
+(def- xa-obj-bss-sec-p (sec)
+  (or (eq sec 'bss) (equal sec "bss")))
+
+;; True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`.
+(def- xa-obj-rt-bss-prunable-p (nm)
+  (and (stringp nm)
+       (or (equal nm "rt_actor_buckets") (equal nm "rt_pool_l0_inline_job")
+           (equal nm "rt_pool_l1_inline_job") (equal nm "rt_peer_buckets")
+           (equal nm "rt_conn_pend") (equal nm "rt_hs_slots")
+           (equal nm "rt_unix_fd_tab") (equal nm "rt_shm_tab") (equal nm "rt_proc_tab")
+           (equal nm "rt_mmap_tab") (equal nm "rt_uring_tab") (equal nm "rt_pal_futex_table")
+           (equal nm "rt_lib_init_errbuf") (equal nm "rt_lib_pool_thr"))))
+
+;; Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
+(def- xa-obj-bss-treloc-refs (trelocs m)
+  (if (null trelocs)
+    m
+    (let ((nm (xa-obj-tr-sname (car trelocs))))
+      (xa-obj-bss-treloc-refs (cdr trelocs) (if (stringp nm) (put m nm t) m)))))
+
+;; Mark every target symbol referenced by `.data` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
+(def- xa-obj-bss-dreloc-refs (drelocs m)
+  (if (null drelocs)
+    m
+    (let ((nm (xa-obj-dr-sname (car drelocs))))
+      (xa-obj-bss-dreloc-refs (cdr drelocs) (if (stringp nm) (put m nm t) m)))))
+
+;; True when any global symbol definition resides in `.bss`.
+(def- xa-obj-has-bss-global-p (gdefs)
+  (cond
+    ((null gdefs) nil)
+    ((xa-obj-bss-sec-p (xa-obj-sym-sec (car gdefs))) t)
+    (t (xa-obj-has-bss-global-p (cdr gdefs)))))
+
+;; Drop the first `n` elements of list `xs`.
+(def- xa-obj-bss-drop (xs n)
+  (if (or (fx<= n 0) (null xs)) xs (xa-obj-bss-drop (cdr xs) (fx- n 1))))
+
+;; Partition local-defs into `(non-bss base-sym bss-syms)`, or `nil` if any non-base `.bss` symbol is not prunable.
+(def- xa-obj-split-bss-locals (locals non-bss base-sym bss-syms)
+  (if (null locals)
+    (list (reverse non-bss) base-sym bss-syms)
+    (let ((s (car locals)))
+      (if (not (xa-obj-bss-sec-p (xa-obj-sym-sec s)))
+        (xa-obj-split-bss-locals (cdr locals) (cons s non-bss) base-sym bss-syms)
+        (let ((nm (xa-obj-sym-name s)))
+          (cond
+            ((and (equal nm "xa_bss_base") (fx= (xa-obj-sym-off s) 0) (fx= (xa-obj-sym-size s) 0))
+             (xa-obj-split-bss-locals (cdr locals) non-bss s bss-syms))
+            ((xa-obj-rt-bss-prunable-p nm)
+             (xa-obj-split-bss-locals (cdr locals) non-bss base-sym (cons s bss-syms)))
+            (t nil)))))))
+
+;; Tail-recursively insert `.bss` symbol `sym` into offset-ascending list `sorted`.
+(def- xa-obj-bss-insert (sym sorted rev-pfx)
+  (if (or (null sorted) (fx<= (xa-obj-sym-off sym) (xa-obj-sym-off (car sorted))))
+    (xa-rev-prepend rev-pfx (cons sym sorted))
+    (xa-obj-bss-insert sym (cdr sorted) (cons (car sorted) rev-pfx))))
+
+;; Sort prunable `.bss` symbols in ascending section-offset order.
+(def- xa-obj-bss-sort (syms acc)
+  (if (null syms) acc (xa-obj-bss-sort (cdr syms) (xa-obj-bss-insert (car syms) acc nil))))
+
+;; Compact contiguous 16-byte-aligned runtime `.bss` symbols, dropping unreferenced tables; returns `(new-bss-sz . kept)` or `nil`.
+(def- xa-obj-compact-bss-syms (sorted bss-sz ref-m prev-end new-off acc)
+  (if (null sorted)
+    (if (fx= prev-end bss-sz) (cons new-off (reverse acc)) nil)
+    (let* ((s (car sorted))
+           (off (xa-obj-sym-off s))
+           (next-off (if (pairp (cdr sorted)) (xa-obj-sym-off (car (cdr sorted))) bss-sz))
+           (span (fx- next-off off))
+           (orig-sz (xa-obj-sym-size s)))
+      (cond
+        ((or (not (fx= off prev-end)) (fx<= span 0) (not (fx= (fxand span 15) 0))
+             (fx< orig-sz 0) (fx> orig-sz span))
+         nil)
+        ((has ref-m (xa-obj-sym-name s))
+         (let ((s1 (xa-append-fast (list (nth 0 s) (nth 1 s) new-off orig-sz (nth 4 s)) (xa-obj-bss-drop s 5))))
+           (xa-obj-compact-bss-syms (cdr sorted) bss-sz ref-m next-off (fx+ new-off span) (cons s1 acc))))
+        (t
+         (xa-obj-compact-bss-syms (cdr sorted) bss-sz ref-m next-off new-off acc))))))
+
+;; Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+;; emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+;; is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
+(def xa-obj-prune-bss-bundle (bundle)
+  (let* ((bss-sz (xa-obj-b-bss bundle))
+         (trelocs (xa-obj-b-trelocs bundle))
+         (drelocs (xa-obj-b-drelocs bundle))
+         (local-defs (xa-obj-b-locals bundle))
+         (global-defs (xa-obj-b-globals bundle)))
+    (if (or (not (xa-obj-b-lib-p bundle)) (not (numberp bss-sz)) (fx<= bss-sz 0) (xa-obj-has-bss-global-p global-defs))
+      bundle
+      (let ((ref-m (xa-obj-bss-dreloc-refs drelocs (xa-obj-bss-treloc-refs trelocs (map)))))
+        (if (has ref-m "xa_bss_base")
+          bundle
+          (let ((sp (xa-obj-split-bss-locals local-defs nil nil nil)))
+            (if (or (null sp) (null (nth 2 sp)))
+              bundle
+              (let ((res (xa-obj-compact-bss-syms (xa-obj-bss-sort (nth 2 sp) nil) bss-sz ref-m 0 0 nil)))
+                (if (or (null res) (fx= (car res) bss-sz))
+                  bundle
+                  (let* ((base-sym (nth 1 sp))
+                         (bss-defs (if (null base-sym) (cdr res) (cons base-sym (cdr res))))
+                         (new-locals (xa-append-fast (nth 0 sp) bss-defs))
+                         (tail (xa-obj-bss-drop bundle 15)))
+                    (xa-append-fast
+                      (xa-obj-mk-bundle (xa-obj-b-arch bundle) (xa-obj-b-os bundle) (xa-obj-b-fmt bundle)
+                        (xa-obj-b-lib-p bundle) (xa-obj-b-lib-pfx bundle)
+                        (xa-obj-b-minos bundle) (xa-obj-b-sdk bundle)
+                        (xa-obj-b-text bundle) (xa-obj-b-data bundle) (car res)
+                        trelocs drelocs new-locals global-defs (xa-obj-b-exts bundle))
+                      tail)))))))))))
+
 ;; Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 ;; Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
-(def xa-obj-elf-emit (bundle)
-  (let* ((arch (xa-obj-b-arch bundle))
+(def xa-obj-elf-emit (bundle0)
+  (let* ((bundle (xa-obj-prune-bss-bundle bundle0))
+         (arch (xa-obj-b-arch bundle))
          (text-p (xa-obj-b-text bundle))
          (data-p (xa-obj-b-data bundle))
          (bss-sz (xa-obj-b-bss bundle))

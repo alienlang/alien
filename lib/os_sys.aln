@@ -65,11 +65,12 @@
   (def os-ctr-next ((n i64)) -> i64
     (if (fx>= n 4503599627370495) -1 (fx+ n 1)))
 
-  ;; Registry of leading error tokens every driver must use (section 3.2).
+  ;; Registry of leading error tokens every driver must use (section 3.2); append-only.
   (def- err-codes () -> (list str)
     '("ERR_ARG" "ERR_PATH" "ERR_RIGHTS" "ERR_REVOKED" "ERR_STALE" "ERR_PRINCIPAL" "ERR_STATE" "ERR_MOVED"
       "ERR_PERM" "ERR_ENOENT" "ERR_EXIST" "ERR_CAS" "ERR_QUOTA" "ERR_RO" "ERR_ONESHOT" "ERR_DST" "ERR_SIZE"
-      "ERR_LIMIT" "ERR_NOSYS" "ERR_KIND"))
+      "ERR_LIMIT" "ERR_NOSYS" "ERR_KIND" "ERR_CORRUPT" "ERR_SIG" "ERR_ROLLBACK" "ERR_DEV_FAULT" "ERR_DEV_TIMEOUT"
+      "ERR_NET_RESET" "ERR_NET_TIMEOUT" "ERR_NET_PROTO"))
 
   ;; Format a registry error as `CODE: detail`.
   (def os-err ((code str) (detail str)) -> str
@@ -106,7 +107,8 @@
   (def os-service-names () -> (list str)
     '("fs_read" "fs_stat" "fs_write" "fs_list" "frame_read" "dom_info" "ipc_reserve_move" "ipc_commit_detach"
       "ipc_abort_move" "ipc_release_frame" "domain_begin_crash" "domain_begin_recovery"
-      "domain_finish_respawn" "domain_fail" "latch_ro"))
+      "domain_finish_respawn" "domain_fail" "latch_ro"
+      "dev_mmio_map" "dev_dma_map" "dev_dma_unmap" "dev_dma_lend" "dev_reset"))
 
   ;; True for any op a conforming driver must recognize (unknown ops fail ERR_NOSYS).
   (def os-op-known-p ((op str)) -> bool

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -379,6 +379,8 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
         None
     } else if ((rt_name == "rt_w1d_in_nursery") || (rt_name == "rt_w1d_vec_writable")) {
         true
+    } else if al_truthy(&(xa_be_x64_fpx_soft_nogc_p(rt_name))) {
+        true
     } else if al_truthy(&(xa_word_rt_nogc_p(rt_name))) {
         true
     } else if ((al_at(rt_name, 3) == 98) && (al_at(rt_name, 4) == 95)) {
@@ -395,10 +397,13 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                                 (
                                     (rt_name == "rt_b_bytes_skip_ws") ||
                                     (
-                                        (rt_name == "rt_b_bytes_find_byte_in") ||
+                                        (rt_name == "rt_b_bytes_find_html_special") ||
                                         (
-                                            (rt_name == "rt_b_bytes_scan_atom") ||
-                                            ((rt_name == "rt_b_bytes_find_json_special") || (rt_name == "rt_b_bytes_skip_json_ws"))
+                                            (rt_name == "rt_b_bytes_find_byte_in") ||
+                                            (
+                                                (rt_name == "rt_b_bytes_scan_atom") ||
+                                                ((rt_name == "rt_b_bytes_find_json_special") || (rt_name == "rt_b_bytes_skip_json_ws"))
+                                            )
                                         )
                                     )
                                 )
@@ -646,7 +651,10 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
             115 => {
                 (
                     (rt_name == "rt_slice_chk") ||
-                    ((rt_name == "rt_str_range_eq") || (rt_name == "rt_sha256_blocks_shani"))
+                    (
+                        (rt_name == "rt_str_range_eq") ||
+                        ((rt_name == "rt_sha256_blocks_shani") || (rt_name == "rt_sha1_blocks_shani"))
+                    )
                 )
             }
             118 => {
@@ -680,6 +688,7 @@ pub fn xa_be_x64_rt_fixed_arity_b_lo(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_bytes_i64_at") ||
                 (rt_name == "rt_b_bytes_skip_ws") ||
                 (rt_name == "rt_b_bytes_find_non_ascii") ||
+                (rt_name == "rt_b_bytes_find_html_special") ||
                 (rt_name == "rt_b_bytes_scan_atom")) {
                 2
             } else if ((rt_name == "rt_b_bytes_patch_u32") ||
@@ -1055,6 +1064,8 @@ pub fn xa_be_x64_rt_fixed_arity_1(rt_name: Val) -> Val {
         4
     } else if al_truthy(&(xa_word_rt_arity3_p(rt_name))) {
         3
+    } else if al_truthy(&(xa_word_rt_arity5_p(rt_name))) {
+        5
     } else if ((al_at(rt_name, 3) == 98) && (al_at(rt_name, 4) == 95)) {
         xa_be_x64_rt_fixed_arity_b(rt_name)
     } else {
@@ -1190,7 +1201,8 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
             } else if ((rt_name == "rt_slice_chk") ||
                 (rt_name == "rt_str_range_to_str") ||
                 (rt_name == "rt_str_range_to_sym") ||
-                (rt_name == "rt_sha256_blocks_shani")) {
+                (rt_name == "rt_sha256_blocks_shani") ||
+                (rt_name == "rt_sha1_blocks_shani")) {
                 3
             } else if (rt_name == "rt_str_range_eq") {
                 4
@@ -1407,7 +1419,7 @@ pub fn xa_be_x64_ymm_loc(loc: Val) -> Val {
 ///      stage-start saved-roots-regs saved-raw-offs raw-off-map
 ///      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
 ///      prof-fid prof-off alloca-base alloca-map
-///      pos-after-prof top-used xloc-map)
+///      pos-after-prof top-used xloc-map fscan-fl tier2-out-bytes [xmm15-scratch-p])
 /// Frame accessor: whether the prologue emits a GC-scanned counted slot header.
 pub fn xa_be_x64_fr_counted_p(fr: Val) -> Val {
     fr[1]
@@ -1533,6 +1545,16 @@ pub fn xa_be_x64_fr_top_used(fr: Val) -> Val {
 /// AIR vreg name -> operand map; read them through xa-be-x64-vreg-loc.
 pub fn xa_be_x64_fr_xloc_map(fr: Val) -> Val {
     fr[25]
+}
+
+/// Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+/// frame trimming and compaction never shrink it.
+pub fn xa_be_x64_fr_tier2_out_bytes(fr: Val) -> Val {
+    if (fr.len() > 27) {
+        fr[27]
+    } else {
+        0
+    }
 }
 
 /// Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)).
@@ -1990,6 +2012,27 @@ pub fn xa_be_x64_blk_max_stage(insts: Val, i: Val, n: Val, mx: Val) -> Val {
     }
 }
 
+/// True when `l.cpu.has` arguments `args` name `avx2-fma`, which lowers to one load of a cached runtime flag (no CPUID,
+/// so no fixed-register clobbers and no rbx save slot).
+pub fn xa_be_x64_cpu_has_flag_p(args: Val) -> Val {
+    if pairp(args) {
+        if pairp(head(args)) {
+            if stringp(xa_air_v_op_arg1(head(args))) {
+                {
+                    let f = string_downcase(xa_air_v_op_arg1(head(args)));
+                    ((f == "avx2-fma") || (f == "f16c"))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 pub fn xa_be_x64_inst_may_use_tmp_p(ins: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
@@ -1998,7 +2041,7 @@ pub fn xa_be_x64_inst_may_use_tmp_p(ins: Val) -> Val {
         (
             (op == "l.rotr32") ||
             (
-                (op == "l.cpu.has") ||
+                ((op == "l.cpu.has") && (!al_truthy(&(xa_be_x64_cpu_has_flag_p(xa_air_inst_args(ins)))))) ||
                 (
                     (op == "l.fence") ||
                     (
@@ -2495,15 +2538,26 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let alloca_offs_map = tail(alloca_scan);
     let has_alloca = (total_alloca_bytes > 0);
     let has_mv_extras = (xa_list_len(xa_air_fn_rets(air_fn)) > 4);
+    let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "isr");
+    let t2_out = xa_be_x64_tier2_out_bytes(air_fn);
     let can_frameless_base = (
         (!al_truthy(&(eff_counted))) &&
         (
-            (!al_truthy(&(has_call))) &&
+            (t2_out == 0) &&
             (
-                saved_roots.is_none() &&
+                (!al_truthy(&(xa_be_x64_tier2_in_p(air_fn)))) &&
                 (
-                    (!al_truthy(&(has_raw))) &&
-                    (prof_fid.is_none() && ((!al_truthy(&(has_alloca))) && (!al_truthy(&(has_mv_extras)))))
+                    (!al_truthy(&(isr_p))) &&
+                    (
+                        (!al_truthy(&(has_call))) &&
+                        (
+                            saved_roots.is_none() &&
+                            (
+                                (!al_truthy(&(has_raw))) &&
+                                (prof_fid.is_none() && ((!al_truthy(&(has_alloca))) && (!al_truthy(&(has_mv_extras)))))
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -2538,7 +2592,7 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let n16 = xa_list_len(s16);
     let n8 = xa_list_len(s8);
     let top_used = al_wrap((8 * al_wrap((1 + n_tot))));
-    let saved_raw_regs = (if al_truthy(&(eff_counted)) { None } else { saved_roots });
+    let saved_raw_regs = (if al_truthy(&(eff_counted)) { None } else { (if al_truthy(&(isr_p)) { xa_append_fast(saved_roots, vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]) } else { saved_roots }) });
     let n_saved_raw = xa_list_len(saved_raw_regs);
     let saved_raw_offs = xa_be_x64_map_saved_regs(saved_raw_regs, top_used, None);
     let pos_after_saved = al_wrap((top_used + al_wrap((8 * n_saved_raw))));
@@ -2567,7 +2621,7 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let alloca_start_pos = xa_be_x64_align_up(al_wrap((tmp_base + 64)), 16);
     let alloca_end_pos = xa_be_x64_align_up(al_wrap((alloca_start_pos + total_alloca_bytes)), 16);
     let alloca_base_rbp_off = (if al_truthy(&(has_alloca)) { al_wrap((0 - alloca_end_pos)) } else { 0 });
-    let total_below = (if al_truthy(&(frameless_p)) { 0 } else { (if al_truthy(&(has_alloca)) { alloca_end_pos } else { xa_be_x64_align_up(al_wrap((tmp_base + 64)), 16) }) });
+    let total_below = (if al_truthy(&(frameless_p)) { 0 } else { (if al_truthy(&(has_alloca)) { al_wrap((alloca_end_pos + t2_out)) } else { al_wrap((xa_be_x64_align_up(al_wrap((tmp_base + 64)), 16) + t2_out)) }) });
     let raw_sub = (if al_truthy(&(frameless_p)) { 0 } else { al_wrap((total_below - top_used)) });
     let xloc_v = xa_be_x64_build_xloc_vec(vregs, al_wrap((nv - 1)), rscan[2], rmap1, tmp0_off, tmp1_off, None);
     let xloc_map = if xloc_v.is_none() {
@@ -2602,7 +2656,8 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
         pos_after_prof,
         top_used,
         xloc_map,
-        fscan_fl
+        fscan_fl,
+        t2_out
     ]
 }
 
@@ -2844,7 +2899,7 @@ pub fn xa_be_x64_xmm_rest_ins(fr: Val, xreg: Val, base: Val, disp: Val) -> Val {
 /// True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
 /// assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
 pub fn xa_be_x64_xmm_free_p(fr: Val, x: Val) -> Val {
-    ((x == 15) && ((fr.len() > 27) && (!fr[27].is_none())))
+    ((x == 15) && ((fr.len() > 28) && (!fr[28].is_none())))
 }
 
 /// Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
@@ -2883,12 +2938,14 @@ pub fn xa_be_x64_emit_xmm_tmp_rest_op(fr: Val, op: Val, x: Val, disp: Val, st: V
     }
 }
 
-/// Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch.
+/// Frame `fr` extended with slot 28: whether the RA target reserves `xmm15` as the free FP scratch (shorter
+/// hand-built frames are first padded with a nil `fscan-fl` and a 0 Tier-2 outgoing area).
 pub fn xa_be_x64_fr_with_scratch(fr: Val, target: Val) -> Val {
-    if (fr.len() > 27) {
+    if (fr.len() > 28) {
         fr
     } else {
-        xa_air_list_to_vec(append(xa_be_x64_vec_to_list(fr), vec![xa_air_ra_tgt_is_reserved_p(target, "xmm15")]))
+        let pad = (if (fr.len() == 26) { vec![None, 0] } else { (if (fr.len() == 27) { vec![0] } else { None }) });
+        xa_air_list_to_vec(append(xa_be_x64_vec_to_list(fr), append(pad, vec![xa_air_ra_tgt_is_reserved_p(target, "xmm15")])))
     }
 }
 
@@ -3543,11 +3600,12 @@ fn xa_be_x64_mir_l_constraints(op: Val, c2: Val) -> Val {
     }
 }
 
-/// Cache the ABI register lists and GPR count for a fixed call or return's operand walk.
+/// Cache the ABI register lists and GPR count for a fixed call or return's operand walk, plus the layout `lay` (call
+/// or function layout, nil for today's convention) at element 6 and `ret-p` (read FP results, not arguments) at 7.
 // local
-fn xa_be_x64_mir_call_use_cfg(target: Val, ret_p: Val) -> Val {
+fn xa_be_x64_mir_call_use_cfg(target: Val, ret_p: Val, lay: Val) -> Val {
     let regs = (if al_truthy(&(ret_p)) { xa_air_ra_tgt_rets(target) } else { xa_air_ra_tgt_args(target) });
-    vec![0, regs, xa_air_ra_tgt_fp(target), true, 2, xa_list_len(regs)]
+    vec![0, regs, xa_air_ra_tgt_fp(target), true, 2, xa_list_len(regs), lay, ret_p]
 }
 
 /// Fast path when an instruction has NO fixed-register operand constraints (90%+ of MIR instructions).
@@ -3631,7 +3689,15 @@ pub fn xa_be_x64_mir_add_uses_raw(raw_args: Val, raw_idx: Val, vmap: Val, vrep_m
                 let fixed_call_p = nth(3, ucfg);
                 let cas_old_idx = nth(4, ucfg);
                 let n_targs = nth(5, ucfg);
-                let con_raw = (if al_truthy(&(fixed_call_p)) { (if al_truthy(&(fp_or_simd)) { (if (fidx < 8) { vec![sym("fixed"), nth(fidx, tfp)] } else { sym("fp") }) } else { (if (gidx < n_targs) { vec![sym("fixed"), nth(gidx, targs)] } else { sym("any") }) }) } else { (if ((ukind == 1) && (raw_idx == 0)) { vec![sym("fixed"), "rax"] } else { (if ((ukind == 2) && (raw_idx == 1)) { vec![sym("fixed"), "rcx"] } else { (if ((ukind == 3) && (raw_idx == cas_old_idx)) { vec![sym("fixed"), "rax"] } else { (if ((ukind == 4) && (raw_idx == 0)) { vec![sym("fixed"), "rdi"] } else { (if ((ukind == 4) && (raw_idx == 1)) { vec![sym("fixed"), "rsi"] } else { (if ((ukind == 4) && (raw_idx == 2)) { vec![sym("fixed"), "rdx"] } else { (if ((ukind == 5) && (raw_idx < 7)) { vec![sym("fixed"), nth(raw_idx, vec!["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"])] } else { (if al_truthy(&(fp_or_simd)) { sym("fp") } else { sym("any") }) }) }) }) }) }) }) }) });
+                let con_raw = (if al_truthy(&(fixed_call_p)) { (if al_truthy(&(fp_or_simd)) { if al_truthy(&(if al_truthy(&(nth(7, ucfg))) {
+                        xa_air_int_fp_ret_reg_p(nth(6, ucfg), fidx)
+                    } else {
+                        xa_air_int_fp_arg_reg_p(nth(6, ucfg), fidx)
+                    })) {
+                    vec![sym("fixed"), nth(fidx, tfp)]
+                } else {
+                    sym("fp")
+                } } else { (if (gidx < n_targs) { vec![sym("fixed"), nth(gidx, targs)] } else { sym("any") }) }) } else { (if ((ukind == 1) && (raw_idx == 0)) { vec![sym("fixed"), "rax"] } else { (if ((ukind == 2) && (raw_idx == 1)) { vec![sym("fixed"), "rcx"] } else { (if ((ukind == 3) && (raw_idx == cas_old_idx)) { vec![sym("fixed"), "rax"] } else { (if ((ukind == 4) && (raw_idx == 0)) { vec![sym("fixed"), "rdi"] } else { (if ((ukind == 4) && (raw_idx == 1)) { vec![sym("fixed"), "rsi"] } else { (if ((ukind == 4) && (raw_idx == 2)) { vec![sym("fixed"), "rdx"] } else { (if ((ukind == 5) && (raw_idx < 7)) { vec![sym("fixed"), nth(raw_idx, vec!["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"])] } else { (if al_truthy(&(fp_or_simd)) { sym("fp") } else { sym("any") }) }) }) }) }) }) }) }) });
                 let is_fixed = (pairp(con_raw) && al_eq(head(con_raw), sym("fixed")));
                 let dup_fixed = if al_truthy(&(is_fixed)) {
                     ((!fixed_seen.is_none()) && fixed_seen.contains_key(vid))
@@ -3725,7 +3791,7 @@ pub fn xa_be_x64_mir_build_defs_int(dvids: Val, idx: Val, fixed0: Val, trets: Va
 }
 
 /// Attach x86-64 RA definition constraints across both GPR and FP/SIMD vregs.
-pub fn xa_be_x64_mir_build_defs_loop(dvids: Val, idx: Val, vrep_m: Val, fixed0: Val, trets: Val, n_trets: Val, tfp: Val, call_or_ret: Val, tied0_ok: Val, gidx: Val, fidx: Val, acc: Val) -> Val {
+pub fn xa_be_x64_mir_build_defs_loop(dvids: Val, idx: Val, vrep_m: Val, fixed0: Val, trets: Val, n_trets: Val, tfp: Val, call_or_ret: Val, tied0_ok: Val, gidx: Val, fidx: Val, acc: Val, lay: Val) -> Val {
     if vrep_m.is_none() {
         xa_be_x64_mir_build_defs_int(dvids, idx, fixed0, trets, n_trets, call_or_ret, tied0_ok, gidx, acc)
     } else if dvids.is_none() {
@@ -3734,7 +3800,11 @@ pub fn xa_be_x64_mir_build_defs_loop(dvids: Val, idx: Val, vrep_m: Val, fixed0: 
         let vid = head(dvids);
         let rep0 = xa_air_ra_vrep_get(vrep_m, vid);
         let fp_or_simd = ((!rep0.is_none()) && ((rep0 == "f64") || ((rep0 == "f32") || (rep0 == "simd"))));
-        let con = (if ((idx == 0) && (!fixed0.is_none())) { vec![sym("fixed"), fixed0] } else { (if ((idx == 0) && al_truthy(&(tied0_ok))) { vec![sym("tied"), (if numberp(tied0_ok) { tied0_ok } else { 0 })] } else { (if al_truthy(&(call_or_ret)) { (if al_truthy(&(fp_or_simd)) { (if (fidx < 8) { vec![sym("fixed"), nth(fidx, tfp)] } else { sym("fp") }) } else { (if (gidx < n_trets) { vec![sym("fixed"), nth(gidx, trets)] } else { sym("any") }) }) } else { (if al_truthy(&(fp_or_simd)) { sym("fp") } else { sym("any") }) }) }) });
+        let con = (if ((idx == 0) && (!fixed0.is_none())) { vec![sym("fixed"), fixed0] } else { (if ((idx == 0) && al_truthy(&(tied0_ok))) { vec![sym("tied"), (if numberp(tied0_ok) { tied0_ok } else { 0 })] } else { (if al_truthy(&(call_or_ret)) { (if al_truthy(&(fp_or_simd)) { if al_truthy(&(xa_air_int_fp_ret_reg_p(lay, fidx))) {
+            vec![sym("fixed"), nth(fidx, tfp)]
+        } else {
+            sym("fp")
+        } } else { (if (gidx < n_trets) { vec![sym("fixed"), nth(gidx, trets)] } else { sym("any") }) }) } else { (if al_truthy(&(fp_or_simd)) { sym("fp") } else { sym("any") }) }) }) });
         let gidx1 = if (al_truthy(&(call_or_ret)) && (!al_truthy(&(fp_or_simd)))) {
             al_wrap((gidx + 1))
         } else {
@@ -3745,15 +3815,16 @@ pub fn xa_be_x64_mir_build_defs_loop(dvids: Val, idx: Val, vrep_m: Val, fixed0: 
         } else {
             fidx
         };
-        xa_be_x64_mir_build_defs_loop(tail(dvids), al_wrap((idx + 1)), vrep_m, fixed0, trets, n_trets, tfp, call_or_ret, tied0_ok, gidx1, fidx1, cons(xa_air_ra_mk_def(vid, con), acc))
+        xa_be_x64_mir_build_defs_loop(tail(dvids), al_wrap((idx + 1)), vrep_m, fixed0, trets, n_trets, tfp, call_or_ret, tied0_ok, gidx1, fidx1, cons(xa_air_ra_mk_def(vid, con), acc), lay)
     }
 }
 
-/// Attach result ABI constraints for calls, or default constraints for other non-l instructions.
+/// Attach result ABI constraints for calls (from the result half of the call's layout `lay`, nil for today's
+/// convention), or default constraints for other non-l instructions.
 // local
-fn xa_be_x64_mir_build_call_defs(dvids: Val, vrep_m: Val, target: Val, call_p: Val) -> Val {
+fn xa_be_x64_mir_build_call_defs(dvids: Val, vrep_m: Val, target: Val, call_p: Val, lay: Val) -> Val {
     let trets = (if al_truthy(&(call_p)) { xa_air_ra_tgt_rets(target) } else { None });
-    xa_be_x64_mir_build_defs_loop(dvids, 0, vrep_m, None, trets, xa_list_len(trets), (if al_truthy(&(call_p)) { xa_air_ra_tgt_fp(target) } else { None }), call_p, None, 0, 0, None)
+    xa_be_x64_mir_build_defs_loop(dvids, 0, vrep_m, None, trets, xa_list_len(trets), (if al_truthy(&(call_p)) { xa_air_ra_tgt_fp(target) } else { None }), call_p, None, 0, 0, None, lay)
 }
 
 /// Lower one AIR instruction to an RA MIR instruction with exact safepoint/call/arena/catch
@@ -3787,9 +3858,9 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         let flags = (if al_truthy(&(cold_alloc_p)) { 257 } else { (if al_truthy(&(alloc_p)) { 1 } else { 0 }) });
         let con = xa_be_x64_mir_l_constraints(opstr, c2);
         let ukind = (con & 7);
-        let clobbers = (if al_truthy(&(cold_alloc_p)) { vec!["rax", "rcx"] } else { (if (al_truthy(&(alloc_p)) || al_truthy(&(wb_p)) || al_truthy(&(memset_p))) { all_caller_clobs } else { (if ((c2 == 99) && (opstr == "l.cpu.has")) { vec!["rax", "rcx", "rdx"] } else { (if ((ukind == 1) || (con == 16)) { vec!["rax", "rdx"] } else { (if ((ukind == 2) &&
+        let clobbers = (if al_truthy(&(cold_alloc_p)) { vec!["rax", "rcx"] } else { (if (al_truthy(&(alloc_p)) || al_truthy(&(wb_p)) || al_truthy(&(memset_p))) { all_caller_clobs } else { (if ((c2 == 105) && (opstr == "l.isa")) { vec!["rax", "rcx", "rdx", "flags"] } else { (if ((c2 == 99) && (opstr == "l.cpu.has") && (!al_truthy(&(xa_be_x64_cpu_has_flag_p(raw_args))))) { vec!["rax", "rcx", "rdx"] } else { (if ((ukind == 1) || (con == 16)) { vec!["rax", "rdx"] } else { (if ((ukind == 2) &&
             pairp(tail(raw_args)) &&
-            (!(al_eq(xa_air_v_op_tag(head(tail(raw_args))), sym("imm-i"))))) { vec!["rcx"] } else { (if (ukind == 3) { vec!["rax"] } else { (if (ukind == 4) { vec!["rdi", "rsi", "rdx", "rcx"] } else { (if (ukind == 5) { vec!["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] } else { None }) }) }) }) }) }) }) });
+            (!(al_eq(xa_air_v_op_tag(head(tail(raw_args))), sym("imm-i"))))) { vec!["rcx"] } else { (if (ukind == 3) { vec!["rax"] } else { (if (ukind == 4) { vec!["rdi", "rsi", "rdx", "rcx"] } else { (if (ukind == 5) { vec!["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] } else { None }) }) }) }) }) }) }) }) });
         let uses = if (ukind == 0) {
             if vrep_m.is_none() {
                 xa_be_x64_mir_add_uses_nofixed_int(raw_args, vmap, None)
@@ -3829,7 +3900,7 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
                 head(def_vids),
                 (if (!fixed0.is_none()) { vec![sym("fixed"), fixed0] } else { (if al_truthy(&(tied0_ok)) { vec![sym("tied"), 0] } else { sym("any") }) })
             )
-        ] } else { xa_be_x64_mir_build_defs_loop(def_vids, 0, vrep_m, fixed0, None, 0, None, None, tied0_ok, 0, 0, None) }) }) });
+        ] } else { xa_be_x64_mir_build_defs_loop(def_vids, 0, vrep_m, fixed0, None, 0, None, None, tied0_ok, 0, 0, None, None) }) }) });
         xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags)
     } else if (c0 == 118) {
         let uses = xa_be_x64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None);
@@ -3841,7 +3912,7 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         let defs = if def_vids.is_none() {
             None
         } else {
-            xa_be_x64_mir_build_defs_loop(def_vids, 0, vrep_m, None, None, 0, None, None, tie, 0, 0, None)
+            xa_be_x64_mir_build_defs_loop(def_vids, 0, vrep_m, None, None, 0, None, None, tie, 0, 0, None, None)
         };
         xa_air_ra_mk_minst(opstr, uses, defs, None, 0)
     } else {
@@ -3959,6 +4030,7 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         } else {
             None
         };
+        let lay = (if al_truthy(&(call_p)) { xa_air_int_call_layout(ins, target) } else { None });
         let fixed_call_p = if al_truthy(&(call_p)) {
             ((!al_truthy(&(clo_call_p))) && (!al_truthy(&(var_rt_p))))
         } else {
@@ -3970,13 +4042,13 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
             raw_args
         };
         let uses = (if al_truthy(&(fixed_call_p)) { {
-            let ucfg = xa_be_x64_mir_call_use_cfg(target, None);
+            let ucfg = xa_be_x64_mir_call_use_cfg(target, None, lay);
             xa_be_x64_mir_add_uses_raw(use_args, 0, vmap, vrep_m, ucfg, 0, 0, None, None)
         } } else { (if vrep_m.is_none() { xa_be_x64_mir_add_uses_nofixed_int(use_args, vmap, None) } else { xa_be_x64_mir_add_uses_nofixed(use_args, vmap, vrep_m, None) }) });
         let defs = if def_vids.is_none() {
             None
         } else {
-            xa_be_x64_mir_build_call_defs(def_vids, vrep_m, target, call_p)
+            xa_be_x64_mir_build_call_defs(def_vids, vrep_m, target, call_p, lay)
         };
         xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags)
     }
@@ -3993,8 +4065,8 @@ pub fn xa_be_x64_mir_insts_loop(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: V
 
 /// Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 /// Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
-/// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
-/// unlock needs an uncounted frame, which a cold safepoint's save plan would count).
+/// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
+/// calls cold safepoints: their saves use raw slots, so the frame stays uncounted for the `r12`/`r13` unlock.
 // local
 fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, acc: Val, fmask: Val, clo_rev: Val) -> Val {
     if (i >= n) {
@@ -4005,7 +4077,7 @@ fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, t
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
         let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
         let mi0 = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns);
-        let mi = (if ((fmask & 5120) == 1024) { xa_be_x64_mir_cold_call(op, mi0) } else { mi0 });
+        let mi = (if ((fmask & 13312) == 1024) { xa_be_x64_mir_cold_call(op, mi0, None) } else { (if ((fmask & 13312) == 9216) { xa_be_x64_mir_cold_call(op, mi0, true) } else { mi0 }) });
         let extra = (if ((c0 == 104) && (op == "h.case")) { 512 } else { (if ((c0 == 99) &&
             ((fmask & 3072) == 0) &&
             ((op == "call.rt") || (op == "call") || (op == "call.u")) &&
@@ -4051,10 +4123,11 @@ pub fn xa_be_x64_insts_open_region_p(insts: Val, i: Val, n: Val) -> Val {
 /// A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
 /// live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
 /// around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
-pub fn xa_be_x64_mir_cold_call(op: Val, mi: Val) -> Val {
+pub fn xa_be_x64_mir_cold_call(op: Val, mi: Val, nogc_only_p: Val) -> Val {
     let fl = xa_air_ra_minst_flags(mi);
     if ((!((fl & 2) == 0)) &&
         ((fl & 256) == 0) &&
+        ((!al_truthy(&(nogc_only_p))) || ((fl & 1) == 0)) &&
         ((op == "call.rt") || (op == "call") || (op == "call.u") || (op == "call.clo"))) {
         xa_air_ra_mk_minst(mi[0], mi[1], mi[2], None, (fl | 256))
     } else {
@@ -4093,7 +4166,7 @@ pub fn xa_be_x64_noreturn_rt_p(nm: Val) -> Val {
 /// Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 /// Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 // local
-fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, clo_rev: Val, blk_acc: Val, sp_p: Val, catch_p: Val, csp_off: Val) -> Val {
+fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, clo_rev: Val, blk_acc: Val, sp_p: Val, catch_p: Val, csp_off: Val, fn_lay: Val) -> Val {
     if (i >= n) {
         let clo_vids = reverse(clo_rev);
         let blks = xa_air_list_to_vec(reverse(blk_acc));
@@ -4142,7 +4215,7 @@ fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val
             None
         };
         let tm_uses = (if al_truthy(&(tm_fixed_call_p)) { {
-            let tm_ucfg = xa_be_x64_mir_call_use_cfg(target, ret_p);
+            let tm_ucfg = xa_be_x64_mir_call_use_cfg(target, ret_p, xa_air_int_term_layout(tm, tm_op, fn_lay, target));
             xa_be_x64_mir_add_uses_raw(tm_args, 0, vmap, vrep_m, tm_ucfg, 0, 0, None, None)
         } } else { (if vrep_m.is_none() { xa_be_x64_mir_add_uses_nofixed_int(tm_args, vmap, None) } else { xa_be_x64_mir_add_uses_nofixed(tm_args, vmap, vrep_m, None) }) });
         let retaining_call_p = (if al_truthy(&(clo_tcall_p)) { clo_tcall_p } else { var_trt_p });
@@ -4191,7 +4264,7 @@ fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val
                 norm_succs
             )
         };
-        xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (if al_truthy(&(sp_p)) { sp_p } else { blk_sp }), (if al_truthy(&(catch_p)) { catch_p } else { blk_catch }), csp_off)
+        xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (if al_truthy(&(sp_p)) { sp_p } else { blk_sp }), (if al_truthy(&(catch_p)) { catch_p } else { blk_catch }), csp_off, fn_lay)
     }
 }
 
@@ -4222,13 +4295,8 @@ pub fn xa_be_x64_build_mir_nogc(air_fn: Val, target: Val, nogc_fns: Val) -> Val 
         )
     };
     let mir_vrep_m = (if al_truthy(&(xa_be_x64_vregs_has_fp_p(vregs, 0, vregs.len()))) { vrep_m } else { None });
-    let csp_off = if (al_truthy(&(xa_air_ra_tgt_is_pinned_p(target, "r12"))) &&
-            al_truthy(&(xa_be_x64_cold_csp_ok_p(blocks, 0, nblks)))) {
-        0
-    } else {
-        4096
-    };
-    let bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None, csp_off);
+    let csp_off = (if (!(al_truthy(&(xa_be_x64_cold_csp_ok_p(blocks, 0, nblks))))) { 4096 } else { (if al_truthy(&(xa_air_ra_tgt_is_pinned_p(target, "r12"))) { 0 } else { 8192 }) });
+    let bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None, csp_off, xa_air_int_fn_layout(air_fn, target));
     vec![
         xa_air_ra_mk_mfn(
             xa_air_fn_name(air_fn),
@@ -4248,5 +4316,336 @@ pub fn xa_be_x64_build_mir_nogc(air_fn: Val, target: Val, nogc_fns: Val) -> Val 
 /// Build MIR for a single function without assuming anything about direct callees.
 pub fn xa_be_x64_build_mir(air_fn: Val, target: Val) -> Val {
     xa_be_x64_build_mir_nogc(air_fn, target, None)
+}
+
+/// Map the only two reserved feature words to their cached-flag selectors.
+// local
+fn xa_be_x64_fpx_feature(label: Val) -> Val {
+    if (label == "rt_has_avx2_fma") {
+        "avx2-fma"
+    } else if (label == "rt_has_f16c") {
+        "f16c"
+    } else {
+        None
+    }
+}
+
+/// Recover the SSA name of an operand, without mistaking a symbolic immediate for a use.
+pub fn xa_be_x64_fpx_var(op: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("var")) {
+        xa_air_v_op_arg1(op)
+    } else {
+        None
+    }
+}
+
+/// Index the two permitted intermediates in separate passes, allowing shared casts and loads after CSE.
+// local
+fn xa_be_x64_fpx_chain(ins: Val, phase: Val, addrs: Val, acc: Val) -> Val {
+    let op = xa_air_inst_op(ins);
+    let args = xa_air_inst_args(ins);
+    let ds = xa_air_inst_dsts(ins);
+    let d = head(ds);
+    let one = (pairp(ds) && (tail(ds).is_none() && (pairp(args) && tail(args).is_none())));
+    let feature = (if (phase == 0) { if (al_truthy(&(one)) &&
+            (op == "l.sym.addr") &&
+            (xa_air_v_dst_type(d) == "i64") &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+        xa_be_x64_fpx_feature(xa_air_v_op_arg1(head(args)))
+    } else {
+        None
+    } } else { (if (al_truthy(&(one)) && (op == "l.i64.to.ptr") && (xa_air_v_dst_type(d) == "ptr")) { xa_sb_get_val(xa_be_x64_fpx_var(head(args)), addrs) } else { None }) });
+    if al_truthy(&(feature)) {
+        xa_sb_put(xa_air_v_dst_name(d), feature, acc)
+    } else {
+        acc
+    }
+}
+
+/// Walk all definitions, including cold and unreachable blocks, so an invalid address use cannot survive selection.
+// local
+fn xa_be_x64_fpx_chain_walk(bs: Val, b: Val, i: Val, phase: Val, addrs: Val, acc: Val) -> Val {
+    if (b >= xa_air_v_nblks(bs)) {
+        acc
+    } else {
+        let is = xa_air_blk_insts(xa_air_v_blk_at(bs, b));
+        if (i >= xa_air_v_ninsts(is)) {
+            xa_be_x64_fpx_chain_walk(bs, al_wrap((b + 1)), 0, phase, addrs, acc)
+        } else {
+            xa_be_x64_fpx_chain_walk(bs, b, al_wrap((i + 1)), phase, addrs, xa_be_x64_fpx_chain(xa_air_v_inst_at(is, i), phase, addrs, acc))
+        }
+    }
+}
+
+/// Reject any address/cast use outside the matching chain, including nested block arguments.
+// local
+fn xa_be_x64_fpx_check_uses(vars: Val, except: Val, addrs: Val, casts: Val) -> Val {
+    if vars.is_none() {
+        true
+    } else if ((!(head(vars) == except)) &&
+        (al_truthy(&(xa_sb_get_val(head(vars), addrs))) ||
+            al_truthy(&(xa_sb_get_val(head(vars), casts))))) {
+        panic!("{}", "x64 FP feature flag address escapes its offset-zero i64 load");
+    } else {
+        xa_be_x64_fpx_check_uses(tail(vars), except, addrs, casts)
+    }
+}
+
+/// Reserved words may not be materialized by alternate symbolic address operands either.
+// local
+fn xa_be_x64_fpx_check_symbols(args: Val) -> Val {
+    if args.is_none() {
+        true
+    } else {
+        let a = head(args);
+        let tag = xa_air_v_op_tag(a);
+        if ((al_eq(tag, sym("imm-data")) || al_eq(tag, sym("imm-sym"))) &&
+            al_truthy(&(xa_be_x64_fpx_feature(xa_air_v_op_arg1(a))))) {
+            panic!("{}", "x64 FP feature word must be read through l.sym.addr / l.i64.to.ptr / l.load");
+        } else if al_eq(tag, sym("blk-ref")) {
+            xa_be_x64_fpx_check_symbols(xa_append_fast(xa_air_v_op_arg2(a), tail(args)))
+        } else if al_eq(tag, sym("sw-arm")) {
+            xa_be_x64_fpx_check_symbols(cons(xa_air_v_op_arg2(a), tail(args)))
+        } else {
+            xa_be_x64_fpx_check_symbols(tail(args))
+        }
+    }
+}
+
+/// Fold every checked read to the existing cached RIP-load selector and discard its address definitions.
+// local
+fn xa_be_x64_fpx_fold_inst(ins: Val, addrs: Val, casts: Val) -> Val {
+    let op = xa_air_inst_op(ins);
+    let a = xa_air_inst_args(ins);
+    let ds = xa_air_inst_dsts(ins);
+    let dn = (if pairp(ds) { xa_air_v_dst_name(head(ds)) } else { None });
+    let addr = (if al_truthy(&(dn)) { xa_sb_get_val(dn, addrs) } else { None });
+    let cast = (if al_truthy(&(dn)) { xa_sb_get_val(dn, casts) } else { None });
+    let base = xa_be_x64_fpx_var(nth(1, a));
+    let load = if (op == "l.load") {
+        if al_truthy(&(base)) {
+            if (nth(0, a) == vec![sym("imm-type"), "i64"]) {
+                if (xa_list_len(a) == 3) {
+                    if (nth(2, a) == vec![sym("imm-i"), 0]) {
+                        if tail(ds).is_none() {
+                            (if (xa_air_v_dst_type(head(ds)) == "i64") { xa_sb_get_val(base, casts) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let _sym = (if al_truthy(&(addr)) { true } else { xa_be_x64_fpx_check_symbols(a) });
+    let _use = if al_truthy(&(addrs)) {
+        xa_be_x64_fpx_check_uses(xa_air_v_inst_vars(ins), (if al_truthy(&(cast)) { xa_be_x64_fpx_var(head(a)) } else { (if al_truthy(&(load)) { base } else { None }) }), addrs, casts)
+    } else {
+        true
+    };
+    if (al_truthy(&(addr)) || al_truthy(&(cast))) {
+        None
+    } else if al_truthy(&(load)) {
+        xa_air_mk_inst(ds, "l.cpu.has", vec![vec![sym("imm-sym"), load]], None, xa_air_inst_src(ins), None)
+    } else {
+        ins
+    }
+}
+
+/// Rewrite one instruction vector without retaining dead flag address vregs.
+// local
+fn xa_be_x64_fpx_fold_insts(is: Val, i: Val, addrs: Val, casts: Val, rev: Val, changed: Val) -> Val {
+    if (i >= xa_air_v_ninsts(is)) {
+        if al_truthy(&(changed)) {
+            xa_air_list_to_vec(reverse(rev))
+        } else {
+            is
+        }
+    } else {
+        let old = xa_air_v_inst_at(is, i);
+        let new = xa_be_x64_fpx_fold_inst(old, addrs, casts);
+        xa_be_x64_fpx_fold_insts(is, al_wrap((i + 1)), addrs, casts, (if (al_truthy(&(addrs)) && al_truthy(&(new))) { cons(new, rev) } else { rev }), (if al_truthy(&(changed)) { changed } else { (!(al_eq(old, new))) }))
+    }
+}
+
+/// Preserve block identity when nothing folded, but validate every terminator's value and symbolic operands.
+// local
+fn xa_be_x64_fpx_fold_blocks(bs: Val, b: Val, addrs: Val, casts: Val, rev: Val, changed: Val) -> Val {
+    if (b >= xa_air_v_nblks(bs)) {
+        if al_truthy(&(changed)) {
+            xa_air_list_to_vec(reverse(rev))
+        } else {
+            None
+        }
+    } else {
+        let blk = xa_air_v_blk_at(bs, b);
+        let tm = xa_air_blk_term(blk);
+        let is = xa_air_blk_insts(blk);
+        let _sym = xa_be_x64_fpx_check_symbols(xa_air_term_args(tm));
+        let _use = if al_truthy(&(addrs)) {
+            xa_be_x64_fpx_check_uses(xa_air_v_term_vars(tm), None, addrs, casts)
+        } else {
+            true
+        };
+        let out = xa_be_x64_fpx_fold_insts(is, 0, addrs, casts, None, None);
+        let same = al_eq(is, out);
+        xa_be_x64_fpx_fold_blocks(bs, al_wrap((b + 1)), addrs, casts, if al_truthy(&(addrs)) {
+            cons(
+                if al_truthy(&(same)) {
+                    blk
+                } else {
+                    xa_air_mk_blk(b, xa_air_blk_name(blk), xa_air_blk_params(blk), out, tm, xa_air_blk_attrs(blk))
+                },
+                rev
+            )
+        } else {
+            None
+        }, (if al_truthy(&(changed)) { changed } else { (!al_truthy(&(same))) }))
+    }
+}
+
+/// Share the same canonical interpretation of cached feature reads between analysis and code generation.
+pub fn xa_be_x64_fpx_fold(fn_: Val) -> Val {
+    let bs = xa_air_fn_blocks(fn_);
+    let a = xa_be_x64_fpx_chain_walk(bs, 0, 0, 0, None, None);
+    let c = (if al_truthy(&(a)) { xa_be_x64_fpx_chain_walk(bs, 0, 0, 1, a, None) } else { None });
+    let out = xa_be_x64_fpx_fold_blocks(bs, 0, a, c, None, None);
+    if al_truthy(&(out)) {
+        xa_air_opt_rebuild_fn(fn_, out)
+    } else {
+        fn_
+    }
+}
+
+/// Classify FP v.fma by result width; non-FP vectors retain their legacy integer lane operations.
+pub fn xa_be_x64_fpx_width(ins: Val) -> Val {
+    let ty = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)));
+    if ((xa_air_inst_op(ins) == "v.fma") &&
+        al_truthy(&(xa_air_v_vec_type_p(ty))) &&
+        al_truthy(&(xa_air_v_float_type_p(nth(1, ty))))) {
+        al_wrap(((if ((nth(1, ty)).to_string() == "f32") { 4 } else { 8 }) * nth(2, ty)))
+    } else {
+        0
+    }
+}
+
+/// Identify native operations that require a backend-generated dispatch diamond.
+pub fn xa_be_x64_fpx_marker(op: Val, width: Val) -> Val {
+    if ((op == "l.fma") || (op == "l.fmsub") || (width == 16)) {
+        "fma3"
+    } else if ((op == "l.f16.widen") ||
+        (op == "l.f16.narrow") ||
+        (op == "v.f16.widen") ||
+        (op == "v.f16.narrow")) {
+        "f16c"
+    } else {
+        None
+    }
+}
+
+/// Allocate a name guaranteed not to collide with original SSA or block names.
+pub fn xa_be_x64_fpx_fresh(prefix: Val, n: Val, fn_: Val) -> Val {
+    let s = concat(prefix, n.to_string());
+    if (al_truthy(&(xa_sb_get_val(s, xa_air_fn_valtbl(fn_)))) ||
+        al_truthy(&(xa_sb_get_val(s, xa_air_fn_blkidx(fn_))))) {
+        xa_be_x64_fpx_fresh(prefix, al_wrap((n + 1)), fn_)
+    } else {
+        cons(s, al_wrap((n + 1)))
+    }
+}
+
+/// Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate.
+/// The result reloads through the buffer address the wrapper returns (`ret`), so no frame address lives across the call.
+pub fn xa_be_x64_fpx_scratch(ins: Val, ds: Val, ptr: Val, raw: Val, ret: Val, nm: Val) -> Val {
+    let op = xa_air_inst_op(ins);
+    let args = xa_air_inst_args(ins);
+    let w = (op == "v.f16.widen");
+    let f = (op == "v.fma");
+    let size = (if al_truthy(&(w)) { 16 } else { (if al_truthy(&(f)) { 48 } else { 32 }) });
+    let ty = xa_air_v_dst_type(head(ds));
+    let stype = (if al_truthy(&(f)) { ty } else { (if al_truthy(&(w)) { vec![sym("vec"), "i16", 8] } else { vec![sym("vec"), "f32", 4] }) });
+    let p = vec![sym("var"), ptr];
+    let r = vec![sym("var"), raw];
+    let mt = vec![sym("imm-type"), stype];
+    append(
+        vec![
+            xa_air_mk_inst(vec![vec![ptr, "ptr"]], "l.alloca", vec![vec![sym("imm-i"), size]], None, None, None),
+            xa_air_mk_inst(vec![vec![raw, "i64"]], "l.ptr.to.i64", vec![p], None, None, None),
+            xa_air_mk_inst(None, "v.store", vec![mt, p, vec![sym("imm-i"), 0], head(args)], None, None, None)
+        ],
+        if al_truthy(&(w)) {
+            None
+        } else {
+            vec![xa_air_mk_inst(None, "v.store", vec![mt, p, vec![sym("imm-i"), 16], nth(1, args)], None, None, None)]
+        },
+        if al_truthy(&(f)) {
+            vec![xa_air_mk_inst(None, "v.store", vec![mt, p, vec![sym("imm-i"), 32], nth(2, args)], None, None, None)]
+        } else {
+            None
+        },
+        vec![
+            xa_air_mk_inst(
+                vec![vec![head(ret), "i64"]],
+                "call.rt",
+                cons(vec![sym("imm-sym"), nm], (if al_truthy(&(w)) { vec![r, nth(1, args)] } else { vec![r] })),
+                None,
+                xa_air_inst_src(ins),
+                vec![vec!["nogc", true]]
+            ),
+            xa_air_mk_inst(
+                vec![vec![tail(ret), "ptr"]],
+                "l.i64.to.ptr",
+                vec![vec![sym("var"), head(ret)]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(
+                ds,
+                "v.load",
+                vec![vec![sym("imm-type"), ty], vec![sym("var"), tail(ret)], vec![sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            )
+        ]
+    )
+}
+
+/// Exact software helpers neither allocate nor use the moving heap.
+// local
+fn xa_be_x64_fpx_soft_nogc_p(nm: Val) -> Val {
+    (
+        (nm == "rt_fma_soft_f64") ||
+        (
+            (nm == "rt_fma_soft_f32") ||
+            (
+                (nm == "rt_fmsub_soft_f64") ||
+                (
+                    (nm == "rt_fmsub_soft_f32") ||
+                    (
+                        (nm == "rt_fma_soft_v2f64") ||
+                        (
+                            (nm == "rt_fma_soft_v4f32") ||
+                            (
+                                (nm == "rt_f16_to_f32") ||
+                                ((nm == "rt_f32_to_f16") || ((nm == "rt_f16_widen_v") || (nm == "rt_f16_narrow_v")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 

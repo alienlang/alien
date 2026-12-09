@@ -73,6 +73,7 @@ typedef struct {
     ncclResult_t (*ncclCommGetAsyncError)(ncclComm_t, ncclResult_t *);
     ncclResult_t (*ncclGetVersion)(int *);
     bool cu_tried;
+    void *cu_dl_handle;
     CUresult (*cuStreamQuery)(CUstream);
     CUresult (*cuEventQuery)(CUevent);
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
@@ -1135,7 +1136,33 @@ static const char RT_CUDA_P2P_AR_PTX[] =
     RT_P2P_SHM_DONE
     "}\n";
 
-/* Resolves optional NCCL/CUDA entry points once; never fails the base NCCL load. */
+/* Clears all cached optional CUDA driver symbols (used on dlclose and before switching driver DSOs). */
+static void rt_nccl_p2p_clear_cuda_syms(void) {
+    g_nccl_p2p.cu_tried = false;
+    g_nccl_p2p.cu_dl_handle = NULL;
+    g_nccl_p2p.cuStreamQuery = NULL;
+    g_nccl_p2p.cuEventQuery = NULL;
+    g_nccl_p2p.cuStreamWaitEvent = NULL;
+    g_nccl_p2p.cuDeviceCanAccessPeer = NULL;
+    g_nccl_p2p.cuDeviceGetP2PAttribute = NULL;
+    g_nccl_p2p.cuIpcGetMemHandle = NULL;
+    g_nccl_p2p.cuIpcOpenMemHandle = NULL;
+    g_nccl_p2p.cuIpcCloseMemHandle = NULL;
+    g_nccl_p2p.cuMemHostRegister = NULL;
+    g_nccl_p2p.cuMemHostGetDevicePointer = NULL;
+    g_nccl_p2p.cuMemHostUnregister = NULL;
+    g_nccl_p2p.cuMemHostAlloc = NULL;
+    g_nccl_p2p.cuMemFreeHost = NULL;
+    g_nccl_p2p.cuCtxGetStreamPriorityRange = NULL;
+    g_nccl_p2p.cuStreamCreateWithPriority = NULL;
+}
+
+static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle) {
+    if (!dl_handle || g_nccl_p2p.cu_dl_handle != dl_handle) return;
+    rt_nccl_p2p_clear_cuda_syms();
+}
+
+/* Resolves optional NCCL/CUDA entry points once per loaded DSO; never fails the base NCCL load. */
 static void rt_nccl_p2p_resolve(RtState *st) {
     if (!g_nccl_p2p.tried && g_nccl.loaded && g_nccl.dl_handle) {
         void *h = g_nccl.dl_handle;
@@ -1155,8 +1182,11 @@ static void rt_nccl_p2p_resolve(RtState *st) {
             if (g_nccl_p2p.ncclGetVersion(&v) == ncclSuccess) g_nccl_p2p.version = v;
         }
     }
-    if (!g_nccl_p2p.cu_tried && st && st->is_cuda && st->cu.loaded && st->cu.dl_handle) {
+    if (st && st->is_cuda && st->cu.loaded && st->cu.dl_handle &&
+        (!g_nccl_p2p.cu_tried || g_nccl_p2p.cu_dl_handle != st->cu.dl_handle)) {
+        rt_nccl_p2p_clear_cuda_syms();
         g_nccl_p2p.cu_tried = true;
+        g_nccl_p2p.cu_dl_handle = st->cu.dl_handle;
         void *sym = dlsym(st->cu.dl_handle, "cuStreamQuery");
         if (sym) memcpy(&g_nccl_p2p.cuStreamQuery, &sym, sizeof(sym));
         sym = dlsym(st->cu.dl_handle, "cuEventQuery");
@@ -2053,14 +2083,18 @@ static void rt_p2p_ar_on_stream_free(CUstream stream) {
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         if (g_dist_groups[i].p2p_last_stream == stream && !rt_dist_group_foreign(i)) {
             g_dist_groups[i].p2p_last_stream = NULL;
+            g_dist_groups[i].p2p_has_last_stream = false;
         }
     }
 }
 
 static void rt_p2p_ar_on_stream_sync(CUstream stream) {
+    /* rt_streams_sync_handle treats NULL (legacy stream 0) as a no-op; never clear stream-0 P2P tracking here. */
+    if (!stream) return;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         if (g_dist_groups[i].p2p_last_stream == stream && !rt_dist_group_foreign(i)) {
             g_dist_groups[i].p2p_last_stream = NULL;
+            g_dist_groups[i].p2p_has_last_stream = false;
         }
     }
 }
@@ -2071,16 +2105,23 @@ static bool rt_p2p_ar_order_before_graph(RtState *st, CUstream stream, char *err
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         RtDistGroup *pg = &g_dist_groups[i];
         if (!pg->active || !pg->p2p_ar_ready || rt_dist_group_foreign(i)) continue;
-        if (pg->p2p_last_stream && pg->p2p_last_stream != stream &&
-            pg->p2p_order_ev && st->cu.cuEventRecord && g_nccl_p2p.cuStreamWaitEvent) {
+        if (pg->p2p_has_last_stream && pg->p2p_last_stream != stream) {
+            CUresult (*wait_fn)(CUstream, CUevent, unsigned int) =
+                st->cu.cuStreamWaitEvent ? st->cu.cuStreamWaitEvent : g_nccl_p2p.cuStreamWaitEvent;
+            if (!pg->p2p_order_ev || !st->cu.cuEventRecord || !wait_fn) {
+                strcpy(errcode, "ERR_NO_CUDA");
+                snprintf(errbuf, errsz, "CUDA event wait unavailable to order prior P2P stream");
+                return false;
+            }
             if (st->cu.cuEventRecord(pg->p2p_order_ev, pg->p2p_last_stream) != CUDA_SUCCESS ||
-                g_nccl_p2p.cuStreamWaitEvent(stream, pg->p2p_order_ev, 0u) != CUDA_SUCCESS) {
+                wait_fn(stream, pg->p2p_order_ev, 0u) != CUDA_SUCCESS) {
                 strcpy(errcode, "ERR_CUDA");
                 snprintf(errbuf, errsz, "failed to order prior P2P stream before CUDA Graph replay");
                 return false;
             }
         }
         pg->p2p_last_stream = stream;
+        pg->p2p_has_last_stream = true;
     }
     return true;
 }
@@ -2241,7 +2282,7 @@ static void rt_p2p_ar_teardown(RtState *st, RtDistGroup *pg) {
         char ec[64] = {0}, eb[256] = {0};
         int64_t tmo = rt_nccl_timeout_override((pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 5000);
         if (tmo <= 0 || tmo > 5000) tmo = 5000;
-        if (pg->p2p_last_stream && pg->p2p_last_stream != st->cu.stream) {
+        if (pg->p2p_has_last_stream && pg->p2p_last_stream != st->cu.stream) {
             (void)rt_p2p_ar_drain_stream_bounded(st, pg, pg->p2p_last_stream, tmo, ec, eb, sizeof(eb));
         }
         (void)rt_p2p_ar_drain_stream_bounded(st, pg, st->cu.stream, tmo, ec, eb, sizeof(eb));
@@ -2255,6 +2296,7 @@ static void rt_p2p_ar_teardown(RtState *st, RtDistGroup *pg) {
     }
     pg->p2p_order_ev = NULL;
     pg->p2p_last_stream = NULL;
+    pg->p2p_has_last_stream = false;
     if (pg->p2p_is_shm) {
         if (pg->p2p_shm_host) {
             if (st && st->is_cuda && st->cu.loaded && !st->poisoned && g_nccl_p2p.cuMemHostUnregister) {
@@ -2293,7 +2335,7 @@ static bool rt_p2p_ar_free_group(RtState *st, RtDistGroup *pg, bool do_barrier, 
     if (pg->p2p_ar_ready && st && st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing) {
         int64_t tmo = rt_nccl_timeout_override((pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 5000);
         if (barrier_cap_ms > 0 && (tmo <= 0 || tmo > barrier_cap_ms)) tmo = barrier_cap_ms;
-        if (pg->p2p_last_stream && pg->p2p_last_stream != st->cu.stream) {
+        if (pg->p2p_has_last_stream && pg->p2p_last_stream != st->cu.stream) {
             if (!rt_p2p_ar_drain_stream_bounded(st, pg, pg->p2p_last_stream, tmo, errcode, errbuf, errsz)) {
                 ok = false;
             }
@@ -2425,6 +2467,7 @@ static void rt_p2p_ar_activate_ctrl(RtState *st, RtDistGroup *pg) {
     if (gen == 0u) gen = ++g_nccl_p2p.next_gen;
     pg->p2p_gen = gen;
     pg->p2p_last_stream = NULL;
+    pg->p2p_has_last_stream = false;
     if (!pg->p2p_order_ev && st && st->is_cuda && st->cu.loaded && !st->poisoned && st->cu.cuEventCreate) {
         (void)st->cu.cuEventCreate(&pg->p2p_order_ev, 2u /* CU_EVENT_DISABLE_TIMING */);
     }
@@ -2682,19 +2725,24 @@ static bool rt_p2p_ar_launch_on_stream(RtState *st, RtDistGroup *pg,
         return false;
     }
     /* Cross-stream ordering (MEDIUM-B): serialize P2P arena reuse across STREAM_SET switches. */
-    if (pg->p2p_last_stream && pg->p2p_last_stream != stream) {
+    if (pg->p2p_has_last_stream && pg->p2p_last_stream != stream) {
         if (st->cu.is_capturing) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "sync prior P2P stream before capturing P2P AllReduce on a different stream");
             return false;
         }
-        if (pg->p2p_order_ev && st->cu.cuEventRecord && g_nccl_p2p.cuStreamWaitEvent) {
-            if (st->cu.cuEventRecord(pg->p2p_order_ev, pg->p2p_last_stream) != CUDA_SUCCESS ||
-                g_nccl_p2p.cuStreamWaitEvent(stream, pg->p2p_order_ev, 0u) != CUDA_SUCCESS) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "failed to serialize cross-stream P2P AllReduce");
-                return false;
-            }
+        CUresult (*wait_fn)(CUstream, CUevent, unsigned int) =
+            st->cu.cuStreamWaitEvent ? st->cu.cuStreamWaitEvent : g_nccl_p2p.cuStreamWaitEvent;
+        if (!pg->p2p_order_ev || !st->cu.cuEventRecord || !wait_fn) {
+            strcpy(errcode, "ERR_NO_CUDA");
+            snprintf(errbuf, errsz, "CUDA event wait unavailable to serialize cross-stream P2P AllReduce");
+            return false;
+        }
+        if (st->cu.cuEventRecord(pg->p2p_order_ev, pg->p2p_last_stream) != CUDA_SUCCESS ||
+            wait_fn(stream, pg->p2p_order_ev, 0u) != CUDA_SUCCESS) {
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "failed to serialize cross-stream P2P AllReduce");
+            return false;
         }
     }
     CUdeviceptr ctrl_p = g_nccl_p2p.ctrl_dev[pg->pg_id];
@@ -2786,7 +2834,10 @@ static bool rt_p2p_ar_launch_on_stream(RtState *st, RtDistGroup *pg,
         snprintf(errbuf, errsz, "P2P one-shot AllReduce kernel launch failed: %d", (int)lr);
         return false;
     }
-    if (!st->cu.is_capturing) pg->p2p_last_stream = stream;
+    if (!st->cu.is_capturing) {
+        pg->p2p_last_stream = stream;
+        pg->p2p_has_last_stream = true;
+    }
     st->cuda_launches++;
     return true;
 }
@@ -2906,6 +2957,8 @@ static const char RT_CUDA_DIST_BF16_CAST_PTX[] =
     "  cvt.u64.u32 %rd0, %u4;\n"
     "  cvt.u64.u32 %rd1, %u5;\n"
     "  shr.u64 %rd2, %rd_n, 2;\n"
+    "  and.b64 %rd3, %rd_src, 15; and.b64 %rd4, %rd_dst, 7; or.b64 %rd3, %rd3, %rd4;\n"
+    "  setp.ne.u64 %p0, %rd3, 0; @%p0 mov.u64 %rd2, 0;\n"
     "L_V4:\n"
     "  setp.ge.u64 %p0, %rd0, %rd2;\n"
     "  @%p0 bra L_TAIL_INIT;\n"
@@ -2966,6 +3019,8 @@ static const char RT_CUDA_DIST_BF16_CAST_PTX[] =
     "  cvt.u64.u32 %rd0, %u4;\n"
     "  cvt.u64.u32 %rd1, %u5;\n"
     "  shr.u64 %rd2, %rd_n, 2;\n"
+    "  and.b64 %rd3, %rd_src, 7; and.b64 %rd4, %rd_dst, 15; or.b64 %rd3, %rd3, %rd4;\n"
+    "  setp.ne.u64 %p0, %rd3, 0; @%p0 mov.u64 %rd2, 0;\n"
     "L_V4:\n"
     "  setp.ge.u64 %p0, %rd0, %rd2;\n"
     "  @%p0 bra L_TAIL_INIT;\n"
@@ -3003,8 +3058,15 @@ static const char RT_CUDA_DIST_BF16_CAST_PTX[] =
     "  ret;\n"
     "}\n";
 
-static bool rt_nccl_comm_ensure_bf16_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_nccl_p2p.bf16_cast_mod) return true;
+/* Ensures the per-group BF16 wire cast PTX module is loaded in the group's CUDA context. */
+static bool rt_nccl_comm_ensure_bf16_mod(RtState *st, RtDistGroup *pg,
+                                         char *errcode, char *errbuf, size_t errsz) {
+    if (!pg) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "BF16 wire cast requires a live process group");
+        return false;
+    }
+    if (pg->bf16_cast_mod) return true;
     if (!st || !st->is_cuda || !st->cu.loaded || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction) {
         strcpy(errcode, "ERR_NO_CUDA");
         snprintf(errbuf, errsz, "CUDA module API unavailable for BF16 wire cast");
@@ -3017,17 +3079,17 @@ static bool rt_nccl_comm_ensure_bf16_mod(RtState *st, char *errcode, char *errbu
         snprintf(errbuf, errsz, "failed to load BF16 wire cast PTX module: %d", (int)r);
         return false;
     }
-    bool ok = (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_f32_to_bf16, mod, "alien_dist_f32_to_bf16") == CUDA_SUCCESS) &&
-              (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_bf16_to_f32, mod, "alien_dist_bf16_to_f32") == CUDA_SUCCESS);
+    bool ok = (st->cu.cuModuleGetFunction(&pg->fn_f32_to_bf16, mod, "alien_dist_f32_to_bf16") == CUDA_SUCCESS) &&
+              (st->cu.cuModuleGetFunction(&pg->fn_bf16_to_f32, mod, "alien_dist_bf16_to_f32") == CUDA_SUCCESS);
     if (!ok) {
         if (st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mod);
-        g_nccl_p2p.fn_f32_to_bf16 = NULL;
-        g_nccl_p2p.fn_bf16_to_f32 = NULL;
+        pg->fn_f32_to_bf16 = NULL;
+        pg->fn_bf16_to_f32 = NULL;
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "failed to resolve BF16 wire cast PTX entrypoints");
         return false;
     }
-    g_nccl_p2p.bf16_cast_mod = mod;
+    pg->bf16_cast_mod = mod;
     return true;
 }
 
@@ -3038,21 +3100,20 @@ static int g_nccl_comm_stream_active = 0;
  * On timeout: if abort_on_timeout, aborts pg's NCCL communicator first so in-flight NCCL
  * kernels exit, then polls up to 5000 ms for the stream to finish (poisoning st only if the
  * stream still fails to drain after abort). Returns true iff the stream is idle. */
-static bool rt_nccl_comm_drain_bounded(RtState *st, RtDistGroup *pg, int64_t timeout_ms,
-                                       bool abort_on_timeout,
-                                       char *errcode, char *errbuf, size_t errsz) {
-    if (!pg || !pg->nccl_comm_stream) return true;
+static bool rt_nccl_comm_drain_bounded_ex(RtState *st, RtDistGroup *pg, int64_t timeout_ms,
+                                          bool abort_on_timeout, bool *out_idle,
+                                          char *errcode, char *errbuf, size_t errsz) {
+    if (out_idle) *out_idle = false;
+    if (!pg || !pg->nccl_comm_stream) {
+        if (out_idle) *out_idle = true;
+        return true;
+    }
     if (!st || !st->is_cuda || !st->cu.loaded || st->poisoned || st->cu.is_capturing) return false;
     rt_nccl_p2p_resolve(st);
     if (!g_nccl_p2p.cuStreamQuery) {
-        if (st->cu.cuStreamSynchronize && st->cu.cuStreamSynchronize(pg->nccl_comm_stream) != CUDA_SUCCESS) {
-            st->poisoned = true;
-            if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "nccl_comm_stream sync failed");
-            return false;
-        }
-        pg->nccl_compute_waited = false;
-        return true;
+        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bounded nccl_comm_stream drain requires cuStreamQuery");
+        return false;
     }
     int64_t tmo = rt_nccl_timeout_override(timeout_ms);
     if (tmo <= 0) tmo = timeout_ms;
@@ -3061,6 +3122,8 @@ static bool rt_nccl_comm_drain_bounded(RtState *st, RtDistGroup *pg, int64_t tim
         CUresult q = g_nccl_p2p.cuStreamQuery(pg->nccl_comm_stream);
         if (q == CUDA_SUCCESS) {
             pg->nccl_compute_waited = false;
+            pg->nccl_waited_mask = 0u;
+            if (out_idle) *out_idle = true;
             return true;
         }
         if (q != RT_CUDA_ERROR_NOT_READY) {
@@ -3077,6 +3140,8 @@ static bool rt_nccl_comm_drain_bounded(RtState *st, RtDistGroup *pg, int64_t tim
                     CUresult aq = g_nccl_p2p.cuStreamQuery(pg->nccl_comm_stream);
                     if (aq == CUDA_SUCCESS) {
                         pg->nccl_compute_waited = false;
+                        pg->nccl_waited_mask = 0u;
+                        if (out_idle) *out_idle = true;
                         break;
                     }
                     if (aq != RT_CUDA_ERROR_NOT_READY || dist_now_ms() - ab_start >= 5000) {
@@ -3101,6 +3166,12 @@ static bool rt_nccl_comm_drain_bounded(RtState *st, RtDistGroup *pg, int64_t tim
     }
 }
 
+static bool rt_nccl_comm_drain_bounded(RtState *st, RtDistGroup *pg, int64_t timeout_ms,
+                                       bool abort_on_timeout,
+                                       char *errcode, char *errbuf, size_t errsz) {
+    return rt_nccl_comm_drain_bounded_ex(st, pg, timeout_ms, abort_on_timeout, NULL, errcode, errbuf, errsz);
+}
+
 /* Aborts pg after a partial async failure and drains pg->nccl_comm_stream boundedly so
  * half-launched NCCL kernels exit before callers reuse or free send/recv buffers. */
 static void rt_nccl_comm_abort_drain(RtState *st, RtDistGroup *pg) {
@@ -3111,9 +3182,101 @@ static void rt_nccl_comm_abort_drain(RtState *st, RtDistGroup *pg) {
     }
 }
 
+/* Returns true if `stream` can be recorded into slot's waited-stream table (already present or < 16). */
+static inline bool rt_nccl_slot_can_track_stream(const RtDistGroup *pg, int slot, CUstream stream,
+                                                 char *errcode, char *errbuf, size_t errsz) {
+    uint8_t bit = (uint8_t)(1u << slot);
+    if ((pg->nccl_waited_mask & bit) == 0u) return true;
+    for (uint8_t i = 0; i < pg->nccl_waited_nstreams[slot]; ++i) {
+        if (pg->nccl_waited_streams[slot][i] == stream) return true;
+    }
+    if (pg->nccl_waited_nstreams[slot] >= 16u) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "too many distinct streams waiting on comm slot %d (max 16)", slot);
+        return false;
+    }
+    return true;
+}
+
+/* Records that compute stream `stream` now depends on comm_done event `slot` (exact per-stream tracking). */
+static inline bool rt_nccl_mark_slot_waited(RtDistGroup *pg, int slot, CUstream stream,
+                                            char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_nccl_slot_can_track_stream(pg, slot, stream, errcode, errbuf, errsz)) return false;
+    uint8_t bit = (uint8_t)(1u << slot);
+    if ((pg->nccl_waited_mask & bit) == 0u) {
+        pg->nccl_waited_streams[slot][0] = stream;
+        pg->nccl_waited_nstreams[slot] = 1u;
+        pg->nccl_waited_mask |= bit;
+        pg->nccl_compute_waited = true;
+        return true;
+    }
+    for (uint8_t i = 0; i < pg->nccl_waited_nstreams[slot]; ++i) {
+        if (pg->nccl_waited_streams[slot][i] == stream) return true;
+    }
+    pg->nccl_waited_streams[slot][pg->nccl_waited_nstreams[slot]++] = stream;
+    return true;
+}
+
+/* Returns true iff `stream` explicitly waited on comm_done event `slot`. */
+static inline bool rt_nccl_slot_waited_by_stream(const RtDistGroup *pg, int slot, CUstream stream) {
+    if ((pg->nccl_waited_mask & (uint8_t)(1u << slot)) == 0u) return false;
+    for (uint8_t i = 0; i < pg->nccl_waited_nstreams[slot]; ++i) {
+        if (pg->nccl_waited_streams[slot][i] == stream) return true;
+    }
+    return false;
+}
+
+/* Bounded wait for one recorded comm_done event slot (does not wait on later unwaited ops). */
+static bool rt_nccl_comm_wait_event_bounded(RtState *st, RtDistGroup *pg, int ev_slot, int64_t timeout_ms,
+                                            bool abort_on_timeout,
+                                            char *errcode, char *errbuf, size_t errsz) {
+    if (!pg || ev_slot < 0 || ev_slot >= RT_NCCL_COMM_EV_SLOTS || !pg->nccl_ev_done[ev_slot]) return true;
+    if (!g_nccl_p2p.cuEventQuery) {
+        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bounded event wait requires cuEventQuery");
+        return false;
+    }
+    int64_t tmo = rt_nccl_timeout_override(timeout_ms);
+    if (tmo <= 0) tmo = timeout_ms;
+    int64_t started = dist_now_ms();
+    for (uint64_t it = 0;; ++it) {
+        CUresult q = g_nccl_p2p.cuEventQuery(pg->nccl_ev_done[ev_slot]);
+        if (q == CUDA_SUCCESS) return true;
+        if (q != (CUresult)RT_CUDA_ERROR_NOT_READY) {
+            st->poisoned = true;
+            if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "nccl_comm event[%d] fault (%d)", ev_slot, (int)q);
+            return false;
+        }
+        if (dist_now_ms() - started >= tmo) {
+            if (abort_on_timeout) {
+                rt_nccl_abort_comm(pg);
+                int64_t ab_start = dist_now_ms();
+                for (;;) {
+                    CUresult aq = g_nccl_p2p.cuEventQuery(pg->nccl_ev_done[ev_slot]);
+                    if (aq == CUDA_SUCCESS) break;
+                    if (aq != (CUresult)RT_CUDA_ERROR_NOT_READY || dist_now_ms() - ab_start >= 5000) {
+                        st->poisoned = true;
+                        break;
+                    }
+                    struct timespec sl = { 0, 100000L };
+                    nanosleep(&sl, NULL);
+                }
+            }
+            if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "nccl_comm event[%d] timed out after %" PRId64 " ms", ev_slot, tmo);
+            return false;
+        }
+        if (it > 1024) {
+            struct timespec sl = { 0, 50000L };
+            nanosleep(&sl, NULL);
+        }
+    }
+}
+
 /* Bounded drain of active per-PG nccl_comm_stream(s) honoring pg->timeout_ms.
- * When only_waited is true (used by rt_cuda_sync), only drains groups whose comm stream
- * st->cu.stream actually depends on, so unrelated downloads never block on or abort collectives. */
+ * When only_waited is true (used by rt_cuda_sync), waits only on the specific comm_done event slot(s)
+ * that st->cu.stream actually waited on (never blocking on later unwaited collectives on comm_stream). */
 static bool rt_dist_sync_comm_streams(RtState *st, bool abort_on_timeout, bool only_waited,
                                       char *errcode, char *errbuf, size_t errsz) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing || g_nccl_comm_stream_active <= 0) {
@@ -3124,14 +3287,31 @@ static bool rt_dist_sync_comm_streams(RtState *st, bool abort_on_timeout, bool o
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "session is poisoned");
         return false;
     }
+    rt_nccl_p2p_resolve(st);
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         RtDistGroup *pg = &g_dist_groups[i];
         /* Another in-process context's comm stream (possibly on another CUDA context) is never drained or aborted. */
         if (!pg->active || !pg->nccl_comm_stream || rt_dist_group_foreign(i)) continue;
-        if (only_waited && !pg->nccl_compute_waited) continue;
+        if (only_waited && !pg->nccl_compute_waited && pg->nccl_waited_mask == 0u) continue;
         int64_t cap = pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000;
-        if (!rt_nccl_comm_drain_bounded(st, pg, cap, abort_on_timeout, errcode, errbuf, errsz)) {
-            return false;
+        if (only_waited) {
+            if (pg->nccl_waited_mask == 0u) continue;
+            for (int s = 0; s < RT_NCCL_COMM_EV_SLOTS; ++s) {
+                /* Skip slots not waited on by st->cu.stream so unrelated streams never abort collectives. */
+                if (!rt_nccl_slot_waited_by_stream(pg, s, st->cu.stream)) continue;
+                if (!rt_nccl_comm_wait_event_bounded(st, pg, s, cap, abort_on_timeout, errcode, errbuf, errsz)) {
+                    return false;
+                }
+                pg->nccl_waited_mask &= (uint8_t)~(1u << s);
+                pg->nccl_waited_nstreams[s] = 0u;
+            }
+            if (pg->nccl_waited_mask == 0u) pg->nccl_compute_waited = false;
+        } else {
+            if (!rt_nccl_comm_drain_bounded(st, pg, cap, abort_on_timeout, errcode, errbuf, errsz)) {
+                return false;
+            }
+            pg->nccl_waited_mask = 0u;
+            memset(pg->nccl_waited_nstreams, 0, sizeof(pg->nccl_waited_nstreams));
         }
     }
     return true;
@@ -3147,6 +3327,7 @@ static bool rt_nccl_comm_order_sync_op(RtState *st, RtDistGroup *pg,
     if (s1 >= 1 && s1 <= RT_NCCL_COMM_EV_SLOTS) {
         int slot = s1 - 1;
         if (pg->nccl_ev_done[slot] && pg->nccl_ev_done_recorded[slot] && st->cu.cuStreamWaitEvent) {
+            if (!rt_nccl_slot_can_track_stream(pg, slot, st->cu.stream, errcode, errbuf, errsz)) return false;
             CUresult er = st->cu.cuStreamWaitEvent(st->cu.stream, pg->nccl_ev_done[slot], 0u);
             if (er != CUDA_SUCCESS) {
                 if (errcode) strcpy(errcode, "ERR_CUDA");
@@ -3155,7 +3336,7 @@ static bool rt_nccl_comm_order_sync_op(RtState *st, RtDistGroup *pg,
                 }
                 return false;
             }
-            pg->nccl_compute_waited = true;
+            if (!rt_nccl_mark_slot_waited(pg, slot, st->cu.stream, errcode, errbuf, errsz)) return false;
         }
     }
     return true;
@@ -3172,9 +3353,9 @@ static void rt_nccl_comm_free_group(RtState *st, RtDistGroup *pg) {
             if (!drained) st->poisoned = true;
         } else {
             int64_t cap = pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000;
-            (void)rt_nccl_comm_drain_bounded(st, pg, cap, true, NULL, NULL, 0);
-            /* If timeout triggered rt_nccl_abort_comm and the stream drained cleanly, !st->poisoned holds. */
-            drained = !st->poisoned;
+            bool idle = false;
+            (void)rt_nccl_comm_drain_bounded_ex(st, pg, cap, true, &idle, NULL, NULL, 0);
+            drained = idle && !st->poisoned;
         }
     }
     bool free_ok = can_cu && drained && !st->poisoned;
@@ -3188,6 +3369,12 @@ static void rt_nccl_comm_free_group(RtState *st, RtDistGroup *pg) {
         pg->bf16_recv_buf = 0;
         pg->bf16_recv_cap = 0;
     }
+    if (pg->bf16_cast_mod) {
+        if (free_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(pg->bf16_cast_mod);
+        pg->bf16_cast_mod = NULL;
+    }
+    pg->fn_f32_to_bf16 = NULL;
+    pg->fn_bf16_to_f32 = NULL;
     if (pg->nccl_ev_compute_ready) {
         if (free_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(pg->nccl_ev_compute_ready);
         pg->nccl_ev_compute_ready = NULL;
@@ -3206,6 +3393,7 @@ static void rt_nccl_comm_free_group(RtState *st, RtDistGroup *pg) {
     }
     pg->nccl_last_done_slot_plus1 = 0;
     pg->nccl_compute_waited = false;
+    pg->nccl_waited_mask = 0u;
 }
 
 static bool rt_nccl_comm_ensure_stream(RtState *st, RtDistGroup *pg,
@@ -3221,6 +3409,11 @@ static bool rt_nccl_comm_ensure_stream(RtState *st, RtDistGroup *pg,
         return false;
     }
     rt_nccl_p2p_resolve(st);
+    if (!g_nccl_p2p.cuStreamQuery || !g_nccl_p2p.cuEventQuery) {
+        strcpy(errcode, "ERR_NO_CUDA");
+        snprintf(errbuf, errsz, "dedicated NCCL comm stream requires cuStreamQuery and cuEventQuery");
+        return false;
+    }
     if (!pg->nccl_comm_stream) {
         CUresult sr = (CUresult)999;
         if (g_nccl_p2p.cuCtxGetStreamPriorityRange && g_nccl_p2p.cuStreamCreateWithPriority) {
@@ -3316,7 +3509,8 @@ static bool rt_nccl_comm_launch_cast(RtState *st, CUfunction fn, CUdeviceptr src
                                      uint64_t n, CUstream stream,
                                      char *errcode, char *errbuf, size_t errsz) {
     if (n == 0) return true;
-    uint64_t vec_n = (n + 3u) / 4u;
+    bool aligned16 = ((src | dst) & (CUdeviceptr)15) == 0;
+    uint64_t vec_n = aligned16 ? ((n + 3u) / 4u) : n;
     unsigned int threads = 256u;
     unsigned int blocks = (unsigned int)((vec_n + threads - 1u) / threads);
     if (blocks == 0u) blocks = 1u;
@@ -3370,14 +3564,24 @@ static bool rt_nccl_comm_wait(RtState *st, int pg_id, int ev_slot,
         snprintf(errbuf, errsz, "DIST_COMM_WAIT: event slot %d has no recorded async op", ev_slot);
         return false;
     }
+    if (!rt_nccl_slot_can_track_stream(pg, ev_slot, st->cu.stream, errcode, errbuf, errsz)) return false;
     CUresult r = st->cu.cuStreamWaitEvent(st->cu.stream, pg->nccl_ev_done[ev_slot], 0u);
     if (r != CUDA_SUCCESS) {
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "cuStreamWaitEvent on comm_done[%d] failed (%d)", ev_slot, (int)r);
         return false;
     }
-    pg->nccl_compute_waited = true;
+    if (!rt_nccl_mark_slot_waited(pg, ev_slot, st->cu.stream, errcode, errbuf, errsz)) return false;
     return true;
+}
+
+/* Returns true if two non-empty CUDA device byte ranges [a0, a0+an) and [b0, b0+bn) overlap. */
+static inline bool rt_nccl_dev_ranges_overlap(CUdeviceptr a0, size_t an, CUdeviceptr b0, size_t bn) {
+    if (an == 0 || bn == 0) return false;
+    uint64_t ua = (uint64_t)a0, ub = (uint64_t)b0;
+    uint64_t ea = (ua <= UINT64_MAX - (uint64_t)an) ? (ua + (uint64_t)an) : UINT64_MAX;
+    uint64_t eb = (ub <= UINT64_MAX - (uint64_t)bn) ? (ub + (uint64_t)bn) : UINT64_MAX;
+    return ua < eb && ub < ea;
 }
 
 static bool rt_nccl_comm_alltoall_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_h,
@@ -3415,9 +3619,14 @@ static bool rt_nccl_comm_alltoall_async(RtState *st, int pg_id, uint64_t in_h, u
         snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC numel %" PRId64 " not divisible by world %d", in->numel, W);
         return false;
     }
-    if (in->numel > 0 && in_h == out_h) {
+    if (in->numel > 0 && (in_h == out_h || rt_nccl_dev_ranges_overlap(in->dev_ptr, in->nbytes, out->dev_ptr, out->nbytes))) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC requires distinct in_h and out_h");
+        snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC requires non-overlapping in_h and out_h");
+        return false;
+    }
+    if (in->numel > 0 && !st->cu.cuMemcpyDtoDAsync_v2) {
+        strcpy(errcode, "ERR_NO_CUDA");
+        snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC requires cuMemcpyDtoDAsync_v2");
         return false;
     }
     bool do_cast = wire_bf16 && (in->dtype == DT_F32);
@@ -3432,20 +3641,23 @@ static bool rt_nccl_comm_alltoall_async(RtState *st, int pg_id, uint64_t in_h, u
         snprintf(errbuf, errsz, "unsupported NCCL dtype for DIST_ALLTOALL_ASYNC");
         return false;
     }
+    if (W > RT_NCCL_PRECONNECT_MAX_WORLD) {
+        strcpy(errcode, "ERR_UNSUPPORTED");
+        snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC requires world_size <= %d (preconnected channels)",
+                 RT_NCCL_PRECONNECT_MAX_WORLD);
+        return false;
+    }
     if (W > 1 && !g_nccl_p2p.p2p_ok) {
         strcpy(errcode, "ERR_DIST_NCCL");
         snprintf(errbuf, errsz, "NCCL P2P symbols unavailable for DIST_ALLTOALL_ASYNC");
         return false;
     }
     if (do_cast && in->numel > 0) {
-        if (!rt_nccl_comm_ensure_bf16_mod(st, errcode, errbuf, errsz)) return false;
+        if (!rt_nccl_comm_ensure_bf16_mod(st, pg, errcode, errbuf, errsz)) return false;
         if (!rt_nccl_comm_ensure_bf16_bufs(st, pg, (size_t)in->numel * 2u, errcode, errbuf, errsz)) return false;
     }
-    /* Invalidate slot only after validation succeeds, just before enqueueing on the comm stream,
-     * so an invalid call never clobbers an active in-flight op's event slot. */
-    pg->nccl_ev_done_recorded[ev_slot] = false;
-    if (pg->nccl_last_done_slot_plus1 == ev_slot + 1) pg->nccl_last_done_slot_plus1 = 0;
-    /* Compute -> Comm lightweight GPU event handoff (zero host sync). */
+    /* Compute -> Comm lightweight GPU event handoff (zero host sync).
+     * Preserve prior ev_slot bookkeeping if compute_ready handoff fails before enqueueing. */
     CUresult er = st->cu.cuEventRecord(pg->nccl_ev_compute_ready, st->cu.stream);
     if (er != CUDA_SUCCESS) {
         strcpy(errcode, "ERR_CUDA");
@@ -3458,6 +3670,15 @@ static bool rt_nccl_comm_alltoall_async(RtState *st, int pg_id, uint64_t in_h, u
         snprintf(errbuf, errsz, "cuStreamWaitEvent compute_ready failed (%d)", (int)er);
         return false;
     }
+    if ((pg->nccl_waited_mask & (uint8_t)(1u << ev_slot)) != 0u) {
+        int64_t cap = pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000;
+        if (!rt_nccl_comm_wait_event_bounded(st, pg, ev_slot, cap, true, errcode, errbuf, errsz)) return false;
+        pg->nccl_waited_mask &= (uint8_t)~(1u << ev_slot);
+        pg->nccl_waited_nstreams[ev_slot] = 0u;
+        if (pg->nccl_waited_mask == 0u) pg->nccl_compute_waited = false;
+    }
+    pg->nccl_ev_done_recorded[ev_slot] = false;
+    if (pg->nccl_last_done_slot_plus1 == ev_slot + 1) pg->nccl_last_done_slot_plus1 = 0;
     CUstream cs = pg->nccl_comm_stream;
     if (in->numel > 0) {
         CUdeviceptr sb = do_cast ? pg->bf16_send_buf : in->dev_ptr;
@@ -3467,28 +3688,16 @@ static bool rt_nccl_comm_alltoall_async(RtState *st, int pg_id, uint64_t in_h, u
         int64_t chunk = in->numel / (int64_t)W;
         size_t cbytes = (size_t)chunk * elem_sz;
         if (do_cast) {
-            if (!rt_nccl_comm_launch_cast(st, g_nccl_p2p.fn_f32_to_bf16, in->dev_ptr, sb,
+            if (!rt_nccl_comm_launch_cast(st, pg->fn_f32_to_bf16, in->dev_ptr, sb,
                                           (uint64_t)in->numel, cs, errcode, errbuf, errsz)) {
                 rt_nccl_comm_abort_drain(st, pg);
                 return false;
             }
         }
-        /* Local chunk D2D copy on comm stream (order fallback sync copy after cast). */
+        /* Local chunk async D2D copy on comm stream (strictly stream-ordered). */
         CUdeviceptr self_s = sb + (CUdeviceptr)((size_t)pg->rank * cbytes);
         CUdeviceptr self_d = rb + (CUdeviceptr)((size_t)pg->rank * cbytes);
-        CUresult cr = CUDA_SUCCESS;
-        if (st->cu.cuMemcpyDtoDAsync_v2) {
-            cr = st->cu.cuMemcpyDtoDAsync_v2(self_d, self_s, cbytes, cs);
-        } else if (st->cu.cuMemcpyDtoD_v2) {
-            int64_t cap = pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000;
-            if (!rt_nccl_comm_drain_bounded(st, pg, cap, true, errcode, errbuf, errsz)) return false;
-            cr = st->cu.cuMemcpyDtoD_v2(self_d, self_s, cbytes);
-        } else {
-            strcpy(errcode, "ERR_NO_CUDA");
-            snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC requires cuMemcpyDtoDAsync_v2");
-            rt_nccl_comm_abort_drain(st, pg);
-            return false;
-        }
+        CUresult cr = st->cu.cuMemcpyDtoDAsync_v2(self_d, self_s, cbytes, cs);
         if (cr != CUDA_SUCCESS) {
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC local copy failed (%d)", (int)cr);
@@ -3497,14 +3706,16 @@ static bool rt_nccl_comm_alltoall_async(RtState *st, int pg_id, uint64_t in_h, u
         }
         if (W > 1) {
             bool ok = (g_nccl_p2p.ncclGroupStart() == ncclSuccess);
-            for (int p = 0; ok && p < W; ++p) {
-                if (p == pg->rank) continue;
-                const void *sp = (const void *)(uintptr_t)(sb + (CUdeviceptr)((size_t)p * cbytes));
-                void *rp = (void *)(uintptr_t)(rb + (CUdeviceptr)((size_t)p * cbytes));
-                if (g_nccl_p2p.ncclSend(sp, (size_t)chunk, wire_ndt, p, pg->nccl_comm, cs) != ncclSuccess) ok = false;
-                if (ok && g_nccl_p2p.ncclRecv(rp, (size_t)chunk, wire_ndt, p, pg->nccl_comm, cs) != ncclSuccess) ok = false;
+            if (ok) {
+                for (int p = 0; ok && p < W; ++p) {
+                    if (p == pg->rank) continue;
+                    const void *sp = (const void *)(uintptr_t)(sb + (CUdeviceptr)((size_t)p * cbytes));
+                    void *rp = (void *)(uintptr_t)(rb + (CUdeviceptr)((size_t)p * cbytes));
+                    if (g_nccl_p2p.ncclSend(sp, (size_t)chunk, wire_ndt, p, pg->nccl_comm, cs) != ncclSuccess) ok = false;
+                    if (ok && g_nccl_p2p.ncclRecv(rp, (size_t)chunk, wire_ndt, p, pg->nccl_comm, cs) != ncclSuccess) ok = false;
+                }
+                if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
             }
-            if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
             if (!ok) {
                 rt_nccl_comm_abort_drain(st, pg);
                 strcpy(errcode, "ERR_DIST_NCCL");
@@ -3513,11 +3724,252 @@ static bool rt_nccl_comm_alltoall_async(RtState *st, int pg_id, uint64_t in_h, u
             }
         }
         if (do_cast) {
-            if (!rt_nccl_comm_launch_cast(st, g_nccl_p2p.fn_bf16_to_f32, rb, out->dev_ptr,
+            if (!rt_nccl_comm_launch_cast(st, pg->fn_bf16_to_f32, rb, out->dev_ptr,
                                           (uint64_t)in->numel, cs, errcode, errbuf, errsz)) {
                 rt_nccl_comm_abort_drain(st, pg);
                 return false;
             }
+        }
+    }
+    er = st->cu.cuEventRecord(pg->nccl_ev_done[ev_slot], cs);
+    if (er != CUDA_SUCCESS) {
+        rt_nccl_comm_abort_drain(st, pg);
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "cuEventRecord comm_done[%d] failed (%d)", ev_slot, (int)er);
+        return false;
+    }
+    pg->nccl_ev_done_recorded[ev_slot] = true;
+    pg->nccl_last_done_slot_plus1 = ev_slot + 1;
+    return true;
+}
+
+/* Validates and computes prefix offsets for variable-size async AllToAllv splits.
+ * Collective contract: callers must ensure pairwise cross-rank split and dtype symmetry
+ * (rank_i.send_splits[j] == rank_j.recv_splits[i]) across all ranks in pg_id. */
+static inline bool rt_nccl_comm_alltoallv_validate(RtState *st, RtDistGroup *pg,
+                                                   uint64_t in_h, uint64_t out_h, int world_size,
+                                                   const int64_t *send_splits, const int64_t *recv_splits,
+                                                   bool wire_bf16, RtSlot **out_in, RtSlot **out_out,
+                                                   int64_t *send_off, int64_t *recv_off,
+                                                   int64_t *out_send_tot, int64_t *out_recv_tot,
+                                                   ncclDataType_t *out_ndt, bool *out_do_cast, bool *out_need_p2p,
+                                                   char *errcode, char *errbuf, size_t errsz) {
+    int W = pg->world_size, r = pg->rank;
+    if (W <= 0 || W > RT_DIST_MAX_WORLD || r < 0 || r >= W || world_size != W || !send_splits || !recv_splits) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC invalid world_size=%d (pg world=%d) or NULL splits",
+                 world_size, W);
+        return false;
+    }
+    RtSlot *in = rt_lookup_handle(st, in_h);
+    RtSlot *out = rt_lookup_handle(st, out_h);
+    if (!in || !out) {
+        strcpy(errcode, "ERR_STALE_HANDLE");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC stale handle");
+        return false;
+    }
+    if (!in->is_cuda || !out->is_cuda || in->is_mmap || out->is_mmap || in->is_kv_pool || out->is_kv_pool) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC requires standard CUDA tensors");
+        return false;
+    }
+    if (in->dtype != out->dtype) {
+        strcpy(errcode, "ERR_DTYPE");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC input/output dtype mismatch");
+        return false;
+    }
+    int64_t send_tot = 0, recv_tot = 0;
+    bool need_p2p = false;
+    for (int i = 0; i < W; ++i) {
+        if (send_splits[i] < 0 || recv_splits[i] < 0) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC negative split at rank %d", i);
+            return false;
+        }
+        send_off[i] = send_tot;
+        recv_off[i] = recv_tot;
+        if (__builtin_add_overflow(send_tot, send_splits[i], &send_tot) ||
+            __builtin_add_overflow(recv_tot, recv_splits[i], &recv_tot)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC split sum overflow");
+            return false;
+        }
+        if (i != r && (send_splits[i] > 0 || recv_splits[i] > 0)) need_p2p = true;
+    }
+    if (send_tot != in->numel || recv_tot != out->numel) {
+        strcpy(errcode, "ERR_SHAPE");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC split totals (%" PRId64 ", %" PRId64 ") != numels (%" PRId64 ", %" PRId64 ")",
+                 send_tot, recv_tot, in->numel, out->numel);
+        return false;
+    }
+    if (send_splits[r] != recv_splits[r]) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC self send_split (%" PRId64 ") != self recv_split (%" PRId64 ")",
+                 send_splits[r], recv_splits[r]);
+        return false;
+    }
+    if ((send_tot > 0 || recv_tot > 0) &&
+        (in_h == out_h || rt_nccl_dev_ranges_overlap(in->dev_ptr, in->nbytes, out->dev_ptr, out->nbytes))) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC requires non-overlapping in_h and out_h");
+        return false;
+    }
+    if (send_splits[r] > 0 && !st->cu.cuMemcpyDtoDAsync_v2) {
+        strcpy(errcode, "ERR_NO_CUDA");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC requires cuMemcpyDtoDAsync_v2");
+        return false;
+    }
+    bool do_cast = wire_bf16 && (in->dtype == DT_F32);
+    if (wire_bf16 && in->dtype != DT_F32 && in->dtype != DT_BF16) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC bf16 wire precision requires f32 or bf16 tensors");
+        return false;
+    }
+    ncclDataType_t ndt = ncclFloat32;
+    if (!do_cast && !rt_dtype_to_nccl(in->dtype, &ndt)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "unsupported NCCL dtype for DIST_ALLTOALLV_ASYNC");
+        return false;
+    }
+    if (need_p2p && W > RT_NCCL_PRECONNECT_MAX_WORLD) {
+        strcpy(errcode, "ERR_UNSUPPORTED");
+        snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC remote P2P requires world_size <= %d (preconnected channels)",
+                 RT_NCCL_PRECONNECT_MAX_WORLD);
+        return false;
+    }
+    if (need_p2p && !g_nccl_p2p.p2p_ok) {
+        strcpy(errcode, "ERR_DIST_NCCL");
+        snprintf(errbuf, errsz, "NCCL P2P symbols unavailable for DIST_ALLTOALLV_ASYNC");
+        return false;
+    }
+    int64_t max_tot = (send_tot > recv_tot) ? send_tot : recv_tot;
+    if (do_cast && max_tot > 0) {
+        if ((uint64_t)max_tot > (SIZE_MAX / 2u)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC bf16 staging byte size overflow");
+            return false;
+        }
+        if (!rt_nccl_comm_ensure_bf16_mod(st, pg, errcode, errbuf, errsz)) return false;
+        if (!rt_nccl_comm_ensure_bf16_bufs(st, pg, (size_t)max_tot * 2u, errcode, errbuf, errsz)) return false;
+    }
+    *out_in = in;
+    *out_out = out;
+    *out_send_tot = send_tot;
+    *out_recv_tot = recv_tot;
+    *out_ndt = ndt;
+    *out_do_cast = do_cast;
+    *out_need_p2p = need_p2p;
+    return true;
+}
+
+/* Generic variable-size NCCL AllToAllv on the dedicated async comm stream:
+ *   - Enforces CUDA Graph capture safety (dist_reject_capture).
+ *   - Uses compute->comm event handoff (nccl_ev_compute_ready) and records nccl_ev_done[ev_slot].
+ *   - Performs stream-ordered local self-slice D2D copy and grouped ncclSend/ncclRecv for remote peers.
+ *   - Collective contract: callers must ensure pairwise split/dtype symmetry across all ranks. */
+static inline bool rt_nccl_comm_alltoallv_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_h,
+                                                int world_size, const int64_t *send_splits, const int64_t *recv_splits,
+                                                bool wire_bf16, int ev_slot,
+                                                char *errcode, char *errbuf, size_t errsz) {
+    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
+    if (ev_slot < 0 || ev_slot >= RT_NCCL_COMM_EV_SLOTS) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "ev_slot %d out of range [0, %d)", ev_slot, RT_NCCL_COMM_EV_SLOTS);
+        return false;
+    }
+    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
+    if (!pg) return false;
+    if (!rt_nccl_comm_ensure_stream(st, pg, errcode, errbuf, errsz)) return false;
+
+    RtSlot *in = NULL, *out = NULL;
+    int64_t send_off[RT_DIST_MAX_WORLD], recv_off[RT_DIST_MAX_WORLD];
+    int64_t send_tot = 0, recv_tot = 0;
+    ncclDataType_t ndt = ncclFloat32;
+    bool do_cast = false, need_p2p = false;
+    if (!rt_nccl_comm_alltoallv_validate(st, pg, in_h, out_h, world_size, send_splits, recv_splits, wire_bf16,
+                                         &in, &out, send_off, recv_off, &send_tot, &recv_tot, &ndt, &do_cast,
+                                         &need_p2p, errcode, errbuf, errsz)) {
+        return false;
+    }
+
+    CUresult er = st->cu.cuEventRecord(pg->nccl_ev_compute_ready, st->cu.stream);
+    if (er != CUDA_SUCCESS) {
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "cuEventRecord compute_ready failed (%d)", (int)er);
+        return false;
+    }
+    er = st->cu.cuStreamWaitEvent(pg->nccl_comm_stream, pg->nccl_ev_compute_ready, 0u);
+    if (er != CUDA_SUCCESS) {
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "cuStreamWaitEvent compute_ready failed (%d)", (int)er);
+        return false;
+    }
+    if ((pg->nccl_waited_mask & (uint8_t)(1u << ev_slot)) != 0u) {
+        int64_t cap = pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000;
+        if (!rt_nccl_comm_wait_event_bounded(st, pg, ev_slot, cap, true, errcode, errbuf, errsz)) return false;
+        pg->nccl_waited_mask &= (uint8_t)~(1u << ev_slot);
+        pg->nccl_waited_nstreams[ev_slot] = 0u;
+        if (pg->nccl_waited_mask == 0u) pg->nccl_compute_waited = false;
+    }
+    pg->nccl_ev_done_recorded[ev_slot] = false;
+    if (pg->nccl_last_done_slot_plus1 == ev_slot + 1) pg->nccl_last_done_slot_plus1 = 0;
+    CUstream cs = pg->nccl_comm_stream;
+    int W = pg->world_size, r = pg->rank;
+    if (send_tot > 0 || recv_tot > 0) {
+        CUdeviceptr sb = do_cast ? pg->bf16_send_buf : in->dev_ptr;
+        CUdeviceptr rb = do_cast ? pg->bf16_recv_buf : out->dev_ptr;
+        ncclDataType_t wire_ndt = do_cast ? ncclBfloat16 : ndt;
+        size_t elem_sz = do_cast ? 2u : rt_dtype_size(in->dtype);
+        if (do_cast && send_tot > 0 &&
+            !rt_nccl_comm_launch_cast(st, pg->fn_f32_to_bf16, in->dev_ptr, sb, (uint64_t)send_tot, cs,
+                                      errcode, errbuf, errsz)) {
+            rt_nccl_comm_abort_drain(st, pg);
+            return false;
+        }
+        if (send_splits[r] > 0) {
+            size_t self_bytes = (size_t)send_splits[r] * elem_sz;
+            CUdeviceptr self_s = sb + (CUdeviceptr)((size_t)send_off[r] * elem_sz);
+            CUdeviceptr self_d = rb + (CUdeviceptr)((size_t)recv_off[r] * elem_sz);
+            CUresult cr = st->cu.cuMemcpyDtoDAsync_v2(self_d, self_s, self_bytes, cs);
+            if (cr != CUDA_SUCCESS) {
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC local copy failed (%d)", (int)cr);
+                rt_nccl_comm_abort_drain(st, pg);
+                return false;
+            }
+        }
+        if (need_p2p) {
+            bool ok = (g_nccl_p2p.ncclGroupStart() == ncclSuccess);
+            if (ok) {
+                for (int p = 0; ok && p < W; ++p) {
+                    if (p == r) continue;
+                    if (send_splits[p] > 0) {
+                        const void *sp = (const void *)(uintptr_t)(sb + (CUdeviceptr)((size_t)send_off[p] * elem_sz));
+                        if (g_nccl_p2p.ncclSend(sp, (size_t)send_splits[p], wire_ndt, p, pg->nccl_comm, cs) != ncclSuccess) {
+                            ok = false;
+                        }
+                    }
+                    if (ok && recv_splits[p] > 0) {
+                        void *rp = (void *)(uintptr_t)(rb + (CUdeviceptr)((size_t)recv_off[p] * elem_sz));
+                        if (g_nccl_p2p.ncclRecv(rp, (size_t)recv_splits[p], wire_ndt, p, pg->nccl_comm, cs) != ncclSuccess) {
+                            ok = false;
+                        }
+                    }
+                }
+                if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
+            }
+            if (!ok) {
+                rt_nccl_comm_abort_drain(st, pg);
+                strcpy(errcode, "ERR_DIST_NCCL");
+                snprintf(errbuf, errsz, "DIST_ALLTOALLV_ASYNC NCCL grouped send/recv failed");
+                return false;
+            }
+        }
+        if (do_cast && recv_tot > 0 &&
+            !rt_nccl_comm_launch_cast(st, pg->fn_bf16_to_f32, rb, out->dev_ptr, (uint64_t)recv_tot, cs,
+                                      errcode, errbuf, errsz)) {
+            rt_nccl_comm_abort_drain(st, pg);
+            return false;
         }
     }
     er = st->cu.cuEventRecord(pg->nccl_ev_done[ev_slot], cs);
@@ -3583,13 +4035,11 @@ static bool rt_nccl_comm_allreduce_async(RtState *st, int pg_id, const char *op_
         return false;
     }
     if (do_cast && in->numel > 0) {
-        if (!rt_nccl_comm_ensure_bf16_mod(st, errcode, errbuf, errsz)) return false;
+        if (!rt_nccl_comm_ensure_bf16_mod(st, pg, errcode, errbuf, errsz)) return false;
         if (!rt_nccl_comm_ensure_bf16_bufs(st, pg, (size_t)in->numel * 2u, errcode, errbuf, errsz)) return false;
     }
     /* Invalidate slot only after validation succeeds, just before enqueueing on the comm stream,
      * so an invalid call never clobbers an active in-flight op's event slot. */
-    pg->nccl_ev_done_recorded[ev_slot] = false;
-    if (pg->nccl_last_done_slot_plus1 == ev_slot + 1) pg->nccl_last_done_slot_plus1 = 0;
     CUresult er = st->cu.cuEventRecord(pg->nccl_ev_compute_ready, st->cu.stream);
     if (er != CUDA_SUCCESS) {
         strcpy(errcode, "ERR_CUDA");
@@ -3602,13 +4052,22 @@ static bool rt_nccl_comm_allreduce_async(RtState *st, int pg_id, const char *op_
         snprintf(errbuf, errsz, "cuStreamWaitEvent compute_ready failed (%d)", (int)er);
         return false;
     }
+    if ((pg->nccl_waited_mask & (uint8_t)(1u << ev_slot)) != 0u) {
+        int64_t cap = pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000;
+        if (!rt_nccl_comm_wait_event_bounded(st, pg, ev_slot, cap, true, errcode, errbuf, errsz)) return false;
+        pg->nccl_waited_mask &= (uint8_t)~(1u << ev_slot);
+        pg->nccl_waited_nstreams[ev_slot] = 0u;
+        if (pg->nccl_waited_mask == 0u) pg->nccl_compute_waited = false;
+    }
+    pg->nccl_ev_done_recorded[ev_slot] = false;
+    if (pg->nccl_last_done_slot_plus1 == ev_slot + 1) pg->nccl_last_done_slot_plus1 = 0;
     CUstream cs = pg->nccl_comm_stream;
     if (in->numel > 0) {
         CUdeviceptr sb = do_cast ? pg->bf16_send_buf : in->dev_ptr;
         CUdeviceptr rb = do_cast ? pg->bf16_recv_buf : out->dev_ptr;
         ncclDataType_t wire_ndt = do_cast ? ncclBfloat16 : ndt;
         if (do_cast) {
-            if (!rt_nccl_comm_launch_cast(st, g_nccl_p2p.fn_f32_to_bf16, in->dev_ptr, sb,
+            if (!rt_nccl_comm_launch_cast(st, pg->fn_f32_to_bf16, in->dev_ptr, sb,
                                           (uint64_t)in->numel, cs, errcode, errbuf, errsz)) {
                 rt_nccl_comm_abort_drain(st, pg);
                 return false;
@@ -3648,7 +4107,7 @@ static bool rt_nccl_comm_allreduce_async(RtState *st, int pg_id, const char *op_
             }
         }
         if (do_cast) {
-            if (!rt_nccl_comm_launch_cast(st, g_nccl_p2p.fn_bf16_to_f32, rb, out->dev_ptr,
+            if (!rt_nccl_comm_launch_cast(st, pg->fn_bf16_to_f32, rb, out->dev_ptr,
                                           (uint64_t)in->numel, cs, errcode, errbuf, errsz)) {
                 rt_nccl_comm_abort_drain(st, pg);
                 return false;
@@ -3827,7 +4286,7 @@ static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, 
         RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
         if (!pg) return -1;
         if (!rt_nccl_comm_ensure_stream(st, pg, errcode, errbuf, errsz)) return -1;
-        if (!rt_nccl_comm_ensure_bf16_mod(st, errcode, errbuf, errsz)) return -1;
+        if (!rt_nccl_comm_ensure_bf16_mod(st, pg, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "ready=1");
         return 1;
     }

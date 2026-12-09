@@ -2274,6 +2274,9 @@ function xanReservedOpP(sym_2) {
                 ? true
                 : (() => {
                   switch (sym_2) {
+                    case sym("u8-vec-copy-str-2d"):
+                    case sym("u8-vec-blit-2d"):
+                    case sym("bytes-find-html-special"):
                     case sym("bytes-u16-at"):
                     case sym("bytes-u56-at"):
                     case sym("bytes-u16be-at"):
@@ -2296,9 +2299,25 @@ function xanReservedOpP(sym_2) {
                     case sym("vec-make"):
                     case sym("f64->bits"):
                     case sym("bits->f64"):
+                    case sym("f64-fma"):
+                    case sym("f32-fma"):
+                    case sym("f16-bits->f32"):
+                    case sym("f32->f16-bits"):
                     case sym("i64-popcnt"):
                     case sym("i64-ctz"):
                     case sym("i64-clz"):
+                    case sym("crc32-ieee-str"):
+                    case sym("crc32-ieee-u8-vec"):
+                    case sym("adler32-update"):
+                    case sym("adler32-combine"):
+                    case sym("u8-vec-u16-at"):
+                    case sym("u8-vec-u32-at"):
+                    case sym("u8-vec-u56-at"):
+                    case sym("u8-vec-set-u16"):
+                    case sym("u8-vec-set-u32"):
+                    case sym("u8-vec-set-u56"):
+                    case sym("u8-vec-copy"):
+                    case sym("u8-vec-fill"):
                     {
                       return true;
                     }

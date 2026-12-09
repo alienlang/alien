@@ -2452,7 +2452,7 @@ xae_t18b_chk_pat_opaque(Pat, Sty, ArmIdx, Smap, Tpset, Ctx) ->
                                             ("Type error" ++ case (Fnm =:= nil orelse Fnm =:= []) of
                                                 true -> "";
                                                 false -> (" in " ++ Fnm)
-                                            end ++ ": match arm " ++ al_str(ArmIdx) ++ " (" ++ xae_format_sexp(Pat) ++ ") can never match struct: dyn:" ++ PureTn)
+                                            end ++ ": match arm " ++ al_str(ArmIdx) ++ " (" ++ xae_format_sexp(Pat) ++ ") can never match struct: dyn:" ++ xae_t18b_dyn_nom(PureTn))
                                         );
                                         false -> xae_t18b_chk_pat_opaque(Sub, Sty, ArmIdx, Smap, Tpset, Ctx)
                                     end
@@ -2464,7 +2464,7 @@ xae_t18b_chk_pat_opaque(Pat, Sty, ArmIdx, Smap, Tpset, Ctx) ->
                                                 ("Type error" ++ case (Fnm =:= nil orelse Fnm =:= []) of
                                                     true -> "";
                                                     false -> (" in " ++ Fnm)
-                                                end ++ ": match arm " ++ al_str(ArmIdx) ++ " (" ++ xae_format_sexp(Pat) ++ ") can never match struct: dyn:" ++ PureTn)
+                                                end ++ ": match arm " ++ al_str(ArmIdx) ++ " (" ++ xae_format_sexp(Pat) ++ ") can never match struct: dyn:" ++ xae_t18b_dyn_nom(PureTn))
                                             );
                                         false -> xae_t18b_chk_rec_subpats(al_cdr(Pat), Sty, ArmIdx, Smap, Tpset, Ctx)
                                     end;

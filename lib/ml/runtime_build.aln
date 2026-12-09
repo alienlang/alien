@@ -188,6 +188,61 @@
           (cons 'no-cc "rt-build-daemon: no C11 compiler found")
           (cons 'ok ccs)))))
 
+  ;; Removes stale sibling temp regular files (<base>.tmp.*) older than 1 hour relative to ref-mtime, cleaning up
+  ;; leftovers from SIGKILLed builds without disturbing concurrent in-flight compilers.
+  (def- sweep-stale-tmps-loop ((dir str) (entries (list str)) (p1 str) (p2 str) (ref-mtime i64)) -> bool (!fs !fs-ro)
+    (if (null entries)
+      t
+      (let ((e (car entries)))
+        (if (or (s/starts-with e p1) (s/starts-with e p2))
+          (let* ((full (sh/path-join dir e))
+                 (st (sys-lstat full)))
+            (if (and (not (null st))
+                     (fx= (fxand (nth 2 st) 61440) 32768)
+                     (fx> (fx- ref-mtime (nth 1 st)) 3600))
+              (progn (sys-unlink full) (sweep-stale-tmps-loop dir (cdr entries) p1 p2 ref-mtime))
+              (sweep-stale-tmps-loop dir (cdr entries) p1 p2 ref-mtime)))
+          (sweep-stale-tmps-loop dir (cdr entries) p1 p2 ref-mtime)))))
+
+  ;; Sweeps stale sibling temp files in out-path's directory using the newly published binary's mtime as reference.
+  (def- sweep-stale-tmps ((out-path str) (sidecar-path str)) -> bool (!fs !fs-ro)
+    (let ((st (sys-stat out-path)))
+      (if (null st)
+        nil
+        (let* ((dir (sh/dirname out-path))
+               (p1 (cat (sh/basename out-path) ".tmp."))
+               (p2 (cat (sh/basename sidecar-path) ".tmp.")))
+          (sweep-stale-tmps-loop dir (sys-readdir dir) p1 p2 (nth 1 st))))))
+
+  ;; Writes content to path via a unique sibling temp file and atomic rename (safe under parallel callers).
+  (def- write-sidecar-atomic ((path str) (content str)) -> bool !fs
+    (let* ((tmp (cat path ".tmp." (s/bytes-to-hex (sys-random-bytes 8))))
+           (_w (write-file tmp content)))
+      (if (sys-rename tmp path)
+        t
+        (progn (sys-unlink tmp) nil))))
+
+  ;; Atomically compiles and publishes out-path + sidecar-path via unique sibling temp paths so parallel
+  ;; rt-build-daemon callers never observe a truncated binary or race on ETXTBSY.
+  (def- build-and-publish ((ccs (list str)) (src-path str) (out-path str) (sidecar-path str)
+                            (src-hash str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
+           (tmp-out (cat out-path ".tmp." tok))
+           (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
+           (res (try-compile-daemon ccs src-path tmp-out asan-p "no compiler succeeded"))
+           (_uo (sys-unlink tmp-obj)))
+      (cond
+        ((not (eq (car res) 'ok))
+         (let ((_ub (sys-unlink tmp-out)))
+           res))
+        ((sys-rename tmp-out out-path)
+         (let* ((_wr (write-sidecar-atomic sidecar-path (cat src-hash "\n")))
+                (_sw (sweep-stale-tmps out-path sidecar-path)))
+           (cons 'ok out-path)))
+        (t
+         (let ((_ub (sys-unlink tmp-out)))
+           (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))))))
+
   ;; Compiles ext/ml/alien_ml_rt.c, reusing a binary with a matching content-hash sidecar. Returns `(ok . path)`,
   ;; `(no-cc . msg)` without a C11 compiler, `(no-sanitizer . reason)` for an ASan build on a host whose compilers cannot
   ;; build sanitized programs (both a [SKIP] for callers), or `(err . msg)` when the sources fail to compile.
@@ -214,9 +269,5 @@
             (let ((sel (select-compilers asan-p)))
               (if (not (eq (car sel) 'ok))
                 sel
-                (let* ((_mk (if is-repo (sh/mkdir-p bdir) nil))
-                       (res (try-compile-daemon (cdr sel) src-path out-path asan-p "no compiler succeeded")))
-                  (if (eq (car res) 'ok)
-                    (let ((_wr (write-file sidecar-path (cat src-hash "\n"))))
-                      res)
-                    res))))))))))
+                (let ((_mk (if is-repo (sh/mkdir-p bdir) nil)))
+                  (build-and-publish (cdr sel) src-path out-path sidecar-path src-hash asan-p))))))))))

@@ -985,9 +985,10 @@ static const char RT_CUDA_RECSYS_PTX[] =
     "L_END: ret;\n"
     "}\n"
     /* 13. Fast Vectorized Stream-Ordered 64-bit Fill (64-bit grid-stride, v2.u64 = 16B stores).
-     * The host caps gridDim.x via rt_cuda_grid_1d_capped (<= 131072 <= INT32_MAX), so a grid
-     * smaller than ceil(n / 2 / ntid) still writes every element; the remaining-count exit and
-     * thread-0 tail guard never wrap for any 64-bit n. */
+     * Guards st.global.v2.u64 with a runtime 16B alignment check on p_dst (falling back to
+     * %rd9 = 0 for 8B-aligned pointers) and finishes any remaining or unaligned elements in a
+     * wrap-free grid-stride scalar u64 tail loop. The host caps gridDim.x via
+     * rt_cuda_grid_1d_capped (<= 131072 <= INT32_MAX), so a capped grid writes all 64-bit n. */
     ".visible .entry alien_fill_u64(\n"
     "  .param .u64 p_dst, .param .u64 p_val, .param .u64 p_n\n"
     ") {\n"
@@ -996,7 +997,8 @@ static const char RT_CUDA_RECSYS_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mul.lo.u64 %rd7, %rd3, %rd4; add.u64 %rd7, %rd7, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.u64 %rd9, %rd2, 1; mov.u64 %rd10, %rd7;\n"
+    "  shr.u64 %rd9, %rd2, 1; and.b64 %rd11, %rd0, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7;\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
     "L_V:\n"
     "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
@@ -1004,9 +1006,12 @@ static const char RT_CUDA_RECSYS_PTX[] =
     "  sub.u64 %rd11, %rd9, %rd10; setp.le.u64 %p0, %rd11, %rd8; @%p0 bra L_T;\n"
     "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
     "L_T:\n"
-    "  setp.ne.u64 %p1, %rd7, 0; @%p1 bra L_END;\n"
-    "  shl.b64 %rd11, %rd9, 1; setp.ge.u64 %p1, %rd11, %rd2; @%p1 bra L_END;\n"
-    "  shl.b64 %rd11, %rd11, 3; add.u64 %rd12, %rd0, %rd11; st.global.u64 [%rd12], %rd1;\n"
+    "  shl.b64 %rd11, %rd9, 1; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_T_L:\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 3; add.u64 %rd12, %rd0, %rd11; st.global.u64 [%rd12], %rd1;\n"
+    "  sub.u64 %rd11, %rd2, %rd10; setp.le.u64 %p1, %rd11, %rd8; @%p1 bra L_END;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_T_L;\n"
     "L_END: ret;\n"
     "}\n";
 

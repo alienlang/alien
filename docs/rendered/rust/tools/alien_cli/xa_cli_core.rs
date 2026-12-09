@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 50 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1775,6 +1775,8 @@ pub fn xac_print_help() -> i64 {
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools");
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)");
     print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports");
+    print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries");
+    xac_print_help_wasm();
     print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols");
     print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header");
     print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)");
@@ -1790,6 +1792,7 @@ pub fn xac_print_help() -> i64 {
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared");
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared");
     print("  --check-contracts         Enable runtime requires/ensures contract checks");
+    print("  --verify-ir               Verify user AIR and post-RA MIR for native ELF, object, and XAO builds");
     print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration");
     print("                            (preserves runtime type/memory safety guards and capability checks)");
     print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any");
@@ -1836,6 +1839,33 @@ pub fn xac_print_help() -> i64 {
     print("  --workers <N>             Parallel compile workers for --xao-cache");
     print("  --compiler, --native-compiler <path>");
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)");
+    xac_print_help_run();
+    print("  --help, -h                Show this help message");
+    0
+}
+
+/// Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
+// !caps: !io
+pub fn xac_print_help_wasm() -> i64 {
+    print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)");
+    print("                            a host exception thrown out of an extern-c import needs alien_wasm_reset()");
+    print("                            from top level before the instance is reused");
+    print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)");
+    print("  --wasm-no-tail-call       wasm32: emit call + return instead of return_call / return_call_indirect");
+    print("                            (self tail loops stay in constant stack; other tail-call chains use the host stack)");
+    print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery");
+    print("  --wasm-strip              wasm32: omit the custom name section");
+    print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))");
+    print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)");
+    print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5");
+    print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip");
+    print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)");
+    0
+}
+
+/// Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
+// !caps: !io
+pub fn xac_print_help_run() -> i64 {
     print("");
     print("Execution (--run / --call / --jit-aln):");
     print("  --run, --call <fn>        Exported function to invoke on compiled binary or JIT");
@@ -1847,7 +1877,6 @@ pub fn xac_print_help() -> i64 {
     print("  --bench <N>               Run benchmark loop N iterations");
     print("  --gc-stats                Print GC statistics");
     print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)");
-    print("  --help, -h                Show this help message");
     0
 }
 
@@ -1913,6 +1942,15 @@ pub fn xac_take_gc_size(flag: String, rest: XacStrList, opts: XacOpts) -> XacRes
         } else {
             xac_parse_args_loop(tail(rest), map_put(opts, "gc-size", raw))
         }
+    }
+}
+
+/// Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
+pub fn xac_set_fp_contract(val: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if ((val == "fast") || (val == "off")) {
+        xac_parse_args_loop(rest, map_put(opts, "fp-contract", val))
+    } else {
+        cons(None, concat("invalid --fp-contract value: ", val, " (expected fast or off)"))
     }
 }
 
@@ -2115,6 +2153,33 @@ pub fn xac_windows_target_p(opts: XacOpts) -> bool {
 /// Check whether the parsed CLI options target WebAssembly (wasm32-unknown-unknown or wasm32-wasi).
 pub fn xac_wasm_target_p(opts: XacOpts) -> bool {
     ((opts.get("target") == "wasm32-unknown-unknown") || (opts.get("target") == "wasm32-wasi"))
+}
+
+/// Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+/// -import-memory/-min-pages/-max-pages) is set.
+pub fn xac_wasm_flags_p(opts: XacOpts) -> bool {
+    al_or(
+        opts.get("wasm-no-eh"),
+        || al_or(
+            opts.get("wasm-no-simd"),
+            || al_or(
+                opts.get("wasm-no-tail-call"),
+                || al_or(
+                    opts.get("wasm-compact"),
+                    || al_or(
+                        opts.get("wasm-strip"),
+                        || al_or(
+                            opts.get("wasm-embedded"),
+                            || al_or(
+                                opts.get("wasm-import-memory"),
+                                || ((!opts.get("wasm-min-pages").is_none()) || (!opts.get("wasm-max-pages").is_none()))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -2479,10 +2544,14 @@ fn xac_bool_flag_key(a: String) -> Val {
         "check-only"
     } else if (a == "--check-contracts") {
         "check-contracts"
+    } else if (a == "--verify-ir") {
+        "verify-ir"
     } else if (a == "--no-typecheck") {
         "no-typecheck"
     } else if (a == "--strict-types") {
         "strict-types"
+    } else if (a == "--strict-c-abi") {
+        "strict-c-abi"
     } else if (a == "--acr-coop") {
         "acr-coop"
     } else if (a == "--acr-rt-qos") {
@@ -2491,6 +2560,20 @@ fn xac_bool_flag_key(a: String) -> Val {
         "no-actor-fastpath"
     } else if (a == "--lib") {
         "lib"
+    } else if (a == "--wasm-no-eh") {
+        "wasm-no-eh"
+    } else if (a == "--wasm-no-simd") {
+        "wasm-no-simd"
+    } else if (a == "--wasm-no-tail-call") {
+        "wasm-no-tail-call"
+    } else if (a == "--wasm-compact") {
+        "wasm-compact"
+    } else if (a == "--wasm-strip") {
+        "wasm-strip"
+    } else if (a == "--wasm-import-memory") {
+        "wasm-import-memory"
+    } else if (a == "--wasm-embedded") {
+        "wasm-embedded"
     } else if (a == "--auto-xao") {
         "auto-xao"
     } else if (a == "--raw") {
@@ -2598,6 +2681,21 @@ fn xac_str_flag_key(a: String) -> Val {
     }
 }
 
+/// Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+pub fn xac_take_wasm_pages(flag: String, rest: XacStrList, opts: XacOpts, key: String) -> XacResult<Val> {
+    if rest.is_none() {
+        cons(None, concat("missing value for ", flag, " (expected integer 1..65536)"))
+    } else {
+        let raw = head(rest);
+        let n = xac_parse_uint(raw);
+        if ((!n.is_none()) && (n >= 1) && (n <= 65536)) {
+            xac_parse_args_loop(tail(rest), map_put(opts, key, n.to_string()))
+        } else {
+            cons(None, concat(flag, " expects a page count from 1 to 65536, got: ", raw))
+        }
+    }
+}
+
 /// Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 // local
 fn xac_uint_flag_key(a: String) -> Val {
@@ -2644,12 +2742,18 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_take_runtime(rest, opts)
         } else if al_truthy(&(xac_starts_with_p(a, "--runtime="))) {
             xac_set_runtime((&a[10..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
+        } else if al_truthy(&(xac_starts_with_p(a, "--fp-contract="))) {
+            xac_set_fp_contract((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if (a == "--acr-workers") {
             xac_take_acr_workers(rest, opts)
         } else if al_truthy(&(xac_starts_with_p(a, "--acr-workers="))) {
             xac_set_acr_workers((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if (a == "--target") {
             xac_take_target(rest, opts)
+        } else if (a == "--wasm-min-pages") {
+            xac_take_wasm_pages(a, rest, opts, "wasm-min-pages")
+        } else if (a == "--wasm-max-pages") {
+            xac_take_wasm_pages(a, rest, opts, "wasm-max-pages")
         } else if (a == "--a64-lse") {
             xac_parse_args_loop(rest, map_put(opts, "a64-lse", "on"))
         } else if (a == "--no-a64-lse") {

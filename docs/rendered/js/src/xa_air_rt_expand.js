@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 210 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -723,7 +723,19 @@ function xaAirRtSRelPass(stk, rel, changed) {
             sym("put!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!")
+            sym("put-u64!"),
+            sym("mmio-load-u8"),
+            sym("mmio-load-u16"),
+            sym("mmio-load-u32"),
+            sym("mmio-load-u64"),
+            sym("mmio-put-u8!"),
+            sym("mmio-put-u16!"),
+            sym("mmio-put-u32!"),
+            sym("mmio-put-u64!"),
+            sym("atomic-load-acq-u64"),
+            sym("atomic-store-rel-u64!"),
+            sym("atomic-cas-u64!"),
+            sym("atomic-xadd-u64!")
           ]
         )) &&
         (n >= 3n)) ? xaAirRtSRelAdd(xaAirRtSSyms([nth(2n, f)], null), rel, changed) : (((al_eq(op, sym("field-get")) || al_eq(op, sym("field-put!"))) && (n >= 5n)) ? xaAirRtSRelAdd(xaAirRtSSyms([nth(4n, f)], null), rel, changed) : ((al_eq(op, sym("set!")) && (n === 3n) && symbolp(nth(1n, f))) ? xaAirRtSRelFlow(nth(1n, f), nth(2n, f), rel, changed) : (((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2n)) ? xaAirRtSRelBinds(nth(1n, f), rel, changed) : (((n === 3n) &&
@@ -1533,9 +1545,18 @@ function xaAirRtSExprType(x, env, fs) {
             : [sym("xa-s-load-w"), w, 0n, mode, head(sl), nth(1n, sl), idx]
         )
       );
-    } else if (((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-load-u64"))) &&
+    } else if ((al_truthy(xaAirRtInListP(
+        op,
+        [sym("mmio-load-u8"), sym("mmio-load-u16"), sym("mmio-load-u32"), sym("mmio-load-u64")]
+      )) &&
       al_truthy(xaAirRtSFormP(x, 3n)))) {
       return cons(sym("i64"), xaAirRtSMmioForm(x, env, fs, null));
+    } else if (al_truthy(xaAirRtSIsaExprP(op))) {
+      return cons(sym("i64"), xaAirRtSExpandIsaExpr(x, env, fs));
+    } else if (((al_eq(op, sym("atomic-load-acq-u64")) && al_truthy(xaAirRtSFormP(x, 3n))) ||
+      (al_eq(op, sym("atomic-xadd-u64!")) && al_truthy(xaAirRtSFormP(x, 4n))) ||
+      (al_eq(op, sym("atomic-cas-u64!")) && al_truthy(xaAirRtSFormP(x, 5n))))) {
+      return cons(sym("i64"), xaAirRtSAtomicForm(x, env, fs));
     } else if ((al_eq(op, sym("sizeof")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
       return cons(sym("i64"), nth(0n, xaAirRtSLookupStruct(nth(1n, x), env)));
     } else if ((al_eq(op, sym("offsetof")) && al_truthy(xaAirRtSFormP(x, 3n)))) {
@@ -1558,6 +1579,11 @@ function xaAirRtSExprType(x, env, fs) {
     } else if ((al_eq(op, sym("call-leaf")) && (xaListLen(x) >= 2n))) {
       return cons(sym("i64"), xaAirRtSExpandCallLeaf(nth(1n, x), tail(tail(x)), env, fs));
     } else if ((al_truthy(xaAirRtSUnopP(op)) && al_truthy(xaAirRtSFormP(x, 2n)))) {
+      const _isr = (
+        (al_eq(op, sym("popcnt")) && al_truthy(xaSbGetVal("xa-s-isr", env)))
+          ? (() => { throw new Error("Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves"); })()
+          : true
+      );
       const e = xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs);
       return cons(sym("i64"), (al_eq(op, sym("bit-not")) ? [sym("xor"), e, -1n] : [op, e]));
     } else if ((al_eq(op, sym("if")) &&
@@ -1606,7 +1632,15 @@ function xaAirRtSExprType(x, env, fs) {
 function xaAirRtSUnopP(op) {
   return xaAirRtInListP(
     op,
-    [sym("ctz"), sym("clz"), sym("popcnt"), sym("bswap64"), sym("neg"), sym("bit-not")]
+    [
+      sym("ctz"),
+      sym("clz"),
+      sym("popcnt"),
+      sym("popcnt-swar"),
+      sym("bswap64"),
+      sym("neg"),
+      sym("bit-not")
+    ]
   );
 }
 
@@ -1916,18 +1950,19 @@ function xaAirRtSEmitElidedStore(w, extraOff, sl, idxSrc, idx, valSrc, val, env,
 }
 
 /**
- * Records proven natural base alignment (`4` or `8` bytes) for slice `sl` only when `idx` is an integer literal
+ * Records proven natural base alignment (`2`, `4`, or `8` bytes) for slice `sl` only when `idx` is an integer literal
  * divisible by `w` (`idx mod w == 0`, so `(base | idx) & (w-1) == 0` / `(base + idx) & (w-1) == 0` strictly implies `base mod w == 0`).
  */
 function xaAirRtSAddMmioAlign(sl, idx, w, fs) {
-  if ((numberp(idx) && (!f64p(idx)) && (al_mod(idx, w) === 0n))) {
+  if (((w >= 2n) && numberp(idx) && (!f64p(idx)) && (al_mod(idx, w) === 0n))) {
     const n = symbolToString(nth(1n, sl));
     const z = xaAirRtSZero();
-    const fs1 = xaAirRtSFactAdd(fs, ("xa-s-al4-" + n), z, 0n);
+    const fs1 = xaAirRtSFactAdd(fs, ("xa-s-al2-" + n), z, 0n);
+    const fs2 = ((w >= 4n) ? xaAirRtSFactAdd(fs1, ("xa-s-al4-" + n), z, 0n) : fs1);
     if ((w === 8n)) {
-      return xaAirRtSFactAdd(fs1, ("xa-s-al8-" + n), z, 0n);
+      return xaAirRtSFactAdd(fs2, ("xa-s-al8-" + n), z, 0n);
     } else {
-      return fs1;
+      return fs2;
     }
   } else {
     return fs;
@@ -1937,17 +1972,21 @@ function xaAirRtSAddMmioAlign(sl, idx, w, fs) {
 /** True when `fs` already proves slice `sl` is naturally `w`-byte aligned and `idx` is an aligned constant offset. */
 function xaAirRtSMmioAlignedP(sl, idx, w, fs) {
   return (
-    numberp(idx)
-      ? (
-        (!f64p(idx))
+    (w === 1n)
+      ? true
+      : (
+        numberp(idx)
           ? (
-            (al_mod(idx, w) === 0n)
-              ? xaAirRtSDirectP(fs, (((w === 8n) ? "xa-s-al8-" : "xa-s-al4-") + symbolToString(nth(1n, sl))), xaAirRtSZero(), 0n)
+            (!f64p(idx))
+              ? (
+                (al_mod(idx, w) === 0n)
+                  ? xaAirRtSDirectP(fs, (((w === 8n) ? "xa-s-al8-" : ((w === 4n) ? "xa-s-al4-" : "xa-s-al2-")) + symbolToString(nth(1n, sl))), xaAirRtSZero(), 0n)
+                  : null
+              )
               : null
           )
           : null
       )
-      : null
   );
 }
 
@@ -1965,13 +2004,23 @@ function xaAirRtSReadSpan(e, env) {
       return [nth(1n, e), nth(2n, e), 4n, 4n];
     } else if (al_eq(op, sym("load-u64"))) {
       return [nth(1n, e), nth(2n, e), 8n, 8n];
+    } else if (al_eq(op, sym("mmio-load-u8"))) {
+      return [nth(1n, e), nth(2n, e), 1n, 1n];
+    } else if (al_eq(op, sym("mmio-load-u16"))) {
+      return [nth(1n, e), nth(2n, e), 2n, 2n];
     } else if (al_eq(op, sym("mmio-load-u32"))) {
       return [nth(1n, e), nth(2n, e), 4n, 4n];
     } else if (al_eq(op, sym("mmio-load-u64"))) {
       return [nth(1n, e), nth(2n, e), 8n, 8n];
+    } else if (al_eq(op, sym("atomic-load-acq-u64"))) {
+      return [nth(1n, e), nth(2n, e), 8n, 8n];
     } else {
       return null;
     }
+  } else if ((al_eq(head(e), sym("atomic-xadd-u64!")) && al_truthy(xaAirRtSFormP(e, 4n)))) {
+    return [nth(1n, e), nth(2n, e), 8n, 8n];
+  } else if ((al_eq(head(e), sym("atomic-cas-u64!")) && al_truthy(xaAirRtSFormP(e, 5n)))) {
+    return [nth(1n, e), nth(2n, e), 8n, 8n];
   } else if ((al_eq(head(e), sym("field-get")) && al_truthy(xaAirRtSFormP(e, 5n)))) {
     const fld = xaAirRtSLookupField(nth(1n, e), nth(2n, e), env);
     return [nth(3n, e), nth(4n, e), (nth(0n, fld) + nth(1n, fld)), nth(1n, fld)];
@@ -2008,7 +2057,10 @@ function xaAirRtSAfterReadLoop(stk, env, entry, fs) {
       const sl = xaAirRtSSlice(head(span), env);
       const op = head(e);
       const fs1 = xaAirRtSAfterAccess(sl, nth(1n, span), nth(2n, span), env, entry, fs);
-      const fs2 = (al_eq(op, sym("mmio-load-u32")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 4n, fs1) : (al_eq(op, sym("mmio-load-u64")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 8n, fs1) : fs1));
+      const fs2 = (al_eq(op, sym("mmio-load-u16")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 2n, fs1) : (al_eq(op, sym("mmio-load-u32")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 4n, fs1) : ((al_eq(op, sym("mmio-load-u64")) ||
+        al_eq(op, sym("atomic-load-acq-u64")) ||
+        al_eq(op, sym("atomic-xadd-u64!")) ||
+        al_eq(op, sym("atomic-cas-u64!"))) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 8n, fs1) : fs1)));
       return xaAirRtSAfterReadLoop(cons(nth(1n, span), rest), env, entry, fs2);
     } else if ((pairp(e) && al_truthy(xaAirProperListP(e)))) {
       const op = head(e);
@@ -2141,12 +2193,52 @@ function xaAirRtSWhileFix(x, env, base, cands, brk) {
 }
 
 /**
+ * Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
+ * `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
+ */
+function xaAirRtSAtomicForm(x, env, fs) {
+  const op = head(x);
+  const isLd = al_eq(op, sym("atomic-load-acq-u64"));
+  const sl = (al_truthy(isLd) ? xaAirRtSSlice(nth(1n, x), env) : xaAirRtSMutSlice(nth(1n, x), env));
+  const mode = xaAirRtSCheckMode(nth(2n, x), sl, 8n, env, fs);
+  const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+  const alP = xaAirRtSMmioAlignedP(sl, idx, 8n, fs);
+  const tag = cons(alP, mode);
+  const baseArgs = [tag, head(sl), nth(1n, sl), nth(3n, sl), idx];
+  if (al_truthy(isLd)) {
+    if ((al_truthy(alP) && al_eq(mode, sym("none")))) {
+      return [sym("load-acq"), sym("i64"), head(sl), idx];
+    } else {
+      return cons(sym("xa-s-atomic-load"), baseArgs);
+    }
+  } else if (al_eq(op, sym("atomic-store-rel-u64!"))) {
+    const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
+    if ((al_truthy(alP) && al_eq(mode, sym("none")))) {
+      return [sym("store-rel"), sym("i64"), head(sl), idx, val];
+    } else {
+      return cons(sym("xa-s-atomic-store"), append(baseArgs, [val]));
+    }
+  } else if (al_eq(op, sym("atomic-xadd-u64!"))) {
+    const delta = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
+    if ((al_truthy(alP) && al_eq(mode, sym("none")))) {
+      return [sym("xadd"), sym("i64"), head(sl), idx, delta];
+    } else {
+      return cons(sym("xa-s-atomic-xadd"), append(baseArgs, [delta]));
+    }
+  } else {
+    const exp = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
+    const des = xaAirRtSExpr(nth(4n, x), sym("i64"), env, fs);
+    return cons(sym("xa-s-atomic-cas"), append(baseArgs, [exp, des]));
+  }
+}
+
+/**
  * Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
  * Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
  */
 function xaAirRtSMmioForm(x, env, fs, writeP) {
   const op = head(x);
-  const w = ((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-put-u32!"))) ? 4n : 8n);
+  const w = ((al_eq(op, sym("mmio-load-u8")) || al_eq(op, sym("mmio-put-u8!"))) ? 1n : ((al_eq(op, sym("mmio-load-u16")) || al_eq(op, sym("mmio-put-u16!"))) ? 2n : ((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-put-u32!"))) ? 4n : 8n)));
   const sl = (al_truthy(writeP) ? xaAirRtSMutSlice(nth(1n, x), env) : xaAirRtSSlice(nth(1n, x), env));
   const mode = xaAirRtSCheckMode(nth(2n, x), sl, w, env, fs);
   const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
@@ -2157,7 +2249,7 @@ function xaAirRtSMmioForm(x, env, fs, writeP) {
     if ((w === 8n)) {
       return [sym("load-vol"), sym("i64"), head(sl), idx];
     } else {
-      return [sym("zext"), sym("i64"), [sym("load-vol"), sym("i32"), head(sl), idx]];
+      return [sym("zext"), sym("i64"), [sym("load-vol"), xaAirRtSMemSym(w), head(sl), idx]];
     }
   } else {
     return cons(sym("xa-s-mmio-load"), args);
@@ -2224,12 +2316,29 @@ function xaAirRtSStmt(x, env, fs, brk) {
         null,
         brk
       ];
-    } else if (((al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!"))) && (n === 4n))) {
-      const w = (al_eq(op, sym("mmio-put-u32!")) ? 4n : 8n);
+    } else if ((al_truthy(xaAirRtInListP(
+        op,
+        [sym("mmio-put-u8!"), sym("mmio-put-u16!"), sym("mmio-put-u32!"), sym("mmio-put-u64!")]
+      )) &&
+      (n === 4n))) {
+      const w = (al_eq(op, sym("mmio-put-u8!")) ? 1n : (al_eq(op, sym("mmio-put-u16!")) ? 2n : (al_eq(op, sym("mmio-put-u32!")) ? 4n : 8n)));
       const sl = xaAirRtSMutSlice(nth(1n, x), env);
       return [
         xaAirRtSMmioForm(x, env, fs, true),
         xaAirRtSAddMmioAlign(sl, nth(2n, x), w, xaAirRtSAfterAccess(sl, nth(2n, x), w, env, fs, fs)),
+        null,
+        brk
+      ];
+    } else if (al_truthy(xaAirRtSIsaStmtP(op))) {
+      return [xaAirRtSExpandIsaStmt(x, env, fs), fs, null, brk];
+    } else if ((al_eq(op, sym("let-mv")) && (n >= 4n) && al_truthy(xaAirProperListP(nth(1n, x))))) {
+      return xaAirRtSExpandLetMv(x, env, fs, brk);
+    } else if ((((al_eq(op, sym("atomic-store-rel-u64!")) || al_eq(op, sym("atomic-xadd-u64!"))) && (n === 4n)) ||
+      (al_eq(op, sym("atomic-cas-u64!")) && (n === 5n)))) {
+      const sl = xaAirRtSMutSlice(nth(1n, x), env);
+      return [
+        xaAirRtSAtomicForm(x, env, fs),
+        xaAirRtSAddMmioAlign(sl, nth(2n, x), 8n, xaAirRtSAfterAccess(sl, nth(2n, x), 8n, env, fs, fs)),
         null,
         brk
       ];
@@ -2552,7 +2661,17 @@ function xaAirRtSGuardCount(stk, k) {
     const f = head(stk);
     const hd = head(f);
     const mode = ((al_truthy(xaAirRtInListP(hd, [sym("xa-s-byte-at"), sym("xa-s-load-u64"), sym("xa-s-byte-put")])) &&
-      pairp(tail(f))) ? nth(1n, f) : ((al_truthy(xaAirRtInListP(hd, [sym("xa-s-load-w"), sym("xa-s-put-w")])) && (xaListLen(f) >= 4n)) ? nth(3n, f) : ((al_truthy(xaAirRtInListP(hd, [sym("xa-s-mmio-load"), sym("xa-s-mmio-put")])) &&
+      pairp(tail(f))) ? nth(1n, f) : ((al_truthy(xaAirRtInListP(hd, [sym("xa-s-load-w"), sym("xa-s-put-w")])) && (xaListLen(f) >= 4n)) ? nth(3n, f) : ((al_truthy(xaAirRtInListP(
+        hd,
+        [
+          sym("xa-s-mmio-load"),
+          sym("xa-s-mmio-put"),
+          sym("xa-s-atomic-load"),
+          sym("xa-s-atomic-store"),
+          sym("xa-s-atomic-cas"),
+          sym("xa-s-atomic-xadd")
+        ]
+      )) &&
       pairp(tail(f)) &&
       pairp(nth(1n, f))) ? tail(nth(1n, f)) : sym("none"))));
     return xaAirRtSGuardCount(cons(head(f), cons(tail(f), tail(stk))), (al_eq(mode, sym("none")) ? k : al_wrap((k + 1n))));
@@ -2771,13 +2890,46 @@ function xaAirRtSUnrollBodyOkP(wl, v, lim) {
           sym("call-leaf"),
           sym("quote"),
           sym("quasiquote"),
+          sym("let-mv"),
+          sym("mmio-load-u8"),
+          sym("mmio-load-u16"),
           sym("mmio-load-u32"),
           sym("mmio-load-u64"),
+          sym("mmio-put-u8!"),
+          sym("mmio-put-u16!"),
           sym("mmio-put-u32!"),
           sym("mmio-put-u64!"),
           sym("fence-acq"),
           sym("fence-rel"),
-          sym("fence-seq")
+          sym("fence-seq"),
+          sym("x64-in8"),
+          sym("x64-in16"),
+          sym("x64-in32"),
+          sym("x64-out8!"),
+          sym("x64-out16!"),
+          sym("x64-out32!"),
+          sym("x64-rdmsr"),
+          sym("x64-wrmsr!"),
+          sym("x64-cpuid"),
+          sym("x64-rdtsc"),
+          sym("x64-rdrand"),
+          sym("x64-rdseed"),
+          sym("x64-hlt"),
+          sym("a64-mrs"),
+          sym("a64-msr!"),
+          sym("a64-rndr"),
+          sym("a64-rndrrs"),
+          sym("a64-hvc0"),
+          sym("a64-smc0"),
+          sym("a64-wfi"),
+          sym("a64-dc-cvac"),
+          sym("a64-dc-civac"),
+          sym("a64-dc-ivac"),
+          sym("a64-ic-ivau"),
+          sym("a64-dsb-sy"),
+          sym("a64-dsb-ish"),
+          sym("a64-dsb-ishst"),
+          sym("a64-isb")
         ]
       ))) {
         return null;
@@ -3253,7 +3405,43 @@ function xaAirRtSCallArgs(args, kinds, env, fs, seenSl, acc) {
   }
 }
 
-/** Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O. */
+/** Parses optional `(attrs isr)` immediately after `-> i64` on a Typed Alien-S `def`, returning `(isr-p . body-stmts)`. */
+function xaAirRtSParseDefAttrs(tail_2) {
+  if ((pairp(tail_2) &&
+    pairp(head(tail_2)) &&
+    al_truthy(xaAirProperListP(head(tail_2))) &&
+    al_eq(head(head(tail_2)), sym("attrs")))) {
+    const as = tail(head(tail_2));
+    const body = tail(tail_2);
+    const _body = (
+      pairp(body)
+        ? true
+        : (() => { throw new Error("Alien-S: missing body statements after (attrs ...)"); })()
+    );
+    return cons(xaAirRtSCheckDefAttrs(as, null), body);
+  } else {
+    return cons(null, tail_2);
+  }
+}
+
+/** Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present. */
+function xaAirRtSCheckDefAttrs(as, isrP) {
+  if ((as === null)) {
+    return isrP;
+  } else {
+    const a = head(as);
+    if (al_eq(a, sym("isr"))) {
+      return xaAirRtSCheckDefAttrs(tail(as), true);
+    } else {
+      throw new Error(("Alien-S: unsupported leaf attribute " + formatSexp(a)));
+    }
+  }
+}
+
+/**
+ * Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
+ * Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
+ */
 function xaAirRtSExpandCallLeaf(callee, args, env, fs) {
   const cnm = xaAirRtSName(callee);
   const ftbl = xaSbGetVal("xa-s-fns", env);
@@ -3261,33 +3449,86 @@ function xaAirRtSExpandCallLeaf(callee, args, env, fs) {
   if ((e === null)) {
     throw new Error(("Alien-S: unknown call-leaf callee " + cnm));
   } else {
+    const info = tail(e);
+    const calleeIsr = head(info);
+    const kinds = tail(info);
+    const _isr = (
+      (al_truthy(xaSbGetVal("xa-s-isr", env)) && (!al_truthy(calleeIsr)))
+        ? (() => { throw new Error(("Alien-S: ISR leaf cannot call non-ISR leaf " + cnm)); })()
+        : true
+    );
     const syncs = xaSbGetVal("xa-s-syncs", env);
     const op = (
       al_eq(xaSbGetVal(cnm, syncs), sym("sync"))
         ? sym("xa-s-call-leaf-sync")
         : sym("xa-s-call-leaf")
     );
-    return cons(op, cons(cnm, xaAirRtSCallArgs(args, tail(e), env, fs, new Map(), null)));
+    return cons(op, cons(cnm, xaAirRtSCallArgs(args, kinds, env, fs, new Map(), null)));
   }
 }
 
-/** Identifies the Typed Alien-S operations that introduce hardware I/O synchronization. */
+/** Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization. */
 function xaAirRtSIoOpP(op) {
   return (
-    al_eq(op, sym("fence-acq")) ||
-    (
-      al_eq(op, sym("fence-rel")) ||
-      (
-        al_eq(op, sym("fence-seq")) ||
-        (
-          al_eq(op, sym("mmio-load-u32")) ||
-          (
-            al_eq(op, sym("mmio-load-u64")) ||
-            (al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!")))
+    al_eq(op, sym("fence-acq"))
+      ? true
+      : (
+        al_eq(op, sym("fence-rel"))
+          ? true
+          : (
+            al_eq(op, sym("fence-seq"))
+              ? true
+              : (
+                al_eq(op, sym("mmio-load-u8"))
+                  ? true
+                  : (
+                    al_eq(op, sym("mmio-load-u16"))
+                      ? true
+                      : (
+                        al_eq(op, sym("mmio-load-u32"))
+                          ? true
+                          : (
+                            al_eq(op, sym("mmio-load-u64"))
+                              ? true
+                              : (
+                                al_eq(op, sym("mmio-put-u8!"))
+                                  ? true
+                                  : (
+                                    al_eq(op, sym("mmio-put-u16!"))
+                                      ? true
+                                      : (
+                                        al_eq(op, sym("mmio-put-u32!"))
+                                          ? true
+                                          : (
+                                            al_eq(op, sym("mmio-put-u64!"))
+                                              ? true
+                                              : (
+                                                al_eq(op, sym("atomic-load-acq-u64"))
+                                                  ? true
+                                                  : (
+                                                    al_eq(op, sym("atomic-store-rel-u64!"))
+                                                      ? true
+                                                      : (
+                                                        al_eq(op, sym("atomic-cas-u64!"))
+                                                          ? true
+                                                          : (
+                                                            al_eq(op, sym("atomic-xadd-u64!"))
+                                                              ? true
+                                                              : al_or(xaAirRtSIsaExprP(op), () => al_or(xaAirRtSIsaStmtP(op), () => xaAirRtSIsaMvP(op)))
+                                                          )
+                                                      )
+                                                  )
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
           )
-        )
       )
-    )
   );
 }
 
@@ -3319,6 +3560,8 @@ function xaAirRtSCollectDeps(stk, callees, sync) {
       const args = tail(x);
       if (((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && pairp(args))) {
         return xaAirRtSCollectDeps(xaAirRtSPushInits(head(args), xaAppendFast(tail(args), rest)), callees, sync);
+      } else if ((al_eq(op, sym("let-mv")) && pairp(args) && pairp(tail(args)))) {
+        return xaAirRtSCollectDeps(xaAppendFast(tail(args), rest), callees, sync);
       } else if ((al_eq(op, sym("call-leaf")) && pairp(args) && symbolp(head(args)))) {
         const nm = symbolToString(head(args));
         const cs = (al_truthy(xaAirRtInListP(nm, callees)) ? callees : cons(nm, callees));
@@ -3407,9 +3650,11 @@ function xaAirRtSScanMod(forms, stbl, ftbl, edges, defs, names) {
           : (() => { throw new Error(("Alien-S: duplicate leaf def " + nm)); })()
       );
       const kinds = xaAirRtSParamKinds(nth(2n, f), null, 0n);
-      const src = tail(tail(tail(tail(tail(f)))));
+      const ap = xaAirRtSParseDefAttrs(tail(tail(tail(tail(tail(f))))));
+      const isrP = head(ap);
+      const src = tail(ap);
       const dep = xaAirRtSCollectDeps(src, null, null);
-      return xaAirRtSScanMod(tail(forms), stbl, xaSbPut(nm, kinds, ftbl), xaSbPut(nm, dep, edges), cons(f, defs), cons(nm, names));
+      return xaAirRtSScanMod(tail(forms), stbl, xaSbPut(nm, cons(isrP, kinds), ftbl), xaSbPut(nm, dep, edges), cons(f, defs), cons(nm, names));
     } else {
       throw new Error("Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module");
     }
@@ -3429,28 +3674,18 @@ function xaAirRtSExpandIn(form, stbl, ftbl, syncs) {
   } else {
     const name = xaAirRtSName(nth(1n, form));
     const p = xaAirRtSParams(nth(2n, form), new Map(), null, null);
-    const src = tail(tail(tail(tail(tail(form)))));
+    const ap = xaAirRtSParseDefAttrs(tail(tail(tail(tail(tail(form))))));
+    const isrP = head(ap);
+    const src = tail(ap);
     const env0 = xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2n, form), null)), nth(0n, p));
     const env1 = ((stbl === null) ? env0 : xaSbPut("xa-s-structs", stbl, env0));
-    const env = ((ftbl === null) ? env1 : xaSbPut("xa-s-syncs", syncs, xaSbPut("xa-s-fns", ftbl, env1)));
+    const env2 = ((ftbl === null) ? env1 : xaSbPut("xa-s-syncs", syncs, xaSbPut("xa-s-fns", ftbl, env1)));
+    const env = (al_truthy(isrP) ? xaSbPut("xa-s-isr", true, env2) : env2);
     const body = nth(0n, xaAirRtSStmts(src, env, null, sym("none"), null, null));
     const ptrs = nth(2n, p);
     const stmts = ((ptrs === null) ? body : [cons(sym("let"), cons(ptrs, body))]);
-    return append(
-      [
-        sym("routine"),
-        name,
-        nth(1n, p),
-        sym("->"),
-        [sym("i64")],
-        (
-          (ftbl === null)
-            ? [sym("attrs"), sym("noguard")]
-            : [sym("attrs"), sym("noguard"), sym("no-tc")]
-        )
-      ],
-      stmts
-    );
+    const rattrs = (al_truthy(isrP) ? [sym("attrs"), sym("noguard"), sym("no-tc"), sym("isr")] : ((ftbl === null) ? [sym("attrs"), sym("noguard")] : [sym("attrs"), sym("noguard"), sym("no-tc")]));
+    return append([sym("routine"), name, nth(1n, p), sym("->"), [sym("i64")], rattrs], stmts);
   }
 }
 
@@ -3684,5 +3919,209 @@ function xaAirRtSEmitVersioned(lens, slow, fast, fs, depth, assigned) {
   } else {
     return [sym("if"), xaAirRtSLensTest(lens), slowH, xaAirRtSHoistWhile(fast, assigned, depth)];
   }
+}
+
+/** True when `op` is a single-value Typed Alien-S ISA expression intrinsic. */
+function xaAirRtSIsaExprP(op) {
+  return xaAirRtInListP(
+    op,
+    [
+      sym("x64-in8"),
+      sym("x64-in16"),
+      sym("x64-in32"),
+      sym("x64-rdmsr"),
+      sym("x64-rdtsc"),
+      sym("a64-mrs")
+    ]
+  );
+}
+
+/** True when `op` is a void Typed Alien-S ISA statement intrinsic. */
+function xaAirRtSIsaStmtP(op) {
+  return xaAirRtInListP(
+    op,
+    [
+      sym("x64-out8!"),
+      sym("x64-out16!"),
+      sym("x64-out32!"),
+      sym("x64-wrmsr!"),
+      sym("x64-hlt"),
+      sym("a64-msr!"),
+      sym("a64-wfi"),
+      sym("a64-dc-cvac"),
+      sym("a64-dc-civac"),
+      sym("a64-dc-ivac"),
+      sym("a64-ic-ivau"),
+      sym("a64-dsb-sy"),
+      sym("a64-dsb-ish"),
+      sym("a64-dsb-ishst"),
+      sym("a64-isb")
+    ]
+  );
+}
+
+/** True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`. */
+function xaAirRtSIsaMvP(op) {
+  return xaAirRtInListP(
+    op,
+    [
+      sym("x64-cpuid"),
+      sym("x64-rdrand"),
+      sym("x64-rdseed"),
+      sym("a64-rndr"),
+      sym("a64-rndrrs"),
+      sym("a64-hvc0"),
+      sym("a64-smc0")
+    ]
+  );
+}
+
+/** Validates an allowlisted AArch64 system register symbol for read (`"r"`) or write (`"w"`) access. */
+// local
+function xaAirRtSChkSysreg(sym_2, dir) {
+  const okSym = (
+    (symbolp(sym_2) && (!(sym_2 === null)))
+      ? true
+      : (() => { throw new Error("Alien-S: a64-mrs/a64-msr! expects a system register symbol"); })()
+  );
+  const nm = symbolToString(sym_2);
+  const info = xaAirA64SysregInfo(nm);
+  if ((info === null)) {
+    throw new Error(("Alien-S: disallowed or unknown AArch64 sysreg " + nm));
+  } else if ((al_equal(dir, "r") && al_equal(nth(1n, info), "wo"))) {
+    throw new Error(("Alien-S: cannot read write-only AArch64 sysreg " + nm));
+  } else if ((al_equal(dir, "w") && al_equal(nth(1n, info), "ro"))) {
+    throw new Error(("Alien-S: cannot write read-only AArch64 sysreg " + nm));
+  } else {
+    return nm;
+  }
+}
+
+/** Expands a list of `i64` ISA arguments left-to-right. */
+// local
+function xaAirRtSIsaArgs(xs, env, fs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtSIsaArgs(tail(xs), env, fs, cons(xaAirRtSExpr(head(xs), sym("i64"), env, fs), acc));
+  }
+}
+
+/** Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form. */
+function xaAirRtSExpandIsaExpr(x, env, fs) {
+  const op = head(x);
+  const n = xaListLen(x);
+  if ((al_eq(op, sym("a64-mrs")) && (n === 2n))) {
+    return [sym("isa"), "a64-mrs", xaAirRtSChkSysreg(nth(1n, x), "r")];
+  } else if ((al_eq(op, sym("x64-rdtsc")) && (n === 1n))) {
+    return [sym("isa"), "x64-rdtsc"];
+  } else if ((al_truthy(xaAirRtInListP(op, [sym("x64-in8"), sym("x64-in16"), sym("x64-in32"), sym("x64-rdmsr")])) &&
+    (n === 2n))) {
+    return [sym("isa"), symbolToString(op), xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs)];
+  } else {
+    throw new Error(("Alien-S: wrong operand count for ISA intrinsic " + symbolToString(op)));
+  }
+}
+
+/** Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form. */
+function xaAirRtSExpandIsaStmt(x, env, fs) {
+  const op = head(x);
+  const n = xaListLen(x);
+  if ((al_eq(op, sym("a64-msr!")) && (n === 3n))) {
+    return [
+      sym("isa-void"),
+      "a64-msr",
+      xaAirRtSChkSysreg(nth(1n, x), "w"),
+      xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs)
+    ];
+  } else if ((al_truthy(xaAirRtInListP(
+      op,
+      [
+        sym("x64-hlt"),
+        sym("a64-wfi"),
+        sym("a64-dsb-sy"),
+        sym("a64-dsb-ish"),
+        sym("a64-dsb-ishst"),
+        sym("a64-isb")
+      ]
+    )) &&
+    (n === 1n))) {
+    return [sym("isa-void"), symbolToString(op)];
+  } else if ((al_truthy(xaAirRtInListP(
+      op,
+      [sym("a64-dc-cvac"), sym("a64-dc-civac"), sym("a64-dc-ivac"), sym("a64-ic-ivau")]
+    )) &&
+    (n === 2n))) {
+    return [sym("isa-void"), symbolToString(op), xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs)];
+  } else if ((al_truthy(xaAirRtInListP(op, [sym("x64-out8!"), sym("x64-out16!"), sym("x64-out32!"), sym("x64-wrmsr!")])) &&
+    (n === 3n))) {
+    const kind = (al_eq(op, sym("x64-out8!")) ? "x64-out8" : (al_eq(op, sym("x64-out16!")) ? "x64-out16" : (al_eq(op, sym("x64-out32!")) ? "x64-out32" : "x64-wrmsr")));
+    return [
+      sym("isa-void"),
+      kind,
+      xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs),
+      xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs)
+    ];
+  } else {
+    throw new Error(("Alien-S: wrong operand count for ISA statement " + symbolToString(op)));
+  }
+}
+
+/** Validates `(let-mv ((name i64) ...) ...)` binding slots, returning `(bindings body-env facts names)`. */
+// local
+function xaAirRtSMvBinds(bs, env, fs, seen, acc, names) {
+  if ((bs === null)) {
+    return [reverse(acc), env, fs, names];
+  } else {
+    const b = head(bs);
+    const _ok = (
+      (al_truthy(xaAirRtSFormP(b, 2n)) && al_eq(nth(1n, b), sym("i64")))
+        ? true
+        : (() => { throw new Error("Alien-S: let-mv binding must be (name i64)"); })()
+    );
+    const nm = xaAirRtSName(head(b));
+    const _dup = (
+      (xaSbGet(nm, seen) === null)
+        ? true
+        : (() => { throw new Error(("Alien-S: duplicate let-mv binding " + nm)); })()
+    );
+    return xaAirRtSMvBinds(tail(bs), xaSbPut(nm, sym("i64"), env), xaAirRtSElim(fs, nm), xaSbPut(nm, true, seen), cons([head(b), sym("i64")], acc), cons(nm, names));
+  }
+}
+
+/** Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`. */
+function xaAirRtSExpandLetMv(x, env, fs, brk) {
+  const bsRaw = nth(1n, x);
+  const mve = nth(2n, x);
+  const body = tail(tail(tail(x)));
+  const _ok = (
+    (pairp(mve) && al_truthy(xaAirProperListP(mve)) && al_truthy(xaAirRtSIsaMvP(head(mve))))
+      ? true
+      : (() => { throw new Error("Alien-S: let-mv expects a multi-value ISA intrinsic"); })()
+  );
+  const kind = symbolToString(head(mve));
+  const info = xaAirIsaInfo(kind);
+  const nargs = nth(1n, info);
+  const ndsts = nth(2n, info);
+  const _aok = (
+    (xaListLen(tail(mve)) === nargs)
+      ? true
+      : (() => { throw new Error(("Alien-S: wrong operand count for " + kind)); })()
+  );
+  const _dok = (
+    (xaListLen(bsRaw) === ndsts)
+      ? true
+      : (() => { throw new Error(("Alien-S: wrong let-mv binding count for " + kind)); })()
+  );
+  const eargs = xaAirRtSIsaArgs(tail(mve), env, fs, null);
+  const b = xaAirRtSMvBinds(bsRaw, env, fs, new Map(), null, null);
+  const r = xaAirRtSStmts(body, nth(1n, b), nth(2n, b), brk, null, null);
+  const names = nth(3n, b);
+  return [
+    cons(sym("let-mv"), cons(nth(0n, b), cons(cons(sym("isa"), cons(kind, eargs)), nth(0n, r)))),
+    xaAirRtSElimAll(nth(1n, r), names),
+    nth(2n, r),
+    xaAirRtSBrkElim(nth(3n, r), brk, names, null)
+  ];
 }
 

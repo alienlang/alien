@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 32 fns, 3 structs | 21 effectful]
+// [Alien pure view (go) | 34 fns, 3 structs | 21 effectful]
 // effects: spawn=2
 package acr_grpc_tls
 
@@ -154,17 +154,20 @@ func grpcSend[M any](to AlPid[M], msg M) bool {
 	return (vecp(r) && alEq(alAt(r, 0), alSym("ok")))
 }
 
-// A single TLS application direction; each actor owns only its own record keys and sequence.
+// A single TLS application direction; each actor owns its non-moving SecretSlots (zero GC key copies) and sequence.
 type GrpcTlsDir struct {
 	Secret string
 	Key string
 	Iv string
 	SeqHi int64
 	SeqLo int64
+	Cipher int64
+	KeySlot int64
+	SecSlot int64
 }
 
-func makeGrpctlsdir(secret string, key string, iv string, seqHi int64, seqLo int64) GrpcTlsDir {
-	return GrpcTlsDir{Secret: secret, Key: key, Iv: iv, SeqHi: seqHi, SeqLo: seqLo}
+func makeGrpctlsdir(secret string, key string, iv string, seqHi int64, seqLo int64, cipher int64, keySlot int64, secSlot int64) GrpcTlsDir {
+	return GrpcTlsDir{Secret: secret, Key: key, Iv: iv, SeqHi: seqHi, SeqLo: seqLo, Cipher: cipher, KeySlot: keySlot, SecSlot: secSlot}
 }
 
 // Create an I/O deadline once, not once per record or TCP wait.
@@ -200,10 +203,26 @@ func tlsDirCountGe(d GrpcTlsDir, n int64) bool {
 		((grpctlsdirSeqHi(d) == hi) && (grpctlsdirSeqLo(d) >= (n & 4294967295))))
 }
 
+// Effective key-length tag of a direction for RFC 8446 5.5 record budgets.
+// local
+func tlsDirKlen(d GrpcTlsDir) int64 {
+	if (grpctlsdirKeySlot(d) > 0) {
+		return tpq.tlsSlotKlenTag(grpctlsdirCipher(d))
+	} else {
+		return alLen(grpctlsdirKey(d))
+	}
+}
+
+// Wipe a direction's SecretSlots deterministically on actor exit/teardown.
+// local
+func tlsDirWipeBang(d GrpcTlsDir) bool {
+	return tpq.tlsSlotWipeAllBang(grpctlsdirKeySlot(d), grpctlsdirSecSlot(d), 0, 0)
+}
+
 // The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
 // local
 func tlsDirTxFull(d GrpcTlsDir) bool {
-	return tlsDirCountGe(d, alWrap((tls.acrTlsRecordLimit(alLen(grpctlsdirKey(d)), nil) - 1)))
+	return tlsDirCountGe(d, alWrap((tls.acrTlsRecordLimit(tlsDirKlen(d), nil) - 1)))
 }
 
 // Advance after exactly one successfully authenticated or transmitted record.
@@ -216,20 +235,25 @@ func tlsDirNext(d GrpcTlsDir) GrpcTlsDir {
 	}
 }
 
-// KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
-// direction at sequence zero.
+// KeyUpdate installs the next traffic secret directly SecretSlot -> SecretSlot (wiping old slots) and restarts at seq 0.
 func tlsDirRotate(d GrpcTlsDir) GrpcTlsDir {
-	nx := tpq.tlsNextTraffic(grpctlsdirSecret(d), grpctlsdirKey(d))
-	return makeGrpctlsdir(alAt(nx, 0), alAt(nx, 1), alAt(nx, 2), 0, 0)
+	if (grpctlsdirSecSlot(d) > 0) {
+		nx := tpq.tlsSlotNextTraffic(grpctlsdirCipher(d), grpctlsdirSecSlot(d), grpctlsdirKeySlot(d))
+		return makeGrpctlsdir("", "", alAt(nx, 2), 0, 0, grpctlsdirCipher(d), alAt(nx, 1), alAt(nx, 0))
+	} else {
+		nx := tpq.tlsNextTraffic(grpctlsdirSecret(d), grpctlsdirKey(d))
+		return makeGrpctlsdir(alAt(nx, 0), alAt(nx, 1), alAt(nx, 2), 0, 0, grpctlsdirCipher(d), 0, 0)
+	}
 }
 
-// XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
+// XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
 // local
-func tlsNonceXor(iv string, seq string, i int64, acc []string) string {
-	if (i < 0) {
-		return bytesConcat(acc)
+// !unique: sb: !strbuf
+func tlsNonceXor(iv string, seq string, i int64, sb Strbuf) string {
+	if (i >= 12) {
+		return strbufToStr(sb)
 	} else {
-		return tlsNonceXor(iv, seq, alWrap((i - 1)), alCons(bytesByte((alAt(iv, i) ^ alAt(seq, i))), acc))
+		return tlsNonceXor(iv, seq, alWrap((i + 1)), strbufPushByteBang(sb, (alAt(iv, i) ^ alAt(seq, i))))
 	}
 }
 
@@ -239,23 +263,23 @@ func tlsDirNonce(d GrpcTlsDir) string {
 	return tlsNonceXor(
 		grpctlsdirIv(d),
 		alCat(gc.u32Be(0), gc.u32Be(grpctlsdirSeqHi(d)), gc.u32Be(grpctlsdirSeqLo(d))),
-		11,
-		nil,
+		0,
+		strbufNew(12),
 	)
 }
 
-// Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
+// Encrypt one TLSInnerPlaintext using the negotiated cipher's SecretSlot (or legacy key) and outer header as AAD.
 // !caps: !io
 func tlsRecordWrite(fd int64, d GrpcTlsDir, typ int64, body string, until int64) bool {
 	if ((!alTruthy(tlsDirLive(d))) ||
-		alTruthy(tlsDirCountGe(d, tls.acrTlsRecordLimit(alLen(grpctlsdirKey(d)), nil)))) {
+		alTruthy(tlsDirCountGe(d, tls.acrTlsRecordLimit(tlsDirKlen(d), nil)))) {
 		return nil
 	} else {
-		key := grpctlsdirKey(d)
 		nonce := tlsDirNonce(d)
 		header := alCat(bytesByte(23), gc.u16Be(771), gc.u16Be(alWrap((alLen(body) + 17))))
 		inner := alCat(body, bytesByte(typ))
-		wire := alCat(header, tpq.tlsRecordSeal(key, nonce, header, inner))
+		ct := func() any { if (grpctlsdirKeySlot(d) > 0) { return tpq.tlsSlotSeal(grpctlsdirCipher(d), grpctlsdirKeySlot(d), nonce, header, inner) }; return tpq.tlsRecordSeal(grpctlsdirKey(d), nonce, header, inner) }()
+		wire := alCat(header, ct)
 		left := tlsLeft(until)
 		return ((!(left == 0)) && alEqual(net.acrTcpWriteOpt(fd, wire, left), alLen(wire)))
 	}
@@ -337,7 +361,7 @@ func tlsInner(s string, i int64) *struct{ Head int64; Tail string } {
 func tlsRecordRead(fd int64, d GrpcTlsDir, raw string, until int64) *struct{ Head struct{ Head int64; Tail string }; Tail string } {
 	buf := func() any {
 		if (alTruthy(tlsDirLive(d)) &&
-			(!(alTruthy(tlsDirCountGe(d, tls.acrTlsRecordLimit(alLen(grpctlsdirKey(d)), true)))))) {
+			(!(alTruthy(tlsDirCountGe(d, tls.acrTlsRecordLimit(tlsDirKlen(d), true)))))) {
 			return tlsFill(fd, raw, 5, until)
 		} else {
 			return nil
@@ -353,9 +377,8 @@ func tlsRecordRead(fd int64, d GrpcTlsDir, raw string, until int64) *struct{ Hea
 		} else {
 			header := alSub(all, 0, 5)
 			wire := alSub(all, 5, alWrap((5 + n)))
-			key := grpctlsdirKey(d)
 			nonce := tlsDirNonce(d)
-			inner := tpq.tlsRecordOpen(key, nonce, header, wire)
+			inner := func() any { if (grpctlsdirKeySlot(d) > 0) { return tpq.tlsSlotOpen(grpctlsdirCipher(d), grpctlsdirKeySlot(d), nonce, header, wire) }; return tpq.tlsRecordOpen(grpctlsdirKey(d), nonce, header, wire) }()
 			rec := func() any { if (inner == nil) { return nil }; return tlsInner(inner, alWrap((alLen(inner) - 1))) }()
 			if (rec == nil) {
 				return nil
@@ -558,18 +581,18 @@ func tlsWriteOwed(fd int64, d GrpcTlsDir, until int64) *GrpcTlsDir {
 		__xar_m := alAt(__xar_msg, 1)
 		if _, ok := __xar_m.(GrpcTlsPeerUpdated); ok {
 			next := tlsWriteUpdate(fd, d, nil, until)
-			if (next == nil) {
-				return nil
-			} else {
-				return tlsWriteOwed(fd, next, until)
+			res := func() any { if (next == nil) { return nil }; return tlsWriteOwed(fd, next, until) }()
+			if ((!(next == nil)) && (res == nil)) {
+				tlsDirWipeBang(next)
 			}
+			return res
 		}
 		panic("non-exhaustive")
 	}
 }
 
 // Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
-// KeyUpdate before a key reaches its record budget.
+// KeyUpdate before a key reaches its record budget; wipe any rotated slots before returning nil on failure.
 // local
 // !caps: (!io !actors)
 func tlsWriteData(fd int64, d GrpcTlsDir, data string, off int64, until int64) *GrpcTlsDir {
@@ -578,11 +601,32 @@ func tlsWriteData(fd int64, d GrpcTlsDir, data string, off int64, until int64) *
 	} else {
 		end := gc.imin(alLen(data), alWrap((off + 16384)))
 		owed := tlsWriteOwed(fd, d, until)
-		ready := func() any { if ((owed == nil) || (!alTruthy(tlsDirTxFull(owed)))) { return owed }; return tlsWriteUpdate(fd, owed, nil, until) }()
-		if ((!(ready == nil)) && alTruthy(tlsRecordWrite(fd, ready, 23, alSub(data, off, end), until))) {
-			return tlsWriteData(fd, tlsDirNext(ready), data, end, until)
+		ready := func() any {
+			if ((owed == nil) || (!alTruthy(tlsDirTxFull(owed)))) {
+				return owed
+			} else {
+				r := tlsWriteUpdate(fd, owed, nil, until)
+				if (r == nil) {
+					tlsDirWipeBang(owed)
+					return nil
+				} else {
+					return r
+				}
+			}
+		}()
+		if (ready == nil) {
+			return nil
+		} else if (!(alTruthy(tlsRecordWrite(fd, ready, 23, alSub(data, off, end), until)))) {
+			tlsDirWipeBang(ready)
+			return nil
 		} else {
-			panic("non-exhaustive")
+			res := tlsWriteData(fd, tlsDirNext(ready), data, end, until)
+			if (res == nil) {
+				tlsDirWipeBang(ready)
+				return nil
+			} else {
+				return res
+			}
 		}
 	}
 }
@@ -596,6 +640,7 @@ func tlsWriterLoop(fd int64, d *GrpcTlsDir, closed bool) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if false {
 		next := func() any { if (d == nil) { return nil }; return tlsWriteData(fd, d, data, 0, tlsUntil(ms)) }()
+		_w := func() any { if ((!(d == nil)) && (next == nil)) { return tlsDirWipeBang(d) }; return nil }()
 		done := func() any { if ((d == nil) || (!(next == nil))) { return closed }; return net.acrTcpClose(fd) }()
 		if alTruthy(grpcSend(
 			reply,
@@ -606,6 +651,7 @@ func tlsWriterLoop(fd int64, d *GrpcTlsDir, closed bool) AlSym {
 			if (next == nil) {
 				_ = nil
 			} else {
+				tlsDirWipeBang(next)
 				net.acrTcpClose(fd)
 			}
 			return alSym("reply-failed")
@@ -629,6 +675,7 @@ func tlsWriterLoop(fd int64, d *GrpcTlsDir, closed bool) AlSym {
 				return closed
 			} else {
 				tlsRecordWrite(fd, d, 21, gc.u16Be(256), tlsUntil(500))
+				tlsDirWipeBang(d)
 				return net.acrTcpClose(fd)
 			}
 		}()
@@ -650,6 +697,9 @@ func tlsWriterUpdate(fd int64, d *GrpcTlsDir, closed bool, request bool) AlSym {
 		return tlsWriterLoop(fd, nil, closed)
 	} else {
 		next := tlsWriteUpdate(fd, d, request, tlsUntil(1500))
+		if (next == nil) {
+			tlsDirWipeBang(d)
+		}
 		return tlsWriterLoop(
 			fd,
 			next,
@@ -725,7 +775,13 @@ func tlsReadData(fd int64, d GrpcTlsDir, raw string, client bool, writer AlPid[G
 			if (up == nil) {
 				return nil
 			} else {
-				return tlsReadData(fd, alHead(up), rest, client, writer, until, alTail(up), alWrap((budget - 1)))
+				r2 := tlsReadData(fd, alHead(up), rest, client, writer, until, alTail(up), alWrap((budget - 1)))
+				if (r2 == nil) {
+					tlsDirWipeBang(alHead(up))
+					return nil
+				} else {
+					return r2
+				}
 			}
 		} else if (!(grpctlspostHave(p) == 0)) {
 			return nil
@@ -751,6 +807,7 @@ func tlsReaderLoop(fd int64, d GrpcTlsDir, buf string, raw string, client bool, 
 	if false {
 		r := func() any { if (alLen(buf) > 0) { return []any{d, buf, raw} }; return tlsReadData(fd, d, raw, client, writer, tlsUntil(ms), makeGrpctlspost(nil, 0, 4), 32) }()
 		if ((r == nil) || (alLen(alAt(r, 1)) == 0)) {
+			tlsDirWipeBang(d)
 			if (r == nil) {
 				net.acrTcpClose(fd)
 			}
@@ -763,11 +820,13 @@ func tlsReaderLoop(fd int64, d GrpcTlsDir, buf string, raw string, client bool, 
 			if alTruthy(grpcSend(reply, h2.h2trreadres(me, alSub(data, 0, take)))) {
 				return tlsReaderLoop(fd, alAt(r, 0), alSub(data, take, n), alAt(r, 2), client, writer)
 			} else {
+				tlsDirWipeBang(alAt(r, 0))
 				return alSym("reply-failed")
 			}
 		}
 	}
 	if false {
+		tlsDirWipeBang(d)
 		grpcSend(reply, h2.h2trcloseres(me, true))
 		return alSym("closed")
 	}
@@ -795,6 +854,8 @@ func tlsStartSplit(fd int64, out GrpcTlsDir, in GrpcTlsDir, raw string, client b
 			},
 		)
 		if (!(vecp(w) && alEq(alAt(w, 0), alSym("ok")))) {
+			tlsDirWipeBang(out)
+			tlsDirWipeBang(in)
 			net.acrTcpClose(fd)
 			return nil
 		} else {
@@ -811,6 +872,8 @@ func tlsStartSplit(fd int64, out GrpcTlsDir, in GrpcTlsDir, raw string, client b
 				},
 			)
 			if (!(vecp(r) && alEq(alAt(r, 0), alSym("ok")))) {
+				tlsDirWipeBang(out)
+				tlsDirWipeBang(in)
 				net.acrTcpClose(fd)
 				sup.exitActor(wCmd, alSym("kill"))
 				return nil
@@ -836,13 +899,16 @@ func tlsSplit(conn tls.Tlsconnection) P {
 		} else {
 			_ = owned
 			if false {
-				c := makeGrpctlsdir(cs, ck, ci, alAt(cq, 1), alAt(cq, 2))
-				s := makeGrpctlsdir(ss, sk, si, alAt(sq, 1), alAt(sq, 2))
+				sl := tls.acrTlsDirSlots(owned)
+				c := makeGrpctlsdir(cs, ck, ci, alAt(cq, 1), alAt(cq, 2), alAt(sl, 0), alAt(sl, 1), alAt(sl, 3))
+				s := makeGrpctlsdir(ss, sk, si, alAt(sq, 1), alAt(sq, 2), alAt(sl, 0), alAt(sl, 2), alAt(sl, 4))
 				raw := tls.acrTlsReadAhead(owned)
 				out := func() any { if alTruthy(client) { return c }; return s }()
 				in := func() any { if alTruthy(client) { return s }; return c }()
 				ready := func() any { if alTruthy(tls.acrTlsUpdateOwed(owned)) { return tlsWriteUpdate(fd, out, nil, tlsUntil(1500)) }; return out }()
 				if (ready == nil) {
+					tlsDirWipeBang(out)
+					tlsDirWipeBang(in)
 					net.acrTcpClose(fd)
 					return nil
 				} else {

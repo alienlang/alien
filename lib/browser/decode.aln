@@ -1,17 +1,24 @@
 ;;; lib/browser/decode.aln -- Pure isolated media & font decode domain for AlienBrowser.
 ;;; Decodes PNG, JPEG, GIF, lossless WebP, BMP, and sanitized inline SVG into verified
-;;; compositor BitmapAssets, and parses TrueType (.ttf) fonts under strict BrowserLimits.
+;;; compositor BitmapAssets, parses TrueType (.ttf) fonts, and decodes bounded HTTP Content-Encoding
+;;; bodies (identity, gzip, deflate, RFC 8878 zstd, RFC 7932 Brotli) under strict BrowserLimits.
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §4.4.
 
 (module browser.decode
   (export decode-sniff-image-format
           decode-image-bytes
           decode-font-bytes
-          decode-content-encoding)
+          decode-content-encoding
+          decode-brotli-bytes
+          decode-zstd-body
+          decode-http-body-limits
+          decode-http-body)
 
   (import result :as res)
+  (import browser.verify_sec :as vs)
   (import deflate :as z)
   (import zstd :as zs)
+  (import brotli :as br)
   (import image :as img)
   (import image_codec :as ic)
   (import png :as png)
@@ -28,30 +35,30 @@
 
   ;; Skip leading ASCII whitespace bytes for SVG magic sniffing.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (let ((b (byte s i))) (or (= b 32) (= b 9) (= b 10) (= b 13))))
-      (skip-ws s (+ i 1) n)
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (skip-ws s (fx+ i 1) n)
       i))
 
   ;; Sniff supported image format strictly from magic bytes (fail-closed: returns "" on unknown).
   (def decode-sniff-image-format ((raw str)) -> str
     (let ((n (len raw)))
       (cond
-        ((and (>= n 8) (= (byte raw 0) 137) (= (byte raw 1) 80) (= (byte raw 2) 78) (= (byte raw 3) 71)
-              (= (byte raw 4) 13) (= (byte raw 5) 10) (= (byte raw 6) 26) (= (byte raw 7) 10))
+        ((and (fx>= n 8) (fx= (byte raw 0) 137) (fx= (byte raw 1) 80) (fx= (byte raw 2) 78) (fx= (byte raw 3) 71)
+              (fx= (byte raw 4) 13) (fx= (byte raw 5) 10) (fx= (byte raw 6) 26) (fx= (byte raw 7) 10))
          "png")
-        ((and (>= n 3) (= (byte raw 0) 255) (= (byte raw 1) 216) (= (byte raw 2) 255))
+        ((and (fx>= n 3) (fx= (byte raw 0) 255) (fx= (byte raw 1) 216) (fx= (byte raw 2) 255))
          "jpeg")
-        ((and (>= n 6) (or (equal (sub raw 0 6) "GIF87a") (equal (sub raw 0 6) "GIF89a")))
+        ((and (fx>= n 6) (or (string-eq-at raw 0 "GIF87a") (string-eq-at raw 0 "GIF89a")))
          "gif")
-        ((and (>= n 16) (equal (sub raw 0 4) "RIFF") (equal (sub raw 8 16) "WEBPVP8L"))
+        ((and (fx>= n 16) (string-eq-at raw 0 "RIFF") (string-eq-at raw 8 "WEBPVP8L"))
          "webp")
-        ((and (>= n 2) (= (byte raw 0) 66) (= (byte raw 1) 77))
+        ((and (fx>= n 2) (fx= (byte raw 0) 66) (fx= (byte raw 1) 77))
          "bmp")
         (t
          (let ((i (skip-ws raw 0 n)))
            (cond
-             ((and (<= (+ i 4) n) (equal (bytes-ascii-downcase (sub raw i (+ i 4))) "<svg")) "svg")
-             ((and (<= (+ i 5) n) (equal (bytes-ascii-downcase (sub raw i (+ i 5))) "<?xml")) "svg")
+             ((and (fx<= (fx+ i 4) n) (equal (bytes-ascii-downcase (sub raw i (fx+ i 4))) "<svg")) "svg")
+             ((and (fx<= (fx+ i 5) n) (equal (bytes-ascii-downcase (sub raw i (fx+ i 5))) "<?xml")) "svg")
              (t "")))))))
 
   ;; Convert any decoded image/Image into 8-bit RGBA and register as an owned compositor BitmapAsset.
@@ -78,10 +85,10 @@
            (max-bytes (lim/browserlimits-max-total-decoded-image-bytes l))
            (max-img (lim/browserlimits-max-image-bytes l))
            (max-resp (lim/browserlimits-max-response-bytes l))
-           (max-in (if (< max-img max-resp) max-img max-resp)))
+           (max-in (if (fx< max-img max-resp) max-img max-resp)))
       (cond
-        ((> (len raw) max-img) (res/Err "ERR_LIMIT: image payload exceeds max_image_bytes"))
-        ((> (len raw) max-resp) (res/Err "ERR_LIMIT: image payload exceeds max_response_bytes"))
+        ((fx> (len raw) max-img) (res/Err "ERR_LIMIT: image payload exceeds max_image_bytes"))
+        ((fx> (len raw) max-resp) (res/Err "ERR_LIMIT: image payload exceeds max_response_bytes"))
         (t
          (let* ((fmt (decode-sniff-image-format raw))
                 (ilim (img/image-limits 8192 8192 max-px max-bytes))
@@ -127,11 +134,11 @@
     (let* ((l (lim/browser-clamp-limits limits))
            (max-font (lim/browserlimits-max-font-bytes l))
            (max-resp (lim/browserlimits-max-response-bytes l))
-           (max-fb (if (< max-font max-resp) max-font max-resp))
+           (max-fb (if (fx< max-font max-resp) max-font max-resp))
            (tlim (ttf/ttf-limits max-fb 64 65535 256 4096 8 64)))
       (cond
-        ((> (len raw) max-font) (res/Err "ERR_LIMIT: font payload exceeds max_font_bytes"))
-        ((> (len raw) max-resp) (res/Err "ERR_LIMIT: font payload exceeds max_response_bytes"))
+        ((fx> (len raw) max-font) (res/Err "ERR_LIMIT: font payload exceeds max_font_bytes"))
+        ((fx> (len raw) max-resp) (res/Err "ERR_LIMIT: font payload exceeds max_response_bytes"))
         (t (ttf/ttf-parse-opts raw tlim)))))
 
   ;; Trim leading and trailing ASCII spaces/tabs from a Content-Encoding token.
@@ -145,7 +152,76 @@
       (trim-enc-hi s lo (fx- hi 1))
       hi))
 
-  ;; Bounded HTTP Content-Encoding decoder supporting identity, gzip, deflate (zlib + raw), and RFC 8878 zstd.
+  ;; Brotli sliding-window ceiling (4 MiB): streams declaring a larger WBITS window fail closed.
+  (def- BROTLI-MAX-WINDOW () -> i64 4194304)
+
+  ;; Map every BrotliOutcome variant to a fail-closed Result, re-checking output & ratio caps via Lean-verified `sec-brotli-budget-ok`.
+  (def- brotli-outcome-result ((o br/BrotliOutcome) (raw-len i64) (max-out i64)) -> (res/Result str str)
+    (match o
+      ((br/BrotliOk out)
+       (let* ((rl (cond ((fx< raw-len 0) 0) ((fx> raw-len 100000000) 100000000) (t raw-len)))
+              (ol (len out))
+              (mo (cond ((fx< max-out 0) 0) ((fx> max-out 67108864) 67108864) (t max-out))))
+         (if (or (fx> ol max-out) (not (fx= (vs/sec-brotli-budget-ok rl (if (fx> ol 100000000) 100000000 ol) mo 22) 1)))
+           (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget")
+           (res/Ok out))))
+      ((br/BrotliOutputLimit) (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget"))
+      ((br/BrotliWindowLimit) (res/Err "ERR_DECOMPRESS_BOMB: br window limit"))
+      ((br/BrotliWorkBudget) (res/Err "ERR_DECOMPRESS_BOMB: br work budget"))
+      ((br/BrotliUnsupported why) (res/Err (cat "ERR_BROTLI: unsupported stream feature " why)))
+      ((br/BrotliCorrupt why) (res/Err (cat "ERR_BROTLI: corrupt stream " why)))
+      ((br/BrotliTrailing) (res/Err "ERR_BROTLI: trailing bytes after final meta-block"))))
+
+  ;; Pre-decompression output ceiling matching Lean-verified budget guards:
+  ;; min(max-out, 64 MiB, max(256 KiB, 20 * raw-len)), overflow-safe so bombs never allocate beyond ratio budget.
+  (def- pre-decompress-cap ((raw-len i64) (max-out i64)) -> i64
+    (let* ((mo (if (fx> max-out 67108864) 67108864 max-out))
+           (r20 (if (fx> raw-len 3355443) 67108864 (fx* raw-len 20)))
+           (rcap (if (fx> r20 262144) r20 262144)))
+      (if (fx< mo rcap) mo rcap)))
+
+  ;; Decode one RFC 7932 Brotli body with at most `max-out` output bytes (ratio-capped pre-decode) and 4 MiB window cap.
+  ;; Fails closed with ERR_BROTLI on dictionary self-check failure, corrupt, unsupported, or trailing input.
+  (def decode-brotli-bytes ((raw str) (max-out i64)) -> (res/Result str str)
+    (if (fx< max-out 0)
+      (res/Err "ERR_BROTLI: negative output budget")
+      (let ((eff (pre-decompress-cap (len raw) max-out)))
+        (match (br/brotli-dict-load)
+          ((res/Err e) (res/Err (cat "ERR_BROTLI: static dictionary self-check failed " e)))
+          ((res/Ok d) (brotli-outcome-result (br/brotli-decompress-limits d raw eff (BROTLI-MAX-WINDOW)) (len raw) eff))))))
+
+  ;; Zstd sliding-window ceiling (8 MiB) and sequence work ceiling (2M sequences).
+  (def- ZSTD-MAX-WINDOW () -> i64 8388608)
+
+  (def- ZSTD-MAX-SEQUENCES () -> i64 2000000)
+
+  ;; Decode RFC 8878 Zstandard body under unified pre-decompression bomb cap, 8 MiB window, and shared whole-body
+  ;; 2M sequence, 64 empty-block, and 64 frame budgets (blocks concatenated-frame & empty-Huffman-block DoS).
+  (def decode-zstd-body ((raw str) (max-out i64)) -> (res/Result str str)
+    (if (fx< max-out 0)
+      (res/Err "ERR_DECOMPRESS_ZSTD: negative output budget")
+      (let ((cap (pre-decompress-cap (len raw) max-out)))
+        (match (zs/decompress-stream-budget raw cap (ZSTD-MAX-WINDOW) (ZSTD-MAX-SEQUENCES) 64 64)
+          ((res/Err err)
+           (match err
+             ((zs/ZstdOutputLimit) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds budget"))
+             ((zs/ZstdWorkBudget) (res/Err "ERR_DECOMPRESS_BOMB: zstd work budget exceeded"))
+             ((zs/ZstdUnsupported why)
+              (if (fx>= (string-find why "window" 0) 0)
+                (res/Err (cat "ERR_DECOMPRESS_BOMB: " why))
+                (res/Err (cat "ERR_DECOMPRESS_ZSTD: " why))))
+             ((zs/ZstdCorrupt why) (res/Err (cat "ERR_DECOMPRESS_ZSTD: " why)))
+             ((zs/ZstdTrailing) (res/Err "ERR_DECOMPRESS_ZSTD: trailing bytes"))))
+          ((res/Ok out)
+           (let* ((rl (let ((n (len raw))) (if (fx> n 100000000) 100000000 n)))
+                  (ol (len out))
+                  (olc (if (fx> ol 100000000) 100000000 ol)))
+             (if (or (fx> ol cap)
+                     (not (fx= (vs/sec-zstd-budget-ok rl olc (ZSTD-MAX-WINDOW) (ZSTD-MAX-SEQUENCES)) 1)))
+               (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget")
+               (res/Ok out))))))))
+
+  ;; Bounded HTTP Content-Encoding decoder supporting identity, gzip, deflate (zlib + raw), RFC 8878 zstd, and RFC 7932 br.
   ;; Enforces input cap, overflow-safe inflation ratio cap (`max_decompress_ratio`), output byte ceiling, and
   ;; zstd window/sequence work budgets (fail-closed against decompression bombs and stacked/unknown encodings).
   (def decode-content-encoding ((encoding str) (raw-body str) (limits lim/BrowserLimits)) -> (res/Result str str)
@@ -177,9 +253,14 @@
                  ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_DEFLATE: " e)))
                  ((res/Ok out)
                   (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: deflate exceeded budget") (res/Ok out))))))
-            ((equal enc "zstd")
-             (match (zs/decompress-budgets raw-body "" eff-max 8388608 4194304)
-               ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_ZSTD: " e)))
-               ((res/Ok out)
-                (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget") (res/Ok out)))))
-            (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc)))))))))
+            ((equal enc "zstd") (decode-zstd-body raw-body eff-max))
+            ((equal enc "br") (decode-brotli-bytes raw-body eff-max))
+            (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc))))))))
+
+  ;; Decode an HTTP body under explicit BrowserLimits (case-insensitive identity, gzip, deflate, zstd, br).
+  (def decode-http-body-limits ((encoding str) (raw-body str) (limits lim/BrowserLimits)) -> (res/Result str str)
+    (decode-content-encoding encoding raw-body limits))
+
+  ;; Decode an HTTP body under default BrowserLimits (case-insensitive identity, gzip, deflate, zstd, br).
+  (def decode-http-body ((encoding str) (raw-body str)) -> (res/Result str str)
+    (decode-content-encoding encoding raw-body (lim/browser-default-limits))))

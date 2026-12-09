@@ -2121,6 +2121,15 @@ static void test_recovery(void) {
     CHECK(rev != NULL && rev->i32 == 3);
     REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
 
+    /* Wave 19D: recovery FULL_RESET fails closed on AM_ROLLOVER_LIMIT with zero epoch advance. */
+    {
+        uint32_t saved_ep = app->next_view_epoch;
+        app->next_view_epoch = AM_ROLLOVER_LIMIT;
+        CHECK_EQ(am_app_emit_recovery_reset(app, &pe), AM_ERR_EPOCH_EXHAUSTED);
+        CHECK_EQ(app->next_view_epoch, AM_ROLLOVER_LIMIT);
+        app->next_view_epoch = saved_ep;
+    }
+
     /* host-sync divergence -> recovery, damped on the recorded mismatch */
     uint32_t ep = am_app_committed_view_epoch(app);
     ev_begin(&e, 0, ep + 77, 5);

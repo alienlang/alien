@@ -2,16 +2,22 @@
 ;;; Verifies SWAR HTML/attr/ID/URL escaping boundaries & UTF-8, flat defview & chunked SafeHtml parity,
 ;;; Reader ReadCache MVCC invalidation on write/update/delete, Writer strict-FIFO group commit + rollback
 ;;; isolation, RevokeWm empty-fast-path fail-closed revocation, H1 keep-alive head reuse & smuggling guards,
-;;; bitmask singleton header checking, and sharded DrainCoord admission.
+;;; bitmask singleton header checking, and sharded DrainCoord admission; Phase 7 adds the compact session payload,
+;;; the %-free ASCII form fast path and case-insensitive singleton header replacement; Lane D adds compiled DxPlan
+;;; reuse, plan-rendered chunking parity and the short clean-label HTML text escape fast path; the request-shell
+;;; lane adds lazy SID/CSRF entropy, validated-nonce CSP, cached cookie AAD, the exact security-header fast path and
+;;; keep-alive entropy pool uniqueness.
 (import result :as res)
 (import acr_net :as net)
 (import db.store :as db)
 (import db.types :as dbt)
+(import json :as json)
 (import mvc.app :as app)
 (import mvc.changeset :as chg)
 (import mvc.controller :as ctl)
 (import mvc.core :as core)
 (import mvc.form :as form)
+(import mvc.rowpack :as rp)
 (import mvc.schema :as sch)
 (import mvc.session :as sess)
 (import crypto :as crypto)
@@ -185,6 +191,121 @@
       (chk "flat-for-no-capture" (equal cap-for "<div><p>outer</p><p>a</p><p>inner</p><p>b</p><p>inner</p><p>outer</p></div>"))
       (chk "flat-when14-true" (equal w14-on "<div><p>ok</p><p>y3</p><p>y5</p><p>y7</p><p>y9</p><p>y11</p><p>y13</p></div>"))
       (chk "flat-when14-false" (equal w14-off "<div><p>n2</p><p>n4</p><p>n6</p><p>n8</p><p>n10</p><p>n12</p><p>n14</p></div>")))))
+
+;; Escape s after a non-empty prefix with the public SWAR text escaper (prefix kept, so the result is appended).
+(def- lane-d-esc ((s str)) -> str (strbuf-to-str (html/strbuf-push-html-text! (strbuf-push-str! (strbuf-new 8) "<") s)))
+
+;; Byte alphabet for the short-string escape sweep: specials, "#", C0, DEL, high bytes and plain ASCII.
+(def- lane-d-alpha () -> (list i64) (list 0 9 31 32 34 35 38 39 60 62 97 127 128 255))
+
+;; Check every string pfx + b (b in xs) and, while depth > 1, its extensions against the reference escaper.
+(def- lane-d-sweep ((pfx str) (xs (list i64)) (depth i64)) -> bool
+  (if (null xs) t
+    (let ((s (cat pfx (bytes-byte (car xs)))))
+      (and (equal (lane-d-esc s) (cat "<" (ref-esc-text s)))
+           (or (fx<= depth 1) (lane-d-sweep s (lane-d-alpha) (fx- depth 1)))
+           (lane-d-sweep pfx (cdr xs) depth)))))
+
+;; Check one byte b at every position p of every clean 4..6 byte label against the reference escaper.
+(def- lane-d-place ((n i64) (p i64) (xs (list i64))) -> bool
+  (cond
+    ((fx> n 6) t)
+    ((fx>= p n) (lane-d-place (fx+ n 1) 0 (lane-d-alpha)))
+    ((null xs) (lane-d-place n (fx+ p 1) (lane-d-alpha)))
+    (t (let ((s (cat (sub "abcdef" 0 p) (bytes-byte (car xs)) (sub "uvwxyz" 0 (fx- (fx- n p) 1)))))
+         (and (equal (lane-d-esc s) (cat "<" (ref-esc-text s))) (lane-d-place n p (cdr xs)))))))
+
+;; Lane D: the short clean-label escape fast path is byte-identical on every 1..3 byte string over the sweep
+;; alphabet and every single-byte placement in 4..6 byte labels; a compiled DxPlan reused across calls renders
+;; exactly like html-dx-render-flat (malformed plans seal the empty document); and a plan-rendered page keeps one
+;; chunk under the direct chunk size while a 40 KiB page splits with exact rejoin parity.
+(def- test-lane-d-plans-chunks-escape () -> bool
+  (let* ((div-c (html/html-prog-char (html/html-prog-tag-code 'div)))
+         (ul-c (html/html-prog-char (html/html-prog-tag-code 'ul)))
+         (li-c (html/html-prog-char (html/html-prog-tag-code 'li)))
+         (h0 (html/html-prog-char 0))
+         (p1 (cat "o" div-c "t" h0 "i" "c"))
+         (p2 (cat "o" ul-c "[" h0 "o" li-c "t" h0 "c" "]" "c"))
+         (plan1 (html/html-dx-compile-flat p1))
+         (plan2 (html/html-dx-compile-flat p2))
+         (bad (html/html-dx-compile-flat (cat "o" div-c "q")))
+         (r1a (html/safehtml-bytes (html/html-dx-exec-compiled plan1 (list "a<b") (list 7) nil 256)))
+         (r1b (html/safehtml-bytes (html/html-dx-exec-compiled plan1 (list "x&y") (list -3) nil 256)))
+         (r2a (html/safehtml-bytes (html/html-dx-exec-compiled plan2 (list "a" "b>" "c") (list 3) nil 256)))
+         (r2b (html/safehtml-bytes (html/html-dx-exec-compiled plan2 nil (list 0) nil 256)))
+         (big2 (cb-text 2000))
+         (big40 (cb-text 40000))
+         (d2 (html/html-dx-exec-compiled (html/html-dx-compile-flat (cat "o" div-c "t" h0 "c")) (list big2) nil nil 4096))
+         (d40 (html/html-dx-render-flat (cat "o" div-c "t" h0 "t" h0 "c") (list big40 big40) nil nil 4096))
+         (b40 (html/safehtml-bytes d40)))
+    (and
+      (chk "lane-d-short-sweep" (lane-d-sweep "" (lane-d-alpha) 3))
+      (chk "lane-d-short-place" (lane-d-place 4 0 (lane-d-alpha)))
+      (chk "lane-d-short-clean" (equal (lane-d-esc "Alice") "<Alice"))
+      (chk "lane-d-plan-reuse-a" (equal r1a "<div>a&lt;b7</div>"))
+      (chk "lane-d-plan-reuse-b" (equal r1b "<div>x&amp;y-3</div>"))
+      (chk "lane-d-plan-parity" (equal r1a (html/safehtml-bytes (html/html-dx-render-flat p1 (list "a<b") (list 7) nil 256))))
+      (chk "lane-d-plan-repeat" (equal r2a "<ul><li>a</li><li>b&gt;</li><li>c</li></ul>"))
+      (chk "lane-d-plan-repeat-empty" (equal r2b "<ul></ul>"))
+      (chk "lane-d-plan-malformed" (equal (html/safehtml-bytes (html/html-dx-exec-compiled bad (list "x") nil nil 256)) ""))
+      (chk "lane-d-chunk-2k-one" (and (fx= (len (html/safehtml-chunks-list d2)) 1)
+                                      (equal (html/safehtml-bytes d2) (cat "<div>" big2 "</div>"))))
+      (chk "lane-d-chunk-40k-split" (and (fx>= (len (html/safehtml-chunks-list d40)) 2)
+                                         (fx= (html/safehtml-byte-len d40) (len b40))
+                                         (equal (bytes-concat (html/safehtml-chunks-list d40)) b40)
+                                         (equal b40 (cat "<div>" big40 big40 "</div>")))))))
+
+;; Build a binary DAG of d nested DxFrames where each level repeats its child twice (2^d total steps).
+(def- dx-dag-frame ((d i64) (leaf html/DxFrame)) -> html/DxFrame
+  (if (fx<= d 0) leaf (dx-dag-frame (fx- d 1) (html/html-dx-frame #() (vec (html/DxRep (list leaf leaf)))))))
+
+;; Build a d-level nested empty-body repeat direct program wrapped in <div>...</div>.
+(def- dx-dag-prog ((d i64) (h0 str) (inner str)) -> str
+  (if (fx<= d 0) inner (dx-dag-prog (fx- d 1) h0 (cat "[" h0 inner "]"))))
+
+;; Build an int-operand list for a 2-level nested repeat: outer count followed by outer copies of inner count.
+(def- repeat-ints ((outer i64) (inner i64) (acc (list i64))) -> (list i64)
+  (if (fx<= outer 0) acc (repeat-ints (fx- outer 1) inner (cons inner acc))))
+
+;; Build a list of n copies of string s (tail-recursive so large row counts use O(1) stack).
+(def- repeat-str ((n i64) (s str) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-str (fx- n 1) s (cons s acc))))
+
+;; A3-M6 regression: empty-body DxRepeat with huge counts (flat single, flat nested, and frame DAG) fails closed within
+;; DX-MAX-STEPS (16,777,216), while a valid 600,000-row document (~6 MB, > 1M steps, < 16 MiB) renders intact.
+(def- test-dx-repeat-step-budget () -> bool
+  (let* ((div-c (html/html-prog-char (html/html-prog-tag-code 'div)))
+         (ul-c (html/html-prog-char (html/html-prog-tag-code 'ul)))
+         (li-c (html/html-prog-char (html/html-prog-tag-code 'li)))
+         (h0 (html/html-prog-char 0))
+         (empty-rep-plan (html/html-dx-compile-flat (cat "o" div-c "[" h0 "]" "c")))
+         (nested-rep-plan (html/html-dx-compile-flat (cat "o" div-c "[" h0 "[" h0 "]" "]" "c")))
+         (rows-plan (html/html-dx-compile-flat (cat "o" ul-c "[" h0 "o" li-c "t" h0 "c" "]" "c")))
+         (ok-small (html/safehtml-bytes (html/html-dx-exec-compiled empty-rep-plan nil (list 5) nil 256)))
+         (spin-huge (html/safehtml-bytes (html/html-dx-exec-compiled empty-rep-plan nil (list 100000000) nil 256)))
+         (nested-ints (cons 5000 (repeat-ints 5000 5000 nil)))
+         (spin-nested (html/safehtml-bytes (html/html-dx-exec-compiled nested-rep-plan nil nested-ints nil 256)))
+         (dag-prog (cat "o" div-c (dx-dag-prog 25 h0 "") "c"))
+         (dag-frame (dx-dag-frame 25 (html/html-dx-frame #() #())))
+         (spin-dag (html/safehtml-bytes (html/html-dx-render dag-prog dag-frame 256)))
+         (big-doc (html/html-dx-exec-compiled rows-plan (repeat-str 600000 "x" nil) (list 600000) nil 4096))
+         (big-bytes (html/safehtml-bytes big-doc)))
+    (and
+      (chk "a3-m6-empty-repeat-small-ok" (equal ok-small "<div></div>"))
+      (chk "a3-m6-empty-repeat-100m-bounded-empty" (equal spin-huge ""))
+      (chk "a3-m6-nested-empty-repeat-bounded-empty" (equal spin-nested ""))
+      (chk "a3-m6-frame-dag-bounded-empty" (equal spin-dag ""))
+      (chk "a3-m6-valid-600k-rows-intact"
+        (and (fx= (html/safehtml-byte-len big-doc) 6000009)
+             (fx= (len big-bytes) 6000009)
+             (equal (sub big-bytes 0 24) "<ul><li>x</li><li>x</li>")
+             (equal (sub big-bytes 5999994 6000009) "<li>x</li></ul>"))))))
+
+;; n bytes of clean filler text for chunking checks.
+(def- cb-text ((n i64)) -> str (strbuf-to-str (cb-fill (strbuf-new n) n)))
+
+;; Append n copies of "x" to sb.
+(def- cb-fill ((sb !strbuf) (n i64)) -> !strbuf (if (fx<= n 0) sb (cb-fill (strbuf-push-byte! sb 120) (fx- n 1))))
 
 ;; Verify ReadCache key collision resistance, tx-id invalidation, and entry/byte bounds.
 (def- test-read-cache-pure () -> bool
@@ -678,7 +799,12 @@
             (_cl (net/acr-tcp-close fd))
             (_st (app/mvc-drain-stop h 3000)))
        (and
+         (chk "seal-ka-pipe-p3-200" (has-sub (car p3) "HTTP/1.1 200 "))
+         (chk "seal-ka-pipe-p4-200" (has-sub (car p4) "HTTP/1.1 200 "))
+         (chk "seal-ka-pipe-p5-200" (has-sub (car p5) "HTTP/1.1 200 "))
          (chk "seal-ka-pipe-b3-nonempty" (has-sub b3 "\"n\":\""))
+         (chk "seal-ka-pipe-b4-nonempty" (has-sub b4 "\"n\":\""))
+         (chk "seal-ka-pipe-b5-nonempty" (has-sub b5 "\"n\":\""))
          (chk "seal-ka-pipe-b3-ne-b4" (not (equal b3 b4)))
          (chk "seal-ka-pipe-b3-ne-b5-no-entropy-replay" (not (equal b3 b5)))
          (chk "seal-ka-pipe-b4-ne-b5" (not (equal b4 b5))))))))
@@ -738,17 +864,551 @@
          (st-get (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-get env ent "nonce0123456789ab" look act)))
          (st-je (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-json-e env ent "nonce0123456789ab" look act)))
          (st-jb (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-json-b env ent "nonce0123456789ab" look act)))
-         (st-me (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-mp-e env ent "nonce0123456789ab" look act))))
+         (st-me (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-mp-e env ent "nonce0123456789ab" look act)))
+         (mk-get (match (params/params-check-headers-mask r-get) ((res/Ok m) m) (_ -1)))
+         (mk-je (match (params/params-check-headers-mask r-json-e) ((res/Ok m) m) (_ -1)))
+         (st-ct0 (wt/webresp-status (ctl/mvc-dispatch-pure-pre-checked-ct dcfg tbl r-get env ent "nonce0123456789ab" nil nil look act)))
+         (st-ct1 (wt/webresp-status (ctl/mvc-dispatch-pure-pre-checked-ct dcfg tbl r-json-e env ent "nonce0123456789ab" nil t look act))))
     (and
       (chk "seal-bearer-get-empty-200" (fx= st-get 200))
       (chk "seal-bearer-json-reqempty-400" (fx= st-je 400))
       (chk "seal-bearer-json-reqbytes-empty-400" (fx= st-jb 400))
-      (chk "seal-bearer-bad-multipart-reqempty-400" (fx= st-me 400)))))
+      (chk "seal-bearer-bad-multipart-reqempty-400" (fx= st-me 400))
+      (chk "seal-header-mask-ct-bit" (and (fx= (fxand mk-get 8) 0) (not (fx= (fxand mk-je 8) 0))))
+      (chk "seal-bearer-prechecked-ct-parity" (and (fx= st-ct0 200) (fx= st-ct1 400))))))
+
+;; Scalar form value for k, or "" when absent or ambiguous.
+(def- p7-param ((raw core/RawParams) (k str)) -> str
+  (match (core/rawparams-get-scalar raw k) ((res/Ok v) (or v "")) ((res/Err _) "")))
+
+;; Value part of a Set-Cookie line "<name>=<value>; ...".
+(def- p7-cookie-val ((line str)) -> str
+  (let ((eq0 (bytes-find-byte line 0 61))) (sub line (fx+ eq0 1) (bytes-find-byte line 0 59))))
+
+;; Seal raw plaintext payload p with the real cookie AEAD and open it as a session at now.
+(def- p7-open-raw ((cc mw/CookieCfg) (p str) (now i64)) -> (res/Result mvc/SessionData str)
+  (match (mw/cookie-seal cc "123456789012" p 1700000000)
+    ((res/Ok line) (sess/session-cookie-open cc (p7-cookie-val line) now))
+    ((res/Err e) (res/Err e))))
+
+;; True iff a raw payload is rejected on open.
+(def- p7-rejected ((cc mw/CookieCfg) (p str)) -> bool
+  (match (p7-open-raw cc p 1700000100) ((res/Err _) t) (_ nil)))
+
+;; Seal sd, reopen it, and return (opened-session . opened-plaintext-payload).
+(def- p7-roundtrip ((cc mw/CookieCfg) (sd mvc/SessionData)) -> (pair mvc/SessionData str)
+  (let* ((line (match (sess/session-cookie-seal cc "abcdefghijkl" sd 1700000000) ((res/Ok l) l) ((res/Err e) (error e))))
+         (v (p7-cookie-val line))
+         (o (match (sess/session-cookie-open cc v 1700000100) ((res/Ok x) x) ((res/Err e) (error e))))
+         (pl (match (mw/cookie-open cc v 1700000100) ((res/Ok x) x) ((res/Err e) (error e)))))
+    (cons o pl)))
+
+;; Same fields (sid, uid, epoch, absolute expiry, flash) on two sessions.
+(def- p7-same-session ((a mvc/SessionData) (b mvc/SessionData)) -> bool
+  (and (equal (mvc/sessiondata-sid a) (mvc/sessiondata-sid b)) (fx= (mvc/sessiondata-uid a) (mvc/sessiondata-uid b))
+       (fx= (mvc/sessiondata-epoch a) (mvc/sessiondata-epoch b)) (fx= (mvc/sessiondata-abs-exp a) (mvc/sessiondata-abs-exp b))
+       (equal (mvc/flash-message (mvc/sessiondata-flash a)) (mvc/flash-message (mvc/sessiondata-flash b)))))
+
+;; Phase 7: compact session payload (strict parse, JSON compatibility), %-free ASCII form fast path, header replacement.
+(def- test-p7-session-form-headers () -> bool
+  (let* ((key "0123456789abcdef0123456789abcdef")
+         (cc (mw/make-cookiecfg "sid" "k1" (put (map) "k1" key) "127.0.0.1" nil 3600 "Lax"))
+         (sid "AbCdEfGhIjKlMnOpQr_-0w")
+         (anon (mvc/make-sessiondata sid 0 0 1700086400 (mvc/FlashNone) t))
+         (user (mvc/make-sessiondata sid 42 7 1700086400 (mvc/FlashNone) t))
+         (flash (mvc/make-sessiondata sid 42 7 1700086400 (mvc/FlashNotice "Saved <ok>") t))
+         (huge (mvc/make-sessiondata sid 1000000000000000000 0 1700086400 (mvc/FlashNone) t))
+         (ra (p7-roundtrip cc anon)) (ru (p7-roundtrip cc user)) (rf (p7-roundtrip cc flash)) (rh (p7-roundtrip cc huge))
+         (legacy (p7-open-raw cc (cat "{\"sid\":\"" sid "\",\"uid\":42,\"ep\":7,\"abs\":1700086400}") 1700000100))
+         (good (p7-open-raw cc (cat "~" sid ".42.7.1700086400.") 1700000100))
+         (f-clean (params/params-parse-form "title=Bench+Post+1&body=Hello+world+safe+post&_csrf=Ab-_09"))
+         (f-pct (params/params-parse-form "title=a%20b+c&body=caf%C3%A9"))
+         (f-raw8 (params/params-parse-form (cat "title=caf" (bytes-byte 195) (bytes-byte 169) "&body=x")))
+         (f-bad8 (params/params-parse-form (cat "title=" (bytes-byte 255))))
+         (f-nul (params/params-parse-form (cat "a" (bytes-byte 0) "b=1")))
+         (r2 (wt/resp-with-header (wt/resp-with-header (wt/resp-empty 303) "location" "/a") "Location" "/b"))
+         (r3 (wt/resp-with-header (wt/resp-with-header (wt/resp-empty 200) "CACHE-CONTROL" "x") "Cache-Control" "y")))
+    (and
+      (chk "p7-compact-anon-roundtrip" (and (p7-same-session (car ra) anon) (string-eq-at (cdr ra) 0 "~")))
+      (chk "p7-compact-fits-one-chacha-block" (fx<= (fx+ 11 (len (cdr ra))) 64))
+      (chk "p7-compact-user-roundtrip" (and (p7-same-session (car ru) user) (equal (cdr ru) (cat "~" sid ".42.7.1700086400."))))
+      (chk "p7-flash-keeps-json" (and (p7-same-session (car rf) flash) (string-eq-at (cdr rf) 0 "{")))
+      (chk "p7-19-digit-uid-keeps-json" (and (p7-same-session (car rh) huge) (string-eq-at (cdr rh) 0 "{")))
+      (chk "p7-legacy-json-cookie-opens" (match legacy ((res/Ok o) (p7-same-session o user)) (_ nil)))
+      (chk "p7-compact-raw-opens" (match good ((res/Ok o) (p7-same-session o user)) (_ nil)))
+      (chk "p7-compact-strict-rejects"
+        (and (p7-rejected cc (cat "~" sid ".42.7.1700086400"))
+             (p7-rejected cc (cat "~" sid ".42.7.1700086400.x"))
+             (p7-rejected cc (cat "~" sid ".042.7.1700086400."))
+             (p7-rejected cc (cat "~" sid ".-1.0.1700086400."))
+             (p7-rejected cc (cat "~" sid "..7.1700086400."))
+             (p7-rejected cc (cat "~" sid ".0.1.1700086400."))
+             (p7-rejected cc (cat "~" sid ".42.7.1700000050."))
+             (p7-rejected cc (cat "~" sid ".1000000000000000000.7.1700086400."))
+             (p7-rejected cc (cat "~" (sub sid 0 21) ".42.7.1700086400."))
+             (p7-rejected cc (cat "~AbCdEfGhIjKlMnOpQr_-0x.42.7.1700086400."))
+             (p7-rejected cc (cat "~AbCdEfGhIjKlMnOpQr.-0w.42.7.1700086400."))
+             (p7-rejected cc "~")))
+      (chk "p7-form-clean-fast-path"
+        (match f-clean
+          ((res/Ok raw) (and (equal (p7-param raw "title") "Bench Post 1")
+                             (equal (p7-param raw "body") "Hello world safe post")
+                             (equal (p7-param raw "_csrf") "Ab-_09")))
+          (_ nil)))
+      (chk "p7-form-percent-path"
+        (match f-pct
+          ((res/Ok raw) (and (equal (p7-param raw "title") "a b c")
+                             (equal (p7-param raw "body") (cat "caf" (bytes-byte 195) (bytes-byte 169)))))
+          (_ nil)))
+      (chk "p7-form-raw-utf8-ok" (match f-raw8 ((res/Ok _) t) (_ nil)))
+      (chk "p7-form-raw-bad-utf8-rejected" (match f-bad8 ((res/Err e) (eq (core/paramerr-code e) 'bad-utf8)) (_ nil)))
+      (chk "p7-form-clean-nul-key-rejected" (match f-nul ((res/Err e) (eq (core/paramerr-code e) 'bad-key)) (_ nil)))
+      (chk "p7-resp-with-header-replaces-ci"
+        (and (equal (wt/webresp-headers r2) (list (cons "Location" "/b")))
+             (equal (wt/webresp-headers r3) (list (cons "Cache-Control" "y"))))))))
+
+;; Rich model with exposed i64/str/bool, middle :expose nil column, and trailing :secret column.
+(mdl/defmodel P6JsonRich
+  (:table-id 23)
+  (:pk id i64 :auto t :expose t)
+  (:col title str :permit (create) :expose t)
+  (:col mid-hidden str :permit (create) :expose nil)
+  (:col active bool :permit (create) :expose t)
+  (:col body str :permit (create) :expose t)
+  (:col secret-tok str :permit (create) :expose nil :secret t))
+
+;; Model with hidden PK, exposed str + trailing exposed i64, and trailing :expose nil column.
+(mdl/defmodel P6JsonTrailInt
+  (:table-id 24)
+  (:pk id i64 :auto t :expose nil)
+  (:col note str :permit (create) :expose t)
+  (:col score i64 :permit (create) :expose t)
+  (:col tail-hidden str :permit (create) :expose nil))
+
+;; Model with hidden PK and only hidden/secret columns (zero exposed columns -> "{}").
+(mdl/defmodel P6JsonHiddenOnly
+  (:table-id 25)
+  (:pk id i64 :auto t :expose nil)
+  (:col secret-a str :permit (create) :expose nil :secret t)
+  (:col hidden-b i64 :permit (create) :expose nil))
+
+(mig/defmigration m-p6-json-init (:version 2) (:schema-key "p6-json:v1")
+  (:up (lambda ((tx db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+         (res/result-and-then (db/db-txn-create-table tx (p6jsonrich-schema))
+           (lambda ((tx1 db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+             (res/result-and-then (db/db-txn-create-table tx1 (p6jsontrailint-schema))
+               (lambda ((tx2 db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+                 (db/db-txn-create-table tx2 (p6jsonhiddenonly-schema)))))))))
+
+;; Build n unindexed P6FastPost DbRow values with placeholder PK=0 for bulk auto-PK staging tests.
+(def- lanec-mk-fast-rows ((n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx<= n 0) acc
+    (lanec-mk-fast-rows (fx- n 1) (cons (p6fastpost->dbrow (make-p6fastpost 0 "t" "b" 1)) acc))))
+
+;; Stage explicit integer PKs from list pks into table tid on tx via db-txn-put.
+(def- lanec-put-explicit-pks ((tx db/DbTxn) (tid i64) (pks (list i64))) -> db/DbTxn
+  (if (null pks) tx
+    (let ((pk (car pks)))
+      (match (db/db-txn-put tx tid (p6fastpost->dbrow (make-p6fastpost pk "ex" "body" 1)))
+        ((res/Ok tx1) (lanec-put-explicit-pks tx1 tid (cdr pks)))
+        ((res/Err e) (error (cat "lanec explicit put failed: " (dbt/db-err-msg e))))))))
+
+;; True iff staging result r failed closed with DbErrConflict.
+(def- lanec-conflict-p ((r (res/Result (pair db/DbTxn i64) dbt/DbErr))) -> bool
+  (match r ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+
+;; Fire n sequential P6FastPost creates against repo, returning (ok-count . err-count).
+(def- lanec-burst-count ((repo mdl/MvcRepo) (i i64) (n i64) (ok i64) (errs i64)) -> (pair i64 i64) (!io !actors)
+  (if (fx> i n) (cons ok errs)
+    (let ((raw (core/rawparams-from-pairs (list (cons "title" (cat "Lim-" (str i))) (cons "body" "payload")))))
+      (match (p6fastpost-permit-create raw)
+        ((res/Err _) (lanec-burst-count repo (fx+ i 1) n ok (fx+ errs 1)))
+        ((res/Ok perm)
+         (match (p6fastpost-create! repo (p6fastpost-changeset-create perm))
+           ((res/Ok _) (lanec-burst-count repo (fx+ i 1) n (fx+ ok 1) errs))
+           ((res/Err _) (lanec-burst-count repo (fx+ i 1) n ok (fx+ errs 1)))))))))
+
+;; Verify monotonic batch PK collision fallback (explicit PK ahead of seq, inside range, and after staged top delete).
+(def- test-lanec-mono-pk-collisions () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((tid (p6fastpost-table-id))
+         (ddb0 (match (mig/disk-db-create "" "lanec-pk-coll" (mig/DurableMemory) 100000) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb1 (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000)))
+         (snap0 (mig/diskdb-snap ddb1))
+         ;; Case 1: explicit PK 5 placed ahead of seq=3; batch allocates 4..8 and must fail closed with DbErrConflict.
+         (tx1 (lanec-put-explicit-pks (db/db-txn-begin snap0 0 0) tid (list 1 2 3 5)))
+         (r1-on (rf/stage-unindexed-auto-puts-opts tx1 tid 3 (lanec-mk-fast-rows 5 nil) t))
+         (r1-off (rf/stage-unindexed-auto-puts-opts tx1 tid 3 (lanec-mk-fast-rows 5 nil) nil))
+         (r1-wrap (rf/stage-unindexed-auto-puts tx1 tid 3 (lanec-mk-fast-rows 5 nil)))
+         ;; Case 2: committed base with PKs 1..50 + explicit PK 100; batch 51..110 must fail closed with DbErrConflict.
+         (ddb2 (match (mig/disk-db-exec-txn-checked ddb1
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                          (res/Ok (cons (lanec-put-explicit-pks tx tid (append (p6-iota 1 50 nil) (list 100))) t))))
+                 ((mig/DiskTxnOk d _) d) (_ (error "commit base"))))
+         (tx2 (db/db-txn-begin (mig/diskdb-snap ddb2) 0 0))
+         (r2-on (rf/stage-unindexed-auto-puts-opts tx2 tid 50 (lanec-mk-fast-rows 60 nil) t))
+         (r2-off (rf/stage-unindexed-auto-puts-opts tx2 tid 50 (lanec-mk-fast-rows 60 nil) nil))
+         ;; Case 3a: staged delete of top key 10 drops max from 10 to 5 (first-pk=6 > 5 -> monotonic fast path succeeds).
+         (tx3a0 (lanec-put-explicit-pks (db/db-txn-begin snap0 0 0) tid (list 1 2 3 4 5 10)))
+         (tx3a (match (db/db-txn-del tx3a0 tid 10) ((res/Ok x) x) (_ (error "del10"))))
+         (r3a (rf/stage-unindexed-auto-puts tx3a tid 5 (lanec-mk-fast-rows 4 nil)))
+         ;; Case 3b: staged delete of top key 10 leaves PK 7 >= first-pk 6 -> fallback catches PK 7 collision!
+         (tx3b0 (lanec-put-explicit-pks (db/db-txn-begin snap0 0 0) tid (list 1 2 3 4 5 7 10)))
+         (tx3b (match (db/db-txn-del tx3b0 tid 10) ((res/Ok x) x) (_ (error "del10b"))))
+         (r3b-on (rf/stage-unindexed-auto-puts-opts tx3b tid 5 (lanec-mk-fast-rows 4 nil) t))
+         (r3b-off (rf/stage-unindexed-auto-puts-opts tx3b tid 5 (lanec-mk-fast-rows 4 nil) nil)))
+    (and
+      (chk "lanec-coll-5-vs-3-emit-on" (lanec-conflict-p r1-on))
+      (chk "lanec-coll-5-vs-3-emit-off" (lanec-conflict-p r1-off))
+      (chk "lanec-coll-5-vs-3-wrapper" (match r1-wrap ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+      (chk "lanec-coll-100-in-51-110-emit-on" (lanec-conflict-p r2-on))
+      (chk "lanec-coll-100-in-51-110-emit-off" (lanec-conflict-p r2-off))
+      (chk "lanec-del-top-10-mono-ok"
+        (match r3a
+          ((res/Ok tup) (and (fx= (at tup 1) 9) (equal (at tup 2) (list 6 7 8 9))
+                             (fx= (db/db-snap-count (db/dbtxn-staging-snap (at tup 0)) tid) 9)))
+          (_ nil)))
+      (chk "lanec-del-top-10-leaves-7-coll-on" (lanec-conflict-p r3b-on))
+      (chk "lanec-del-top-10-leaves-7-coll-off" (lanec-conflict-p r3b-off)))))
+
+;; Verify DurableMemory emit-ops-off keeps a sentinel TxnPut so publish-eng max_mem_rows still trips cleanly.
+(def- test-lanec-emit-ops-off-mem-limit () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((tid (p6fastpost-table-id))
+         (ddb0 (match (mig/disk-db-create "" "lanec-memlim-1" (mig/DurableMemory) 20) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb1 (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000)))
+         ;; Direct stage with emit-ops=nil on 10 rows: must retain 1 sentinel TxnPut (2 ops after flush-group-seqs).
+         (tx0 (db/db-txn-begin (mig/diskdb-snap ddb1) 0 0))
+         (st1 (match (rf/stage-unindexed-auto-puts-opts tx0 tid 0 (lanec-mk-fast-rows 10 nil) nil)
+                ((res/Ok pr) pr) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (sentinel-cnt (len (db/dbtxn-ops (car st1))))
+         ;; Commit 10 rows (total <= 20), then attempt 12 more with emit-ops=nil (total > 20 -> DbErrMemLimit).
+         (ddb2 (match (mig/disk-db-exec-txn-checked ddb1
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn i64) dbt/DbErr)
+                          (res/result-and-then (rf/stage-unindexed-auto-puts-opts tx tid 0 (lanec-mk-fast-rows 10 nil) nil)
+                            (lambda ((pr (pair db/DbTxn i64))) -> (res/Result (pair db/DbTxn i64) dbt/DbErr)
+                              (res/result-map (rf/flush-group-seqs (car pr) (mig/MVC-TBL-SEQ) (list tid) (put (map) tid (cdr pr)))
+                                (lambda ((txf db/DbTxn)) -> (pair db/DbTxn i64) (cons txf (len (db/dbtxn-ops txf)))))))))
+                 ((mig/DiskTxnOk d nops) (if (fx= nops 2) d (error "expected 2 ops")))
+                 ((mig/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))
+         (over-out (mig/disk-db-exec-txn-checked ddb2
+                     (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                       (res/result-and-then (rf/stage-unindexed-auto-puts-opts tx tid 10 (lanec-mk-fast-rows 12 nil) nil)
+                         (lambda ((pr (pair db/DbTxn i64))) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                           (res/result-map (rf/flush-group-seqs (car pr) (mig/MVC-TBL-SEQ) (list tid) (put (map) tid (cdr pr)))
+                             (lambda ((txf db/DbTxn)) -> (pair db/DbTxn bool) (cons txf t))))))))
+         ;; Live MvcRepo DurableMemory burst (>16 writes puts Readers behind so emit-ops=nil) hits max_mem_rows=32 cleanly.
+         (ddb-r0 (match (mig/disk-db-create "" "lanec-memlim-2" (mig/DurableMemory) 32) ((res/Ok d) d) (_ (error "ddbr"))))
+         (ddb-r1 (car (mig/migrate-up! ddb-r0 (list (m-p6-init)) 1700000000)))
+         (repo (match (mdl/mvc-repo-start ddb-r1 (list (p6fastpost-table-meta)) 2 nil) ((res/Ok r) r) (_ (error "repo"))))
+         (br (lanec-burst-count repo 1 45 0 0))
+         (final-cnt (match (p6fastpost-count repo) ((res/Ok n) n) (_ -1)))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "lanec-emit-off-keeps-1-sentinel-txnput" (fx= sentinel-cnt 1))
+      (chk "lanec-emit-off-direct-max-mem-rows-trips"
+        (match over-out ((mig/DiskTxnErr _ (dbt/DbErrMemLimit _)) t) (_ nil)))
+      (chk "lanec-emit-off-repo-burst-hits-max-mem-rows"
+        (and (fx>= (car br) 20) (fx>= (cdr br) 10) (fx= (fx+ (car br) (cdr br)) 45)
+             (fx= final-cnt (car br)) (fx<= final-cnt 32))))))
+
+;; Verify emit-ops=nil still appends its sentinel TxnPut when tx.ops already holds a prior op (e.g. a delete),
+;; so single-overwrite-p cannot bypass publish-eng max_mem_rows enforcement.
+(def- test-lanec-emit-ops-off-prior-op-mem-limit () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((tid (p6fastpost-table-id))
+         (ddb0 (match (mig/disk-db-create "" "lanec-memlim-prior" (mig/DurableMemory) 15) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb1 (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000)))
+         (ddb2 (match (mig/disk-db-exec-txn-checked ddb1
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                          (res/result-map (rf/stage-unindexed-auto-puts-opts tx tid 0 (lanec-mk-fast-rows 5 nil) nil)
+                            (lambda ((pr (pair db/DbTxn i64))) -> (pair db/DbTxn bool) (cons (car pr) t)))))
+                 ((mig/DiskTxnOk d _) d)
+                 ((mig/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))
+         (over-after-del
+           (mig/disk-db-exec-txn-checked ddb2
+             (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+               (res/result-and-then (db/db-txn-del tx tid 1)
+                 (lambda ((tx1 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                   (res/result-map (rf/stage-unindexed-auto-puts-opts tx1 tid 5 (lanec-mk-fast-rows 15 nil) nil)
+                     (lambda ((pr (pair db/DbTxn i64))) -> (pair db/DbTxn bool) (cons (car pr) t)))))))))
+    (chk "lanec-emit-off-prior-del-still-trips-max-mem-rows"
+      (match over-after-del ((mig/DiskTxnErr _ (dbt/DbErrMemLimit _)) t) (_ nil)))))
+
+;; Build string containing every C0 control byte [lo..hi).
+(def- lanec-byte-range ((lo i64) (hi i64) (sb !strbuf)) -> str
+  (if (fx>= lo hi) (strbuf-to-str sb) (lanec-byte-range (fx+ lo 1) hi (strbuf-push-byte! sb lo))))
+
+;; Return copy of s with byte at idx replaced by b.
+(def- lanec-set-byte ((s str) (idx i64) (b i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte b) (sub s (fx+ idx 1) (len s))))
+
+;; Pack rows into a single kind-2 rowpack chunk ([u32=1, u8=2, u32=cnt, ...rows...]).
+(def- lanec-pack-chunk ((rows (list dbt/DbRow))) -> str
+  (strbuf-to-str (rp/rowpack-push-rows! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 256) 1) 2) rows)))
+
+;; Adversarial strings covering plain ASCII, all 7 JSON escapes, C0 controls, DEL 0x7F, UTF-8, and invalid UTF-8.
+(def- lanec-json-test-strings () -> (list str)
+  (list "" "a" "1234567" "12345678" "0123456789abcdef" "plain ASCII string over 32 bytes for SIMD fast path!"
+        "\"" "\\" (bytes-byte 8) (bytes-byte 12) "\n" "\r" "\t"
+        (cat "mix\"\\b" (bytes-byte 8) "f" (bytes-byte 12) "n\nr\rt\t-tail\"")
+        "0123456789abcdef\"" "0123456789abcdef\\" "0123456789abcdef\n"
+        (lanec-byte-range 0 32 (strbuf-new 32))
+        (cat "tail-nul" (bytes-byte 0)) (cat "tail-us" (bytes-byte 31))
+        (bytes-byte 127) (cat "mid" (bytes-byte 127) "del") (cat "0123456789abcdef" (bytes-byte 127))
+        "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x9a\x80"
+        (cat "utf8\"caf\xc3\xa9\\\xe2\x82\xac\n\xf0\x9f\x9a\x80" (bytes-byte 127))
+        (bytes-byte 128) (cat (bytes-byte 192) (bytes-byte 128))
+        (bytes-byte 195) (cat (bytes-byte 226) (bytes-byte 130))
+        (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 154))
+        (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))
+        (cat "bad-tail" (bytes-byte 254)) (cat "0123456789abcdef" (bytes-byte 255))))
+
+;; Build P6JsonRich records from test strings ss, pairing each string in title/body with hidden/secret columns.
+(def- lanec-mk-rich-recs ((ss (list str)) (id i64) (acc (list P6JsonRich))) -> (list P6JsonRich)
+  (if (null ss) (reverse acc)
+    (let ((s (car ss)))
+      (lanec-mk-rich-recs (cdr ss) (fx+ id 1)
+        (cons (make-p6jsonrich id s "MID_HIDDEN_SENTINEL" (fx= (fxand id 1) 1) (cat "b:" s) "SECRET_TOK_SENTINEL" 1) acc)))))
+
+;; Convert P6JsonRich records to DbRow values.
+(def- lanec-rich-dbrows ((xs (list P6JsonRich)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (null xs) (reverse acc) (lanec-rich-dbrows (cdr xs) (cons (p6jsonrich->dbrow (car xs)) acc))))
+
+;; Verify per-row ->json, packed->-json!, packed->-json-at!, and json/quote-str oracle parity + zero secret leak.
+(def- lanec-check-rich-rows ((xs (list P6JsonRich))) -> bool
+  (if (null xs) t
+    (let* ((r (car xs))
+           (j-row (p6jsonrich->json r))
+           (j-oracle (cat "{\"id\":" (str (p6jsonrich-id r))
+                          ",\"title\":" (json/quote-str (p6jsonrich-title r))
+                          ",\"active\":" (if (p6jsonrich-active r) "true" "false")
+                          ",\"body\":" (json/quote-str (p6jsonrich-body r)) "}"))
+           (pk (strbuf-to-str (rp/rowpack-push-row! (strbuf-new 128) (p6jsonrich->dbrow r))))
+           (j-pk (strbuf-to-str (packed->p6jsonrich-json! (strbuf-new 128) pk 0)))
+           (j-at (strbuf-to-str (packed->p6jsonrich-json-at! (strbuf-new 128) pk 0 (len pk))))
+           (no-leak (and (not (has-sub j-pk "mid-hidden")) (not (has-sub j-pk "MID_HIDDEN_SENTINEL"))
+                         (not (has-sub j-pk "secret-tok")) (not (has-sub j-pk "SECRET_TOK_SENTINEL")))))
+      (and (equal j-row j-oracle) (equal j-pk j-row) (equal j-at j-row) no-leak
+           (lanec-check-rich-rows (cdr xs))))))
+
+;; True iff BOTH packed->p6jsonrich-chunks-json and mvc__decode-packed-list-chunks reject chunks cs.
+(def- lanec-corrupt-both-err-p ((cs (list str))) -> bool
+  (let ((rj (packed->p6jsonrich-chunks-json (res/Ok cs)))
+        (rd (mdl/mvc__decode-packed-list-chunks (res/Ok cs) packed->p6jsonrich)))
+    (and (match rj ((res/Err _) t) (_ nil)) (match rd ((res/Err _) t) (_ nil)))))
+
+;; Verify corrupt rowpack payloads fail closed identically across packed->-chunks-json, decode, and packed->-json!.
+(def- test-lanec-corrupt-rowpack () -> bool
+  (let* ((rec (make-p6jsonrich 7 "hello" "mid" t "world" "sec" 1))
+         (row (p6jsonrich->dbrow rec))
+         (pk-row (strbuf-to-str (rp/rowpack-push-row! (strbuf-new 128) row)))
+         (good-ch (lanec-pack-chunk (list row)))
+         ;; Offsets inside good-ch: row starts at p=9; header [9..17)=pk, [17..21)=ncols, [21..25)=end, [25..53)=7*u32 offs.
+         (o0 (bytes-u32-at good-ch 25))
+         (o1 (bytes-u32-at good-ch 29))
+         (o3 (bytes-u32-at good-ch 37))
+         (bad-ver (lanec-set-byte good-ch 0 2))
+         (bad-kind (lanec-set-byte good-ch 4 3))
+         (bad-short "12345")
+         (bad-trail (cat good-ch "X"))
+         (bad-trunc (sub good-ch 0 (fx- (len good-ch) 3)))
+         (bad-ncols (lanec-set-byte good-ch 17 6))
+         (bad-end-hi (lanec-set-byte good-ch 21 255))
+         (bad-end-lo (lanec-set-byte good-ch 21 5))
+         (bad-pk-mis (lanec-set-byte good-ch 9 8))
+         (bad-pk-i61 (lanec-set-byte good-ch 16 64))
+         (bad-c0-i61 (lanec-set-byte good-ch (fx+ o0 8) 64))
+         (bad-str-tag (lanec-set-byte good-ch o1 1))
+         (bad-str-len (lanec-set-byte good-ch (fx+ o1 1) 250))
+         (bad-bool-tag (lanec-set-byte good-ch o3 3))
+         (bad-bool-val (lanec-set-byte good-ch (fx+ o3 1) 2))
+         ;; Single-row packed->-json! signals bad row by leaving buffer unchanged.
+         (bad-row-buf (lanec-set-byte pk-row 0 9))
+         (unchanged (equal (strbuf-to-str (packed->p6jsonrich-json! (strbuf-push-str! (strbuf-new 32) "KEEP") bad-row-buf 0)) "KEEP")))
+    (and
+      (chk "lanec-corrupt-bad-ver" (lanec-corrupt-both-err-p (list bad-ver)))
+      (chk "lanec-corrupt-bad-kind" (lanec-corrupt-both-err-p (list bad-kind)))
+      (chk "lanec-corrupt-short-hdr" (lanec-corrupt-both-err-p (list bad-short)))
+      (chk "lanec-corrupt-trailing-bytes" (lanec-corrupt-both-err-p (list bad-trail)))
+      (chk "lanec-corrupt-truncated-row" (lanec-corrupt-both-err-p (list bad-trunc)))
+      (chk "lanec-corrupt-wrong-ncols" (lanec-corrupt-both-err-p (list bad-ncols)))
+      (chk "lanec-corrupt-end-oob" (lanec-corrupt-both-err-p (list bad-end-hi)))
+      (chk "lanec-corrupt-end-nonadv" (lanec-corrupt-both-err-p (list bad-end-lo)))
+      (chk "lanec-corrupt-pk-mismatch" (lanec-corrupt-both-err-p (list bad-pk-mis)))
+      (chk "lanec-corrupt-pk-i61-oob" (lanec-corrupt-both-err-p (list bad-pk-i61)))
+      (chk "lanec-corrupt-c0-i61-oob" (lanec-corrupt-both-err-p (list bad-c0-i61)))
+      (chk "lanec-corrupt-str-tag" (lanec-corrupt-both-err-p (list bad-str-tag)))
+      (chk "lanec-corrupt-str-len-oob" (lanec-corrupt-both-err-p (list bad-str-len)))
+      (chk "lanec-corrupt-bool-tag" (lanec-corrupt-both-err-p (list bad-bool-tag)))
+      (chk "lanec-corrupt-bool-val-2" (lanec-corrupt-both-err-p (list bad-bool-val)))
+      (chk "lanec-corrupt-single-row-leaves-sb-unchanged" unchanged))))
+
+;; Build OpPutRow list for seeding raw DbRows into a live MvcRepo (including invalid UTF-8 strings).
+(def- lanec-mk-put-ops ((tid i64) (rows (list dbt/DbRow)) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
+  (if (null rows) (reverse acc)
+    (lanec-mk-put-ops tid (cdr rows) (cons (mdl/OpPutRow tid (car rows) tid) acc))))
+
+;; Verify packed->*-json* and *-paginate-after-json parity across escapes, hidden/secret shapes, and multi-chunk pages.
+(def- test-lanec-packed-json-parity () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((recs (lanec-mk-rich-recs (lanec-json-test-strings) 1 nil))
+         (rows (lanec-rich-dbrows recs nil))
+         (want-all (p6jsonrichs->json recs))
+         (ch-all (lanec-pack-chunk rows))
+         (ch-a (lanec-pack-chunk (list (car rows))))
+         (ch-empty (lanec-pack-chunk nil))
+         (ch-b (lanec-pack-chunk (cdr rows)))
+         (got-one (packed->p6jsonrich-chunks-json (res/Ok (list ch-all))))
+         (got-multi (packed->p6jsonrich-chunks-json (res/Ok (list ch-a ch-empty ch-b))))
+         (got-empty (packed->p6jsonrich-chunks-json (res/Ok nil)))
+         ;; Model with hidden PK and trailing exposed i64 + trailing hidden str.
+         (t1 (make-p6jsontrailint 10 "hi\"there\n" 99 "HIDDEN_TAIL" 1))
+         (t2 (make-p6jsontrailint 11 (cat "caf\xc3\xa9" (bytes-byte 127)) -42 "HIDDEN_TAIL2" 1))
+         (t-rows (list (p6jsontrailint->dbrow t1) (p6jsontrailint->dbrow t2)))
+         (t-pk (packed->p6jsontrailint-chunks-json (res/Ok (list (lanec-pack-chunk t-rows)))))
+         (t-want (p6jsontrailints->json (list t1 t2)))
+         ;; Model with hidden PK and ONLY hidden/secret columns -> "{}" per row.
+         (h1 (make-p6jsonhiddenonly 1 "SEC_A1" 111 1))
+         (h2 (make-p6jsonhiddenonly 2 "SEC_A2" 222 1))
+         (h-rows (list (p6jsonhiddenonly->dbrow h1) (p6jsonhiddenonly->dbrow h2)))
+         (h-pk (packed->p6jsonhiddenonly-chunks-json (res/Ok (list (lanec-pack-chunk h-rows)))))
+         ;; Live MvcRepo *-paginate-after-json end-to-end across all three models.
+         (ddb0 (match (mig/disk-db-create "" "lanec-json-e2e" (mig/DurableMemory) 100000) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb (car (mig/migrate-up! ddb0 (list (m-p6-init) (m-p6-json-init)) 1700000000)))
+         (repo (match (mdl/mvc-repo-start ddb
+                        (list (p6fastpost-table-meta) (p6jsonrich-table-meta)
+                              (p6jsontrailint-table-meta) (p6jsonhiddenonly-table-meta)) 2 nil)
+                 ((res/Ok r) r) (_ (error "repo"))))
+         (_w1 (match (mdl/repo-write-batch-sync repo nil (lanec-mk-put-ops (p6jsonrich-table-id) rows nil))
+                ((res/Ok _) t) ((res/Err e) (error (cat "w1: " (core/repo-err-msg e))))))
+         (_w2 (match (mdl/repo-write-batch-sync repo nil (lanec-mk-put-ops (p6jsontrailint-table-id) t-rows nil))
+                ((res/Ok _) t) ((res/Err e) (error (cat "w2: " (core/repo-err-msg e))))))
+         (_w3 (match (mdl/repo-write-batch-sync repo nil (lanec-mk-put-ops (p6jsonhiddenonly-table-id) h-rows nil))
+                ((res/Ok _) t) ((res/Err e) (error (cat "w3: " (core/repo-err-msg e))))))
+         (_w4 (seed-burst-posts repo 1 36))
+         (e2e-rich-j (p6jsonrich-paginate-after-json repo 0 100))
+         (e2e-rich-r (p6jsonrich-paginate-after repo 0 100))
+         (e2e-rich-empty (p6jsonrich-paginate-after-json repo 9999 50))
+         (e2e-trail-j (p6jsontrailint-paginate-after-json repo 0 50))
+         (e2e-trail-r (p6jsontrailint-paginate-after repo 0 50))
+         (e2e-hid-j (p6jsonhiddenonly-paginate-after-json repo 0 50))
+         (e2e-fast-j (p6fastpost-paginate-after-json repo 0 50))
+         (e2e-fast-r (p6fastpost-paginate-after repo 0 50))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "lanec-rich-per-row-and-oracle-parity" (lanec-check-rich-rows recs))
+      (chk "lanec-rich-chunks-single-parity" (match got-one ((res/Ok s) (equal s want-all)) (_ nil)))
+      (chk "lanec-rich-chunks-multi-with-empty-parity" (match got-multi ((res/Ok s) (equal s want-all)) (_ nil)))
+      (chk "lanec-rich-chunks-nil-empty-array" (match got-empty ((res/Ok s) (equal s "[]")) (_ nil)))
+      (chk "lanec-trail-int-parity-and-no-leak"
+        (match t-pk
+          ((res/Ok s) (and (equal s t-want) (not (has-sub s "\"id\":")) (not (has-sub s "HIDDEN_TAIL"))))
+          (_ nil)))
+      (chk "lanec-hidden-only-empty-objs"
+        (and (equal (p6jsonhiddenonly->json h1) "{}")
+             (match h-pk ((res/Ok s) (and (equal s "[{},{}]") (not (has-sub s "SEC_A")) (not (has-sub s "111")))) (_ nil))))
+      (chk "lanec-e2e-rich-paginate-json-parity"
+        (and (match e2e-rich-j
+               ((res/Ok js) (match e2e-rich-r ((res/Ok xs) (and (fx= (len xs) (len recs)) (equal js (p6jsonrichs->json xs)))) (_ nil)))
+               (_ nil))
+             (match e2e-rich-empty ((res/Ok s) (equal s "[]")) (_ nil))))
+      (chk "lanec-e2e-trail-paginate-json-parity"
+        (match e2e-trail-j
+          ((res/Ok js) (match e2e-trail-r ((res/Ok xs) (equal js (p6jsontrailints->json xs))) (_ nil)))
+          (_ nil)))
+      (chk "lanec-e2e-hidden-only-paginate-json" (match e2e-hid-j ((res/Ok s) (equal s "[{},{}]")) (_ nil)))
+      (chk "lanec-e2e-multi-chunk-fastpost-paginate-json-parity"
+        (match e2e-fast-j
+          ((res/Ok js) (match e2e-fast-r ((res/Ok xs) (and (fx= (len xs) 36) (equal js (p6fastposts->json xs)))) (_ nil)))
+          (_ nil))))))
+
+;; Return the JSON string field `"k":"..."` from a /ping body, or "" when absent.
+(def- p8-field ((body str) (k str)) -> str
+  (let* ((pre (cat "\"" k "\":\"")) (p (string-find body pre 0)))
+    (if (fx< p 0) ""
+      (let* ((s (fx+ p (len pre))) (e (string-find body "\"" s))) (if (fx< e 0) "" (sub body s e))))))
+
+;; Send n sequential keep-alive /ping requests and add each body's nonce, CSRF token and SID to seen.
+(def- p8-ping-loop ((fd i64) (req-s str) (buf str) (n i64) (seen (map str bool)) (ok bool)) -> (pair bool (map str bool)) !io
+  (if (fx<= n 0) (cons ok seen)
+    (let* ((_w (net/acr-tcp-write-opt fd req-s 2000)) (p (p6-read-h1-resp fd buf)) (b (p6-resp-body (car p)))
+           (fs (list (p8-field b "n") (p8-field b "c") (p8-field b "s")))
+           (fresh (and (has-sub (car p) "HTTP/1.1 200 ") (not (has seen (at fs 0))) (not (has seen (at fs 1)))
+                       (not (has seen (at fs 2))) (fx= (len (at fs 1)) 86) (fx>= (len (at fs 0)) 16))))
+      (p8-ping-loop fd req-s (cdr p) (fx- n 1) (put (put (put seen (at fs 0) t) (at fs 1) t) (at fs 2) t) (and ok fresh)))))
+
+;; Verify 40 keep-alive turns (several 16-slice pools and in-arena refills) never repeat a nonce, CSRF token or SID.
+(def- test-p8-ka-pool-uniqueness () -> bool (!io !actors !try !fs-ro !fs)
+  (match (boot-p6-seal-app)
+    ((res/Err e) (error (cat "p6-seal-app boot failed: " e)))
+    ((res/Ok h)
+     (let* ((port (app/mvc-app-port h))
+            (req-s (cat "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: keep-alive\r\n\r\n"))
+            (fd (net/acr-tcp-connect "127.0.0.1" port 2000))
+            (r (p8-ping-loop fd req-s "" 40 (map) t))
+            (_cl (net/acr-tcp-close fd))
+            (_st (app/mvc-drain-stop h 3000)))
+       (and (chk "p8-ka-40-turns-fresh-entropy" (car r))
+            (chk "p8-ka-40-turns-120-distinct" (fx= (len (map-keys (cdr r))) 120)))))))
+
+;; Return the first header value named k, or "".
+(def- p8-hdr ((hs (list (pair str str))) (k str)) -> str
+  (cond ((null hs) "") ((equal (car (car hs)) k) (cdr (car hs))) (t (p8-hdr (cdr hs) k))))
+
+;; Verify lazy SID/CSRF entropy, validated-nonce CSP, cached cookie AAD and the exact security-header fast path.
+(def- test-p8-lazy-shell-pure () -> bool (!fs-ro)
+  (let* ((raw (sys-random-bytes 64)) (key "0123456789abcdef0123456789abcdef") (sid "AAAAAAAAAAAAAAAAAAAAAA")
+         (e (match (mvc/mvc-entropy-from-bytes raw) ((res/Ok x) x) ((res/Err m) (error m))))
+         (m1 (sys-random-bytes 32)) (m2 (sys-random-bytes 32))
+         (tok1 (match (mw/csrf-make-token key sid m1) ((res/Ok tk) tk) ((res/Err m) (error m))))
+         (v (mw/csrf-verify-mac key sid tok1))
+         (env (wt/make-reqenv 1700000100 100 (mvc/mvcentropy-csp-nonce e) nil "" ""))
+         (r0 (wt/resp-text 200 "ok"))
+         (nv (mw/csp-nonce-validate (mvc/mvcentropy-csp-nonce e)))
+         (bad-env (wt/make-reqenv 1700000100 100 "bad nonce!" nil "" ""))
+         (bad-csp (p8-hdr (wt/webresp-headers (mw/apply-security-headers r0 bad-env nil)) "content-security-policy"))
+         (keys (put (put (map) "k1" key) "bad kid" key))
+         (cc (mw/make-cookiecfg "sid" "k1" keys "127.0.0.1" t 3600 "Lax"))
+         (cc2 (mw/cookiecfg-with-max-age cc 60))
+         (sealed (match (mw/cookie-seal cc2 "123456789012" "hello" 1700000000) ((res/Ok s) s) ((res/Err m) (error m))))
+         (cval (sub sealed (fx+ (bytes-find-byte sealed 0 61) 1) (bytes-find-byte sealed 0 59)))
+         (forged (cat "bad kid" (sub cval 2 (len cval))))
+         (no-active (mw/make-cookiecfg "sid" "bad kid" keys "127.0.0.1" t 3600 "Lax"))
+         (ser (lambda ((k str) (v str)) -> bool
+                (match (srv/web-serialize-h1-parts (wt/resp-with-header r0 k v) nil t) ((res/Ok _) t) (_ nil)))))
+    (and
+      (chk "p8-entropy-slices" (and (equal (mvc/mvcentropy-csp-nonce e) (crypto/base64url-nopad-encode (sub raw 0 16)))
+                                    (equal (mvc/mvcentropy-sid-rand e) (crypto/base64url-nopad-encode (sub raw 16 32)))
+                                    (equal (mvc/mvcentropy-csrf-mask32 e) (sub raw 32 64))))
+      (chk "p8-entropy-bad-len" (match (mvc/mvc-entropy-from-bytes (sub raw 0 63)) ((res/Err _) t) (_ nil)))
+      (chk "p8-entropy-make-bad-nonce" (match (mvc/mvc-entropy-make "bad nonce!" "0123456789abcdef" m1) ((res/Err _) t) (_ nil)))
+      (chk "p8-csrf-lazy-remask-equals-eager"
+        (and (not (null v)) (equal (mw/csrf-remask v m2) (mw/csrf-verify-and-remask key sid tok1 m2))
+             (mw/csrf-verify-token key sid (mw/csrf-remask v m2))))
+      (chk "p8-csrf-verify-mac-rejects" (and (null (mw/csrf-verify-mac key "QQQQQQQQQQQQQQQQQQQQQA" tok1))
+                                            (null (mw/csrf-verify-and-remask key sid tok1 "short"))))
+      (chk "p8-csp-validated-parity"
+        (and (not (null nv)) (null (mw/csp-nonce-validate "bad nonce!"))
+             (equal (wt/webresp-headers (mw/apply-security-headers-validated r0 nv t))
+                    (wt/webresp-headers (mw/apply-security-headers r0 env t)))))
+      (chk "p8-csp-external-nonce-still-checked" (has-sub bad-csp "script-src 'none'"))
+      (chk "p8-cookie-cached-aad-roundtrip"
+        (and (has-sub sealed "__Host-sid=k1.") (has-sub sealed "Max-Age=60")
+             (match (mw/cookie-open-with-exp cc cval 1700000010) ((res/Ok pr) (and (fx= (car pr) 1700000060) (equal (cdr pr) "hello"))) (_ nil))
+             (match (mw/cookie-open-with-exp cc forged 1700000010) ((res/Err _) t) (_ nil))
+             (match (mw/cookie-seal no-active "123456789012" "x" 1700000000) ((res/Err _) t) (_ nil))))
+      (chk "p8-known-sec-headers-fast-ok"
+        (and (funcall ser "x-frame-options" "DENY") (funcall ser "referrer-policy" "strict-origin-when-cross-origin")
+             (funcall ser "cache-control" "private, no-store") (funcall ser "Cache-Control" "private, no-store")))
+      (chk "p8-sec-header-injection-still-rejected"
+        (and (not (funcall ser "x-frame-options" "DENY\r\nSet-Cookie: a=b"))
+             (not (funcall ser "referrer-policy" "strict-origin-when-cross-origin\n"))
+             (not (funcall ser "cache-control" "private, no-store\r\nX: y"))
+             (not (funcall ser "x-frame-options " "DENY")))))))
 
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (and
     (test-swar-escaping)
     (test-flat-view-and-chunks)
+    (test-lane-d-plans-chunks-escape)
+    (test-dx-repeat-step-budget)
     (test-read-cache-pure)
     (test-h1-reuse-and-headers)
     (test-repo-cache-group-revoke)
@@ -760,6 +1420,14 @@
     (test-p6b-review-seals)
     (test-p6b-ka-pipelined-entropy)
     (test-p6b-neg-pk-cache-key)
-    (test-p6b-bearer-empty-body-validation))
+    (test-p6b-bearer-empty-body-validation)
+    (test-p7-session-form-headers)
+    (test-lanec-mono-pk-collisions)
+    (test-lanec-emit-ops-off-mem-limit)
+    (test-lanec-emit-ops-off-prior-op-mem-limit)
+    (test-lanec-corrupt-rowpack)
+    (test-lanec-packed-json-parity)
+    (test-p8-lazy-shell-pure)
+    (test-p8-ka-pool-uniqueness))
   (print "PASS mvc_p6_perf_test")
   42)

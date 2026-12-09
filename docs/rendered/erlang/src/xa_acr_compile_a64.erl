@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 70 fns, 0 structs | 14 effectful]
 -module(alien_mod).
--export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/6, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_elf_opts/7, xa_acr_lib_shutdown_gate_a64/3, xa_acr_a64_check_obj_target/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
+-export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/6, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_elf_opts/7, xa_acr_lib_shutdown_gate_a64/3, xa_acr_a64_check_obj_target/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_td_fpc/8, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
 
 %% Compare AArch64 labels in place, as on x86-64.
 % local
@@ -128,36 +128,33 @@ xa_acr_a64_scan_asm_lbls(Insts, Seen, Acc) ->
 xa_acr_a64_strip_svc_apple(Ir, Acc) ->
     case (Ir =:= nil orelse Ir =:= []) of
         true -> lists:reverse(Acc);
-        false -> case (al_car(Ir) =:= [lbl, "rt_acr_sys_epoll_wait"]) of
-            true -> xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(al_cdr(Ir)), Acc);
-            false -> case (al_car(Ir) =:= [lbl, "rt_acr_madvise"]) of
+        false -> case (al_car(Ir) =:= [lbl, "rt_acr_madvise"]) of
+            true -> xa_acr_a64_strip_svc_apple(
+                xa_acr_a64_skip_to_ret(al_cdr(Ir)),
+                xa_rev_prepend(
+                    [
+                        [lbl, "rt_acr_madvise"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        [movz, 2, 5, 0],
+                        [bl, "madvise"],
+                        [sbfm, 0, 0, 0, 31],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ],
+                    Acc
+                )
+            );
+            false -> case (al_car(Ir) =:= [lbl, "rt_acr_sys_mremap"]) of
                 true -> xa_acr_a64_strip_svc_apple(
                     xa_acr_a64_skip_to_ret(al_cdr(Ir)),
-                    xa_rev_prepend(
-                        [
-                            [lbl, "rt_acr_madvise"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            [movz, 2, 5, 0],
-                            [bl, "madvise"],
-                            [sbfm, 0, 0, 0, 31],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ],
-                        Acc
-                    )
+                    [[ret] | [[movn, 0, 21, 0] | al_cons([lbl, "rt_acr_sys_mremap"], Acc)]]
                 );
-                false -> case (al_car(Ir) =:= [lbl, "rt_acr_sys_mremap"]) of
-                    true -> xa_acr_a64_strip_svc_apple(
-                        xa_acr_a64_skip_to_ret(al_cdr(Ir)),
-                        [[ret] | [[movn, 0, 21, 0] | al_cons([lbl, "rt_acr_sys_mremap"], Acc)]]
-                    );
-                    false -> case ((al_car(Ir) =:= [movz, 8, 94, 0]) andalso
-                        al_pairp(al_cdr(Ir)) andalso
-                        (al_car(al_cdr(Ir)) =:= [svc, 0])) of
-                        true -> xa_acr_a64_strip_svc_apple(al_cdr(al_cdr(Ir)), al_cons([bl, "_exit"], Acc));
-                        false -> xa_acr_a64_strip_svc_apple(al_cdr(Ir), al_cons(al_car(Ir), Acc))
-                    end
+                false -> case ((al_car(Ir) =:= [movz, 8, 94, 0]) andalso
+                    al_pairp(al_cdr(Ir)) andalso
+                    (al_car(al_cdr(Ir)) =:= [svc, 0])) of
+                    true -> xa_acr_a64_strip_svc_apple(al_cdr(al_cdr(Ir)), al_cons([bl, "_exit"], Acc));
+                    false -> xa_acr_a64_strip_svc_apple(al_cdr(Ir), al_cons(al_car(Ir), Acc))
                 end
             end
         end
@@ -222,17 +219,8 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                         _ ->
                             xa_tgt_linux_kernel_p(Td)
                     end,
-                    DioForms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), nil),
-                    DioSigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), nil),
                     AsmRoots = case al_truthy(LinuxK) of
-                        true ->
-                            xa_append_fast(
-                                xa_acr_rt_asm_roots(),
-                                xa_append_fast(
-                                    xa_acr_reactor_asm_roots(nil),
-                                    [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-                                )
-                            );
+                        true -> xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(nil));
                         false -> xa_acr_rt_asm_roots()
                     end,
                     xa_acr_mk_manifest(
@@ -240,7 +228,7 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                         xa_append_fast(
                             xa_acr_rt_forms(),
                             xa_append_fast(
-                                DioForms,
+                                xa_acr_dio_forms(),
                                 xa_append_fast(
                                     xa_acr_reactor_forms(),
                                     xa_append_fast(
@@ -253,7 +241,7 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                         xa_append_fast(
                             xa_acr_rt_expected_sigs(),
                             xa_append_fast(
-                                DioSigs,
+                                xa_acr_dio_expected_sigs(),
                                 xa_append_fast(
                                     xa_acr_reactor_expected_sigs(),
                                     xa_append_fast(
@@ -1516,7 +1504,11 @@ xa_acr_a64_lower_and_verify_opt(Man, OptData, OptRforms, MergedSigs, Td) ->
         true ->
             xa_append_fast(
                 OptData,
-                al_car(xa_air_rt_split_mod_items(xa_append_fast(xa_air_rt_pal_data(), xa_air_rt_w1s_data()), nil, nil))
+                al_car(xa_air_rt_split_mod_items(
+                    xa_append_fast(xa_air_rt_pal_data(), xa_append_fast(xa_air_rt_w1s_data(), xa_air_rt_w2s_data())),
+                    nil,
+                    nil
+                ))
             );
         false -> OptData
     end,
@@ -1615,6 +1607,11 @@ xa_acr_a64_check_obj_target(Td) ->
 %% nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 % !caps: (!jit !io !try)
 xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) ->
+    xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes, nil).
+
+%% `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+% !caps: (!jit !io !try)
+xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes, FpContract) ->
     Td0 = xa_acr_a64_check_obj_target(Td),
     Td1 = xa_acr_lib_td(
         Td0,
@@ -1628,14 +1625,15 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
         true -> LibPfx;
         false -> ""
     end,
-    S1 = xa_air_m4b_stage1_user_mt_opts(
+    S1 = xa_air_m4b_stage1_user_mt_fpc(
         Forms,
         "all",
         true,
         true,
         O2P,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(Td1, true, LibP1, Pfx, nil, nil), xa_be_a64_cli_lse_p()),
-        PreemptP
+        xa_mt_opts_mk_cli(Td1, true, LibP1, Pfx, nil, nil, xa_be_a64_cli_lse_p()),
+        PreemptP,
+        FpContract
     ),
     TopFn = al_nth(0, S1),
     FnLblMap0 = al_nth(1, S1),
@@ -1875,10 +1873,20 @@ xa_acr_compile_a64_obj_cli() ->
     end,
     _Chk3 = xa_acr_a64_check_obj_target(Tgt),
     Forms = xa_obj_read_forms_loop([FilePath], nil),
-    _Th1 = _Chk3,
-    _Th2 = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), _Th1),
-    _Th3 = xa_acr_compile_a64_obj_td(Forms, _Chk3, O2, true, LibP, LibPfx, _Th2),
-    xa_acr_obj_write_outputs(Opts, OutObj, _Th3).
+    xa_acr_obj_write_outputs(
+        Opts,
+        OutObj,
+        xa_acr_compile_a64_obj_td_fpc(
+            Forms,
+            _Chk3,
+            O2,
+            true,
+            LibP,
+            LibPfx,
+            xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), _Chk3),
+            maps:get("fp-contract", Opts, nil)
+        )
+    ).
 
 %% Check that an AArch64 ASM IR list contains zero raw svc instructions.
 % local

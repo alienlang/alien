@@ -99,7 +99,7 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
 |  * Minted, tenant/principal-bound DbReadCap / DbWriteCap authority handles           |
 |  * Owner-monitored, reader-fenced MVCC snapshot leases with TTL watchdog             |
 |  * Subscribe-first per-shard watermark CDC resync (atomic commit batches + prev_tx)  |
-|  * AlienDB (DbSnap/DbShard/GraphCluster) & AlienDW (columnar batch stream) adapters  |
+|  * AlienDB (DbSnap/DiskDb/ALNR sessions) & AlienDW (columnar batch stream) adapters  |
 +--------------------------------------------------------------------------------------+
 ```
 
@@ -157,11 +157,18 @@ Multi-step actor interactions declare explicit `acr_session/Protocol` finite aut
 ### 4.1 Separate Readable `ReqBody` and Writable `RespBody` (`lib/web/types.aln`)
 Request and response bodies are distinct ADTs with strict single-owner polarity and one consistent size table:
 
-| Body Tier | Default Limit | Hard Ceiling | Mechanism |
-|---|---:|---:|---|
-| Buffered `ReqBytes` / `RespBytes` | `1 MiB` | `4 MiB` | Contiguous `str`, inline fast path, 0 channel overhead |
-| Streaming `ReqStream` / `RespStream` | `64 KiB` chunks, `512 KiB` window | Route-configured `:max-total-bytes` (`> 64 MiB` safe) | Incremental chunk queue/channel; never concatenates full body into one `str` |
-| Static `RespAsset` | Manifest-bounded | File size | Closed operator manifest handle (`VerifiedAsset`), `sendfile(2)` on plain H1.1 or `64 KiB` chunked reads on TLS/H2 |
+- **Buffered `ReqBytes` / `RespBytes`:**
+  - **Default Limit:** `1 MiB`
+  - **Hard Ceiling:** `4 MiB`
+  - **Mechanism:** Contiguous `str`, inline fast path, 0 channel overhead
+- **Streaming `ReqStream` / `RespStream`:**
+  - **Default Limit:** `64 KiB` chunks, `512 KiB` window
+  - **Hard Ceiling:** Route-configured `:max-total-bytes` (`> 64 MiB` safe)
+  - **Mechanism:** Incremental chunk queue/channel; never concatenates full body into one `str`
+- **Static `RespAsset`:**
+  - **Default Limit:** Manifest-bounded
+  - **Hard Ceiling:** File size
+  - **Mechanism:** Closed operator manifest handle (`VerifiedAsset`), `sendfile(2)` on plain H1.1 or `64 KiB` chunked reads on TLS/H2
 
 ```lisp
 (data WebProto (ProtoH1) (ProtoH2) (ProtoH3) (ProtoAlnr) (ProtoLocal))
@@ -375,40 +382,130 @@ Pure component contract (100% `--caps none` testable):
 
 ### 7.2 Transport-by-Streaming-Kind Support Matrix
 
-| Transport | Unary | Server-Stream | Client-Stream | Bidi-Stream | Milestone |
-|---|---|---|---|---|---|
-| **Direct in-process (`call-local`)** | Yes | Yes (`StreamReader`) | Yes | Yes | M1 |
-| **`ALNR` v1 over HTTP (`POST /aln-rpc/...`)** | Yes | Yes (framed stream) | No (use raw `ALNR`) | No (use raw `ALNR`) | M1 |
-| **`ALNR` v1 Raw Multiplexed (TLS 1.3 / loopback)** | Yes | Yes | Yes | Yes | M1 |
-| **gRPC (`application/grpc`, Protobuf v3)** | Yes | Yes | M2 (`h2_srv.aln`) | M2 (`h2_srv.aln`) | M1 (U/SS), M2 (CS/BD) |
-| **JSON-over-HTTP RPC + OpenAPI 3.1** | Yes | Yes (NDJSON/SSE) | No | No | M1 |
-| **JSON-RPC 2.0 (`jsonrpc`)** | Yes | No | No | No | M1 |
-| **GraphQL (`graphql` + bounded resolver)** | Query/Mut | No (M2 subs) | No | No | M1 |
-| **Browser `wasm32-web` (`ALNR` v1 over `fetch`/WS)** | Yes | Yes (WS) | Yes (WS) | Yes (WS) | M2 |
+- **Direct in-process (`call-local`):**
+  - **Unary:** Yes
+  - **Server-Stream:** Yes (`StreamReader`)
+  - **Client-Stream:** Yes
+  - **Bidi-Stream:** Yes
+  - **Milestone:** M1
+- **`ALNR` v1 over HTTP (`POST /aln-rpc/...`):**
+  - **Unary:** Yes
+  - **Server-Stream:** Yes (framed stream)
+  - **Client-Stream:** No (use raw `ALNR`)
+  - **Bidi-Stream:** No (use raw `ALNR`)
+  - **Milestone:** M1
+- **`ALNR` v1 Raw Multiplexed (TLS 1.3 / loopback):**
+  - **Unary:** Yes
+  - **Server-Stream:** Yes
+  - **Client-Stream:** Yes
+  - **Bidi-Stream:** Yes
+  - **Milestone:** M1
+- **gRPC (`application/grpc`, Protobuf v3):**
+  - **Unary:** Yes
+  - **Server-Stream:** Yes
+  - **Client-Stream:** M2 (`h2_srv.aln`)
+  - **Bidi-Stream:** M2 (`h2_srv.aln`)
+  - **Milestone:** M1 (U/SS), M2 (CS/BD)
+- **JSON-over-HTTP RPC + OpenAPI 3.1:**
+  - **Unary:** Yes
+  - **Server-Stream:** Yes (NDJSON/SSE)
+  - **Client-Stream:** No
+  - **Bidi-Stream:** No
+  - **Milestone:** M1
+- **JSON-RPC 2.0 (`jsonrpc`):**
+  - **Unary:** Yes
+  - **Server-Stream:** No
+  - **Client-Stream:** No
+  - **Bidi-Stream:** No
+  - **Milestone:** M1
+- **GraphQL (`graphql` + bounded resolver):**
+  - **Unary:** Query/Mut
+  - **Server-Stream:** No (M2 subs)
+  - **Client-Stream:** No
+  - **Bidi-Stream:** No
+  - **Milestone:** M1
+- **Browser `wasm32-web` (`ALNR` v1 over `fetch`/WS):**
+  - **Unary:** Yes
+  - **Server-Stream:** Yes (WS)
+  - **Client-Stream:** Yes (WS)
+  - **Bidi-Stream:** Yes (WS)
+  - **Milestone:** M2
 
 ### 7.3 Canonical Status Codes (Exact gRPC 0..16 Parity!)
 Aligned 1:1 with `lib/acr_grpc.aln:95-112`:
 
-| Code | Name | HTTP Status | Notes |
-|---:|---|---:|---|
-| `0` | `OK` | `200` | Success |
-| `1` | `CANCELLED` | `408` / close | Client cancelled |
-| `2` | `UNKNOWN` | `500` | Unknown / uncertain write |
-| `3` | `INVALID_ARGUMENT` | `400` | Malformed input / validation failure |
-| `4` | `DEADLINE_EXCEEDED` | `504` | Deadline expired |
-| `5` | `NOT_FOUND` | `404` | Missing entity |
-| `6` | `ALREADY_EXISTS` | `409` | Duplicate creation |
-| `7` | `PERMISSION_DENIED` | `403` | Authenticated but unauthorized |
-| `8` | `RESOURCE_EXHAUSTED` | `429` / `503` | Rate limit / quota / backpressure |
-| `9` | `FAILED_PRECONDITION` | `412` | Precondition failed |
-| `10` | `ABORTED` | `409` | Concurrency / SI conflict |
-| `11` | `OUT_OF_RANGE` | `400` | Out of valid range |
-| `12` | `UNIMPLEMENTED` | `501` | Unknown service/method |
-| `13` | `INTERNAL` | `500` | Internal server error |
-| `14` | `UNAVAILABLE` | `503` | Transient overload / shutting down |
-| `15` | `DATA_LOSS` | `500` | Unrecoverable corruption |
-| `16` | `UNAUTHENTICATED` | `401` | Missing/invalid credentials |
-| `17` | `SCHEMA_MISMATCH` | `412` | `ALNR` v1 extension; gRPC projects to `9 FAILED_PRECONDITION` + detail header |
+- **`0`:**
+  - **Name:** `OK`
+  - **HTTP Status:** `200`
+  - **Notes:** Success
+- **`1`:**
+  - **Name:** `CANCELLED`
+  - **HTTP Status:** `408` / close
+  - **Notes:** Client cancelled
+- **`2`:**
+  - **Name:** `UNKNOWN`
+  - **HTTP Status:** `500`
+  - **Notes:** Unknown / uncertain write
+- **`3`:**
+  - **Name:** `INVALID_ARGUMENT`
+  - **HTTP Status:** `400`
+  - **Notes:** Malformed input / validation failure
+- **`4`:**
+  - **Name:** `DEADLINE_EXCEEDED`
+  - **HTTP Status:** `504`
+  - **Notes:** Deadline expired
+- **`5`:**
+  - **Name:** `NOT_FOUND`
+  - **HTTP Status:** `404`
+  - **Notes:** Missing entity
+- **`6`:**
+  - **Name:** `ALREADY_EXISTS`
+  - **HTTP Status:** `409`
+  - **Notes:** Duplicate creation
+- **`7`:**
+  - **Name:** `PERMISSION_DENIED`
+  - **HTTP Status:** `403`
+  - **Notes:** Authenticated but unauthorized
+- **`8`:**
+  - **Name:** `RESOURCE_EXHAUSTED`
+  - **HTTP Status:** `429` / `503`
+  - **Notes:** Rate limit / quota / backpressure
+- **`9`:**
+  - **Name:** `FAILED_PRECONDITION`
+  - **HTTP Status:** `412`
+  - **Notes:** Precondition failed
+- **`10`:**
+  - **Name:** `ABORTED`
+  - **HTTP Status:** `409`
+  - **Notes:** Concurrency / SI conflict
+- **`11`:**
+  - **Name:** `OUT_OF_RANGE`
+  - **HTTP Status:** `400`
+  - **Notes:** Out of valid range
+- **`12`:**
+  - **Name:** `UNIMPLEMENTED`
+  - **HTTP Status:** `501`
+  - **Notes:** Unknown service/method
+- **`13`:**
+  - **Name:** `INTERNAL`
+  - **HTTP Status:** `500`
+  - **Notes:** Internal server error
+- **`14`:**
+  - **Name:** `UNAVAILABLE`
+  - **HTTP Status:** `503`
+  - **Notes:** Transient overload / shutting down
+- **`15`:**
+  - **Name:** `DATA_LOSS`
+  - **HTTP Status:** `500`
+  - **Notes:** Unrecoverable corruption
+- **`16`:**
+  - **Name:** `UNAUTHENTICATED`
+  - **HTTP Status:** `401`
+  - **Notes:** Missing/invalid credentials
+- **`17`:**
+  - **Name:** `SCHEMA_MISMATCH`
+  - **HTTP Status:** `412`
+  - **Notes:** `ALNR` v1 extension; gRPC projects to `9 FAILED_PRECONDITION` + detail header
 
 ### 7.4 Complete `ALNR` v1 Interoperable Wire Spec & Bounded `ABV1` Codec (`aln_rpc.aln`)
 
@@ -426,18 +523,66 @@ Aligned 1:1 with `lib/acr_grpc.aln:95-112`:
 
 **Normative Per-Kind Direction, Flag & Payload Table**:
 
-| Kind | Name | Direction | Stream ID | Permitted Flags | Exact Payload Grammar |
-|---:|---|---|---|---|---|
-| `1` | `REQ_OPEN` | C->S | odd `> 0` | `FIN`, `HAS_DEADLINE`, `COMPRESSED`, `CBOR` | `service_id:u32, method_id:u32, schema_hash:u60 (8B LE, top 4 bits 0), deadline_rel_ms:u32 (if HAS_DEADLINE=0 MUST be 0 and server applies route default; if HAS_DEADLINE=1 MUST be >0 and clamped [1, srv_max]), init_s2c_items:u32 [1..1024], init_s2c_bytes:u32 [4096..max_win], meta_count:u16 (<=32), meta_entries[(k_len:u16, k_ascii_lc, v_len:u16, v_utf8)] (sum <=16 KiB), body_len:u32, body_bytes[body_len]` (exact `end == payload_len`) |
-| `2` | `RESP_OK` | S->C | odd `> 0` | `FIN`, `COMPRESSED`, `CBOR` | `init_c2s_items:u32, init_c2s_bytes:u32, meta_count:u16 (<=32), meta_entries[(k_len:u16, k_ascii_lc, v_len:u16, v_utf8)] (sum <=16 KiB), body_len:u32, body_bytes[body_len]` |
-| `3` | `RESP_ERR` | S->C | odd `> 0` | `FIN` (mandatory) | `code:u16 (1..17), msg_len:u16 (<=1024), msg_utf8, detail_len:u16 (<=4096), detail_bytes` (sole terminal server error/cancel frame; never followed by `STREAM_END`) |
-| `4` | `STREAM_DATA` | Both | odd `> 0` | `FIN`, `COMPRESSED`, `CBOR` | `body_len:u32, body_bytes[body_len]` (charges 1 item + `body_len` bytes against peer's directional credit window) |
-| `5` | `STREAM_END` | Both | odd `> 0` | `FIN` (mandatory) | `meta_count:u16 (<=32), meta_entries[(k_len:u16, k_ascii_lc, v_len:u16, v_utf8)] (sum <=16 KiB)` (half-closes sender direction; illegal after `RESP_ERR` or `FIN`) |
-| `6` | `CANCEL` | C->S | odd `> 0` | `0` | `code:u16` (default `1 CANCELLED`; client cancels stream immediately; server cancels symmetrically by sending `RESP_ERR(CANCELLED)`) |
-| `7` | `CREDIT` | Both | odd `> 0` | `0` | `add_items:u32, add_bytes:u32` (exact 8B; overflow past `max_item_credits`/`max_stream_window_bytes` triggers `GOAWAY`) |
-| `8` | `PING` | Both | `0` | `0` | `opaque:8B` (rate-limited per connection) |
-| `9` | `PONG` | Both | `0` | `0` | `opaque:8B` (echoes `PING`) |
-| `10` | `GOAWAY` | Both | `0` | `0` | `last_stream_id:u32, code:u16, msg_len:u16 (<=256), msg_utf8` (server-sent `GOAWAY` authoritatively partitions accepted streams `<= last_stream_id` [drain normally] from unaccepted streams `> last_stream_id` [never executed, safe for client retry]; client-sent `GOAWAY` MUST set `last_stream_id = 0` as a graceful drain notice) |
+- **`1`:**
+  - **Name:** `REQ_OPEN`
+  - **Direction:** C->S
+  - **Stream ID:** odd `> 0`
+  - **Permitted Flags:** `FIN`, `HAS_DEADLINE`, `COMPRESSED`, `CBOR`
+  - **Exact Payload Grammar:** `service_id:u32, method_id:u32, schema_hash:u60 (8B LE, top 4 bits 0), deadline_rel_ms:u32 (if HAS_DEADLINE=0 MUST be 0 and server applies route default; if HAS_DEADLINE=1 MUST be >0 and clamped [1, srv_max]), init_s2c_items:u32 [1..1024], init_s2c_bytes:u32 [4096..max_win], meta_count:u16 (<=32), meta_entries[(k_len:u16, k_ascii_lc, v_len:u16, v_utf8)] (sum <=16 KiB), body_len:u32, body_bytes[body_len]` (exact `end == payload_len`)
+- **`2`:**
+  - **Name:** `RESP_OK`
+  - **Direction:** S->C
+  - **Stream ID:** odd `> 0`
+  - **Permitted Flags:** `FIN`, `COMPRESSED`, `CBOR`
+  - **Exact Payload Grammar:** `init_c2s_items:u32, init_c2s_bytes:u32, meta_count:u16 (<=32), meta_entries[(k_len:u16, k_ascii_lc, v_len:u16, v_utf8)] (sum <=16 KiB), body_len:u32, body_bytes[body_len]`
+- **`3`:**
+  - **Name:** `RESP_ERR`
+  - **Direction:** S->C
+  - **Stream ID:** odd `> 0`
+  - **Permitted Flags:** `FIN` (mandatory)
+  - **Exact Payload Grammar:** `code:u16 (1..17), msg_len:u16 (<=1024), msg_utf8, detail_len:u16 (<=4096), detail_bytes` (sole terminal server error/cancel frame; never followed by `STREAM_END`)
+- **`4`:**
+  - **Name:** `STREAM_DATA`
+  - **Direction:** Both
+  - **Stream ID:** odd `> 0`
+  - **Permitted Flags:** `FIN`, `COMPRESSED`, `CBOR`
+  - **Exact Payload Grammar:** `body_len:u32, body_bytes[body_len]` (charges 1 item + `body_len` bytes against peer's directional credit window)
+- **`5`:**
+  - **Name:** `STREAM_END`
+  - **Direction:** Both
+  - **Stream ID:** odd `> 0`
+  - **Permitted Flags:** `FIN` (mandatory)
+  - **Exact Payload Grammar:** `meta_count:u16 (<=32), meta_entries[(k_len:u16, k_ascii_lc, v_len:u16, v_utf8)] (sum <=16 KiB)` (half-closes sender direction; illegal after `RESP_ERR` or `FIN`)
+- **`6`:**
+  - **Name:** `CANCEL`
+  - **Direction:** C->S
+  - **Stream ID:** odd `> 0`
+  - **Permitted Flags:** `0`
+  - **Exact Payload Grammar:** `code:u16` (default `1 CANCELLED`; client cancels stream immediately; server cancels symmetrically by sending `RESP_ERR(CANCELLED)`)
+- **`7`:**
+  - **Name:** `CREDIT`
+  - **Direction:** Both
+  - **Stream ID:** odd `> 0`
+  - **Permitted Flags:** `0`
+  - **Exact Payload Grammar:** `add_items:u32, add_bytes:u32` (exact 8B; overflow past `max_item_credits`/`max_stream_window_bytes` triggers `GOAWAY`)
+- **`8`:**
+  - **Name:** `PING`
+  - **Direction:** Both
+  - **Stream ID:** `0`
+  - **Permitted Flags:** `0`
+  - **Exact Payload Grammar:** `opaque:8B` (rate-limited per connection)
+- **`9`:**
+  - **Name:** `PONG`
+  - **Direction:** Both
+  - **Stream ID:** `0`
+  - **Permitted Flags:** `0`
+  - **Exact Payload Grammar:** `opaque:8B` (echoes `PING`)
+- **`10`:**
+  - **Name:** `GOAWAY`
+  - **Direction:** Both
+  - **Stream ID:** `0`
+  - **Permitted Flags:** `0`
+  - **Exact Payload Grammar:** `last_stream_id:u32, code:u16, msg_len:u16 (<=256), msg_utf8` (server-sent `GOAWAY` authoritatively partitions accepted streams `<= last_stream_id` [drain normally] from unaccepted streams `> last_stream_id` [never executed, safe for client retry]; client-sent `GOAWAY` MUST set `last_stream_id = 0` as a graceful drain notice)
 
 **Metadata Encoding & Directional Stream State Machine**:
 - Every metadata block (`REQ_OPEN`, `RESP_OK`, and `STREAM_END`) uses the exact same grammar: `meta_count:u16 (<= 32)` entries of `(k_len:u16, k_ascii_lc, v_len:u16, v_utf8)`, where each key is lowercase ASCII `[a-z0-9._-]+` (`1..128 B`), each value is valid UTF-8 (`0..4096 B`, zero `\r`/`\n`/`\0`), and total serialized metadata bytes `<= 16 KiB`.
@@ -508,15 +653,34 @@ Because `acr_otp/pubsub` drops messages on full subscriber mailboxes (`lib/acr_o
 
 Dependency-free Lean 4 (`Init` core only, `0 sorry`, `0 admit`, `0 custom axioms`; audited via `#print axioms` permitting only standard Lean axioms `propext`/`Quot.sound`/`Classical.choice`), wired into BOTH `make verify` AND the standalone no-`make` runner (`./bench/verify/run_verify.aln`, failing closed without `lean`!). Conformance suites gate each feature **in the milestone where it ships** (never deferred past enabling a listener!):
 
-| Model / Property | Method | Gate Milestone | Exact Scope, Assumptions & Conformance Bridge |
-|---|---|---|---|
-| **1. `HtmlNode` Contextual Escaping Automaton** (`HtmlEscapeSafety`) | Hand-modeled Lean 4 + differential XSS corpus | **M0** (before any listener!) | Models tag/attr allowlist, void/RCDATA elements, reserved `aw-*` IDs, Text/Attr/URL (controls, `//`, `\`), `HJsonScript` (`\u003c`/`\u003e`/`\u0026`), and manifest-only `HScriptBootstrap`; proves zero raw tag/attr/scheme breakouts in the strict HTML subset. Bridged via XSS/DOM conformance tests (with `[SKIP]` if optional browser absent). |
-| **2. Split TLS Nonce Ownership & `ConnSupervisor` Close-Once** (`AlpnTlsSafety`) | Hand-modeled Lean 4 + live split/crash stress | **M1** (gates TLS listener) | Models `tls-split-consume` disjoint halves, sole `ConnSupervisor` close-once & budget release after both halves exit (`DOWN`), FIFO `KeyUpdate`, and writer/reader crash teardown; proves strictly monotonic nonces (zero reuse), zero double-close/recycled-FD close, and exact single budget release. |
-| **3. `ALNR` v1 Stream Lifecycle & Credit Conservation** (`AlnrStreamSafety`) | Hand-modeled Lean 4 + wire fuzz conformance | **M1** (gates RPC server) | Models monotonic odd stream IDs (`NoDup`), full state machine (`Idle -> Open -> HalfClosedRemote | DrainingEarly -> Closed`), `GOAWAY` wraparound fencing, independent directional item+byte credit conservation, and `CREDIT` overflow rejection, with non-vacuity witnesses. |
-| **4. RPC & Live-View Session Protocols** (`WebSessionProto`) | Hand-modeled Lean 4 (`ProtoGraph`) | **M1/M2** | Models unary/stream RPC, live-view, and data-txn `acr_session` protocols; proves duality involution, compatibility, non-vacuous active-step progress (`cap > 0`), and crash cleanup (assuming ACR fair scheduling & reliable `DOWN` per `SessionSafety.lean`). |
-| **5. Commit-Atomic Per-Shard CDC Freshness** (`LiveCdcFreshness`) | Hand-modeled Lean 4 + DST fuzz conformance | **M2** (gates live views) | Models per-shard `last_applied` vector, atomic `DbCommitBatch(shard, tx, prev_tx, rows)`, authoritative `ShardHeadTx` watermark sweep, bounded resync buffer, `S_tx >= max(last_applied[shard], target_tx)`, and sticky `gap_pending`; proves convergence (conditional on eventual watermark observation, gap delivery, and resync obtaining `S_tx >= max(last_applied[shard], target_tx)`) to exact `render(committedSnap[shard][tx])` under arbitrary drops, lost final commit, or overlapping resync gaps. |
-| **6. All-Reader-Fenced MVCC Lease Safety** (`ReaderFenceLease`) | Hand-modeled Lean 4 + DST lease stress | **M3** (gates DB adapter) | Models multi-reader `reader_pids` registration, immediate revocation, and all-path teardown (voluntary release, cancel, owner crash, TTL expiry) requiring empty `reader_pids` / `exit-actor` + `DOWN` before pin release; proves no active reader ever accesses reclaimed snapshot history. |
-| **7. Pure User Validators & AuthZ Predicates** | Mechanically extracted (`--verify-native` & `--verify`) | **M0+** | Extracted from standalone non-ACR builds of pure `--caps none` user modules (`--verify` rejects `--acr`). |
+- **1. `HtmlNode` Contextual Escaping Automaton** (`HtmlEscapeSafety`):
+  - **Method:** Hand-modeled Lean 4 + differential XSS corpus
+  - **Gate Milestone:** **M0** (before any listener!)
+  - **Exact Scope, Assumptions & Conformance Bridge:** Models tag/attr allowlist, void/RCDATA elements, reserved `aw-*` IDs, Text/Attr/URL (controls, `//`, `\`), `HJsonScript` (`\u003c`/`\u003e`/`\u0026`), and manifest-only `HScriptBootstrap`; proves zero raw tag/attr/scheme breakouts in the strict HTML subset. Bridged via XSS/DOM conformance tests (with `[SKIP]` if optional browser absent).
+- **2. Split TLS Nonce Ownership & `ConnSupervisor` Close-Once** (`AlpnTlsSafety`):
+  - **Method:** Hand-modeled Lean 4 + live split/crash stress
+  - **Gate Milestone:** **M1** (gates TLS listener)
+  - **Exact Scope, Assumptions & Conformance Bridge:** Models `tls-split-consume` disjoint halves, sole `ConnSupervisor` close-once & budget release after both halves exit (`DOWN`), FIFO `KeyUpdate`, and writer/reader crash teardown; proves strictly monotonic nonces (zero reuse), zero double-close/recycled-FD close, and exact single budget release.
+- **3. `ALNR` v1 Stream Lifecycle & Credit Conservation** (`AlnrStreamSafety`):
+  - **Method:** Hand-modeled Lean 4 + wire fuzz conformance
+  - **Gate Milestone:** **M1** (gates RPC server)
+  - **Exact Scope, Assumptions & Conformance Bridge:** Models monotonic odd stream IDs (`NoDup`), full state machine (`Idle -> Open -> HalfClosedRemote | DrainingEarly -> Closed`), `GOAWAY` wraparound fencing, independent directional item+byte credit conservation, and `CREDIT` overflow rejection, with non-vacuity witnesses.
+- **4. RPC & Live-View Session Protocols** (`WebSessionProto`):
+  - **Method:** Hand-modeled Lean 4 (`ProtoGraph`)
+  - **Gate Milestone:** **M1/M2**
+  - **Exact Scope, Assumptions & Conformance Bridge:** Models unary/stream RPC, live-view, and data-txn `acr_session` protocols; proves duality involution, compatibility, non-vacuous active-step progress (`cap > 0`), and crash cleanup (assuming ACR fair scheduling & reliable `DOWN` per `SessionSafety.lean`).
+- **5. Commit-Atomic Per-Shard CDC Freshness** (`LiveCdcFreshness`):
+  - **Method:** Hand-modeled Lean 4 + DST fuzz conformance
+  - **Gate Milestone:** **M2** (gates live views)
+  - **Exact Scope, Assumptions & Conformance Bridge:** Models per-shard `last_applied` vector, atomic `DbCommitBatch(shard, tx, prev_tx, rows)`, authoritative `ShardHeadTx` watermark sweep, bounded resync buffer, `S_tx >= max(last_applied[shard], target_tx)`, and sticky `gap_pending`; proves convergence (conditional on eventual watermark observation, gap delivery, and resync obtaining `S_tx >= max(last_applied[shard], target_tx)`) to exact `render(committedSnap[shard][tx])` under arbitrary drops, lost final commit, or overlapping resync gaps.
+- **6. All-Reader-Fenced MVCC Lease Safety** (`ReaderFenceLease`):
+  - **Method:** Hand-modeled Lean 4 + DST lease stress
+  - **Gate Milestone:** **M3** (gates DB adapter)
+  - **Exact Scope, Assumptions & Conformance Bridge:** Models multi-reader `reader_pids` registration, immediate revocation, and all-path teardown (voluntary release, cancel, owner crash, TTL expiry) requiring empty `reader_pids` / `exit-actor` + `DOWN` before pin release; proves no active reader ever accesses reclaimed snapshot history.
+- **7. Pure User Validators & AuthZ Predicates:**
+  - **Method:** Mechanically extracted (`--verify-native` & `--verify`)
+  - **Gate Milestone:** **M0+**
+  - **Exact Scope, Assumptions & Conformance Bridge:** Extracted from standalone non-ACR builds of pure `--caps none` user modules (`--verify` rejects `--acr`).
 
 ---
 
@@ -531,16 +695,38 @@ Every benchmark publishes exact tool versions, CPU model, flags, raw run samples
 
 ### 10.2 Benchmark Matrix (W1-W8)
 
-| Workload | Exact Measured Operation | Matched Baselines | Milestone |
-|---|---|---|---|
-| **W1: Dynamic Routed JSON API (H1.1, same-wire)** | Radix params (`/users/:id/posts/:slug`) + query `?fmt=short` + security-header middleware + dynamic JSON body encoding (64 clients x 500 varying reqs) | Go `net/http` (`ServeMux`, `W=4`), Node.js v24 (`cluster` x 4), C `gcc -O3` `SO_REUSEPORT` `epoll` (+ Bun, Rust, Erlang where installed) | M1 |
-| **W2a/W2b: HTTP/2 Multiplexed API (same-wire)** | **W2a**: cleartext `h2c`; **W2b**: TLS 1.3 ALPN `h2` (ChaCha20-Poly1305 pinned arm + default cipher arm) (8 clients x 16 streams x 100 reqs) | Go `net/http` (`http2`), Node.js v24 `node:http2` (`cluster` x 4) | M1 |
-| **W3a/W3b/W3c: Typed RPC (explicitly split)** | **W3a (cross-format binary RPC)**: `ALNR` v1 multiplexed TCP/H2 vs C `-O3` binary RPC & Go Protobuf/gRPC (unary + 1k-item server stream); **W3b (same-wire JSON)**: AlienWeb JSON-RPC 2.0 vs Go/Node JSON-RPC 2.0, AND AlienWeb JSON-over-HTTP vs Go/Node JSON-over-HTTP; **W3c (in-process)**: colocated `call-local` (labeled in-process) | Go Protobuf/gRPC, JSON-RPC & `net/http`, Node.js v24 JSON-RPC & `http`, C `-O3` binary RPC | M1 |
-| **W4: Auto-Escaped SSR HTML (same-wire & same-policy)** | 100 dynamic rows containing adversarial `<script>&"'` text + identical URL allowlist validation + HTTP/1.1 response | Go `html/template` + `net/http`, Node.js v24 escaped SSR + `cluster`, C `-O3` HTML escaper + `epoll` | M2 |
-| **W5: WebSocket / Live-View Fan-Out (same-wire)** | 1,000-2,000 active concurrent WS sessions (within socket budget) receiving keyed diff broadcasts + echoing ACKs; reports wall ms, p99, and **active KiB/session RSS** | Go WS (`W=4`), Node.js v24 WS (`cluster`), Erlang/OTP (where installed) | M2 |
-| **W6: Alien-to-Alien HTTP/3 over QUIC** | Multiplexed QUIC streams with QPACK Huffman decoding (clearly labeled Alien-to-Alien QUIC, tracking optimization gains over baseline 9.9k RPS) | Baseline `acr_h3` (9.9k RPS) | M1 |
-| **W7: TLS 1.3 HTTPS Keep-Alive & Resumption** | Separate arms: (a) keep-alive throughput (ChaCha20-Poly1305 matched + default suite), (b) 1-RTT resumed vs fresh full connection RTT. Discloses pure-Alien software crypto vs OpenSSL AES-NI hardware ceiling honestly | Go `crypto/tls`, Node.js v24 OpenSSL TLS | M1 |
-| **W8: Full-Stack Web + RPC + Database (matched durability)** | Separate matched durability arms: **W8a** Tier 0 `:memory:` vs SQLite3 `:memory:` (prepared stmts); **W8b** Tier 1 buffered WAL vs SQLite3 WAL `synchronous=OFF`; **W8c** (once AlienDB Tier 2 `fdatasync`-before-ack lands) vs SQLite3 WAL **`synchronous=FULL`** (exact commit-ack durability match; SQLite `synchronous=NORMAL` reported only as an explicitly separate non-equivalent reference arm) | Go `net/http` + C SQLite3 `-O3`, Node.js v24 + SQLite3 | M3 |
+- **W1: Dynamic Routed JSON API (H1.1, same-wire):**
+  - **Exact Measured Operation:** Radix params (`/users/:id/posts/:slug`) + query `?fmt=short` + security-header middleware + dynamic JSON body encoding (64 clients x 500 varying reqs)
+  - **Matched Baselines:** Go `net/http` (`ServeMux`, `W=4`), Node.js v24 (`cluster` x 4), C `gcc -O3` `SO_REUSEPORT` `epoll` (+ Bun, Rust, Erlang where installed)
+  - **Milestone:** M1
+- **W2a/W2b: HTTP/2 Multiplexed API (same-wire):**
+  - **Exact Measured Operation:** **W2a**: cleartext `h2c`; **W2b**: TLS 1.3 ALPN `h2` (ChaCha20-Poly1305 pinned arm + default cipher arm) (8 clients x 16 streams x 100 reqs)
+  - **Matched Baselines:** Go `net/http` (`http2`), Node.js v24 `node:http2` (`cluster` x 4)
+  - **Milestone:** M1
+- **W3a/W3b/W3c: Typed RPC (explicitly split):**
+  - **Exact Measured Operation:** **W3a (cross-format binary RPC)**: `ALNR` v1 multiplexed TCP/H2 vs C `-O3` binary RPC & Go Protobuf/gRPC (unary + 1k-item server stream); **W3b (same-wire JSON)**: AlienWeb JSON-RPC 2.0 vs Go/Node JSON-RPC 2.0, AND AlienWeb JSON-over-HTTP vs Go/Node JSON-over-HTTP; **W3c (in-process)**: colocated `call-local` (labeled in-process)
+  - **Matched Baselines:** Go Protobuf/gRPC, JSON-RPC & `net/http`, Node.js v24 JSON-RPC & `http`, C `-O3` binary RPC
+  - **Milestone:** M1
+- **W4: Auto-Escaped SSR HTML (same-wire & same-policy):**
+  - **Exact Measured Operation:** 100 dynamic rows containing adversarial `<script>&"'` text + identical URL allowlist validation + HTTP/1.1 response
+  - **Matched Baselines:** Go `html/template` + `net/http`, Node.js v24 escaped SSR + `cluster`, C `-O3` HTML escaper + `epoll`
+  - **Milestone:** M2
+- **W5: WebSocket / Live-View Fan-Out (same-wire):**
+  - **Exact Measured Operation:** 1,000-2,000 active concurrent WS sessions (within socket budget) receiving keyed diff broadcasts + echoing ACKs; reports wall ms, p99, and **active KiB/session RSS**
+  - **Matched Baselines:** Go WS (`W=4`), Node.js v24 WS (`cluster`), Erlang/OTP (where installed)
+  - **Milestone:** M2
+- **W6: Alien-to-Alien HTTP/3 over QUIC:**
+  - **Exact Measured Operation:** Multiplexed QUIC streams with QPACK Huffman decoding (clearly labeled Alien-to-Alien QUIC, tracking optimization gains over baseline 9.9k RPS)
+  - **Matched Baselines:** Baseline `acr_h3` (9.9k RPS)
+  - **Milestone:** M1
+- **W7: TLS 1.3 HTTPS Keep-Alive & Resumption:**
+  - **Exact Measured Operation:** Separate arms: (a) keep-alive throughput (ChaCha20-Poly1305 matched + default suite), (b) 1-RTT resumed vs fresh full connection RTT. Discloses pure-Alien software crypto vs OpenSSL AES-NI hardware ceiling honestly
+  - **Matched Baselines:** Go `crypto/tls`, Node.js v24 OpenSSL TLS
+  - **Milestone:** M1
+- **W8: Full-Stack Web + RPC + Database (matched durability):**
+  - **Exact Measured Operation:** Separate matched durability arms: **W8a** Tier 0 `:memory:` vs SQLite3 `:memory:` (prepared stmts); **W8b** Tier 1 buffered WAL vs SQLite3 WAL `synchronous=OFF`; **W8c** (once AlienDB Tier 2 `fdatasync`-before-ack lands) vs SQLite3 WAL **`synchronous=FULL`** (exact commit-ack durability match; SQLite `synchronous=NORMAL` reported only as an explicitly separate non-equivalent reference arm)
+  - **Matched Baselines:** Go `net/http` + C SQLite3 `-O3`, Node.js v24 + SQLite3
+  - **Milestone:** M3
 
 ### 10.3 Optimization Iteration Loop
 Whenever any matched baseline beats AlienWeb on throughput, `p50`/`p99`, or RSS:
@@ -559,45 +745,105 @@ Whenever any matched baseline beats AlienWeb on throughput, `p50`/`p99`, or RSS:
 
 ### Module Layout (27 `lib/web/*.aln` Modules + Shared Helpers)
 
-| Module | Cap Profile | Responsibility |
-|---|---|---|
-| `lib/acr_huff.aln` | `--caps none` | Shared RFC 7541 Appendix B Huffman codec (`acr-huff-decode` with `max-out-bytes` budget, imported by `acr_h2` & `acr_h3`) |
-| `lib/web/types.aln` | `--caps none` | `WebReq`, `WebResp`, `ReqBody`, `RespBody`, `ReqEnv`, `HeaderView`, `WebErr`, exact `RpcCode` (0..17), `SocketBudget` |
-| `lib/web/proto.aln` | `--caps none` | `acr_session/Protocol` descriptors for unary/streaming RPC, live views, and data subscriptions |
-| `lib/web/router.aln` | `--caps none` | Static HAMT + compressed radix trie router, typed extractors, conflict detection, `405`/`HEAD` |
-| `lib/web/mw.aln` | `--caps none` | Single-var `!e` middleware: CSP (`form-action 'self'`), CORS, pinned-alg JWT, `__Host-` AEAD cookies, safe-method CSRF, BREACH guard |
-| `lib/web/auth.aln` | `--caps none` | HS256 JWT, double-submit CSRF, OAuth2 PKCE S256, and pure rate limiting |
-| `lib/web/oidc.aln` | `--caps none` | OAuth2 Authorization Code + PKCE S256 + OpenID Connect Core 1.0 relying party |
-| `lib/web/html.aln` | `--caps none` | Closed `HtmlNode` ADT, tag/attr/RCDATA/void allowlist, `aw-*` DOM-clobber guard, `html-safe-url`, `HJsonScript`, manifest `HScriptBootstrap`, streaming `SafeHtmlBuilder` |
-| `lib/web/sse.aln` | `--caps none` | RFC/WHATWG Server-Sent Events (SSE) encoder with injection guards |
-| `lib/web/ws.aln` | `--caps none` | RFC 6455 WebSocket handshake, SHA-1/Base64, and frame codec |
-| `lib/web/upload.aln` | `--caps none` | Bounded streaming `multipart/form-data` parser (RFC 7578) |
-| `lib/web/static_bundle.aln` | `--caps none` | Verified startup-manifest static asset serving with `206`/`416` byte ranges and `br`/`gzip` negotiation |
-| `lib/web/otel.aln` | `--caps none` | W3C Trace Context (Level 1), latency histograms, Prometheus `/metrics`, and health probes |
-| `lib/web/openapi.aln` | `--caps none` | OpenAPI 3.1 spec model, JSON emitter, TypeScript/Alien client generators, and `SafeHtml` API explorer |
-| `lib/web/aln_rpc.aln` | `--caps none` | `ALNR` v1 complete frame/state/credit codec, `ABV1` pre-alloc-bounded 61-bit codec, incremental ratio-bounded inflate |
-| `lib/web/rpc_dsl.aln` | `--caps none` | `(defmsg ...)` & `(defservice ...)` macros and projections (`ALNR`, JSON, JSON-RPC, gRPC, GraphQL) |
-| `lib/web/live.aln` | `--caps none` | Pure live-view reducer, audience-bound attach grants, tag-validated DOM patch ops |
-| `lib/web/tls_split.aln` | `--acr` | Single-owner TLS 1.3 ALPN (`"h2"`, `"http/1.1"`) server, `ConnSupervisor` close-once, FIFO `KeyUpdate`, crash teardown |
-| `lib/web/server.aln` | `--acr` | `SO_REUSEPORT` multi-acceptor H1.1 & HTTPS server, WS/SSE upgrade, static bundles, rate limiting, `SocketBudget` |
-| `lib/web/h3_server.aln` | `--acr` | HTTP/3 (RFC 9114) server over pure-Alien QUIC (`ALPN "h3"`) |
-| `lib/web/unified.aln` | `--acr` | Single-port unified HTTP/1.1 + HTTP/2 + HTTP/3 AlienWeb server |
-| `lib/web/proxy.aln` | `--acr` | Reverse proxy, trusted-proxy extraction, load balancer, circuit breaker, and graceful drain |
-| `lib/web/rpc_net.aln` | `--acr` | Raw multiplexed `ALNR` v1 loopback-TCP server & client, HTTP-encapsulated client, `GOAWAY`/credit flow control |
-| `lib/web/live_acr.aln` | `--acr` | Atomic `LiveAdmissionController`, supervised live-view actors, Origin-checked WS/SSE bridge, commit-atomic sticky-gap CDC broker |
-| `lib/web/dev_host.aln` | `--acr` | Startup-manifest static & Wasm dev host with live ACR WebSocket hot-reload and SSE |
-| `lib/web/dev_reload.aln` | `--acr` | Dev-only loopback hot-reload WebSocket server (`alien-dev-v1`) |
-| `lib/web/data.aln` | `--acr` | Hardened MVCC `LeaseAuthority`, caller-verified reads, safe force-kill, inline TTL sweep, and AlienDB snapshot adapter |
-| `lib/web/wasm_rpc.aln` + `wasm_bridge.mjs` | `wasm32-web` | Pure-Alien browser `ALNR` v1 / `ABV1` client (`export-c` disjoint return contract, `<= 1 MiB` frames, view-refresh & bounded-concurrency JS bridge) |
+- **`lib/acr_huff.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** Shared RFC 7541 Appendix B Huffman codec (`acr-huff-decode` with `max-out-bytes` budget, imported by `acr_h2` & `acr_h3`)
+- **`lib/web/types.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** `WebReq`, `WebResp`, `ReqBody`, `RespBody`, `ReqEnv`, `HeaderView`, `WebErr`, exact `RpcCode` (0..17), `SocketBudget`
+- **`lib/web/proto.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** `acr_session/Protocol` descriptors for unary/streaming RPC, live views, and data subscriptions
+- **`lib/web/router.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** Static HAMT + compressed radix trie router, typed extractors, conflict detection, `405`/`HEAD`
+- **`lib/web/mw.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** Single-var `!e` middleware: CSP (`form-action 'self'`), CORS, pinned-alg JWT, `__Host-` AEAD cookies, safe-method CSRF, BREACH guard
+- **`lib/web/auth.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** HS256 JWT, double-submit CSRF, OAuth2 PKCE S256, and pure rate limiting
+- **`lib/web/oidc.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** OAuth2 Authorization Code + PKCE S256 + OpenID Connect Core 1.0 relying party
+- **`lib/web/html.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** Closed `HtmlNode` ADT, tag/attr/RCDATA/void allowlist, `aw-*` DOM-clobber guard, `html-safe-url`, `HJsonScript`, manifest `HScriptBootstrap`, streaming `SafeHtmlBuilder`
+- **`lib/web/sse.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** RFC/WHATWG Server-Sent Events (SSE) encoder with injection guards
+- **`lib/web/ws.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** RFC 6455 WebSocket handshake, SHA-1/Base64, and frame codec
+- **`lib/web/upload.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** Bounded streaming `multipart/form-data` parser (RFC 7578)
+- **`lib/web/static_bundle.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** Verified startup-manifest static asset serving with `206`/`416` byte ranges and `br`/`gzip` negotiation
+- **`lib/web/otel.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** W3C Trace Context (Level 1), latency histograms, Prometheus `/metrics`, and health probes
+- **`lib/web/openapi.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** OpenAPI 3.1 spec model, JSON emitter, TypeScript/Alien client generators, and `SafeHtml` API explorer
+- **`lib/web/aln_rpc.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** `ALNR` v1 complete frame/state/credit codec, `ABV1` pre-alloc-bounded 61-bit codec, incremental ratio-bounded inflate
+- **`lib/web/rpc_dsl.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** `(defmsg ...)` & `(defservice ...)` macros and projections (`ALNR`, JSON, JSON-RPC, gRPC, GraphQL)
+- **`lib/web/live.aln`:**
+  - **Cap Profile:** `--caps none`
+  - **Responsibility:** Pure live-view reducer, audience-bound attach grants, tag-validated DOM patch ops
+- **`lib/web/tls_split.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** Single-owner TLS 1.3 ALPN (`"h2"`, `"http/1.1"`) server, `ConnSupervisor` close-once, FIFO `KeyUpdate`, crash teardown
+- **`lib/web/server.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** `SO_REUSEPORT` multi-acceptor H1.1 & HTTPS server, WS/SSE upgrade, static bundles, rate limiting, `SocketBudget`
+- **`lib/web/h3_server.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** HTTP/3 (RFC 9114) server over pure-Alien QUIC (`ALPN "h3"`)
+- **`lib/web/unified.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** Single-port unified HTTP/1.1 + HTTP/2 + HTTP/3 AlienWeb server
+- **`lib/web/proxy.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** Reverse proxy, trusted-proxy extraction, load balancer, circuit breaker, and graceful drain
+- **`lib/web/rpc_net.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** Raw multiplexed `ALNR` v1 loopback-TCP server & client, HTTP-encapsulated client, `GOAWAY`/credit flow control
+- **`lib/web/live_acr.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** Atomic `LiveAdmissionController`, supervised live-view actors, Origin-checked WS/SSE bridge, commit-atomic sticky-gap CDC broker
+- **`lib/web/dev_host.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** Startup-manifest static & Wasm dev host with live ACR WebSocket hot-reload and SSE
+- **`lib/web/dev_reload.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** Dev-only loopback hot-reload WebSocket server (`alien-dev-v1`)
+- **`lib/web/data.aln`:**
+  - **Cap Profile:** `--acr`
+  - **Responsibility:** Hardened MVCC `LeaseAuthority`, caller-verified reads, safe force-kill, inline TTL sweep, and AlienDB snapshot adapter
+- **`lib/web/wasm_rpc.aln` + `wasm_bridge.mjs`:**
+  - **Cap Profile:** `wasm32-web`
+  - **Responsibility:** Pure-Alien browser `ALNR` v1 / `ABV1` client (`export-c` disjoint return contract, `<= 1 MiB` frames, view-refresh & bounded-concurrency JS bridge)
 
 ### Phased Delivery Plan (Feature-Gated Conformance)
 
-| Milestone | Deliverables | Mandatory Verification & Benchmark Gates (Run Before Enabling Feature!) |
-|---|---|---|
-| **M0: Phase 0 Prerequisites & Verified Pure Core** | `lib/acr_huff.aln` + `acr_h3` QPACK Huffman decode; `--acr` support for `--caps` and `--check-contracts` (x64 + AArch64); `lib/web/{types,proto,router,mw,html,aln_rpc,rpc_dsl,live}.aln`; `AlienWebSafety.lean` `HtmlEscapeSafety` wired into `make verify` & `run_verify.aln` | Stage-2 == Stage-3 fixed point, unchanged stock ELF byte-parity; all pure modules pass `--caps none --strict-types`; `alien-fmt --check`; `./build/alien-test --only 0` PASS; QPACK Huffman RFC vectors PASS; `--acr --caps`/`--check-contracts` pos+neg tests PASS; HTML XSS + `ABV1` DoS fuzz + Lean `HtmlEscapeSafety` (`0 sorry`) PASS |
-| **M1: Unified Multi-Protocol ACR Server & Pure-Alien RPC** | `lib/web/{tls_split,h2_srv,server,rpc_net,ops}.aln`; H1.1 fast path + TLS ALPN (`h2`+`h1`) + WS/SSE + unary/server-stream gRPC + JSON-over-HTTP + JSON-RPC + bounded GraphQL + full `ALNR` v1 streaming + Alien-to-Alien H3; Lean `AlpnTlsSafety` + `AlnrStreamSafety` + `WebSessionProto`; W1, W2a/b, W3a/b/c, W6, W7 benchmarks + optimization loop | All protocol, smuggling, Rapid Reset, TLS split-ownership/crash, and cancel tests pass (`-O1`, `-O2`, `GC64K`, AArch64); Lean M1 proofs (`0 sorry`) PASS; W1-W3 & W6-W7 measured, optimized, and documented cleanly |
-| **M2: HTML SSR, Live Views, gRPC Client/Bidi & `wasm32-web` Client** | `lib/web/{live_acr,cdc_broker,wasm_rpc}.aln` + `wasm_bridge.mjs`; gRPC client/bidi streaming on `h2_srv.aln`; Lean `LiveCdcFreshness` + `WebSessionProto` (live-view & bidi session extensions); W4 (SSR HTML) & W5 (Live-View WS fan-out) benchmarks + optimization; live Node v24 Wasm32 E2E test (plus headless browser check if present) | XSS/DOM/CSWSH/CSRF/atomic-admission tests 0 bypasses; live-view disconnect/gap/final-drop/overlap stress leak-free; Lean M2 proofs (`LiveCdcFreshness` + `WebSessionProto`, `0 sorry`) in both `make verify` and `./bench/verify/run_verify.aln` PASS; `wasm32-web` live RPC round-trip PASS; W4 & W5 beat matched baselines |
-| **M3: AlienDB/AlienDW Binding, Full-Stack DST & W8** | `lib/web/{data,db_aliendb}.aln`; Lean `ReaderFenceLease`; deterministic virtual-time/transport DST (`ALIEN_ACR_SIM_SEED`); W8a/b/c end-to-end Web+RPC+DB benchmarks + optimization; full cross-model adversarial review + merge to `origin/main` | Complete `AlienWebSafety.lean` (`0 sorry`, `#print axioms` audited, incl. `ReaderFenceLease`) in both `make verify` and `./bench/verify/run_verify.aln` PASS; DST 100+ seeds 0 failures; W8 beats Go+SQLite3 & Node+SQLite3 on matched durability tiers; full `make check` + cross-model APPROVE + OSS provenance/hygiene scan PASS |
+- **M0: Phase 0 Prerequisites & Verified Pure Core:**
+  - **Deliverables:** `lib/acr_huff.aln` + `acr_h3` QPACK Huffman decode; `--acr` support for `--caps` and `--check-contracts` (x64 + AArch64); `lib/web/{types,proto,router,mw,html,aln_rpc,rpc_dsl,live}.aln`; `AlienWebSafety.lean` `HtmlEscapeSafety` wired into `make verify` & `run_verify.aln`
+  - **Mandatory Verification & Benchmark Gates (Run Before Enabling Feature!):** Stage-2 == Stage-3 fixed point, unchanged stock ELF byte-parity; all pure modules pass `--caps none --strict-types`; `alien-fmt --check`; `./build/alien-test --only 0` PASS; QPACK Huffman RFC vectors PASS; `--acr --caps`/`--check-contracts` pos+neg tests PASS; HTML XSS + `ABV1` DoS fuzz + Lean `HtmlEscapeSafety` (`0 sorry`) PASS
+- **M1: Unified Multi-Protocol ACR Server & Pure-Alien RPC:**
+  - **Deliverables:** `lib/web/{tls_split,h2_srv,server,rpc_net,ops}.aln`; H1.1 fast path + TLS ALPN (`h2`+`h1`) + WS/SSE + unary/server-stream gRPC + JSON-over-HTTP + JSON-RPC + bounded GraphQL + full `ALNR` v1 streaming + Alien-to-Alien H3; Lean `AlpnTlsSafety` + `AlnrStreamSafety` + `WebSessionProto`; W1, W2a/b, W3a/b/c, W6, W7 benchmarks + optimization loop
+  - **Mandatory Verification & Benchmark Gates (Run Before Enabling Feature!):** All protocol, smuggling, Rapid Reset, TLS split-ownership/crash, and cancel tests pass (`-O1`, `-O2`, `GC64K`, AArch64); Lean M1 proofs (`0 sorry`) PASS; W1-W3 & W6-W7 measured, optimized, and documented cleanly
+- **M2: HTML SSR, Live Views, gRPC Client/Bidi & `wasm32-web` Client:**
+  - **Deliverables:** `lib/web/{live_acr,cdc_broker,wasm_rpc}.aln` + `wasm_bridge.mjs`; gRPC client/bidi streaming on `h2_srv.aln`; Lean `LiveCdcFreshness` + `WebSessionProto` (live-view & bidi session extensions); W4 (SSR HTML) & W5 (Live-View WS fan-out) benchmarks + optimization; live Node v24 Wasm32 E2E test (plus headless browser check if present)
+  - **Mandatory Verification & Benchmark Gates (Run Before Enabling Feature!):** XSS/DOM/CSWSH/CSRF/atomic-admission tests 0 bypasses; live-view disconnect/gap/final-drop/overlap stress leak-free; Lean M2 proofs (`LiveCdcFreshness` + `WebSessionProto`, `0 sorry`) in both `make verify` and `./bench/verify/run_verify.aln` PASS; `wasm32-web` live RPC round-trip PASS; W4 & W5 beat matched baselines
+- **M3: AlienDB/AlienDW Binding, Full-Stack DST & W8:**
+  - **Deliverables:** `lib/web/{data,db_aliendb}.aln`; Lean `ReaderFenceLease`; deterministic virtual-time/transport DST (`ALIEN_ACR_SIM_SEED`); W8a/b/c end-to-end Web+RPC+DB benchmarks + optimization; full cross-model adversarial review + merge to `origin/main`
+  - **Mandatory Verification & Benchmark Gates (Run Before Enabling Feature!):** Complete `AlienWebSafety.lean` (`0 sorry`, `#print axioms` audited, incl. `ReaderFenceLease`) in both `make verify` and `./bench/verify/run_verify.aln` PASS; DST 100+ seeds 0 failures; W8 beats Go+SQLite3 & Node+SQLite3 on matched durability tiers; full `make check` + cross-model APPROVE + OSS provenance/hygiene scan PASS
 
 ---
 

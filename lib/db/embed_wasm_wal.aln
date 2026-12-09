@@ -1,9 +1,13 @@
 ;;; Pure portable AlienDB WAL codec. No I/O, retained roots, host imports, or xa-try.
 ;;; Compile native or wasm32 --lib with --strict-types --caps none -O2.
-;;; ADBW v2 is distinct from db.wal v1 and wal_fast. All fields are LE.
+;;; ADBW v2/v3 are distinct from db.wal v1 and wal_fast. All fields are LE.
 ;;; Header (36B): magic[4], version:u32, caller schema-id:u32, generation:u60,
 ;;; base-lsn:u60, base-bytes:u32, header CRC32C over bytes 0..31.
-;;; Mandatory base: atomic batch payload plus CRC32C, with length from the header.
+;;; Mandatory base: payload plus CRC32C, with length from the header. V2 uses an
+;;; atomic batch. V3 uses table-count:u32 and nonempty table sections, each with
+;;; id, schema-version, codec, row-count, and payload-length (all u32). Codec 1
+;;; stores PK then schema-order signed i61 values in 8-byte lanes. Codec 0 stores
+;;; length:u32 plus canonical dbt row per record. Rows are in ascending PK order.
 ;;; Frame (20B + payload + 4B): payload-length:u32, opcode:u32 (1 put, 2 del,
 ;;; 3 batch), lsn:u60, header CRC32C over first 16B, payload, whole-frame CRC32C.
 ;;; Batch payload: count:u32 then length:u32 + operation bytes per member.
@@ -14,7 +18,12 @@
 ;;; Caller provides an EMPTY schema template, plus expected schema-id/generation.
 ;;; Schema definitions are not serialized; bind schema-id to that exact template.
 ;;; Checkpoint contains all rows and preserves snap LSN, never allocating new LSNs.
-;;; It requires a complete CRC-validated base before returning any replay prefix.
+;;; Upgrade every recovery reader before writing v3 checkpoints. V2-only readers
+;;; cannot open a nonempty v3 base. Hosts storing headers separately must preserve
+;;; the version along with the sealed base size, LSN and generation.
+;;; The same 16 MiB budget includes v3 table headers; many tiny tables can take
+;;; more space than v2. CRC guards against corruption, not malicious rewriting.
+;;; Replay requires a complete CRC-validated base before returning any prefix.
 ;;; Codec supports DbNull, DbBool, i61 DbInt, finite DbReal, UTF-8/NUL-free DbText,
 ;;; and arbitrary DbBytes (including NUL). Text/bytes and rows have dbt's 4 MiB cap.
 ;;; Wider integers, NaN/Inf, arrays, JSON, vectors, nested values and schema changes
@@ -28,7 +37,7 @@
 ;;; fence the writer. Encoding/replay alone provides no durability or SYNC guarantee.
 (module db.embed_wasm_wal
   (export WalOp WalPut WalDel WAL-MAX-BYTES
-    wasm-wal-init wasm-wal-encode-header wasm-wal-append-put wasm-wal-append-del
+    wasm-wal-init wasm-wal-encode-header wasm-wal-encode-header-version wasm-wal-append-put wasm-wal-append-del
     wasm-wal-append-batch wasm-wal-replay wasm-wal-checkpoint)
   (import result :as res)
   (import db.types :as dbt)
@@ -44,9 +53,9 @@
   ;; Validate fields encoded into an unsigned 32-bit lane.
   (def- u32? ((n i64)) -> bool (and (fx>= n 0) (fx<= n 4294967295)))
 
-  ;; Append a checksum using one caller-owned table for the entire encode.
-  (def- sealed ((tbl i64-vec) (s str)) -> str
-    (cat s (bytes-u32 (dbt/crc32c-with-table tbl s 0 (len s)))))
+  ;; Append the CRC using the runtime's precomputed Castagnoli table.
+  (def- sealed ((s str)) -> str
+    (cat s (bytes-u32 (bytes-crc32c s 0 (len s)))))
 
   ;; Resolve the caller's schema rather than guessing or serializing schema definitions.
   (def- schema-version ((snap st/DbSnap) (tid i64)) -> (res/Result i64 str)
@@ -93,9 +102,8 @@
   (def- frame ((op i64) (lsn i64) (payload str)) -> (res/Result str str)
     (if (or (fx<= lsn 0) (not (dbt/db-u60-valid-p lsn)) (fx> (len payload) (WAL-MAX-BYTES)))
       (res/Err "invalid frame LSN or length")
-      (let* ((tbl (dbt/crc32c-make-table))
-             (head (sealed tbl (cat (bytes-u32 (len payload)) (bytes-u32 op) (bytes-u64 lsn)))))
-        (res/Ok (sealed tbl (cat head payload))))))
+      (let ((head (sealed (cat (bytes-u32 (len payload)) (bytes-u32 op) (bytes-u64 lsn)))))
+        (res/Ok (sealed (cat head payload))))))
 
   ;; Encode one upsert; the host assigns the next consecutive commit LSN.
   (def wasm-wal-append-put ((template st/DbSnap) (lsn i64) (tid i64) (row dbt/DbRow)) -> (res/Result str str)
@@ -122,64 +130,131 @@
            ((res/Err e) (res/Err (dbt/db-err-msg e)))
            ((res/Ok next) (empty-tables source (cdr ids) next)))))))
 
-  ;; Keep only the bounded encoded chunks, with the four-byte member count reserved.
-  (struct CheckpointChunks (size i64) (count i64) (rev (list str)))
+  ;; Use the fixed-width codec only for integer schemas; nulls can still force a fallback.
+  (def- integer-columns? ((cols (list dbt/ColDef))) -> bool
+    (or (null cols) (and (eq (dbt/coldef-type (car cols)) 'i64) (integer-columns? (cdr cols)))))
 
-  ;; Encode one base member and stop immediately when its length crosses the cap.
-  (def- push-base-row ((snap st/DbSnap) (tid i64) (row dbt/DbRow) (out CheckpointChunks)) -> (res/Result CheckpointChunks str)
-    (match (encode-op snap (WalPut tid row))
-      ((res/Err e) (res/Err e))
-      ((res/Ok bs)
-       (let ((size (fx+ (checkpointchunks-size out) (fx+ 4 (len bs)))))
-         (if (fx> size (WAL-MAX-BYTES)) (res/Err "checkpoint exceeds WAL-MAX-BYTES")
-           (res/Ok (make-checkpointchunks size (fx+ 1 (checkpointchunks-count out))
-                     (cons (cat (bytes-u32 (len bs)) bs) (checkpointchunks-rev out)))))))))
+  ;; Append integer fields without boxing words or creating per-row byte strings.
+  (def- pack-values ((out !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
+    (if (fx= i n) out
+      (match (at vs i)
+        ((dbt/DbInt x) (if (fixnump x) (pack-values (strbuf-push-u64! out x) vs (fx+ i 1) n)
+                        (strbuf-clear! out)))
+        (_ (strbuf-clear! out)))))
 
-  ;; Visit PKs in order without materializing a row or operation list for the entire table.
-  (def- encode-base-tree ((snap st/DbSnap) (tid i64) (rows (map i64 dbt/DbRow)) (tree bt/OrdTree)
-                          (out CheckpointChunks)) -> (res/Result CheckpointChunks str)
+  ;; Reject inconsistent public TableData constructions before serializing a row.
+  (def- checkpoint-row ((rows (map i64 dbt/DbRow)) (pk i64) (lo (? i64)) (hi (? i64)) (cols i64)) -> (? dbt/DbRow)
+    (if (and (fixnump pk) (or (null lo) (fx< lo pk)) (or (null hi) (fx< pk hi)))
+      (let ((row (get rows pk)))
+        (if (and row (equal pk (dbt/dbrow-pk row)) (fx= (len (dbt/dbrow-vals row)) cols)) row nil))
+      nil))
+
+  ;; Stream the PK index after its table header. An empty builder signals fallback.
+  (def- pack-tree ((out !strbuf) (rows (map i64 dbt/DbRow)) (tree bt/OrdTree) (cols i64)
+                   (lo (? i64)) (hi (? i64))) -> !strbuf
+    (match tree
+      (bt/OrdEmpty out)
+      ((bt/OrdNode _ _ key left right)
+       (let* ((pk (bt/ordkey-pk key)) (row (checkpoint-row rows pk lo hi cols)))
+         (if (null row) (strbuf-clear! out)
+           (let (((first !strbuf) (pack-tree out rows left cols lo pk)))
+             (if (fx= (strbuf-len first) 0) first
+               (let (((next !strbuf) (pack-values (strbuf-push-u64! first pk) (dbt/dbrow-vals row) 0 cols)))
+                 (if (fx= (strbuf-len next) 0) next (pack-tree next rows right cols pk hi))))))))))
+
+  ;; Keep canonical row chunks only until their bounded table section is assembled.
+  (struct RowChunks (size i64) (count i64) (rev (list str)))
+
+  ;; Stream canonical rows for mixed tables, checking the remaining global byte budget.
+  (def- general-tree ((out RowChunks) (rows (map i64 dbt/DbRow)) (tree bt/OrdTree)
+                      (ver i64) (cols i64) (budget i64) (lo (? i64)) (hi (? i64))) -> (res/Result RowChunks str)
     (match tree
       (bt/OrdEmpty (res/Ok out))
       ((bt/OrdNode _ _ key left right)
-       (match (encode-base-tree snap tid rows left out)
-         ((res/Err e) (res/Err e))
-         ((res/Ok acc)
-          (match (push-base-row snap tid (get rows (bt/ordkey-pk key)) acc)
-            ((res/Err e) (res/Err e))
-            ((res/Ok next) (encode-base-tree snap tid rows right next))))))))
+       (let* ((pk (bt/ordkey-pk key)) (row (checkpoint-row rows pk lo hi cols)))
+         (if (null row) (res/Err "inconsistent checkpoint row or PK index")
+           (match (general-tree out rows left ver cols budget lo pk)
+             ((res/Err e) (res/Err e))
+             ((res/Ok first)
+              (match (dbt/enc-dbrow ver row)
+                ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                ((res/Ok bs)
+                 (let ((size (fx+ (rowchunks-size first) (fx+ 4 (len bs)))))
+                   (if (fx> size budget) (res/Err "checkpoint exceeds WAL-MAX-BYTES")
+                     (general-tree (make-rowchunks size (fx+ (rowchunks-count first) 1)
+                                     (cons bs (cons (bytes-u32 (len bs)) (rowchunks-rev first))))
+                       rows right ver cols budget pk hi))))))))))))
 
-  ;; Emit every table in deterministic table/PK order, stopping at the first error.
-  (def- encode-base ((snap st/DbSnap) (ids (list i64)) (out CheckpointChunks)) -> (res/Result str str)
-    (if (null ids)
-      (res/Ok (bytes-concat (cons (bytes-u32 (checkpointchunks-count out)) (reverse (checkpointchunks-rev out)))))
-      (match (st/db-table-by-id snap (car ids))
-        ((res/Err e) (res/Err (dbt/db-err-msg e)))
-        ((res/Ok td)
-         (match (encode-base-tree snap (car ids) (st/tabledata-rows td) (st/tabledata-pk-ord td) out)
-           ((res/Err e) (res/Err e))
-           ((res/Ok next) (encode-base snap (cdr ids) next)))))))
+  ;; Bind a table's identity, codec and exact extent once per section.
+  (def- table-head ((tid i64) (ver i64) (codec i64) (n i64) (size i64)) -> str
+    (cat (bytes-u32 tid) (bytes-u32 ver) (bytes-u32 codec) (bytes-u32 n) (bytes-u32 size)))
+
+  ;; The fixed codec emits the header and all rows into one pre-sized byte buffer.
+  (def- packed-section ((tid i64) (ver i64) (n i64) (size i64) (rows (map i64 dbt/DbRow))
+                        (tree bt/OrdTree) (cols i64)) -> (? str)
+    (let* ((extent (fx+ size 20))
+           ((out !strbuf) (pack-tree (strbuf-push-str! (strbuf-new extent) (table-head tid ver 1 n size)) rows tree cols nil nil)))
+      (if (fx= (strbuf-len out) extent) (strbuf-to-str out) nil)))
+
+  ;; Prefer the pre-sized fixed-width stream; unsupported values use canonical row encoding.
+  (def- encode-table ((td st/TableData) (tid i64) (n i64) (budget i64)) -> (res/Result str str)
+    (let* ((schema (st/tabledata-schema td)) (ver (dbt/tableschema-version schema))
+           (cols (len (dbt/tableschema-cols schema))) (width (fx* 8 (fx+ 1 cols)))
+           (rows (st/tabledata-rows td)) (tree (st/tabledata-pk-ord td)))
+      (cond
+        ((or (not (u32? tid)) (not (u32? ver)) (fx> cols 65535)) (res/Err "invalid checkpoint table metadata"))
+        ((fx< budget 0) (res/Err "checkpoint exceeds WAL-MAX-BYTES"))
+        (t
+         (let ((packed (if (and (fx<= n (fx/ budget width)) (integer-columns? (dbt/tableschema-cols schema)))
+                        (packed-section tid ver n (fx* n width) rows tree cols) nil)))
+           (if packed (res/Ok packed)
+             (match (general-tree (make-rowchunks 0 0 nil) rows tree ver cols budget nil nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok out)
+                (if (not (fx= n (rowchunks-count out))) (res/Err "checkpoint PK index count mismatch")
+                  (res/Ok (bytes-concat (cons (table-head tid ver 0 n (rowchunks-size out))
+                                          (reverse (rowchunks-rev out))))))))))))))
+
+  ;; Gather bounded table sections; empty tables are already present in the template.
+  (def- encode-base ((tables (map i64 st/TableData)) (ids (list i64)) (chunks (list str))
+                     (size i64) (count i64)) -> (res/Result str str)
+    (if (null ids) (res/Ok (bytes-concat (cons (bytes-u32 count) (reverse chunks))))
+      (let* ((tid (car ids)) (td (get tables tid)) (n (len (st/tabledata-rows td))))
+        (cond
+          ((not (fx= n (bt/ord-size (st/tabledata-pk-ord td)))) (res/Err "checkpoint PK index count mismatch"))
+          ((fx= n 0) (encode-base tables (cdr ids) chunks size count))
+          (t (match (encode-table td tid n (fx- (WAL-MAX-BYTES) (fx+ size 20)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok part) (encode-base tables (cdr ids) (cons part chunks) (fx+ size (len part)) (fx+ count 1)))))))))
 
   ;; Write a header after checking the recorded generation, base LSN and sealed base size.
-  (def- encode-header ((tbl i64-vec) (schema i64) (generation i64) (base-lsn i64) (base-size i64)) -> (res/Result str str)
+  (def- encode-header ((version i64) (schema i64) (generation i64) (base-lsn i64) (base-size i64)) -> (res/Result str str)
     (if (or (not (and (u32? schema) (dbt/db-u60-valid-p generation) (dbt/db-u60-valid-p base-lsn)))
             (fx< base-size 8) (fx> base-size (fx+ (WAL-MAX-BYTES) 4)))
       (res/Err "invalid checkpoint metadata")
-      (res/Ok (sealed tbl (cat "ADBW" (bytes-u32 2) (bytes-u32 schema) (bytes-u64 generation)
+      (res/Ok (sealed (cat "ADBW" (bytes-u32 version) (bytes-u32 schema) (bytes-u64 generation)
                             (bytes-u64 base-lsn) (bytes-u32 base-size))))))
 
-  ;; Encode the 36-byte header only. A matching complete base is required before replay.
+  ;; Encode the legacy v2 header, including the empty base emitted by init.
   (def wasm-wal-encode-header ((schema i64) (generation i64) (base-lsn i64) (base-size i64)) -> (res/Result str str)
-    (encode-header (dbt/crc32c-make-table) schema generation base-lsn base-size))
+    (encode-header 2 schema generation base-lsn base-size))
+
+  ;; Reconstruct a header only when the host knows the base wire version and its sealed size.
+  (def wasm-wal-encode-header-version ((version i64) (schema i64) (generation i64) (base-lsn i64) (base-size i64))
+      -> (res/Result str str)
+    (if (or (equal version 2) (equal version 3))
+      (encode-header version schema generation base-lsn base-size)
+      (res/Err "unknown checkpoint version")))
 
   ;; Serialize all rows as a complete validated base; generation is supplied by the host.
   (def wasm-wal-checkpoint ((snap st/DbSnap) (schema i64) (generation i64)) -> (res/Result str str)
     (if (not (and (u32? schema) (dbt/db-u60-valid-p generation) (dbt/db-u60-valid-p (st/dbsnap-lsn snap))))
       (res/Err "invalid checkpoint metadata")
-      (match (encode-base snap (map-keys (st/dbsnap-tables snap)) (make-checkpointchunks 4 0 nil))
+      (match (encode-base (st/dbsnap-tables snap) (map-keys (st/dbsnap-tables snap)) nil 4 0)
         ((res/Err e) (res/Err e))
         ((res/Ok bs)
-         (let* ((tbl (dbt/crc32c-make-table)) (base (sealed tbl bs)))
-           (match (encode-header tbl schema generation (st/dbsnap-lsn snap) (len base))
+         (let ((base (sealed bs)) (version (if (fx= (len bs) 4) 2 3)))
+           (match (encode-header version schema generation (st/dbsnap-lsn snap) (len base))
              ((res/Err e) (res/Err e))
              ((res/Ok head) (res/Ok (cat head base)))))))))
 
@@ -240,19 +315,112 @@
         (if (fx> count (fx/ (fx- (len bs) 4) 12)) (res/Err "impossible batch count")
           (apply-members snap bs 4 count base?)))))
 
+  ;; Fill the final value vector after the caller has checked the fixed row extent.
+  (def- unpack-values ((raw str) (off i64) (i i64) (cols i64) (out (!vec dbt/DbVal))) -> (? (vec dbt/DbVal))
+    (if (fx= i cols) out
+      (let ((x (bytes-i64-at raw off)))
+        (if (fixnump x)
+          (unpack-values raw (fx+ off 8) (fx+ i 1) cols (put out i (dbt/DbInt x)))
+          nil))))
+
+  ;; Validate signed lanes and strictly increasing keys before bulk index construction.
+  (def- unpack-rows ((raw str) (off i64) (i i64) (n i64) (cols i64) (prev i64)
+                     (out (!vec dbt/DbRow))) -> (res/Result (vec dbt/DbRow) str)
+    (if (fx= i n) (res/Ok out)
+      (let ((pk (bytes-i64-at raw off)))
+        (if (or (not (fixnump pk)) (and (fx> i 0) (fx<= pk prev))) (res/Err "invalid packed checkpoint key")
+          (let ((vs (unpack-values raw (fx+ off 8) 0 cols (vec-make cols (dbt/DbNull)))))
+            (if (null vs) (res/Err "invalid packed checkpoint value")
+              (unpack-rows raw (fx+ off (fx* 8 (fx+ 1 cols))) (fx+ i 1) n cols pk
+                (put out i (dbt/make-dbrow pk vs)))))))))
+
+  ;; Decode canonical rows only inside their table section, requiring exact consumption.
+  (def- general-rows ((raw str) (off i64) (end i64) (i i64) (n i64) (ver i64) (cols i64)
+                      (prev i64) (out (!vec dbt/DbRow))) -> (res/Result (vec dbt/DbRow) str)
+    (cond
+      ((fx= i n) (if (fx= off end) (res/Ok out) (res/Err "checkpoint table trailing bytes")))
+      ((fx< (fx- end off) 4) (res/Err "truncated checkpoint row length"))
+      (t (let* ((size (bytes-u32-at raw off)) (start (fx+ off 4)))
+           (if (or (fx< size (fx+ 14 cols)) (fx> size (dbt/DB-MAX-ROW-BYTES)) (fx> size (fx- end start)))
+             (res/Err "invalid checkpoint row length")
+             (let ((next (fx+ start size)))
+               (match (dbt/dec-dbrow (sub raw start next))
+                 ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                 ((res/Ok pr)
+                  (let* ((row (cdr pr)) (pk (dbt/dbrow-pk row)))
+                    (if (or (not (fx= (car pr) ver)) (not (fx= (len (dbt/dbrow-vals row)) cols))
+                            (and (fx> i 0) (fx<= pk prev)))
+                      (res/Err "invalid canonical checkpoint row")
+                      (general-rows raw next end (fx+ i 1) n ver cols pk (put out i row))))))))))))
+
+  ;; Sanity-check row counts against the physical span before allocating a row vector.
+  (def- decode-table ((raw str) (off i64) (end i64) (codec i64) (n i64) (ver i64) (schema dbt/TableSchema))
+      -> (res/Result (vec dbt/DbRow) str)
+    (let* ((cols (len (dbt/tableschema-cols schema))) (size (fx- end off)) (width (fx* 8 (fx+ cols 1))))
+      (cond
+        ((or (fx= n 0) (fx> cols 65535)) (res/Err "invalid checkpoint table dimensions"))
+        ((fx= codec 1)
+         (if (or (not (integer-columns? (dbt/tableschema-cols schema))) (not (fx= size (fx* n width))))
+           (res/Err "invalid packed checkpoint extent or schema")
+           (unpack-rows raw off 0 n cols 0 (vec-make n (dbt/make-dbrow 0 (vec))))))
+        ((and (fx= codec 0) (fx<= n (fx/ size (fx+ 18 cols))))
+         (general-rows raw off end 0 n ver cols 0 (vec-make n (dbt/make-dbrow 0 (vec)))))
+        (t (res/Err "invalid checkpoint table codec or row count")))))
+
+  ;; Install validated table rows in one bulk operation; derived segments stay lazy.
+  (def- load-table ((snap st/DbSnap) (tid i64) (ver i64) (codec i64) (n i64) (raw str) (off i64) (end i64))
+      -> (res/Result st/DbSnap str)
+    (let ((td (get (st/dbsnap-tables snap) tid)))
+      (cond
+        ((null td) (res/Err "unknown checkpoint table"))
+        ((fx> (len (st/tabledata-rows td)) 0) (res/Err "duplicate checkpoint table"))
+        ((not (fx= ver (dbt/tableschema-version (st/tabledata-schema td)))) (res/Err "checkpoint table schema version mismatch"))
+        (t (match (decode-table raw off end codec n ver (st/tabledata-schema td))
+             ((res/Err e) (res/Err e))
+             ((res/Ok rows) (match (st/db-load-sorted-checkpoint-rows snap tid rows)
+                               ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                               ((res/Ok next) (res/Ok next)))))))))
+
+  ;; Every section must fit inside the CRC-validated base and occur at most once.
+  (def- decode-tables ((snap st/DbSnap) (raw str) (off i64) (end i64) (count i64)) -> (res/Result st/DbSnap str)
+    (cond
+      ((fx= count 0) (if (fx= off end) (res/Ok snap) (res/Err "checkpoint trailing bytes")))
+      ((fx< (fx- end off) 20) (res/Err "truncated checkpoint table header"))
+      (t (let* ((start (fx+ off 20)) (size (bytes-u32-at raw (fx+ off 16))) (next (fx+ start size)))
+           (if (fx> next end) (res/Err "truncated checkpoint table")
+             (match (load-table snap (bytes-u32-at raw off) (bytes-u32-at raw (fx+ off 4))
+                      (bytes-u32-at raw (fx+ off 8)) (bytes-u32-at raw (fx+ off 12)) raw start next)
+               ((res/Err e) (res/Err e))
+               ((res/Ok loaded) (decode-tables loaded raw next end (fx- count 1)))))))))
+
+  ;; The base span always includes the table count and excludes its checksum.
+  (def- decode-base ((snap st/DbSnap) (raw str) (off i64) (end i64)) -> (res/Result st/DbSnap str)
+    (let ((count (bytes-u32-at raw off)))
+      (if (fx> count (len (st/dbsnap-tables snap))) (res/Err "impossible checkpoint table count")
+        (decode-tables snap raw (fx+ off 4) end count))))
+
   ;; A checksum-valid header must declare a possible payload even if the body is absent.
   (def- valid-length? ((op i64) (n i64)) -> bool
     (and (fx<= n (WAL-MAX-BYTES))
       (cond ((fx= op 1) (fx>= n 22)) ((fx= op 2) (fx= n 16)) ((fx= op 3) (fx>= n 4)) (t nil))))
 
-  ;; Only incomplete final frames recover the preceding exact commit prefix.
-  (def- replay-frames ((tbl i64-vec) (snap st/DbSnap) (raw str) (off i64) (last i64))
+  ;; True when every remaining byte from i to end is zero (preallocated or unwritten torn tail).
+  (def- all-zero-tail? ((raw str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((not (fx= (byte raw i) 0)) nil)
+      (t (all-zero-tail? raw (fx+ i 1) end))))
+
+  ;; Only incomplete final frames or trailing all-zero tails recover the preceding exact commit prefix.
+  (def- replay-frames ((snap st/DbSnap) (raw str) (off i64) (last i64))
       -> (res/Result (tuple st/DbSnap i64 i64) str)
     (let ((rem (fx- (len raw) off)))
       (cond
         ((fx< rem 20) (res/Ok (vec (stamp snap last) last off)))
-        ((not (fx= (bytes-u32-at raw (fx+ off 16)) (dbt/crc32c-with-table tbl raw off (fx+ off 16))))
-         (res/Err "frame header CRC mismatch"))
+        ((not (fx= (bytes-u32-at raw (fx+ off 16)) (bytes-crc32c raw off 16)))
+         (if (all-zero-tail? raw off (len raw))
+           (res/Ok (vec (stamp snap last) last off))
+           (res/Err "frame header CRC mismatch")))
         (t (let* ((n (bytes-u32-at raw off)) (op (bytes-u32-at raw (fx+ off 4))))
              (cond
                ((not (valid-length? op n)) (res/Err "invalid frame header"))
@@ -263,21 +431,21 @@
                        ((or (fx= last (dbt/DB-U60-MAX)) (not (fx= lsn (fx+ last 1)))) (res/Err "nonconsecutive LSN"))
                        ((fx> (fx+ n 24) rem) (res/Ok (vec (stamp snap last) last off)))
                        (t (let ((end (fx+ off (fx+ n 20))))
-                            (if (not (fx= (bytes-u32-at raw end) (dbt/crc32c-with-table tbl raw off end)))
+                            (if (not (fx= (bytes-u32-at raw end) (bytes-crc32c raw off (fx- end off))))
                               (res/Err "frame CRC mismatch")
                               (let ((bs (sub raw (fx+ off 20) end)))
                                 (match (if (fx= op 3) (apply-batch snap bs nil) (apply-op snap bs nil op))
                                   ((res/Err e) (res/Err e))
-                                  ((res/Ok next) (replay-frames tbl next raw (fx+ end 4) lsn)))))))))))))))))
+                                  ((res/Ok next) (replay-frames next raw (fx+ end 4) lsn)))))))))))))))))
 
   ;; Validate identity and the entire mandatory base before allowing torn-tail recovery.
-  (def- replay-with-table ((tbl i64-vec) (template st/DbSnap) (schema i64) (generation i64) (raw str))
+  (def wasm-wal-replay ((template st/DbSnap) (schema i64) (generation i64) (raw str))
       -> (res/Result (tuple st/DbSnap i64 i64) str)
     (cond
       ((fx< (len raw) 36) (res/Err "truncated ADBW header"))
-      ((not (and (string-eq-at raw 0 "ADBW") (fx= (bytes-u32-at raw 4) 2)
+      ((not (and (string-eq-at raw 0 "ADBW") (or (fx= (bytes-u32-at raw 4) 2) (fx= (bytes-u32-at raw 4) 3))
                  (fx= (bytes-u32-at raw 8) schema) (u32? schema) (dbt/db-u60-valid-p generation)
-                 (fx= (bytes-u32-at raw 32) (dbt/crc32c-with-table tbl raw 0 32)))) (res/Err "invalid ADBW header or schema"))
+                 (fx= (bytes-u32-at raw 32) (bytes-crc32c raw 0 32)))) (res/Err "invalid ADBW header or schema"))
       (t (match (dbt/dec-u60 raw 12)
            ((res/Err e) (res/Err (dbt/db-err-msg e)))
            ((res/Ok gen)
@@ -289,7 +457,7 @@
                    (cond
                      ((or (fx< n 8) (fx> n (fx+ (WAL-MAX-BYTES) 4)) (fx> end (len raw)))
                       (res/Err "incomplete or oversized checkpoint base"))
-                     ((not (fx= (bytes-u32-at raw (fx- end 4)) (dbt/crc32c-with-table tbl raw 36 (fx- end 4))))
+                     ((not (fx= (bytes-u32-at raw (fx- end 4)) (bytes-crc32c raw 36 (fx- n 4))))
                       (res/Err "checkpoint CRC mismatch"))
                      (t (match (empty-tables template (map-keys (st/dbsnap-tables template))
                                             (st/db-empty-snap (st/dbsnap-db-uuid template)))
@@ -297,11 +465,8 @@
                           ((res/Ok empty)
                            (if (not (equal (st/dbsnap-tables empty) (st/dbsnap-tables template)))
                              (res/Err "schema template must be empty")
-                             (match (apply-batch empty (sub raw 36 (fx- end 4)) t)
+                             (match (if (fx= (bytes-u32-at raw 4) 2)
+                                      (apply-batch empty (sub raw 36 (fx- end 4)) t)
+                                      (decode-base empty raw 36 (fx- end 4)))
                                ((res/Err e) (res/Err e))
-                               ((res/Ok snap) (replay-frames tbl snap raw end last)))))))))))))))))
-
-  ;; Recover the last complete commit and byte offset using one CRC table for the entire log.
-  (def wasm-wal-replay ((template st/DbSnap) (schema i64) (generation i64) (raw str))
-      -> (res/Result (tuple st/DbSnap i64 i64) str)
-    (replay-with-table (dbt/crc32c-make-table) template schema generation raw)))
+                               ((res/Ok snap) (replay-frames snap raw end last))))))))))))))))))

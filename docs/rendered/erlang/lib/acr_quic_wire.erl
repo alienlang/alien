@@ -1,13 +1,13 @@
-% [Alien pure view (erlang) | 144 fns, 13 structs | 2 effectful]
+% [Alien pure view (erlang) | 149 fns, 13 structs | 2 effectful]
 -module(acr_quic_wire).
--export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, pad_short_1200/4, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0, vlq_len/1, vlq_decode_min/2, pn_encode_len/2, pn_decode/3, pn_window_add/3, pn_window_dup/3, parse_hdr_raw/2, map_keys_for/4, list_drop_eq/3, map_del_keys/2, map_put_val/3, dec_ack_raw/4, dec_stream_raw/4, dec_close_raw/4, dec_new_cid_raw/3, stream_totals_map/5, window_end/2, encode_tp_raw/8, stream_rx_step/5, stream_reset_step/4, flow_credit_streams/3, flow_open_stream/4, flow_consume_credit/5]).
+-export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, pad_short_1200/4, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_del_acked/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, stream_tx_done/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0, vlq_len/1, vlq_decode_min/2, pn_encode_len/2, pn_decode/3, pn_window_add/3, pn_window_dup/3, parse_hdr_raw/2, map_keys_for/4, list_drop_eq/3, map_del_keys/2, map_put_val/3, dec_ack_raw/4, dec_stream_raw/4, dec_close_raw/4, dec_new_cid_raw/3, stream_totals_map/5, window_end/2, encode_tp_raw/8, stream_rx_step/5, stream_reset_step/4, flow_credit_streams/3, flow_open_stream/4, flow_consume_credit/5]).
 
 %% One sent ack-eliciting packet awaiting acknowledgement.
 -record(qsent, {pn, time, size, frames}).
 
-%% One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
-%% (reversed), final size, highest offset, advertised limit, bytes read and reset code.
--record(qstream, {id, tx_buf, tx_pos, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered}).
+%% One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+%% offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
+-record(qstream, {id, tx_head, tx_pos, tx_q, tx_rq, tx_unsent, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered}).
 
 %% RFC 9002 / RFC 9438 CUBIC congestion, HyStart++ and RTT state (nanoseconds).
 -record(qcong, {cwnd, ssthresh, bif, recovery, srtt, rttvar, latest, pto_count, probes, w_max, w_last_max, epoch_start, origin_point, k_ms, w_est, min_rtt, curr_rtt_min, rtt_samples, css_rounds}).
@@ -472,14 +472,20 @@ qsent_with_size(Rec, Val) -> Rec#qsent{size = Val}.
 qsent_frames(#qsent{frames = Val}) -> Val.
 qsent_with_frames(Rec, Val) -> Rec#qsent{frames = Val}.
 
-make_qstream(Id, TxBuf, TxPos, TxOff, TxFin, TxFinSent, TxMax, TxReset, RxChunks, RxOff, RxReady, RxReadyLen, RxFin, RxHigh, RxMax, RxRead, RxReset, FinDelivered) -> #qstream{id = Id, tx_buf = TxBuf, tx_pos = TxPos, tx_off = TxOff, tx_fin = TxFin, tx_fin_sent = TxFinSent, tx_max = TxMax, tx_reset = TxReset, rx_chunks = RxChunks, rx_off = RxOff, rx_ready = RxReady, rx_ready_len = RxReadyLen, rx_fin = RxFin, rx_high = RxHigh, rx_max = RxMax, rx_read = RxRead, rx_reset = RxReset, fin_delivered = FinDelivered}.
+make_qstream(Id, TxHead, TxPos, TxQ, TxRq, TxUnsent, TxOff, TxFin, TxFinSent, TxMax, TxReset, RxChunks, RxOff, RxReady, RxReadyLen, RxFin, RxHigh, RxMax, RxRead, RxReset, FinDelivered) -> #qstream{id = Id, tx_head = TxHead, tx_pos = TxPos, tx_q = TxQ, tx_rq = TxRq, tx_unsent = TxUnsent, tx_off = TxOff, tx_fin = TxFin, tx_fin_sent = TxFinSent, tx_max = TxMax, tx_reset = TxReset, rx_chunks = RxChunks, rx_off = RxOff, rx_ready = RxReady, rx_ready_len = RxReadyLen, rx_fin = RxFin, rx_high = RxHigh, rx_max = RxMax, rx_read = RxRead, rx_reset = RxReset, fin_delivered = FinDelivered}.
 qstream_p(X) -> is_record(X, qstream).
 qstream_id(#qstream{id = Val}) -> Val.
 qstream_with_id(Rec, Val) -> Rec#qstream{id = Val}.
-qstream_tx_buf(#qstream{tx_buf = Val}) -> Val.
-qstream_with_tx_buf(Rec, Val) -> Rec#qstream{tx_buf = Val}.
+qstream_tx_head(#qstream{tx_head = Val}) -> Val.
+qstream_with_tx_head(Rec, Val) -> Rec#qstream{tx_head = Val}.
 qstream_tx_pos(#qstream{tx_pos = Val}) -> Val.
 qstream_with_tx_pos(Rec, Val) -> Rec#qstream{tx_pos = Val}.
+qstream_tx_q(#qstream{tx_q = Val}) -> Val.
+qstream_with_tx_q(Rec, Val) -> Rec#qstream{tx_q = Val}.
+qstream_tx_rq(#qstream{tx_rq = Val}) -> Val.
+qstream_with_tx_rq(Rec, Val) -> Rec#qstream{tx_rq = Val}.
+qstream_tx_unsent(#qstream{tx_unsent = Val}) -> Val.
+qstream_with_tx_unsent(Rec, Val) -> Rec#qstream{tx_unsent = Val}.
 qstream_tx_off(#qstream{tx_off = Val}) -> Val.
 qstream_with_tx_off(Rec, Val) -> Rec#qstream{tx_off = Val}.
 qstream_tx_fin(#qstream{tx_fin = Val}) -> Val.
@@ -642,7 +648,29 @@ qhs_with_cipher_pref(Rec, Val) -> Rec#qhs{cipher_pref = Val}.
 %% Fresh stream with the given send and receive limits.
 % -spec new_stream(integer(), integer(), integer()) -> qstream().
 new_stream(Sid, TxMax, RxMax) ->
-    make_qstream(Sid, "", 0, 0, nil, nil, TxMax, nil, {cktip}, 0, nil, 0, -1, 0, RxMax, 0, -1, nil).
+    make_qstream(
+        Sid,
+        "",
+        0,
+        nil,
+        nil,
+        0,
+        0,
+        nil,
+        nil,
+        TxMax,
+        nil,
+        {cktip},
+        0,
+        nil,
+        0,
+        -1,
+        0,
+        RxMax,
+        0,
+        -1,
+        nil
+    ).
 
 %% Derive 32 independent bytes for purpose label from a connection seed.
 % -spec seed_bytes(string(), string()) -> string().
@@ -676,7 +704,7 @@ take_ranges(Rs, N, Acc) ->
         false -> take_ranges(al_cdr(Rs), al_wrap((N - 1)), al_cons(al_car(Rs), Acc))
     end.
 
-%% Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+%% Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
 % -spec ranges_add_loop(list({integer(), integer()}), integer(), list({integer(), integer()})) -> list({integer(), integer()}).
 ranges_add_loop(Rs, Pn, Prefix) ->
     case (Rs =:= nil orelse Rs =:= []) of
@@ -684,15 +712,17 @@ ranges_add_loop(Rs, Pn, Prefix) ->
         false ->
             Hi = al_car(al_car(Rs)),
             Lo = al_cdr(al_car(Rs)),
-            case (Pn > al_wrap((Hi + 1))) of
+            case ((Pn > Hi) andalso (al_wrap((Pn - Hi)) > 1)) of
                 true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Pn, Pn), Rs));
-                false -> case (Pn =:= al_wrap((Hi + 1))) of
+                false -> case ((Pn > Hi) andalso (al_wrap((Pn - Hi)) =:= 1)) of
                     true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Pn, Lo), al_cdr(Rs)));
                     false -> case (Pn >= Lo) of
                         true -> (lists:reverse(Prefix) ++ Rs);
-                        false -> case (Pn =:= al_wrap((Lo - 1))) of
+                        false -> case (al_wrap((Lo - Pn)) =:= 1) of
                             true -> Rest = al_cdr(Rs),
-                            case ((not (Rest =:= nil orelse Rest =:= [])) andalso (al_car(al_car(Rest)) =:= al_wrap((Pn - 1)))) of
+                            case ((not (Rest =:= nil orelse Rest =:= [])) andalso
+                                (Pn > al_car(al_car(Rest))) andalso
+                                (al_wrap((Pn - al_car(al_car(Rest)))) =:= 1)) of
                                 true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Hi, al_cdr(al_car(Rest))), al_cdr(Rest)));
                                 false -> (lists:reverse(Prefix) ++ al_cons(al_cons(Hi, Pn), Rest))
                             end;
@@ -1214,18 +1244,51 @@ sn_tmax(St) ->
         _ -> -1
     end.
 
-%% Node over two subtrees with its cached height, packet count and latest send time.
+%% Node over two subtrees with its cached height, packet count and latest send time (at least -1). Reads
+%% each child's cached fields with one match instead of six accessor calls: this is the SentTree hot path.
 % local
 % -spec sn_node(senttree(F), qsent(F), senttree(F)) -> senttree(F).
 sn_node(L, P, R) ->
-    {snnode, L, P, R, al_wrap((1 + imax(sn_height(L), sn_height(R)))), al_wrap((1 + al_wrap((sn_count(L) + sn_count(R))))), imax(qsent_time(P), imax(sn_tmax(L), sn_tmax(R)))}.
+    Tp = qsent_time(P),
+    case L of
+        {snnode, _, _, _, Hl, Nl, Tl} -> T1 = case (Tp > Tl) of
+            true -> Tp;
+            false -> Tl
+        end,
+        case R of
+            {snnode, _, _, _, Hr, Nr, Tr} -> {snnode, L, P, R, al_wrap((1 + case (Hl > Hr) of
+    true -> Hl;
+    false -> Hr
+end)), al_wrap((1 + al_wrap((Nl + Nr)))), case (T1 > Tr) of
+    true -> T1;
+    false -> Tr
+end};
+            _ -> {snnode, L, P, R, al_wrap((1 + Hl)), al_wrap((1 + Nl)), T1}
+        end;
+        _ -> case R of
+            {snnode, _, _, _, Hr_1, Nr_1, Tr_1} -> {snnode, L, P, R, al_wrap((1 + Hr_1)), al_wrap((1 + Nr_1)), case (Tp > Tr_1) of
+    true -> Tp;
+    false -> Tr_1
+end};
+            _ -> {snnode, L, P, R, 1, 1, case (Tp > -1) of
+    true -> Tp;
+    false -> -1
+end}
+        end
+    end.
 
 %% Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
 % local
 % -spec sn_balance(senttree(F), qsent(F), senttree(F)) -> senttree(F).
 sn_balance(L, P, R) ->
-    Hl = sn_height(L),
-    Hr = sn_height(R),
+    Hl = case L of
+        {snnode, _, _, _, H, _, _} -> H;
+        _ -> 0
+    end,
+    Hr = case R of
+        {snnode, _, _, _, H_1, _, _} -> H_1;
+        _ -> 0
+    end,
     case (Hl > al_wrap((Hr + 1))) of
         true -> case L of
             {snnode, Ll, Lp, Lr, _, _, _} -> case (sn_height(Ll) >= sn_height(Lr)) of
@@ -1320,6 +1383,90 @@ sn_del(St, Pn) ->
             end
         end;
         _ -> St
+    end.
+
+%% Join l, p and r, where every packet of l is numbered below p and every packet of r above it, into one
+%% AVL tree in O(|height l - height r|) by descending the taller side's inner spine.
+% local
+% -spec sn_join3(senttree(F), qsent(F), senttree(F)) -> senttree(F).
+sn_join3(L, P, R) ->
+    Hl = sn_height(L),
+    Hr = sn_height(R),
+    case (Hl > al_wrap((Hr + 1))) of
+        true -> case L of
+            {snnode, Ll, Lp, Lr, _, _, _} -> sn_balance(Ll, Lp, sn_join3(Lr, P, R));
+            _ -> sn_node(L, P, R)
+        end;
+        false -> case (Hr > al_wrap((Hl + 1))) of
+            true -> case R of
+                {snnode, Rl, Rp, Rr, _, _, _} -> sn_balance(sn_join3(L, P, Rl), Rp, Rr);
+                _ -> sn_node(L, P, R)
+            end;
+            false -> sn_node(L, P, R)
+        end
+    end.
+
+%% Join two trees where every packet of l is numbered below every packet of r (r itself when l is empty, so the
+%% right boundary of a cut stays O(log n)).
+% local
+% -spec sn_join2(senttree(F), senttree(F)) -> senttree(F).
+sn_join2(L, R) ->
+    case L of
+        {snnode, _, _, _, _, _, _} -> M = sn_min(R),
+        case (M =:= nil orelse M =:= []) of
+            true -> L;
+            false -> sn_join3(L, M, sn_drop_min(R))
+        end;
+        _ -> R
+    end.
+
+%% Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+%% range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
+% local
+% -spec sn_cut(senttree(F), integer(), integer(), integer(), integer()) -> senttree(F).
+sn_cut(St, Lo, Hi, A, B) ->
+    case St of
+        {snnode, L, Q, R, _, _, _} -> K = qsent_pn(Q),
+        Lb = case (K > A) of
+            true -> al_wrap((K - 1));
+            false -> K
+        end,
+        Rb = case (K < B) of
+            true -> al_wrap((K + 1));
+            false -> K
+        end,
+        case ((A >= Lo) andalso (B =< Hi)) of
+            true -> {sntip};
+            false -> case (K < Lo) of
+                true -> R2 = sn_cut(R, Lo, Hi, Rb, B),
+                case (R2 =:= R) of
+                    true -> St;
+                    false -> sn_join3(L, Q, R2)
+                end;
+                false -> case (K > Hi) of
+                    true -> L2 = sn_cut(L, Lo, Hi, A, Lb),
+                    case (L2 =:= L) of
+                        true -> St;
+                        false -> sn_join3(L2, Q, R)
+                    end;
+                    false -> sn_join2(sn_cut(L, Lo, Hi, A, Lb), sn_cut(R, Lo, Hi, Rb, B))
+                end
+            end
+        end;
+        _ -> St
+    end.
+
+%% Tree without every packet that any (hi . lo) range of rs acknowledges: exactly the packets acked-packets
+%% returns for rs, removed one range at a time instead of one O(log n) delete per acknowledged packet.
+% -spec sn_del_acked(senttree(F), list({integer(), integer()})) -> senttree(F).
+sn_del_acked(St, Rs) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> St;
+        false ->
+            sn_del_acked(
+                sn_cut(St, al_cdr(al_car(Rs)), al_car(al_car(Rs)), -1152921504606846976, 1152921504606846975),
+                al_cdr(Rs)
+            )
     end.
 
 %% Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
@@ -1535,7 +1682,7 @@ uni_sid(Sid) ->
 stream_sendable(St) ->
     case (not al_truthy(qstream_tx_reset(St))) of
         true ->
-            case (qstream_tx_pos(St) < al_len(qstream_tx_buf(St))) of
+            case (qstream_tx_unsent(St) > 0) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
                     case al_truthy(qstream_tx_fin(St)) of
@@ -1544,6 +1691,15 @@ stream_sendable(St) ->
                         false -> nil
                     end
             end;
+        false -> nil
+    end.
+
+%% True once every queued byte and the FIN have been sent (RFC 9000 Section 3.1 "Data Sent" or later).
+% -spec stream_tx_done(qstream()) -> boolean().
+stream_tx_done(St) ->
+    case al_truthy(qstream_tx_fin_sent(St)) of
+        true ->
+            (qstream_tx_unsent(St) =:= 0);
         false -> nil
     end.
 
@@ -2030,8 +2186,11 @@ stream_rx_step(St, Fl, Off, D, Fin) ->
                                                 true ->
                                                     St2 = make_qstream(
                                                         Sid,
-                                                        qstream_tx_buf(St),
+                                                        qstream_tx_head(St),
                                                         qstream_tx_pos(St),
+                                                        qstream_tx_q(St),
+                                                        qstream_tx_rq(St),
+                                                        qstream_tx_unsent(St),
                                                         qstream_tx_off(St),
                                                         qstream_tx_fin(St),
                                                         qstream_tx_fin_sent(St),
@@ -2071,8 +2230,11 @@ stream_rx_step(St, Fl, Off, D, Fin) ->
                                                             New = rxins_data(Ins),
                                                             St2_1 = make_qstream(
                                                                 Sid,
-                                                                qstream_tx_buf(St),
+                                                                qstream_tx_head(St),
                                                                 qstream_tx_pos(St),
+                                                                qstream_tx_q(St),
+                                                                qstream_tx_rq(St),
+                                                                qstream_tx_unsent(St),
                                                                 qstream_tx_off(St),
                                                                 qstream_tx_fin(St),
                                                                 qstream_tx_fin_sent(St),

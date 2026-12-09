@@ -313,14 +313,14 @@
                     (list (list 'if g (xa-air-l-cmod-body-expr body) '(__xa_b_error "Runtime type error\n"))))))
       (xa-air-l-cmod-wrap-param-guards-rev (cdr rparams) (cdr rptypes) nbody cmod))))
 
-;; The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
-;; `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
-;; are alpha-renamed first.
+;; The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+;; (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+;; are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
 (def xa-air-l-cmod-guard-reserved-names () -> xa-air-l-str-list
   (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
     "__xa_b_fx<" "__xa_fixp" "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_<=" "__xa_b_fxand"
     "__xa_b_fxshr" "__xa_b_null" "__xa_b_f64p" "__xa_b_stringp" "__xa_b_symbolp" "__xa_b_pairp"
-    "__xa_b_not"
+    "__xa_b_not" "__xa_b_=" "__xa_b_+" "__xa_b_*" "__xa_b_fx-" "__xa_b_fxmod" "__xa_b_fx/"
     "__xa_b_functionp" "__xa_b_mapp" "__xa_b_slicep" "__xa_b_strbufp" "__xa_b_pidp" "__xa_b_futurep"
     "__xa_b_i64-vecp" "__xa_b_f64-vecp" "__xa_b_f32-vecp" "__xa_b_i32-vecp" "__xa_b_u8-vecp"
     "__xa_b_len" "__xa_b_map-has" "__xa_b_map-get" "__xa_b_map-len" "__xa_b_fx+"
@@ -1710,7 +1710,7 @@
          (let ((br (xa-air-l-cw-bind-mv (nth 1 fr) (car vs) (nth 3 fr) ctx)))
            (xa-air-l-cw-run (xa-air-l-cw-push-seq (nth 2 fr) (car br) rem) (cdr vs) (cdr br))))
         ((eq tag 'thread) (xa-air-l-cw-thread (nth 1 fr) (nth 2 fr) rem vs ctx))
-        ((or (eq tag 'rput) (eq tag 'rget) (eq tag 'rlit))
+        ((or (eq tag 'rput) (eq tag 'rget) (eq tag 'rlit) (eq tag 'vop))
          (let ((r (xa-rec-cw-step fr vs ctx))) (xa-air-l-cw-run rem (car r) (cdr r))))
         (t (xa-air-l-cw-run rem vs ctx))))))
 
@@ -2071,10 +2071,9 @@
            (sacc (if (and (numberp pl) (eq (car g) 'S) (eq (nth 1 g) 'struct))
                    (list (list pn 'st (cons (nth 2 g) (nth 3 g))))
                    nil))
-           (nacc (cond
-                   ((numberp pl) (cons (list pn 104 pl) (xa-append-fast sacc acc)))
-                   ((not (null oknd)) (cons (list pn 'opt oknd) acc))
-                   (t acc))))
+           (nacc (cond ((numberp pl) (cons (list pn 'vs (cons 104 pl)) (cons (list pn 104 pl) (xa-append-fast sacc acc))))
+                       ((not (null oknd)) (cons (list pn 'opt oknd) acc))
+                       (t (xa-vlin-sv-cw-dropped-vs pn g ok acc)))))
       (xa-air-l-cw-dropped-kst (cdr rnames) (cdr cg) (if (pairp proofs) (cdr proofs) nil) nacc))))
 
 ;; Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
@@ -2346,12 +2345,13 @@
 (def xa-air-l-rcc-head (e)
   (if (and (pairp e) (symbolp (car e))) (xa-bi-name (symbol-to-string (car e))) nil))
 
-;; 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+;; Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
 ;; (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
 ;; builtins).
 (def xa-air-l-rcc-f64-op-class (hn fn-sigs)
   (cond
     ((xa-sb-has-p hn fn-sigs) 0)
+    ((or (equal hn "f64-fma") (equal hn "f32-fma")) 3)
     ((or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/")
          (equal hn "f64<") (equal hn "f64>") (equal hn "f64="))
      2)
@@ -2372,7 +2372,7 @@
          ((xa-sb-has-p hn fn-sigs)
           (let ((rg (nth 3 (xa-sb-get-val hn fn-sigs))))
             (and (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
-         (t (or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/") (equal hn "f64sqrt")
+         (t (or (equal hn "f64-fma") (equal hn "f32-fma") (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/") (equal hn "f64sqrt")
                 (equal hn "f64") (equal hn "f64-vec-ref") (equal hn "f32-vec-ref") (equal hn "f64-vec-dot") (equal hn "ffi-read-f64") (equal hn "ffi-read-f32") (equal hn "ffi-f64-dot-ptr")
                 (equal hn "f32-vec-dot") (equal hn "f32-vec-dot-at"))))))))
 
@@ -2436,6 +2436,7 @@
            (b (car (cdr args))))
        (cons (cons b (if (xa-air-l-rcc-known-f64-tails-p (list a) fpar fn-sigs) 'f64 'none))
              (cons (cons a (if (xa-air-l-rcc-known-f64-tails-p (list b) fpar fn-sigs) 'f64 'none)) stk))))
+    ((and (fx= cls 3) (fx= (xa-list-len args) 3)) (xa-air-l-rcc-push-none-ctx args 'f64 stk))
     ((and (fx= cls 1) (pairp args) (null (cdr args))) (cons (cons (car args) 'f64) stk))
     (t (xa-air-l-rcc-push-none args stk))))
 
@@ -2687,14 +2688,14 @@
   (let ((fn-sigs (nth 0 sd))
         (defs (nth 1 sd)))
     (if (or (not (null (xa-cmod-trace-fn cmod))) (xa-cmod-no-typecheck-p cmod))
-      (list fn-sigs (xa-air-l-cw-strip-defs defs nil))
+      (list fn-sigs (xa-vlin-sv-strip-defs defs cmod))
       (let* ((locals (xa-cmod-xcmlocals cmod))
              (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
              (cands0 (xa-air-l-cw-cands defs locals exports tfn (map)))
              (dset (if (xa-air-l-dual-on-p cmod) (xa-air-l-dual-cands defs locals exports fn-sigs cmod tfn cands0 (map)) (map)))
              (cands (xa-air-l-dual-merge (map-keys dset) dset cands0)))
         (if (and (fx= (map-len cands) 0) (not (xa-air-l-cw-any-retguard-p defs tfn)))
-          (list fn-sigs (xa-air-l-cw-strip-defs defs nil))
+          (list fn-sigs (xa-vlin-sv-strip-defs defs cmod))
           (let* ((sqs (xa-air-l-cw-setq-sets defs nil))
                  (sr (xa-cwh-solve defs sqs cands fn-sigs (xa-cwh-elig defs locals exports tfn (map)))))
             (if (fx> (map-len dset) 0)
@@ -2910,12 +2911,11 @@
 ;; Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 ;; else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 (def xa-air-l-loop-opt-apply (sd cmod)
-  (if (not (xa-cmod-o2-p cmod))
-    sd
-    (let ((tag (cond
-                 ((xa-cmod-acr-preempt-p cmod) 'acr-preempt)
-                 (t t))))
-      (cons (nth 0 sd) (cons (xa-air-l-loop-opt-defs (nth 1 sd) tag nil) (cdr (cdr sd)))))))
+  (let ((lo (and (xa-cmod-o2-p cmod) (if (xa-cmod-acr-preempt-p cmod) 'acr-preempt t)))
+        (fast (equal (xa-cmod-fp-contract-key cmod) "fp-contract=fast")))
+    (if (or lo fast)
+      (cons (nth 0 sd) (cons (xa-air-l-loop-opt-defs (nth 1 sd) (if fast (cons 'fp-contract-fast lo) lo) nil) (cdr (cdr sd))))
+      sd)))
 
 ;; Tail-recursive definition loop of xa-air-l-loop-opt-apply.
 (def xa-air-l-loop-opt-defs (defs tag acc)
@@ -2962,7 +2962,7 @@
           lr
           (let* ((fns0 (car (cdr lr)))
                  (data (cdr (cdr lr)))
-                 (fns (xa-air-l-fix-effects-opts fns0 has-ext))
+                 (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 has-ext) cmod tfn cb-map))
                  (mattrs (if has-ext (list "target-independent" "privileged") (list "target-independent"))))
             (xa-air-ok (xa-air-mk-mod mn data fns mattrs))))))))
 

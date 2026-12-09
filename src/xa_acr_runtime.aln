@@ -19,14 +19,17 @@
 ;;; a stack image there is stored sparse or as the words that differ from a per-worker template (block +8).
 ;;; AcrWorker (192 B): +0 protects runqueue +8/+16 (length +152), timer min-heap +24, and runnext +80; +120 caps handoff
 ;;; streaks; +144 is the timer-scan tick, +160 the runq drain epoch; +176 is the atomic sleep intent.
-;;; Scheduler TC (128 KiB; every TC keeps its ACR fields at +122880..+123007): +123008 steal snapshots (64 x 16 B),
+;;; Scheduler TC (128 KiB; every TC keeps its ACR fields at +122880..+123007; on green actors where +122888 != 0,
+;;; +122992 caches abs(acr_nursery_max) and +123000 carries the transient medium-alloc want_sz hint across rt_gc_entry,
+;;; while on ACR-joined native main where +122888 == 0, +123000 holds the rt_acr_no_thp_main flag): +123008 steal snapshots (64 x 16 B),
 ;;; +124032/+124048/+124064 desc/sarg/slot magazines, +124080 linger, +124088 TC magazine, +124104 emergency TC,
 ;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
 ;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
 ;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
-;;; (head, count), +127536 old-gen slab magazines (4 x 16 B: 64K/128K/256K/512K), +127600 message-node magazine
+;;; (head, count), +127536 free (64 B), +127600 message-node magazine
 ;;; (head, count; at most 64 x 4 KiB / 16 x 16 KiB nodes), +127616 parked-image templates (8 slots, +127680 replacement
-;;; cursor, +127688 MRU slot), +127696 native-main lane node magazine, +127728 template baselines (8 x 8 B); actor
+;;; cursor, +127688 MRU slot), +127696 native-main lane node magazine, +127728 template baselines (8 x 8 B), +127792
+;;; old-gen slab magazines (6 x 16 B: 64K/128K/256K/512K/1M/2M); actor
 ;;; TC+184 (inside the live snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled);
 ;;; the rest is free.
 ;;; ============================================================================
@@ -145,7 +148,7 @@
     (quad-data 0)
     (label "acr_slab_batches")
     (quad-data 0)
-    ;; Pooled 128 KiB TCs for slab actors: freelist, bump chunk and 32-node batch stack (all under acr_tcp_lock),
+    ;; Pooled 128 KiB TCs for slab actors: locked freelist and batch stack, atomic chunk cursor (base | slot),
     ;; the number of TCs attached to green actors, and the attached-TC count above which recv-parked actors
     ;; detach their TC into their compact in-slot block (ALIEN_ACR_TC_CACHE).
     (label "acr_tcp_lock")
@@ -153,8 +156,6 @@
     (label "acr_tcp_free")
     (quad-data 0)
     (label "acr_tcp_cur")
-    (quad-data 0)
-    (label "acr_tcp_end")
     (quad-data 0)
     (label "acr_tcp_batches")
     (quad-data 0)
@@ -281,16 +282,26 @@
     (label "acr_cap_lock") (quad-data 0)
     (label "acr_cap_free") (quad-data 0)
     (label "acr_cap_cnt") (quad-data 0)
-    ;; Byte-capped power-of-2 ACR old-gen slab pool (4 buckets: 64K, 128K, 256K, 512K; default cap 64 MiB).
+    ;; Byte-capped power-of-2 ACR old-gen slab pool (6 buckets: 64K, 128K, 256K, 512K, 1M, 2M; default cap 64 MiB).
     (label "acr_old_pool_lock") (quad-data 0)
-    (label "acr_old_pool_free") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_old_pool_cnt") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_old_pool_free") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_old_pool_cnt") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
     (label "acr_old_pool_cap") (quad-data 0)
     (label "acr_old_pool_bytes") (quad-data 0)
     (label "acr_old_pool_hits") (quad-data 0)
     (label "acr_old_pool_misses") (quad-data 0)
     ;; Whether MADV_DONTNEED zeroes pages (rt_acr_old_dn_zero): 0 unprobed, 1 yes, 2 no.
     (label "acr_old_pool_dnz") (quad-data 0)
+    ;; Per-bucket idle-trim hysteresis of the old-gen pool (rt_acr_old_bkt_idle): allocations requested per bucket
+    ;; (rt_acr_old_alloc), the count each bucket's last trim check saw, and the CLOCK_MONOTONIC ns it last moved.
+    (label "acr_old_bkt_act") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_old_bkt_seen") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_old_bkt_ns") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    ;; Bytes of GC-grown (external) slab-actor nurseries now mapped (rt_acr_nursery_grow adds them; unspill and actor
+    ;; exit subtract them) and their budget under the automatic policy (rt_acr_ensure_sched: 4 MiB per worker, at
+    ;; least 32 MiB and at most 256 MiB), which also decides whether a recv park keeps a grown nursery warm.
+    (label "acr_nur_grown") (quad-data 0)
+    (label "acr_nur_budget") (quad-data 0)
     ;; Wake-restore diagnostics (ALIEN_ACR_WAKE_STATS=1): probe state (0 unread, 1 off, 2 on), then the direct_ok,
     ;; direct_pair, direct_root and fallback_gc counts kept by rt_acr_park_heap_direct, and the delta_img, delta_wake
     ;; and lane_push counts of template-delta parked images and native main's fan-in lane.
@@ -360,7 +371,7 @@
     "acr_reactor_wshards" "acr_reactor_nwshards"
     "acr_sarg_lock" "acr_sarg_free" "acr_sarg_ptr" "acr_sarg_end"
     "acr_desc_batches" "acr_sarg_batches" "acr_slab_batches"
-    "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_end" "acr_tcp_batches"
+    "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_batches"
     "acr_tc_attached" "acr_tc_cache"
     "acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" "acr_cblk_batches"
     "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap"
@@ -375,6 +386,7 @@
     "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
     "acr_old_pool_lock" "acr_old_pool_free" "acr_old_pool_cnt"
     "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_old_pool_dnz"
+    "acr_old_bkt_act" "acr_old_bkt_seen" "acr_old_bkt_ns" "acr_nur_grown" "acr_nur_budget"
     "acr_wake_stats"
     "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_stpl_lock" "acr_stpl_ptr" "acr_stpl_end" "acr_stpl_bytes" "acr_dimg_hints"
@@ -607,30 +619,82 @@
 (def- xa-acr-rt-nursery-routines ()
   '(
     ;; At the GC safepoint the running actor alone owns its TC and every survivor has been promoted.
-    ;; Use the allocation count to distinguish sustained churn and leave the embedded slab range mapped.
-    (routine "rt_acr_nursery_grow" ((ns i64) (size i64)) -> (i64)
+    ;; Use the allocation count to distinguish sustained churn and leave the embedded slab range mapped. want is the
+    ;; medium allocation request (> size/2, <= 128 KiB) that triggered growth (0 on ordinary GCs), allowing a direct
+    ;; power-of-two jump to >= 2*want within cap; surv is the bytes this minor collection promoted (0 after a major
+    ;; one), the automatic policy's evidence for growing past 64 KiB (rt_acr_nursery_auto). Every external nursery
+    ;; mapped here is counted in acr_nur_grown. Mode 3 (xa-try / --lib contained trap) is unsandboxed and grows too.
+    (routine "rt_acr_nursery_grow" ((ns i64) (size i64) (want i64) (surv i64)) -> (i64)
       (attrs noguard)
       (let* ((tc i64 (tc-load base))
-             (cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0))
-             (base_size i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
-        ;; A collection evacuating a recv park must not allocate an external nursery.
+             (policy i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0))
+             (cap i64 (if (< policy 0) (- 0 policy) policy))
+             (base_size i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
+             (sb i64 (tc-load sandbox)))
+        ;; A collection evacuating a recv park or inside a Tier-1 sandbox (modes 1/2) must not allocate an external
+        ;; nursery; mode 0 (normal) and mode 3 (xa-try / --lib contained trap) are unsandboxed.
         (if (or (!= (load i64 (i64->ptr tc) 122904) 0) (== ns 0) (u< size base_size) (u>= size cap)
-                (u< (tc-load gc-bytes-alloc) (shl size 2)) (!= (tc-load sandbox) 0)
+                (and (== want 0) (u< (tc-load gc-bytes-alloc) (shl size 2)))
+                (and (!= sb 0) (!= sb 3))
                 (== (load i64 (i64->ptr tc) 122896) 0)) (ret 0))
-        (let* ((act i64 (load i64 (i64->ptr tc) 122888))
-               (stk i64 (if (== act 0) 0 (load i64 (i64->ptr act) 40))))
-          (if (== stk 0) (ret 0))
-          (let* ((cns i64 (+ (+ stk (load i64 (i64->ptr act) 48)) 3456))
-                 (next i64 (if (u< (shl size 1) cap) (shl size 1) cap))
-                 (mem i64 (sys mmap 0 next 3 34 -1 0)))
-            (if (or (<= mem 0) (u> mem -4096)) (ret 0))
-            (if (== ns cns)
-              (call-void "rt_acr_madvise_inward" ns (+ ns size))
-              (sys-void munmap ns size))
-            (tc-store nursery-start mem)
-            (tc-store nursery-end (+ mem next))
-            (tc-store nursery-size next)
-            (ret mem)))))
+        (let* ((need2 i64 (shl want 1))
+               (target i64 (shl size 1)))
+          (while (and (u< target need2) (u< target cap))
+            (set! target (shl target 1)))
+          (if (u> target cap) (set! target cap))
+          (let* ((act i64 (load i64 (i64->ptr tc) 122888))
+                 (stk i64 (if (== act 0) 0 (load i64 (i64->ptr act) 40))))
+            (if (== stk 0) (ret 0))
+            (let* ((cns i64 (+ (+ stk (load i64 (i64->ptr act) 48)) 3456))
+                   (held i64 (if (== ns cns) 0 size))
+                   ;; Automatic policy (< 0): medium requests (want != 0) check acr_nur_budget directly
+                   ;; (rt_acr_nursery_auto_want), ordinary GCs past 64 KiB consult rt_acr_nursery_auto, and explicit
+                   ;; ALIEN_ACR_NURSERY_MAX (> 0) takes the proposed size.
+                   (next i64 (if (< policy 0)
+                               (if (!= want 0)
+                                 (call "rt_acr_nursery_auto_want" target held)
+                                 (if (u> target 65536)
+                                   (call "rt_acr_nursery_auto" target held surv size)
+                                   target))
+                               target)))
+              (if (u>= size next) (ret 0))
+              (let ((mem i64 (sys mmap 0 next 3 34 -1 0)))
+                (if (or (<= mem 0) (u> mem -4096)) (ret 0))
+                (if (== ns cns)
+                  (call-void "rt_acr_madvise_inward" ns (+ ns size))
+                  (sys-void munmap ns size))
+                (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- next held))
+                (tc-store nursery-start mem)
+                (tc-store nursery-end (+ mem next))
+                (tc-store nursery-size next)
+                (ret mem)))))))
+
+    ;; Size the automatic policy grants a medium allocation request (want > size/2) aiming for target bytes:
+    ;; target when live_actors * target <= 4 MiB or the delta fits acr_nur_budget; otherwise 64 KiB if that
+    ;; still fits, else 0 so large actor storms stay bounded by acr_nur_budget.
+    (routine "rt_acr_nursery_auto_want" ((target i64) (held i64)) -> (i64)
+      (attrs noguard)
+      (let ((live i64 (load-acq i64 (i64->ptr (sym-addr "acr_live_actors")) 0))
+            (grown i64 (load-acq i64 (i64->ptr (sym-addr "acr_nur_grown")) 0))
+            (bud i64 (load-acq i64 (i64->ptr (sym-addr "acr_nur_budget")) 0)))
+        (if (or (u<= (* live target) 4194304) (<= (+ (- grown held) target) bud))
+          (ret target))
+        (if (and (u> target 65536) (or (u<= (* live 65536) 4194304) (<= (+ (- grown held) 65536) bud)))
+          (ret 65536))
+        (ret 0)))
+
+    ;; Size the automatic policy grants a nursery growing past 64 KiB to target bytes: target when the live-actor
+    ;; estimate fits (live actors x target <= 4 MiB, so a small population grows freely), or when this minor
+    ;; collection promoted at least 1/16 of the size-byte nursery (data outliving a small nursery, as a request
+    ;; handler's in-flight state does) and the external nurseries already mapped, less the held bytes this growth
+    ;; replaces, leave room for target in acr_nur_budget. Otherwise 64 KiB: pure small-object churn, or many actors
+    ;; growing at once, keeps a small nursery and a small resident footprint.
+    (routine "rt_acr_nursery_auto" ((target i64) (held i64) (surv i64) (size i64)) -> (i64)
+      (attrs noguard)
+      (if (u<= (* (load-acq i64 (i64->ptr (sym-addr "acr_live_actors")) 0) target) 4194304) (ret target))
+      (if (u< (shl surv 4) size) (ret 65536))
+      (let ((need i64 (+ (- (load-acq i64 (i64->ptr (sym-addr "acr_nur_grown")) 0) held) target)))
+        (ret (if (<= need (load-acq i64 (i64->ptr (sym-addr "acr_nur_budget")) 0)) target 65536))))
 
     ;; The caller already checked rt_acr_tc_clean, so preemption suppression starts at zero.
     ;; Actor catch also resets the flag if evacuation runs out of memory.
@@ -645,12 +709,192 @@
             (store i64 (i64->ptr tc) 122904 0)))
         (set! ns (tc-load nursery-start))
         (if (or (== ns cns) (!= (hp-get) ns) (!= (tc-load remset-count) 0)) (ret))
-        (sys-void munmap ns (tc-load nursery-size))
+        (let ((gsz i64 (tc-load nursery-size)))
+          (sys-void munmap ns gsz)
+          (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- 0 gsz)))
         (tc-store nursery-start cns)
         (tc-store nursery-end (+ cns base_size))
         (tc-store nursery-size base_size)
         (hp-set cns)
         (hl-set (+ cns base_size))))))
+
+;; Emit ACR old-gen slab pool idle trimmer and its per-bucket hysteresis; listed with the pool itself in
+;; xa-acr-rt-core-routines.
+(def xa-acr-rt-old-pool-maint ()
+  '(
+    ;; Global warm floor kept by idle old-gen pool trimming: 4 MiB normally, 1 MiB when 1 MiB < cap < 4 MiB, 0 under
+    ;; low slab pool cap (<= 16) or low old-gen pool cap (<= 1 MiB).
+    (routine "rt_acr_old_keep_floor" () -> (i64)
+      (attrs noguard)
+      (let ((pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
+            (cap i64 (call "rt_acr_old_pool_cap")))
+        (ret (if (<= pcap 16) 0 (if (<= cap 1048576) 0 (if (< cap 4194304) 1048576 4194304))))))
+
+    ;; Trim excess idle slabs from acr_old_pool_free down to rt_acr_old_keep_floor (4 MiB normally, 1 MiB when
+    ;; cap < 4 MiB, 0 under low cap), evicting largest buckets first while yielding to worker wakes, timers, or ready
+    ;; epoll events. Above a low cap a bucket is trimmed only once it has served no allocation for 250 ms
+    ;; (rt_acr_old_bkt_idle): the brief idle gaps of a busy server never unmap the slabs its next major GCs recycle,
+    ;; while slabs of a size nobody allocates any more still go even under load, so they never squat on the pool's
+    ;; warm budget.
+    (routine "rt_acr_old_pool_trim_idle" ((w i64) (wseq_s i64) (dl i64) (epfd i64)) -> ()
+      (attrs noguard)
+      (let* ((keep_b i64 (call "rt_acr_old_keep_floor"))
+             (ba i64 (sym-addr "acr_old_pool_bytes"))
+             (lk i64 (sym-addr "acr_old_pool_lock"))
+             (now i64 0)
+             (done i64 0))
+        (if (and (!= keep_b 0) (<= (load-acq i64 (i64->ptr ba) 0) keep_b)) (ret))
+        (if (!= keep_b 0) (set! now (call "rt_acr_now_ns")))
+        (if (and (!= w 0) (== keep_b 0))
+          (let ((b i64 0))
+            (while (< b 6)
+              (let ((mslot i64 (+ (load i64 (i64->ptr w) 48) (+ 127792 (shl b 4))))
+                    (sz i64 (shl 65536 b)))
+                (while (and (!= (load i64 (i64->ptr mslot) 0) 0)
+                            (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
+                  (let* ((hd i64 (load i64 (i64->ptr mslot) 0))
+                         (nx i64 (load i64 (i64->ptr hd) 0)))
+                    (store i64 (i64->ptr mslot) 0 nx)
+                    (store i64 (i64->ptr mslot) 8 (- (load i64 (i64->ptr mslot) 8) 1))
+                    (xadd i64 (i64->ptr ba) 0 (- 0 sz))
+                    (sys-void munmap hd sz))))
+              (set! b (+ b 1)))))
+        (while (> (load-acq i64 (i64->ptr ba) 0) keep_b)
+          (if (and (== w 0) (>= done 16)) (ret))
+          (if (and (!= w 0) (!= (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
+            (ret))
+          (let ((b i64 5)
+                (popped i64 0))
+            (while (>= b 0)
+              (let* ((sz i64 (shl 65536 b))
+                     (fp i64 (+ (sym-addr "acr_old_pool_free") (shl b 3)))
+                     (cp i64 (+ (sym-addr "acr_old_pool_cnt") (shl b 3)))
+                     (batch i64 0)
+                     (n i64 0))
+                (if (and (!= (load-acq i64 (i64->ptr fp) 0) 0)
+                         (or (== keep_b 0) (!= (call "rt_acr_old_bkt_idle" b now) 0)))
+                  (progn
+                    (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+                      (call-void "rt_spin_lock" lk))
+                    (let ((cur_b i64 (load-acq i64 (i64->ptr ba) 0))
+                          (cur i64 (load i64 (i64->ptr fp) 0))
+                          (cnt i64 (load i64 (i64->ptr cp) 0)))
+                      (if (or (== w 0) (== (load-acq i64 (i64->ptr w) 32) wseq_s))
+                        (while (and (> cur_b keep_b) (!= cur 0) (< n 4))
+                          (let ((nx i64 (load i64 (i64->ptr cur) 0)))
+                            (store i64 (i64->ptr cur) 0 batch)
+                            (set! batch cur)
+                            (set! cur nx)
+                            (set! cnt (- cnt 1))
+                            (set! cur_b (- cur_b sz))
+                            (set! n (+ n 1)))))
+                      (store i64 (i64->ptr fp) 0 cur)
+                      (store i64 (i64->ptr cp) 0 cnt))
+                    (store-rel i64 (i64->ptr lk) 0 0)
+                    (if (> n 0)
+                      (progn
+                        (xadd i64 (i64->ptr ba) 0 (- 0 (* n sz)))
+                        (set! done (+ done n))
+                        (set! popped (+ popped n))
+                        (while (!= batch 0)
+                          (let ((nx i64 (load i64 (i64->ptr batch) 0)))
+                            (sys-void munmap batch sz)
+                            (set! batch nx))))))))
+              (set! b (- b 1)))
+            (if (== popped 0) (ret))))))
+
+    ;; 1 when old-pool bucket b may be trimmed at CLOCK_MONOTONIC time now: its allocation count (acr_old_bkt_act[b],
+    ;; hits and misses) has not moved for 250 ms (10 ms while the pool is over its warm budget, rt_acr_old_warm_cap, so
+    ;; slabs of a size nobody allocates any more go early instead of pushing the hot buckets' frees cold), or the
+    ;; clock read failed. Otherwise restamp [count seen, now] for b and return 0. Racing workers store the same kind of
+    ;; stamp, so a lost update only delays a trim.
+    (routine "rt_acr_old_bkt_idle" ((b i64) (now i64)) -> (i64)
+      (attrs noguard)
+      (let* ((o i64 (shl b 3))
+             (act i64 (load-acq i64 (i64->ptr (+ (sym-addr "acr_old_bkt_act") o)) 0))
+             (sp i64 (+ (sym-addr "acr_old_bkt_seen") o))
+             (tp i64 (+ (sym-addr "acr_old_bkt_ns") o))
+             (ts i64 (load-acq i64 (i64->ptr tp) 0)))
+        (if (<= now 0) (ret 1))
+        (if (or (== ts 0) (!= act (load-acq i64 (i64->ptr sp) 0)))
+          (progn
+            (store-rel i64 (i64->ptr sp) 0 act)
+            (store-rel i64 (i64->ptr tp) 0 now)
+            (ret 0)))
+        (ret (if (>= (- now ts)
+                     (if (u> (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0) (call "rt_acr_old_warm_cap"))
+                       10000000 250000000))
+               1 0))))
+
+    ;; Warm budget of the old-gen pool: 8 MiB per worker, 32 to 64 MiB (the default pool cap).
+    (routine "rt_acr_old_warm_cap" () -> (i64)
+      (attrs noguard)
+      (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
+        (ret (if (< nw 4) 33554432 (if (> nw 8) 67108864 (shl nw 23))))))
+
+    ;; Absolute CLOCK_MONOTONIC time the next deferred bucket trim becomes due (the oldest stamp of a bucket holding
+    ;; global slabs + 11 ms while over rt_acr_old_warm_cap or + 251 ms otherwise), or 0 when the pool trims
+    ;; immediately (keep floor 0), is within rt_acr_old_keep_floor, or has no stamped bucket; idle workers bound
+    ;; their sleep by it so an idle process still unmaps its excess slabs.
+    (routine "rt_acr_old_trim_due" () -> (i64)
+      (attrs noguard)
+      (let ((keep_b i64 (call "rt_acr_old_keep_floor"))
+            (bytes i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0)))
+        (if (or (== keep_b 0) (<= bytes keep_b)) (ret 0))
+        (let ((b i64 0)
+              (ts i64 0))
+          (while (< b 6)
+            (let ((bt i64 (load-acq i64 (i64->ptr (+ (sym-addr "acr_old_bkt_ns") (shl b 3))) 0)))
+              (if (and (!= bt 0) (!= (load-acq i64 (i64->ptr (+ (sym-addr "acr_old_pool_cnt") (shl b 3))) 0) 0)
+                       (or (== ts 0) (< bt ts)))
+                (set! ts bt)))
+            (set! b (+ b 1)))
+          (if (== ts 0) (ret 0))
+          ;; A trim that yielded to work leaves a past due time: retry at most every 10 ms, never as a busy wake.
+          (let ((now i64 (call "rt_acr_now_ns"))
+                (due i64 (+ ts (if (u> bytes (call "rt_acr_old_warm_cap")) 11000000 251000000))))
+            (if (<= now 0) (ret 0))
+            (ret (if (> due now) due (+ now 10000000)))))))))
+
+;; Emit the no-TC shutdown drain of the old-gen slab pool (for --acr --lib 0-byte teardown).
+(def xa-acr-rt-old-pool-drain ()
+  '(
+    ;; Drain every global bucket of acr_old_pool_free on --acr --lib shutdown and reset all pool counters and trim
+    ;; stamps. No-TC.
+    (routine "rt_acr_old_pool_drain" () -> ()
+      (attrs noguard no-tc)
+      (let* ((lp i64 (sym-addr "acr_old_pool_lock"))
+             (fbase i64 (sym-addr "acr_old_pool_free"))
+             (cbase i64 (sym-addr "acr_old_pool_cnt"))
+             (hds i64 (ptr->i64 (alloca 48)))
+             (b i64 0))
+        (while (!= (xchg i64 (i64->ptr lp) 0 1) 0)
+          (while (!= (load-acq i64 (i64->ptr lp) 0) 0)
+            (spin-hint)))
+        (while (< b 6)
+          (storex i64 (i64->ptr hds) b 8 0 (load i64 (i64->ptr (+ fbase (shl b 3))) 0))
+          (store i64 (i64->ptr (+ fbase (shl b 3))) 0 0)
+          (store i64 (i64->ptr (+ cbase (shl b 3))) 0 0)
+          (store-rel i64 (i64->ptr (+ (sym-addr "acr_old_bkt_seen") (shl b 3))) 0
+                     (load-acq i64 (i64->ptr (+ (sym-addr "acr_old_bkt_act") (shl b 3))) 0))
+          (store-rel i64 (i64->ptr (+ (sym-addr "acr_old_bkt_ns") (shl b 3))) 0 0)
+          (set! b (+ b 1)))
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0 0)
+        ;; Mark pool disabled (-1) after --lib shutdown so any late rt_acr_old_free unmaps directly until re-init.
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 -1)
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_hits")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_misses")) 0 0)
+        (store-rel i64 (i64->ptr lp) 0 0)
+        (set! b 0)
+        (while (< b 6)
+          (let ((cur i64 (loadx i64 (i64->ptr hds) b 8 0))
+                (sz i64 (shl 65536 b)))
+            (while (!= cur 0)
+              (let ((nx i64 (load i64 (i64->ptr cur) 0)))
+                (call-void "rt_pal_munmap_raw" cur sz)
+                (set! cur nx))))
+          (set! b (+ b 1)))
+        (ret)))))
 
 ;; Emit heap evacuation before a receiver detaches its parked stack.
 (def- xa-acr-rt-abi-park-evac ()
@@ -668,12 +912,14 @@
 
     ;; Recv-park heap evacuation, run by a green actor just before its yield-6 switch. When the scheduler will likely
     ;; detach it (more TCs attached than ALIEN_ACR_TC_CACHE), its TC is clean, no unwind record is live and its
-    ;; nursery and remset are the canonical in-slot pair, empty the slab nursery with one ordinary minor GC
-    ;; (rt_gc_entry): with no old generation (at most 1 KiB used, no remset, weak symbols, futures or shared binaries)
-    ;; evacuate into a 1 KiB stack scratch first to learn the exact post-GC survivor size hlen, allocate the exact
-    ;; compact block class, and transfer hlen bytes into blk+64 (or restore back to the nursery on OOM). Otherwise
-    ;; survivors are promoted into the actor's own old generation when they are sure to fit. Exact sizing eliminates
-    ;; class mismatches between rt_acr_park_evac and rt_acr_stk_detach so freed compact blocks are reused directly.
+    ;; nursery and remset are the canonical in-slot pair (a grown nursery is kept warm instead while every external
+    ;; nursery fits acr_nur_budget, else first returned to the slab size), empty the slab nursery with one ordinary
+    ;; minor GC (rt_gc_entry): with no old generation (at most 1 KiB used, no remset, weak symbols, futures or shared
+    ;; binaries) evacuate into a 1 KiB stack scratch first to learn the exact post-GC survivor size hlen, allocate the
+    ;; exact compact block class, and transfer hlen bytes into blk+64 (or restore back to the nursery on OOM).
+    ;; Otherwise survivors are promoted into the actor's own old generation when they are sure to fit. Exact sizing
+    ;; eliminates class mismatches between rt_acr_park_evac and rt_acr_stk_detach so freed compact blocks are reused
+    ;; directly.
     (routine "rt_acr_park_evac" () -> ()
       (attrs noguard)
       (let* ((tc i64 (tc-load base))
@@ -707,7 +953,16 @@
                     (!= (load i64 (i64->ptr sv) 16) 0) (!= (load i64 (i64->ptr sv) 24) 0)
                     (!= (load i64 (i64->ptr sv) 32) 0) (!= (load i64 (i64->ptr sv) 40) 0))
               (ret)))
-          (if (!= (tc-load nursery-start) cns) (call-void "rt_acr_nursery_unspill" cns nsz))
+          ;; A grown (external) nursery stays warm across the park while every external nursery fits acr_nur_budget:
+          ;; no unspill and no evacuation, so the actor keeps its slot and the scheduler detaches only its TC, and the
+          ;; next request of a keep-alive handler neither collects into a fresh mapping nor faults it in again. Past
+          ;; the budget (many actors grew at once) the park returns the nursery to the slab size and compacts.
+          (if (!= (tc-load nursery-start) cns)
+            (progn
+              (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_nur_grown")) 0)
+                      (load-acq i64 (i64->ptr (sym-addr "acr_nur_budget")) 0))
+                (ret))
+              (call-void "rt_acr_nursery_unspill" cns nsz)))
           (if (or (!= (tc-load nursery-start) cns) (!= (tc-load nursery-end) (+ cns nsz))) (ret))
           (let ((used i64 (- (hp-get) cns))
                 (fpv i64 (fp-get))
@@ -1238,7 +1493,7 @@
           (call-void "rt_acr_free_actor_region" stk tc ns0 rb0 stk_bytes)
           (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
           (if (u> amsg 15) (call-void "rt_w2p_msg_free" amsg))
-          (if (< cap_b 0)
+          (if (and (< cap_b 0) (!= cap_b -3))
             (call-void "rt_fatal_str" (data "acr_d_msg_cap_err"))
             (call-void "rt_gc_oom"))
           (ret (nil))))
@@ -2156,6 +2411,7 @@
 ;; Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 (def- xa-acr-rt-expected-sigs-w9b ()
   (list
+    (list "rt_acr_tc_bump" (list "i64") (list "i64"))
     (list "rt_acr_tc_get_ex" nil (list "i64" "i64"))
     (list "rt_acr_tc_alloc_ex" nil (list "i64" "i64"))
     (list "rt_acr_cap_pgz" nil (list "i64"))
@@ -2166,16 +2422,23 @@
       (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_copy_capture" (list "val" "i64") (list "val" "i64" "i64" "i64"))
     (list "rt_acr_old_bucket" (list "i64") (list "i64"))
+    (list "rt_acr_old_soft_end" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_old_pool_reserve" (list "i64" "i64") (list "i64"))
     (list "rt_acr_old_pool_cap" nil (list "i64"))
     (list "rt_acr_old_alloc" (list "i64") (list "i64"))
     (list "rt_acr_old_dn_zero" (list "i64" "i64") (list "i64"))
     (list "rt_acr_old_zero" (list "i64" "i64" "i64") nil)
     (list "rt_acr_old_free" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_old_keep_floor" nil (list "i64"))
     (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_old_bkt_idle" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_old_warm_cap" nil (list "i64"))
+    (list "rt_acr_old_trim_due" nil (list "i64"))
     (list "rt_acr_old_pool_drain" nil nil)
     (list "rt_acr_gc_run" nil nil)
-    (list "rt_acr_nursery_grow" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_nursery_grow" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_nursery_auto_want" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_nursery_auto" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_nursery_unspill" (list "i64" "i64") nil)
     (list "rt_acr_auxv_ehdr" nil (list "i64"))
     (list "rt_acr_vdso_cstr_eq" (list "i64" "i64") (list "i64"))
@@ -2293,6 +2556,7 @@
       (list "rt_acr_tbl_ensure" nil (list "i64"))
       (list "rt_acr_tbl_insert" (list "i64") nil)
       (list "rt_acr_tbl_lookup" (list "i64") (list "i64"))
+      (list "rt_acr_tbl_alive_lf" (list "i64") (list "i64"))
       (list "rt_acr_tbl_unlink" (list "i64") nil)
       (list "rt_acr_theap_up" (list "i64" "i64" "i64" "i64") nil)
       (list "rt_acr_theap_down" (list "i64" "i64" "i64" "i64") nil)

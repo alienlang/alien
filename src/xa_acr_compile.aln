@@ -281,33 +281,6 @@
 ;;; 3. Full ACR Compilation Pipeline (Trusted Bundled Manifest Only)
 ;;; ============================================================================
 
-;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-(def xa-acr-c-drop-dio-epoll-forms (forms acc)
-  (if (null forms)
-    (reverse acc)
-    (let* ((f (car forms))
-           (is-ep (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine")
-                       (pairp (cdr f)) (equal (nth 1 f) "rt_acr_epoll_wait_fd"))))
-      (xa-acr-c-drop-dio-epoll-forms (cdr forms) (if is-ep acc (cons f acc))))))
-
-;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-(def xa-acr-c-drop-dio-epoll-sigs (sigs acc)
-  (if (null sigs)
-    (reverse acc)
-    (let ((s (car sigs)))
-      (xa-acr-c-drop-dio-epoll-sigs (cdr sigs)
-        (if (equal (car s) "rt_acr_epoll_wait_fd") acc (cons s acc))))))
-
-;; Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
-(def- xa-acr-c-legacy-epoll-wait-asm ()
-  (reverse
-    (xa-asm nil
-      (label "rt_acr_sys_epoll_wait")
-      (mov-rr 10 1)
-      (mov-ri 0 232)
-      (syscall)
-      (ret))))
-
 ;; Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 (def- xa-acr-c-full-manifest ()
   (xa-acr-c-full-manifest-r15 nil))
@@ -316,23 +289,17 @@
 ;; touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
 ;; epoll_pwait2 return -ENOSYS without a syscall).
 (def- xa-acr-c-full-manifest-r15 (r15-p)
-  (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
-         (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
-         (all-forms (xa-append-fast (xa-acr-rt-forms)
-                      (xa-append-fast dio-forms
+  (let* ((all-forms (xa-append-fast (xa-acr-rt-forms)
+                      (xa-append-fast (xa-acr-dio-forms)
                         (xa-append-fast (xa-acr-reactor-forms)
                           (xa-append-fast (xa-acr-par-forms) (xa-acr-lib-forms))))))
          (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
-                     (xa-append-fast dio-sigs
+                     (xa-append-fast (xa-acr-dio-expected-sigs)
                        (xa-append-fast (xa-acr-reactor-expected-sigs)
                          (xa-append-fast (xa-acr-par-expected-sigs) (xa-acr-lib-expected-sigs))))))
          (all-asm (xa-append-fast (if r15-p (xa-acr-rt-asm-ir-r15) (xa-acr-rt-asm-ir))
-                    (xa-append-fast (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))
-                      (xa-acr-c-legacy-epoll-wait-asm))))
-         (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
-                      (xa-append-fast (xa-acr-reactor-asm-roots t)
-                        (list (list "rt_acr_sys_epoll_wait"
-                                (list "i64" "i64" "i64" "i64") (list "i64"))))))
+                    (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))))
+         (all-roots (xa-append-fast (xa-acr-rt-asm-roots) (xa-acr-reactor-asm-roots t)))
          (all-data (xa-append-fast (xa-acr-rt-data-ir)
                      (xa-append-fast (xa-acr-dio-data-ir)
                        (xa-append-fast (xa-acr-reactor-data-ir)
@@ -354,12 +321,12 @@
   (if (and (equal caps-str "all") (null contracts) (null dbg))
     (xa-acr-front forms o2-p preempt-p jit-msg)
     (let* ((cmod00 (xa-air-prep-cmod-opts forms caps-str t nil t o2-p contracts nil t))
-           (_bchk (xa-borp-acr-reject cmod00))
            (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
            (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod01) cmod01))
            (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
            (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
-           (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)))
+           (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)
+                       (null (xa-air-wproof-module-proposals-p cmod0))))
            (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p))
            (cmod0b (nth 1 lw))
            (lmod (nth 3 lw)))
@@ -722,8 +689,8 @@
         (portable (ret -1))))
    ))
 
-;; Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
-(def- xa-acr-lib-free-routines ()
+;; Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
+(def- xa-acr-lib-free-reactor-routines ()
   '(
     ;; Close the epoll/kqueue and eventfd of n 128-byte shards at base and unmap each deadline heap (+96, cap +112).
     (routine "rt_acr_lib_free_shards" ((base i64) (n i64)) -> ()
@@ -743,8 +710,8 @@
         (ret)))
 
     ;; Release the reactor once its threads are joined: fallback and worker-integrated shards, the per-fd state
-    ;; table, the TCP receive scratch regions (190 x 64 KiB, src/xa_acr_reactor_tcp.aln) and the TCP handle table
-    ;; (closing every socket still published there) and every cached io_uring staging slab, then clear their globals.
+    ;; table, the TCP receive scratch regions (190 x 64 KiB, src/xa_acr_reactor_tcp.aln), the hazard-pin page,
+    ;; the TCP handle table (closing every live socket), and cached io_uring staging slabs, then clear their globals.
     (routine "rt_acr_lib_free_reactor" () -> ()
       (attrs noguard no-tc)
       (let ((sbase i64 (load i64 (i64->ptr (sym-addr "acr_reactor_shard_base")) 0))
@@ -753,6 +720,7 @@
             (fst i64 (load i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0))
             (tbl i64 (load i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
             (rbufs i64 (load i64 (i64->ptr (sym-addr "acr_tcp_rbufs")) 0))
+            (pins i64 (load i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0))
             (i i64 0))
         (call-void "rt_acr_lib_free_shards" sbase (load i64 (i64->ptr (sym-addr "acr_reactor_nshards")) 0))
         (if (!= sbase 0) (call-void "rt_pal_munmap_raw" sbase 4096))
@@ -760,6 +728,7 @@
         (if (!= shs 0) (call-void "rt_pal_munmap_raw" shs (and (+ (shl nsh 7) 4095) -4096)))
         (if (!= fst 0) (call-void "rt_pal_munmap_raw" fst 4194304))
         (if (!= rbufs 0) (call-void "rt_pal_munmap_raw" rbufs 12451840))
+        (if (!= pins 0) (call-void "rt_pal_munmap_raw" pins 4096))
         (let ((ub i64 (sym-addr "acr_udp_batch_cache"))
               (us i64 0))
           (while (< us 4)
@@ -769,7 +738,7 @@
         (if (!= tbl 0)
           (progn
             (while (< i 4096)
-              ;; Slot +8 packs fd + 1 (bits 0..16), CLOSING (bit 17) and the reference count (bits 20..).
+              ;; Slot +8 packs fd + 1 (bits 0..16), CLOSING (bit 17), PINNED_EVER (bit 18), refs (20..51), bc (52..54).
               (let* ((slot i64 (+ tbl (shl i 6)))
                      (fd1 i64 (and (load i64 (i64->ptr slot) 8) 131071)))
                 (call-void "rt_acr_upb_spill_drop" slot)
@@ -786,6 +755,8 @@
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_tcp_rbufs")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_dio_inited")) 0 0)
@@ -793,6 +764,11 @@
         (store-rel i64 (i64->ptr (sym-addr "acr_dio_fast_inited")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_dio_fast_nworkers")) 0 0)
         (ret)))
+   ))
+
+;; Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+(def- xa-acr-lib-free-sched-routines ()
+  '(
 
     ;; Store 0 into n consecutive 8-byte globals starting at addr.
     (routine "rt_acr_lib_zero_words" ((addr i64) (n i64)) -> ()
@@ -813,12 +789,12 @@
             (set! hd nx)))
         (ret)))
 
-    ;; Unmap every pooled old-gen slab retained in worker TC tc's four magazines (+127536 + b*16). No-TC.
+    ;; Unmap every pooled old-gen slab retained in worker TC tc's six magazines (+127792 + b*16). No-TC.
     (routine "rt_acr_lib_drain_old_mags" ((tc i64)) -> ()
       (attrs noguard no-tc)
       (let ((b i64 0))
-        (while (< b 4)
-          (let* ((mslot i64 (+ tc (+ 127536 (shl b 4))))
+        (while (< b 6)
+          (let* ((mslot i64 (+ tc (+ 127792 (shl b 4))))
                  (hd i64 (load i64 (i64->ptr mslot) 0))
                  (sz i64 (shl 65536 b)))
             (store i64 (i64->ptr mslot) 0 0)
@@ -905,9 +881,9 @@
       (store-rel i64 (i64->ptr (sym-addr "acr_sarg_batches")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tcp_free")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tcp_cur")) 0 0)
-      (store-rel i64 (i64->ptr (sym-addr "acr_tcp_end")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tcp_batches")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 0)
+      (store-rel i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_cblk_ptr")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_cblk_end")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0 0)
@@ -1048,8 +1024,9 @@
 (def xa-acr-lib-forms ()
   (xa-append-fast (xa-acr-lib-thread-routines)
     (xa-append-fast (xa-acr-lib-stop-routines)
-      (xa-append-fast (xa-acr-lib-free-routines)
-        (xa-append-fast (xa-acr-lib-gate-routines) (xa-acr-lib-shutdown-routines))))))
+      (xa-append-fast (xa-acr-lib-free-reactor-routines)
+        (xa-append-fast (xa-acr-lib-free-sched-routines)
+          (xa-append-fast (xa-acr-lib-gate-routines) (xa-acr-lib-shutdown-routines)))))))
 
 ;; Return the exact signature allowlist matching xa-acr-lib-forms.
 (def xa-acr-lib-expected-sigs ()
@@ -1145,19 +1122,31 @@
      (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (list 7 "rt_acr_lib_shutdown") acc)))
     (t (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (car ir) acc)))))
 
+;; Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+(def- xa-acr-x64-shani-tramp-ir (t2 rt-mod opt-fns user-lfuncs)
+  (let* ((refs (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs rt-mod)
+                 (xa-air-rt-shake-scan-mod-fns opt-fns
+                   (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))))
+         (t2b (if (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))) (xa-rt-crc32c-hw-onto t2) t2)))
+    (if (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs))) (xa-air-m4b-tramp-shani-only-ir t2b) t2b)))
+
 ;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 ;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
 ;; reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
 ;; Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
 ;; xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 (def xa-acr-compile-x64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
+  (xa-acr-compile-x64-obj-td-fpc forms td o2-p preempt-p lib-p lib-pfx nursery-bytes nil))
+
+;; `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+(def xa-acr-compile-x64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
   (let* ((td0 (if (stringp td) (xa-tgt-lookup td) td))
          (_tchk (if (null td0) (error (cat "acr-compile-x64-obj: unknown target: " (str td))) t))
          (td1 (xa-acr-lib-td td0 lib-p))
          (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
                   (error (cat "acr-compile-x64-obj: not an x86-64 Android target: " (str td)))))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-mt-opts-mk td1 t lib-p pfx nil nil) preempt-p))
+         (s1 (xa-air-m4b-stage1-user-mt-fpc forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p pfx nil nil nil) preempt-p fp-contract))
          (top-fn (nth 0 s1))
          (fn-lbl-map0 (nth 1 s1))
          (cmod0b (nth 2 s1))
@@ -1233,7 +1222,7 @@
                   (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
                   ;; Bionic pthread_create start: the machine-level tc-r15 trampoline replaces the AIR placeholder.
                   (pswap (xa-obj-x64-android-pthread-swap t (xa-air-mod-funcs rt-mod)))
-                  (rr (xa-obj-x64-compile-fns-td (car pswap) rt-lbl-map rt-dm cmod0r ra-tgt td1 nil))
+                  (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod0r ra-tgt td1))
                   (cmod1 (car rr))
                   (rt-irs (cdr rr))
                   (opt-dm (xa-air-build-data-map-loop opt-data (map)))
@@ -1248,7 +1237,8 @@
                   (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
                   (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
                   (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
-                  (tramp-ir (xa-rt-ffi-bmi2-maybe-append (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse (xa-air-m4b-tramp-shani-ir t2)) nil nil) (cdr pswap)) rt-mod))
+                  (t3 (xa-acr-x64-shani-tramp-ir t2 rt-mod opt-fns user-lfuncs))
+                  (tramp-ir (xa-rt-ffi-bmi2-maybe-append (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil) (cdr pswap)) rt-mod))
                   (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
                   (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
@@ -1317,9 +1307,10 @@
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")))
          (forms (xa-obj-read-forms-loop (list file-path) nil)))
-    (->> (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt))
-      (xa-acr-compile-x64-obj-td forms tgt o2 t lib-p lib-pfx)
-      (xa-acr-obj-write-outputs opts out-obj))))
+    (xa-acr-obj-write-outputs opts out-obj
+      (xa-acr-compile-x64-obj-td-fpc forms tgt o2 t lib-p lib-pfx
+        (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt))
+        (get opts "fp-contract")))))
 
 ;; Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.
 (def xa-acr-obj-write-outputs (opts out-obj res) (!io !fs !try)

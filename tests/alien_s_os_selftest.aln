@@ -567,6 +567,71 @@
                       (movz 8 93 0) (svc 0))))
     (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
 
+;; Scan-unroll differential execution helpers (4x standard, 4x inverted, 2x fallback, lim < init, short tail).
+(def xa-os-s-scan-probe-src ()
+  '(;; 4x-unrolled counted early-exit scan (`step=16`, `max-off=8`, `3*16+8=56 <= 127`).
+    (def os_scan_u4_le ((buf (slice u8)) (init i64)) -> i64
+      (if (< (len buf) 128) (return -2))
+      (if (< init 0) (return -2))
+      (if (> init 128) (return -1))
+      (let ((g i64 init))
+        (while (<= g 96)
+          (let ((w0 i64 (load-u64 buf g)) (w1 i64 (load-u64 buf (+ g 8))))
+            (if (!= (bit-or w0 w1) 0) (return g)))
+          (set! g (+ g 16)))
+        (return -1)))
+    ;; 4x-unrolled scan with inverted header test (`not (> g 96)` -> `l.gt` header).
+    (def os_scan_u4_gt ((buf (slice u8)) (init i64)) -> i64
+      (if (< (len buf) 128) (return -2))
+      (if (< init 0) (return -2))
+      (if (> init 128) (return -1))
+      (let ((g i64 init))
+        (while (not (> g 96))
+          (if (!= (load-u64 buf g) 0) (return g))
+          (set! g (+ g 16)))
+        (return -1)))
+    ;; 2x-fallback scan (`step=40`, `max-off=24`, `3*40+24=144 > 127`, `40+24=64 <= 127`).
+    (def os_scan_u2_fb ((buf (slice u8)) (init i64)) -> i64
+      (if (< (len buf) 128) (return -2))
+      (if (< init 0) (return -2))
+      (if (> init 128) (return -1))
+      (let ((g i64 init))
+        (while (<= g 80)
+          (if (!= (load-u64 buf (+ g 24)) 0) (return g))
+          (set! g (+ g 40)))
+        (return -1)))
+    ;; Exercises `lim < init`, `lim - init < U*step` (0..3 iters), exact multiples, and every early-exit lane.
+    (def os_scan_unroll_e2e ((buf (slice u8 mut))) -> i64
+      (let ((k i64 0))
+        (while (< k 128) (put-u64! buf k 0) (set! k (+ k 8))))
+      ;; All-zero buffer: `lim < init` (112), short tails (96, 80, 64), exact 4x (48), and 4x+tail (0).
+      (if (!= (call-leaf os_scan_u4_le buf 112) -1) (return 48))
+      (if (!= (call-leaf os_scan_u4_le buf 96) -1) (return 49))
+      (if (!= (call-leaf os_scan_u4_le buf 64) -1) (return 50))
+      (if (!= (call-leaf os_scan_u4_le buf 0) -1) (return 51))
+      (if (!= (call-leaf os_scan_u4_gt buf 112) -1) (return 52))
+      (if (!= (call-leaf os_scan_u4_gt buf 0) -1) (return 53))
+      (if (!= (call-leaf os_scan_u2_fb buf 120) -1) (return 54))
+      (if (!= (call-leaf os_scan_u2_fb buf 0) -1) (return 55))
+      ;; Early exit at every lane 0..6 (4 unrolled + 3 tail) for both `u4_le` and `u4_gt`.
+      (let ((pos i64 0))
+        (while (<= pos 96)
+          (put-u64! buf pos 7)
+          (if (!= (call-leaf os_scan_u4_le buf 0) pos) (return 56))
+          (if (!= (call-leaf os_scan_u4_gt buf 0) pos) (return 57))
+          (if (and (>= pos 64) (!= (call-leaf os_scan_u4_le buf 64) pos)) (return 58))
+          (put-u64! buf pos 0)
+          (set! pos (+ pos 16))))
+      ;; Early exit at every lane (0, 40, 80) for 2x fallback (`step=40`, `off=24`).
+      (let ((p2 i64 0))
+        (while (<= p2 80)
+          (put-u64! buf (+ p2 24) 9)
+          (if (!= (call-leaf os_scan_u2_fb buf 0) p2) (return 59))
+          (if (and (>= p2 40) (!= (call-leaf os_scan_u2_fb buf 40) p2)) (return 60))
+          (put-u64! buf (+ p2 24) 0)
+          (set! p2 (+ p2 40))))
+      (return 0))))
+
 ;; Emits a hardening probe for non-resurrecting object epochs, invalid capabilities, modular ring cursors,
 ;; and malformed or partial bitmap slices. The probe exits with 42 only after all checks pass.
 (def xa-os-s-emit-hardening-probe (target out) !fs-rw
@@ -666,7 +731,7 @@
                (if (!= (call-leaf ipc_ring_pop buf) -1) (return 34))
                (if (or (!= (field-get IpcRingHdr head buf 0) 0) (!= (field-get IpcRingHdr tail buf 0) 8)) (return 35))
                (return 42))))
-         (routines (xa-air-rt-s-expand-mod (append (xa-os-s-kernel-mod-src) probe)))
+         (routines (xa-air-rt-s-expand-mod (append (xa-os-s-kernel-mod-src) (append (xa-os-s-scan-probe-src) probe))))
          (m (xa-os-s-lower-and-verify routines target))
          (labels (xa-os-s-build-labels routines (map)))
          (data (list (list 0 "hp_buf") (list 49 128)
@@ -683,6 +748,8 @@
                                (lea-rip 7 "hp_buf") (mov-ri 6 15)
                                (call "os_frame_partial_check") (test-rr 0 0) (jcc "ne" "hp_exit")
                                (lea-rip 7 "hp_buf") (mov-ri 6 128)
+                               (call "os_scan_unroll_e2e") (test-rr 0 0) (jcc "ne" "hp_exit")
+                               (lea-rip 7 "hp_buf") (mov-ri 6 128)
                                (lea-rip 2 "hp_objs") (mov-ri 1 128)
                                (lea-rip 8 "hp_caps") (mov-ri 9 256)
                                (call "os_hardening_e2e")
@@ -698,6 +765,8 @@
                         '((bl "os_frame_reject_check") (cbnz 0 "hp_exit")
                           (adr-lbl 0 "hp_buf") (movz 1 15 0)
                           (bl "os_frame_partial_check") (cbnz 0 "hp_exit")
+                          (adr-lbl 0 "hp_buf") (movz 1 128 0)
+                          (bl "os_scan_unroll_e2e") (cbnz 0 "hp_exit")
                           (adr-lbl 0 "hp_buf") (movz 1 128 0)
                           (adr-lbl 2 "hp_objs") (movz 3 128 0)
                           (adr-lbl 4 "hp_caps") (movz 5 256 0)
@@ -1295,6 +1364,21 @@
        (error "Alien-S W7-6c: xa-os-s-order-hot should place reachable functions first"))
       (t t))))
 
+;; Verifies `xa-os-s-scan-probe-src` triggers 4x, 4x-inverted, and 2x-fallback scan unrolling before live execution.
+(def xa-os-s-check-scan-unroll ()
+  (let* ((rs (xa-air-rt-s-expand-mod (xa-os-s-scan-probe-src)))
+         (m0 (xa-os-s-lower-and-verify rs "x86-64"))
+         (opt (xa-air-opt-l-mod m0))
+         (m (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (n-u4 (xa-air-opt-loop-st-n m "os_scan_u4_le" "l.load"))
+         (n-gt (xa-air-opt-loop-st-n m "os_scan_u4_gt" "l.load"))
+         (n-u2 (xa-air-opt-loop-st-n m "os_scan_u2_fb" "l.load")))
+    (cond
+      ((not (fx= n-u4 10)) (error (cat "Alien-S scan-unroll: expected 10 loads in os_scan_u4_le, got " (str n-u4))))
+      ((not (fx= n-gt 5)) (error (cat "Alien-S scan-unroll: expected 5 loads in os_scan_u4_gt, got " (str n-gt))))
+      ((not (fx= n-u2 3)) (error (cat "Alien-S scan-unroll: expected 3 loads in os_scan_u2_fb, got " (str n-u2))))
+      (t t))))
+
 ;; Runs all S1 static negative tests, BCE checks, shaker checks, and AArch64 + x86-64 AIR/MIR checks.
 (def xa-os-s-check-static () !try
   (xa-os-s-check-bce-and-shaker)
@@ -1302,6 +1386,7 @@
   (xa-os-s-check-p1c-codegen)
   (xa-os-s-check-align32 0)
   (xa-os-s-check-w7-6c)
+  (xa-os-s-check-scan-unroll)
   (xa-os-s-assert-reject "direct-cycle"
     '((def rec ((x i64)) -> i64 (return (call-leaf rec x)))) "recursive call-leaf cycle")
   (xa-os-s-assert-reject "mutual-cycle"
@@ -1402,7 +1487,7 @@
 (def xa-os-s-dump-a64-mir (m labels out-path) !fs-rw
   (let* ((fns (xa-air-mod-funcs m))
          (smir (xa-dump-air-a64-fns-loop fns labels (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil (cons "(\n" nil))))
-    (write-file out-path (xa-cat3 "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n" smir ")\n"))
+    (write-file out-path (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil nil) smir ")\n"))
     "ok"))
 
 ;; Lower and dump every optimized Typed Alien-S function for each target without filtering the module.

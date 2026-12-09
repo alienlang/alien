@@ -503,6 +503,16 @@ theorem c_list_rev_acc_spec
         rw [hframe2 q (by omega), hframe1 q hq]
 
 -- Certify axiom footprint for every C11 theorem (zero sorryAx, zero custom axioms)
+#print axioms cAdd64_ok
+#print axioms cSub64_ok
+#print axioms cMul64_ok
+#print axioms cAlloc_wf
+#print axioms cAlloc_nonnull
+#print axioms cAlloc_read_new
+#print axioms cAlloc_read_old
+#print axioms cAlloc_frame
+#print axioms isHeapList_frame
+#print axioms cEnvGet_frame
 #print axioms c_opt_factor_sound
 #print axioms c_opt_cancel_sound
 #print axioms c_env_get_put_same

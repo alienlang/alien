@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 91 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -121,6 +121,13 @@ func alMapGetOr(m any, k any, d any) any {
 	}
 	return d
 }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -183,7 +190,7 @@ func xavFpBaseEa(base int64, rsp int64, framed bool, fpm XaiFpMap) any {
 // 16-bit mask of the GPRs holding a frame address: rsp and rbp (this frame's or, unframed, the caller's) always, plus
 // every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
 func xavFpMask(fpm XaiFpMap) int64 {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return 48
 	} else {
 		return xavFpMaskLoop(fpm, 0, 48)
@@ -205,7 +212,7 @@ func xavFpMaskLoop(fpm XaiFpMap, r int64, acc int64) int64 {
 
 // Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping.
 func xavFpmDelReg(fpm XaiFpMap, r int64) XaiFpMap {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return fpm
 	} else {
 		f1 := func() any { if alHas(fpm, r) { return alDel(fpm, r) }; return fpm }()
@@ -231,12 +238,20 @@ func xavFpmDelMaskLoop(fpm XaiFpMap, mask int64, r int64) XaiFpMap {
 	}
 }
 
-// Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+// Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
+// set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 func xavFpmDelMask(fpm XaiFpMap, mask int64) XaiFpMap {
-	if ((mask == 0) || (alLen(fpm) == 0)) {
+	if ((mask == 0) || alTruthy(xavFpmBareP(fpm))) {
 		return fpm
 	} else {
-		return xavFpmDelMaskLoop(fpm, mask, 0)
+		retRdiFp := (!((mask & 65536) == 0))
+		be := func() any { if alTruthy(retRdiFp) { return alMapGetOr(fpm, 7, nil) }; return nil }()
+		f1 := xavFpmDelMaskLoop(fpm, (mask & 65535), 0)
+		if (alTruthy(retRdiFp) && (!(be == nil))) {
+			return alNarrow[XaiFpMap](alPut(f1, 0, be))
+		} else {
+			return f1
+		}
 	}
 }
 
@@ -261,7 +276,7 @@ func xavFpmTaintMask(fpm XaiFpMap, mask int64, r int64) XaiFpMap {
 // offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
 // record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
 func xavFpmTcProv(fpm XaiFpMap, r int64) any {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return nil
 	} else {
 		return alMapGetOr(fpm, alWrap((r + 16)), nil)
@@ -272,7 +287,7 @@ func xavFpmTcProv(fpm XaiFpMap, r int64) any {
 // offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
 // exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
 func xavFpmTcKind(fpm XaiFpMap, r int64) any {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return nil
 	} else {
 		p := alMapGetOr(fpm, alWrap((r + 16)), nil)
@@ -359,7 +374,7 @@ func xavTcJoin(a any, b any) any {
 
 // True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`).
 func xavTcAnyP(fpm XaiFpMap, mask int64, r int64) bool {
-	if ((r >= 16) || (alShr(mask, r) == 0) || (alLen(fpm) == 0)) {
+	if ((r >= 16) || (alShr(mask, r) == 0) || alTruthy(xavFpmBareP(fpm))) {
 		return nil
 	} else if ((!((mask & xavBit(r)) == 0)) && alHas(fpm, alWrap((r + 16)))) {
 		return true
@@ -748,7 +763,7 @@ func xavStepFpm(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64, wm
 // still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
 // unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 func xavFpmCatchChanged(fpm XaiFpMap) XaiFpMap {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return fpm
 	} else {
 		return xavFpmCatchChangedLoop(xavFpmDropCatchFacts(fpm), 0)
@@ -768,6 +783,488 @@ func xavFpmCatchChangedLoop(fpm XaiFpMap, r int64) XaiFpMap {
 	}
 }
 
+// Allocated but unwritten stack bytes of a function (fpm key 40, xav-amir-us-step): an ascending list of disjoint,
+// non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+func xavFpmUs(fpm XaiFpMap) any {
+	if (alLen(fpm) == 0) {
+		return nil
+	} else {
+		return alMapGetOr(fpm, 40, nil)
+	}
+}
+
+// `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty.
+func xavFpmUsPut(fpm XaiFpMap, u any) XaiFpMap {
+	if (!(u == nil)) {
+		return alNarrow[XaiFpMap](alPut(fpm, 40, u))
+	} else if alHas(fpm, 40) {
+		return alNarrow[XaiFpMap](alDel(fpm, 40))
+	} else {
+		return fpm
+	}
+}
+
+// True when `fpm` holds at most the unwritten stack byte set (key 40) and nursery headroom state (key 41), which no
+// provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
+func xavFpmBareP(fpm XaiFpMap) bool {
+	n := alLen(fpm)
+	return ((n == 0) ||
+		(n == alWrap((func() any { if alHas(fpm, 40) { return 1 }; return 0 }() + func() any { if alHas(fpm, 41) { return 1 }; return 0 }()))))
+}
+
+// Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
+func xavFpmHp(fpm XaiFpMap) any {
+	if (alLen(fpm) == 0) {
+		return nil
+	} else {
+		return alMapGetOr(fpm, 41, nil)
+	}
+}
+
+// `fpm` with its nursery headroom state (key 41) replaced by `hp`; key 41 is omitted when empty.
+func xavFpmHpPut(fpm XaiFpMap, hp any) XaiFpMap {
+	if ((hp == nil) ||
+		((nth(0, hp) == 0) &&
+			(nth(1, hp) == 0) &&
+			(nth(2, hp) == 0) &&
+			(nth(3, hp) == 0) &&
+			(nth(4, hp) == nil))) {
+		if alHas(fpm, 41) {
+			return alNarrow[XaiFpMap](alDel(fpm, 41))
+		} else {
+			return fpm
+		}
+	} else {
+		return alNarrow[XaiFpMap](alPut(fpm, 41, hp))
+	}
+}
+
+// Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1.
+// local
+func xavHpPreGet(pre any, r int64) int64 {
+	if (pre == nil) {
+		return -1
+	} else if (alHead(alHead(pre)) == r) {
+		return alTail(alHead(pre))
+	} else if (alHead(alHead(pre)) > r) {
+		return -1
+	} else {
+		return xavHpPreGet(alTail(pre), r)
+	}
+}
+
+// Insert or replace `(r . d)` in ascending `hp-pre` alist `pre`.
+// local
+func xavHpPrePut(pre any, r int64, d int64, acc any) any {
+	if (pre == nil) {
+		return xavUsRevapp(acc, []any{alCons(r, d)})
+	} else if (alHead(alHead(pre)) == r) {
+		return xavUsRevapp(acc, alCons(alCons(r, d), alTail(pre)))
+	} else if (alHead(alHead(pre)) > r) {
+		return xavUsRevapp(acc, alCons(alCons(r, d), pre))
+	} else {
+		return xavHpPrePut(alTail(pre), r, d, alCons(alHead(pre), acc))
+	}
+}
+
+// Remove every register in `wmask` from ascending `hp-pre` alist `pre`.
+// local
+func xavHpPreDelMask(pre any, wmask int64, acc any) any {
+	if (pre == nil) {
+		return xavUsRevapp(acc, nil)
+	} else if (!((wmask & xavBit(alHead(alHead(pre)))) == 0)) {
+		return xavHpPreDelMask(alTail(pre), wmask, acc)
+	} else {
+		return xavHpPreDelMask(alTail(pre), wmask, alCons(alHead(pre), acc))
+	}
+}
+
+// Intersect two ascending `hp-pre` alists keeping only entries with identical `(reg . delta)`.
+// local
+func xavHpPreInter(a any, b any, acc any) any {
+	if ((a == nil) || (b == nil)) {
+		return xavUsRevapp(acc, nil)
+	} else if (alHead(alHead(a)) < alHead(alHead(b))) {
+		return xavHpPreInter(alTail(a), b, acc)
+	} else if (alHead(alHead(a)) > alHead(alHead(b))) {
+		return xavHpPreInter(a, alTail(b), acc)
+	} else if (alTail(alHead(a)) == alTail(alHead(b))) {
+		return xavHpPreInter(alTail(a), alTail(b), alCons(alHead(a), acc))
+	} else {
+		return xavHpPreInter(alTail(a), alTail(b), acc)
+	}
+}
+
+// Monotone CFG join of two nursery headroom states `(hp-rem alloc-grant rdi-k hp-cand hp-pre)`.
+func xavHpJoin(a any, b any) any {
+	if ((a == nil) || (b == nil)) {
+		return nil
+	} else if alEqual(a, b) {
+		return a
+	} else {
+		r1 := nth(0, a)
+		r2 := nth(0, b)
+		g1 := nth(1, a)
+		g2 := nth(1, b)
+		k1 := nth(2, a)
+		k2 := nth(2, b)
+		rem := func() any { if (r1 < r2) { return r1 }; return r2 }()
+		g := func() any { if (g1 < g2) { return g1 }; return g2 }()
+		rk := func() any { if (k1 == k2) { return k1 }; return 0 }()
+		hc := (nth(3, a) & nth(3, b))
+		pre := xavHpPreInter(nth(4, a), nth(4, b), nil)
+		if ((rem == 0) && (g == 0) && (rk == 0) && (hc == 0) && (pre == nil)) {
+			return nil
+		} else {
+			return []any{rem, g, rk, hc, pre}
+		}
+	}
+}
+
+// True when an unsaved write to nursery pointer `r12` is aligned, positive, and backed by proven `r13` headroom
+// (`hp-rem` for `add r12, 8k`, `alloc-grant` for `lea r12, [rax + 8k]` after `rt_alloc`, or `hp-cand` for `mov r12, r`).
+func xavAmirHpR12OkP(ins []any, fpm XaiFpMap, r12b int64) bool {
+	op := alHead(ins)
+	hp := xavFpmHp(fpm)
+	rem := func() any { if (hp == nil) { return 0 }; return nth(0, hp) }()
+	grant := func() any { if (hp == nil) { return 0 }; return nth(1, hp) }()
+	hc := func() any { if (hp == nil) { return 0 }; return nth(3, hp) }()
+	if ((op == 11) && (xavI1(ins) == 12)) {
+		step := xavI2(ins)
+		return (alTruthy(fixnump(step)) && (step > 0) && ((step & 7) == 0) && (step <= rem))
+	} else if ((op == 14) && (xavI1(ins) == 12)) {
+		base := xavI2(ins)
+		step := xavI3(ins)
+		return (alTruthy(fixnump(step)) &&
+			(step > 0) &&
+			((step & 7) == 0) &&
+			(((base == 0) && (grant > 0) && (step <= grant)) || ((base == 12) && (step <= rem))))
+	} else if ((op == 1) && (xavI1(ins) == 12)) {
+		src := xavI2(ins)
+		return (alTruthy(fixnump(src)) &&
+			(src >= 0) &&
+			(src < 16) &&
+			(!((r12b & xavBit(src)) == 0)) &&
+			(!((hc & xavBit(src)) == 0)))
+	} else {
+		return nil
+	}
+}
+
+// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+func xavAmirHpStep(ins []any, op int64, wmask int64, r12BorrowedP bool, fpm XaiFpMap, fpmOut XaiFpMap) XaiFpMap {
+	if alTruthy(r12BorrowedP) {
+		return xavFpmHpPut(fpmOut, nil)
+	} else {
+		hp := xavFpmHp(fpm)
+		rem := func() any { if (hp == nil) { return 0 }; return nth(0, hp) }()
+		grant := func() any { if (hp == nil) { return 0 }; return nth(1, hp) }()
+		rk := func() any { if (hp == nil) { return 0 }; return nth(2, hp) }()
+		hc := func() any { if (hp == nil) { return 0 }; return nth(3, hp) }()
+		pre := func() any { if (hp == nil) { return nil }; return nth(4, hp) }()
+		rk1 := func() any {
+			if ((op == 4) && (xavI1(ins) == 7)) {
+				k := xavI2(ins)
+				if (alTruthy(fixnump(k)) && (k > 0) && ((k & 7) == 0)) {
+					return k
+				} else {
+					return 0
+				}
+			} else if (!((wmask & 128) == 0)) {
+				return 0
+			} else {
+				return rk
+			}
+		}()
+		if (!((wmask & 8192) == 0)) {
+			return xavFpmHpPut(fpmOut, []any{0, 0, rk1, 0, nil})
+		} else if (!((wmask & 4096) == 0)) {
+			rem1 := func() any {
+				if ((op == 11) && (xavI1(ins) == 12) && alTruthy(fixnump(xavI2(ins))) && (rem >= xavI2(ins))) {
+					return alWrap((rem - xavI2(ins)))
+				} else if ((op == 14) &&
+					(xavI1(ins) == 12) &&
+					(xavI2(ins) == 0) &&
+					alTruthy(fixnump(xavI3(ins))) &&
+					(grant >= xavI3(ins))) {
+					return alWrap((grant - xavI3(ins)))
+				} else if ((op == 14) &&
+					(xavI1(ins) == 12) &&
+					(xavI2(ins) == 12) &&
+					alTruthy(fixnump(xavI3(ins))) &&
+					(rem >= xavI3(ins))) {
+					return alWrap((rem - xavI3(ins)))
+				} else {
+					return 0
+				}
+			}()
+			return xavFpmHpPut(fpmOut, []any{rem1, 0, rk1, 0, nil})
+		} else {
+			grant1 := func() any { if ((wmask & 1) == 0) { return grant }; return 0 }()
+			hc1 := (hc & ((wmask ^ 65535) & 65535))
+			pre0 := func() any { if (pre == nil) { return nil }; return xavHpPreDelMask(pre, wmask, nil) }()
+			pre1 := func() any {
+				if ((op == 14) &&
+					(!(xavI1(ins) == 12)) &&
+					alTruthy(fixnump(xavI3(ins))) &&
+					(xavI3(ins) > 0) &&
+					((xavI3(ins) & 7) == 0)) {
+					b := xavI2(ins)
+					if (b == 12) {
+						return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), nil)
+					} else if (xavHpPreGet(pre, b) >= 0) {
+						return xavHpPrePut(pre0, xavI1(ins), alWrap((xavHpPreGet(pre, b) + xavI3(ins))), nil)
+					} else {
+						return pre0
+					}
+				} else if ((op == 11) &&
+					(!(xavI1(ins) == 12)) &&
+					alTruthy(fixnump(xavI2(ins))) &&
+					(xavI2(ins) > 0) &&
+					((xavI2(ins) & 7) == 0) &&
+					(xavHpPreGet(pre, xavI1(ins)) >= 0)) {
+					return xavHpPrePut(pre0, xavI1(ins), alWrap((xavHpPreGet(pre, xavI1(ins)) + xavI2(ins))), nil)
+				} else if ((op == 1) && (!(xavI1(ins) == 12))) {
+					s := xavI2(ins)
+					if (s == 12) {
+						return xavHpPrePut(pre0, xavI1(ins), 0, nil)
+					} else if (xavHpPreGet(pre, s) >= 0) {
+						return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), nil)
+					} else {
+						return pre0
+					}
+				} else {
+					return pre0
+				}
+			}()
+			return xavFpmHpPut(fpmOut, []any{rem, grant1, rk1, hc1, pre1})
+		}
+	}
+}
+
+// Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
+// (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.
+func xavAmirHpStepCall(tgt any, fpmIn XaiFpMap, fpmOut XaiFpMap) XaiFpMap {
+	if alEqual(tgt, "rt_alloc") {
+		hp := xavFpmHp(fpmIn)
+		rk := func() any { if (hp == nil) { return 0 }; return nth(2, hp) }()
+		return xavFpmHpPut(
+			fpmOut,
+			func() any { if ((rk > 0) && (rk <= 32768)) { return []any{0, rk, 0, 0, nil} }; return nil }(),
+		)
+	} else {
+		return xavFpmHpPut(fpmOut, nil)
+	}
+}
+
+// Target block, checked register, and headroom byte count `(values blk reg delta)` proven `reg <= r13` by a `cmp` + `jcc`
+// ending block `[s, e)` when `hp-pre` maps `reg -> delta > 0`, else `(values -1 -1 0)`.
+func xavAmirHpProveEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, fpm XaiFpMap) (int64, int64, int64) {
+	hp := xavFpmHp(fpm)
+	if ((hp == nil) || (nth(4, hp) == nil) || (alWrap((e - s)) < 2)) {
+		return -1, -1, 0
+	} else {
+		ins1 := alAt(imap, alWrap((e - 2)))
+		ins0 := alAt(imap, alWrap((e - 1)))
+		op1 := alHead(ins1)
+		op0 := alHead(ins0)
+		if (!((op1 == 22) && ((op0 == 5) || (op0 == 6)))) {
+			return -1, -1, 0
+		} else {
+			r1 := xavI1(ins1)
+			r2 := xavI2(ins1)
+			cc := xavI1(ins0)
+			tgt := xavI2(ins0)
+			tk := xavLblKey(tgt)
+			tb := func() any { if alHas(l2b, tk) { return alGet(l2b, tk) }; return -1 }()
+			pre := nth(4, hp)
+			if (r2 == 13) {
+				d := xavHpPreGet(pre, r1)
+				if (d <= 0) {
+					return -1, -1, 0
+				} else if (alEqual(cc, "a") && (alTruthy(xavTrapLabelP(tgt)) || ((tb >= 0) && (!(tb == fallBlk))))) {
+					return fallBlk, r1, d
+				} else if (alEqual(cc, "be") && (tb >= 0) && (!(tb == fallBlk))) {
+					return tb, r1, d
+				} else {
+					return -1, -1, 0
+				}
+			} else if (r1 == 13) {
+				d := xavHpPreGet(pre, r2)
+				if (d <= 0) {
+					return -1, -1, 0
+				} else if (alEqual(cc, "b") && (alTruthy(xavTrapLabelP(tgt)) || ((tb >= 0) && (!(tb == fallBlk))))) {
+					return fallBlk, r2, d
+				} else if (alEqual(cc, "ae") && (tb >= 0) && (!(tb == fallBlk))) {
+					return tb, r2, d
+				} else {
+					return -1, -1, 0
+				}
+			} else {
+				return -1, -1, 0
+			}
+		}
+	}
+}
+
+// Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`.
+func xavAmirMarkHpEdges(edges XaiEdgeList, hpBlk int64, hpReg int64, hpD int64, acc XaiEdgeList) XaiEdgeList {
+	if (edges == nil) {
+		return reverse(acc)
+	} else {
+		ed := alHead(edges)
+		st := alTail(ed)
+		if (!(alHead(ed) == hpBlk)) {
+			return xavAmirMarkHpEdges(alTail(edges), hpBlk, hpReg, hpD, alCons(ed, acc))
+		} else {
+			fpm := alAt(st, 10)
+			hp := xavFpmHp(fpm)
+			rem := func() any { if (hp == nil) { return 0 }; return nth(0, hp) }()
+			grant := func() any { if (hp == nil) { return 0 }; return nth(1, hp) }()
+			rk := func() any { if (hp == nil) { return 0 }; return nth(2, hp) }()
+			hc := func() any { if (hp == nil) { return 0 }; return nth(3, hp) }()
+			pre := func() any { if (hp == nil) { return nil }; return nth(4, hp) }()
+			rem1 := func() any { if (hpD > rem) { return hpD }; return rem }()
+			hc1 := (hc | xavBit(hpReg))
+			nfpm := xavFpmHpPut(fpm, []any{rem1, grant, rk, hc1, pre})
+			nst := xavAmirStCfiOf(
+				xavAmirMkSt(
+					alAt(st, 0),
+					alAt(st, 1),
+					alAt(st, 2),
+					alAt(st, 3),
+					alAt(st, 4),
+					alAt(st, 5),
+					alAt(st, 6),
+					alAt(st, 7),
+					alAt(st, 8),
+					alAt(st, 9),
+					nfpm,
+					alAt(st, 11),
+					alAt(st, 12),
+					alAt(st, 13),
+				),
+				st,
+			)
+			return xavAmirMarkHpEdges(alTail(edges), hpBlk, hpReg, hpD, alCons(alCons(alHead(ed), nst), acc))
+		}
+	}
+}
+
+// The reversed range list `acc` prepended onto `tail`.
+// local
+func xavUsRevapp(acc any, tail any) any {
+	if (acc == nil) {
+		return tail
+	} else {
+		return xavUsRevapp(alTail(acc), alCons(alHead(acc), tail))
+	}
+}
+
+// Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+// below `a`, reversed.
+func xavUsAdd(u any, a int64, b int64, acc any) any {
+	if (a >= b) {
+		return xavUsRevapp(acc, u)
+	} else if (u == nil) {
+		return xavUsRevapp(acc, []any{alCons(a, b)})
+	} else if (alTail(alHead(u)) < a) {
+		return xavUsAdd(alTail(u), a, b, alCons(alHead(u), acc))
+	} else if (b < alHead(alHead(u))) {
+		return xavUsRevapp(acc, alCons(alCons(a, b), u))
+	} else {
+		return xavUsAdd(
+			alTail(u),
+			func() any { if (alHead(alHead(u)) < a) { return alHead(alHead(u)) }; return a }(),
+			func() any { if (alTail(alHead(u)) > b) { return alTail(alHead(u)) }; return b }(),
+			acc,
+		)
+	}
+}
+
+// Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed.
+func xavUsSub(u any, a int64, b int64, acc any) any {
+	if ((u == nil) || (a >= b)) {
+		return xavUsRevapp(acc, u)
+	} else if (alTail(alHead(u)) <= a) {
+		return xavUsSub(alTail(u), a, b, alCons(alHead(u), acc))
+	} else if (b <= alHead(alHead(u))) {
+		return xavUsRevapp(acc, u)
+	} else {
+		lo := alHead(alHead(u))
+		hi := alTail(alHead(u))
+		acc1 := func() any { if (lo < a) { return alCons(alCons(lo, a), acc) }; return acc }()
+		if (b < hi) {
+			return xavUsRevapp(acc1, alCons(alCons(b, hi), alTail(u)))
+		} else {
+			return xavUsSub(alTail(u), a, b, acc1)
+		}
+	}
+}
+
+// Byte range set `u` without `[a, b)`, `u` itself (no allocation) when the two do not meet.
+func xavUsCut(u any, a int64, b int64) any {
+	if alTruthy(xavUsHitP(u, a, b)) {
+		return xavUsSub(u, a, b, nil)
+	} else {
+		return u
+	}
+}
+
+// True when byte range set `u` meets the non-empty byte range `[a, b)`.
+func xavUsHitP(u any, a int64, b int64) bool {
+	return (xavUsFirstHit(u, a, b) >= 0)
+}
+
+// Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is.
+func xavUsFirstHit(u any, a int64, b int64) int64 {
+	if ((u == nil) || (a >= b) || (b <= alHead(alHead(u)))) {
+		return -1
+	} else if (a < alTail(alHead(u))) {
+		if (alHead(alHead(u)) > a) {
+			return alWrap((alHead(alHead(u)) - a))
+		} else {
+			return 0
+		}
+	} else {
+		return xavUsFirstHit(alTail(u), a, b)
+	}
+}
+
+// Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees.
+func xavUsDropBelow(u any, r int64) any {
+	if (u == nil) {
+		return nil
+	} else if (alTail(alHead(u)) <= r) {
+		return xavUsDropBelow(alTail(u), r)
+	} else if (alHead(alHead(u)) < r) {
+		return alCons(alCons(r, alTail(alHead(u))), alTail(u))
+	} else {
+		return u
+	}
+}
+
+// Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so.
+func xavUsUnion(u any, v any) any {
+	if (v == nil) {
+		return u
+	} else if ((u == nil) || alEqual(u, v)) {
+		return v
+	} else {
+		return xavUsUnionLoop(u, v)
+	}
+}
+
+// Loop of xav-us-union adding the ranges of `v` one by one.
+// local
+func xavUsUnionLoop(u any, v any) any {
+	if (v == nil) {
+		return u
+	} else {
+		return xavUsUnionLoop(xavUsAdd(u, alHead(alHead(v)), alTail(alHead(v)), nil), alTail(v))
+	}
+}
+
 // Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 // local
 func xavFpmMergeLeft(ks XaiIntList, a XaiFpMap, b XaiFpMap) XaiFpMap {
@@ -783,6 +1280,22 @@ func xavFpmMergeLeft(ks XaiIntList, a XaiFpMap, b XaiFpMap) XaiFpMap {
 					return a
 				} else if (m == 0) {
 					return alDel(a, k)
+				} else {
+					return alPut(a, k, m)
+				}
+			} else if (k == 40) {
+				m := xavUsUnion(va, alMapGetOr(b, k, nil))
+				if alEqual(m, va) {
+					return a
+				} else {
+					return alPut(a, k, m)
+				}
+			} else if (k == 41) {
+				m := xavHpJoin(va, alMapGetOr(b, k, nil))
+				if (m == nil) {
+					return alDel(a, k)
+				} else if alEqual(m, va) {
+					return a
 				} else {
 					return alPut(a, k, m)
 				}
@@ -818,6 +1331,8 @@ func xavFpmMergeRight(ks XaiIntList, origA XaiFpMap, b XaiFpMap, acc XaiFpMap) X
 					} else {
 						return alPut(acc, k, vb)
 					}
+				} else if (k == 40) {
+					return alPut(acc, k, alGet(b, k))
 				} else if (k >= 32) {
 					return acc
 				} else {
@@ -1010,7 +1525,7 @@ func xavInstRwMasks(ins any) any {
 		return alValues(xavBitm(xavI1(ins)), 0, 0, 0)
 	case 63, 64:
 		return alValues((1 | xavBitm(xavI1(ins))), 5, 0, 0)
-	case 65, 66:
+	case 65, 66, 238:
 		return alValues((5 | xavBitm(xavI1(ins))), 5, 0, 0)
 	case 68:
 		return alValues(0, 5, 0, 0)
@@ -1030,11 +1545,13 @@ func xavInstRwMasks(ins any) any {
 		return alValues(0, xavBitm(xavI1(ins)), xavBitm(xavI2(ins)), 0)
 	case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134:
 		return alValues(xavBitm(xavI2(ins)), 0, 0, xavBitm(xavI1(ins)))
-	case 196, 197:
+	case 196, 197, 210:
 		return alValues((xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), 0, 0, xavBitm(xavI1(ins)))
+	case 211:
+		return alValues((xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), 0, xavBitm(xavI3(ins)), 0)
 	case 180:
 		return alValues(0, 0, 0, xavBitm(xavI1(ins)))
-	case 82, 83, 85, 86, 87, 88, 89, 99, 100, 101, 102, 118, 119, 153, 154, 156, 157, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208:
+	case 82, 83, 85, 86, 87, 88, 89, 99, 100, 101, 102, 118, 119, 153, 154, 156, 157, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 239, 240, 241, 242:
 		d := xavI1(ins)
 		s := xavI2(ins)
 		return alValues(0, 0, (xavBitm(d) | xavBitm(s)), xavBitm(d))
@@ -1052,9 +1569,21 @@ func xavInstRwMasks(ins any) any {
 		return alValues(3, 15, 0, 0)
 	case 104:
 		return alValues(2, 5, 0, 0)
-	case 108, 109, 123, 124, 129, 130, 131:
+	case 227, 228, 229:
+		return alValues(4, 1, 0, 0)
+	case 230, 231, 232:
+		return alValues(5, 0, 0, 0)
+	case 233:
+		return alValues(2, 5, 0, 0)
+	case 234:
+		return alValues(7, 0, 0, 0)
+	case 235, 236:
+		return alValues(0, xavBitm(xavI1(ins)), 0, 0)
+	case 237:
+		return alValues(0, 0, 0, 0)
+	case 108, 109, 123, 124, 129, 130, 131, 212, 213:
 		return alValues(0, 0, (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)))
-	case 110, 125, 161, 162:
+	case 110, 125, 161, 162, 215, 216:
 		return alValues(0, 0, (xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), xavBitm(xavI1(ins)))
 	case 112:
 		return alValues(0, 0, xavBitm(xavI2(ins)), xavBitm(xavI1(ins)))
@@ -1067,7 +1596,7 @@ func xavInstRwMasks(ins any) any {
 		} else {
 			return alValues(0, 0, (xavBitm(s1) | xavBitm(s2)), xavBitm(d))
 		}
-	case 164, 165, 166, 167, 173:
+	case 164, 165, 166, 167, 173, 214, 225, 226:
 		return alValues(0, 0, xavBitm(xavI2(ins)), xavBitm(xavI1(ins)))
 	case 168:
 		d := xavI1(ins)
@@ -1077,7 +1606,9 @@ func xavInstRwMasks(ins any) any {
 		} else {
 			return alValues(0, 0, (xavBitm(d) | xavBitm(s)), xavBitm(d))
 		}
-	case 169, 170:
+	case 220:
+		return alValues(0, 0, xavBitm(xavI1(ins)), xavBitm(xavI1(ins)))
+	case 169, 170, 217, 218, 219, 221, 222, 223, 224:
 		d := xavI1(ins)
 		s := xavI2(ins)
 		return alValues(0, 0, (xavBitm(d) | xavBitm(s)), xavBitm(d))
@@ -1246,6 +1777,16 @@ func xavHiSet(flags any, h any) any {
 	return ((flags & 65535) | alWrap(alShl(h, 16)))
 }
 
+// Access width of a SIB vector move (210 / 211): 32 bytes for the ymm kinds 2 / 3, else 16.
+func xavVsibWidth(ins []any) int64 {
+	k := nth(6, ins)
+	if (alTruthy(fixnump(k)) && (k >= 2)) {
+		return 32
+	} else {
+		return 16
+	}
+}
+
 // Classify memory access via [base+disp] or SIB, returning (values mkind base disp width):
 //   mkind: 0=none, 1=int-load, 2=flt-load, 3=int-store8 (mov-mr), 4=partial/atomic-store,
 //          5=flt/simd-store, 6=sib-load, 7=sib-store
@@ -1317,6 +1858,8 @@ func xavMemAccessInfo(ins any) any {
 		return alValues(6, xavI2(ins), 0, 8)
 	case 197:
 		return alValues(6, xavI2(ins), 0, 4)
+	case 210:
+		return alValues(6, xavI2(ins), 0, xavVsibWidth(ins))
 	case 120:
 		return alValues(6, xavI2(ins), 0, 4)
 	case 41:
@@ -1329,6 +1872,8 @@ func xavMemAccessInfo(ins any) any {
 		return alValues(7, xavI1(ins), 0, 8)
 	case 190:
 		return alValues(7, xavI1(ins), 0, 8)
+	case 211:
+		return alValues(7, xavI1(ins), 0, xavVsibWidth(ins))
 	default:
 		return alValues(0, 0, 0, 0)
 	}
@@ -1411,10 +1956,10 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183:
+	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183, 235, 236:
 		d := xavI1(ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
-	case 53:
+	case 53, 227, 228, 229:
 		return alValues(xavVkSet(vk, 0, 2), rslots, xavNfxClr(nfx, 0))
 	case 35, 36:
 		dst := xavI1(ins)
@@ -1457,7 +2002,7 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		return alValues(xavVkSet(vk, dst, k), rslots, nnfx)
 	case 52:
 		return alValues(xavVkSet(vk, 2, 2), rslots, xavNfxClr(nfx, 2))
-	case 65, 66, 68:
+	case 65, 66, 68, 233, 238:
 		return alValues(xavVkSet(xavVkSet(vk, 0, 2), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
 	case 77:
 		dst := xavI1(ins)
@@ -2019,7 +2564,7 @@ func xavGprWriteSuperset(ins []any) int64 {
 		return 16
 	case 19:
 		return (xavBitm(xavI1(ins)) | 16)
-	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209:
+	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 230, 231, 232, 234, 237, 239, 240, 241, 242:
 		return 0
 	default:
 		_, wm, _, _ := xavAmirRwMasks(ins)
@@ -2222,15 +2767,173 @@ func xavImplIdiomW(imap XaiInstVec, lo int64, idx int64, f int64) int64 {
 	}
 }
 
-// Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
-// (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
-// touches before a completed fixnum test adds one), returning `(values vids impl)`.
-func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIntIntMap, nid int64, impl []any) (any, any) {
+// True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
+// local
+func xavSlotEqPureOpP(op int64) bool {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 34, 35, 36, 38, 40, 42, 44, 52, 56, 60, 63, 69, 70, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 99, 100, 101, 102, 114, 116, 117, 118, 119, 120, 135, 139, 140, 141, 143, 145, 148, 152, 153, 154, 155, 156, 157, 163, 168, 169, 170, 179, 180, 181, 184, 185, 187, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206:
+		return true
+	default:
+		return nil
+	}
+}
+
+// Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written.
+// local
+func xavSlotEqKillMask(slots XaiIntIntMap, wm int64) XaiIntIntMap {
+	if (alLen(slots) == 0) {
+		return slots
+	} else if (!((wm & 32) == 0)) {
+		return map[any]any{}
+	} else {
+		keep := ((wm ^ 65535) & 65535)
+		return alMapFold(func(acc XaiIntIntMap, k int64, rm int64) XaiIntIntMap {
+			nrm := (rm & keep)
+			if (nrm == rm) {
+				return acc
+			} else if (nrm == 0) {
+				return alNarrow[XaiIntIntMap](alDel(acc, k))
+			} else {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, nrm))
+			}
+		}, slots, slots)
+	}
+}
+
+// Update tracked rbp-slot equalities across `mov d, s` (resetting if `d` is rbp).
+// local
+func xavSlotEqCopy(slots XaiIntIntMap, d int64, s int64) XaiIntIntMap {
+	if (d == 5) {
+		return map[any]any{}
+	} else if ((d == s) || (alLen(slots) == 0)) {
+		return slots
+	} else {
+		db := xavBitm(d)
+		sb := xavBitm(s)
+		ndb := ((xavBitm(d) ^ 65535) & 65535)
+		return alMapFold(func(acc XaiIntIntMap, k int64, rm int64) XaiIntIntMap {
+			nrm := func() any { if (!((rm & sb) == 0)) { return (rm | db) }; return (rm & ndb) }()
+			if (nrm == rm) {
+				return acc
+			} else if (nrm == 0) {
+				return alNarrow[XaiIntIntMap](alDel(acc, k))
+			} else {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, nrm))
+			}
+		}, slots, slots)
+	}
+}
+
+// Advance tracked rbp-slot equalities across one instruction `ins` with pre-step copy `vids` (fail-closed on any store
+// other than an exact aligned `[rbp+disp]` qword store or any non-pure opcode).
+// local
+func xavSlotEqStep(ins []any, vids XaiIntIntMap, slots XaiIntIntMap) XaiIntIntMap {
+	op := alHead(ins)
+	if (op == 1) {
+		return xavSlotEqCopy(slots, xavI1(ins), xavI2(ins))
+	} else if (op == 3) {
+		b := xavI1(ins)
+		disp := xavI2(ins)
+		r := xavI3(ins)
+		if (alEqual(b, 5) &&
+			numberp(disp) &&
+			(disp <= -16) &&
+			((disp & 7) == 0) &&
+			alTruthy(fixnump(r)) &&
+			(r >= 0) &&
+			(r < 16) &&
+			(!(r == 4)) &&
+			(!(r == 5))) {
+			vr := alMapGetOr(vids, r, r)
+			rm := (xavVidMatchMaskLoop(vids, vr, vr, 0, 0) & 65487)
+			if (rm == 0) {
+				return alNarrow[XaiIntIntMap](alDel(slots, disp))
+			} else {
+				return alNarrow[XaiIntIntMap](alPut(slots, disp, rm))
+			}
+		} else {
+			return map[any]any{}
+		}
+	} else if (op == 2) {
+		d := xavI1(ins)
+		b := xavI2(ins)
+		disp := xavI3(ins)
+		if alEqual(d, 5) {
+			return map[any]any{}
+		} else {
+			s1 := xavSlotEqKillMask(slots, xavBitm(d))
+			if (alEqual(b, 5) &&
+				numberp(disp) &&
+				(disp <= -16) &&
+				((disp & 7) == 0) &&
+				alTruthy(fixnump(d)) &&
+				(d >= 0) &&
+				(d < 16) &&
+				(!(d == 4))) {
+				return alNarrow[XaiIntIntMap](alPut(s1, disp, (alMapGetOr(s1, disp, 0) | xavBitm(d))))
+			} else {
+				return s1
+			}
+		}
+	} else if alTruthy(xavSlotEqPureOpP(op)) {
+		wm := xavGprWriteSuperset(ins)
+		if (wm == 0) {
+			return slots
+		} else if (wm == 65535) {
+			return map[any]any{}
+		} else {
+			return xavSlotEqKillMask(slots, wm)
+		}
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Meet (intersection) of two rbp-slot equality maps at a CFG join.
+// local
+func xavSlotEqMeet(a XaiIntIntMap, b XaiIntIntMap) XaiIntIntMap {
+	if ((alLen(a) == 0) || (alLen(b) == 0)) {
+		return map[any]any{}
+	} else if alEq(a, b) {
+		return a
+	} else {
+		return alMapFold(func(acc XaiIntIntMap, k int64, rm int64) XaiIntIntMap {
+			nrm := (rm & alMapGetOr(b, k, 0))
+			if (nrm == 0) {
+				return acc
+			} else {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, nrm))
+			}
+		}, map[any]any{}, a)
+	}
+}
+
+// Collect rbp slot offsets in `slots` whose equal-GPR bitmask intersects `mask`.
+func xavSlotEqMatchList(slots XaiIntIntMap, mask int64) XaiIntList {
+	if ((mask == 0) || (alLen(slots) == 0)) {
+		return nil
+	} else {
+		return alMapFold(func(acc XaiIntList, k int64, rm int64) XaiIntList {
+			if ((rm & mask) == 0) {
+				return acc
+			} else {
+				return alCons(k, acc)
+			}
+		}, nil, slots)
+	}
+}
+
+// Forward-simulate copy vids, implications, and rbp-slot equalities together over `[idx, limit)` of the block range
+// starting at `lo` (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the
+// implications it touches before a completed fixnum test adds one), returning `(values vids impl slots)`.
+func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIntIntMap, nid int64, impl []any, slots XaiIntIntMap) (any, any, any) {
 	if (idx >= limit) {
-		return vids, impl
+		return vids, impl, slots
 	} else {
 		ins := alAt(imap, idx)
 		op := alHead(ins)
+		slots2 := xavSlotEqStep(ins, vids, slots)
 		if (op == 1) {
 			d := xavI1(ins)
 			s := xavI2(ins)
@@ -2242,15 +2945,16 @@ func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIn
 				func() any { if (d == s) { return vids }; return alPut(vids, d, alMapGetOr(vids, s, s)) }(),
 				nid,
 				func() any { if (impl == nil) { return impl }; return xavImplKill(impl, xavBitm(d), nil) }(),
+				slots2,
 			)
 		} else if ((alLen(vids) == 0) && (impl == nil) && (!(op == 141))) {
-			return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, nil)
+			return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, nil, slots2)
 		} else {
 			wm := xavGprWriteSuperset(ins)
 			if (wm == 0) {
-				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, impl)
+				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, impl, slots2)
 			} else if (wm == 65535) {
-				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, map[any]any{}, 16, nil)
+				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, map[any]any{}, 16, nil, slots2)
 			} else {
 				v2, nid2 := func() any { if (alLen(vids) == 0) { return alValues(vids, nid) }; return xavVidKillMask(vids, wm, 0, nid) }()
 				k := func() any { if (impl == nil) { return impl }; return xavImplKill(impl, wm, nil) }()
@@ -2263,30 +2967,54 @@ func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIn
 					v2,
 					nid2,
 					func() any { if (w < 0) { return k }; return xavImplAdd(k, xavI1(ins), w, nil) }(),
+					slots2,
 				)
 			}
 		}
 	}
 }
 
-// Entry facts of the must pre-pass: the identity copy partition paired with no implications.
-func xavEqiIdentity() []any {
-	return alCons(xavEqIdentity(), nil)
+// Forward-simulate `(vids, slots)` over `[s, limit)` from block-entry `(eq0, slots0)` for closure-guard matching.
+func xavSlotEqSim(imap XaiInstVec, s int64, limit int64, eq0 any, slots0 XaiIntIntMap) (any, any) {
+	vids, _, slots := xavEqiSimLoop(imap, s, s, limit, xavEqToVids(eq0, 0, map[any]any{}), 16, nil, slots0)
+	return vids, slots
 }
 
-// Meet of pre-pass facts `(partition . implications)` at a CFG join.
+// Entry facts of the must pre-pass: the identity copy partition, no implications, and no rbp-slot equalities.
+func xavEqiIdentity() []any {
+	return []any{xavEqIdentity(), nil, map[any]any{}}
+}
+
+// Meet of pre-pass facts `(partition impl slots)` at a CFG join.
 func xavEqiMeet(a []any, b []any) []any {
 	if alEqual(a, b) {
 		return a
 	} else {
-		return alCons(xavEqMeet(alHead(a), alHead(b)), xavImplMeet(alTail(a), alTail(b), nil))
+		return []any{
+			xavEqMeet(nth(0, a), nth(0, b)),
+			xavImplMeet(nth(1, a), nth(1, b), nil),
+			xavSlotEqMeet(nth(2, a), nth(2, b)),
+		}
 	}
 }
 
 // Exit facts of block `[s, e)` entered with pre-pass facts `st`.
 func xavEqiTransfer(imap XaiInstVec, s int64, e int64, st []any) []any {
-	vids, impl := xavEqiSimLoop(imap, s, s, e, xavEqToVids(alHead(st), 0, map[any]any{}), 16, alTail(st))
-	return alCons(func() any { if (alLen(vids) == 0) { return xavEqIdentity() }; return xavEqCanon(vids, 0, map[any]any{}, nil) }(), impl)
+	vids, impl, slots := xavEqiSimLoop(
+	imap,
+	s,
+	s,
+	e,
+	xavEqToVids(nth(0, st), 0, map[any]any{}),
+	16,
+	nth(1, st),
+	nth(2, st),
+)
+	return []any{
+		func() any { if (alLen(vids) == 0) { return xavEqIdentity() }; return xavEqCanon(vids, 0, map[any]any{}, nil) }(),
+		impl,
+		slots,
+	}
 }
 
 // Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
@@ -2329,7 +3057,7 @@ func xavImplGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 			if (blk < 0) {
 				return -1, 0
 			} else {
-				_, impl := xavEqiSimLoop(imap, s, s, alWrap((i0 - 1)), map[any]any{}, 16, impl0)
+				_, impl, _ := xavEqiSimLoop(imap, s, s, alWrap((i0 - 1)), map[any]any{}, 16, impl0, map[any]any{})
 				w := xavImplGet(impl, f)
 				if (w < 0) {
 					return -1, 0
@@ -2606,8 +3334,10 @@ func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk
 // Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
 // guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
 // fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
-// r == imm on ZF=1; `(140 cc r) (141 r)` (setcc and its zero extension, no flag write between them and the jcc) leave
-// r = 0 exactly where cc is false: the fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
+// r == imm on ZF=1; `(31 r imm)` (`and r, imm`, always REX.W) leaves the written r == 0 on ZF=1, but that says nothing
+// about the value r held before, so its copies do not share the proof (`copies-p` nil); `(140 cc r) (141 r)` (setcc
+// and its zero extension, no flag write between them and the jcc) leave r = 0 exactly where cc is false: the
+// fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
 // local
 func xavZeroGuardShape(imap XaiInstVec, s int64, i0 int64) (int64, string, bool) {
 	cc0 := nth(1, alAt(imap, i0))
@@ -2622,6 +3352,12 @@ func xavZeroGuardShape(imap XaiInstVec, s int64, i0 int64) (int64, string, bool)
 		alTruthy(xavI32OkP(nth(2, ins1))) &&
 		((nth(2, ins1) & 7) == 0)) {
 		return nth(1, ins1), cc0, true
+	} else if ((op1 == 31) &&
+		numberp(nth(1, ins1)) &&
+		numberp(nth(2, ins1)) &&
+		(!(f64p(nth(2, ins1)))) &&
+		alTruthy(xavI32OkP(nth(2, ins1)))) {
+		return nth(1, ins1), cc0, nil
 	} else if ((op1 == 141) && numberp(nth(1, ins1)) && (alWrap((i0 - 2)) >= s)) {
 		ins2 := alAt(imap, alWrap((i0 - 2)))
 		r := nth(1, ins1)
@@ -2641,9 +3377,10 @@ func xavZeroGuardShape(imap XaiInstVec, s int64, i0 int64) (int64, string, bool)
 }
 
 // Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
-// `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, or a zero-extended setcc proving
-// `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge (`z-blk`), `r` (and, for the compare shapes,
-// every register proven equal to `r` via `eq0` and intra-block copies) holds a valid tagged fixnum, returning
+// `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, `(31 r imm)` leaving the written
+// `r == 0`, or a zero-extended setcc proving `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge
+// (`z-blk`), `r` (and, for the `test` / `cmp` shapes only, every register proven equal to `r` via `eq0` and intra-block
+// copies; an `and` rewrites `r`, so a copy of its old value proves nothing) holds a valid tagged fixnum, returning
 // `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
 func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, eq0 any) (any, any) {
 	i0 := alWrap((e - 1))
@@ -2681,6 +3418,85 @@ func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 				vids := xavVidSimLoop(imap, s, alWrap((i0 - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
 				v1 := alMapGetOr(vids, r, r)
 				return zBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
+			}
+		}
+	}
+}
+
+// Identify a 64-bit signed immediate comparison `(10 r imm) (5|6 cc tgt)` ending block `[s, e)` whose proven
+// comparison strictly excludes `nil` (7) on one outgoing edge, returning `(values nn-blk r)` (`-1 -1` if none).
+func xavNonnilGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) (int64, int64) {
+	i0 := alWrap((e - 1))
+	if ((i0 < alWrap((s + 1))) || (!((alHead(alAt(imap, i0)) == 5) || (alHead(alAt(imap, i0)) == 6)))) {
+		return -1, -1
+	} else {
+		ins0 := alAt(imap, i0)
+		ins1 := alAt(imap, alWrap((i0 - 1)))
+		cc := nth(1, ins0)
+		tgt := nth(2, ins0)
+		r := func() any {
+			if ((alHead(ins1) == 10) &&
+				numberp(nth(1, ins1)) &&
+				numberp(nth(2, ins1)) &&
+				(!(f64p(nth(2, ins1)))) &&
+				alTruthy(xavI32OkP(nth(2, ins1)))) {
+				return nth(1, ins1)
+			} else {
+				return -1
+			}
+		}()
+		if ((r < 0) || (r >= 16)) {
+			return -1, -1
+		} else {
+			imm := nth(2, ins1)
+			tk := xavLblKey(tgt)
+			tBlk := func() any { if (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk))) { return alGet(l2b, tk) }; return -1 }()
+			fBlk := func() any { if (alTruthy(xavTrapLabelP(tgt)) || (tBlk >= 0)) { return fallBlk }; return -1 }()
+			nnBlk := func() any {
+				if alEqual(cc, "e") {
+					if (imm == 7) {
+						return fBlk
+					} else {
+						return tBlk
+					}
+				} else if alEqual(cc, "ne") {
+					if (imm == 7) {
+						return tBlk
+					} else {
+						return fBlk
+					}
+				} else if alEqual(cc, "l") {
+					if (imm > 7) {
+						return fBlk
+					} else {
+						return tBlk
+					}
+				} else if alEqual(cc, "le") {
+					if (imm >= 7) {
+						return fBlk
+					} else {
+						return tBlk
+					}
+				} else if alEqual(cc, "g") {
+					if (imm >= 7) {
+						return tBlk
+					} else {
+						return fBlk
+					}
+				} else if alEqual(cc, "ge") {
+					if (imm > 7) {
+						return tBlk
+					} else {
+						return fBlk
+					}
+				} else {
+					return -1
+				}
+			}()
+			if (nnBlk < 0) {
+				return -1, -1
+			} else {
+				return nnBlk, r
 			}
 		}
 	}

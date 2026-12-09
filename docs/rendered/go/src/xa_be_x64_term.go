@@ -543,10 +543,28 @@ func xaBeX64EmitRet(args any, airFn any, ctx any, st any) any {
 	dataMap := alAt(ctx, 1)
 	valtbl := xaAirFnValtbl(airFn)
 	noTcP := xaBeX64FnNoTcP(airFn)
+	rawMvP := xaAirIntFnRawMvP(airFn)
+	win64P := alAnd(
+		(alLen(ctx) > 13),
+		func() any {
+			return alAnd((!(alAt(ctx, 13) == nil)), func() any { return xaTgtWin64AbiP(alAt(ctx, 13)) })
+		},
+	)
 	part := xaBeX64PartitionRetArgs(args, xaAirFnRets(airFn), valtbl, nil, nil)
 	gprItems := alHead(part)
 	fpItems := alTail(part)
-	_fpChk := func() any { if alTruthy(xaBeX64FpRetCountOkP(xaListLen(fpItems))) { return nil }; return func() any { panic(alCat("x64 ret FP overflow: max 8 FP/SIMD return regs, got ", alStr(xaListLen(fpItems)))) }() }()
+	nf := xaListLen(fpItems)
+	ng := xaListLen(gprItems)
+	_fpChk := func() any {
+		if (alTruthy(rawMvP) &&
+			((nf > xaBeX64RawMvFpLimit(win64P)) || (ng > 4) || (alWrap((ng + nf)) > 8))) {
+			panic(alCat("x64 raw-mv ret overflow: ng=", alCat(alStr(ng), alCat(" nf=", alStr(nf)))))
+		} else if (!alTruthy(xaBeX64FpRetCountOkP(nf))) {
+			panic(alCat("x64 ret FP overflow: max 8 FP/SIMD return regs, got ", alStr(nf)))
+		} else {
+			return nil
+		}
+	}()
 	tfp := []any{"xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"}
 	fpSp := func() any { if (fpItems == nil) { return alCons(nil, nil) }; return xaBeX64TypedRegPairs(fpItems, tfp, true, vmap, locMap, nil, nil) }()
 	fpMovs := func() any { if (alHead(fpSp) == nil) { return nil }; return xaAirRaResolveParcopy(alHead(fpSp), "r11") }()
@@ -559,10 +577,9 @@ func xaBeX64EmitRet(args any, airFn any, ctx any, st any) any {
 			return xaBeX64LoadImmTypedArgs(alTail(fpSp), locMap, vmap, fr, dataMap, __th_2)
 		}
 	}()
-	ng := xaListLen(gprItems)
 	if (ng == 0) {
 		st1 := xaBeX64Emit([]any{4, 0, 7}, stFp)
-		__th_1 := func() any { if alTruthy(noTcP) { return st1 }; return xaBeX64Emit([]any{150, 224, 0}, st1) }()
+		__th_1 := func() any { if (alTruthy(noTcP) || alTruthy(rawMvP)) { return st1 }; return xaBeX64Emit([]any{150, 224, 0}, st1) }()
 		__th_2 := xaBeX64EmitProfExit(fr, __th_1)
 		__th_3 := xaBeX64EmitEpilogue(fr, __th_2)
 		return xaBeX64Emit([]any{21}, __th_3)
@@ -571,12 +588,12 @@ func xaBeX64EmitRet(args any, airFn any, ctx any, st any) any {
 		a0 := alHead(it0)
 		box0 := alEqual(alStr(alTail(it0)), "val")
 		st1 := xaBeX64LoadOpGpr(a0, 0, locMap, vmap, fr, box0, dataMap, stFp)
-		__th_1 := func() any { if alTruthy(noTcP) { return st1 }; return xaBeX64Emit([]any{150, 224, 0}, st1) }()
+		__th_1 := func() any { if (alTruthy(noTcP) || alTruthy(rawMvP)) { return st1 }; return xaBeX64Emit([]any{150, 224, 0}, st1) }()
 		__th_2 := xaBeX64EmitProfExit(fr, __th_1)
 		__th_3 := xaBeX64EmitEpilogue(fr, __th_2)
 		return xaBeX64Emit([]any{21}, __th_3)
 	} else {
-		st1 := xaBeX64StoreMvExtraTyped(gprItems, 0, locMap, vmap, fr, dataMap, stFp)
+		st1 := func() any { if alTruthy(rawMvP) { return stFp }; return xaBeX64StoreMvExtraTyped(gprItems, 0, locMap, vmap, fr, dataMap, stFp) }()
 		mvPairs := xaBeX64TypedRegPairs(gprItems, []any{"rax", "rdx", "rcx", "r8"}, nil, vmap, locMap, nil, nil)
 		regPairs := alHead(mvPairs)
 		immItems := alTail(mvPairs)
@@ -585,14 +602,20 @@ func xaBeX64EmitRet(args any, airFn any, ctx any, st any) any {
 		st3 := xaBeX64LoadImmTypedArgs(immItems, locMap, vmap, fr, dataMap, st2)
 		framelessP := xaBeX64FrFramelessP(fr)
 		st4 := func() any {
-			__th_1 := st3
-			__th_2 := xaBeX64Emit([]any{4, 11, ng}, __th_1)
-			__th_3 := xaBeX64Emit([]any{71, 216, 11}, __th_2)
-			__th_4 := xaBeX64Emit(
-				func() any { if alTruthy(framelessP) { return []any{14, 11, 4, 8} }; return []any{14, 11, 5, 16} }(),
-				__th_3,
-			)
-			return xaBeX64Emit([]any{71, 224, 11}, __th_4)
+			if alTruthy(noTcP) {
+				return st3
+			} else if alTruthy(rawMvP) {
+				return xaBeX64Emit([]any{70, 11, 224}, st3)
+			} else {
+				__th_1 := st3
+				__th_2 := xaBeX64Emit([]any{4, 11, ng}, __th_1)
+				__th_3 := xaBeX64Emit([]any{71, 216, 11}, __th_2)
+				__th_4 := xaBeX64Emit(
+					func() any { if alTruthy(framelessP) { return []any{14, 11, 4, 8} }; return []any{14, 11, 5, 16} }(),
+					__th_3,
+				)
+				return xaBeX64Emit([]any{71, 224, 11}, __th_4)
+			}
 		}()
 		__th_1 := st4
 		__th_2 := xaBeX64EmitProfExit(fr, __th_1)
@@ -2434,11 +2457,30 @@ func xaBeX64LowerTerm(bid any, term any, nextBid any, airFn any, ctx any, st any
 			cname := xaAirVCalleeName(args)
 			flbl := xaBeX64FnLbl(cname, fnLblMap)
 			tg := xaBeX64RetguardCode(xaAirTermAttrs(term))
+			td := func() any { if (alLen(ctx) > 13) { return alVecRef(ctx, 13) }; return nil }()
+			st0 := func() any {
+				if (!(xaAirIntAbiAttr(term) == nil)) {
+					return xaBeX64EmitAbiArgsSetup(
+						term,
+						alTail(args),
+						nil,
+						valtbl,
+						locMap,
+						vmap,
+						fr,
+						dataMap,
+						td,
+						true,
+						st,
+					)
+				} else {
+					return xaBeX64EmitFixedArgsSetup(alTail(args), nil, valtbl, locMap, vmap, fr, dataMap, st)
+				}
+			}()
 			st1 := func() any {
-				__th_1 := st
-				__th_2 := xaBeX64EmitFixedArgsSetup(alTail(args), nil, valtbl, locMap, vmap, fr, dataMap, __th_1)
-				__th_3 := xaBeX64EmitProfExit(fr, __th_2)
-				return xaBeX64EmitEpilogue(fr, __th_3)
+				__th_1 := st0
+				__th_2 := xaBeX64EmitProfExit(fr, __th_1)
+				return xaBeX64EmitEpilogue(fr, __th_2)
 			}()
 			if (tg == nil) {
 				return xaBeX64Emit([]any{7, flbl}, st1)
@@ -3332,42 +3374,7 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 						return xaBeX64LowerBlkInsts(insts, alWrap((i + alHead(sam))), n, bstart, airFn, ctx, alTail(sam))
 					} else {
 						ipos := alWrap((bstart + alWrap((2 * alWrap((i + 1))))))
-						st1 := func() any {
-							if ((c0 == 108) && (c2 == 102) && (alEqual(opstr, "l.fma") || alEqual(opstr, "l.fmsub"))) {
-								args := xaAirInstArgs(ins)
-								d0 := alHead(xaAirInstDsts(ins))
-								d0Xloc := xaBeX64VregLoc(xaAirVDstName(d0), alAt(ctx, 2), alAt(ctx, 3), alAt(ctx, 4))
-								if alEqual(opstr, "l.fmsub") {
-									return xaBeX64EmitFmsub(
-										d0Xloc,
-										xaAirVDstType(d0),
-										nth(0, args),
-										nth(1, args),
-										nth(2, args),
-										alAt(ctx, 2),
-										alAt(ctx, 3),
-										alAt(ctx, 4),
-										alAt(ctx, 1),
-										st,
-									)
-								} else {
-									return xaBeX64EmitFma(
-										d0Xloc,
-										xaAirVDstType(d0),
-										nth(0, args),
-										nth(1, args),
-										nth(2, args),
-										alAt(ctx, 2),
-										alAt(ctx, 3),
-										alAt(ctx, 4),
-										alAt(ctx, 1),
-										st,
-									)
-								}
-							} else {
-								return xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0, c2)
-							}
-						}()
+						st1 := func() any { if ((c0 == 108) && (c2 == 102) && (alEqual(opstr, "l.fma") || alEqual(opstr, "l.fmsub"))) { return xaBeX64LowerFmaOp(ins, opstr, ctx, st) }; return xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0, c2) }()
 						return xaBeX64LowerBlkInsts(insts, alWrap((i + 1)), n, bstart, airFn, ctx, st1)
 					}
 				}
@@ -3435,7 +3442,7 @@ func xaBeX64TryVloadWiden(ins0 any, ins1 any, ctx any, st any) any {
 			fr := alAt(ctx, 4)
 			opc := func() any { if alEqual(nth(0, xaBeX64VecInfo(xaAirVDstType(alHead(d1s)))), "f64") { return 134 }; return 171 }()
 			dx := xaBeX64OpXmmId(xaBeX64VregLoc(xaAirVDstName(alHead(d1s)), locMap, vmap, fr))
-			ad := func() any { if (dx < 0) { return nil }; return xaBeX64VAddr(nth(0, rem0), nth(1, rem0), locMap, vmap, fr, st) }()
+			ad := func() any { if (dx < 0) { return nil }; return xaBeX64VAddr(nth(0, rem0), nth(1, rem0), alTail(alTail(rem0)), locMap, vmap, fr, st) }()
 			if (ad == nil) {
 				return nil
 			} else {
@@ -4008,8 +4015,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 209) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-			return alCons(alCat("opcode out of range 0..209 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 242) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+			return alCons(alCat("opcode out of range 0..242 at #", alStr(idx)), errs)
 		} else if (op == 191) {
 			if ((alTail(ins) == nil) ||
 				((alTail(alTail(ins)) == nil) &&
@@ -4106,7 +4113,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 			(op == 66) ||
 			(op == 67) ||
 			(op == 138) ||
-			(op == 207)) {
+			(op == 207) ||
+			(op == 238)) {
 			if alTruthy(xaBeX64ChkRegP(nth(1, ins))) {
 				return errs
 			} else {
@@ -4200,6 +4208,9 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		(op == 158) ||
 		(op == 159) ||
 		(op == 160) ||
+		(op == 240) ||
+		(op == 241) ||
+		(op == 242) ||
 		(op == 164) ||
 		(op == 165) ||
 		(op == 166) ||
@@ -4218,13 +4229,58 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		(op == 195) ||
 		((op >= 198) && (op <= 206)) ||
 		(op == 208) ||
-		(op == 209)) {
+		(op == 209) ||
+		(op == 214)) {
 		if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) && alTruthy(xaBeX64ChkRegP(nth(2, ins)))) {
 			return errs
 		} else {
 			return alCons(alCat("invalid reg operand at #", alStr(idx)), errs)
 		}
-	} else if ((op == 155) || (op == 157)) {
+	} else if ((op == 235) || (op == 236)) {
+		if (alTruthy(xaProperListP(ins)) && (xaListLen(ins) == 2) && alTruthy(xaBeX64ChkRegP(nth(1, ins)))) {
+			return errs
+		} else {
+			return alCons(alCat("invalid rdrand/rdseed operand at #", alStr(idx)), errs)
+		}
+	} else if (((op >= 227) && (op <= 234)) || (op == 237)) {
+		if (alTruthy(xaProperListP(ins)) && (xaListLen(ins) == 1)) {
+			return errs
+		} else {
+			return alCons(alCat("unexpected operand on 0-arg ISA op at #", alStr(idx)), errs)
+		}
+	} else if ((op >= 215) && (op <= 226)) {
+		if (alTruthy(xaProperListP(ins)) &&
+			(xaListLen(ins) == func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 215, 216, 221, 223, 226:
+					return 4
+				default:
+					return 3
+				}
+			}()) &&
+			(!(f64p(nth(1, ins)))) &&
+			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
+			((op == 220) || ((!(f64p(nth(2, ins)))) && alTruthy(xaBeX64ChkRegP(nth(2, ins))))) &&
+			alTruthy(func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 215, 216:
+					return alAnd((!(f64p(nth(3, ins)))), func() any { return xaBeX64ChkRegP(nth(3, ins)) })
+				case 220, 221, 223:
+					imm := nth(func() any { if (op == 220) { return 2 }; return 3 }(), ins)
+					return (numberp(imm) && (!f64p(imm)) && (imm >= 0) && (imm <= 255))
+				case 226:
+					return alEqual(nth(3, ins), 0)
+				default:
+					return true
+				}
+			}())) {
+			return errs
+		} else {
+			return alCons(alCat("invalid FMA/dot/FP16 operand at #", alStr(idx)), errs)
+		}
+	} else if ((op == 155) || (op == 157) || (op == 239)) {
 		if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
 			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
 			numberp(nth(3, ins)) &&
@@ -4372,6 +4428,27 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		} else {
 			return errs
 		}
+	} else if ((op == 210) || (op == 211)) {
+		if (!((xaListLen(ins) == 7) &&
+			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
+			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
+			alTruthy(xaBeX64ChkRegP(nth(3, ins))) &&
+			numberp(nth(4, ins)) &&
+			alTruthy(xaBeX64I32Fits(nth(4, ins))) &&
+			numberp(nth(5, ins)) &&
+			(!(f64p(nth(5, ins)))) &&
+			(nth(5, ins) >= 0) &&
+			(nth(5, ins) <= 3) &&
+			numberp(nth(6, ins)) &&
+			(!(f64p(nth(6, ins)))) &&
+			(nth(6, ins) >= 0) &&
+			(nth(6, ins) <= 3))) {
+			return alCons(alCat("invalid SIB vector move operand at #", alStr(idx)), errs)
+		} else if (nth(func() any { if (op == 211) { return 2 }; return 3 }(), ins) == 4) {
+			return alCons(alCat("illegal rsp SIB index at #", alStr(idx)), errs)
+		} else {
+			return errs
+		}
 	} else if (op == 190) {
 		if (!((xaListLen(ins) == 6) &&
 			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
@@ -4401,7 +4478,9 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		(op == 172) ||
 		(op == 174) ||
 		(op == 175) ||
-		(op == 176)) {
+		(op == 176) ||
+		(op == 212) ||
+		(op == 213)) {
 		if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
 			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
 			alTruthy(xaBeX64ChkRegP(nth(3, ins)))) {
@@ -4444,10 +4523,10 @@ func xaBeX64ChkNegRbpP(ins any) any {
 			return (alEqual(nth(1, ins), 5) && numberp(nth(2, ins)) && (nth(2, ins) < 0))
 		case 148:
 			return (alEqual(nth(2, ins), 5) && numberp(nth(5, ins)) && (nth(5, ins) < 0))
-		case 40, 42, 44, 187, 196, 197, 120:
+		case 40, 42, 44, 187, 196, 197, 210, 120:
 			t4 := alTail(alTail(alTail(alTail(ins))))
 			return (alEqual(nth(2, ins), 5) && pairp(t4) && numberp(alHead(t4)) && (alHead(t4) < 0))
-		case 41, 43, 45, 188, 190:
+		case 41, 43, 45, 188, 190, 211:
 			t4 := alTail(alTail(alTail(alTail(ins))))
 			return (alEqual(nth(1, ins), 5) && pairp(t4) && numberp(alHead(t4)) && (alHead(t4) < 0))
 		default:

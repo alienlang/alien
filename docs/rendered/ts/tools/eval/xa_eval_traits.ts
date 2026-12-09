@@ -182,7 +182,7 @@ export function xaeTraitTagTyname(tg: unknown, smap: unknown): string {
 /**
  * Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
  * instance (a BigInt names int). t and nil dispatch as bool (never as sym), matching the typechecker's view of
- * boolean literals.
+ * boolean literals. A persistent vector names pvec, never vec, since the compiler types it `(pvec T)`.
  */
 export function xaeTraitValTyname(v: unknown, smap: unknown): string {
   if ((v === null)) {
@@ -208,6 +208,8 @@ export function xaeTraitValTyname(v: unknown, smap: unknown): string {
     } else {
       return xaeTypeName(v);
     }
+  } else if ((al_truthy(xaePlainVecP(v)) && al_truthy(pvecp(v)))) {
+    return "pvec";
   } else if (al_truthy(xaePlainVecP(v))) {
     if ((al_len(v) >= 1n)) {
       return xaeTraitTagTyname(al_at(v, 0n), smap);
@@ -224,7 +226,8 @@ export function xaeTraitValTyname(v: unknown, smap: unknown): string {
  * specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
  * starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
  * nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
- * xae-trait-cand-ok-p) before it is a pair.
+ * xae-trait-cand-ok-p) before it is a pair. A persistent vector is only a pvec: as in compiled code, an impl over
+ * `(vec a)` never answers it.
  */
 export function xaeTraitValCands(v: unknown, smap: unknown): unknown {
   if ((v === null)) {
@@ -556,8 +559,10 @@ export function xaeTraitParChk(tr: string, key: string, v: unknown, smap: unknow
     const trss = al_at(par, 2n);
     if (al_equal(kind, "list")) {
       xaeTraitDescChk(v, cons(sym("list"), 0n), names, trss, tr, key, smap);
-    } else if (al_equal(kind, "vec")) {
+    } else if ((al_equal(kind, "vec") || al_equal(kind, "pvec"))) {
       xaeTraitDescChk(v, cons(sym("vec"), 0n), names, trss, tr, key, smap);
+    } else if (al_equal(kind, "?")) {
+      xaeTraitDescChk(v, cons(sym("opt"), 0n), names, trss, tr, key, smap);
     } else if (al_equal(kind, "pair")) {
       xaeTraitDescChk(v, cons(sym("pair"), cons(0n, 1n)), names, trss, tr, key, smap);
     } else {
@@ -2174,7 +2179,7 @@ export function xaeImplFillDefaults(ms: unknown, tname: string, ty: string, tysy
     if ((tbl.has(stringToSymbol(mnm)) || (al_len(rec) < 8n) || (!(vecp(al_at(rec, 7n)))))) {
       return xaeImplFillDefaults(tail(ms), tname, ty, tysym, tp, btp, genv, tbl);
     } else {
-      const clo = xaeImplBuildMethod(xaeTraitDefaultForm(rec, tp, tysym), rec, tname, ty, tysym, tp, mapPut(btp, tp, true), genv);
+      const clo = xaeImplBuildMethod(xaeT21nDefaultForm(rec, tp, tysym, tname, ty, xaeGenvStructs(genv)), rec, tname, ty, tysym, tp, mapPut(btp, tp, true), genv);
       return xaeImplFillDefaults(tail(ms), tname, ty, tysym, tp, btp, xaeEnvDefineGlobal(
         stringToSymbol(xaeXatImplName(tname, ty, mnm)),
         clo,
@@ -2624,11 +2629,15 @@ export function xaeImplPlainHdrP(h: unknown, smap: unknown): boolean {
 }
 
 /**
- * Kind and type-argument count of a parameterized impl's type constructor: list, vec and pair are built in, any
- * other name must be a declared generic struct or data type; (values "" 0) when it is none of them.
+ * Kind and type-argument count of a parameterized impl's type constructor: list, vec, pvec, the option `?` and pair
+ * are built in (the compiler's `xa-tr-ctor-arity`), any other name must be a declared generic struct or data type;
+ * (values "" 0) when it is none of them.
  */
 export function xaeImplParCtor(ctor: string, smap: unknown): unknown {
-  if ((al_equal(ctor, "list") || al_equal(ctor, "vec"))) {
+  if ((al_equal(ctor, "list") ||
+    al_equal(ctor, "vec") ||
+    al_equal(ctor, "pvec") ||
+    al_equal(ctor, "?"))) {
     return [ctor, 1n];
   } else if (al_equal(ctor, "pair")) {
     return [ctor, 2n];

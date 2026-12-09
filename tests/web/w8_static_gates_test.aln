@@ -1,0 +1,132 @@
+;;; tests/web/w8_static_gates_test.aln -- Wave 8 architectural source gates (docs/ALIEN-WEB-WAVE8-DESIGN.md §2.1, §3.2, §3.3)
+;;; Source-only scans with the builtin reader (no compiler run): web.compress never names brotli, zstd or
+;;; compress_req; the AlienLive and passkey browser assets fit their byte caps and contain none of the forbidden
+;;; sinks (alien_live.js keeps exactly its one inert-template innerHTML site); every lib/web and lib/mvc source is
+;;; within 2,000 lines with zero (static ...) forms, no reference to the retired experimental library directory and
+;;; no exp.* import; no Wave 8 module calls (monitor ...), and only the pre-Wave-8 allowlist below may; zero U+2014
+;;; in the Wave 8 library sources, assets, capstone tests and the design document.
+;;; Run with:
+;;;   build/alien --caps fs-ro --strict-types -O2 --lib-dir lib --file tests/web/w8_static_gates_test.aln --run main
+;;; main returns 42 when every gate holds (each failing gate raises "FAIL: <label>").
+
+;; Fail loudly with a descriptive message if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; True iff needle occurs in s.
+(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; Occurrences of needle in s from i.
+(def- count-of ((s str) (needle str) (i i64) (n i64)) -> i64
+  (let ((j (string-find s needle i))) (if (fx< j 0) n (count-of s needle (fx+ j 1) (fx+ n 1)))))
+
+;; Physical lines of s (wc -l semantics: newline bytes).
+(def- line-count ((s str)) -> i64 (count-of s "\n" 0 0))
+
+;; The U+2014 byte sequence.
+(def- em-dash () -> str (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 148)))
+
+;; The .aln sources of directory dir, as paths.
+(def- aln-files ((dir str)) -> (list str) !fs-ro
+  (let ((xs (sys-readdir dir))) (if (pairp xs) (aln-filter dir xs nil) (error (cat "FAIL: cannot list " dir)))))
+
+;; Paths of the names of xs ending in .aln.
+(def- aln-filter ((dir str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((n (str (car xs))))
+      (aln-filter dir (cdr xs) (if (and (fx> (len n) 4) (equal (sub n (fx- (len n) 4) (len n)) ".aln")) (cons (cat dir "/" n) acc) acc)))))
+
+;; Count of the lists inside x whose head is the symbol named h (strings and comments never count).
+(def- head-count ((x (or (pair sym sym) sym str int f64 bool (vec sym))) (h str) (acc i64)) -> i64
+  (cond ((not (pairp x)) acc)
+        ((and (symbolp (car x)) (equal (str (car x)) h)) (head-count (cdr x) h (fx+ (head-count (car x) h acc) 1)))
+        (t (head-count (cdr x) h (head-count (car x) h acc)))))
+
+;; Count of the (import m ...) forms inside x whose module m is exp or under exp.
+(def- exp-imports ((x (or (pair sym sym) sym str int f64 bool (vec sym))) (acc i64)) -> i64
+  (cond ((not (pairp x)) acc)
+        ((and (symbolp (car x)) (equal (str (car x)) "import") (exp-target-p (cdr x))) (exp-imports (cdr x) (fx+ acc 1)))
+        (t (exp-imports (cdr x) (exp-imports (car x) acc)))))
+
+;; True iff the import tail y names the module exp or one under exp.
+(def- exp-target-p ((y (or (pair sym sym) sym str int f64 bool (vec sym)))) -> bool
+  (and (pairp y) (symbolp (car y)) (let ((m (str (car y)))) (or (equal m "exp") (string-eq-at m 0 "exp.")))))
+
+;; Pre-Wave-8 modules that own their bounded monitors (the broker's per-subscriber and the SSE expiry monitors among them).
+(def- monitor-allowlist () -> (list str)
+  (list "lib/web/cache.aln" "lib/web/cache_attach.aln" "lib/web/data.aln" "lib/web/dev_host.aln" "lib/web/dev_reload.aln"
+        "lib/web/h3_server.aln" "lib/web/live_acr.aln" "lib/web/proxy.aln" "lib/web/ratelimit.aln" "lib/web/rpc_net.aln"
+        "lib/web/server.aln" "lib/web/tls_split.aln" "lib/web/webhook.aln" "lib/mvc/app.aln" "lib/mvc/job.aln" "lib/mvc/model.aln"
+        "lib/mvc/ratelimit.aln" "lib/mvc/storage_active.aln" "lib/mvc/stream.aln" "lib/mvc/telemetry.aln"))
+
+;; The Wave 8 library modules (§3.1).
+(def- wave8-modules () -> (list str)
+  (list "lib/mvc/live_core.aln" "lib/mvc/live_diff.aln" "lib/mvc/live.aln" "lib/mvc/live_registry.aln" "lib/mvc/stream_live.aln"
+        "lib/mvc/auth_cbor.aln" "lib/mvc/auth_core.aln" "lib/mvc/auth_mfa_core.aln" "lib/mvc/auth_flows.aln" "lib/mvc/auth_oidc.aln"
+        "lib/mvc/auth_session.aln" "lib/mvc/admin_core.aln" "lib/mvc/admin.aln" "lib/web/client_core.aln" "lib/web/client.aln"
+        "lib/web/compress_stream.aln" "lib/web/compress_stream_io.aln" "lib/brotli.aln" "lib/brotli_huff.aln" "lib/brotli_dict.aln"
+        "lib/brotli_xform.aln" "lib/inflate_stream.aln"))
+
+;; Every lib/web and lib/mvc source: size cap, no static forms, no retired directory, no exp imports, monitor allowlist.
+(def- check-sources ((ps (list str)) (n i64)) -> i64 !fs-ro
+  (if (null ps) n
+    (let* ((p (car ps)) (src (read-file p)) (forms (parse-lisp src)))
+      (chk (cat p " is within 2,000 lines (" (str (line-count src)) ")") (fx<= (line-count src) 2000))
+      (chk (cat p " has zero (static ...) forms") (fx= (head-count forms "static" 0) 0))
+      (chk (cat p " never names the retired experimental library directory") (not (has-p src (cat "lib/" "exp/"))))
+      (chk (cat p " has zero exp.* imports") (fx= (exp-imports forms 0) 0))
+      (chk (cat p " calls monitor only from the pre-Wave-8 allowlist")
+        (or (fx= (head-count forms "monitor" 0) 0) (not (null (member p (monitor-allowlist))))))
+      (check-sources (cdr ps) (fx+ n 1)))))
+
+;; No Wave 8 module calls (monitor ...) (§2.1 item 4).
+(def- check-wave8 ((ps (list str))) -> bool !fs-ro
+  (or (null ps)
+      (and (chk (cat (car ps) " calls no monitor") (fx= (head-count (parse-lisp (read-file (car ps))) "monitor" 0) 0))
+           (check-wave8 (cdr ps)))))
+
+;; Sinks no browser asset may contain (§3.3 item 5).
+(def- js-forbidden () -> (list str)
+  (list "eval" "Function(" "document.write" "outerHTML" "insertAdjacentHTML" "DOMParser" "setTimeout(\"" "setInterval(\""
+        "javascript:" "srcdoc" "createContextualFragment"))
+
+;; The first forbidden sink of s, or nil.
+(def- js-bad ((s str) (xs (list str))) -> (? str)
+  (cond ((null xs) nil) ((has-p s (car xs)) (car xs)) (t (js-bad s (cdr xs)))))
+
+;; One browser asset: byte cap, no forbidden sink and the expected count of innerHTML occurrences.
+(def- check-asset ((p str) (cap i64) (inner i64)) -> bool !fs-ro
+  (let* ((js (read-file p)) (bad (js-bad js (js-forbidden))))
+    (and (chk (cat p " is within " (str cap) " bytes (" (str (len js)) ")") (fx<= (len js) cap))
+         (chk (cat p " has no forbidden sink: " (or bad "")) (null bad))
+         (chk (cat p " has exactly " (str inner) " innerHTML") (fx= (count-of js "innerHTML" 0 0) inner)))))
+
+;; alien_live.js's one innerHTML assigns to a template of an inert createHTMLDocument('') document (§4.7).
+(def- check-inert-site () -> bool !fs-ro
+  (chk "alien_live.js innerHTML is the inert template site"
+    (has-p (read-file "lib/web/alien_live.js") "createHTMLDocument('').createElement('template');t.innerHTML=")))
+
+;; web.compress (response compression) never names brotli, zstd or web.compress_req (§3.2).
+(def- check-compress () -> bool !fs-ro
+  (let ((src (bytes-ascii-downcase (read-file "lib/web/compress.aln"))))
+    (and (chk "lib/web/compress.aln never names brotli" (not (has-p src "brotli")))
+         (chk "lib/web/compress.aln never names zstd" (not (has-p src "zstd")))
+         (chk "lib/web/compress.aln never names compress_req" (not (has-p src "compress_req"))))))
+
+;; Zero U+2014 in every path of ps.
+(def- check-dashes ((ps (list str))) -> bool !fs-ro
+  (or (null ps) (and (chk (cat (car ps) " has zero U+2014") (not (has-p (read-file (car ps)) (em-dash)))) (check-dashes (cdr ps)))))
+
+;; Every gate; 42 on success.
+(def main () -> i64 !fs-ro
+  (let* ((srcs (append (aln-files "lib/web") (aln-files "lib/mvc"))) (n (check-sources srcs 0)))
+    (chk (cat "scanned every lib/web and lib/mvc source (" (str n) ")") (and (fx= n (len srcs)) (fx>= n 100)))
+    (check-wave8 (wave8-modules))
+    (check-compress)
+    (check-asset "lib/web/alien_live.js" 4096 1)
+    (check-asset "lib/web/alien_live_ev.js" 2048 0)
+    (check-asset "lib/web/alien_passkey.js" 2048 0)
+    (check-inert-site)
+    (check-dashes (append (wave8-modules)
+                    (list "lib/web/alien_live.js" "lib/web/alien_live_ev.js" "lib/web/alien_passkey.js" "docs/ALIEN-WEB-WAVE8-DESIGN.md"
+                          "tests/web/fuzz_w8_hostile_test.aln" "tests/web/w8_static_gates_test.aln" "tests/mvc/mvc_w8_integrated_test.aln")))
+    42))

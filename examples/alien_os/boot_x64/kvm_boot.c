@@ -25,12 +25,19 @@
  *             {--bench|--bench-warm} [--baseline PATH] --json PATH |
  *             --bench-user --json PATH (under taskset -c 12-15, disk read-only)]
  *            [--blk-slot N] [--blk-legacy-used] [--blk-stall] [--no-start-info]
- *   Exit 77 when opening /dev/kvm fails with ENOENT, ENODEV, EACCES or EPERM,
- *   or when a benchmark's CPU affinity requirement is not met. API and ioctl
- *   failures exit 1. The last four options are interactive or script-only quirks:
- *   move the block device to slot N, omit the status byte from used.len, never
- *   complete requests (and require a guest reset before shutdown), or enter
- *   with EBX=0.
+ *            [--nosmap] [--noumip] [--timeout SEC] [--kvm-dev PATH]
+ *   Exit 2 with Usage: on any malformed, repeated or conflicting option. Exit 77
+ *   when opening the KVM device (default /dev/kvm) fails with ENOENT, ENODEV,
+ *   EACCES or EPERM, when it is not a KVM device (ENOTTY/EINVAL from
+ *   KVM_GET_API_VERSION), or when a benchmark's CPU affinity requirement is not
+ *   met. The kernel ELF, script and disk are opened (O_NONBLOCK, regular files
+ *   only) and validated before the KVM device, so a rejected input exits 1, never
+ *   77. Other API and ioctl failures exit 1. The quirk options are interactive or
+ *   script-only: move the block device to slot N, omit the status byte from
+ *   used.len, never complete requests (and require a guest reset before shutdown),
+ *   enter with EBX=0, or mask CPUID.7.0 SMAP / UMIP from the vCPU (live checks of
+ *   the guest's own CPUID gate). --timeout bounds a --script run (default 120 s):
+ *   a guest that has not shut down by then is stopped and the VMM exits 1.
  */
 #define _GNU_SOURCE
 #include "boot_bench_protocol.h"
@@ -107,11 +114,27 @@ typedef struct {
     int legacy_used_len;
     int blk_stall;
     int no_start_info;
+    int mask_smap; /* clear CPUID.(EAX=7,ECX=0):EBX.SMAP[20] in the vCPU CPUID */
+    int mask_umip; /* clear CPUID.(EAX=7,ECX=0):ECX.UMIP[2] in the vCPU CPUID */
 } VmQuirks;
 
-static volatile sig_atomic_t g_stop_signal = 0;
+#define SCRIPT_TIMEOUT_DEFAULT 120
+#define SCRIPT_TIMEOUT_MAX 3600
 
-static void on_stop_signal(int sig) { g_stop_signal = sig; }
+static volatile sig_atomic_t g_stop_signal = 0;
+static const char *g_kvm_dev = "/dev/kvm"; /* --kvm-dev: lets tests prove validation precedes KVM */
+/* kvm_run of the live vCPU (single-threaded VMM). A stop signal (the --script SIGALRM watchdog, or SIGINT/SIGTERM
+ * interactively) that lands after vm_run_until's g_stop_signal check but before the KVM_RUN syscall is consumed by
+ * this handler first, so KVM_RUN would otherwise enter the guest with no signal pending and a guest that never
+ * exits again (the watchdog's spinning fixture) would run unbounded. immediate_exit makes that KVM_RUN return
+ * EINTR at once, as kvm_smp_net's vm_finish does for its vCPUs. */
+static struct kvm_run *g_stop_run = NULL;
+
+static void on_stop_signal(int sig) {
+    g_stop_signal = sig;
+    struct kvm_run *run = __atomic_load_n(&g_stop_run, __ATOMIC_ACQUIRE);
+    if (run != NULL) __atomic_store_n(&run->immediate_exit, 1, __ATOMIC_RELEASE);
+}
 
 static uint64_t monotonic_ns(void) {
     struct timespec ts;
@@ -124,7 +147,7 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     while (done < len) {
         ssize_t n = write(fd, buf + done, len - done);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR && g_stop_signal == 0) continue;
             return -1;
         }
         if (n == 0) return -1;
@@ -310,6 +333,7 @@ static Com1Result com1_poll_stdin(Com1 *u, int timeout_ms) {
         if (space == 0) return COM1_RES_OK;
         ssize_t n;
         do {
+            if (g_stop_signal != 0) return COM1_RES_SIGNAL;
             n = read(STDIN_FILENO, u->rx_buf + u->rx_tail, space);
         } while (n < 0 && errno == EINTR);
         if (n > 0) {
@@ -556,35 +580,87 @@ static uint64_t vm_write_start_info(Vm *vm, const char *cmdline) {
     return pvh_write_start_info(vm->ram, GUEST_RAM_SIZE, cmdline);
 }
 
-/* Only a missing or denied /dev/kvm is a skip; any later API or ioctl failure is a real error. */
+/* Only a missing, denied or non-KVM device is a skip; any later API or ioctl failure is a real error. */
 static int kvm_err_is_unavailable(int err) {
-    return err == ENOENT || err == ENODEV || err == EACCES || err == EPERM;
+    return err == ENOENT || err == ENODEV || err == EACCES || err == EPERM ||
+           err == EISDIR || err == ENXIO || err == ENOTDIR;
 }
 
-/* Opens /dev/kvm, returning the fd, or -EXIT_NO_KVM / -1 after printing the diagnostic. */
+/* Opens the KVM device, returning the fd, or -EXIT_NO_KVM / -1 after printing the diagnostic. */
 static int kvm_open_checked(void) {
-    int fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    int fd = open(g_kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (fd < 0) {
         int err = errno;
         if (kvm_err_is_unavailable(err)) {
-            fprintf(stderr, "[SKIP] kvm_boot: /dev/kvm unavailable: %s\n", strerror(err));
+            fprintf(stderr, "[SKIP] kvm_boot: %s unavailable: %s\n", g_kvm_dev, strerror(err));
             return -EXIT_NO_KVM;
         }
-        fprintf(stderr, "kvm_boot: open /dev/kvm: %s\n", strerror(err));
+        fprintf(stderr, "kvm_boot: open %s: %s\n", g_kvm_dev, strerror(err));
         return -1;
+    }
+    struct stat kst;
+    if (fstat(fd, &kst) != 0 || !S_ISCHR(kst.st_mode)) {
+        fprintf(stderr, "[SKIP] kvm_boot: %s is not a character device\n", g_kvm_dev);
+        close(fd);
+        return -EXIT_NO_KVM;
     }
     int api = ioctl(fd, KVM_GET_API_VERSION, 0);
     if (api != 12) {
-        if (api < 0) fprintf(stderr, "kvm_boot: KVM_GET_API_VERSION: %s\n", strerror(errno));
-        else fprintf(stderr, "kvm_boot: unsupported KVM API version %d (need 12)\n", api);
+        int err = errno;
         close(fd);
+        if (api < 0 && (err == ENOTTY || err == EINVAL)) {
+            fprintf(stderr, "[SKIP] kvm_boot: %s is not a KVM device: %s\n", g_kvm_dev, strerror(err));
+            return -EXIT_NO_KVM;
+        }
+        if (api < 0) fprintf(stderr, "kvm_boot: KVM_GET_API_VERSION: %s\n", strerror(err));
+        else fprintf(stderr, "kvm_boot: unsupported KVM API version %d (need 12)\n", api);
         return -1;
     }
     return fd;
 }
 
+static void vm_set_signal_mask(int vcpu_fd) {
+    sigset_t kicks, cur;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0) {
+        fprintf(stderr, "kvm_boot: sigprocmask query: %s\n", strerror(errno));
+        exit(1);
+    }
+    sigdelset(&cur, SIGUSR1);
+    _Static_assert(sizeof(sigset_t) >= 8, "sigset_t >= 8 bytes");
+    union {
+        struct kvm_signal_mask sm;
+        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
+    } smbuf;
+    memset(&smbuf, 0, sizeof smbuf);
+    smbuf.sm.len = 8;
+    memcpy(smbuf.sm.sigset, &cur, 8);
+    if (ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) {
+        fprintf(stderr, "kvm_boot: KVM_SET_SIGNAL_MASK failed (%s); falling back to SIG_UNBLOCK\n",
+                strerror(errno));
+        if (sigprocmask(SIG_UNBLOCK, &kicks, NULL) != 0) {
+            fprintf(stderr, "kvm_boot: sigprocmask SIG_UNBLOCK: %s\n", strerror(errno));
+            exit(1);
+        }
+    }
+}
+
 static void vm_destroy(Vm *vm) {
+    sigset_t stop_set, prev_set;
+    sigemptyset(&stop_set);
+    sigaddset(&stop_set, SIGALRM);
+    sigaddset(&stop_set, SIGINT);
+    sigaddset(&stop_set, SIGTERM);
+    sigaddset(&stop_set, SIGUSR1);
+    int blocked = 0;
+    if (__atomic_load_n(&g_stop_run, __ATOMIC_ACQUIRE) == vm->run) {
+        alarm(0);
+        if (sigprocmask(SIG_BLOCK, &stop_set, &prev_set) == 0) blocked = 1;
+        __atomic_store_n(&g_stop_run, NULL, __ATOMIC_RELEASE); /* before munmap: stop handler cannot run or touch it */
+    }
     if (vm->run != NULL && vm->run != MAP_FAILED) munmap(vm->run, vm->vcpu_mmap_size);
+    if (blocked) (void)sigprocmask(SIG_SETMASK, &prev_set, NULL);
     if (vm->vcpu_fd >= 0) close(vm->vcpu_fd);
     if (vm->ram != NULL && vm->ram != MAP_FAILED) munmap(vm->ram, (size_t)GUEST_RAM_SIZE);
     if (vm->vm_fd >= 0) close(vm->vm_fd);
@@ -595,7 +671,7 @@ static void vm_destroy(Vm *vm) {
     vm->run = NULL;
 }
 
-static int vm_set_cpuid(int kvm_fd, int vcpu_fd, int warm) {
+static int vm_set_cpuid(int kvm_fd, int vcpu_fd, int warm, const VmQuirks *quirks) {
     uint32_t nent = 256u;
     for (int attempt = 0; attempt < 4; ++attempt) {
         size_t sz = sizeof(struct kvm_cpuid2) + (size_t)nent * sizeof(struct kvm_cpuid_entry2);
@@ -615,6 +691,12 @@ static int vm_set_cpuid(int kvm_fd, int vcpu_fd, int warm) {
                     cpuid->entries[keep++] = e;
                 }
                 cpuid->nent = keep;
+            }
+            for (uint32_t i = 0; i < cpuid->nent; ++i) {
+                struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
+                if (e->function != 7u || e->index != 0u) continue;
+                if (quirks->mask_smap) e->ebx &= ~(UINT32_C(1) << 20);
+                if (quirks->mask_umip) e->ecx &= ~(UINT32_C(1) << 2);
             }
             int rc = ioctl(vcpu_fd, KVM_SET_CPUID2, cpuid);
             free(cpuid);
@@ -729,10 +811,16 @@ static int vm_create_validated(Vm *vm, const ElfImage *image, const char *disk_p
     memset(vm, 0, sizeof *vm);
     vm->kvm_fd = vm->vm_fd = vm->vcpu_fd = vm->disk_fd = -1;
 
+    /* Open and check the disk before the KVM device, so a bad disk path exits 1 even without KVM. */
+    if (vblk_open_disk(disk_path, read_only, &vm->disk_fd, &vm->disk_size) != 0) {
+        vm_destroy(vm);
+        return 1;
+    }
     vm->kvm_fd = kvm_open_checked();
     if (vm->kvm_fd < 0) {
         int rc = vm->kvm_fd == -EXIT_NO_KVM ? EXIT_NO_KVM : 1;
         vm->kvm_fd = -1;
+        vm_destroy(vm);
         return rc;
     }
 
@@ -771,8 +859,7 @@ static int vm_create_validated(Vm *vm, const ElfImage *image, const char *disk_p
     }
 
     elf64_image_copy_to_ram(image, vm->ram);
-    if (vm_register_ram(vm, image, hybrid) != 0 ||
-        vblk_open_disk(disk_path, read_only, &vm->disk_fd, &vm->disk_size) != 0) {
+    if (vm_register_ram(vm, image, hybrid) != 0) {
         vm_destroy(vm);
         return 1;
     }
@@ -810,6 +897,8 @@ static int vm_create_validated(Vm *vm, const ElfImage *image, const char *disk_p
         vm_destroy(vm);
         return 1;
     }
+    __atomic_store_n(&g_stop_run, vm->run, __ATOMIC_RELEASE);
+    vm_set_signal_mask(vm->vcpu_fd);
 
     if (warm) {
 #ifdef KVM_CAP_ENFORCE_PV_FEATURE_CPUID
@@ -823,7 +912,7 @@ static int vm_create_validated(Vm *vm, const ElfImage *image, const char *disk_p
             return 1;
         }
     }
-    if (vm_set_cpuid(vm->kvm_fd, vm->vcpu_fd, warm) != 0) {
+    if (vm_set_cpuid(vm->kvm_fd, vm->vcpu_fd, warm, quirks) != 0) {
         fprintf(stderr, "kvm_boot: KVM_SET_CPUID2: %s\n", strerror(errno));
         vm_destroy(vm);
         return 1;
@@ -877,12 +966,25 @@ static void vm_dump_state(const Vm *vm, const char *reason) {
 typedef enum { VM_STOP_HALT, VM_STOP_PRE_BANNER, VM_STOP_BANNER, VM_STOP_PS, VM_STOP_EXCHANGE } VmStop;
 
 static int vm_run_until(Vm *vm, VmStop stop) {
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
     for (;;) {
         if (g_stop_signal != 0) return 128 + (int)g_stop_signal;
         int rc;
         do {
             if (g_stop_signal != 0) return 128 + (int)g_stop_signal;
             rc = ioctl(vm->vcpu_fd, KVM_RUN, 0);
+            if (rc < 0 && errno == EINTR) {
+                if (g_stop_signal != 0) return 128 + (int)g_stop_signal;
+                struct timespec zero = {0, 0};
+                int sig = sigtimedwait(&kicks, NULL, &zero);
+                if (sig > 0) {
+                    g_stop_signal = sig;
+                    __atomic_store_n(&vm->run->immediate_exit, 1, __ATOMIC_RELEASE);
+                    return 128 + (int)g_stop_signal;
+                }
+            }
         } while (rc < 0 && errno == EINTR);
         if (rc < 0) {
             fprintf(stderr, "kvm_boot: KVM_RUN: %s\n", strerror(errno));
@@ -1042,15 +1144,16 @@ static int vm_boot_bench_one(const char *kernel_path, const char *disk_path, int
 #include "kvm_boot_user_bench.h"
 
 /* ---- Script file loader & interactive TTY guard ---- */
+/* O_NONBLOCK lets a FIFO reach the regular-file check instead of blocking open() until a writer appears. */
 static int read_entire_file(const char *path, uint8_t **out_buf, size_t *out_len) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         fprintf(stderr, "kvm_boot: open script '%s': %s\n", path, strerror(errno));
         return -1;
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-        fprintf(stderr, "kvm_boot: invalid script file '%s'\n", path);
+        fprintf(stderr, "kvm_boot: invalid script file '%s' (not a regular file)\n", path);
         close(fd);
         return -1;
     }
@@ -1090,11 +1193,56 @@ static void usage(const char *prog) {
             "  --blk-slot N       place the block device in 512-byte slot N (0..7) at 0xfeb00000\n"
             "  --blk-legacy-used  omit the status byte from used.len\n"
             "  --blk-stall        never complete requests; require a guest reset before shutdown\n"
-            "  --no-start-info    enter the PVH entry point with EBX=0\n",
+            "  --no-start-info    enter the PVH entry point with EBX=0\n"
+            "  --nosmap           mask CPUID.7.0:EBX.SMAP from the vCPU\n"
+            "  --noumip           mask CPUID.7.0:ECX.UMIP from the vCPU\n"
+            "Options:\n"
+            "  --timeout SEC      stop a --script guest that has not shut down after SEC (1..3600, default 120)\n"
+            "  --kvm-dev PATH     KVM device to open (default /dev/kvm)\n",
             prog, prog, prog, prog, prog, prog);
 }
 
+/* Strict decimal in [lo, hi]: digits only, no sign, whitespace or leading zero; -1 when invalid. */
+static long parse_bounded_decimal(const char *s, long lo, long hi) {
+    long v = 0;
+    if (s[0] < '0' || s[0] > '9' || (s[0] == '0' && s[1] != '\0')) return -1;
+    for (const char *p = s; *p; ++p) {
+        if (*p < '0' || *p > '9' || v > (hi - (*p - '0')) / 10) return -1;
+        v = v * 10 + (*p - '0');
+    }
+    return v < lo ? -1 : v;
+}
+
+/* SIGALRM watchdog for --script runs: leave SIGALRM unblocked (non-SA_RESTART) so blocking host
+ * syscalls break with EINTR too; on_stop_signal also sets immediate_exit = 1 to close the pre-KVM_RUN race. */
+static int arm_script_watchdog(unsigned seconds) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_stop_signal;
+    if (sigaction(SIGALRM, &sa, NULL) != 0) return -1;
+    sigset_t alrm_mask;
+    sigemptyset(&alrm_mask);
+    sigaddset(&alrm_mask, SIGALRM);
+    if (sigprocmask(SIG_UNBLOCK, &alrm_mask, NULL) != 0) return -1;
+    alarm(seconds);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    struct sigaction sa_usr;
+    memset(&sa_usr, 0, sizeof sa_usr);
+    sa_usr.sa_handler = on_stop_signal;
+    if (sigaction(SIGUSR1, &sa_usr, NULL) != 0) {
+        fprintf(stderr, "kvm_boot: sigaction SIGUSR1: %s\n", strerror(errno));
+        return 1;
+    }
+    sigset_t usr_mask;
+    sigemptyset(&usr_mask);
+    sigaddset(&usr_mask, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &usr_mask, NULL) != 0) {
+        fprintf(stderr, "kvm_boot: sigprocmask SIGUSR1: %s\n", strerror(errno));
+        return 1;
+    }
     const char *kernel_path = NULL;
     const char *disk_path = NULL;
     const char *script_path = NULL;
@@ -1103,7 +1251,8 @@ int main(int argc, char **argv) {
     int bench_boot = 0;
     int bench_warm = 0;
     int bench_user = 0;
-    int quirky = 0, blk_slot_seen = 0;
+    int quirky = 0, blk_slot_seen = 0, kvm_dev_seen = 0;
+    long script_timeout = -1;
     VmQuirks quirks;
     memset(&quirks, 0, sizeof quirks);
 
@@ -1197,6 +1346,26 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--no-start-info") == 0) {
             if (quirks.no_start_info) { usage(argv[0]); return 2; }
             quirks.no_start_info = quirky = 1;
+        } else if (strcmp(arg, "--nosmap") == 0) {
+            if (quirks.mask_smap) { usage(argv[0]); return 2; }
+            quirks.mask_smap = quirky = 1;
+        } else if (strcmp(arg, "--noumip") == 0) {
+            if (quirks.mask_umip) { usage(argv[0]); return 2; }
+            quirks.mask_umip = quirky = 1;
+        } else if (strcmp(arg, "--timeout") == 0) {
+            if (script_timeout >= 0 || i + 1 >= argc ||
+                (script_timeout = parse_bounded_decimal(argv[i + 1], 1, SCRIPT_TIMEOUT_MAX)) < 0) {
+                usage(argv[0]);
+                return 2;
+            }
+            ++i;
+        } else if (strcmp(arg, "--kvm-dev") == 0) {
+            if (kvm_dev_seen || i + 1 >= argc || !boot_path_arg_valid(argv[i + 1])) {
+                usage(argv[0]);
+                return 2;
+            }
+            kvm_dev_seen = 1;
+            g_kvm_dev = argv[++i];
         } else {
             usage(argv[0]);
             return 2;
@@ -1211,7 +1380,8 @@ int main(int argc, char **argv) {
         (any_bench && (json_path == NULL || script_path != NULL || quirky)) ||
         (!any_bench && (baseline_path != NULL || json_path != NULL)) ||
         (bench_boot && !bench_warm && baseline_path == NULL) ||
-        (bench_user && (bench_boot || bench_warm || baseline_path != NULL))) {
+        (bench_user && (bench_boot || bench_warm || baseline_path != NULL)) ||
+        (script_timeout >= 0 && script_path == NULL)) {
         usage(argv[0]);
         return 2;
     }
@@ -1227,6 +1397,12 @@ int main(int argc, char **argv) {
     if (script_path != NULL) {
         if (read_entire_file(script_path, &script_buf, &script_len) != 0) return 1;
         mode = COM1_MODE_SCRIPT;
+        if (script_timeout < 0) script_timeout = SCRIPT_TIMEOUT_DEFAULT;
+        if (arm_script_watchdog((unsigned)script_timeout) != 0) {
+            fprintf(stderr, "kvm_boot: cannot arm the script watchdog: %s\n", strerror(errno));
+            free(script_buf);
+            return 1;
+        }
     }
 
     int tty_saved = 0;
@@ -1242,8 +1418,12 @@ int main(int argc, char **argv) {
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
         sa.sa_handler = on_stop_signal;
-        sigaction(SIGINT, &sa, NULL);
-        sigaction(SIGTERM, &sa, NULL);
+        if (sigaction(SIGINT, &sa, NULL) != 0 || sigaction(SIGTERM, &sa, NULL) != 0) {
+            fprintf(stderr, "kvm_boot: sigaction SIGINT/SIGTERM: %s\n", strerror(errno));
+            if (tty_saved) (void)tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
+            free(script_buf);
+            return 1;
+        }
     }
 
     Vm vm;
@@ -1251,6 +1431,11 @@ int main(int argc, char **argv) {
     if (rc == 0) {
         rc = vm_run_loop(&vm);
         vm_destroy(&vm);
+    }
+    if (mode == COM1_MODE_SCRIPT) alarm(0);
+    if (g_stop_signal == SIGALRM && rc != 0) {
+        fprintf(stderr, "kvm_boot: watchdog: guest did not shut down within %ld s\n", script_timeout);
+        rc = 1;
     }
 
     if (tty_saved) (void)tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);

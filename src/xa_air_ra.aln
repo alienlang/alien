@@ -1144,6 +1144,11 @@
          (mul-clob-p (or (equal opstr "l.mulh") (equal opstr "l.umulh")
                          (equal opstr "l.mul.ovf") (equal opstr "h.fx.div") (equal opstr "h.fx.mod")))
          (sys-p (equal opstr "l.sys"))
+         (isa-p (equal opstr "l.isa"))
+         (isa-kind (if isa-p
+                     (let ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa")))
+                       (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
+                     ""))
          (clobbers
            (cond
              (ext-call-p
@@ -1151,6 +1156,12 @@
              ((or call-p arena-exit-p safepoint-p arena-enter-p)
               (xa-air-ra-tgt-all-caller target))
              (in-nurs-p (list "r10" "flags"))
+             ((and x64-p isa-p) (list "rax" "rcx" "rdx" "flags"))
+             ((and isa-p (or (equal isa-kind "a64-hvc0") (equal isa-kind "a64-smc0")))
+              (cons "flags" (xa-air-ra-tgt-all-caller target)))
+             ((and isa-p (or (equal isa-kind "a64-rndr") (equal isa-kind "a64-rndrrs")))
+              (cons "flags" (xa-air-ra-tgt-scratch target)))
+             (isa-p (xa-air-ra-tgt-scratch target))
              ((and x64-p sys-p) (list "rax" "rcx" "r11"))
              (sys-p (xa-air-ra-tgt-scratch target))
              ((and x64-p (or sdiv-p mul-clob-p)) (list "rax" "rdx"))
@@ -1504,17 +1515,16 @@
     (let ((w (fxshr b 5)))
       (i64-vec-set bs w (xa-air-ra-bm-andnot (i64-vec-ref bs w) (fxshl 1 (fxand b 31)))))))
 
-;; Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
-;; frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
-(def xa-air-ra-rpo-path-child (frames hd)
+;; Returns the DFS stack depth (frames at/below `hd`, higher = deeper inner loop) of loop header `hd`, or 0 if absent.
+;; Higher depth identifies an inner loop header so inner-loop bodies stay contiguous in RPO layout.
+(def- xa-air-ra-rpo-hd-depth (frames hd)
   (cond
-    ((null frames) nil)
-    ((fx= (car (car frames)) hd) hd)
-    ((and (pairp (cdr frames)) (fx= (car (car (cdr frames))) hd)) (car (car frames)))
-    (t (xa-air-ra-rpo-path-child (cdr frames) hd))))
+    ((null frames) 0)
+    ((fx= (car (car frames)) hd) (xa-list-len frames))
+    (t (xa-air-ra-rpo-hd-depth (cdr frames) hd))))
 
-;; Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
-;; header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+;; Finds loop headers and in-loop path edges by an explicit-stack DFS from entry, recording each edge's innermost
+;; enclosing header depth in `heads` (`parent -> ((child . depth) ...)`).
 (def xa-air-ra-rpo-heads-loop (stk blks nblks vis onstk heads)
   (if (null stk)
     heads
@@ -1529,38 +1539,40 @@
           (cond
             ((or (fx< s 0) (fx>= s nblks)) (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk heads))
             ((xa-air-ra-bset-has onstk s)
-             (let* ((child (xa-air-ra-rpo-path-child nstk s))
-                    (cur (get heads s)))
-               (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk
-                 (put heads s (if (null child) cur (cons child cur))))))
+             (let* ((d (xa-air-ra-rpo-hd-depth nstk s))
+                    (nh (xa-air-ra-rpo-mark-path nstk s d heads)))
+               (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk nh)))
             ((xa-air-ra-bset-has vis s) (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk heads))
             (t (xa-air-ra-rpo-heads-loop (cons (cons s (vec-ref (vec-ref blks s) 5)) nstk) blks nblks
                  (xa-air-ra-bset-add vis s) (xa-air-ra-bset-add onstk s) heads))))))))
 
-;; Membership test of a block id in a small id list.
-(def xa-air-ra-rpo-mem-p (x xs)
+;; Recorded innermost loop depth for edge `(* -> s)` in alist `al`, or 0 when outside all loops.
+(def- xa-air-ra-rpo-edge-depth (s al)
   (cond
-    ((null xs) nil)
-    ((fx= (car xs) x) t)
-    (t (xa-air-ra-rpo-mem-p x (cdr xs)))))
+    ((null al) 0)
+    ((fx= (car (car al)) s) (cdr (car al)))
+    (t (xa-air-ra-rpo-edge-depth s (cdr al)))))
 
-;; Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children).
-(def xa-air-ra-rpo-loop-split (succs inl out-acc in-acc)
+;; Splits successors into `(cold-list . hot-list)` preserving original order in each partition.
+(def- xa-air-ra-rpo-part-cold (succs cold-v cold-acc hot-acc)
   (if (null succs)
-    (xa-append-fast (reverse out-acc) (reverse in-acc))
+    (cons (reverse cold-acc) (reverse hot-acc))
     (let ((s (car succs)))
-      (if (xa-air-ra-rpo-mem-p s inl)
-        (xa-air-ra-rpo-loop-split (cdr succs) inl out-acc (cons s in-acc))
-        (xa-air-ra-rpo-loop-split (cdr succs) inl (cons s out-acc) in-acc)))))
+      (if (and (fx>= s 0) (fx< s (vec-len cold-v)) (vec-ref cold-v s))
+        (xa-air-ra-rpo-part-cold (cdr succs) cold-v (cons s cold-acc) hot-acc)
+        (xa-air-ra-rpo-part-cold (cdr succs) cold-v cold-acc (cons s hot-acc))))))
 
-;; DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
-;; the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
-;; loop-carried values then cover only the loop, not the code after it).
+;; DFS successor order of block `bid`: cold successors first, then hot ones ordered by ascending innermost loop depth
+;; so reverse postorder keeps inner loop bodies contiguous right after their header and before exit/outer-loop paths.
 (def xa-air-ra-rpo-order-succs (bid blks cold-v heads nblks)
-  (let ((ss (xa-air-ra-rpo-split-succs (vec-ref (vec-ref blks bid) 5) cold-v nil nil)))
-    (if (and (pairp ss) (pairp (cdr ss)) (has heads bid))
-      (xa-air-ra-rpo-loop-split ss (get heads bid) nil nil)
-      ss)))
+  (let* ((part (xa-air-ra-rpo-part-cold (vec-ref (vec-ref blks bid) 5) cold-v nil nil))
+         (cold (car part))
+         (hot (cdr part))
+         (hot1
+           (if (and (pairp hot) (pairp (cdr hot)) (has heads bid))
+             (xa-air-ra-rpo-sort-hot hot (get heads bid) nil)
+             hot)))
+    (if (null cold) hot1 (xa-append-fast cold hot1))))
 
 ;; Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
 (def xa-air-ra-rpo-dfs-loop (stk blks cold-v heads nblks vis rpo)
@@ -1616,10 +1628,9 @@
           (cond
             ((or (fx< s 0) (fx>= s nblks)) (xa-air-ra-rpo-heads-loop-u nstk blks nblks vis onstk heads))
             ((not (fx= (fxand (i64-vec-ref onstk (fxshr s 5)) (fxshl 1 (fxand s 31))) 0))
-             (let* ((child (xa-air-ra-rpo-path-child nstk s))
-                    (cur (get heads s)))
-               (xa-air-ra-rpo-heads-loop-u nstk blks nblks vis onstk
-                 (put heads s (if (null child) cur (cons child cur))))))
+             (let* ((d (xa-air-ra-rpo-hd-depth nstk s))
+                    (nh (xa-air-ra-rpo-mark-path nstk s d heads)))
+               (xa-air-ra-rpo-heads-loop-u nstk blks nblks vis onstk nh)))
             ((not (fx= (fxand (i64-vec-ref vis (fxshr s 5)) (fxshl 1 (fxand s 31))) 0))
              (xa-air-ra-rpo-heads-loop-u nstk blks nblks vis onstk heads))
             (t
@@ -1759,14 +1770,14 @@
       (xa-air-ra-ld-groups (xa-air-ra-sort-car hl) posv (xa-air-ra-liv-preds-pv blks n) n (i64-vec-make (fx* 2 n) 0)))))
 
 ;;; ----------------------------------------------------------------------------
-;;; 3c. Loop-Exit Calls as Cold Safepoints (x86-64 pre-allocation block hint)
+;;; 3c. Loop-Exit Calls as Cold Safepoints (x86-64 and AArch64 pre-allocation block hint)
 ;;; ----------------------------------------------------------------------------
 ;;; A raw value live through a loop and across a call on the path leaving it (a loop result used after a runtime call)
 ;;; must sit in memory at that call, and with one location per value it would take a stack slot for its whole life:
 ;;; the hot loop would reload and store it on every iteration, around its inline allocations too. Call blocks that no
-;;; loop contains but a loop reaches run at most once per invocation, so they are marked `cold`: x86-64 MIR turns their
-;;; calls into cold safepoints (xa-be-x64-mir-cold-call), the RA save plan stores and reloads the live caller-saved
-;;; registers around each such call, and the loop keeps its values in registers. Only a block that every path from the
+;;; loop contains but a loop reaches run at most once per invocation, so they are marked `cold`: x86-64 and AArch64 MIR
+;;; turn their calls into cold safepoints (xa-be-x64-mir-cold-call, xa-be-a64-mir-cold-call), the RA save plan stores and
+;;; reloads the live caller-saved registers around each such call, and the loop keeps its values in registers. Only a block that every path from the
 ;;; entry reaches through a loop, and that reads a raw value from outside the exit region after its first call, gains:
 ;;; a block a path reaches around the loop also runs on that path, a value computed after the loop would just trade a
 ;;; callee-saved register for the save traffic, and a `val` already has callee-saved root registers. That traffic grows
@@ -1990,12 +2001,19 @@
                 blk)
               acc)))))
 
-;; `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-;; `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+;; True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+;; descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+(def xa-air-ra-tgt-cold-calls-p (target)
+  (let ((nm (xa-air-ra-tgt-name target)))
+    (or (and (equal nm "x86-64") (xa-air-ra-tgt-is-pinned-p target "r12")) (equal nm "aarch64"))))
+
+;; `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+;; (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+;; handler, catch or arena region.
 (def xa-air-ra-xc-mark-exit-calls (air-fn target)
   (let* ((blocks (xa-air-fn-blocks air-fn))
          (n (if (vecp blocks) (vec-len blocks) 0)))
-    (if (or (fx< n 2) (not (equal (xa-air-ra-tgt-name target) "x86-64")) (not (xa-air-ra-tgt-is-pinned-p target "r12")))
+    (if (or (fx< n 2) (not (xa-air-ra-tgt-cold-calls-p target)))
       air-fn
       (let* ((bi (xa-air-ra-xc-blocks blocks 0 n (xa-air-ra-bridge-blk-map-loop blocks 0 n (map)) nil nil nil))
              (pd (if (vec-ref bi 2) nil (xa-air-ra-xc-preds (vec-ref bi 0) 0 n (map) (map))))
@@ -2619,3 +2637,38 @@
               ((pairp forms) forms)
               (t nil))))
     (xa-air-ra-loop-stats-forms fs (xa-air-ra-target-x64) (xa-air-ra-target-a64) nil)))
+
+;; Updates `(child . depth)` in alist `al` to keep the maximum enclosing loop depth for `child`.
+(def- xa-air-ra-rpo-alist-max (al child depth acc)
+  (cond
+    ((null al) (cons (cons child depth) acc))
+    ((fx= (car (car al)) child)
+     (let ((nd (if (fx> depth (cdr (car al))) depth (cdr (car al)))))
+       (xa-rev-prepend acc (cons (cons child nd) (cdr al)))))
+    (t (xa-air-ra-rpo-alist-max (cdr al) child depth (cons (car al) acc)))))
+
+;; Marks every `(parent -> child)` DFS-path edge from backedge source down to loop header `hd` with `hd`'s depth.
+(def- xa-air-ra-rpo-mark-path (frames hd depth heads)
+  (cond
+    ((or (null frames) (fx<= depth 0) (fx= (car (car frames)) hd) (null (cdr frames))) heads)
+    (t
+     (let* ((child (car (car frames)))
+            (parent (car (car (cdr frames))))
+            (cur (get heads parent)))
+       (xa-air-ra-rpo-mark-path (cdr frames) hd depth
+         (put heads parent (xa-air-ra-rpo-alist-max cur child depth nil)))))))
+
+;; Inserts successor `s` (of loop depth `ds`) into `acc` sorted stably by ascending loop depth.
+(def- xa-air-ra-rpo-ins-depth (s ds al xs acc)
+  (cond
+    ((null xs) (reverse (cons s acc)))
+    ((fx< ds (xa-air-ra-rpo-edge-depth (car xs) al))
+     (xa-rev-prepend acc (cons s xs)))
+    (t (xa-air-ra-rpo-ins-depth s ds al (cdr xs) (cons (car xs) acc)))))
+
+;; Sorts hot successors stably by ascending innermost loop depth (outer/exit first in DFS -> inner body first in RPO).
+(def- xa-air-ra-rpo-sort-hot (ss al acc)
+  (if (null ss)
+    acc
+    (let ((s (car ss)))
+      (xa-air-ra-rpo-sort-hot (cdr ss) al (xa-air-ra-rpo-ins-depth s (xa-air-ra-rpo-edge-depth s al) al acc nil)))))

@@ -23,8 +23,11 @@
   ;; Lot size, reorder point, expected shortage per cycle, and cycle stockout probability.
   (struct Inventory (q f64) (r f64) (shortage f64) (stockout f64))
 
-  ;; Narrow only after a fixnum representation check.
-  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+  ;; Private 3-lane raw-f64 tuple for unboxed QR Newton evaluation and dyadic fast-forward state.
+  (struct Tri3 (a f64) (b f64) (c f64))
+
+  ;; Zero-allocation narrowing after a fixnum representation check.
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
   ;; Check the nonnegative support used by rates and costs.
   (def- nonnegative? ((x f64)) -> bool (and (num/finite? x) (not (f64< x 0.0))))
@@ -59,23 +62,30 @@
       (if (and (fx> budget 0) (fx<= n budget) (fx<= n (q/queue-limit-cells lim)) (probs? p 0 n))
         (r/Ok (blocks p 0 n nil 0.0)) (r/Err "parallel reliability: invalid probabilities or budget"))))
 
-  ;; Descending state update preserves the preceding component's distribution in place.
+  ;; Descending state update preserves the preceding component's distribution in place (zero extra alloc).
   (def- mass-step ((v !f64-vec) (j i64) (p f64) (f f64)) -> !f64-vec
-    (if (fx= j 0)
-      (let ((x (f64* f (at v 0)))) (put v 0 x))
-      (let ((x (f64+ (f64* f (at v j)) (f64* p (at v (fx- j 1))))))
-        (mass-step (put v j x) (fx- j 1) p f))))
+    (if (fx<= j 0)
+      (let ((x (f64* f (f64-vec-ref v 0)))) (f64-vec-set v 0 x))
+      (let ((x (f64+ (f64* f (f64-vec-ref v j)) (f64* p (f64-vec-ref v (fx- j 1))))))
+        (mass-step (f64-vec-set v j x) (fx- j 1) p f))))
+
+  ;; Ascending state update on a reversed suffix vector: v[j] = f*v[j] + p*v[j+1] for j=0..last-1 (in-place, BCE).
+  (def- mass-step-rev ((v !f64-vec) (j i64) (last i64) (p f64) (f f64)) -> !f64-vec
+    (if (fx>= j last)
+      (let ((x (f64* f (f64-vec-ref v last)))) (f64-vec-set v last x))
+      (let ((x (f64+ (f64* f (f64-vec-ref v j)) (f64* p (f64-vec-ref v (fx+ j 1))))))
+        (mass-step-rev (f64-vec-set v j x) (fx+ j 1) last p f))))
 
   ;; Compute exactly the success tail using an absorbing bucket at k.
   (def- threshold ((p f64-vec) (i i64) (n i64) (k i64) (v !f64-vec)) -> f64
-    (if (fx= i n) (clamp (at v k))
-      (let* ((x (at p i)) (tail (f64+ (at v k) (f64* x (at v (fx- k 1))))))
-        (threshold p (fx+ i 1) n k (mass-step (put v k tail) (fx- k 1) x (f64- 1.0 x))))))
+    (if (fx= i n) (clamp (f64-vec-ref v k))
+      (let* ((x (f64-vec-ref p i)) (tail (f64+ (f64-vec-ref v k) (f64* x (f64-vec-ref v (fx- k 1))))))
+        (threshold p (fx+ i 1) n k (mass-step (f64-vec-set v k tail) (fx- k 1) x (f64- 1.0 x))))))
 
   ;; Compute the narrower failure CDF directly when few failures are permitted.
   (def- failure-cdf ((p f64-vec) (i i64) (n i64) (last i64) (v !f64-vec)) -> f64
     (if (fx= i n) (sum-probs v 0 (fx+ last 1) 0.0 0.0)
-      (let ((x (at p i)))
+      (let ((x (f64-vec-ref p i)))
         (failure-cdf p (fx+ i 1) n last (mass-step v last (f64- 1.0 x) x)))))
 
   ;; Guard a threshold without passing arbitrary integers to fixnum arithmetic.
@@ -94,32 +104,35 @@
             (r/Err "k-out-of-n: invalid probabilities or DP budget")))
         (r/Err "k-out-of-n: invalid rank or budget"))))
 
-  ;; Build the next prefix probability row in a flat table.
-  (def- prefix-row ((tab !f64-vec) (base i64) (w i64) (j i64) (p f64) (f f64)) -> !f64-vec
-    (if (fx= j w) tab
-      (let* ((prev (fx+ base j)) (same (f64* f (at tab prev)))
-             (val (if (fx= j 0) same (f64+ same (f64* p (at tab (fx- prev 1)))))))
-        (prefix-row (put tab (fx+ prev w) val) base w (fx+ j 1) p f))))
+  ;; Branchless prefix-row interior j=1..w-1: tab[dst+j] = f*tab[base+j] + p*tab[base+j-1] (BCE-eligible).
+  (def- prefix-row ((tab !f64-vec) (base i64) (dst i64) (j i64) (w i64) (p f64) (f f64)) -> !f64-vec
+    (if (fx>= j w) tab
+      (let* ((prev (fx+ base j))
+             (val (f64+ (f64* f (f64-vec-ref tab prev)) (f64* p (f64-vec-ref tab (fx- prev 1))))))
+        (prefix-row (f64-vec-set tab (fx+ dst j) val) base dst (fx+ j 1) w p f))))
 
   ;; Save only prefix distributions; the suffix is streamed from right to left.
   (def- prefixes ((p f64-vec) (i i64) (n i64) (w i64) (fail bool) (tab !f64-vec)) -> !f64-vec
     (if (fx= i n) tab
-      (let ((s (at p i)))
+      (let* ((s (f64-vec-ref p i)) (base (fx* i w)) (dst (fx+ base w))
+             (pr (if fail (f64- 1.0 s) s)) (fr (if fail s (f64- 1.0 s)))
+             (v0 (f64* fr (f64-vec-ref tab base))))
         (prefixes p (fx+ i 1) n w fail
-          (prefix-row tab (fx* i w) w 0 (if fail (f64- 1.0 s) s) (if fail s (f64- 1.0 s)))))))
+          (prefix-row (f64-vec-set tab dst v0) base dst 1 w pr fr)))))
 
-  ;; Convolve prefix and suffix at the single count for which a component is pivotal.
-  (def- pivotal ((tab f64-vec) (v &f64-vec) (base i64) (j i64) (last i64) (acc f64)) -> f64
-    (if (fx> j last) (clamp acc)
-      (pivotal tab v base (fx+ j 1) last
-        (f64+ acc (f64* (at tab (fx+ base j)) (at v (fx- last j)))))))
+  ;; Forward-strided dot product of prefix row tab[base..base+w) and reversed rolling suffix v[0..w).
+  (def- pivotal-fwd ((tab f64-vec) (v &f64-vec) (base i64) (j i64) (w i64) (acc f64)) -> f64
+    (if (fx>= j w) (clamp acc)
+      (pivotal-fwd tab v base (fx+ j 1) w
+        (f64+ acc (f64* (f64-vec-ref tab (fx+ base j)) (f64-vec-ref v j))))))
 
-  ;; Emit each derivative and then include that component in the rolling suffix.
+  ;; Emit each derivative and advance the reversed rolling suffix in place (zero extra allocations).
   (def- suffixes ((p f64-vec) (i i64) (w i64) (fail bool) (tab f64-vec) (v !f64-vec) (out !f64-vec)) -> f64-vec
     (if (fx< i 0) out
-      (let* ((s (at p i)) (last (fx- w 1)) (a (pivotal tab v (fx* i w) 0 last 0.0)))
-        (suffixes p (fx- i 1) w fail tab (mass-step v last (if fail (f64- 1.0 s) s) (if fail s (f64- 1.0 s)))
-          (put out i a)))))
+      (let* ((s (f64-vec-ref p i)) (last (fx- w 1)) (a (pivotal-fwd tab v (fx* i w) 0 w 0.0)))
+        (suffixes p (fx- i 1) w fail tab
+          (mass-step-rev v 0 last (if fail (f64- 1.0 s) s) (if fail s (f64- 1.0 s)))
+          (f64-vec-set out i a)))))
 
   ;; Exact Birnbaum derivative for each independent component, including p=0 or p=1.
   (def (queue-birnbaum a) ((lim a) (k int) (p f64-vec)) -> (r/Result f64-vec str)
@@ -129,7 +142,8 @@
           (if (and (fx<= w (fx/ cells (fx+ n 1))) (fx<= w (fx/ work n)) (probs? p 0 n))
             (let* (((init !f64-vec) (put (f64-vec-make (fx* (fx+ n 1) w) 0.0) 0 1.0))
                    (tab (prefixes p 0 n w fail init)))
-              (r/Ok (suffixes p (fx- n 1) w fail tab (put (f64-vec-make w 0.0) 0 1.0) (f64-vec-make n 0.0))))
+              (r/Ok (suffixes p (fx- n 1) w fail tab
+                      (f64-vec-set (f64-vec-make w 0.0) (fx- w 1) 1.0) (f64-vec-make n 0.0))))
             (r/Err "Birnbaum: invalid probabilities or DP budget")))
         (r/Err "Birnbaum: invalid rank or budget"))))
 
@@ -212,8 +226,9 @@
   (def- availability ((pi f64-vec) (last-up i64) (k i64) (rate f64)) -> (r/Result RepairAvailability str)
     (let* ((j (fx+ last-up 1)) (up (sum-probs pi 0 j 0.0 0.0)) (down (sum-probs pi j (len pi) 0.0 0.0))
            (freq (f64* (at pi last-up) (f64* (f64 k) rate)))
-           (mtbf (f64/ up freq)) (mttr (f64/ down freq)))
-      (if (and (positive? freq) (nonnegative? mtbf) (nonnegative? mttr))
+           (mtbf (f64/ up freq)) (mttr (f64/ down freq)) (dmin 2.2250738585072014e-308))
+      (if (and (positive? freq) (positive? mtbf) (positive? mttr)
+               (not (or (f64< up dmin) (f64< down dmin) (f64< freq dmin) (f64< mtbf dmin) (f64< mttr dmin))))
         (r/Ok (make-repairavailability up down mtbf mttr freq pi))
         (r/Err "availability: no representable up/down crossing flux"))))
 
@@ -310,12 +325,77 @@
     (let* ((prob (survival z)) (term (f64* sb (f64sqrt (normal-loss z prob)))))
       (f64- prob (hypot sa term))))
 
-  ;; Bisect the right-hand (locally minimizing) root without unstable fixed-point updates.
-  (def- qr-root ((lo f64) (hi f64) (sa f64) (sb f64) (it i64)) -> f64
+  ;; Fast survival approximation via stats_dist/normal-tail (ml.math_pure/exp), used only to guide QR Newton.
+  (def- fast-surv ((z f64)) -> f64
+    (if (f64< z 0.0) (f64- 1.0 (dist/normal-tail (f64- 0.0 z))) (dist/normal-tail z)))
+
+  ;; Evaluates fast log-space QR residual g(z) = log(P/H) and g'(z) to find Newton root estimate quickly.
+  (def- qr-eval-fast ((z f64) (sa f64) (sb f64) (b f64)) -> Tri3
+    (let* ((prob (fast-surv z))
+           (pdf (if (or (f64> z 40.0) (f64< z -40.0)) 0.0
+                  (f64* 0.39894228040143267794 (m/exp (f64* -0.5 (f64* z z))))))
+           (loss (cond ((f64> z 40.0) 0.0) ((f64< z -40.0) (f64- 0.0 z))
+                   ((f64< z 8.0) (num/max-f 0.0 (f64- pdf (f64* z prob))))
+                   (t (let ((u (mills-step z 32 0.0))) (f64* pdf (f64/ u (f64+ z u)))))))
+           (term (f64* sb (f64sqrt loss)))
+           (h (hypot sa term))
+           (f (f64- prob h)))
+      (if (and (f64> prob 0.0) (f64> h 0.0))
+        (let* ((g (m/log (f64/ prob h)))
+               (dg (f64- (f64/ (f64* (f64* 0.5 b) prob) (f64* h h)) (f64/ pdf prob))))
+          (make-tri3 f g dg))
+        (make-tri3 f 0.0 0.0))))
+
+  ;; Advances exact dyadic bisection state (lo, hi, it) matching qr-root's exact 0.5*(lo+hi) midpoint formula.
+  (def- ff-qr-bisect ((lo f64) (hi f64) (a f64) (b f64) (it i64)) -> Tri3
+    (if (fx= it 0) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) 0.0)
+      (let ((z (f64* 0.5 (f64+ lo hi))))
+        (cond
+          ((or (f64= z lo) (f64= z hi)) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 it)))
+          ((not (f64> z a)) (ff-qr-bisect z hi a b (fx- it 1)))
+          ((not (f64< z b)) (ff-qr-bisect lo z a b (fx- it 1)))
+          (t (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 it)))))))
+
+  ;; Exact bisection tail matching the original qr-root bit for bit using exact sobol/norm-sf.
+  (def- qr-root-loop ((lo f64) (hi f64) (sa f64) (sb f64) (it i64)) -> f64
     (let ((z (f64* 0.5 (f64+ lo hi))))
       (cond ((or (fx= it 0) (f64= z lo) (f64= z hi)) z)
-        ((f64> (qr-residual z sa sb) 0.0) (qr-root z hi sa sb (fx- it 1)))
-        (t (qr-root lo z sa sb (fx- it 1))))))
+        ((f64> (qr-residual z sa sb) 0.0) (qr-root-loop z hi sa sb (fx- it 1)))
+        (t (qr-root-loop lo z sa sb (fx- it 1))))))
+
+  ;; Unboxed log-space Newton returning the root estimate z_est directly (zero Pair2 struct allocation).
+  (def- qr-newton-est ((l f64) (h f64) (z f64) (sa f64) (sb f64) (b f64) (k i64)) -> f64
+    (if (or (fx= k 0) (not (f64< l h))) (f64- z 0.0)
+      (let* ((fd (qr-eval-fast z sa sb b)) (f (tri3-a fd)) (g (tri3-b fd)) (dg (tri3-c fd)))
+        (if (not (num/finite? f)) (f64- z 0.0)
+          (let* ((l1 (if (f64> f 0.0) (f64- z 0.0) (f64- l 0.0)))
+                 (h1 (if (f64< f 0.0) (f64- z 0.0) (f64- h 0.0)))
+                 (az (if (f64< z 0.0) (f64- 0.0 z) (f64- z 0.0)))
+                 (ref (if (f64> az 1.0) az 1.0)))
+            (cond
+              ((f64= f 0.0) (f64- z 0.0))
+              ((and (num/finite? g) (num/finite? dg) (f64< dg 0.0))
+               (let* ((step (f64/ g dg)) (nz (f64- z step))
+                      (astep (if (f64< step 0.0) (f64- 0.0 step) step)))
+                 (if (not (f64> astep (f64* 1e-13 ref))) nz
+                   (let ((nxt (if (and (f64> nz l1) (f64< nz h1)) nz (f64* 0.5 (f64+ l1 h1)))))
+                     (qr-newton-est l1 h1 nxt sa sb b (fx- k 1))))))
+              (t (qr-newton-est l1 h1 (f64* 0.5 (f64+ l1 h1)) sa sb b (fx- k 1)))))))))
+
+  ;; Accelerates QR root bisection via fast log-space Newton + exact sobol/norm-sf bracket cert + dyadic fast-forward.
+  (def- qr-root ((lo f64) (hi f64) (sa f64) (sb f64) (b f64) (it i64)) -> f64
+    (let* ((z0 (if (f64< sa 0.4) (f64- (f64sqrt (f64* -2.0 (m/log sa))) 0.78) 0.5))
+           (z1 (if (and (f64> z0 lo) (f64< z0 hi)) z0 (f64* 0.5 (f64+ lo hi))))
+           (ze (qr-newton-est lo hi z1 sa sb b 8))
+           (az (if (f64< ze 0.0) (f64- 0.0 ze) ze))
+           (ref (if (f64> az 1.0) az 1.0))
+           (eps (f64* 1e-14 ref))
+           (ab (f64- ze eps)) (bb (f64+ ze eps)))
+      (if (and (f64> ab lo) (f64< bb hi) (f64< ab bb)
+               (f64> (qr-residual ab sa sb) 0.0) (f64< (qr-residual bb sa sb) 0.0))
+        (let* ((br (ff-qr-bisect lo hi ab bb it)) (rem (f64->int (tri3-c br))))
+          (qr-root-loop (tri3-a br) (tri3-b br) sa sb (if (fixnump rem) rem it)))
+        (qr-root-loop lo hi sa sb it))))
 
   ;; Continuous-review normal-demand backorder model. Return the locally minimizing
   ;; interior stationary policy, or Err when one does not exist for these costs.
@@ -325,8 +405,8 @@
              (sa (qr-order-scale order hold d penalty)) (sb (f64sqrt b)))
         (if (and (positive? c) (positive? sa) (positive? b) (f64< b 0.7978845608028654))
           (let ((lo (f64- 0.0 (f64sqrt (f64* 2.0 (f64- (m/log 0.7978845608028654) (m/log b)))))))
-            (if (and (f64> (qr-residual lo sa sb) 0.0) (f64< (qr-residual 40.0 sa sb) 0.0))
-              (let* ((z (qr-root lo 40.0 sa sb 64)) (stockout (survival z))
+            (if (f64> (qr-residual lo sa sb) 0.0)
+              (let* ((z (qr-root lo 40.0 sa sb b 64)) (stockout (survival z))
                      (point (f64+ mean (f64* sigma z))) (shortage (f64* sigma (normal-loss z stockout)))
                      (lot0 (f64sqrt (f64* (f64/ (f64* 2.0 d) hold) (f64+ order (f64* penalty shortage)))))
                      (lot (if (positive? lot0) lot0 (f64* c stockout))))

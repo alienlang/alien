@@ -71,6 +71,7 @@ static struct process proc[NPROC], *running;
 static int pcid, sep, amd_syscall;
 static uintptr_t cr4_protection;
 static uint64_t dirty_traps, dirty_flag_bits, flag_leaks;
+static uint64_t umip_vec; /* vector of the last live Ring-3 sgdt witness (13 = #GP), 0 when UMIP is off */
 
 void os_note_entry_flag_leak(void) { ++flag_leaks; }
 
@@ -82,16 +83,13 @@ void os_note_dirty_trap(uint64_t saved_rflags) {
     }
 }
 
+extern int64_t boot_rdmsr(int64_t msr);
+extern int64_t boot_wrmsr(int64_t msr, int64_t val);
+
 static inline void cr3(uint64_t value) { __asm__ volatile("mov %0,%%cr3" :: "r"(value) : "memory"); }
 static inline void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
-static void wrmsr(uint32_t n, uint64_t value) {
-    __asm__ volatile("wrmsr" :: "c"(n), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)) : "memory");
-}
-static uint64_t rdmsr(uint32_t n) {
-    uint32_t lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(n));
-    return ((uint64_t)hi << 32) | lo;
-}
+static void wrmsr(uint32_t n, uint64_t value) { (void)boot_wrmsr((int64_t)n, (int64_t)value); }
+static uint64_t rdmsr(uint32_t n) { return (uint64_t)boot_rdmsr((int64_t)n); }
 static unsigned id(const struct process *p) { return (unsigned)(p - proc); }
 static int alive(const struct process *p) { return p->state == READY || p->state == WAITING; }
 static size_t page_ix(uint64_t va) { return (va - USER_BASE) / PAGE; }
@@ -794,6 +792,7 @@ static int verify_arch(void) {
         os_print("elf-arch: AC/DF flag-leak witness failed\n");
         return 0;
     }
+    umip_vec = 0;
     if ((cr4_protection & CR4_UMIP) != 0u) {
         if (!load(rf, &rogue, 0, ROGUE_UMIP)) {
             os_print("elf-arch: UMIP witness load failed\n");
@@ -805,6 +804,7 @@ static int verify_arch(void) {
             os_print("elf-arch: UMIP did not trap sgdt\n");
             return 0;
         }
+        umip_vec = (uint64_t)rf->status;
     }
     uint16_t ds, es, ss, fs, gs;
     uintptr_t cr0, cr4;
@@ -900,7 +900,11 @@ int os_user_command(const char *cmd, char *args) {
     else if (equal(cmd, "elf-arch")) {
         if (verify_arch()) {
             os_print("elf-arch ok dirty_traps="); os_number(dirty_traps);
-            os_print(" flag_leaks="); os_number(flag_leaks); os_print("\n");
+            os_print(" flag_leaks="); os_number(flag_leaks);
+            os_print(" smep="); os_number((cr4_protection & CR4_SMEP) != 0u);
+            os_print(" smap="); os_number((cr4_protection & CR4_SMAP) != 0u);
+            os_print(" umip="); os_number((cr4_protection & CR4_UMIP) != 0u);
+            os_print(" umip_vec="); os_number(umip_vec); os_print("\n");
         } else {
             os_print("error: invalid ELF arch state\n");
         }

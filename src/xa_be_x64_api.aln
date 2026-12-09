@@ -84,9 +84,9 @@
        (if (and (fx= (nth 2 ins) 5) (xa-be-x64-sh-overlap-p (nth 3 ins) 32 off)) 'use nil))
       (14
        (if (fx= (nth 2 ins) 5) 'use nil))
-      ((148 40 42 44 187 196 197 120)
+      ((148 40 42 44 187 196 197 210 120)
        (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'use nil))
-      ((41 43 45 188 190)
+      ((41 43 45 188 190 211)
        (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'use nil))
       ((72 73 74)
        (if (fx= (nth 1 ins) 5) 'use nil))
@@ -1350,13 +1350,20 @@
          (call-ar-m (if (fx= (fxand (if (null fscan-fl) 17 fscan-fl) 17) 0)
                       nil
                       (xa-be-x64-collect-fn-arities blks 0 (xa-air-v-nblks blks) fn-lbl-map (map))))
-         (ir-peep (xa-be-x64-peephole-sv ir-raw fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m))
-         (ir-rcs (xa-be-x64-remap-callee-saved ir-peep fr clo-self-vids has-fp-get call-ar-m))
-         (ir-gcd (xa-be-x64-gcd (xa-be-x64-trim-frame ir-rcs fr) fr cmod1 (nth 2 st3) gcd-cold-m))
-         (ccw-res (xa-be-x64-cold-call-wrap ir-gcd air-l-fn fr gcd-cold-m clo-self-vids has-sw has-fp-get call-ar-m (nth 2 st3)))
-         (sw-res (xa-be-x64-shrink-wrap-ex (car ccw-res) air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res)))
+         ;; ISR leaves skip optional peephole/remap/shrink-wrap/compact passes (all pseudo-ops lower before peepholes)
+         ;; so caller-saved prologue saves and epilogue reloads are never elided or reordered.
+         (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr"))
+         (ir-peep (if isr-p ir-raw (xa-be-x64-peephole-sv ir-raw fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m)))
+         (ir-rcs (if isr-p ir-peep (xa-be-x64-remap-callee-saved ir-peep fr clo-self-vids has-fp-get call-ar-m)))
+         (ir-gcd (if isr-p (xa-be-x64-trim-frame ir-rcs fr)
+                   (xa-be-x64-gcd (xa-be-x64-trim-frame ir-rcs fr) fr cmod1 (nth 2 st3) gcd-cold-m)))
+         (ccw-res (if isr-p (cons ir-gcd (nth 2 st3))
+                    (xa-be-x64-cold-call-wrap ir-gcd air-l-fn fr gcd-cold-m clo-self-vids has-sw has-fp-get call-ar-m (nth 2 st3))))
+         (sw-res (if isr-p ccw-res
+                   (xa-be-x64-shrink-wrap-ex (car ccw-res) air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res))))
          (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (not (eq ir-rcs ir-peep))))
-         (ir-clean (xa-be-x64-compact-raw-frame (xa-be-x64-drop-dead-blks (car fx-res) nil) air-l-fn fr noguard-p has-fp-get)))
+         (ir-dead (xa-be-x64-drop-dead-blks (car fx-res) nil))
+         (ir-clean (if isr-p ir-dead (xa-be-x64-compact-raw-frame ir-dead air-l-fn fr noguard-p has-fp-get))))
     (cons (xa-dws-x64-label (xa-be-x64-guard-sink ir-clean (cdr fx-res)) dbg-m fn-lbl)
           (xa-dws-x64-reset (cdr fx-res)))))
 
@@ -2152,10 +2159,23 @@
 (def xa-be-x64-ra-remat (air-fn0 fast-ra-p check-p target nogc-fns)
   (xa-be-x64-ra-remat-ipra air-fn0 fast-ra-p check-p target nogc-fns nil))
 
-;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
-;; function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). A
+;; function holding a dual-width AVX2 select (xa-air-opt-lv-avx2-p) whose allocation leaves a 256-bit instruction
+;; without a register-resident lowering (the fast allocator, or xa-be-x64-wide-unlowered-p: a spilled vector, or a
+;; load / store whose base and offset both spilled) is allocated again with every select sent to its 128-bit arm
+;; (xa-air-opt-lv-avx2-strip-fn), so it never fails to compile.
 (def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m)
-  (let* ((air-fn0 (xa-air-l-r1w-fn air-fn00))
+  (let* ((dual (xa-air-opt-lv-avx2-p air-fn00))
+         (r (if (and dual fast-ra-p) nil (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m))))
+    (if (and dual
+             (or (null r) (xa-be-x64-wide-unlowered-p (nth 0 r) (nth 1 (nth 1 r)) (xa-air-ra-res-loc-map (nth 2 r)))))
+      (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m)
+      r)))
+
+;; xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
+;; first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+(def xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m)
+  (let* ((air-fn0 (xa-be-x64-vsib-fold-fn (xa-air-l-r1w-fn air-fn00)))
          (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc air-fn target nogc-fns) air-fn ipra-m))
          (ra0 (if fast-ra-p
@@ -2173,9 +2193,24 @@
 (def xa-be-x64-compile-fn-ra-sv-td-nhr (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx)
   (xa-be-x64-compile-fn-ra-sv-td-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx nil))
 
-;; xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+;; Attach internal proof metadata once per module compilation, never under a user function's string key.
+(def xa-be-x64-fpx-label-map (labels)
+  (let ((m (if (null labels) (map) labels)))
+    (if (has m 'xa-fpx-preconditions) m (put m 'xa-fpx-preconditions (xa-be-x64-fpx-user-table)))))
+
+;; Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 (def xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
-  (let* ((fn0-name (xa-air-fn-name air-l-fn0))
+  (let* ((rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-runtime-preconditions)))
+         (p (or rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-preconditions)))))
+    (xa-be-x64-compile-fn-legalized (xa-be-x64-legalize-fpx air-l-fn0 p (not (null rt)))
+      fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)))
+
+;; Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
+(def xa-be-x64-compile-fn-legalized (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
+  (cond
+    ((and (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "x64-hw-leaf") (or (null td) (not (xa-tgt-windows-p td)))) (xa-x64-compile-media-leaf (xa-air-fn-name air-l-fn0) cmod))
+    ((and (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani") (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "hw-sha1") (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "noguard") (or (null td) (not (xa-tgt-windows-p td)))) (let ((bl (xa-be-x64-reserve-blk-lbls 2 cmod))) (xa-air-ok (list (xa-be-x64-sha1-hw-ir (xa-be-x64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map) (car bl) (fx+ (car bl) 1)) (cdr bl) (list 0 0 0 'fast (if check-p (list nil 0 t 0) nil))))))
+    (t (let* ((fn0-name (xa-air-fn-name air-l-fn0))
          (nhr-tag (if (pairp nhr-ctx) (car nhr-ctx) nhr-ctx))
          (nhr-tgt (if (pairp nhr-ctx) (cdr nhr-ctx) nil))
          (is-nhr (and (not fast-ra-p)
@@ -2252,7 +2287,20 @@
           (xa-air-ok
             (list ir-list
                   new-cmod
-                  (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)))))))))
+                  (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
+                        ;; The post-emission check's frame facts, so a checked caller can re-check its peepholed IR.
+                        (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)))))))))))
+
+;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+;; the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+(def xa-be-x64-final-ir-err (fname ir meta)
+  (let* ((ca (xa-nth-safe 4 meta))
+         (chk (if (pairp ca)
+                (xa-be-x64-check-ir-full ir (nth 0 ca) (nth 1 ca) (nth 2 ca) (nth 3 ca))
+                (cons nil (list "no post-emission frame facts")))))
+    (if (car chk)
+      nil
+      (cat "Post-peephole IR check failed in " (cat fname (cat ": " (xa-be-x64-join-errs (cdr chk))))))))
 
 ;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
 (def xa-be-x64-compile-fn-ra-sv-td (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
@@ -2293,7 +2341,8 @@
     (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))
 
 ;; Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
-;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+;; caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 (def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra acc)
   (if (null funcs)
     (xa-air-ok (list (reverse acc) cmod))
@@ -2303,9 +2352,14 @@
         res
         (let* ((payload (cdr res))
                (fn-ir (nth 0 payload))
-               (cmod1 (nth 1 payload)))
-          (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
-            nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc)))))))
+               (cmod1 (nth 1 payload))
+               (e (if check-p
+                    (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs)) (xa-peephole-for-mod fn-ir cmod1) (nth 2 payload))
+                    nil)))
+          (if e
+            (xa-air-err e)
+            (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
+              nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc))))))))
 
 ;; Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
 ;; leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
@@ -2315,7 +2369,7 @@
 ;; Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 (def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
   (let ((nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))
-    (xa-be-x64-compile-mod-loop-facts funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
+    (xa-be-x64-compile-mod-loop-facts funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod fast-ra-p check-p target sv-m
       (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) acc)))
 
 ;; Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
@@ -2366,8 +2420,9 @@
 ;; Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
 (def xa-be-x64-emit-air-raw-elf (forms)
   (let* ((pr (xa-air-parse-mod (car forms)))
+         (unit (if (and (car pr) (nth 3 forms)) (xa-air-rt-link-fixture (cdr pr)) (cons (cdr pr) (map))))
          (cr (if (car pr)
-               (xa-be-x64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) nil t)
+               (xa-be-x64-compile-mod-opts (car unit) (cdr unit) (xa-cmod-new) nil t)
                (xa-air-err (cat "parse: " (str (cdr pr)))))))
     (if (xa-air-err-p cr)
       (error (cat "xa-be-x64-emit-air-raw-elf: " (str (cdr cr))))
@@ -2892,6 +2947,7 @@
          (mod0a (xa-cmod-new))
          (mod0 (if (or no-tc strict-tc) (xa-cmod-set-o2 mod0a (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod1r (xa-scan-top-loop-pre mforms mod0))
+         (_ffi (xa-ffi-validate-mod mod1r))
          (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))

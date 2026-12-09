@@ -13,8 +13,10 @@
     mvc__permit mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
     mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
-    mvc__jv-i64! mvc__jv-str! mvc__jv-bool! mvc__json-list mvc__json-cap
-    mvc__col-name-error mvc__schema-symbols mvc__collision-error)
+    mvc__jv-i64! mvc__jv-str! mvc__jv-strq-open!
+    mvc__jv-str-slice-open! mvc__jv-bool!
+    mvc__json-list mvc__json-cap mvc__chunk-kind2-p mvc__chunks-json-cap
+    mvc__col-name-error mvc__schema-symbols mvc__collision-error mvc__col-in-p)
 
   (import result :as res)
   (import mvc.core :as core)
@@ -132,11 +134,12 @@
   (def- dec-pairs () -> str
     "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
 
-  ;; Push a zero-padded 4-digit integer (0..9999) as two inline u16 stores.
+  ;; Push a zero-padded 4-digit integer (0..9999) as one inline u32 store.
   (def- push-4d! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
-    (let* ((hi (fx/ v 100)) (lo (fx- v (fx* hi 100)))
-           ((sb1 !strbuf) (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1)))))
-      (strbuf-push-u16! sb1 (bytes-u16-at tbl (fxshl lo 1)))))
+    (let ((hi (fx/ v 100)))
+      (strbuf-push-u32! sb
+        (fxor (bytes-u16-at tbl (fxshl hi 1))
+              (fxshl (bytes-u16-at tbl (fxshl (fx- v (fx* hi 100)) 1)) 16)))))
 
   ;; Push a positive integer (0..9999) without leading zeros using inline u8/u16 stores.
   (def- push-small! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
@@ -168,32 +171,95 @@
   ;; Lowercase hex digit of nibble v.
   (def- hex-digit ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
-  ;; Append the JSON escape of byte b exactly as json/quote-str writes it: the short escapes for quote, backslash,
-  ;; backspace, form feed, newline, return and tab, and a u00XX escape for any other control or invalid UTF-8 byte.
+  ;; Append the JSON escape of byte b using inline u16 stores for the seven 2-byte escapes, and u00XX for controls/invalid UTF-8.
   (def- push-json-esc! ((sb !strbuf) (b i64)) -> !strbuf
     (case b
-      (34 (strbuf-push-str! sb "\\\""))
-      (92 (strbuf-push-str! sb "\\\\"))
-      (8 (strbuf-push-str! sb "\\b"))
-      (12 (strbuf-push-str! sb "\\f"))
-      (10 (strbuf-push-str! sb "\\n"))
-      (13 (strbuf-push-str! sb "\\r"))
-      (9 (strbuf-push-str! sb "\\t"))
+      (34 (strbuf-push-u16! sb 8796))
+      (92 (strbuf-push-u16! sb 23644))
+      (8 (strbuf-push-u16! sb 25180))
+      (12 (strbuf-push-u16! sb 26204))
+      (10 (strbuf-push-u16! sb 28252))
+      (13 (strbuf-push-u16! sb 29276))
+      (9 (strbuf-push-u16! sb 29788))
       (else (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (hex-digit (fxand (fxshr b 4) 15)))
               (hex-digit (fxand b 15))))))
 
-  ;; Append s[i..n) JSON-escaped: plain runs (scan-plain, as json/quote-str uses) are copied in bulk.
+  ;; Append s[i..n) JSON-escaped using direct SIMD bytes-find-json-special with a 1-byte tail fast path.
   (def- push-json-body! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
-    (let* ((j (scan/scan-plain s i n)) ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
-      (if (fx>= j n) sb1 (push-json-body! (push-json-esc! sb1 (byte s j)) s (fx+ j 1) n))))
+    (cond
+      ((fx>= i n) sb)
+      ((fx= (fx+ i 1) n)
+       (let ((b (byte s i)))
+         (if (and (fx>= b 32) (fx< b 128) (not (fx= b 34)) (not (fx= b 92)))
+           (strbuf-push-byte! sb b)
+           (push-json-esc! sb b))))
+      (t
+       (let ((j0 (bytes-find-json-special s i n)))
+         (if (fx>= j0 n)
+           (strbuf-push-slice! sb s i n)
+           (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 n)))
+                  ((sb1 !strbuf) (cond
+                                   ((fx> j (fx+ i 1)) (strbuf-push-slice! sb s i j))
+                                   ((fx> j i) (strbuf-push-byte! sb (byte s i)))
+                                   (t sb))))
+             (if (fx>= j n) sb1 (push-json-body! (push-json-esc! sb1 (byte s j)) s (fx+ j 1) n))))))))
+
+  ;; Append JSON-escaped body of string v without closing quote onto sb1 (which already ends with opening quote).
+  (def- push-quoted-str-open! ((sb1 !strbuf) (v str)) -> !strbuf
+    (let* ((n (len v))
+           (j0 (bytes-find-json-special v 0 n)))
+      (cond
+        ((fx>= j0 n) (strbuf-push-str! sb1 v))
+        ((fx< (byte v j0) 128)
+         (let* (((sb2 !strbuf) (if (fx> j0 0) (strbuf-push-slice! sb1 v 0 j0) sb1))
+                ((sb3 !strbuf) (push-json-esc! sb2 (byte v j0))))
+           (push-json-body! sb3 v (fx+ j0 1) n)))
+        (t
+         (let* ((j (scan/scan-plain v j0 n))
+                ((sb2 !strbuf) (if (fx> j 0) (strbuf-push-slice! sb1 v 0 j) sb1)))
+           (if (fx>= j n) sb2 (push-json-body! (push-json-esc! sb2 (byte v j)) v (fx+ j 1) n)))))))
+
+  ;; Append prefix-q (ending with opening quote) and JSON-escaped body of v without closing quote (fused into next prefix).
+  (def mvc__jv-strq-open! ((sb !strbuf) (prefix-q str) (v str)) -> !strbuf
+    (push-quoted-str-open! (strbuf-push-str! sb prefix-q) v))
 
   ;; Append a pre-rendered JSON member prefix and an RFC 8259 quoted string value (the bytes of json/quote-str v),
   ;; streamed with no intermediate string.
   (def mvc__jv-str! ((sb !strbuf) (prefix str) (v str)) -> !strbuf
-    (strbuf-push-byte! (push-json-body! (strbuf-push-byte! (strbuf-push-str! sb prefix) 34) v 0 (len v)) 34))
+    (strbuf-push-byte! (push-quoted-str-open! (strbuf-push-byte! (strbuf-push-str! sb prefix) 34) v) 34))
+
+  ;; Append prefix-q (ending with opening quote) and JSON-escaped slice s[lo..hi) without closing quote (fused into next prefix).
+  (def mvc__jv-str-slice-open! ((sb !strbuf) (prefix-q str) (s str) (lo i64) (hi i64)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb prefix-q))
+           (j0 (bytes-find-json-special s lo hi)))
+      (cond
+        ((fx>= j0 hi) (if (fx> hi lo) (strbuf-push-slice! sb1 s lo hi) sb1))
+        ((fx< (byte s j0) 128)
+         (let* (((sb2 !strbuf) (if (fx> j0 lo) (strbuf-push-slice! sb1 s lo j0) sb1))
+                ((sb3 !strbuf) (push-json-esc! sb2 (byte s j0))))
+           (push-json-body! sb3 s (fx+ j0 1) hi)))
+        (t
+         (let* ((j (scan/scan-plain s j0 hi))
+                ((sb2 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb1 s lo j) sb1)))
+           (if (fx>= j hi) sb2 (push-json-body! (push-json-esc! sb2 (byte s j)) s (fx+ j 1) hi)))))))
 
   ;; Initial capacity for the JSON array of n serialized records, sized to avoid regrowth while staying nursery-friendly.
   (def mvc__json-cap ((n i64)) -> i64 (if (fx> n 6144) 1048576 (fx+ 64 (fx* 160 n))))
+
+  ;; True iff s is a valid kind-2 packed row-list chunk ([u32=1, u8=2, u32=cnt, ...]).
+  (def mvc__chunk-kind2-p ((s str)) -> bool
+    (and (fx>= (len s) 9) (fx= (bytes-u32-at s 0) 1) (fx= (byte s 4) 2)))
+
+  ;; Sum encoded row counts across kind-2 chunks in cs.
+  (def- chunks-row-count ((cs (list str)) (acc i64)) -> i64
+    (if (null cs)
+      acc
+      (let ((s (car cs)))
+        (chunks-row-count (cdr cs) (if (mvc__chunk-kind2-p s) (fx+ acc (bytes-u32-at s 5)) acc)))))
+
+  ;; Upfront JSON !strbuf capacity for streaming packed kind-2 row chunks cs.
+  (def mvc__chunks-json-cap ((cs (list str))) -> i64
+    (mvc__json-cap (chunks-row-count cs 0)))
 
   ;; Append a pre-rendered JSON member prefix and a boolean value.
   (def mvc__jv-bool! ((sb !strbuf) (prefix str) (v bool)) -> !strbuf
@@ -248,16 +314,23 @@
   (def mvc__schema-symbols ((n str) (fs (list str))) -> (list str)
     (append fs (struct-names n fs
                  (list (cat n "-table-id") (cat n "-schema") (cat n "-unique-cols") (cat n "->dbrow") (cat "dbrow->" n)
-                       (cat "packed->" n)
+                       (cat "packed->" n) (cat "packed->" n "-json!")
+                       (cat "packed->" n "-json-at!")
+                       (cat "packed->" n "-rows-json!") (cat "packed->" n "-chunks-json")
                        (cat n "-permit-create") (cat n "-permit-update") (cat n "-changeset-create")
                        (cat n "-changeset-update") (cat n "->json") (cat n "s->json") (cat n "->json!")
-                       (cat n "s->json!") (cat n "-api-name") (cat n "-api-fields") (cat n "-api-secret-names")))))
+                       (cat n "s->json!") (cat n "-api-name") (cat n "-api-fields") (cat n "-api-secret-names")
+                       (cat n "-changeset-update-only") (cat n "-pk-auto-p")))))
 
   ;; defschema collision rule ("" when allowed): no symbol of mvc__schema-symbols may repeat (catching, e.g., a
   ;; with-title column next to title, a schema column, or a user row-ver column).
   (def mvc__collision-error ((n str) (fs (list str))) -> str
     (let ((d (first-dup (mvc__schema-symbols n fs))))
       (if (equal d "") "" (cat "defschema: generated symbol collision on " d))))
+
+  ;; True iff column name c is listed in cols (the runtime gate of <n>-changeset-update-only).
+  (def mvc__col-in-p ((cols (list str)) (c str)) -> bool
+    (cond ((null cols) nil) ((equal (car cols) c) t) (t (mvc__col-in-p (cdr cols) c))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Macro-time clause parsing & checks (expansion only)
@@ -668,15 +741,20 @@
     (if (null vs) nil (cons (cons 'mvc_validator (cons c (car vs))) (map-validators n c (cdr vs)))))
 
   ;; let* bindings threading changeset symbols mvc_cs0 -> mvc_cs<k> through steps; returns (bindings . last-sym).
-  (def- thread-steps (n steps i acc)
+  ;; When gate names a (list str) symbol, each step runs only if its column is listed there.
+  (def- thread-steps (n steps i acc gate)
     (if (null steps)
       (cons (reverse acc) (mksym "mvc_cs" (str i)))
       (let* ((st (car steps))
              (prev (mksym "mvc_cs" (str i)))
-             (form (if (eq (car st) 'mvc_validator)
-                     (validator-form n (nth 1 st) (cdr (cdr st)) prev)
-                     (cons (car st) (cons prev (cdr st))))))
-        (thread-steps n (cdr steps) (+ i 1) (cons (list (mksym "mvc_cs" (str (+ i 1))) form) acc)))))
+             (vstep (eq (car st) 'mvc_validator))
+             (form0 (if vstep
+                      (validator-form n (nth 1 st) (cdr (cdr st)) prev)
+                      (cons (car st) (cons prev (cdr st)))))
+             (form (if (null gate)
+                     form0
+                     `(if (mvc.schema/mvc__col-in-p ,gate ,(if vstep (col-str (nth 1 st)) (nth 2 st))) ,form0 ,prev))))
+        (thread-steps n (cdr steps) (+ i 1) (cons (list (mksym "mvc_cs" (str (+ i 1))) form) acc) gate))))
 
   ;; <n>-changeset-create and <n>-changeset-update definitions.
   (def- gen-changesets (name n cols)
@@ -684,8 +762,8 @@
            (ctor (mksym "make-" n))
            (cargs (map-create-args cols 'mvc_p))
            (uargs (map-update-args n cols 'mvc_p 'mvc_old))
-           (cthread (thread-steps n (check-steps n cols 'mvc_p 'create) 0 nil))
-           (uthread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil)))
+           (cthread (thread-steps n (check-steps n cols 'mvc_p 'create) 0 nil nil))
+           (uthread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil nil)))
       `((def ,(mksym n "-changeset-create") ((mvc_p mvc.core/PermittedParams) ,@(create-params cols))
             -> (mvc.core/Changeset ,tyname)
           (let* ((mvc_cs0 (mvc.changeset/cs-for-create (quote ,(sym n)) (,ctor ,@cargs)))
@@ -697,6 +775,26 @@
                             (,ctor ,@uargs)))
                  ,@(car uthread))
             ,(cdr uthread))))))
+
+  ;; <n>-changeset-update-only: <n>-changeset-update restricted to the listed columns. Only listed update-permitted
+  ;; columns are read from mvc_p (every other column keeps mvc_old), and only their type checks and validators run.
+  (def- gen-changeset-only (name n cols)
+    (let ((oargs (map-update-only-args n cols 'mvc_p 'mvc_old 'mvc_cols))
+          (othread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil 'mvc_cols)))
+      `((def ,(mksym n "-changeset-update-only") ((mvc_old ,name) (mvc_p mvc.core/PermittedParams) (mvc_cols (list str)))
+            -> (mvc.core/Changeset ,name)
+          (let* ((mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old)
+                            (,(mksym "make-" n) ,@oargs)))
+                 ,@(car othread))
+            ,(cdr othread))))))
+
+  ;; Constructor arguments for update-only: a listed update-permitted column from p (falling back to old), else old.
+  (def- map-update-only-args (n cols p old gate)
+    (if (null cols)
+      nil
+      (let* ((c (car cols)) (o (acc-call n c old)))
+        (cons (if (col-pu c) `(if (mvc.schema/mvc__col-in-p ,gate ,(col-str c)) ,(permitted-read c p o) ,o) o)
+              (map-update-only-args n (cdr cols) p old gate)))))
 
   ;; Constructor arguments for create.
   (def- map-create-args (cols p)
@@ -710,28 +808,95 @@
         (cons (if (col-pu c) (permitted-read c p (acc-call n c old)) (acc-call n c old))
               (map-update-args n (cdr cols) p old)))))
 
-  ;; let* bindings appending every exposed column as a JSON member to !strbuf symbols mvc_sb<i>.
-  (def- json-binds (n cols x i first acc)
+  ;; let* bindings appending every exposed column as a JSON member, fusing any trailing str quote into the next prefix.
+  ;; Returns (bindings . (count . last-was-str)).
+  (def- json-binds (n cols x i first prev-str acc)
     (cond
-      ((null cols) (cons (reverse acc) i))
-      ((not (col-expose (car cols))) (json-binds n (cdr cols) x i first acc))
+      ((null cols) (cons (reverse acc) (cons i prev-str)))
+      ((not (col-expose (car cols))) (json-binds n (cdr cols) x i first prev-str acc))
       (t
        (let* ((c (car cols))
               (ty (col-type c))
-              (w (cond ((eq ty 'i64) 'mvc.schema/mvc__jv-i64!) ((eq ty 'str) 'mvc.schema/mvc__jv-str!)
+              (is-str (eq ty 'str))
+              (w (cond ((eq ty 'i64) 'mvc.schema/mvc__jv-i64!) (is-str 'mvc.schema/mvc__jv-strq-open!)
                        (t 'mvc.schema/mvc__jv-bool!)))
-              (prefix (cat (if first "{\"" ",\"") (col-str c) "\":"))
+              (lead (cond (first "{\"") (prev-str "\",\"") (t ",\"")))
+              (prefix (cat lead (col-str c) (if is-str "\":\"" "\":")))
               (prev (mksym "mvc_sb" (str i))))
-         (json-binds n (cdr cols) x (+ i 1) nil
+         (json-binds n (cdr cols) x (+ i 1) nil is-str
            (cons (list (list (mksym "mvc_sb" (str (+ i 1))) '!strbuf) (list w prev prefix (acc-call n c x))) acc))))))
+
+  ;; Generate length bindings ((mvc_l<i> (bytes-u32-at s (fx+ mvc_o<i> 1))) ...) for str columns inside validated range.
+  (def- gen-packed-str-lens (cols s i)
+    (if (null cols)
+      nil
+      (let ((rest (gen-packed-str-lens (cdr cols) s (+ i 1))))
+        (if (eq (col-type (car cols)) 'str)
+          (let ((o (mksym "mvc_o" (str i))))
+            (cons (list (mksym "mvc_l" (str i)) `(if (and (fx>= ,o mvc_hdr) (fx<= (fx+ ,o 5) mvc_end)) (bytes-u32-at ,s (fx+ ,o 1)) 0)) rest))
+          rest))))
+
+  ;; Single-column inline validation expression using pre-bound mvc_l<i> for str columns.
+  (def- gen-packed-col-ok-fast (ty s o lsym hdr end)
+    (cond
+      ((eq ty 'i64)
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 9) ,end) (fx= (byte ,s ,o) 1)
+             (let ((mvc_b7 (byte ,s (fx+ ,o 8)))) (or (fx<= mvc_b7 15) (fx>= mvc_b7 240)))))
+      ((eq ty 'str)
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 5) ,end) (fx= (byte ,s ,o) 3) (fx<= (fx+ (fx+ ,o 5) ,lsym) ,end)))
+      (t
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 2) ,end) (fx= (byte ,s ,o) 4) (fx<= (byte ,s (fx+ ,o 1)) 1)))))
+
+  ;; Conjunction of inline validation checks using pre-bound mvc_l<i> for str columns.
+  (def- gen-packed-checks-fast (cols s hdr end i)
+    (if (null cols)
+      nil
+      (cons (gen-packed-col-ok-fast (col-type (car cols)) s (mksym "mvc_o" (str i)) (mksym "mvc_l" (str i)) hdr end)
+            (gen-packed-checks-fast (cdr cols) s hdr end (+ i 1)))))
+
+  ;; Build let* bindings streaming every exposed column from validated packed-row offsets mvc_o<col-i>, fusing str closing quotes.
+  ;; When row-first-sym is non-nil, the first exposed column conditionally emits "{" (first row) or ",{" (subsequent rows).
+  ;; Returns (bindings . (count . last-was-str)).
+  (def- packed-json-binds (cols s col-i sb-i first prev-str row-first-sym acc)
+    (cond
+      ((null cols) (cons (reverse acc) (cons sb-i prev-str)))
+      ((not (col-expose (car cols))) (packed-json-binds (cdr cols) s (+ col-i 1) sb-i first prev-str row-first-sym acc))
+      (t
+       (let* ((c (car cols))
+              (ty (col-type c))
+              (is-str (eq ty 'str))
+              (o (mksym "mvc_o" (str col-i)))
+              (lsym (mksym "mvc_l" (str col-i)))
+              (prev (mksym "mvc_sb" (str sb-i)))
+              (tail (cat (col-str c) (if is-str "\":\"" "\":")))
+              (prefix (if (and first (not (null row-first-sym)))
+                        `(if ,row-first-sym ,(cat "{\"" tail) ,(cat ",{\"" tail))
+                        (cat (cond (first "{\"") (prev-str "\",\"") (t ",\"")) tail)))
+              (expr (cond
+                      ((eq ty 'i64) `(mvc.schema/mvc__jv-i64! ,prev ,prefix (bytes-i64-at ,s (fx+ ,o 1))))
+                      (is-str
+                       `(let ((mvc_lo (fx+ ,o 5)))
+                          (mvc.schema/mvc__jv-str-slice-open! ,prev ,prefix ,s mvc_lo (fx+ mvc_lo ,lsym))))
+                      (t `(mvc.schema/mvc__jv-bool! ,prev ,prefix (fx= (byte ,s (fx+ ,o 1)) 1))))))
+         (packed-json-binds (cdr cols) s (+ col-i 1) (+ sb-i 1) nil is-str row-first-sym
+           (cons (list (list (mksym "mvc_sb" (str (+ sb-i 1))) '!strbuf) expr) acc))))))
+
+  ;; Close a JSON object buffer after the last exposed column (32034 = '"}' as little-endian u16 when last was str).
+  (def- json-close-expr (cnt last-str)
+    (if (= cnt 0)
+      '(strbuf-push-str! mvc_sb0 "{}")
+      (let ((last-sb (mksym "mvc_sb" (str cnt))))
+        (if last-str `(strbuf-push-u16! ,last-sb 32034) `(strbuf-push-byte! ,last-sb 125)))))
 
   ;; <n>->json!, <n>->json, <n>s->json! and <n>s->json definitions (ONLY :expose t columns). The ! forms append
   ;; to a caller buffer, so a list serializes into one pre-sized buffer with no per-record or per-field strings.
   (def- gen-json (name n cols)
-    (let* ((jb (json-binds n cols 'mvc_x 0 t nil))
-           (body (if (= (cdr jb) 0)
+    (let* ((jb (json-binds n cols 'mvc_x 0 t nil nil))
+           (cnt (car (cdr jb)))
+           (last-str (cdr (cdr jb)))
+           (body (if (= cnt 0)
                    '(strbuf-push-str! mvc_sb0 "{}")
-                   `(let* ,(car jb) (strbuf-push-byte! ,(mksym "mvc_sb" (str (cdr jb))) 125)))))
+                   `(let* ,(car jb) ,(json-close-expr cnt last-str)))))
       `((def ,(mksym n "->json!") ((mvc_sb0 !strbuf) (mvc_x ,name)) -> !strbuf ,body)
         (def ,(mksym n "->json") ((mvc_x ,name)) -> str (strbuf-to-str (,(mksym n "->json!") (strbuf-new 128) mvc_x)))
         (def ,(mksym n "s->json!") ((mvc_sb !strbuf) (mvc_xs (list ,name)) (mvc_first bool)) -> !strbuf
@@ -746,6 +911,7 @@
   (def- gen-meta (name n tid ver cols us)
     (let ((pkc (car cols)))
       `((def ,(mksym n "-table-id") () -> i64 ,tid)
+        (def ,(mksym n "-pk-auto-p") () -> bool ,(if (col-auto pkc) t nil))
         (def ,(mksym n "-schema") () -> db.types/TableSchema
           (db.types/make-tableschema ,tid ,n ,ver ,(col-str pkc) (list ,@(gen-coldefs cols))
             (list ,@(gen-indexdefs n cols us)) (quote raft)))
@@ -773,6 +939,85 @@
                 (if (equal mvc_why "")
                   (result/Ok (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
                   (result/Err mvc_why)))))
+        (def ,(mksym "packed->" n "-json-at!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64) (mvc_end i64)) -> !strbuf
+          ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
+             (let* ((pjb (packed-json-binds cols 'mvc_s 0 0 t nil nil nil))
+                    (pcnt (car (cdr pjb)))
+                    (plast-str (cdr (cdr pjb)))
+                    (pbody (if (= pcnt 0)
+                             '(strbuf-push-str! mvc_sb0 "{}")
+                             `(let* ,(car pjb) ,(json-close-expr pcnt plast-str)))))
+               `(if (or (fx< mvc_p 0) (fx< mvc_end (fx+ mvc_p ,(+ 16 (* 4 (len cols))))) (fx> mvc_end (len mvc_s))
+                        (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
+                        (let ((mvc_pb7 (byte mvc_s (fx+ mvc_p 7)))) (and (fx> mvc_pb7 15) (fx< mvc_pb7 240))))
+                  mvc_sb0
+                  (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                         ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
+                         ,@(gen-packed-str-lens cols 'mvc_s 0))
+                    (if (and ,@(gen-packed-checks-fast cols 'mvc_s 'mvc_hdr 'mvc_end 0)
+                             (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
+                      ,pbody
+                      mvc_sb0))))
+             `(let ((mvc_why (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
+                (if (equal mvc_why "")
+                  (,(mksym n "->json!") mvc_sb0 (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
+                  mvc_sb0))))
+        (def ,(mksym "packed->" n "-json!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64)) -> !strbuf
+          (,(mksym "packed->" n "-json-at!") mvc_sb0 mvc_s mvc_p (mvc.rowpack/rowpack-row-next mvc_s mvc_p)))
+        (def ,(mksym "packed->" n "-rows-json!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64) (mvc_k i64)
+                                                  (mvc_first bool) (mvc_rest (list str)))
+            -> (result/Result str mvc.core/RepoErr)
+          (let ((mvc_slen (len mvc_s)))
+            (if (fx<= mvc_k 0)
+              (if (fx= mvc_p mvc_slen)
+                (if (null mvc_rest)
+                  (result/Ok (strbuf-to-str (strbuf-push-byte! mvc_sb0 93)))
+                  (let ((mvc_ns (car mvc_rest)))
+                    (if (not (mvc.schema/mvc__chunk-kind2-p mvc_ns))
+                      (result/Err (mvc.core/RepoErrInternal "bad rows"))
+                      (,(mksym "packed->" n "-rows-json!") mvc_sb0 mvc_ns 9 (bytes-u32-at mvc_ns 5) mvc_first (cdr mvc_rest)))))
+                (result/Err (mvc.core/RepoErrInternal "trailing packed row bytes")))
+              (let ((mvc_end (if (or (fx< mvc_p 0) (fx> (fx+ mvc_p 16) mvc_slen)) -1
+                               (let ((mvc_e0 (bytes-u32-at mvc_s (fx+ mvc_p 12))))
+                                 (if (and (fx> mvc_e0 mvc_p) (fx<= mvc_e0 mvc_slen)) mvc_e0 -1)))))
+                (if (fx< mvc_end 0)
+                  (result/Err (mvc.core/RepoErrInternal "truncated packed row"))
+                  ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
+                     (let* ((rjb (packed-json-binds cols 'mvc_s 0 0 t nil 'mvc_first nil))
+                            (rcnt (car (cdr rjb)))
+                            (rlast-str (cdr (cdr rjb)))
+                            (rbody (if (= rcnt 0)
+                                     '(strbuf-push-str! mvc_sb0 (if mvc_first "{}" ",{}"))
+                                     `(let* ,(car rjb) ,(json-close-expr rcnt rlast-str)))))
+                       `(if (or (fx< mvc_end (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                                (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
+                                (let ((mvc_pb7 (byte mvc_s (fx+ mvc_p 7)))) (and (fx> mvc_pb7 15) (fx< mvc_pb7 240))))
+                          (result/Err (mvc.core/RepoErrDecode "rowpack: malformed row"))
+                          (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                                 ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
+                                 ,@(gen-packed-str-lens cols 'mvc_s 0))
+                            (if (and ,@(gen-packed-checks-fast cols 'mvc_s 'mvc_hdr 'mvc_end 0)
+                                     (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
+                              (,(mksym "packed->" n "-rows-json!") ,rbody mvc_s mvc_end (fx- mvc_k 1) nil mvc_rest)
+                              (result/Err (mvc.core/RepoErrDecode "rowpack: malformed row"))))))
+                     `(let* (((mvc_sb1 !strbuf) (if mvc_first mvc_sb0 (strbuf-push-byte! mvc_sb0 44)))
+                             (mvc_n0 (strbuf-len mvc_sb1))
+                             ((mvc_sb2 !strbuf) (,(mksym "packed->" n "-json-at!") mvc_sb1 mvc_s mvc_p mvc_end)))
+                        (if (fx= (strbuf-len mvc_sb2) mvc_n0)
+                          (result/Err (mvc.core/RepoErrDecode "rowpack: malformed row"))
+                          (,(mksym "packed->" n "-rows-json!") mvc_sb2 mvc_s mvc_end (fx- mvc_k 1) nil mvc_rest)))))))))
+        (def ,(mksym "packed->" n "-chunks-json") ((mvc_r (result/Result (list str) mvc.core/RepoErr)))
+            -> (result/Result str mvc.core/RepoErr)
+          (result/result-and-then mvc_r
+            (lambda ((mvc_cs (list str))) -> (result/Result str mvc.core/RepoErr)
+              (if (null mvc_cs)
+                (result/Ok "[]")
+                (let ((mvc_s0 (car mvc_cs)))
+                  (if (not (mvc.schema/mvc__chunk-kind2-p mvc_s0))
+                    (result/Err (mvc.core/RepoErrInternal "bad rows"))
+                    (,(mksym "packed->" n "-rows-json!")
+                      (strbuf-push-byte! (strbuf-new (mvc.schema/mvc__chunks-json-cap mvc_cs)) 91)
+                      mvc_s0 9 (bytes-u32-at mvc_s0 5) t (cdr mvc_cs))))))))
         (def ,(mksym n "-permit-create") ((mvc_raw mvc.core/RawParams))
             -> (result/Result mvc.core/PermittedParams mvc.core/ParamErr)
           (mvc.schema/mvc__permit mvc_raw (list ,@(permitted-names cols 'create))))
@@ -821,6 +1066,7 @@
               ,@(gen-meta name n tid (nth 1 parsed) cols (nth 4 parsed))
               ,@(gen-api n cols)
               ,@(gen-changesets name n cols)
+              ,@(gen-changeset-only name n cols)
               ,@(gen-json name n cols)))))))
 
   ;; ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
-# [Alien pure view (python) | 19 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 25 fns, 2 structs | 15 effectful]
 from __future__ import annotations
+from dataclasses import dataclass
 from typing import Annotated, Any
 def map_put(m, k, v): return {**m, k: v}
 def cons(a, b): return (a, b)
@@ -46,7 +47,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_client
 
-# export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
+# export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
 
 import acr_net as net
 
@@ -577,4 +578,172 @@ def acr_http_client__https_fetch_dial_impl[K, U](dial_ip: str, port: int, sni: s
             return None
         else:
             return acr_http_client__tls_exchange_once(conn, sni, port, method, req_path, headers, body, timeout_ms)
+
+# Typed final response: status, version, raw header lines (name . value) in wire order, the final head's raw byte
+# count, the body, and whether the connection may be pooled (RFC 9112 framing, no bytes past the body).
+@dataclass(frozen=True)
+class AcrHttpClient__HttpRespEx:
+    status: int
+    version: str
+    header_list: list[tuple[str, str]]
+    head_bytes: int
+    body: str
+    keep_alive: bool
+
+# Outcome of an -ex read: tag 'ok (resp set), 'timeout, 'head-too-large, 'body-too-large, 'protocol, 'closed (clean
+# EOF before any response byte), 'reset0 (a read failure before any byte) or 'reset; a detail, the rest and the source.
+@dataclass(frozen=True)
+class AcrHttpClient__HttpReadEx:
+    tag: str
+    why: str
+    resp: AcrHttpClient__HttpRespEx | None
+    rest: str
+    src: Dlsrc
+
+# HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
+# head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
+# local
+def acr_http_client__ex_fail(r: Dlres, first: bool, big: str) -> AcrHttpClient__HttpReadEx:
+    tg = dlres_tag(r)
+    return acr_http_client__make_httpreadex(
+        (sym("timeout") if al_eq(tg, sym("timeout")) else (big if al_eq(tg, sym("too-large")) else (sym("closed") if (al_truthy(first) and al_eq(tg, sym("eof"))) else (sym("reset0") if (al_truthy(first) and al_eq(tg, sym("err"))) else (sym("reset") if (al_eq(tg, sym("err")) or
+            al_eq(tg, sym("err-partial")) or
+            al_eq(tg, sym("eof")) or
+            al_eq(tg, sym("eof-partial"))) else sym("protocol")))))),
+        dlres_data(r),
+        None,
+        "",
+        dlres_src(r)
+    )
+
+# Raw (name . OWS-trimmed value) header lines of the validated head blk[i, n) in wire order.
+# local
+def acr_http_client__raw_header_list(blk: str, i: int, n: int, acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if (i >= n):
+        return reverse(acc)
+    else:
+        e0 = string_find(blk, "\r\n", i)
+        e = (n if ((e0 < 0) or (e0 > n)) else e0)
+        c = bytes_find_byte(blk, i, 58)
+        return acr_http_client__raw_header_list(blk, al_wrap((e + 2)), n, (
+            acc
+            if ((c < 0) or (c > e))
+            else cons(cons(al_sub(blk, i, c), http_trim_ows(al_sub(blk, al_wrap((c + 1)), e))), acc)
+        ))
+
+# One HTTP/1.1 response from s (buf already buffered) before the absolute monotonic deadline dl: the raw bytes of every
+# interim 1xx head (at most 8; 101 is 'protocol "switching-protocols") and of the final head count against one
+# cumulative max-head cap, enforced before any body byte is parsed or read; the body is capped at max-body.
+# !caps: !io
+def acr_http_client__read_http_response_ex(s: Dlsrc, buf: str, method: str, dl: int, max_head: int, max_body: int) -> AcrHttpClient__HttpReadEx:
+    return acr_http_client__resp_ex_loop(s, buf, method, dl, max_head, max_body, 0, 0)
+
+# read-http-response-ex over a TLS 1.3 connection (the result's source carries the latest connection).
+# !caps: !io
+def acr_http_client__tls_read_http_response_ex(conn: tls.Tlsconnection, buf: str, method: str, dl: int, max_head: int, max_body: int) -> AcrHttpClient__HttpReadEx:
+    return acr_http_client__read_http_response_ex(dltls(conn), buf, method, dl, max_head, max_body)
+
+# Head loop of read-http-response-ex: used raw head bytes so far and n interim heads consumed.
+# local
+# !caps: !io
+def acr_http_client__resp_ex_loop(s: Dlsrc, buf: str, method: str, dl: int, max_head: int, max_body: int, used: int, n: int) -> AcrHttpClient__HttpReadEx:
+    hr = (
+        make_dlres(sym("too-large"), "head too large", "", s)
+        if (al_wrap((max_head - used)) < 4)
+        else read_header_range_dl(s, buf, "\r\n\r\n", al_wrap((al_wrap((max_head - used)) - 4)), dl)
+    )
+    if (not al_eq(dlres_tag(hr), sym("ok"))):
+        return acr_http_client__ex_fail(hr, al_bool(al_num_eq(used, 0)), sym("head-too-large"))
+    else:
+        blk = dlres_data(hr)
+        s1 = dlres_src(hr)
+        fc0 = string_find(blk, "\r\n", 0)
+        fc = (al_len(blk) if (fc0 < 0) else fc0)
+        hs = (al_len(blk) if (fc0 < 0) else al_wrap((fc0 + 2)))
+        sl = (
+            parse_status_line(al_sub(blk, 0, fc))
+            if al_truthy(http_head_framing_ok_p(blk))
+            else [sym("err"), "invalid header framing", 0, ""]
+        )
+        hm = http_parse_headers(blk, hs, al_len(blk))
+        st = al_at(sl, 2)
+        if ((not al_eq(al_at(sl, 0), sym("ok"))) or (hm is None)):
+            return acr_http_client__make_httpreadex(sym("protocol"), "malformed response head", None, "", s1)
+        elif al_num_eq(st, 101):
+            return acr_http_client__make_httpreadex(sym("protocol"), "switching-protocols", None, "", s1)
+        elif ((st >= 100) and (st < 200)):
+            if (n >= 8):
+                return acr_http_client__make_httpreadex(sym("head-too-large"), "too many interim heads", None, "", s1)
+            else:
+                return acr_http_client__resp_ex_loop(s1, dlres_rest(hr), method, dl, max_head, max_body, al_wrap((used + al_wrap((al_len(blk) + 4)))), al_wrap((n + 1)))
+        else:
+            return acr_http_client__resp_ex_body(s1, dlres_rest(hr), method, dl, max_body, al_at(sl, 1), st, hm, acr_http_client__raw_header_list(blk, hs, al_len(blk), None), al_wrap((al_len(blk) + 4)))
+
+# Body of a final response (RFC 9112 framing: HEAD, 204 and 304 have none; Transfer-Encoding with Content-Length,
+# a non-chunked coding or a bad length is 'protocol; a declared length over max-body fails before any body read).
+# local
+# !caps: !io
+def acr_http_client__resp_ex_body(s: Dlsrc, rest: str, method: str, dl: int, max_body: int, ver: str, status: int, hm: Httpheaders, hl: list[tuple[str, str]], hb: int) -> AcrHttpClient__HttpReadEx:
+    has_te = al_bool(("transfer-encoding" in hm))
+    has_cl = al_bool(("content-length" in hm))
+    te0 = (hm.get("transfer-encoding") if al_truthy(has_te) else "")
+    te = (te0 if stringp(te0) else "")
+    cl0 = (hm.get("content-length") if al_truthy(has_cl) else "")
+    cl = (http_parse_nonneg_int(cl0) if stringp(cl0) else -1)
+    no_body = (
+        al_equal(method, "HEAD") or
+        (
+            al_bool(al_num_eq(status, 204)) or
+            (
+                al_bool(al_num_eq(status, 304)) or
+                (al_equal(method, "CONNECT") and (al_bool((status >= 200)) and al_bool((status < 300))))
+            )
+        )
+    )
+    br = (make_dlres(sym("ok"), "", rest, s) if al_truthy(no_body) else (make_dlres(sym("bad"), "transfer-encoding with content-length", "", s) if (al_truthy(has_te) and al_truthy(has_cl)) else ((
+        read_chunked_loop_dl(s, rest, max_body, dl, 0, None)
+        if al_equal(http_ascii_lower(http_trim_ows(te)), "chunked")
+        else make_dlres(sym("bad"), "unsupported transfer encoding", "", s)
+    ) if al_truthy(has_te) else (make_dlres(sym("bad"), "invalid content length", "", s) if (al_truthy(has_cl) and (cl < 0)) else (make_dlres(sym("too-large"), "body too large", "", s) if (al_truthy(has_cl) and (cl > max_body)) else (read_exact_loop_dl(s, rest, cl, dl) if al_truthy(has_cl) else read_until_eof_dl(s, (None if al_equal(rest, "") else [rest]), al_len(rest), max_body, dl)))))))
+    if (not al_eq(dlres_tag(br), sym("ok"))):
+        return acr_http_client__ex_fail(br, None, sym("body-too-large"))
+    else:
+        return acr_http_client__make_httpreadex(
+            sym("ok"),
+            "",
+            acr_http_client__make_httprespex(
+                status,
+                ver,
+                hl,
+                hb,
+                dlres_data(br),
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        http_should_keep_alive_p(ver, hm)
+                                        if al_truthy((lambda __xar_m: (al_bool(al_num_eq(al_len(tls.acr_tls_read_ahead(c)), 0)) if False else True))(dlres_src(br)))
+                                        else None
+                                    )
+                                    if (not (al_truthy(has_te) and al_equal(ver, "HTTP/1.0")))
+                                    else None
+                                )
+                                if al_num_eq(al_len(dlres_rest(br)), 0)
+                                else None
+                            )
+                            if al_truthy((has_te if al_truthy(has_te) else has_cl))
+                            else None
+                        )
+                        if (not al_equal(method, "CONNECT"))
+                        else None
+                    )
+                    if (not al_truthy(no_body))
+                    else None
+                )
+            ),
+            dlres_rest(br),
+            dlres_src(br)
+        )
 

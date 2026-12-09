@@ -1150,7 +1150,7 @@ pub fn xa_gtyp_eval_vecref_slot(hn: Val, arg0: Val, idx: Val, t0: Val, arg_vals:
             st0
         );
         if ((!tm.is_none()) && (nth(3, tm)).is_none() && (idx <= xa_list_len(nth(2, tm)))) {
-            cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), None, st0, None), dyn1)
+            cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), xa_gtyp_tm_own_tmap(tm), st0, None), dyn1)
         } else {
             xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1)
         }
@@ -1391,7 +1391,8 @@ pub fn xa_gtyp_apply_known_empty_p(rem_vals: Val, rem_orig: Val, env: Val, state
 }
 
 /// Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
-/// `functionp`-refined rigid callables with arguments, rejects untyped callables receiving typed `(pid ...)` under
+/// `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
+/// obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
 /// `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
 pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
     let ft0 = xa_gtyp_deref(head(arg_vals), head(dyn_));
@@ -1401,6 +1402,7 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
                 (!(al_truthy(&(xa_gtyp_apply_known_empty_p(tail(arg_vals), (if pairp(args_orig) { tail(args_orig) } else { None }), env, state, head(dyn_))))))) {
                 panic!("{}", concat("Type error in ", concat(state[0], concat(": cannot ", concat(hn, concat(" functionp-refined type parameter of type ", concat(xa_gtyp_fmt_eval(ft0, head(dyn_), None), " with arguments under --strict-types")))))));
             } else {
+                let _ng = xa_gtyp_tp_fn_neg_chk(hn, ft0, state, head(dyn_));
                 let _sl0 = if pairp(args_orig) {
                     xa_gtyp_chk_strict_lam_args(vec![head(args_orig)], None, state, dyn_)
                 } else {
@@ -1459,11 +1461,11 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
                 } else {
                     true
                 };
-                let dyn1 = xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
+                let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
                 xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
             }
         } } else { (if al_truthy(&(xa_vlu_type_has_vn_p(ft0, head(dyn_)))) { xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn_) } else { {
-            let dyn1 = xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn_);
+            let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn_);
             xa_gtyp_call_fn_type(hn, ft0, nth(1, ft0), None, env, state, dyn1)
         } }) });
         if (hn == "spawn") {

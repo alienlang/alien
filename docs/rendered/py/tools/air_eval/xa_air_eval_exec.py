@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 54 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 60 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -52,6 +52,46 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # macro
 def xaire_with_rt_ctx(*body):
     return [sym("let"), [[sym("astk"), [sym("xaire-st-astk"), sym("st")]], [sym("dgen"), [sym("xaire-st-dgen"), sym("st")]], [sym("agen"), [sym("xaire-st-agen"), sym("st")]], [sym("mem"), [sym("xaire-st-mem"), sym("st")]]], *body]
+
+# Box the result of a pure float builtin using AIR's independent integer reference implementations.
+# local
+# !caps: !try
+def xaire_call_rt_fpx(rname: str, vals: XaaeAnyList, st: XaaeState):
+    return xaire_with_rt_ctx((lambda __xar_k: (xaire_req_arity(
+        1,
+        rname,
+        vals,
+        xaire_ok_star_(
+            (h(xaire_deref_mem(head(vals), dgen, mem)))(),
+            (xaire_trap("type", "f16-bits->f32 expects an integer") if (not al_truthy(integerp(h))) else (xaire_trap("overflow", "f16-bits->f32 expects an integer in i64 range") if ((h < -9223372036854775808) or (h > 9223372036854775807)) else (True, [xaire_wrap_arena(xaire_bits32_to_f64(xaire_f16_widen_bits(xaire_uwrap(h, 16))), astk)])))
+        )
+    ) if al_equal(__xar_k, "rt_b_f16_bits_to_f32") else (xaire_req_arity(
+        1,
+        rname,
+        vals,
+        xaire_ok_star_(
+            (a(xaire_rt_unbox_f64(head(vals), dgen, mem)))(),
+            (True, [xaire_f16_narrow_bits(xaire_f64_to_bits32(a))])
+        )
+    ) if al_equal(__xar_k, "rt_b_f32_to_f16_bits") else xaire_req_arity(
+        3,
+        rname,
+        vals,
+        xaire_ok_star_(
+            (a(xaire_rt_unbox_f64(head(vals), dgen, mem)))(
+                b(xaire_rt_unbox_f64(nth(1, vals), dgen, mem)),
+                c(xaire_rt_unbox_f64(nth(2, vals), dgen, mem))
+            ),
+            (
+                lambda f:
+                    (True, [xaire_wrap_arena(f, astk)])
+            )((
+                    xaire_f32_fma(xaire_round_f32(a), xaire_round_f32(b), xaire_round_f32(c))
+                    if al_equal(rname, "rt_b_f32_fma")
+                    else xaire_f64_fma(a, b, c)
+                ))
+        )
+    ))))(rname))
 
 # Runtime routine fallback for call.rt / tailcall.rt: list accessors, text, futures, f64 boxing and
 # f64 arithmetic here, then the `xaire-call-rt-num-str` -> `-conv` -> `-map` groups for other names.
@@ -171,7 +211,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     (True, [xaire_wrap_arena(r, astk)])
             )((lambda __xar_k_2: ((fa + fb) if al_equal(__xar_k_2, "rt_b_f64_add") else ((fa - fb) if al_equal(__xar_k_2, "rt_b_f64_sub") else ((fa * fb) if al_equal(__xar_k_2, "rt_b_f64_mul") else al_div(float(fa), float(fb))))))(rname))
         )
-    ) if al_equal(__xar_k, "rt_b_f64_add") or al_equal(__xar_k, "rt_b_f64_sub") or al_equal(__xar_k, "rt_b_f64_mul") or al_equal(__xar_k, "rt_b_f64_div") else (xaire_req_arity(
+    ) if al_equal(__xar_k, "rt_b_f64_add") or al_equal(__xar_k, "rt_b_f64_sub") or al_equal(__xar_k, "rt_b_f64_mul") or al_equal(__xar_k, "rt_b_f64_div") else (xaire_call_rt_fpx(rname, vals, st) if al_equal(__xar_k, "rt_b_f64_fma") or al_equal(__xar_k, "rt_b_f32_fma") or al_equal(__xar_k, "rt_b_f16_bits_to_f32") or al_equal(__xar_k, "rt_b_f32_to_f16_bits") else (xaire_req_arity(
         1,
         "rt_b_f64_sqrt",
         vals,
@@ -190,7 +230,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     (True, [(True if al_truthy(res) else None)])
             )((lambda __xar_k_2: (al_bool((fa < fb)) if al_equal(__xar_k_2, "rt_b_f64_lt") else (al_bool((fa > fb)) if al_equal(__xar_k_2, "rt_b_f64_gt") else al_bool(al_num_eq(fa, fb)))))(rname))
         )
-    ) if al_equal(__xar_k, "rt_b_f64_lt") or al_equal(__xar_k, "rt_b_f64_gt") or al_equal(__xar_k, "rt_b_f64_eq") else xaire_call_rt_num_str(rname, vals, st)))))))))))))))))))))(rname))
+    ) if al_equal(__xar_k, "rt_b_f64_lt") or al_equal(__xar_k, "rt_b_f64_gt") or al_equal(__xar_k, "rt_b_f64_eq") else xaire_call_rt_num_str(rname, vals, st))))))))))))))))))))))(rname))
 
 # Runtime routines for generic arithmetic/comparison, equality, vectors and string access,
 # falling through to `xaire-call-rt-conv` for unmatched names.
@@ -1149,6 +1189,26 @@ def xaire_eval_l_float(op: str, args: XaaeAnyList, d0ty: Any):
                     )(xaire_f64_neg_bits(b))
                 )
             )
+        case "l.f16.widen":
+            return xaire_req_min_arity(
+                1,
+                op,
+                args,
+                xaire_ok_star_(
+                    (h(xaire_req_int(head(args), op)))(),
+                    (True, xaire_mk_f64(xaire_bits32_to_f64(xaire_f16_widen_bits(xaire_uwrap(h, 16)))))
+                )
+            )
+        case "l.f16.narrow":
+            return xaire_req_min_arity(
+                1,
+                op,
+                args,
+                xaire_ok_star_(
+                    (f(xaire_req_f64(head(args), op)))(),
+                    (True, xaire_mk_i64(xaire_f16_narrow_bits(xaire_f64_to_bits32(f))))
+                )
+            )
         case "l.cvt.i64.f64":
             return xaire_req_min_arity(
                 1,
@@ -1451,7 +1511,8 @@ def xaire_simd_reduce_loop(rop: str, ety: str, elems: XaaeAnyList, acc: Any):
         )))))))
         return xaire_simd_reduce_loop(rop, ety, tail(elems), nxt)
 
-# Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+# Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+# sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 def xaire_cpu_has_p(feat: str) -> bool:
     f = string_downcase(feat)
     return (
@@ -1459,14 +1520,17 @@ def xaire_cpu_has_p(feat: str) -> bool:
         (
             al_equal(f, "fma") or
             (
-                al_equal(f, "sse2") or
+                al_equal(f, "avx2-fma") or
                 (
-                    al_equal(f, "sse4.2") or
+                    al_equal(f, "sse2") or
                     (
-                        al_equal(f, "lzcnt") or
+                        al_equal(f, "sse4.2") or
                         (
-                            al_equal(f, "tzcnt") or
-                            (al_equal(f, "popcnt") or (al_equal(f, "bmi1") or al_equal(f, "bmi2")))
+                            al_equal(f, "lzcnt") or
+                            (
+                                al_equal(f, "tzcnt") or
+                                (al_equal(f, "popcnt") or (al_equal(f, "bmi1") or al_equal(f, "bmi2")))
+                            )
                         )
                     )
                 )
@@ -1957,8 +2021,83 @@ def xaire_alloc_fill_loop(mem: XaaeMemMap, base: Any, off: Any, limit: Any, v: A
 def xaire_with_simd_ctx(*body):
     return [sym("let*"), [[sym("op"), [sym("nth"), 2, sym("inst")]], [sym("args"), [sym("nth"), 3, sym("inst")]], [sym("dsts"), [sym("nth"), 1, sym("inst")]], [sym("facts"), [sym("nth"), 4, sym("inst")]], [sym("d0ty"), [sym("if"), [sym("pairp"), sym("dsts")], [sym("nth"), 1, [sym("car"), sym("dsts")]], None]], [sym("fn"), [sym("xaire-st-fn"), sym("st")]], [sym("blk"), [sym("xaire-st-blk"), sym("st")]], [sym("pc"), [sym("xaire-st-pc"), sym("st")]], [sym("env"), [sym("xaire-st-env"), sym("st")]], [sym("vt"), [sym("nth"), 6, sym("fn")]], [sym("dgen"), [sym("xaire-st-dgen"), sym("st")]], [sym("agen"), [sym("xaire-st-agen"), sym("st")]], [sym("mem"), [sym("xaire-st-mem"), sym("st")]], [sym("mdata"), [sym("xaire-st-data"), sym("st")]]], *body]
 
-# Executes AIR-L SIMD `v.load`, `v.store`, `v.broadcast`, `v.add`/`v.mul`/`v.cmpeq`/`v.or`, `v.fma` and
-# `v.movemask`, delegating `v.reduce`, `v.widen`, `v.extract` and `v.zeroupper` to `xaire-eval-simd-lanes`.
+# Sum a group of signed products exactly so the caller can wrap once at the specified output width.
+# local
+def xaire_sdot_sum(xs, ys, count, acc):
+    if al_num_eq(count, 0):
+        return acc
+    else:
+        return xaire_sdot_sum(tail(xs), tail(ys), al_wrap((count - 1)), (acc + (head(xs) * head(ys))))
+
+# Walk the disjoint groups and accumulate modulo 2^32 in each output lane.
+# local
+def xaire_sdot_lanes(cs, xs, ys, count, out):
+    if (cs is None):
+        return reverse(out)
+    else:
+        return xaire_sdot_lanes(tail(cs), xaire_simd_drop(xs, count), xaire_simd_drop(ys, count), count, cons(xaire_int_wrap(xaire_sdot_sum(xs, ys, count, head(cs)), 32), out))
+
+# Check operand lane kinds and widths before interpreting the signed-dot groups.
+# local
+def xaire_sdot(cs, xs, ys):
+    ety = nth(1, xs)
+    count = (4 if al_equal(ety, "i8") else (2 if al_equal(ety, "i16") else 0))
+    if ((count > 0) and
+        al_truthy(xaire_tag_head_p(cs, sym("xaire-vec"))) and
+        al_truthy(xaire_tag_head_p(xs, sym("xaire-vec"))) and
+        al_truthy(xaire_tag_head_p(ys, sym("xaire-vec"))) and
+        al_equal(nth(1, cs), "i32") and
+        al_equal(nth(1, ys), ety) and
+        al_num_eq(xaire_list_len(nth(2, cs)), 4) and
+        al_num_eq(xaire_list_len(nth(2, xs)), al_wrap((count * 4))) and
+        al_num_eq(xaire_list_len(nth(2, ys)), al_wrap((count * 4)))):
+        return (True, xaire_mk_vec("i32", xaire_sdot_lanes(nth(2, cs), nth(2, xs), nth(2, ys), count, None)))
+    else:
+        return xaire_trap("type", "v.sdot expects i32x4 and matching i8x16 or i16x8 operands")
+
+# Convert raw lane bits directly so host float conversion cannot alter a NaN payload.
+# local
+def xaire_f16_lanes(widen: bool, xs: list[Any], n: int, out: list[Any]) -> list[Any]:
+    if al_num_eq(n, 0):
+        return reverse(out)
+    else:
+        bits = (
+            xaire_f16_widen_bits(head(xs))
+            if al_truthy(widen)
+            else xaire_int_wrap(xaire_f16_narrow_bits(head(xs)), 16)
+        )
+        return xaire_f16_lanes(widen, tail(xs), al_wrap((n - 1)), cons(bits, out))
+
+# Interpret both vector conversion shapes and reject invalid half selectors or lane types.
+# local
+def xaire_eval_v_f16(op: str, args: XaaeAnyList, env: Any, mdata: Any, vt: Any):
+    return xaire_req_min_arity(
+        2,
+        op,
+        args,
+        xaire_ok_star_(
+            (xs(xaire_eval_ops(args, env, mdata, vt)))(),
+            (
+                lambda lo, hi:
+                    (xaire_ok_star_(
+                        (half(xaire_req_int(hi, op)))(),
+                        (
+                            (True, xaire_mk_vec("f32", xaire_f16_lanes(True, xaire_simd_drop(nth(2, lo), (half * 4)), 4, None)))
+                            if (al_truthy(xaire_tag_head_p(lo, sym("xaire-vec"))) and
+                                al_truthy(xaire_simd_vec_matches_mty_p(lo, [sym("vec"), "i16", 8])) and
+                                (al_num_eq(half, 0) or al_num_eq(half, 1)))
+                            else xaire_trap("type", "v.f16.widen expects i16x8 and a half selector (0 or 1)")
+                        )
+                    ) if al_equal(op, "v.f16.widen") else ((True, xaire_mk_vec("i16", xaire_f16_lanes(None, append(nth(2, lo), nth(2, hi)), 8, None))) if (al_truthy(xaire_tag_head_p(lo, sym("xaire-vec"))) and
+                        al_truthy(xaire_tag_head_p(hi, sym("xaire-vec"))) and
+                        al_truthy(xaire_simd_vec_matches_mty_p(lo, [sym("vec"), "f32", 4])) and
+                        al_truthy(xaire_simd_vec_matches_mty_p(hi, [sym("vec"), "f32", 4]))) else xaire_trap("type", "v.f16.narrow expects two f32x4 vectors")))
+            )(nth(0, xs), nth(1, xs))
+        )
+    )
+
+# Executes AIR-L SIMD memory, elementwise, fused and dot operations, delegating lane operations to
+# `xaire-eval-simd-lanes`.
 def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
     return xaire_with_simd_ctx((lambda __xar_k: ((
         lambda mr:
@@ -2071,7 +2210,10 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
                     )
             )(nth(0, vals), nth(1, vals))
         )
-    ) if al_equal(__xar_k, "v.add") or al_equal(__xar_k, "v.sub") or al_equal(__xar_k, "v.mul") or al_equal(__xar_k, "v.min") or al_equal(__xar_k, "v.max") or al_equal(__xar_k, "v.cmpeq") or al_equal(__xar_k, "v.cmpgt") or al_equal(__xar_k, "v.or") or al_equal(__xar_k, "v.and") or al_equal(__xar_k, "v.xor") else ((
+    ) if al_equal(__xar_k, "v.add") or al_equal(__xar_k, "v.sub") or al_equal(__xar_k, "v.mul") or al_equal(__xar_k, "v.min") or al_equal(__xar_k, "v.max") or al_equal(__xar_k, "v.cmpeq") or al_equal(__xar_k, "v.cmpgt") or al_equal(__xar_k, "v.or") or al_equal(__xar_k, "v.and") or al_equal(__xar_k, "v.xor") else (xaire_ok_star_(
+        (vs(xaire_eval_ops(args, env, mdata, vt)))(v(xaire_sdot(nth(0, vs), nth(1, vs), nth(2, vs)))),
+        xaire_finish1(st, dsts, v, facts)
+    ) if al_equal(__xar_k, "v.sdot") else ((
         xaire_trap("arity", "v.fma expects 3 vectors")
         if (xaire_list_len(args) < 3)
         else xaire_ok_star_(
@@ -2111,13 +2253,13 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
                             )
                     )((tail(args) if al_truthy(has_ty) else args))
             )((nth(1, head(args)) if al_truthy(has_ty) else None))
-    )((pairp(args) and al_eq(head(head(args)), sym("imm-type")))) if al_equal(__xar_k, "v.movemask") else xaire_eval_simd_lanes(inst, st))))))))(op))
+    )((pairp(args) and al_eq(head(head(args)), sym("imm-type")))) if al_equal(__xar_k, "v.movemask") else xaire_eval_simd_lanes(inst, st)))))))))(op))
 
 # Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
 # no-op `v.zeroupper`, trapping on any other SIMD op.
 # local
 def xaire_eval_simd_lanes(inst: XaaeAnyList, st: XaaeState):
-    return xaire_with_simd_ctx((lambda __xar_k: ((
+    return xaire_with_simd_ctx((lambda __xar_k: (xaire_ok_star_((v(xaire_eval_v_f16(op, args, env, mdata, vt)))(), xaire_finish1(st, dsts, v, facts)) if al_equal(__xar_k, "v.f16.widen") or al_equal(__xar_k, "v.f16.narrow") else ((
         lambda n:
             (
                 xaire_trap("arity", (op + (" expects 2 vectors" if al_num_eq(n, 2) else " expects 1 vector")))
@@ -2271,5 +2413,5 @@ def xaire_eval_simd_lanes(inst: XaaeAnyList, st: XaaeState):
                             )((nth(1, rem) if (pairp(rem) and pairp(tail(rem))) else None))
                     )(tail(mr))
             )(head(mr))
-    )(xaire_extract_mty_and_rest(args, d0ty)) if al_equal(__xar_k, "v.extract") else ((True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), env)) if al_equal(__xar_k, "v.zeroupper") else xaire_trap("user", ("unknown simd op " + op))))))))(op))
+    )(xaire_extract_mty_and_rest(args, d0ty)) if al_equal(__xar_k, "v.extract") else ((True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), env)) if al_equal(__xar_k, "v.zeroupper") else xaire_trap("user", ("unknown simd op " + op)))))))))(op))
 

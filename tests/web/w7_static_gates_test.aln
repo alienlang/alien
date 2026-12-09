@@ -33,7 +33,7 @@
 (def- forbidden-p ((name str) (response-only bool)) -> bool
   (or (starts name "acr_") (starts name "mvc.")
       (equal name "web.proxy") (equal name "web.unified")
-      (and response-only (or (starts name "zstd") (equal name "web.compress_req")
+      (and response-only (or (starts name "zstd") (starts name "brotli") (equal name "web.compress_req")
                              (equal name "compress_bytes") (equal name "compress_output")))))
 
 ;; Push entry events before the containing module's exit event.

@@ -1,0 +1,1304 @@
+// [Alien pure view (rust) | 45 fns, 0 structs | 3 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Build a `-v2` AArch64 MIR dump of one entry `(fname ngc 80 t insts nil ev)` without AIR-L.
+// local
+fn xav_a64_csp_v2(fname: String, ngc: i64, insts: Vec<Val>, ev: Val) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-test",
+        None,
+        None,
+        vec![vec![fname, ngc, 80, true, insts, None, ev]]
+    ]
+}
+
+/// `(IDX ORIGIN SP)` records of every call of `v` from `i`, re-derived by xav-a64-csp-origin.
+// local
+fn xav_a64_csp_t_calls(v: Vec<Val>, i: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (i >= v.len()) {
+        reverse(acc)
+    } else if al_truthy(&(member(head(al_at(v, i)), vec![sym("bl"), sym("blr")]))) {
+        let o = xav_a64_csp_origin(v, i, v.len());
+        xav_a64_csp_t_calls(v, al_wrap((i + 1)), cons(vec![i, head(parse_lisp(head(o))), tail(o)], acc))
+    } else {
+        xav_a64_csp_t_calls(v, al_wrap((i + 1)), acc)
+    }
+}
+
+/// Evidence element of machine-only `insts` re-derived with the verifier's own rules (empty binding, no site).
+pub fn xav_a64_csp_t_ev(insts: Vec<Val>) -> Vec<Val> {
+    let v = apply(vec, insts);
+    let fr = xav_a64_csp_frame(v);
+    vec![
+        sym("ev"),
+        1,
+        vec![
+            sym("csp-v1"),
+            head(fr),
+            tail(fr),
+            vec![sym("imap")],
+            vec![sym("def")],
+            vec![sym("use")],
+            cons(sym("calls"), xav_a64_csp_t_calls(v, 0, None))
+        ]
+    ]
+}
+
+/// `-v2` dump of `insts` with its derived evidence.
+// local
+fn xav_a64_csp_t_dump(fname: String, ngc: i64, insts: Vec<Val>) -> Vec<Val> {
+    xav_a64_csp_v2(fname, ngc, insts, xav_a64_csp_t_ev(insts))
+}
+
+/// `xs` with the first element equal to `old` replaced by the elements of `new` (none: deleted).
+// local
+fn xav_a64_csp_subst(xs: Vec<Val>, old: Val, new: Vec<Val>) -> Vec<Val> {
+    xav_a64_csp_subst_acc(xs, old, new, None)
+}
+
+/// Tail loop of xav-a64-csp-subst with the passed prefix reversed on `acc`.
+// local
+fn xav_a64_csp_subst_acc(xs: Vec<Val>, old: Val, new: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (head(xs) == old) {
+        append(reverse(acc), append(new, tail(xs)))
+    } else {
+        xav_a64_csp_subst_acc(tail(xs), old, new, cons(head(xs), acc))
+    }
+}
+
+/// `ev` (an `(ev 1 (csp-v1 ...))` element) with its csp-v1 section transformed by `f`.
+// local
+fn xav_a64_csp_map_sec(ev: Vec<Val>, f: impl Fn(Vec<Val>) -> Vec<Val>) -> Vec<Val> {
+    vec![sym("ev"), 1, f(nth(2, ev))]
+}
+
+/// `trap user` fixture: two staged arguments, `bl rt_b_error`, the stage scrub and the forwarding epilogue.
+// local
+fn xav_a64_csp_f_trapu(fname: String) -> Vec<Val> {
+    append(
+        vec![vec![sym("lbl"), fname]],
+        vec![
+            vec![sym("ldr-x"), 16, 28, 504],
+            vec![sym("cmp-sp"), 31, 16],
+            vec![sym("bcond"), "ls", "rt_sb_stack_err"],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31],
+            vec![sym("sub-i"), 31, 31, 48],
+            vec![sym("movz"), 16, 5, 0],
+            vec![sym("movz"), 17, 7, 0],
+            vec![sym("stp-off"), 17, 16, 29, -2],
+            vec![sym("stp-off"), 17, 17, 29, -4],
+            vec![sym("stp-off"), 17, 17, 29, -6],
+            vec![sym("cmp-i"), 0, 0],
+            vec![sym("bcond"), "le", 7],
+            vec![sym("str-x"), 31, 28, 224],
+            vec![sym("mov-rr"), 31, 29],
+            vec![sym("ldp-post"), 29, 30, 31, 2],
+            vec![sym("ret")],
+            vec![sym("lbl"), 7],
+            vec![sym("adr-lbl-add"), 2, "xstr_9", 2],
+            vec![sym("stp-off"), 2, 0, 29, -5],
+            vec![sym("stur-x"), 1, 29, -24],
+            vec![sym("movz"), 0, 3, 0],
+            vec![sym("sub-i"), 1, 29, 40],
+            vec![sym("bl"), "rt_b_error"],
+            vec![sym("movz"), 16, 7, 0],
+            vec![sym("stp-off"), 16, 16, 29, -4],
+            vec![sym("stur-x"), 16, 29, -40],
+            vec![sym("ldr-x"), 16, 28, 224],
+            vec![sym("cmp-r"), 16, 29],
+            vec![sym("bcond"), "ne", 10],
+            vec![sym("ldr-x"), 16, 29, 0],
+            vec![sym("str-x"), 16, 28, 224],
+            vec![sym("lbl"), 10],
+            vec![sym("mov-rr"), 31, 29],
+            vec![sym("ldp-post"), 29, 30, 31, 2],
+            vec![sym("ret")]
+        ]
+    )
+}
+
+/// Divide fixture: the hot `sdiv` / `msub` remainder with frameless `rt_div_zero` noreturn trap pads.
+// local
+fn xav_a64_csp_f_div(fname: String) -> Vec<Val> {
+    append(
+        vec![vec![sym("lbl"), fname]],
+        vec![
+            vec![sym("ldr-x"), 16, 28, 504],
+            vec![sym("cmp-sp"), 31, 16],
+            vec![sym("bcond"), "ls", "rt_sb_stack_err"],
+            vec![sym("cbz"), 1, 13],
+            vec![sym("sbfm"), 0, 0, 3, 63],
+            vec![sym("sbfm"), 2, 1, 3, 63],
+            vec![sym("cbz"), 2, 16],
+            vec![sym("sdiv"), 3, 0, 2],
+            vec![sym("msub"), 0, 3, 2, 0],
+            vec![sym("ubfm"), 0, 0, 61, 60],
+            vec![sym("str-x"), 31, 28, 224],
+            vec![sym("ret")],
+            vec![sym("lbl"), 13],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31],
+            vec![sym("bl"), "rt_div_zero"],
+            vec![sym("brk"), 0],
+            vec![sym("lbl"), 16],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31],
+            vec![sym("bl"), "rt_div_zero"],
+            vec![sym("brk"), 0]
+        ]
+    )
+}
+
+/// The trap-user fixture with `ins` inserted after its counted prologue (before `(cmp-i 0 0)`).
+// local
+fn xav_a64_csp_f_body(fname: String, ins: Vec<Val>) -> Vec<Val> {
+    xav_a64_csp_subst(xav_a64_csp_f_trapu(fname), vec![sym("cmp-i"), 0, 0], append(ins, vec![vec![sym("cmp-i"), 0, 0]]))
+}
+
+/// The trap-user fixture with an explicit, continuing `rt_b_error` call followed by `ins`.
+// local
+fn xav_a64_csp_f_call(fname: String, ins: Vec<Val>) -> Vec<Val> {
+    xav_a64_csp_subst(xav_a64_csp_f_trapu(fname), vec![sym("movz"), 16, 7, 0], append(ins, vec![vec![sym("movz"), 0, 7, 0], vec![sym("movz"), 16, 7, 0]]))
+}
+
+/// Positive machine-only csp-v1 fixtures.
+// local
+fn xav_a64_csp_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-csp-pos-trap-user",
+            None,
+            xav_a64_csp_t_dump("xfn_csp3", 5, xav_a64_csp_f_trapu("xfn_csp3"))
+        ],
+        vec![
+            "a64-csp-pos-trap-user-far-scrub",
+            None,
+            xav_a64_csp_t_dump("xfn_csp3f", 5, xav_a64_csp_subst(xav_a64_csp_f_trapu("xfn_csp3f"), vec![sym("stur-x"), 16, 29, -40], vec![vec![sym("sub-i"), 17, 29, 40], vec![sym("str-x"), 16, 17, 0]]))
+        ],
+        vec!["a64-csp-pos-div-trap", None, xav_a64_csp_t_dump("xfn_csp4", 0, xav_a64_csp_f_div("xfn_csp4"))],
+        vec![
+            "a64-csp-pos-x16-across-lbl",
+            None,
+            xav_a64_csp_t_dump("xfn_csp7", 5, xav_a64_csp_f_body("xfn_csp7", vec![vec![sym("movz"), 16, 9, 0], vec![sym("lbl"), 98], vec![sym("mov-rr"), 3, 16]]))
+        ],
+        vec![
+            "a64-csp-pos-frame-store",
+            None,
+            xav_a64_csp_t_dump("xfn_csp6", 5, xav_a64_csp_f_body("xfn_csp6", vec![vec![sym("sub-i"), 8, 29, 24], vec![sym("stur-x"), 0, 8, 0]]))
+        ],
+        vec![
+            "a64-csp-pos-air-rt-b-error",
+            None,
+            xav_a64_csp_t_dump("xfn_csp5", 5, xav_a64_csp_f_call("xfn_csp5", None))
+        ]
+    ]
+}
+
+/// Machine-fault negative with re-derived evidence (`want` the rejecting rule's message).
+// local
+fn xav_a64_csp_mfault(nm: String, ngc: i64, insts: Vec<Val>, want: String) -> Vec<Val> {
+    vec![nm, None, xav_a64_csp_t_dump("xfn_cspm", ngc, insts), want]
+}
+
+/// Negative machine-only fixtures: evidence shape, frame and prologue footprint stores (A-CSP-4).
+// local
+fn xav_a64_neg_csp_cases_a() -> Vec<Val> {
+    let f = xav_a64_csp_f_trapu("xfn_cspn");
+    let ev = xav_a64_csp_t_ev(f);
+    let fm = xav_a64_csp_f_trapu("xfn_cspm");
+    let pro = (|ins: Vec<Val>| -> Vec<Val> {
+        xav_a64_csp_subst(fm, vec![sym("stp-off"), 17, 17, 29, -6], cons(vec![sym("stp-off"), 17, 17, 29, -6], ins))
+    });
+    vec![
+        vec![
+            "a64-csp-neg-no-ev",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-test",
+                None,
+                None,
+                vec![vec!["xfn_cspn", 5, 80, true, f, None]]
+            ],
+            "lacks its (ev 1"
+        ],
+        vec![
+            "a64-csp-neg-no-csp-sec",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, vec![sym("ev"), 1, vec![sym("tier2-v1")]]),
+            "lacks its (csp-v1"
+        ],
+        vec![
+            "a64-csp-neg-unknown-sec",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, append(ev, vec![vec![sym("bogus-v9")]])),
+            "unknown evidence section"
+        ],
+        vec![
+            "a64-csp-neg-imap-claim",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (|s: Vec<Val>| -> Vec<Val> {
+                xav_a64_csp_subst(s, vec![sym("imap")], vec![vec![sym("imap"), vec![sym("fn"), "f"], vec![0, 0, sym("main"), 0, 1]]])
+            }))),
+            "bindings in a dump without AIR-L"
+        ],
+        vec![
+            "a64-csp-neg-site-no-air",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (|s: Vec<Val>| -> Vec<Val> {
+                append(s, vec![vec![sym("site"), 24, vec![sym("plan")]]])
+            }))),
+            "site record on a noreturn trap call"
+        ],
+        vec![
+            "a64-csp-neg-use-claim",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (|s: Vec<Val>| -> Vec<Val> {
+                xav_a64_csp_subst(s, vec![sym("use")], vec![vec![sym("use"), vec![sym("x")]]])
+            }))),
+            "malformed (csp-v1"
+        ],
+        vec![
+            "a64-csp-neg-delete-call",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (|s: Vec<Val>| -> Vec<Val> {
+                xav_a64_csp_subst(s, nth(6, s), vec![vec![sym("calls")]])
+            }))),
+            "has no call record"
+        ],
+        vec![
+            "a64-csp-neg-pend",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (|s: Vec<Val>| -> Vec<Val> {
+                cons(nth(0, s), cons(nth(1, s), cons(3, xav_a64_csp_drop_n(s, 3))))
+            }))),
+            "differs from the prologue"
+        ],
+        vec![
+            "a64-csp-neg-ngc",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 4, f, ev),
+            "differs from the entry's counted slots"
+        ],
+        xav_a64_csp_mfault("a64-csp-neg-pro-stur-d", 5, pro(vec![vec![sym("stur-d"), 8, 29, -24]]), "raw, FP or non-root word"),
+        xav_a64_csp_mfault("a64-csp-neg-pro-stp-d", 5, pro(vec![vec![sym("stp-d-off"), 8, 9, 29, -4]]), "raw, FP or non-root word"),
+        xav_a64_csp_mfault("a64-csp-neg-pro-x23", 5, pro(vec![vec![sym("stur-x"), 23, 29, -24]]), "raw, FP or non-root word"),
+        xav_a64_csp_mfault("a64-csp-neg-pro-xzr", 5, pro(vec![vec![sym("stur-x"), 31, 29, -48]]), "raw, FP or non-root word"),
+        xav_a64_csp_mfault("a64-csp-neg-prologue-count", 5, xav_a64_csp_subst(fm, vec![sym("movz"), 16, 5, 0], vec![vec![sym("movz"), 16, 2, 0]]), "differs from the entry's counted slots")
+    ]
+}
+
+/// Negative machine-only fixtures: body stores through x29-derived registers, the count header, raw words in GC slots
+/// and clobbered scratch reads (A-CSP-4/6).
+// local
+fn xav_a64_neg_csp_cases_b() -> Vec<Val> {
+    let bd = (|ins: Vec<Val>| -> Vec<Val> {
+        xav_a64_csp_f_body("xfn_cspm", ins)
+    });
+    vec![
+        xav_a64_csp_mfault("a64-csp-neg-str-d-top", 5, bd(vec![vec![sym("stur-d"), 0, 29, -16]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-str-d-bottom", 5, bd(vec![vec![sym("stur-d"), 0, 29, -48]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-str-w-slot", 5, bd(vec![vec![sym("stur-w"), 3, 29, -40]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-hdr-store", 5, bd(vec![vec![sym("stur-x"), 2, 29, -8]]), "store to the count header"),
+        xav_a64_csp_mfault("a64-csp-neg-mov-x29-d", 5, bd(vec![vec![sym("mov-rr"), 8, 29], vec![sym("stur-d"), 0, 8, -16]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-sub-i-x29-d", 5, bd(vec![vec![sym("sub-i"), 8, 29, 16], vec![sym("stur-d"), 0, 8, 0]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-sub-r-hdr", 5, bd(vec![vec![sym("movz"), 17, 8, 0], vec![sym("sub-r"), 17, 29, 17], vec![sym("stur-x"), 0, 17, 0]]), "store to the count header"),
+        xav_a64_csp_mfault("a64-csp-neg-sub-i12-slot", 5, bd(vec![
+            vec![sym("sub-i12"), 17, 29, 1],
+            vec![sym("add-i"), 17, 17, 4080],
+            vec![sym("stur-d"), 0, 17, 0]
+        ]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-sub-r-unknown", 5, bd(vec![vec![sym("sub-r"), 17, 29, 9], vec![sym("stur-x"), 0, 17, 0]]), "unknown-offset"),
+        xav_a64_csp_mfault("a64-csp-neg-clob-into-slot", 5, xav_a64_csp_f_call("xfn_cspm", vec![vec![sym("stur-x"), 9, 29, -24]]), "a clobbered register"),
+        xav_a64_csp_mfault("a64-csp-neg-x16-after-call", 5, xav_a64_csp_f_call("xfn_cspm", vec![vec![sym("mov-rr"), 3, 16]]), "x16 read after a call"),
+        xav_a64_csp_mfault("a64-csp-neg-x16-fallthrough-lbl", 5, xav_a64_csp_f_call("xfn_cspm", vec![vec![sym("lbl"), 99], vec![sym("mov-rr"), 3, 16]]), "x16 read after a call"),
+        xav_a64_csp_mfault("a64-csp-neg-x9-after-call", 5, xav_a64_csp_f_call("xfn_cspm", vec![vec![sym("mov-rr"), 3, 9]]), "x9 read after a call")
+    ]
+}
+
+/// Negatives over the trap fixtures: forwarding-trap and noreturn-trap origins must match their machine shapes.
+// local
+fn xav_a64_neg_csp_cases_c() -> Vec<Val> {
+    let tu = xav_a64_csp_f_trapu("xfn_cspt");
+    let dv = xav_a64_csp_f_div("xfn_cspt");
+    let ev_tu = xav_a64_csp_t_ev(tu);
+    let ev_dv = xav_a64_csp_t_ev(dv);
+    let ab = xav_a64_csp_f_call("xfn_cspt", None);
+    let cs = (|ev: Vec<Val>, c: Vec<Val>| -> Vec<Val> {
+        xav_a64_csp_map_sec(ev, (|s: Vec<Val>| -> Vec<Val> {
+            xav_a64_csp_subst(s, nth(6, s), c)
+        }))
+    });
+    vec![
+        vec![
+            "a64-csp-neg-trap-user-as-trap",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, tu, cs(ev_tu, vec![vec![sym("calls"), vec![24, vec![sym("rt"), sym("trap")], 0]]])),
+            "does not match its machine shape"
+        ],
+        vec![
+            "a64-csp-neg-trap-user-brk",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, xav_a64_csp_subst(tu, vec![sym("movz"), 16, 7, 0], vec![vec![sym("brk"), 0], vec![sym("movz"), 16, 7, 0]]), ev_tu),
+            "does not match its machine shape"
+        ],
+        vec![
+            "a64-csp-neg-trap-user-no-ret",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, xav_a64_csp_subst(tu, vec![sym("lbl"), 10], vec![vec![sym("lbl"), 10], vec![sym("b"), 10]]), ev_tu),
+            "does not match its machine shape"
+        ],
+        vec![
+            "a64-csp-neg-trap-user-bne-target",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, xav_a64_csp_subst(xav_a64_csp_subst(tu, vec![sym("bcond"), "ne", 10], vec![vec![sym("bcond"), "ne", 11]]), vec![sym("lbl"), 10], vec![vec![sym("lbl"), 10], vec![sym("lbl"), 11]]), ev_tu),
+            "does not match its machine shape"
+        ],
+        vec![
+            "a64-csp-neg-trap-user-no-forward",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, xav_a64_csp_subst(tu, vec![sym("str-x"), 16, 28, 224], vec![vec![sym("nop")]]), ev_tu),
+            "does not match its machine shape"
+        ],
+        vec![
+            "a64-csp-neg-air-rt-b-error-as-trap-user",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, ab, cs(xav_a64_csp_t_ev(ab), vec![vec![sym("calls"), vec![24, vec![sym("rt"), sym("trap-user")], 0]]])),
+            "does not match its machine shape"
+        ],
+        vec![
+            "a64-csp-neg-div-trap-as-call",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 0, dv, cs(ev_dv, vec![
+                vec![
+                    sym("calls"),
+                    vec![16, vec![sym("call"), "rt_div_zero"], 1],
+                    vec![21, vec![sym("rt"), sym("trap")], 0]
+                ]
+            ])),
+            "does not match its machine shape"
+        ],
+        vec![
+            "a64-csp-neg-div-trap-as-trap-user",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 0, dv, cs(ev_dv, vec![
+                vec![
+                    sym("calls"),
+                    vec![16, vec![sym("rt"), sym("trap-user")], 0],
+                    vec![21, vec![sym("rt"), sym("trap")], 0]
+                ]
+            ])),
+            "does not match its machine shape"
+        ],
+        vec![
+            "a64-csp-neg-sp-bit",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, ab, cs(xav_a64_csp_t_ev(ab), vec![vec![sym("calls"), vec![24, vec![sym("call"), "rt_b_error"], 0]]])),
+            "recorded safepoint bit"
+        ],
+        vec![
+            "a64-csp-neg-dup-call",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, ab, cs(xav_a64_csp_t_ev(ab), vec![
+                vec![
+                    sym("calls"),
+                    vec![24, vec![sym("call"), "rt_b_error"], 1],
+                    vec![24, vec![sym("call"), "rt_b_error"], 1]
+                ]
+            ])),
+            "duplicate call record"
+        ]
+    ]
+}
+
+/// Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`.
+// local
+fn xav_a64_l2_air_dump(fname: String, insts: Vec<Val>) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "l2-neg",
+        None,
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![
+                sym("func"),
+                string_to_symbol(fname),
+                vec![vec![sym("a"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("block"), sym("b0"), vec![vec![sym("a"), sym("val")]], vec![sym("ret"), sym("a")]]
+            ]
+        ],
+        vec![vec![fname, 0, 16, true, insts, None, vec![sym("ev"), 1]]]
+    ]
+}
+
+/// L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B).
+// local
+fn xav_a64_neg_l2_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "l2-neg-a64-unpriv-air-msr",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_1", vec![
+                vec![sym("lbl"), "xfn_a64l2_1"],
+                vec![sym("msr-sysreg"), 0, 24345],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg"
+        ],
+        vec![
+            "l2-neg-a64-unpriv-air-dc-ivac",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_2", vec![
+                vec![sym("lbl"), "xfn_a64l2_2"],
+                vec![sym("dc-ivac"), 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac"
+        ],
+        vec![
+            "l2-neg-a64-unpriv-air-wfi-dead",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_3", vec![
+                vec![sym("lbl"), "xfn_a64l2_3"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("wfi")]
+            ]),
+            "xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi"
+        ],
+        vec![
+            "l1-neg-a64-x27-large-rt-alloc",
+            None,
+            xav_a64_csp_t_dump("xfn_a64l1_1", 0, vec![
+                vec![sym("lbl"), "xfn_a64l1_1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("movz"), 0, 16, 1],
+                vec![sym("bl"), "rt_alloc"],
+                vec![sym("add-i"), 27, 0, 8],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+        ]
+    ]
+}
+
+/// All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
+// local
+fn xav_a64_neg_csp_cases() -> Vec<Val> {
+    append(
+        xav_a64_neg_csp_cases_a(),
+        append(xav_a64_neg_csp_cases_b(), append(xav_a64_neg_csp_cases_c(), xav_a64_neg_l2_cases()))
+    )
+}
+
+/// `xs` without its first `k` elements.
+// local
+fn xav_a64_csp_drop_n(xs: Vec<Val>, k: i64) -> Vec<Val> {
+    if ((k <= 0) || xs.is_none()) {
+        xs
+    } else {
+        xav_a64_csp_drop_n(tail(xs), al_wrap((k - 1)))
+    }
+}
+
+/// Cold-call kernel compiled for the real-dump csp fixtures: `val` values live across cold `call.rt` slow paths.
+// local
+fn xav_a64_csp_real_src() -> String {
+    concat("(def walk (xs k acc big)\n", "  (if (null xs) (list acc big k)\n", "    (let* ((s (car xs)) (b2 (+ big (* big 3))) (k2 (+ k (len s))))\n", "      (walk (cdr xs) k2 (+ acc (len s)) (if (> b2 100000000000000000000000000000) 7 b2)))))\n", "(def main () !io (print (walk (list \"a\" \"bb\") 0 0 4611686018427387000)) 0)\n(main)\n")
+}
+
+/// Far-offset kernel: 48 `val` values live across a cold `rt_mul2` call, so its save slots lie below `x29 - 256`; `usemv`
+/// keeps two `val`s across the cold slow path of an argument and receives eight results of a branching `values` call.
+// local
+fn xav_a64_csp_far_src() -> String {
+    concat("(def big (a b) (let* (", xav_a64_csp_far_binds(0, None), " (s (+ b (* b 3)))) (list ", xav_a64_csp_far_uses(0, None), " s)))\n", "(def mv8 (a) (if (> a 5) (values a 1 2 3 4 5 6 7) (values 7 6 5 4 3 2 1 a)))\n", "(def usemv (a b) (let* ((x (cons a b)) (y (cons b a)))\n", "  (bind (p0 p1 p2 p3 p4 p5 p6 p7) (mv8 (+ a (* b 4611686018427387000))) (list x y p0 p7))))\n", "(def main () !io (print (len (big 1 4611686018427387000))) (print (usemv 3 4)) 0)\n(main)\n")
+}
+
+/// Binding text `(v0 (cons a 0)) ...` of the far-offset kernel from `i` to 47.
+// local
+fn xav_a64_csp_far_binds(i: i64, acc: Vec<Val>) -> String {
+    if (i >= 48) {
+        bytes_concat(reverse(acc))
+    } else {
+        xav_a64_csp_far_binds(al_wrap((i + 1)), cons(concat(" (v", i.to_string(), " (cons a ", i.to_string(), "))"), acc))
+    }
+}
+
+/// Use text `v0 v1 ...` of the far-offset kernel from `i` to 47.
+// local
+fn xav_a64_csp_far_uses(i: i64, acc: Vec<Val>) -> String {
+    if (i >= 48) {
+        bytes_concat(reverse(acc))
+    } else {
+        xav_a64_csp_far_uses(al_wrap((i + 1)), cons(concat(" v", i.to_string()), acc))
+    }
+}
+
+/// `(e k (REG CLASS OFF))` of the first site of `fents` with a plan entry below `x29 - 256`, or nil.
+// local
+fn xav_a64_csp_pick_far(fents: Vec<Val>, e: i64) -> Val {
+    if fents.is_none() {
+        None
+    } else {
+        let hit = xav_list_fold(
+            (|acc, st| -> Val {
+                if (!acc.is_none()) {
+                    acc
+                } else {
+                    let p = xav_list_fold(
+                        (|a, q| -> Val {
+                            if (a.is_none() && (nth(2, q) < -256)) {
+                                q
+                            } else {
+                                a
+                            }
+                        }),
+                        None,
+                        tail(nth(2, st))
+                    );
+                    if p.is_none() {
+                        None
+                    } else {
+                        vec![e, nth(1, st), p]
+                    }
+                }
+            }),
+            None,
+            xav_a64_csp_drop_n(nth(2, nth(6, head(fents))), 7)
+        );
+        if hit.is_none() {
+            xav_a64_csp_pick_far(tail(fents), al_wrap((e + 1)))
+        } else {
+            hit
+        }
+    }
+}
+
+/// Far-offset real-dump cases of dump `form`: `(pos negs)`; the negatives drop the far nil scrub of one save slot and
+/// reload one saved register from the neighbouring slot.
+// local
+fn xav_a64_csp_far_muts(form: Vec<Val>, pick: Vec<Val>) -> Vec<Val> {
+    let e = nth(0, pick);
+    let k = nth(1, pick);
+    let ent = nth(2, pick);
+    let v = apply(vec, nth(4, nth(e, nth(4, form))));
+    let r = xav_a64_csp_rnum(nth(0, ent));
+    let no = al_wrap((0 - nth(2, ent)));
+    let ri = xav_a64_csp_find(v, al_wrap((k + 1)), 1, (|x: Vec<Val>| -> bool {
+        (x == vec![sym("sub-i"), r, 29, no])
+    }));
+    let sc = xav_a64_csp_find(v, al_wrap((k + 1)), 1, (|x: Vec<Val>| -> bool {
+        (x == vec![sym("sub-i"), 17, 29, no])
+    }));
+    let ins_f = (|g: Box<dyn Fn(Vec<Val>) -> Vec<Val>>| -> Vec<Val> {
+        xav_a64_csp_upd_ent(form, e, (|x: Vec<Val>| -> Vec<Val> {
+            xav_a64_csp_set_nth(x, 4, g(nth(4, x)))
+        }))
+    });
+    vec![
+        vec![vec!["a64-csp-real-pos-far", None, form]],
+        if ((ri < 0) || (sc < 0)) {
+            vec![vec!["a64-csp-real-far-shape", None, "far-offset kernel lacks its reload or scrub"]]
+        } else {
+            vec![
+                vec![
+                    "a64-csp-real-neg-far-drop-scrub",
+                    ins_f((|xs: Vec<Val>| -> Vec<Val> {
+                        xav_a64_csp_set_nth(xav_a64_csp_set_nth(xs, sc, vec![sym("nop")]), al_wrap((sc + 1)), vec![sym("nop")])
+                    })),
+                    "without a nil scrub"
+                ],
+                vec![
+                    "a64-csp-real-neg-far-wrong-reload",
+                    ins_f((|xs: Vec<Val>| -> Vec<Val> {
+                        xav_a64_csp_set_nth(xs, ri, vec![sym("sub-i"), r, 29, al_wrap((no + 8))])
+                    })),
+                    "differs from the machine saves"
+                ]
+            ]
+        }
+    ]
+}
+
+/// `xs` with element `i` replaced by `x`.
+// local
+fn xav_a64_csp_set_nth(xs: Vec<Val>, i: i64, x: Val) -> Vec<Val> {
+    xav_a64_csp_set_nth_acc(xs, i, x, None)
+}
+
+/// Tail loop of xav-a64-csp-set-nth.
+// local
+fn xav_a64_csp_set_nth_acc(xs: Vec<Val>, i: i64, x: Val, acc: Vec<Val>) -> Vec<Val> {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (i == 0) {
+        append(reverse(acc), cons(x, tail(xs)))
+    } else {
+        xav_a64_csp_set_nth_acc(tail(xs), al_wrap((i - 1)), x, cons(head(xs), acc))
+    }
+}
+
+/// `xs` with `x` inserted before element `i`.
+// local
+fn xav_a64_csp_ins_nth(xs: Vec<Val>, i: i64, x: Val) -> Vec<Val> {
+    append(xav_a64_csp_take_n(xs, i), cons(x, xav_a64_csp_drop_n(xs, i)))
+}
+
+/// The first `k` elements of `xs`.
+// local
+fn xav_a64_csp_take_n(xs: Vec<Val>, k: i64) -> Vec<Val> {
+    if ((k <= 0) || xs.is_none()) {
+        None
+    } else {
+        cons(head(xs), xav_a64_csp_take_n(tail(xs), al_wrap((k - 1))))
+    }
+}
+
+/// Dump `form` with entry `e` transformed by `f`.
+// local
+fn xav_a64_csp_upd_ent(form: Vec<Val>, e: i64, f: impl Fn(Vec<Val>) -> Vec<Val>) -> Vec<Val> {
+    xav_a64_csp_set_nth(form, 4, xav_a64_csp_set_nth(nth(4, form), e, f(nth(e, nth(4, form)))))
+}
+
+/// Entry `fe` with its csp-v1 section transformed by `f`.
+// local
+fn xav_a64_csp_upd_sec(fe: Vec<Val>, f: impl Fn(Vec<Val>) -> Vec<Val>) -> Vec<Val> {
+    let ev = nth(6, fe);
+    xav_a64_csp_set_nth(fe, 6, xav_a64_csp_set_nth(ev, 2, f(nth(2, ev))))
+}
+
+/// Index `x` shifted for an instruction inserted before index `j`.
+// local
+fn xav_a64_csp_sh(x: Val, j: i64) -> Val {
+    if (al_truthy(&(fixnump(x))) && (x >= j)) {
+        al_wrap((x + 1))
+    } else {
+        x
+    }
+}
+
+/// csp-v1 section `s` with every machine index shifted for an instruction inserted before `j`.
+// local
+fn xav_a64_csp_shift_sec(s: Vec<Val>, j: i64) -> Vec<Val> {
+    let im = nth(3, s);
+    append(
+        vec![
+            nth(0, s),
+            nth(1, s),
+            nth(2, s),
+            cons(
+                sym("imap"),
+                cons(
+                    nth(1, im),
+                    xav_a64_csp_lmap((|r| {
+                        vec![
+                            nth(0, r),
+                            nth(1, r),
+                            nth(2, r),
+                            (if (nth(3, r) > j) { al_wrap((nth(3, r) + 1)) } else { nth(3, r) }),
+                            (if (nth(4, r) > j) { al_wrap((nth(4, r) + 1)) } else { nth(4, r) })
+                        ]
+                    }), tail(tail(im)))
+                )
+            ),
+            cons(
+                sym("def"),
+                xav_a64_csp_lmap((|d| {
+                    vec![
+                        nth(0, d),
+                        xav_a64_csp_lmap((|a| {
+                            vec![nth(0, a), xav_a64_csp_sh(nth(1, a), j), nth(2, a)]
+                        }), nth(1, d)),
+                        nth(2, d)
+                    ]
+                }), tail(nth(4, s)))
+            ),
+            nth(5, s),
+            cons(
+                sym("calls"),
+                xav_a64_csp_lmap((|r| {
+                    cons(xav_a64_csp_sh(nth(0, r), j), tail(r))
+                }), tail(nth(6, s)))
+            )
+        ],
+        xav_a64_csp_lmap((|x| {
+            vec![sym("site"), xav_a64_csp_sh(nth(1, x), j), nth(2, x)]
+        }), xav_a64_csp_drop_n(s, 7))
+    )
+}
+
+/// Entry `fe` with `ins` inserted before instruction `j` and its evidence shifted.
+// local
+fn xav_a64_csp_insert(fe: Vec<Val>, j: i64, ins: Vec<Val>) -> Vec<Val> {
+    xav_a64_csp_upd_sec(xav_a64_csp_set_nth(fe, 4, xav_a64_csp_ins_nth(nth(4, fe), j, ins)), (|s: Vec<Val>| -> Vec<Val> {
+        xav_a64_csp_shift_sec(s, j)
+    }))
+}
+
+/// `(e k ent)` of the first entry with a site on an AIR-origin call whose plan holds the one `val` entry `ent` (a
+/// single-register save, reload and scrub), or nil.
+// local
+fn xav_a64_csp_pick_site(fents: Vec<Val>, e: i64) -> Val {
+    if fents.is_none() {
+        None
+    } else {
+        let s = nth(2, nth(6, head(fents)));
+        let calls = tail(nth(6, s));
+        let hit = xav_list_fold(
+            (|acc, st| -> Val {
+                if ((!acc.is_none()) || (tail(nth(2, st))).is_none() || pairp(tail(tail(nth(2, st))))) {
+                    acc
+                } else {
+                    let rec = xav_list_fold(
+                        (|a, r| -> Val {
+                            if (nth(0, r) == nth(1, st)) {
+                                r
+                            } else {
+                                a
+                            }
+                        }),
+                        None,
+                        calls
+                    );
+                    if (pairp(rec) && (xav_a64_csp_head(nth(1, rec)) == "air")) {
+                        vec![e, nth(1, st), head(tail(nth(2, st)))]
+                    } else {
+                        None
+                    }
+                }
+            }),
+            None,
+            xav_a64_csp_drop_n(s, 7)
+        );
+        if hit.is_none() {
+            xav_a64_csp_pick_site(tail(fents), al_wrap((e + 1)))
+        } else {
+            hit
+        }
+    }
+}
+
+/// Index of the first instruction of `insts` from `i` satisfying `p`, or -1 (scanning toward `step`).
+// local
+fn xav_a64_csp_find(v: Vec<Val>, i: i64, step: i64, p: impl Fn(Vec<Val>) -> bool) -> i64 {
+    if ((i < 0) || (i >= v.len())) {
+        -1
+    } else if al_truthy(&(p(al_at(v, i)))) {
+        i
+    } else {
+        xav_a64_csp_find(v, al_wrap((i + step)), step, p)
+    }
+}
+
+/// `f` applied to every element of `xs`, in order.
+// local
+fn xav_a64_csp_lmap(f: impl Fn(Val) -> Val, xs: Val) -> Vec<Val> {
+    reverse(
+        xav_list_fold(
+            (|acc: Vec<Val>, x| -> Vec<Val> {
+                cons(f(x), acc)
+            }),
+            None,
+            (if pairp(xs) { xs } else { None })
+        )
+    )
+}
+
+/// Register number of a plan register name ("x3" -> 3).
+// local
+fn xav_a64_csp_rnum(s: String) -> i64 {
+    ((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) as i64)
+}
+
+/// Real-dump mutations around the site `(e k (REG CLASS OFF))` of dump `form`: `(name dump want)` cases (nil when the
+/// machine shape a mutation needs is absent).
+// local
+fn xav_a64_csp_site_muts(form: Vec<Val>, pick: Vec<Val>) -> Vec<Val> {
+    let e = nth(0, pick);
+    let k = nth(1, pick);
+    let ent = nth(2, pick);
+    let fe = nth(e, nth(4, form));
+    let v = apply(vec, nth(4, fe));
+    let r = xav_a64_csp_rnum(nth(0, ent));
+    let off = nth(2, ent);
+    let si = xav_a64_csp_find(v, al_wrap((k - 1)), -1, (|x: Vec<Val>| -> bool {
+        (tail(x) == vec![r, 29, off])
+    }));
+    let ri = xav_a64_csp_find(v, al_wrap((k + 1)), 1, (|x: Vec<Val>| -> bool {
+        if al_truthy(&(member(head(x), vec![sym("ldur-x"), sym("ldr-x")]))) {
+            (tail(x) == vec![r, 29, off])
+        } else {
+            None
+        }
+    }));
+    let sc = if (ri < 0) {
+        -1
+    } else {
+        xav_a64_csp_find(v, al_wrap((ri + 1)), 1, (|x: Vec<Val>| -> bool {
+            (tail(x) == vec![16, 29, off])
+        }))
+    };
+    let sec_f = (|f: Box<dyn Fn(Vec<Val>) -> Vec<Val>>| -> Vec<Val> {
+        xav_a64_csp_upd_ent(form, e, (|x: Vec<Val>| -> Vec<Val> {
+            xav_a64_csp_upd_sec(x, f)
+        }))
+    });
+    let ins_f = (|g: Box<dyn Fn(Vec<Val>) -> Vec<Val>>| -> Vec<Val> {
+        xav_a64_csp_upd_ent(form, e, (|x: Vec<Val>| -> Vec<Val> {
+            xav_a64_csp_set_nth(x, 4, g(nth(4, x)))
+        }))
+    });
+    let nop3 = (|xs: Vec<Val>| -> Vec<Val> {
+        xav_a64_csp_set_nth(xav_a64_csp_set_nth(xav_a64_csp_set_nth(xs, si, vec![sym("nop")]), ri, vec![sym("nop")]), sc, vec![sym("nop")])
+    });
+    let no_site = (|s: Vec<Val>| -> Vec<Val> {
+        xav_list_fold(
+            (|a: Vec<Val>, x| -> Vec<Val> {
+                if (pairp(x) && (xav_a64_csp_head(x) == "site") && (nth(1, x) == k)) {
+                    a
+                } else {
+                    append(a, vec![x])
+                }
+            }),
+            None,
+            s
+        )
+    });
+    append(
+        vec![
+            vec!["a64-csp-real-neg-delete-site", sec_f(no_site), "has no site record"],
+            vec![
+                "a64-csp-real-neg-sp-bit",
+                sec_f((|s: Vec<Val>| -> Vec<Val> {
+                    xav_a64_csp_set_nth(s, 6, cons(
+                        sym("calls"),
+                        xav_a64_csp_lmap((|c| {
+                            if (nth(0, c) == k) {
+                                vec![k, nth(1, c), 0]
+                            } else {
+                                c
+                            }
+                        }), tail(nth(6, s)))
+                    ))
+                })),
+                "recorded safepoint bit"
+            ],
+            vec![
+                "a64-csp-real-neg-relabel",
+                sec_f((|s: Vec<Val>| -> Vec<Val> {
+                    xav_a64_csp_set_nth(s, 6, cons(
+                        sym("calls"),
+                        xav_a64_csp_lmap((|c| {
+                            if (nth(0, c) == k) {
+                                vec![k, vec![sym("call"), nth(1, al_at(v, k))], 1]
+                            } else {
+                                c
+                            }
+                        }), tail(nth(6, s)))
+                    ))
+                })),
+                "carries the backend origin"
+            ],
+            vec![
+                "a64-csp-real-neg-plan-class",
+                sec_f((|s: Vec<Val>| -> Vec<Val> {
+                    xav_a64_csp_lmap((|x| {
+                        if (pairp(x) && (xav_a64_csp_head(x) == "site") && (nth(1, x) == k)) {
+                            vec![
+                                sym("site"),
+                                k,
+                                cons(
+                                    sym("plan"),
+                                    xav_a64_csp_lmap((|p| {
+                                        if (p == ent) {
+                                            vec![nth(0, p), sym("raw"), nth(2, p)]
+                                        } else {
+                                            p
+                                        }
+                                    }), tail(nth(2, x)))
+                                )
+                            ]
+                        } else {
+                            x
+                        }
+                    }), s)
+                })),
+                "differs from the machine saves"
+            ],
+            vec![
+                "a64-csp-real-neg-plan-delete",
+                sec_f((|s: Vec<Val>| -> Vec<Val> {
+                    xav_a64_csp_lmap((|x| {
+                        if (pairp(x) && (xav_a64_csp_head(x) == "site") && (nth(1, x) == k)) {
+                            vec![
+                                sym("site"),
+                                k,
+                                cons(
+                                    sym("plan"),
+                                    xav_list_fold(
+                                        (|a: Vec<Val>, p| -> Vec<Val> {
+                                            if (p == ent) {
+                                                a
+                                            } else {
+                                                append(a, vec![p])
+                                            }
+                                        }),
+                                        None,
+                                        tail(nth(2, x))
+                                    )
+                                )
+                            ]
+                        } else {
+                            x
+                        }
+                    }), s)
+                })),
+                "differs from the machine saves"
+            ]
+        ],
+        if ((si < 0) || (ri < 0) || (sc < 0)) {
+            None
+        } else {
+            vec![
+                vec![
+                    "a64-csp-real-neg-clob-into-slot",
+                    xav_a64_csp_upd_ent(form, e, (|x: Vec<Val>| -> Vec<Val> {
+                        xav_a64_csp_insert(x, al_wrap((sc + 1)), vec![sym("stur-x"), 9, 29, off])
+                    })),
+                    "a clobbered register"
+                ],
+                vec![
+                    "a64-csp-real-neg-x16-across-lbl",
+                    xav_a64_csp_upd_ent(form, e, (|x: Vec<Val>| -> Vec<Val> {
+                        let li = xav_a64_csp_find(v, al_wrap((sc + 1)), 1, (|y: Vec<Val>| -> bool {
+                            al_eq(head(y), sym("lbl"))
+                        }));
+                        xav_a64_csp_insert(xav_a64_csp_insert(x, al_wrap((li + 1)), vec![sym("mov-rr"), 16, 16]), li, vec![sym("movz"), 16, 9, 0])
+                    })),
+                    "x16 read after a call clobbered it (live across the call or a label)"
+                ],
+                vec![
+                    "a64-csp-real-neg-drop-scrub",
+                    ins_f((|xs: Vec<Val>| -> Vec<Val> {
+                        xav_a64_csp_set_nth(xs, sc, vec![sym("nop")])
+                    })),
+                    "without a nil scrub"
+                ],
+                vec![
+                    "a64-csp-real-neg-delete-site-and-saves",
+                    xav_a64_csp_upd_ent(sec_f(no_site), e, (|x: Vec<Val>| -> Vec<Val> {
+                        xav_a64_csp_set_nth(x, 4, nop3(nth(4, x)))
+                    })),
+                    "has no site record"
+                ],
+                vec![
+                    "a64-csp-real-neg-wrong-reload-slot",
+                    ins_f((|xs: Vec<Val>| -> Vec<Val> {
+                        xav_a64_csp_set_nth(xs, ri, vec![head(al_at(v, ri)), r, 29, al_wrap((off - 8))])
+                    })),
+                    "differs from the machine saves"
+                ],
+                vec![
+                    "a64-csp-real-neg-saved-reg-clobbered",
+                    xav_a64_csp_upd_ent(sec_f((|s: Vec<Val>| -> Vec<Val> {
+                        xav_a64_csp_lmap((|x| {
+                            if (pairp(x) && (xav_a64_csp_head(x) == "site") && (nth(1, x) == k)) {
+                                vec![
+                                    sym("site"),
+                                    k,
+                                    cons(
+                                        sym("plan"),
+                                        xav_a64_csp_lmap((|p| {
+                                            if (p == ent) {
+                                                vec!["x9", nth(1, p), nth(2, p)]
+                                            } else {
+                                                p
+                                            }
+                                        }), tail(nth(2, x)))
+                                    )
+                                ]
+                            } else {
+                                x
+                            }
+                        }), s)
+                    })), e, (|x: Vec<Val>| -> Vec<Val> {
+                        xav_a64_csp_insert(xav_a64_csp_set_nth(x, 4, xav_a64_csp_set_nth(xav_a64_csp_set_nth(nth(4, x), si, vec![head(al_at(v, si)), 9, 29, off]), ri, vec![head(al_at(v, ri)), 9, 29, off])), al_wrap((k + 1)), vec![sym("movz"), 9, 0, 0])
+                    })),
+                    "written between the call and its reload"
+                ]
+            ]
+        }
+    )
+}
+
+/// The reload-before-capture mutation of the site `(e k ...)`: when `x0` is saved and the call's result is captured by
+/// `mov Xd, x0` before the `x0` reload, the reload and the capture swap places (the result token is lost).
+// local
+fn xav_a64_csp_capture_mut(form: Vec<Val>, pick: Vec<Val>) -> Vec<Val> {
+    let e = nth(0, pick);
+    let k = nth(1, pick);
+    let fe = nth(e, nth(4, form));
+    let v = apply(vec, nth(4, fe));
+    let site = xav_list_fold(
+        (|a, x| -> Val {
+            if (pairp(x) && (xav_a64_csp_head(x) == "site") && (nth(1, x) == k)) {
+                x
+            } else {
+                a
+            }
+        }),
+        None,
+        xav_a64_csp_drop_n(nth(2, nth(6, fe)), 7)
+    );
+    let x0 = xav_list_fold(
+        (|a, p| -> Val {
+            if (nth(0, p) == "x0") {
+                p
+            } else {
+                a
+            }
+        }),
+        None,
+        tail(nth(2, site))
+    );
+    let ri = if x0.is_none() {
+        -1
+    } else {
+        xav_a64_csp_find(v, al_wrap((k + 1)), 1, (|x: Vec<Val>| -> bool {
+            if al_truthy(&(member(head(x), vec![sym("ldur-x"), sym("ldr-x")]))) {
+                (tail(x) == vec![0, 29, nth(2, x0)])
+            } else {
+                None
+            }
+        }))
+    };
+    let ci = if (ri < 0) {
+        -1
+    } else {
+        xav_a64_csp_find(v, al_wrap((k + 1)), 1, (|x: Vec<Val>| -> bool {
+            (al_eq(head(x), sym("mov-rr")) && (nth(2, x) == 0))
+        }))
+    };
+    if ((ci < 0) || (ci > ri)) {
+        None
+    } else {
+        vec![
+            vec![
+                "a64-csp-real-neg-reload-before-capture",
+                xav_a64_csp_upd_ent(form, e, (|x: Vec<Val>| -> Vec<Val> {
+                    xav_a64_csp_set_nth(x, 4, xav_a64_csp_set_nth(xav_a64_csp_set_nth(nth(4, x), ci, al_at(v, ri)), ri, al_at(v, ci)))
+                })),
+                "no longer held anywhere"
+            ]
+        ]
+    }
+}
+
+/// Binding mutations of entry `e` of dump `form`: a deleted or shifted imap range, a def bound outside its range, an
+/// unknown AIR function, a moved call origin.
+// local
+fn xav_a64_csp_bind_muts(form: Vec<Val>, e: i64) -> Vec<Val> {
+    let fe = nth(e, nth(4, form));
+    let s = nth(2, nth(6, fe));
+    let rs = tail(tail(nth(3, s)));
+    let sec_f = (|f: Box<dyn Fn(Vec<Val>) -> Vec<Val>>| -> Vec<Val> {
+        xav_a64_csp_upd_ent(form, e, (|x: Vec<Val>| -> Vec<Val> {
+            xav_a64_csp_upd_sec(x, f)
+        }))
+    });
+    let ds = tail(nth(4, s));
+    let d0 = xav_list_fold(
+        (|a, d| -> Val {
+            if (a.is_none() && (!(al_truthy(&(xav_str_starts_with_p(nth(2, d), "=")))))) {
+                d
+            } else {
+                a
+            }
+        }),
+        None,
+        ds
+    );
+    let ds_2 = xav_list_fold(
+        (|a: Vec<Val>, d| -> Vec<Val> {
+            if (d == d0) {
+                a
+            } else {
+                append(a, vec![d])
+            }
+        }),
+        None,
+        ds
+    );
+    let far = xav_list_fold(
+        (|a, r| -> Val {
+            if (a.is_none() && (nth(4, r) < nth(3, head(rs)))) {
+                r
+            } else {
+                a
+            }
+        }),
+        None,
+        reverse(rs)
+    );
+    vec![
+        vec![
+            "a64-csp-real-neg-imap-delete",
+            sec_f((|x: Vec<Val>| -> Vec<Val> {
+                xav_a64_csp_set_nth(x, 3, cons(sym("imap"), cons(nth(1, nth(3, x)), tail(rs))))
+            })),
+            "imap"
+        ],
+        vec![
+            "a64-csp-real-neg-imap-shift",
+            sec_f((|x: Vec<Val>| -> Vec<Val> {
+                let r0 = head(rs);
+                xav_a64_csp_set_nth(x, 3, cons(
+                    sym("imap"),
+                    cons(
+                        nth(1, nth(3, x)),
+                        cons(vec![nth(0, r0), nth(1, r0), nth(2, r0), nth(3, r0), al_wrap((nth(4, r0) + 1))], tail(rs))
+                    )
+                ))
+            })),
+            "imap"
+        ],
+        vec![
+            "a64-csp-real-neg-imap-fn",
+            sec_f((|x: Vec<Val>| -> Vec<Val> {
+                xav_a64_csp_set_nth(x, 3, cons(sym("imap"), cons(vec![sym("fn"), "no_such_fn"], rs)))
+            })),
+            "names no AIR-L function"
+        ],
+        vec![
+            "a64-csp-real-neg-def-anchor",
+            sec_f((|x: Vec<Val>| -> Vec<Val> {
+                xav_a64_csp_set_nth(x, 4, cons(
+                    sym("def"),
+                    cons(
+                        vec![nth(0, d0), vec![vec![sym("main"), al_wrap((nth(1, head(nth(1, d0))) + 1)), 0]], nth(2, d0)],
+                        tail(ds_2)
+                    )
+                ))
+            })),
+            "def"
+        ]
+    ]
+}
+
+/// Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
+/// diagnostic string when the dump cannot be produced.
+// !caps: (!fs !exec !try)
+pub fn xav_a64_csp_real_cases(comp: String, td: String) -> Val {
+    let fa = xav_a64_csp_real_dump(comp, td, "a64_csp_real", xav_a64_csp_real_src());
+    let fb = xav_a64_csp_real_dump(comp, td, "a64_csp_far", xav_a64_csp_far_src());
+    if stringp(fa) {
+        fa
+    } else if stringp(fb) {
+        fb
+    } else {
+        let pick = xav_a64_csp_pick_site(nth(4, fa), 0);
+        let pfar = xav_a64_csp_pick_far(nth(4, fb), 0);
+        if pick.is_none() {
+            "real csp dump has no val cold-safepoint site"
+        } else if pfar.is_none() {
+            "far-offset csp dump has no save slot below x29 - 256"
+        } else {
+            let far = xav_a64_csp_far_muts(fb, pfar);
+            vec![
+                cons(vec!["a64-csp-real-pos", None, fa], nth(0, far)),
+                append(
+                    xav_a64_csp_site_muts(fa, pick),
+                    append(
+                        xav_a64_csp_capture_mut(fa, pick),
+                        append(xav_a64_csp_bind_muts(fa, nth(0, pick)), nth(1, far))
+                    )
+                ),
+                vec![
+                    vec![
+                        "a64-csp-real-neg-v1-root",
+                        cons(sym("xa-air-a64-mir-dump"), tail(xav_a64_csp_take_n(fa, 5))),
+                        "requires --legacy-dump"
+                    ]
+                ]
+            ]
+        }
+    }
+}
+
+/// Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string.
+// local
+// !caps: (!fs !exec !try)
+fn xav_a64_csp_real_dump(comp: String, td: String, nm: String, src: String) -> Val {
+    let sp = xav_path_join(td, concat(nm, ".aln"));
+    let dp = xav_path_join(td, concat(nm, ".a64dump"));
+    let _w = write_file(sp, src);
+    let (ok, msg) = xav_run_cmd(
+    vec![comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", sp, "--arg", dp],
+    concat("dump-a64 ", nm)
+);
+    if (!al_truthy(&(ok))) {
+        msg
+    } else {
+        head(parse_lisp(read_file(dp)))
+    }
+}
+
+/// Run the real-dump csp fixtures (xav-a64-csp-real-cases) under Tier A with `--strict-binding` and without
+/// `--legacy-dump` (the -v1 root case): the number of cases, or the first failure.
+// local
+// !caps: (!fs !exec !try)
+fn xav_a64_csp_run_real(comp: String, td: String, rt_a: Vec<Val>) -> Val {
+    let rc = xav_a64_csp_real_cases(comp, td);
+    if stringp(rc) {
+        concat("A64 csp real-dump fixtures: ", rc)
+    } else {
+        let (okp, np, errp) = xav_a64_run_pos_loop(nth(0, rc), xav_a64_csp_strict_tbls(rt_a), rt_a, 0);
+        if okp.is_none() {
+            errp
+        } else {
+            let (okn, nn, errn) = xav_a64_run_neg_loop(
+    xav_a64_csp_lmap((|c| {
+        vec![nth(0, c), None, nth(1, c), nth(2, c)]
+    }), append(nth(1, rc), nth(2, rc))),
+    xav_a64_csp_strict_tbls(rt_a),
+    rt_a,
+    0
+);
+            if okn.is_none() {
+                errn
+            } else {
+                al_wrap((np + nn))
+            }
+        }
+    }
+}
+

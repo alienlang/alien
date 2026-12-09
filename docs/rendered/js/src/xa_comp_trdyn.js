@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 138 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -31,6 +31,13 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
 function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -92,13 +99,28 @@ function xaTrdynUnref(ty) {
   }
 }
 
-/** Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix. */
+/**
+ * Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+ * byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+ * and a binding list always starts with `(`).
+ */
 function xaTrdynNameTrait(nm) {
-  const bar = stringFind(nm, "|", 5n);
-  if ((bar < 0n)) {
-    return al_sub(nm, 5n, al_len(nm));
+  if (((al_len(nm) > 6n) && al_equal(al_at(nm, 5n), 124n))) {
+    const c = stringFind(nm, ":", 6n);
+    const n = ((c > 6n) ? xaTrKNum(nm, 6n, c, 0n) : -1n);
+    const e = (c + (1n + n));
+    if (((n < 0n) || (e > al_len(nm)))) {
+      return al_sub(nm, 5n, al_len(nm));
+    } else {
+      return al_sub(nm, (c + 1n), e);
+    }
   } else {
-    return al_sub(nm, 5n, bar);
+    const bar = stringFind(nm, "|(", 5n);
+    if ((bar < 0n)) {
+      return al_sub(nm, 5n, al_len(nm));
+    } else {
+      return al_sub(nm, 5n, bar);
+    }
   }
 }
 
@@ -217,9 +239,29 @@ function xaTrdynInsBind(b, xs, acc) {
   }
 }
 
-/** Nominal struct name of a parsed spec. */
+/**
+ * Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+ * trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+ * prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+ * dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
+ */
 function xaTrdynNomName(tlow, binds) {
-  return (" dyn:" + (tlow + xaTrdynBindsKey(binds)));
+  if (al_truthy(xaTrdynPlainTraitP(tlow))) {
+    return (" dyn:" + (tlow + xaTrdynBindsKey(binds)));
+  } else {
+    return (" dyn:|" + (xaTrKlen(tlow) + xaTrdynBindsKey(binds)));
+  }
+}
+
+/**
+ * Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+ * `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+ */
+function xaTrdynPlainTraitP(tlow) {
+  return (
+    al_bool((al_len(tlow) > 0n)) &&
+    (al_bool((!(al_equal(al_at(tlow, 0n), 124n)))) && al_bool((stringFind(tlow, "|(", 0n) < 0n)))
+  );
 }
 
 /** The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols). */
@@ -529,6 +571,8 @@ function xaTrdynCollect(stk, acc, ctx) {
     return xaTrdynCollect(tail(stk), acc, ctx);
   } else if (al_truthy(xaTrdynHeadP(head(stk), "quote"))) {
     return xaTrdynCollect(tail(stk), acc, ctx);
+  } else if (al_truthy(xaTrdynQqFormP(head(stk)))) {
+    return xaTrdynCollect(xaTrdynQqHoles(head(stk), tail(stk)), acc, ctx);
   } else if (al_truthy(xaTrdynDynTyP(head(stk), ctx))) {
     return xaTrdynCollect(tail(stk), cons(nth(1n, head(stk)), acc), ctx);
   } else if (al_truthy(xaTrdynPackFormP(head(stk)))) {
@@ -581,6 +625,23 @@ function xaTrdynPackFormP(x) {
       ? (pairp(tail(x)) && (pairp(tail(tail(x))) && al_bool((tail(tail(tail(x))) === null))))
       : null
   );
+}
+
+/**
+ * Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+ * holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+ */
+function xaTrdynQqFormP(x) {
+  return (
+    al_truthy(xaTrdynHeadP(x, "quasiquote"))
+      ? (pairp(tail(x)) && al_bool((tail(tail(x)) === null)))
+      : null
+  );
+}
+
+/** Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data). */
+function xaTrdynQqHoles(x, rest) {
+  return xaAppendFast(xaChkPushQqUnqRaw([cons(nth(1n, x), 0n)], null), rest);
 }
 
 /**
@@ -755,13 +816,15 @@ function xaTrdynMethodFty(ent, selft, binds, ctx, sigma) {
 
 /**
  * Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
- * `(pack-dyn <nominal> e)`, quoted data excluded.
+ * `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
  */
 function xaTrdynRw(x, ctx) {
   if ((pairp(x) === null)) {
     return x;
   } else if (al_truthy(xaTrdynHeadP(x, "quote"))) {
     return x;
+  } else if (al_truthy(xaTrdynQqFormP(x))) {
+    return [head(x), xaTrdynRwQq(nth(1n, x), 0n, ctx)];
   } else if (al_truthy(xaTrdynDynTyP(x, ctx))) {
     return xaTrdynSpecType(nth(1n, x), ctx);
   } else if (al_truthy(xaTrdynPackFormP(x))) {
@@ -783,6 +846,47 @@ function xaTrdynRwElems(xs, ctx, acc) {
 /** Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion. */
 function xaTrdynRw1(x, ctx) {
   return xaTrdynRw(x, ctx);
+}
+
+/**
+ * Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+ * templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+ */
+function xaTrdynRwQq(x, depth, ctx) {
+  if ((pairp(x) === null)) {
+    return x;
+  } else if (((al_truthy(xaTrdynHeadP(x, "unquote")) || al_truthy(xaTrdynHeadP(x, "unquote-splicing"))) &&
+    pairp(tail(x)) &&
+    (tail(tail(x)) === null))) {
+    return [
+      head(x),
+      (
+        al_equal(depth, 0n)
+          ? xaTrdynRw1(nth(1n, x), ctx)
+          : xaTrdynRwQq1(nth(1n, x), (depth - 1n), ctx)
+      )
+    ];
+  } else if (al_truthy(xaTrdynQqFormP(x))) {
+    return [head(x), xaTrdynRwQq1(nth(1n, x), (depth + 1n), ctx)];
+  } else if (al_truthy(xaTrdynHeadP(x, "__xa_vec_lit"))) {
+    return cons(head(x), xaTrdynRwQqElems(tail(x), depth, ctx, null));
+  } else {
+    return cons(xaTrdynRwQq1(head(x), depth, ctx), xaTrdynRwQq1(tail(x), depth, ctx));
+  }
+}
+
+/** Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written. */
+function xaTrdynRwQqElems(xs, depth, ctx, acc) {
+  if (pairp(xs)) {
+    return xaTrdynRwQqElems(tail(xs), depth, ctx, cons(xaTrdynRwQq1(head(xs), depth, ctx), acc));
+  } else {
+    return xaRevPrepend(acc, xs);
+  }
+}
+
+/** Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion. */
+function xaTrdynRwQq1(x, depth, ctx) {
+  return xaTrdynRwQq(x, depth, ctx);
 }
 
 /**
@@ -1035,7 +1139,7 @@ function xaTrdynChkPackBinds(binds, tlow, c, tdisp, cshow, spec, ctx) {
     return true;
   } else {
     const ident = xaTrTyIdent(c);
-    const ab = ((ident === null) ? null : xaAvlGet(("ab:" + (tlow + ("|" + ident))), ctx));
+    const ab = ((ident === null) ? null : xaAvlGet(("ab:" + xaTrK2(tlow, ident)), ctx));
     const hit0 = ((ab === null) ? null : xaTrdynBindOf(head(head(binds)), tail(ab)));
     const hit = (al_truthy(hit0) ? hit0 : xaTrdynProjBind(head(head(binds)), c, ctx));
     const want = tail(head(binds));
@@ -1078,9 +1182,19 @@ function xaTrdynProjBind(aname, c, ctx) {
   }
 }
 
-/** Name of the thunk serving one slot of a pack of receiver type `c`. */
-function xaTrdynThunkName(tlow, comp, m) {
-  return ("__xat_dyn_" + (xaTrZenc(tlow) + ("_" + (xaTrZenc(comp) + ("_" + xaTrZenc(xaTrBaseName(m)))))));
+/**
+ * Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+ * The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+ * `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+ * `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+ */
+function xaTrdynThunkName(nm, tlow, comp, m) {
+  const tail_2 = (xaTrZenc(tlow) + ("_" + (xaTrZenc(comp) + ("_" + xaTrZenc(xaTrBaseName(m))))));
+  if (al_equal(nm, xaTrdynNomName(tlow, null))) {
+    return ("__xat_dyn_" + tail_2);
+  } else {
+    return ("__xat_dyn__" + (xaTrZenc(al_sub(nm, 5n, al_len(nm))) + ("_" + tail_2)));
+  }
 }
 
 /** Typed thunk parameters `((p1 A1) ...)`. */
@@ -1093,16 +1207,30 @@ function xaTrdynThunkPs(tys, i, acc) {
 }
 
 /**
- * Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
- * method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
- * receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+ * Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+ * the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+ * receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+ * nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+ * canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+ * join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+ * receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+ * `(name . state)`.
  */
 function xaTrdynThunk(ent, c, dt, nm, binds, ctx, st) {
   const comp = xaTrmpTupleComp([c], null);
-  const name = xaTrdynThunkName(head(ent), comp, nth(0n, tail(ent)));
+  const _c = (
+    (comp === null)
+      ? (() => { throw new Error(("Type error: type " + (xaTrTyShow(xaTrdynUnmark(c)) + (" cannot instantiate trait " + xaTrTraitDisp(head(ent), ctx))))); })()
+      : true
+  );
+  const name = xaTrdynThunkName(nm, head(ent), comp, nth(0n, tail(ent)));
   const key = ("dth:" + name);
-  if (al_truthy(xaSbHasP(key, nth(0n, st)))) {
+  const okey = xaTrTyKey(c);
+  const prev = xaAvlGet(key, nth(0n, st));
+  if (((!(prev === null)) && al_equal(tail(prev), okey))) {
     return cons(name, st);
+  } else if ((!(prev === null))) {
+    throw new Error(("Impl error: pack-dyn receivers " + (tail(prev) + (" and " + (okey + (" both generate " + (name + "; rename one so the generated names stay distinct")))))));
   } else {
     const trec = xaTrmpTrec(head(ent), ctx);
     const sigma = xaTrefMkSigma(xaTrefTrecEps(trec), xaTrefInstEffs(head(ent), [c], ctx, 0n), null);
@@ -1131,7 +1259,7 @@ function xaTrdynThunk(ent, c, dt, nm, binds, ctx, st) {
     return cons(
       name,
       [
-        xaAvlPut(" ?dynths", cons(nth(0n, r), ((old === null) ? null : tail(old))), xaAvlPut(key, true, s0)),
+        xaAvlPut(" ?dynths", cons(nth(0n, r), ((old === null) ? null : tail(old))), xaAvlPut(key, okey, s0)),
         nth(1n, nth(1n, r)),
         nth(2n, nth(1n, r))
       ]
@@ -1233,7 +1361,7 @@ function xaTrdynFreeImplsP(tls, head_2, ctx) {
   if ((tls === null)) {
     return true;
   } else {
-    const pr = xaAvlGet(("p:" + (head(tls) + ("|" + head_2))), ctx);
+    const pr = xaAvlGet(("p:" + xaTrK2(head(tls), head_2)), ctx);
     return (
       al_truthy(pr)
         ? (
@@ -1321,7 +1449,7 @@ function xaTrdynDispTy(dty, tlow, tps, ctx) {
       (xaTrAbsP(tps) === null) &&
       al_truthy(xaTrTyOpenP(dty, tps)) &&
       (!(xaTrTyHead(dty) === null)))
-      ? xaAvlGet(("p:" + (tlow + ("|" + xaTrTyHead(dty)))), ctx)
+      ? xaAvlGet(("p:" + xaTrK2(tlow, xaTrTyHead(dty))), ctx)
       : null
   );
   if ((al_truthy(pr) &&

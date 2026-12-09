@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 153 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/5, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/4, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/8, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0]).
+-export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/5, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/4, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_gc_csp_p/2, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_chk_a64_csp_blks/6, xa_air_ra_chk_a64_csp_insts/4, xa_air_ra_chk_plan_has_gc_p/1, xa_air_ra_chk_ents_have_gc_p/1, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0]).
 
 %% Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
 xa_air_ra_fast_mark_ecs(Ecs, CrossM) ->
@@ -703,10 +703,7 @@ xa_air_ra_allocate_fast_opts(Mfn, Target, NeedMovesP) ->
     BlkSpans = al_nth(13, Scan),
     ClobMap = xa_air_ra_build_clob_map(Target, SpList, CallList, ClobList),
     Csps = xa_air_ra_csp_positions(Order, Blks, BlkSpans, nil),
-    AllowGcP = ((not al_null(al_at(Mfn, 4))) orelse
-        (not al_null(al_at(Mfn, 5))) orelse
-        (not (SpList =:= nil orelse SpList =:= [])) orelse
-        (not (Csps =:= nil orelse Csps =:= []))),
+    AllowGcP = xa_air_ra_allow_gc_spill_p(Mfn, true, SpList),
     Ares = xa_air_ra_fast_assign_safe(
         Vregs,
         0,
@@ -2238,6 +2235,54 @@ xa_air_ra_chk_precise_blks(Ord, Blks, BlkSpans, LiveIn, LiveOut, CstkIn, LocMap,
             end
     end.
 
+%% Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+xa_air_ra_chk_csp_insts(Minsts, I, N, BlkStart, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Fl = al_at(al_at(Minsts, I), 4),
+            xa_air_ra_chk_csp_insts(
+                Minsts,
+                al_wrap((I + 1)),
+                N,
+                BlkStart,
+                case ((Fl band 256) =:= 0) of
+                    true -> M;
+                    false -> al_put(M, al_wrap((BlkStart + al_wrap((2 * al_wrap((I + 1)))))), (not ((Fl band 1) =:= 0)))
+                end
+            )
+    end.
+
+%% Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+xa_air_ra_chk_csp_map(Ord, Blks, BlkSpans, M) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> M;
+        false ->
+            Bid = al_car(Ord),
+            Bs = maps:get(Bid, BlkSpans, nil),
+            Minsts = al_at(al_at(Blks, Bid), 4),
+            xa_air_ra_chk_csp_map(
+                al_cdr(Ord),
+                Blks,
+                BlkSpans,
+                case (Bs =:= nil orelse Bs =:= []) of
+                    true -> M;
+                    false -> xa_air_ra_chk_csp_insts(Minsts, 0, al_len(Minsts), al_car(Bs), M)
+                end
+            )
+    end.
+
+%% True when a cold safepoint at a position of `ps` may GC (`csp-m`, see xa-air-ra-chk-csp-map): it needs a counted
+%% frame even when the MIR summary (mfn slot 4) misses it; a nogc one (flag 256 alone) does not.
+xa_air_ra_chk_gc_csp_p(Ps, CspM) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case al_truthy(maps:get(al_car(Ps), CspM, nil)) of
+            true -> true;
+            false -> xa_air_ra_chk_gc_csp_p(al_cdr(Ps), CspM)
+        end
+    end.
+
 %% Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 %% (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 %% two saves of one position, every saved register caller-saved.
@@ -2247,6 +2292,7 @@ xa_air_ra_chk_save_plan(Plan, Prev, CspM, GcFloor, NGcSlots, OwnedM, Target, Err
         false ->
             Ent = al_car(Plan),
             Pos = al_car(Ent),
+            GcCapP = maps:get(Pos, CspM, nil),
             _Th1 = case (Pos =< Prev) of
                 true -> al_cons(("save plan position out of order: " ++ al_str(Pos)), Errs);
                 false -> case (not maps:is_key(Pos, CspM)) of
@@ -2254,12 +2300,12 @@ xa_air_ra_chk_save_plan(Plan, Prev, CspM, GcFloor, NGcSlots, OwnedM, Target, Err
                     false -> Errs
                 end
             end,
-            _Th2 = xa_air_ra_chk_save_slots(al_cdr(Ent), GcFloor, NGcSlots, OwnedM, Target, #{}, Pos, _Th1),
+            _Th2 = xa_air_ra_chk_save_slots(al_cdr(Ent), GcFloor, NGcSlots, GcCapP, OwnedM, Target, #{}, Pos, _Th1),
             xa_air_ra_chk_save_plan(al_cdr(Plan), Pos, CspM, GcFloor, NGcSlots, OwnedM, Target, _Th2)
     end.
 
 %% Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, OwnedM, Target, Seen, Pos, Errs) ->
+xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, GcCapP, OwnedM, Target, Seen, Pos, Errs) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> Errs;
         false ->
@@ -2274,7 +2320,7 @@ xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, OwnedM, Target, Seen, Pos, Er
                     true -> "shared save slot";
                     false -> case maps:is_key(Sl, OwnedM) of
                         true -> "save slot owned by a vreg";
-                        false -> case (Rk =:= val) of
+                        false -> case ((Rk =:= val) andalso (al_truthy(GcCapP) orelse (NGcSlots > 0))) of
                             true -> case (al_truthy(xa_air_ra_gc_slot_p(Sl)) andalso
                                 (al_nth(1, Sl) >= GcFloor) andalso
                                 (al_nth(1, Sl) < NGcSlots)) of
@@ -2293,6 +2339,7 @@ xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, OwnedM, Target, Seen, Pos, Er
                 al_cdr(Pairs),
                 GcFloor,
                 NGcSlots,
+                GcCapP,
                 OwnedM,
                 Target,
                 al_put(Seen, Sl, true),
@@ -2410,16 +2457,17 @@ xa_air_ra_check_result_core(Mfn, Target, Res, Pr) ->
     TotBytes = xa_air_ra_res_total_frame_bytes(Res),
     Align = xa_air_ra_tgt_stack_align(Target),
     HasCatch = (not al_null(al_at(Mfn, 5))),
+    CspM = xa_air_ra_chk_csp_map(Order, al_at(Mfn, 3), xa_air_ra_ivinfo_blk_spans(Ivinfo), #{}),
     HasSp = case (not al_null(al_at(Mfn, 4))) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             case (not al_null(xa_air_ra_ivinfo_safepoints(Ivinfo))) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case (not al_null(xa_air_ra_ivinfo_csps(Ivinfo))) of
+                    case HasCatch of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            HasCatch
+                            xa_air_ra_chk_gc_csp_p(maps:keys(CspM), CspM)
                     end
             end
     end,
@@ -2566,21 +2614,82 @@ end + al_wrap((xa_list_len(SavedRawsave) + xa_list_len(SavedFpsave))))))),
                 Errs16a
             )
     end,
-    Errs18 = xa_air_ra_chk_save_plan(
-        Plan,
-        -1,
-        xa_air_ra_wl_set_loop(
-            xa_air_ra_csp_positions(Order, al_at(Mfn, 3), xa_air_ra_ivinfo_blk_spans(Ivinfo), nil),
-            #{}
-        ),
-        GcFloor,
-        NGcSlots,
-        OwnedM,
-        Target,
-        Errs16
-    ),
-    FinalErrs = lists:reverse(Errs18),
+    Errs18 = xa_air_ra_chk_save_plan(Plan, -1, CspM, GcFloor, NGcSlots, OwnedM, Target, Errs16),
+    Errs19 = case (xa_air_ra_tgt_name(Target) =:= "aarch64") of
+        true -> xa_air_ra_chk_a64_csp_blks(al_at(Mfn, 3), 0, al_len(al_at(Mfn, 3)), CountedP, Plan, Errs18);
+        false -> Errs18
+    end,
+    FinalErrs = lists:reverse(Errs19),
     [(FinalErrs =:= nil orelse FinalErrs =:= []), FinalErrs].
+
+%% AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+%% clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+%% `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+xa_air_ra_chk_a64_csp_blks(Blks, I, N, CountedP, Plan, Errs) ->
+    case (I >= N) of
+        true ->
+            case ((not al_truthy(CountedP)) andalso al_truthy(xa_air_ra_chk_plan_has_gc_p(Plan))) of
+                true -> al_cons("A64 cold-safepoint save plan holds a GC save slot in an uncounted frame", Errs);
+                false -> Errs
+            end;
+        false ->
+            Ms = al_at(al_at(Blks, I), 4),
+            xa_air_ra_chk_a64_csp_blks(
+                Blks,
+                al_wrap((I + 1)),
+                N,
+                CountedP,
+                Plan,
+                xa_air_ra_chk_a64_csp_insts(Ms, 0, al_len(Ms), Errs)
+            )
+    end.
+
+%% Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
+xa_air_ra_chk_a64_csp_insts(Ms, I, N, Errs) ->
+    case (I >= N) of
+        true -> Errs;
+        false ->
+            Mi = al_at(Ms, I),
+            Op = al_at(Mi, 0),
+            Fl = al_at(Mi, 4),
+            Bad = ((not ((Fl band 256) =:= 0)) andalso
+                (not al_truthy(case (Op =:= "l.alloc") of
+                    true -> ((Fl band 259) =:= 257);
+                    false ->
+                        (((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) andalso
+                            ((Fl band 3) =:= 3) andalso
+                            al_null(al_at(Mi, 3)))
+                end))),
+            xa_air_ra_chk_a64_csp_insts(
+                Ms,
+                al_wrap((I + 1)),
+                N,
+                case al_truthy(Bad) of
+                    true -> al_cons(("A64 cold safepoint on an ineligible instruction: " ++ al_str(Op)), Errs);
+                    false -> Errs
+                end
+            )
+    end.
+
+%% True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
+xa_air_ra_chk_plan_has_gc_p(Plan) ->
+    case (Plan =:= nil orelse Plan =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_ra_chk_ents_have_gc_p(al_cdr(al_car(Plan)))) of
+            true -> true;
+            false -> xa_air_ra_chk_plan_has_gc_p(al_cdr(Plan))
+        end
+    end.
+
+%% True when one position's save entries use a GC save slot.
+xa_air_ra_chk_ents_have_gc_p(Ents) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_ra_gc_slot_p(al_nth(1, al_car(Ents)))) of
+            true -> true;
+            false -> xa_air_ra_chk_ents_have_gc_p(al_cdr(Ents))
+        end
+    end.
 
 %% Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks.
 xa_air_ra_gen_rep_for(Idx) ->
@@ -4419,8 +4528,107 @@ xa_air_ra_bs_raw_root(Tx64) ->
     end,
     RawRootOk.
 
-%% Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save and bare
-%% cold-safepoint plans.
+%% AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+%% with flags `fl` and clobbers `clobs`, all three consumed after it.
+% local
+xa_air_ra_bs_csp_a64_mfn(Op, Fl, Clobs) ->
+    xa_air_ra_mk_mfn(
+        "csp_a64",
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_vreg(0, "v", "val"),
+                xa_air_ra_mk_vreg(1, "n", "i64"),
+                xa_air_ra_mk_vreg(2, "d", "f64"),
+                xa_air_ra_mk_vreg(3, "r", "val"),
+                xa_air_ra_mk_vreg(4, "s", "i64")
+            ]
+        ),
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_mblk(
+                    0,
+                    "entry",
+                    true,
+                    [0, 1, 2],
+                    xa_air_list_to_vec(
+                        [
+                            xa_air_ra_mk_minst(Op, nil, [xa_air_ra_mk_def(3, [fixed, "x0"])], Clobs, Fl),
+                            xa_air_ra_mk_minst(
+                                "l.add",
+                                [
+                                    xa_air_ra_mk_use(0, any),
+                                    xa_air_ra_mk_use(1, any),
+                                    xa_air_ra_mk_use(2, any),
+                                    xa_air_ra_mk_use(3, any)
+                                ],
+                                [xa_air_ra_mk_def(4, any)],
+                                nil,
+                                0
+                            ),
+                            xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(4, [fixed, "x0"])], nil, nil, 0)
+                        ]
+                    ),
+                    nil,
+                    nil
+                )
+            ]
+        ),
+        true,
+        nil,
+        nil
+    ).
+
+%% True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`.
+% local
+xa_air_ra_bs_csp_a64_rej_p(Op, Fl, Clobs, Ta64) ->
+    M = xa_air_ra_bs_csp_a64_mfn(Op, Fl, Clobs),
+    al_null(al_nth(0, xa_air_ra_check_result(M, Ta64, xa_air_ra_allocate(M, Ta64)))).
+
+%% Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+%% in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+%% post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+%% and a GC save slot in a forged uncounted result.
+% local
+xa_air_ra_bs_csp_a64(Ta64) ->
+    Mfn = xa_air_ra_bs_csp_a64_mfn("call", 259, nil),
+    Res = xa_air_ra_allocate(Mfn, Ta64),
+    Plan = xa_air_ra_res_save_plan(Res),
+    Ents = case (is_list(Plan) andalso Plan =/= []) of
+        true -> al_cdr(al_car(Plan));
+        false -> nil
+    end,
+    case al_truthy(al_nth(0, xa_air_ra_check_result(Mfn, Ta64, Res))) of
+        true ->
+            case al_truthy(xa_air_ra_res_counted_p(Res)) of
+                true ->
+                    case (xa_list_len(Ents) =:= 3) of
+                        true ->
+                            case al_truthy(xa_air_ra_chk_ents_have_gc_p(Ents)) of
+                                true ->
+                                    case al_truthy(xa_air_ra_bs_csp_a64_rej_p("call.clo", 259, nil, Ta64)) of
+                                        true ->
+                                            case al_truthy(xa_air_ra_bs_csp_a64_rej_p("call", 258, nil, Ta64)) of
+                                                true ->
+                                                    case al_truthy(xa_air_ra_bs_csp_a64_rej_p("call", 259, ["x0"], Ta64)) of
+                                                        true ->
+                                                            al_null(al_nth(0, xa_air_ra_check_result(Mfn, Ta64, xa_air_ra_t_res_with(Res, 5, nil))));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
+%% safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 % local
 xa_air_ra_bs_csp(Tx64) ->
     CsMfn = xa_air_ra_mk_mfn(
@@ -4455,37 +4663,7 @@ xa_air_ra_bs_csp(Tx64) ->
         17,
         [[2 | [[CsReg, ['raw-slot', -5], 'raw-int']]]]
     ),
-    BsMfn = xa_air_ra_mk_mfn(
-        "csp_bare",
-        xa_air_list_to_vec(
-            [
-                xa_air_ra_mk_vreg(0, "v", "val"),
-                xa_air_ra_mk_vreg(1, "n", "i64"),
-                xa_air_ra_mk_vreg(2, "p", "ptr")
-            ]
-        ),
-        xa_air_list_to_vec(
-            [
-                xa_air_ra_mk_mblk(
-                    0,
-                    "entry",
-                    nil,
-                    [0, 1],
-                    xa_air_list_to_vec(
-                        [
-                            xa_air_ra_mk_minst("l.alloc", nil, [xa_air_ra_mk_def(2, any)], ["rax", "rcx"], 256),
-                            xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(0, any), xa_air_ra_mk_use(1, any)], nil, nil, 0)
-                        ]
-                    ),
-                    nil,
-                    nil
-                )
-            ]
-        ),
-        nil,
-        nil,
-        nil
-    ),
+    BsMfn = xa_air_ra_bs_csp_bare_mfn(256),
     BsRes = xa_air_ra_allocate(BsMfn, Tx64),
     BsBad = al_vec([
         'ra-result',
@@ -4515,9 +4693,21 @@ xa_air_ra_bs_csp(Tx64) ->
                         true ->
                             case al_truthy(al_nth(0, xa_air_ra_check_result(BsMfn, Tx64, BsRes))) of
                                 true ->
-                                    case al_truthy(xa_air_ra_res_counted_p(BsRes)) of
+                                    case (not al_truthy(xa_air_ra_res_counted_p(BsRes))) of
                                         true ->
-                                            al_null(al_nth(0, xa_air_ra_check_result(BsMfn, Tx64, BsBad)));
+                                            case al_truthy(al_nth(0, xa_air_ra_check_result(BsMfn, Tx64, BsBad))) of
+                                                true ->
+                                                    case al_null(al_nth(0, xa_air_ra_check_result(xa_air_ra_bs_csp_bare_mfn(257), Tx64, BsBad))) of
+                                                        true ->
+                                                            case al_truthy(xa_air_ra_bs_csp_uncounted_p(xa_air_ra_bs_csp_press_mfn(16, nil), xa_air_ra_target_x64_nhr())) of
+                                                                true ->
+                                                                    xa_air_ra_bs_csp_uncounted_p(xa_air_ra_bs_csp_press_mfn(16, true), xa_air_ra_target_x64_nhr());
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end;
                                 false -> nil
@@ -4529,6 +4719,148 @@ xa_air_ra_bs_csp(Tx64) ->
         false -> nil
     end,
     CspOk.
+
+%% One-block function `v`, `n` live across an `l.alloc` cold safepoint with MIR flags `fl` and slot 4 clear.
+% local
+xa_air_ra_bs_csp_bare_mfn(Fl) ->
+    xa_air_ra_mk_mfn(
+        "csp_bare",
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_vreg(0, "v", "val"),
+                xa_air_ra_mk_vreg(1, "n", "i64"),
+                xa_air_ra_mk_vreg(2, "p", "ptr")
+            ]
+        ),
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_mblk(
+                    0,
+                    "entry",
+                    nil,
+                    [0, 1],
+                    xa_air_list_to_vec(
+                        [
+                            xa_air_ra_mk_minst("l.alloc", nil, [xa_air_ra_mk_def(2, any)], ["rax", "rcx"], Fl),
+                            xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(0, any), xa_air_ra_mk_use(1, any)], nil, nil, 0)
+                        ]
+                    ),
+                    nil,
+                    nil
+                )
+            ]
+        ),
+        nil,
+        nil,
+        nil
+    ).
+
+%% Vals `v0..v{n-1}` defined in order, then a nogc cold-block call (MIR flags 258) they all cross before `ret` reads
+%% them; `two-p` puts the `ret` in a second block. With more vals than GPRs some spill.
+% local
+xa_air_ra_bs_csp_press_mfn(N, TwoP) ->
+    Defs = xa_air_ra_bs_csp_insts(0, N, def, nil),
+    Csp = xa_air_ra_mk_minst("call.rt", nil, nil, nil, 258),
+    Ret = xa_air_ra_mk_minst("ret", xa_air_ra_bs_csp_insts(0, N, use, nil), nil, nil, 0),
+    xa_air_ra_mk_mfn(
+        "csp_press",
+        xa_air_list_to_vec(xa_air_ra_bs_csp_insts(0, N, vreg, nil)),
+        xa_air_list_to_vec(
+            case al_truthy(TwoP) of
+                true ->
+                    [
+                        xa_air_ra_mk_mblk(
+                            0,
+                            "entry",
+                            nil,
+                            nil,
+                            xa_air_list_to_vec(xa_append_fast(Defs, [Csp, xa_air_ra_mk_minst("jump", nil, nil, nil, 0)])),
+                            [1],
+                            nil
+                        ),
+                        xa_air_ra_mk_mblk(1, "exit", nil, nil, xa_air_list_to_vec([Ret]), nil, nil)
+                    ];
+                false ->
+                    [
+                        xa_air_ra_mk_mblk(
+                            0,
+                            "entry",
+                            nil,
+                            nil,
+                            xa_air_list_to_vec(xa_append_fast(Defs, [Csp, Ret])),
+                            nil,
+                            nil
+                        )
+                    ]
+            end
+        ),
+        nil,
+        nil,
+        nil
+    ).
+
+%% Per val `i` in [i, n): its vreg, defining `h.const` or use operand (`kind` `'vreg`, `'def` or `'use`), in order.
+% local
+xa_air_ra_bs_csp_insts(I, N, Kind, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_ra_bs_csp_insts(
+                al_wrap((I + 1)),
+                N,
+                Kind,
+                al_cons(case (Kind =:= vreg) of
+                    true -> xa_air_ra_mk_vreg(I, ("v" ++ al_str(I)), "val");
+                    false -> case (Kind =:= def) of
+                        true -> xa_air_ra_mk_minst("h.const", nil, [xa_air_ra_mk_def(I, any)], nil, 0);
+                        false -> xa_air_ra_mk_use(I, any)
+                    end
+                end, Acc)
+            )
+    end.
+
+%% Both allocators keep `mfn` (nogc cold safepoints only) uncounted with no GC slot although vals spill, so the x86-64
+%% no-heap-regs target may keep `r12`/`r13` (a counted frame would need them pinned), and the checker accepts both.
+% local
+xa_air_ra_bs_csp_uncounted_p(Mfn, Tgt) ->
+    Full = xa_air_ra_allocate(Mfn, Tgt),
+    Fast = xa_air_ra_allocate_fast(Mfn, Tgt),
+    case (not al_truthy(xa_air_ra_res_counted_p(Full))) of
+        true ->
+            case (xa_air_ra_res_n_gc_slots(Full) =:= 0) of
+                true ->
+                    case al_truthy(xa_air_ra_bs_csp_raw_val_p(0, al_len(al_at(Mfn, 2)), xa_air_ra_res_loc_map(Full))) of
+                        true ->
+                            case al_truthy(al_nth(0, xa_air_ra_check_result(Mfn, Tgt, Full))) of
+                                true ->
+                                    case (not al_truthy(xa_air_ra_res_counted_p(Fast))) of
+                                        true ->
+                                            case (xa_air_ra_res_n_gc_slots(Fast) =:= 0) of
+                                                true ->
+                                                    al_nth(0, xa_air_ra_check_result(Mfn, Tgt, Fast));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when some vreg in [i, n) has a raw stack slot in `loc-map` (the pressure spilled a val).
+% local
+xa_air_ra_bs_csp_raw_val_p(I, N, LocMap) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(xa_air_ra_raw_slot_p(maps:get(I, LocMap, nil))) of
+            true -> true;
+            false -> xa_air_ra_bs_csp_raw_val_p(al_wrap((I + 1)), N, LocMap)
+        end
+    end.
 
 %% Bench-suite fast-RA arena-exit scrubbing fixture (cold sibling laid out last); returns
 %% `(ok check-x64 check-a64)`.
@@ -4914,6 +5246,7 @@ xa_air_ra_bench_suite() ->
     LivEqOk = al_nth(1, Tcl),
     RawRootOk = xa_air_ra_bs_raw_root(Tx64),
     CspOk = xa_air_ra_bs_csp(Tx64),
+    CspA64Ok = xa_air_ra_bs_csp_a64(Ta64),
     CcChainOk = case al_truthy(xa_air_ra_ccd_test_p()) of
         true ->
             case al_truthy(xa_air_ra_cc_chain_ok_p(64, Tx64)) of
@@ -4982,31 +5315,35 @@ xa_air_ra_bench_suite() ->
                                                                                                                                                                     true ->
                                                                                                                                                                         case al_truthy(CspOk) of
                                                                                                                                                                             true ->
-                                                                                                                                                                                case al_truthy(CcChainOk) of
+                                                                                                                                                                                case al_truthy(CspA64Ok) of
                                                                                                                                                                                     true ->
-                                                                                                                                                                                        case al_truthy(FastAeOk) of
+                                                                                                                                                                                        case al_truthy(CcChainOk) of
                                                                                                                                                                                             true ->
-                                                                                                                                                                                                case al_truthy(CeArOk) of
+                                                                                                                                                                                                case al_truthy(FastAeOk) of
                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                        case al_truthy(RematOk) of
+                                                                                                                                                                                                        case al_truthy(CeArOk) of
                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                case al_truthy(RematF64Ok) of
+                                                                                                                                                                                                                case al_truthy(RematOk) of
                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                        case al_truthy(LoopCoOk) of
+                                                                                                                                                                                                                        case al_truthy(RematF64Ok) of
                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                case al_truthy(xa_air_ra_spill_homes_test()) of
+                                                                                                                                                                                                                                case al_truthy(LoopCoOk) of
                                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                                        case al_truthy(xa_air_ra_compact_crossing_test(Tx64)) of
+                                                                                                                                                                                                                                        case al_truthy(xa_air_ra_spill_homes_test()) of
                                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                                case al_truthy(xa_air_ra_compact_crossing_test(Ta64)) of
+                                                                                                                                                                                                                                                case al_truthy(xa_air_ra_compact_crossing_test(Tx64)) of
                                                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                                                        case al_null(al_nth(0, NegChk)) of
+                                                                                                                                                                                                                                                        case al_truthy(xa_air_ra_compact_crossing_test(Ta64)) of
                                                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                                                case al_truthy(al_nth(0, BStressX64)) of
+                                                                                                                                                                                                                                                                case al_null(al_nth(0, NegChk)) of
                                                                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                                                                        case al_truthy(al_nth(1, BStressX64)) of
+                                                                                                                                                                                                                                                                        case al_truthy(al_nth(0, BStressX64)) of
                                                                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                                                                case al_truthy(al_nth(0, BStressA64)) of true -> al_nth(1, BStressA64); false -> nil end;
+                                                                                                                                                                                                                                                                                case al_truthy(al_nth(1, BStressX64)) of
+                                                                                                                                                                                                                                                                                    true ->
+                                                                                                                                                                                                                                                                                        case al_truthy(al_nth(0, BStressA64)) of true -> al_nth(1, BStressA64); false -> nil end;
+                                                                                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                                                                                end;
                                                                                                                                                                                                                                                                             false -> nil
                                                                                                                                                                                                                                                                         end;
                                                                                                                                                                                                                                                                     false -> nil
@@ -5092,6 +5429,7 @@ xa_air_ra_bench_suite() ->
         [remat, RematOk],
         ['remat-f64', RematF64Ok],
         ['loop-coalesce', LoopCoOk],
+        ['csp-a64', CspA64Ok],
         ['neg-caught', al_null(al_nth(0, NegChk))],
         ['stress-x64', BStressX64],
         ['stress-a64', BStressA64]

@@ -42,6 +42,14 @@ fn xae_dispatch_pure_tail(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_f64_div(arg_vals, genv)
     } else if __xar_case_k == sym("f64sqrt") {
         xae_b_f64sqrt(arg_vals, genv)
+    } else if __xar_case_k == sym("f64-fma") {
+        xae_b_f64_fma(arg_vals, genv)
+    } else if __xar_case_k == sym("f32-fma") {
+        xae_b_f32_fma(arg_vals, genv)
+    } else if __xar_case_k == sym("f16-bits->f32") {
+        xae_b_f16_widen(arg_vals, genv)
+    } else if __xar_case_k == sym("f32->f16-bits") {
+        xae_b_f16_narrow(arg_vals, genv)
     } else if __xar_case_k == sym("f64<") {
         xae_b_f64_lt(arg_vals, genv)
     } else if __xar_case_k == sym("f64>") {
@@ -166,6 +174,8 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_bytes_find_byte(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-find-non-ascii") {
         xae_b_bytes_find_non_ascii(arg_vals, genv)
+    } else if __xar_case_k == sym("bytes-find-html-special") {
+        xae_b_bytes_find_html_special(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-find-byte-in") {
         xae_b_bounded_scan(arg_vals, "bytes-find-byte-in", sym("find"))
     } else if __xar_case_k == sym("bytes-find-json-special") {
@@ -302,6 +312,10 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_u8_vec_set(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-copy-str") {
         xae_b_u8_vec_copy_str(arg_vals, genv)
+    } else if __xar_case_k == sym("u8-vec-copy-str-2d") {
+        xae_b_u8_vec_copy_str_2d(arg_vals, genv)
+    } else if __xar_case_k == sym("u8-vec-blit-2d") {
+        xae_b_u8_vec_blit_2d(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-find") {
         xae_b_u8_vec_find(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-sum") {
@@ -651,7 +665,7 @@ fn xae_dispatch_builtin_go(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_force(arg_vals, genv)
     } else if __xar_case_k == sym("strbuf-new") || __xar_case_k == sym("strbuf-len") || __xar_case_k == sym("strbuf-push-byte!") || __xar_case_k == sym("strbuf-push-str!") || __xar_case_k == sym("strbuf-push-slice!") || __xar_case_k == sym("strbuf-push-i64!") || __xar_case_k == sym("strbuf-push-backref!") || __xar_case_k == sym("strbuf-to-str") || __xar_case_k == sym("strbuf-clear!") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") || __xar_case_k == sym("strbuf-push-f64!") || __xar_case_k == sym("strbuf-push-f32!") {
         xae_dispatch_strbuf(bname, arg_vals, genv)
-    } else if __xar_case_k == sym("read-file") || __xar_case_k == sym("mmap-file") || __xar_case_k == sym("write-file") || __xar_case_k == sym("write-stdout") || __xar_case_k == sym("append-file") || __xar_case_k == sym("read-line") || __xar_case_k == sym("bytes-write-file") || __xar_case_k == sym("spawn") || __xar_case_k == sym("make-pid") || __xar_case_k == sym("send") || __xar_case_k == sym("recv") || __xar_case_k == sym("recv-timeout") || __xar_case_k == sym("monitor") || __xar_case_k == sym("node-listen") || __xar_case_k == sym("node-connect") || __xar_case_k == sym("sys-stat") || __xar_case_k == sym("sys-lstat") || __xar_case_k == sym("sys-readlink") || __xar_case_k == sym("sys-getcwd") || __xar_case_k == sym("sys-mkdir") || __xar_case_k == sym("sys-rename") || __xar_case_k == sym("sys-unlink") || __xar_case_k == sym("sys-readdir") || __xar_case_k == sym("sys-exec") || __xar_case_k == sym("proc-spawn") || __xar_case_k == sym("proc-write") || __xar_case_k == sym("proc-read-line") || __xar_case_k == sym("proc-wait") || __xar_case_k == sym("f64") || __xar_case_k == sym("f64->int") || __xar_case_k == sym("int") || __xar_case_k == sym("string-to-number") || __xar_case_k == sym("f64->str") || __xar_case_k == sym("f64sqrt") || __xar_case_k == sym("f64-vec-from-list") || __xar_case_k == sym("f64-vec-dot") || __xar_case_k == sym("f64-vec-add") || __xar_case_k == sym("f64-vec-mul") || __xar_case_k == sym("f64-vec-scale") || __xar_case_k == sym("f64-vec-axpy") || __xar_case_k == sym("i64-vec-make") || __xar_case_k == sym("i64-vec-from-list") || __xar_case_k == sym("i64-vec-sum") || __xar_case_k == sym("f32-vec-make") || __xar_case_k == sym("f32-vec-from-list") || __xar_case_k == sym("f32-vec-dot") || __xar_case_k == sym("f32-vec-add") || __xar_case_k == sym("f32-vec-scale") || __xar_case_k == sym("i32-vec-make") || __xar_case_k == sym("i32-vec-from-list") || __xar_case_k == sym("i32-vec-sum") || __xar_case_k == sym("u8-vec-make") || __xar_case_k == sym("u8-vec-from-list") || __xar_case_k == sym("u8-vec-sum") || __xar_case_k == sym("bytes-byte") || __xar_case_k == sym("bytes-u32") || __xar_case_k == sym("bytes-u64") || __xar_case_k == sym("bytes-concat") || __xar_case_k == sym("bytes-patch-u32") || __xar_case_k == sym("bytes-u32-at") || __xar_case_k == sym("bytes-u64-at") || __xar_case_k == sym("bytes-i64-at") || __xar_case_k == sym("bytes-xxh32") || __xar_case_k == sym("bytes-xxh64") || __xar_case_k == sym("bytes-xxh64-low") || __xar_case_k == sym("f64-vec-make") || __xar_case_k == sym("vec-make") || __xar_case_k == sym("f64->bits") || __xar_case_k == sym("bits->f64") || __xar_case_k == sym("i64-popcnt") || __xar_case_k == sym("i64-ctz") || __xar_case_k == sym("i64-clz") || __xar_case_k == sym("sha256") || __xar_case_k == sym("hmac-sha256") {
+    } else if __xar_case_k == sym("read-file") || __xar_case_k == sym("mmap-file") || __xar_case_k == sym("write-file") || __xar_case_k == sym("write-stdout") || __xar_case_k == sym("append-file") || __xar_case_k == sym("read-line") || __xar_case_k == sym("bytes-write-file") || __xar_case_k == sym("spawn") || __xar_case_k == sym("make-pid") || __xar_case_k == sym("send") || __xar_case_k == sym("recv") || __xar_case_k == sym("recv-timeout") || __xar_case_k == sym("monitor") || __xar_case_k == sym("node-listen") || __xar_case_k == sym("node-connect") || __xar_case_k == sym("sys-stat") || __xar_case_k == sym("sys-lstat") || __xar_case_k == sym("sys-readlink") || __xar_case_k == sym("sys-getcwd") || __xar_case_k == sym("sys-mkdir") || __xar_case_k == sym("sys-rename") || __xar_case_k == sym("sys-unlink") || __xar_case_k == sym("sys-readdir") || __xar_case_k == sym("sys-exec") || __xar_case_k == sym("proc-spawn") || __xar_case_k == sym("proc-write") || __xar_case_k == sym("proc-read-line") || __xar_case_k == sym("proc-wait") || __xar_case_k == sym("f64") || __xar_case_k == sym("f64->int") || __xar_case_k == sym("int") || __xar_case_k == sym("string-to-number") || __xar_case_k == sym("f64->str") || __xar_case_k == sym("f64sqrt") || __xar_case_k == sym("f64-fma") || __xar_case_k == sym("f32-fma") || __xar_case_k == sym("f16-bits->f32") || __xar_case_k == sym("f32->f16-bits") || __xar_case_k == sym("f64-vec-from-list") || __xar_case_k == sym("f64-vec-dot") || __xar_case_k == sym("f64-vec-add") || __xar_case_k == sym("f64-vec-mul") || __xar_case_k == sym("f64-vec-scale") || __xar_case_k == sym("f64-vec-axpy") || __xar_case_k == sym("i64-vec-make") || __xar_case_k == sym("i64-vec-from-list") || __xar_case_k == sym("i64-vec-sum") || __xar_case_k == sym("f32-vec-make") || __xar_case_k == sym("f32-vec-from-list") || __xar_case_k == sym("f32-vec-dot") || __xar_case_k == sym("f32-vec-add") || __xar_case_k == sym("f32-vec-scale") || __xar_case_k == sym("i32-vec-make") || __xar_case_k == sym("i32-vec-from-list") || __xar_case_k == sym("i32-vec-sum") || __xar_case_k == sym("u8-vec-make") || __xar_case_k == sym("u8-vec-from-list") || __xar_case_k == sym("u8-vec-sum") || __xar_case_k == sym("bytes-byte") || __xar_case_k == sym("bytes-u32") || __xar_case_k == sym("bytes-u64") || __xar_case_k == sym("bytes-concat") || __xar_case_k == sym("bytes-patch-u32") || __xar_case_k == sym("bytes-u32-at") || __xar_case_k == sym("bytes-u64-at") || __xar_case_k == sym("bytes-i64-at") || __xar_case_k == sym("bytes-xxh32") || __xar_case_k == sym("bytes-xxh64") || __xar_case_k == sym("bytes-xxh64-low") || __xar_case_k == sym("f64-vec-make") || __xar_case_k == sym("vec-make") || __xar_case_k == sym("f64->bits") || __xar_case_k == sym("bits->f64") || __xar_case_k == sym("i64-popcnt") || __xar_case_k == sym("i64-ctz") || __xar_case_k == sym("i64-clz") || __xar_case_k == sym("crc32-ieee-str") || __xar_case_k == sym("crc32-ieee-u8-vec") || __xar_case_k == sym("adler32-update") || __xar_case_k == sym("adler32-combine") || __xar_case_k == sym("u8-vec-u16-at") || __xar_case_k == sym("u8-vec-u32-at") || __xar_case_k == sym("u8-vec-u56-at") || __xar_case_k == sym("u8-vec-set-u16") || __xar_case_k == sym("u8-vec-set-u32") || __xar_case_k == sym("u8-vec-set-u56") || __xar_case_k == sym("u8-vec-copy") || __xar_case_k == sym("u8-vec-fill") || __xar_case_k == sym("sha256") || __xar_case_k == sym("hmac-sha256") {
         if (xae_genv_try_depth(genv) > 0) {
             xae_dispatch_leaf(bname, arg_vals, genv)
         } else {
@@ -824,6 +838,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("bytes-scan-atom"),
         sym("bytes-find-byte"),
         sym("bytes-find-non-ascii"),
+        sym("bytes-find-html-special"),
         sym("bytes-i64-at"),
         sym("bytes-find-byte-in"),
         sym("bytes-find-json-special"),
@@ -893,6 +908,8 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("u8-vec-ref"),
         sym("u8-vec-set"),
         sym("u8-vec-copy-str"),
+        sym("u8-vec-copy-str-2d"),
+        sym("u8-vec-blit-2d"),
         sym("u8-vec-find"),
         sym("u8-vec-sum"),
         sym("f64"),
@@ -907,6 +924,10 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("f64<"),
         sym("f64>"),
         sym("f64="),
+        sym("f64-fma"),
+        sym("f32-fma"),
+        sym("f16-bits->f32"),
+        sym("f32->f16-bits"),
         sym("pvec-empty"),
         sym("pvecp"),
         sym("pvec-len"),

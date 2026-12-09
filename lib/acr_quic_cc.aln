@@ -290,26 +290,30 @@
           (peer-retire-below (cdr xs) rhi (cons e kept) rseqs)))))
 
   ;; Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing retire_prior_to and 8-entry cap.
+  ;; Sequence numbers already below the prior retire_prior_to watermark are ignored (no duplicate retires).
   ;; Returns (updated-cs . (active-dcid . retire-seqs-to-send)).
   (def cids-on-peer-new ((cs QCids) (cur-dcid str) (seq i64) (ret i64) (cid str) (tok str))
     -> (pair QCids (pair str (list i64)))
-    (let ((rhi (w/imax (qcids-retire-hi cs) ret))
-          (aseq (qcids-active-seq cs)))
-      (if (fx< seq rhi)
-        (cons cs (cons cur-dcid (if (fx= seq aseq) nil (list seq))))
-        (let* ((pr (peer-retire-below (qcids-peer cs) rhi nil nil))
-               (kept (car pr))
-               (rseqs (cdr pr))
-               (add (and (not (fx= seq aseq)) (not (peer-has-seq kept seq)) (fx< (len kept) 8)))
-               (kept2 (if add (append kept (list (make-qpeercid seq cid tok))) kept)))
-          (if (and (fx< aseq rhi) (not (null kept2)))
-            (let ((nxt (car kept2)))
-              (cons (make-qcids (qpeercid-seq nxt) rhi (cdr kept2) (qcids-local cs)
-                      (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs))
-                    (cons (qpeercid-cid nxt) (cons aseq rseqs))))
-            (cons (make-qcids aseq rhi kept2 (qcids-local cs)
-                    (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs))
-                  (cons cur-dcid rseqs)))))))
+    (let* ((old-rhi (qcids-retire-hi cs))
+           (rhi (w/imax old-rhi ret))
+           (aseq (qcids-active-seq cs)))
+      (cond
+        ((fx< seq old-rhi) (cons cs (cons cur-dcid nil)))
+        ((fx< seq rhi) (cons cs (cons cur-dcid (if (fx= seq aseq) nil (list seq)))))
+        (t
+         (let* ((pr (peer-retire-below (qcids-peer cs) rhi nil nil))
+                (kept (car pr))
+                (rseqs (cdr pr))
+                (add (and (not (fx= seq aseq)) (not (peer-has-seq kept seq)) (fx< (len kept) 8)))
+                (kept2 (if add (append kept (list (make-qpeercid seq cid tok))) kept)))
+           (if (and (fx< aseq rhi) (not (null kept2)))
+             (let ((nxt (car kept2)))
+               (cons (make-qcids (qpeercid-seq nxt) rhi (cdr kept2) (qcids-local cs)
+                       (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs))
+                     (cons (qpeercid-cid nxt) (cons aseq rseqs))))
+             (cons (make-qcids aseq rhi kept2 (qcids-local cs)
+                     (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs))
+                   (cons cur-dcid rseqs))))))))
 
   ;; Pop the next unused spare peer CID for active migration (RFC 9000 Section 9.5), returning
   ;; (updated-cs . (old-active-seq . new-dcid)), or nil when no unused peer CID is available.

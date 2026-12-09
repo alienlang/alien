@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 75 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -371,7 +371,7 @@ func xcaWrap64(u any) any {
 // Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
 // lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
 func xcaKeepRs(r any, a any) any {
-	rs := func() any { if (xctSo(a) == nil) { return xctRs(a) }; return xctRsAddUnk(xctRs(a)) }()
+	rs := xctMemRs(a)
 	if (rs == nil) {
 		return r
 	} else {
@@ -407,14 +407,15 @@ func xcaStepMovw(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	return c, xcaWz(st, d, r, xcbFresh(idx)), 0, nil
 }
 
-// Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
+// Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
+// shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
 func xcaShiftAv(av any, kind string, k int64) any {
 	if (k == 0) {
 		return av
 	} else if (alTruthy(xctKnownP(av)) && alEqual(kind, "lsl") && (alWrap((k + 16)) < 60)) {
-		return xctWithRs(xctConst(alWrap(alShl(xctKo(av), k))), xctRs(av), nil)
+		return xctWithRs(xctConst(alWrap(alShl(xctKo(av), k))), xctMemRs(av), nil)
 	} else if (alTruthy(xctKnownP(av)) && (!(alEqual(kind, "lsl")))) {
-		return xctWithRs(xctConst(alShr(xctKo(av), k)), xctRs(av), nil)
+		return xctWithRs(xctConst(alShr(xctKo(av), k)), xctMemRs(av), nil)
 	} else if alEqual(kind, "lsl") {
 		return xctShlK(av, k)
 	} else if alEqual(kind, "lsr") {
@@ -511,7 +512,7 @@ func xcaStepAlu(c XaiCfgMap, st any, ins any, idx int64) any {
 	r := func() any { if alTruthy(same) { return xctConst(0) }; return xcaAlu2(fam, a, b) }()
 	st1 := func() any { if (alTruthy(ext) && (d == 31)) { return xcbSet(st, 31, r) }; return xcaWz(st, d, r, xcbFresh(idx)) }()
 	if alEq(op, alSym("subs-r")) {
-		va0 := func() any { if (n == 31) { return nil }; return xcbVn(st1, n) }()
+		va0 := func() any { if ((n == 31) || (d == n)) { return nil }; return xcbVn(st, n) }()
 		needVn := ((!(n == 31)) && (!(d == n)) && (va0 == nil))
 		va := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va0 }()
 		st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, n, a, va) }; return st1 }()
@@ -560,7 +561,7 @@ func xcaStepAddi(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	}()
 	if alTruthy(fl) {
 		rn := nth(2, ins)
-		va0 := xcbVn(st1, rn)
+		va0 := func() any { if ((rn == 31) || (d == rn)) { return nil }; return xcbVn(st, rn) }()
 		needVn := alAnd(subP, func() any { return ((!(rn == 31)) && (!(d == rn)) && (va0 == nil)) })
 		va := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va0 }()
 		st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, rn, a, va) }; return st1 }()
@@ -627,13 +628,14 @@ func xcaStepBfm(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	return c, func() any { if ((lslK == 3) && alTruthy(xctFx(a)) && (!(vn == nil)) && (!(d == 31))) { return xcbSetSh3(st1, nvn, vn) }; return st1 }(), 0, nil
 }
 
-// Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60.
+// Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60; a stack address
+// loses its offset (xct-mem-rs).
 func xcaUbfx(a any, w int64) any {
 	r := func() any {
 		if (w <= 16) {
 			return xctAnd(a, xctConst(alWrap((alWrap(alShl(1, w)) - 1))))
 		} else {
-			return xctMk(xctS(a), xctKz(a), xctKo(a), nil, (w <= 60), xctRs(a), nil)
+			return xctMk(xctS(a), xctKz(a), xctKo(a), nil, (w <= 60), xctMemRs(a), nil)
 		}
 	}()
 	return xctWithNn(r)
@@ -691,7 +693,7 @@ func xcaStepMul(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	a := xcaRz(st, rn)
 	b := xcaRz(st, rm)
 	acc := func() any { if (alEq(op, alSym("madd")) || alEq(op, alSym("msub"))) { return xcaRz(st, nth(4, ins)) }; return nil }()
-	div := (alEq(op, alSym("sdiv")) || alEq(op, alSym("udiv")))
+	div := (alEq(op, alSym("sdiv")) || alEq(op, alSym("udiv")) || alEq(op, alSym("udiv32")))
 	vsh := (alEq(op, alSym("lslv")) ||
 		alEq(op, alSym("lsrv")) ||
 		alEq(op, alSym("asrv")) ||
@@ -726,7 +728,9 @@ func xcaStepMul(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 				a,
 				(xctKo(b) & func() any { if alEq(op, alSym("rorv32")) { return 31 }; return 63 }()),
 			)
-		} else if (alEq(op, alSym("rorv32")) || alTruthy(xavStrStartsWithP(alStr(op), "crc32c"))) {
+		} else if (alEq(op, alSym("udiv32")) ||
+			alEq(op, alSym("rorv32")) ||
+			alTruthy(xavStrStartsWithP(alStr(op), "crc32c"))) {
 			return xctZext(xctData([]any{a, b}), 32)
 		} else {
 			return xctData([]any{a, b})
@@ -771,8 +775,8 @@ func xcaStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 	if (d == 31) {
 		return alValues(c, xcbSet(st, 31, xcbReg(st, s)), 0, nil)
 	} else if ((s == 27) && alTruthy(xctHpRegP(xcbReg(st, 27)))) {
-		c2, av := xctHpCopy(c, idx)
-		return alValues(c2, xcbSetVn(st, d, av, xcbFresh(idx)), 0, nil)
+		c2, st2 := xcbHpCopy(c, st, d, 27, idx)
+		return alValues(c2, st2, 0, nil)
 	} else {
 		return alValues(c, xcbSetVn(st, d, xcbReg(st, s), xcbVn(st, s)), 0, nil)
 	}
@@ -1031,8 +1035,7 @@ func xcaStVal(st any, rt int64, vecP bool) any {
 func xcaLd(c XaiCfgMap, st any, idx int64, dst int64, b int64, ix int64, disp int64, w int64, signedP bool, vn string) any {
 	tco := func() any { if (ix < 0) { return xcaTcOff(xcbReg(st, b), disp) }; return nil }()
 	if (!(tco == nil)) {
-		c1, v0 := xcbTcPathLoad(c, st, tco, xcbWhere(c, idx))
-		v := xcaTcRegionJoin(c1, v0)
+		c1, v := xcbTcLoadW(c, st, tco, w, signedP, xcbWhere(c, idx))
 		return alValues(xcbAddrCheck(c1, st, b, ix, idx), func() any { if (dst == 31) { return st }; return xcbSetVn(st, dst, v, vn) }(), 0, nil)
 	} else {
 		c2, av := xcbLoad(c, st, b, ix, disp, w, signedP, idx)
@@ -1040,8 +1043,9 @@ func xcaLd(c XaiCfgMap, st any, idx int64, dst int64, b int64, ix int64, disp in
 	}
 }
 
-// An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
-// stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
+// An exact TCB slot value joined with the taint the "tcb" region record collected from stores through TCB pointers
+// (read raw here: xct-rg-get reads the region as fully secret) and with sticky "unkst" for unattributed secret
+// stores, so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 func xcaTcRegionJoin(c XaiCfgMap, v any) any {
 	r := alGet(alGet(c, "store"), "tcb")
 	if (alTruthy(alGet(c, "unkst")) ||
@@ -1058,10 +1062,12 @@ func xcaTcP(b any) bool {
 	return ((!(rs == nil)) && alHas(rs, "tcb"))
 }
 
-// Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-// block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
-// of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
-// slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
+// Store w bytes of v to [b + ix + disp]. Any store through a pointer that may reach the thread control block
+// (exact, indexed via either base or index reg, computed or joined) passes the TCB sink check (xcb-tc-store-check: a
+// secret value is a sink unless it is an exact 8-byte write of a tagged fixnum or of a public pointer into a GC-scanned
+// value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
+// as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
+// and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
 func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, disp int64, w int64, v any) any {
 	base := xcbReg(st, b)
 	tco := func() any { if (ix < 0) { return xcaTcOff(base, disp) }; return nil }()
@@ -1071,26 +1077,10 @@ func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, disp int64, w int6
 			return alAnd((ix >= 0), func() any { return xcaTcP(xcbReg(st, ix)) })
 		},
 	)
-	fixOk := alAnd(
-		(!(tco == nil)),
-		func() any {
-			return alAnd(
-				(w == 8),
-				func() any {
-					return alOr(
-						xctTcFixSlotP(tco, v),
-						func() any {
-							return alAnd(xctTcValSlotP(tco), func() any { return (!alTruthy(xctS(v))) })
-						},
-					)
-				},
-			)
-		},
-	)
-	c1 := func() any { if (alTruthy(tcP) && (alTruthy(xctS(v)) || alTruthy(xctStoreTaint(c, v))) && (!alTruthy(fixOk))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
+	c1 := func() any { if alTruthy(tcP) { return xcbTcStoreCheck(c, tco, w, v, xcbWhere(c, idx)) }; return c }()
 	if (!(tco == nil)) {
 		c2 := xcbAddrCheck(c1, st, b, ix, idx)
-		return alValues(alPut(c2, "gs", alPut(alGet(c2, "gs"), tco, xctJoin(alGet(alGet(c2, "gs"), tco), v))), func() any { if (w == 8) { return xcbTcPathStore(st, tco, v) }; return xcbDropTc(st) }(), 0, nil)
+		return alValues(xcbTcGsStore(c2, tco, w, v), xcbTcStorePath(st, tco, w, v), 0, nil)
 	} else {
 		c2, st2 := xcbStore(c1, st, b, ix, disp, w, v, idx)
 		return alValues(c2, func() any { if alTruthy(tcP) { return xcbDropTc(st2) }; return st2 }(), 0, nil)
@@ -1197,15 +1187,15 @@ func xcaStepAdr(c XaiCfgMap, st any, ins any, idx int64) any {
 func xcaFloatOpP(op any) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("scvtf-dx"), alSym("fcvtzs-xd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fsqrt"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-faddp-d"):
+	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("scvtf-dx"), alSym("fcvtzs-xd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fcvt-sh"), alSym("fcvt-hs"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fsqrt"), alSym("v-fmla"), alSym("v-fmls"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-fcvtl-h"), alSym("v-fcvtl2-h"), alSym("v-fcvtn-h"), alSym("v-fcvtn2-h"), alSym("v-faddp-d"):
 		return true
 	default:
 		return nil
 	}
 }
 
-// Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
-// 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+// Source register keys read by an FP/SIMD instruction (destination included when it accumulates or `v-fcvtn2-h`
+// inserts into it). v-eor has 5-operand (arr vd vn vm) and 4-operand 16B forms; either reads exactly vn and vm.
 func xcaSimdSrcs(ins []any) []any {
 	op := alHead(ins)
 	__xar_case_k := op
@@ -1218,7 +1208,7 @@ func xcaSimdSrcs(ins []any) []any {
 		}
 	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fcmeq"), alSym("v-fcmgt"):
 		return []any{xcaV(nth(3, ins)), xcaV(nth(4, ins))}
-	case alSym("v-mla"), alSym("v-fmla"), alSym("v-bsl"):
+	case alSym("v-mla"), alSym("v-fmla"), alSym("v-fmls"), alSym("v-bsl"):
 		return []any{xcaV(nth(2, ins)), xcaV(nth(3, ins)), xcaV(nth(4, ins))}
 	case alSym("v-ushr"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-elt"), alSym("v-fsqrt"):
 		return []any{xcaV(nth(3, ins))}
@@ -1226,9 +1216,9 @@ func xcaSimdSrcs(ins []any) []any {
 		return []any{xcaV(nth(2, ins)), xcaV(nth(3, ins))}
 	case alSym("v-dup-gpr"):
 		return []any{nth(3, ins)}
-	case alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su1"):
+	case alSym("v-sha1c"), alSym("v-sha1p"), alSym("v-sha1m"), alSym("v-sha1su0"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su1"):
 		return []any{xcaV(nth(1, ins)), xcaV(nth(2, ins)), xcaV(nth(3, ins))}
-	case alSym("v-sha256su0"):
+	case alSym("v-sha1su1"), alSym("v-sha256su0"), alSym("v-fcvtn2-h"):
 		return []any{xcaV(nth(1, ins)), xcaV(nth(2, ins))}
 	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"):
 		return []any{xcaV(nth(2, ins)), xcaV(nth(3, ins))}
@@ -1256,7 +1246,7 @@ func xcaSimdDst(ins []any) int64 {
 		return -1
 	case alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
 		return nth(1, ins)
-	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-bsl"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-fdiv"), alSym("v-fsqrt"):
+	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-bsl"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fmls"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-fdiv"), alSym("v-fsqrt"):
 		return xcaV(nth(2, ins))
 	default:
 		return xcaV(nth(1, ins))
@@ -1330,16 +1320,18 @@ func xcaClobber(st any, k int64) any {
 
 // Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 func xcaRtCall(c XaiCfgMap, st any, name string, idx int64) any {
-	c2, r, handled := xctRtApply(c, name, xcaArgAvs(st), alCat(alGet(c, "fn"), "@", alStr(idx)), xcbWhere(c, idx))
+	where := xcbWhere(c, idx)
+	args := xcaArgAvs(st)
+	site := alCat(alGet(c, "fn"), "@", alStr(idx))
+	c2, r, handled := xctRtApply(c, name, args, site, where)
 	if (!alTruthy(handled)) {
-		return alValues(xctViol(
-			c2,
-			alCat(xcbWhere(c, idx), ": call to unaudited runtime helper ", name, " (fail closed)"),
-		), nil)
+		return alValues(xctViol(c2, alCat(where, ": call to unaudited runtime helper ", name, " (fail closed)")), nil)
 	} else if (r == nil) {
 		return alValues(c2, nil)
 	} else {
-		return alValues(c2, xcbDropTc(xcbSetFlags(xcbSet(xcaClobber(st, 0), 0, r), true, nil)))
+		c3, st3 := xcbRtUnkWrite(c2, xcaClobber(st, 0), name, args, where)
+		c4, st4, r4 := xcbRtConsume(c3, st3, name, args, r, site, where)
+		return alValues(c4, xcbDropTcWords(xcbSetFlags(xcbSet(xcbSet(st4, 0, r4), 30, xctPub()), true, nil)))
 	}
 }
 
@@ -1531,7 +1523,9 @@ func xcaStepCond(c XaiCfgMap, st any, ins any, idx int64) any {
 func xcaStepJmp(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := alHead(ins)
 	if alEq(op, alSym("ret")) {
-		if ((!(xcaSp(st) == nil)) && (xcaSp(st) == 0)) {
+		if alTruthy(xctS(xcaRz(st, 30))) {
+			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": ret on secret link register x30")), st, 3, nil)
+		} else if ((!(xcaSp(st) == nil)) && (xcaSp(st) == 0)) {
 			return alValues(xcbAddExit(c, st), st, 3, nil)
 		} else {
 			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": ret with unbalanced or untracked stack (fail closed)")), st, 3, nil)
@@ -1564,8 +1558,20 @@ func xcaStepJmp(c XaiCfgMap, st any, ins any, idx int64) any {
 	}
 }
 
-// Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed.
-func xcaStep(c XaiCfgMap, st any, ins any, idx int64) any {
+// Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
+// does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
+// writes it), so a helper called after a rewrite would read and write thread state the model never sees.
+func xcaStep(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
+	c2, st2, ctl, tgt := xcaStepOp(c, st, ins, idx)
+	if ((st2 == nil) || alTruthy(xctSameP(xcbReg(st, 28), xcbReg(st2, 28)))) {
+		return c2, st2, ctl, tgt
+	} else {
+		return xctViol(c2, alCat(xcbWhere(c, idx), ": write to the TCB register x28 (fail closed)")), st2, ctl, tgt
+	}
+}
+
+// Per-opcode dispatch of xca-step.
+func xcaStepOp(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 	if (!symbolp(op)) {
 		return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": malformed AArch64 MIR instruction")), st, 3, nil)
@@ -1714,7 +1720,7 @@ func xcaAddiOpP(op any) bool {
 func xcaMulOpP(op any) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("mul"), alSym("madd"), alSym("msub"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("crc32cb"), alSym("crc32ch"), alSym("crc32cw"), alSym("crc32cx"):
+	case alSym("mul"), alSym("madd"), alSym("msub"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("udiv32"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("crc32cb"), alSym("crc32ch"), alSym("crc32cw"), alSym("crc32cx"):
 		return true
 	default:
 		return nil
@@ -1749,7 +1755,7 @@ func xcaSimdOpP(op any) bool {
 		alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("fmov-dd"), alSym("fmov-dx"), alSym("fmov-xd"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fmov-xs"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-bsl"), alSym("v-mov"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("v-rev32"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su0"), alSym("v-sha256su1"):
+			case alSym("fmov-dd"), alSym("fmov-dx"), alSym("fmov-xd"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fmov-xs"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-bsl"), alSym("v-mov"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("v-rev32"), alSym("v-sha1c"), alSym("v-sha1p"), alSym("v-sha1m"), alSym("v-sha1su0"), alSym("v-sha1h"), alSym("v-sha1su1"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su0"), alSym("v-sha256su1"):
 				return true
 			default:
 				return nil
@@ -1757,14 +1763,20 @@ func xcaSimdOpP(op any) bool {
 		}()))
 }
 
-// Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-// x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-// and flags public.
-func xcaEntryState(avs []any) any {
+// Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+// parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public,
+// "tcself" ([x28, #0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
+func xcaEntryState(avs []any, ps any) any {
 	regs := xcaEntryPubLoop(0, map[any]any{})
-	regs2 := xcbBindArgRegs(regs, []any{0, 1, 2, 3, 4, 5, 6, 7}, avs)
+	regs2 := xcbBindTypedArgs(
+		regs,
+		[]any{0, 1, 2, 3, 4, 5, 6, 7},
+		[]any{32, 33, 34, 35, 36, 37, 38, 39},
+		ps,
+		avs,
+	)
 	return []any{
-		alPut(alPut(alPut(regs2, 27, xctHpAv()), 28, xcaTcAv()), 31, xctMk(nil, 0, 0, nil, nil, nil, 0)),
+		alPut(alPut(alPut(alPut(alPut(regs2, 27, xctHpEntryAv()), 28, xcaTcAv()), 31, xctMk(nil, 0, 0, nil, nil, nil, 0)), "tcself", xcaTcAv()), "sbfree", xcbSbfree0()),
 		[]any{nil, nil, nil},
 		map[any]any{},
 		map[any]any{},

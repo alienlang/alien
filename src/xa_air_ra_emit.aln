@@ -272,10 +272,7 @@
          (blk-spans (nth 13 scan))
          (clob-map (xa-air-ra-build-clob-map target sp-list call-list clob-list))
          (csps (xa-air-ra-csp-positions order blks blk-spans nil))
-         (allow-gc-p (or (not (null (vec-ref mfn 4)))
-                         (not (null (vec-ref mfn 5)))
-                         (not (null sp-list))
-                         (not (null csps))))
+         (allow-gc-p (xa-air-ra-allow-gc-spill-p mfn t sp-list))
          (ares (xa-air-ra-fast-assign-safe
                  vregs 0 (vec-len vregs) target cross-m sp-cross-m call-cross-m arena-m fixed-m spans def-blk clob-map
                  allow-gc-p (map) 0 0 (map) nil (map)))
@@ -1112,6 +1109,34 @@
           (xa-air-ra-chk-precise-blks (cdr ord) blks blk-spans live-in live-out cstk-in loc-map vrep-m target counted-p
             plan-m ccm (vec-ref r 3) errs1))))))
 
+;; Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+(def xa-air-ra-chk-csp-insts (minsts i n blk-start m)
+  (if (fx>= i n)
+    m
+    (let ((fl (vec-ref (vec-ref minsts i) 4)))
+      (xa-air-ra-chk-csp-insts minsts (fx+ i 1) n blk-start
+        (if (fx= (fxand fl 256) 0)
+          m
+          (put m (fx+ blk-start (fx* 2 (fx+ i 1))) (not (fx= (fxand fl 1) 0))))))))
+
+;; Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+(def xa-air-ra-chk-csp-map (ord blks blk-spans m)
+  (if (null ord)
+    m
+    (let* ((bid (car ord))
+           (bs (get blk-spans bid))
+           (minsts (vec-ref (vec-ref blks bid) 4)))
+      (xa-air-ra-chk-csp-map (cdr ord) blks blk-spans
+        (if (null bs) m (xa-air-ra-chk-csp-insts minsts 0 (vec-len minsts) (car bs) m))))))
+
+;; True when a cold safepoint at a position of `ps` may GC (`csp-m`, see xa-air-ra-chk-csp-map): it needs a counted
+;; frame even when the MIR summary (mfn slot 4) misses it; a nogc one (flag 256 alone) does not.
+(def xa-air-ra-chk-gc-csp-p (ps csp-m)
+  (cond
+    ((null ps) nil)
+    ((get csp-m (car ps)) t)
+    (t (xa-air-ra-chk-gc-csp-p (cdr ps) csp-m))))
+
 ;; Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 ;; (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 ;; two saves of one position, every saved register caller-saved.
@@ -1119,7 +1144,8 @@
   (if (null plan)
     errs
     (let* ((ent (car plan))
-           (pos (car ent)))
+           (pos (car ent))
+           (gc-cap-p (get csp-m pos)))
       (->> (cond
              ((fx<= pos prev) (cons (cat "save plan position out of order: " (str pos)) errs))
              ((not (has csp-m pos)) (cons (cat "save plan position is no cold safepoint: " (str pos)) errs))
@@ -1127,6 +1153,7 @@
         (xa-air-ra-chk-save-slots (cdr ent)
           gc-floor
           n-gc-slots
+          gc-cap-p
           owned-m
           target
           (map)
@@ -1134,7 +1161,7 @@
         (xa-air-ra-chk-save-plan (cdr plan) pos csp-m gc-floor n-gc-slots owned-m target)))))
 
 ;; Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-(def xa-air-ra-chk-save-slots (pairs gc-floor n-gc-slots owned-m target seen pos errs)
+(def xa-air-ra-chk-save-slots (pairs gc-floor n-gc-slots gc-cap-p owned-m target seen pos errs)
   (if (null pairs)
     errs
     (let* ((reg (nth 0 (car pairs)))
@@ -1146,13 +1173,13 @@
                    "saved register not caller-saved")
                   ((has seen sl) "shared save slot")
                   ((has owned-m sl) "save slot owned by a vreg")
-                  ((eq rk 'val)
+                  ((and (eq rk 'val) (or gc-cap-p (fx> n-gc-slots 0)))
                    (if (and (xa-air-ra-gc-slot-p sl) (fx>= (nth 1 sl) gc-floor) (fx< (nth 1 sl) n-gc-slots))
                      nil
                      "val save outside the GC save area"))
                   ((and (xa-air-ra-raw-slot-p sl) (fx>= (nth 1 sl) 0)) nil)
                   (t "raw save not in a raw slot"))))
-      (xa-air-ra-chk-save-slots (cdr pairs) gc-floor n-gc-slots owned-m target (put seen sl t) pos
+      (xa-air-ra-chk-save-slots (cdr pairs) gc-floor n-gc-slots gc-cap-p owned-m target (put seen sl t) pos
         (if (null bad) errs (cons (cat bad (cat " at pos " (str pos))) errs))))))
 
 ;; Adds the raw save slots of a save plan (8 bytes each) to the checker's raw slot size map so the raw area must
@@ -1226,10 +1253,11 @@
          (tot-bytes (xa-air-ra-res-total-frame-bytes res))
          (align (xa-air-ra-tgt-stack-align target))
          (has-catch (not (null (vec-ref mfn 5))))
+         (csp-m (xa-air-ra-chk-csp-map order (vec-ref mfn 3) (xa-air-ra-ivinfo-blk-spans ivinfo) (map)))
          (has-sp (or (not (null (vec-ref mfn 4)))
                      (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
-                     (not (null (xa-air-ra-ivinfo-csps ivinfo)))
-                     has-catch))
+                     has-catch
+                     (xa-air-ra-chk-gc-csp-p (map-keys csp-m) csp-m)))
          (errs1
            (cond
              (counted-p
@@ -1314,13 +1342,53 @@
                    errs16a
                    (xa-air-ra-chk-arena-cfg-blks order (xa-air-ra-mfn-blks mfn) (vec-len (xa-air-ra-mfn-blks mfn))
                      acfg-id-map acfg-arena-in acfg-cstk-in errs16a)))
-         (errs18 (xa-air-ra-chk-save-plan plan -1
-                   (xa-air-ra-wl-set-loop (xa-air-ra-csp-positions order (vec-ref mfn 3)
-                                            (xa-air-ra-ivinfo-blk-spans ivinfo) nil)
-                     (map))
-                   gc-floor n-gc-slots owned-m target errs16))
-         (final-errs (reverse errs18)))
+         (errs18 (xa-air-ra-chk-save-plan plan -1 csp-m gc-floor n-gc-slots owned-m target errs16))
+         (errs19 (if (equal (xa-air-ra-tgt-name target) "aarch64")
+                   (xa-air-ra-chk-a64-csp-blks (vec-ref mfn 3) 0 (vec-len (vec-ref mfn 3)) counted-p plan errs18)
+                   errs18))
+         (final-errs (reverse errs19)))
     (list (null final-errs) final-errs)))
+
+;; AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+;; clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+;; `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+(def xa-air-ra-chk-a64-csp-blks (blks i n counted-p plan errs)
+  (if (fx>= i n)
+    (if (and (not counted-p) (xa-air-ra-chk-plan-has-gc-p plan))
+      (cons "A64 cold-safepoint save plan holds a GC save slot in an uncounted frame" errs)
+      errs)
+    (let ((ms (vec-ref (vec-ref blks i) 4)))
+      (xa-air-ra-chk-a64-csp-blks blks (fx+ i 1) n counted-p plan
+        (xa-air-ra-chk-a64-csp-insts ms 0 (vec-len ms) errs)))))
+
+;; Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
+(def xa-air-ra-chk-a64-csp-insts (ms i n errs)
+  (if (fx>= i n)
+    errs
+    (let* ((mi (vec-ref ms i))
+           (op (vec-ref mi 0))
+           (fl (vec-ref mi 4))
+           (bad (and (not (fx= (fxand fl 256) 0))
+                     (not (if (equal op "l.alloc")
+                            (fx= (fxand fl 259) 257)
+                            (and (or (equal op "call") (equal op "call.u") (equal op "call.rt"))
+                                 (fx= (fxand fl 3) 3) (null (vec-ref mi 3))))))))
+      (xa-air-ra-chk-a64-csp-insts ms (fx+ i 1) n
+        (if bad (cons (cat "A64 cold safepoint on an ineligible instruction: " (str op)) errs) errs)))))
+
+;; True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
+(def xa-air-ra-chk-plan-has-gc-p (plan)
+  (cond
+    ((null plan) nil)
+    ((xa-air-ra-chk-ents-have-gc-p (cdr (car plan))) t)
+    (t (xa-air-ra-chk-plan-has-gc-p (cdr plan)))))
+
+;; True when one position's save entries use a GC save slot.
+(def xa-air-ra-chk-ents-have-gc-p (ents)
+  (cond
+    ((null ents) nil)
+    ((xa-air-ra-gc-slot-p (nth 1 (car ents))) t)
+    (t (xa-air-ra-chk-ents-have-gc-p (cdr ents)))))
 
 ;;; ============================================================================
 ;;; 10. Synthetic Stress Generator & M1 Benchmark Prototype
@@ -2449,11 +2517,53 @@
                            (null (nth 0 neg-raw-root)))))
     raw-root-ok))
 
-;; Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save and bare
-;; cold-safepoint plans.
+;; AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+;; with flags `fl` and clobbers `clobs`, all three consumed after it.
+(def- xa-air-ra-bs-csp-a64-mfn (op fl clobs)
+  (xa-air-ra-mk-mfn "csp_a64"
+    (xa-air-list-to-vec
+      (list (xa-air-ra-mk-vreg 0 "v" "val") (xa-air-ra-mk-vreg 1 "n" "i64") (xa-air-ra-mk-vreg 2 "d" "f64")
+            (xa-air-ra-mk-vreg 3 "r" "val") (xa-air-ra-mk-vreg 4 "s" "i64")))
+    (xa-air-list-to-vec
+      (list (xa-air-ra-mk-mblk 0 "entry" t (list 0 1 2)
+              (xa-air-list-to-vec
+                (list (xa-air-ra-mk-minst op nil (list (xa-air-ra-mk-def 3 (list 'fixed "x0"))) clobs fl)
+                      (xa-air-ra-mk-minst "l.add"
+                        (list (xa-air-ra-mk-use 0 'any) (xa-air-ra-mk-use 1 'any) (xa-air-ra-mk-use 2 'any)
+                              (xa-air-ra-mk-use 3 'any))
+                        (list (xa-air-ra-mk-def 4 'any)) nil 0)
+                      (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 4 (list 'fixed "x0"))) nil nil 0)))
+              nil nil)))
+    t nil nil))
+
+;; True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`.
+(def- xa-air-ra-bs-csp-a64-rej-p (op fl clobs ta64)
+  (let ((m (xa-air-ra-bs-csp-a64-mfn op fl clobs)))
+    (null (nth 0 (xa-air-ra-check-result m ta64 (xa-air-ra-allocate m ta64))))))
+
+;; Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+;; in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+;; post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+;; and a GC save slot in a forged uncounted result.
+(def- xa-air-ra-bs-csp-a64 (ta64)
+  (let* ((mfn (xa-air-ra-bs-csp-a64-mfn "call" 259 nil))
+         (res (xa-air-ra-allocate mfn ta64))
+         (plan (xa-air-ra-res-save-plan res))
+         (ents (if (pairp plan) (cdr (car plan)) nil)))
+    (and (nth 0 (xa-air-ra-check-result mfn ta64 res))
+         (xa-air-ra-res-counted-p res)
+         (fx= (xa-list-len ents) 3)
+         (xa-air-ra-chk-ents-have-gc-p ents)
+         (xa-air-ra-bs-csp-a64-rej-p "call.clo" 259 nil ta64)
+         (xa-air-ra-bs-csp-a64-rej-p "call" 258 nil ta64)
+         (xa-air-ra-bs-csp-a64-rej-p "call" 259 '("x0") ta64)
+         (null (nth 0 (xa-air-ra-check-result mfn ta64 (xa-air-ra-t-res-with res 5 nil)))))))
+
+;; Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
+;; safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 (def- xa-air-ra-bs-csp (tx64)
-  ;; 13. Cold-safepoint plan checker negatives: a negative raw save slot, and a bare flag-256 cold safepoint
-  ;; (no safepoint bit) with a val in an untraced raw slot and a raw int in a GC-scanned root register.
+  ;; 13. Cold-safepoint plan checker negatives: a negative raw save slot, and an uncounted plan (a val in a raw slot, a
+  ;; raw int in a root register) that is legal across a nogc cold safepoint but not once the same one may GC.
   (let* ((cs-mfn (xa-air-ra-mk-mfn "csp_neg"
                    (xa-air-list-to-vec (list (xa-air-ra-mk-vreg 0 "x" "i64") (xa-air-ra-mk-vreg 1 "p" "ptr")))
                    (xa-air-list-to-vec
@@ -2467,17 +2577,7 @@
          (cs-reg (get (xa-air-ra-res-loc-map cs-res) 0))
          (cs-bad (xa-air-ra-t-res-with (xa-air-ra-t-res-with cs-res 10 0) 17
                    (list (cons 2 (list (list cs-reg (list 'raw-slot -5) 'raw-int))))))
-         (bs-mfn (xa-air-ra-mk-mfn "csp_bare"
-                   (xa-air-list-to-vec
-                     (list (xa-air-ra-mk-vreg 0 "v" "val") (xa-air-ra-mk-vreg 1 "n" "i64") (xa-air-ra-mk-vreg 2 "p" "ptr")))
-                   (xa-air-list-to-vec
-                     (list (xa-air-ra-mk-mblk 0 "entry" nil (list 0 1)
-                             (xa-air-list-to-vec
-                               (list (xa-air-ra-mk-minst "l.alloc" nil (list (xa-air-ra-mk-def 2 'any)) '("rax" "rcx") 256)
-                                     (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 0 'any) (xa-air-ra-mk-use 1 'any))
-                                       nil nil 0)))
-                             nil nil)))
-                   nil nil nil))
+         (bs-mfn (xa-air-ra-bs-csp-bare-mfn 256))
          (bs-res (xa-air-ra-allocate bs-mfn tx64))
          (bs-bad (vec 'ra-result 'full "x86-64" (put (put (put (map) 0 (list 'raw-slot 0)) 1 "rbx") 2 "rax")
                    (vec (list 'raw-slot 0) "rbx" "rax") nil 0 (list "rbx") nil nil 16 16 nil nil nil (list 0)
@@ -2486,9 +2586,70 @@
                       (stringp cs-reg)
                       (null (nth 0 (xa-air-ra-check-result cs-mfn tx64 cs-bad)))
                       (nth 0 (xa-air-ra-check-result bs-mfn tx64 bs-res))
-                      (xa-air-ra-res-counted-p bs-res)
-                      (null (nth 0 (xa-air-ra-check-result bs-mfn tx64 bs-bad))))))
+                      (not (xa-air-ra-res-counted-p bs-res))
+                      (nth 0 (xa-air-ra-check-result bs-mfn tx64 bs-bad))
+                      ;; Flag 257 makes the frame counted even when the MIR summary (slot 4) misses the safepoint.
+                      (null (nth 0 (xa-air-ra-check-result (xa-air-ra-bs-csp-bare-mfn 257) tx64 bs-bad)))
+                      (xa-air-ra-bs-csp-uncounted-p (xa-air-ra-bs-csp-press-mfn 16 nil) (xa-air-ra-target-x64-nhr))
+                      (xa-air-ra-bs-csp-uncounted-p (xa-air-ra-bs-csp-press-mfn 16 t) (xa-air-ra-target-x64-nhr)))))
     csp-ok))
+
+;; One-block function `v`, `n` live across an `l.alloc` cold safepoint with MIR flags `fl` and slot 4 clear.
+(def- xa-air-ra-bs-csp-bare-mfn (fl)
+  (xa-air-ra-mk-mfn "csp_bare"
+    (xa-air-list-to-vec
+      (list (xa-air-ra-mk-vreg 0 "v" "val") (xa-air-ra-mk-vreg 1 "n" "i64") (xa-air-ra-mk-vreg 2 "p" "ptr")))
+    (xa-air-list-to-vec
+      (list (xa-air-ra-mk-mblk 0 "entry" nil (list 0 1)
+              (xa-air-list-to-vec
+                (list (xa-air-ra-mk-minst "l.alloc" nil (list (xa-air-ra-mk-def 2 'any)) '("rax" "rcx") fl)
+                      (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 0 'any) (xa-air-ra-mk-use 1 'any)) nil nil 0)))
+              nil nil)))
+    nil nil nil))
+
+;; Vals `v0..v{n-1}` defined in order, then a nogc cold-block call (MIR flags 258) they all cross before `ret` reads
+;; them; `two-p` puts the `ret` in a second block. With more vals than GPRs some spill.
+(def- xa-air-ra-bs-csp-press-mfn (n two-p)
+  (let ((defs (xa-air-ra-bs-csp-insts 0 n 'def nil))
+        (csp (xa-air-ra-mk-minst "call.rt" nil nil nil 258))
+        (ret (xa-air-ra-mk-minst "ret" (xa-air-ra-bs-csp-insts 0 n 'use nil) nil nil 0)))
+    (xa-air-ra-mk-mfn "csp_press" (xa-air-list-to-vec (xa-air-ra-bs-csp-insts 0 n 'vreg nil))
+      (xa-air-list-to-vec
+        (if two-p
+          (list (xa-air-ra-mk-mblk 0 "entry" nil nil
+                  (xa-air-list-to-vec (xa-append-fast defs (list csp (xa-air-ra-mk-minst "jump" nil nil nil 0)))) (list 1) nil)
+                (xa-air-ra-mk-mblk 1 "exit" nil nil (xa-air-list-to-vec (list ret)) nil nil))
+          (list (xa-air-ra-mk-mblk 0 "entry" nil nil (xa-air-list-to-vec (xa-append-fast defs (list csp ret))) nil nil))))
+      nil nil nil)))
+
+;; Per val `i` in [i, n): its vreg, defining `h.const` or use operand (`kind` `'vreg`, `'def` or `'use`), in order.
+(def- xa-air-ra-bs-csp-insts (i n kind acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (xa-air-ra-bs-csp-insts (fx+ i 1) n kind
+      (cons (cond
+              ((eq kind 'vreg) (xa-air-ra-mk-vreg i (cat "v" (str i)) "val"))
+              ((eq kind 'def) (xa-air-ra-mk-minst "h.const" nil (list (xa-air-ra-mk-def i 'any)) nil 0))
+              (t (xa-air-ra-mk-use i 'any)))
+            acc))))
+
+;; Both allocators keep `mfn` (nogc cold safepoints only) uncounted with no GC slot although vals spill, so the x86-64
+;; no-heap-regs target may keep `r12`/`r13` (a counted frame would need them pinned), and the checker accepts both.
+(def- xa-air-ra-bs-csp-uncounted-p (mfn tgt)
+  (let ((full (xa-air-ra-allocate mfn tgt))
+        (fast (xa-air-ra-allocate-fast mfn tgt)))
+    (and (not (xa-air-ra-res-counted-p full)) (fx= (xa-air-ra-res-n-gc-slots full) 0)
+         (xa-air-ra-bs-csp-raw-val-p 0 (vec-len (vec-ref mfn 2)) (xa-air-ra-res-loc-map full))
+         (nth 0 (xa-air-ra-check-result mfn tgt full))
+         (not (xa-air-ra-res-counted-p fast)) (fx= (xa-air-ra-res-n-gc-slots fast) 0)
+         (nth 0 (xa-air-ra-check-result mfn tgt fast)))))
+
+;; True when some vreg in [i, n) has a raw stack slot in `loc-map` (the pressure spilled a val).
+(def- xa-air-ra-bs-csp-raw-val-p (i n loc-map)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-ra-raw-slot-p (get loc-map i)) t)
+    (t (xa-air-ra-bs-csp-raw-val-p (fx+ i 1) n loc-map))))
 
 ;; Bench-suite fast-RA arena-exit scrubbing fixture (cold sibling laid out last); returns
 ;; `(ok check-x64 check-a64)`.
@@ -2690,6 +2851,7 @@
          (liv-eq-ok (nth 1 tcl))
          (raw-root-ok (xa-air-ra-bs-raw-root tx64))
          (csp-ok (xa-air-ra-bs-csp tx64))
+         (csp-a64-ok (xa-air-ra-bs-csp-a64 ta64))
          ;; 64- and 65-deep pure-copy chains: allocator and checker agree on the 64-hop copy-class limit.
          (cc-chain-ok (and (xa-air-ra-ccd-test-p)
                            (xa-air-ra-cc-chain-ok-p 64 tx64) (xa-air-ra-cc-chain-ok-p 65 tx64)
@@ -2707,7 +2869,8 @@
            (nth 0 b-air-x64) (nth 1 b-air-x64)
            (nth 0 b-air-a64) (nth 1 b-air-a64)
            arena-nested-ok arena-handler-ok arena-edge-ok catch-ok raw-sp-ok rpo-ok
-           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok fast-ae-ok ce-ar-ok remat-ok remat-f64-ok loop-co-ok
+           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok csp-a64-ok cc-chain-ok fast-ae-ok ce-ar-ok remat-ok remat-f64-ok
+           loop-co-ok
            (xa-air-ra-spill-homes-test)
            (xa-air-ra-compact-crossing-test tx64) (xa-air-ra-compact-crossing-test ta64)
            (null (nth 0 neg-chk))
@@ -2732,6 +2895,7 @@
       (list 'remat remat-ok)
       (list 'remat-f64 remat-f64-ok)
       (list 'loop-coalesce loop-co-ok)
+      (list 'csp-a64 csp-a64-ok)
       (list 'neg-caught (null (nth 0 neg-chk)))
       (list 'stress-x64 b-stress-x64)
       (list 'stress-a64 b-stress-a64))))

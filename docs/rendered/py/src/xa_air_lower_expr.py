@@ -271,6 +271,7 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             bre = xa_air_l_fresh_blk("els_", tail(brt))
             els_b = head(bre)
             st1 = xa_air_opt_kb_sp_guard(tst, env, thn_b, tail(bre))
+            vg = xa_vlin_sv_if_guard(tst, env, fn_sigs, st1)
             return xa_air_l_eval_cond(
                 tst,
                 env,
@@ -278,7 +279,7 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 els_b,
                 True,
                 True,
-                cons([sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv], kstk),
+                cons([sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv, vg], kstk),
                 st1
             )
     elif al_equal(hn, "cond"):
@@ -562,7 +563,9 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             elif ((al_eq(tag, sym("prim-h")) or al_eq(tag, sym("prim-call-rt"))) and
                 (al_num_eq(argc, 3) or
                     al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-")) or
-                    (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0)) and
+                    (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0) or
+                    (al_num_eq(argc, 4) and al_equal(xa_bi_name(hn), "u8-vec-fill")) or
+                    (al_num_eq(argc, 5) and al_equal(xa_bi_name(hn), "u8-vec-copy-str-2d"))) and
                 (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
                 return xa_air_l_eval_args(
                     args,
@@ -749,10 +752,14 @@ def xa_air_l_uniq_fresh_base(bn, argc):
 
 # Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
 # gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
-# diversity selection), else -1.
+# diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 def xa_air_l_ro_upd_idx(bn, argc):
     if (al_num_eq(argc, 8) and al_equal(bn, "f32-vec-dot-batch")):
         return 7
+    elif (al_num_eq(argc, 8) and al_equal(bn, "u8-vec-blit-2d")):
+        return 0
+    elif (al_num_eq(argc, 5) and al_equal(bn, "u8-vec-copy")):
+        return 0
     elif (al_num_eq(argc, 7) and al_equal(bn, "f32-vec-dot-rows")):
         return 6
     elif (al_num_eq(argc, 6) and
@@ -765,17 +772,20 @@ def xa_air_l_ro_upd_idx(bn, argc):
         (al_num_eq(argc, 10) and al_equal(bn, "f32-vec-rng-select")) or
         (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-step")) or
         (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-search")) or
-        (al_num_eq(argc, 4) and (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul")))):
+        (al_num_eq(argc, 4) and
+            (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul") or al_equal(bn, "i64-vec-ecc")))):
         return 0
     else:
         return -1
 
 # Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-# `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+# `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 def xa_air_l_ro_upd_base(bn):
     if al_equal(bn, "f32-vec-rng-select"):
         return "i32-vec"
-    elif (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul")):
+    elif (al_equal(bn, "u8-vec-blit-2d") or al_equal(bn, "u8-vec-copy")):
+        return "u8-vec"
+    elif (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul") or al_equal(bn, "i64-vec-ecc")):
         return "i64-vec"
     else:
         return "f64-vec"
@@ -797,9 +807,16 @@ def xa_air_l_uniq_upd_idx(bn, argc):
             al_equal(bn, "f32-vec-set") or
             al_equal(bn, "i32-vec-set") or
             al_equal(bn, "u8-vec-set") or
+            al_equal(bn, "u8-vec-set-u16") or
+            al_equal(bn, "u8-vec-set-u32") or
+            al_equal(bn, "u8-vec-set-u56") or
             al_equal(bn, "u8-vec-copy-str") or
             al_equal(bn, "map-put") or
             al_equal(bn, "ffi-read-f64-vec-into!"))):
+        return 0
+    elif (al_num_eq(argc, 4) and al_equal(bn, "u8-vec-fill")):
+        return 0
+    elif (al_num_eq(argc, 5) and al_equal(bn, "u8-vec-copy-str-2d")):
         return 0
     else:
         return -1
@@ -866,10 +883,11 @@ def xa_air_l_uniq_call_base(hn, st):
 # inside the closure body also updates in place (the closure's own ownership maps start empty).
 def xa_air_l_st_inherit_uret(st, st_lam):
     ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 5)
-    if (ut is None):
+    km = (xa_sb_put(" ?notc", True, {}) if al_truthy(xa_vlin_sv_notc_p(st)) else None)
+    if ((ut is None) and (km is None)):
         return st_lam
     else:
-        return xa_air_l_st_set_fbip(st_lam, [None, None, None, None, None, ut])
+        return xa_air_l_st_set_fbip(st_lam, [None, None, km, None, None, ut])
 
 # In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
 # `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
@@ -915,6 +933,23 @@ def xa_air_l_fbip_upd_lbl(hn, args, env, st):
     elif al_equal(bn, "u8-vec-copy-str"):
         if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
             return "rt_fbip_u8_vec_copy_str"
+        else:
+            return None
+    elif al_equal(bn, "u8-vec-copy-str-2d"):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
+            return "rt_fbip_u8_vec_copy_str_2d"
+        else:
+            return None
+    elif al_equal(bn, "u8-vec-fill"):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
+            return "rt_fbip_u8_vec_fill"
+        else:
+            return None
+    elif (al_equal(bn, "u8-vec-set-u16") or
+        al_equal(bn, "u8-vec-set-u32") or
+        al_equal(bn, "u8-vec-set-u56")):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
+            return ("rt_fbip_" + al_sub((nth(1, xa_builtin_info(bn))), 5, al_len(nth(1, xa_builtin_info(bn)))))
         else:
             return None
     elif al_equal(bn, "ffi-read-f64-vec-into!"):
@@ -1190,7 +1225,7 @@ def xa_air_l_eval(expr, env, in_tail, want_mv, kstk, st):
         if (not (vh is None)):
             return xa_air_l_return([sym("ok"), xa_air_l_lookup_var(vh, st)], in_tail, want_mv, kstk, st)
         elif (not (fh is None)):
-            fcaps = nth(2, fh)
+            fcaps = (0 if al_truthy(xa_air_v_dyn_thunk_p(nm)) else nth(2, fh))
             attrs = xa_air_l_caps_attrs(fcaps)
             st0 = xa_air_l_st_add_cap(st, fcaps)
             r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
@@ -1961,11 +1996,13 @@ def xa_air_l_cont_if_after_test(vres, fr, rem, st):
         fenv = nth(5, vres)
         if (al_truthy(ht) and al_truthy(hf)):
             st1 = xa_air_l_open_blk_mut(thn_b, None, None, st)
-            ar = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1)
+            ar0 = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1)
+            ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(fr, 8), head(ar0), tail(ar0))
             return xa_air_l_eval(thn, head(ar), in_tail, want_mv, cons([sym("if-after-then"), els_b, els, fenv, rinfo, in_tail, want_mv], rem), tail(ar))
         elif al_truthy(ht):
             st1 = xa_air_l_open_blk_mut(thn_b, None, None, st)
-            ar = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1)
+            ar0 = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1)
+            ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(fr, 8), head(ar0), tail(ar0))
             return xa_air_l_eval(thn, head(ar), in_tail, want_mv, rem, tail(ar))
         elif al_truthy(hf):
             st1 = xa_air_l_open_blk_mut(els_b, None, None, st)
@@ -2975,19 +3012,22 @@ def xa_air_l_lower_def(def_item, st):
                 nth(1, bi),
                 nth(2, bi),
                 nth(3, bi),
-                xa_air_l_def_fn_attrs(def_item, retcnt)
+                xa_air_w13b_def_attrs(fname, xa_air_l_st_fnsigs(st), xa_air_l_def_fn_attrs(def_item, retcnt))
             )
             return cons(xa_air_ok(fn), st2)
 
 # Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 # (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 def xa_air_l_def_fn_attrs(def_item, retcnt):
-    lo = (nth(14, def_item) if (xa_list_len(def_item) > 14) else None)
+    tag = (nth(14, def_item) if (xa_list_len(def_item) > 14) else None)
+    fast = (pairp(tag) and al_eq(head(tag), sym("fp-contract-fast")))
+    lo = (tail(tag) if al_truthy(fast) else tag)
     a0 = (["loop-opt", "no-loop-vec"] if al_eq(lo, sym("no-vec")) else (["loop-opt", "acr-preempt"] if al_eq(lo, sym("acr-preempt")) else (["loop-opt"] if (not (lo is None)) else None)))
+    a = (cons("fp-contract-fast", a0) if al_truthy(fast) else a0)
     if (retcnt < 0):
-        return cons("var-results", a0)
+        return cons("var-results", a)
     else:
-        return a0
+        return a
 
 # Lower all top-level module definitions in order, appending any lifted lambda functions and finalized
 # module data entries.
@@ -3161,10 +3201,14 @@ def xa_air_l_s1_specs(names, ptys, facts, acc):
 def xa_air_l_s1_km_copy(v, nv, st):
     km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
     hit = (None if (km is None) else xa_sb_get_val(v, km))
-    return xa_air_l_sacc_copy(
+    return xa_vlin_sv_copy_vs(
         v,
         nv,
-        (st if (hit is None) else xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)))
+        xa_air_l_sacc_copy(
+            v,
+            nv,
+            (st if (hit is None) else xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)))
+        )
     )
 
 # Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:

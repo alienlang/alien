@@ -1203,9 +1203,11 @@
             (api/make-apibinding "w7ctrl-plans" nil nil (oa/ShapeJsonObject "Summary") 200 "application/json" "Plans")
             (api/make-apibinding "w7ctrl-summary" nil nil (oa/ShapeJsonObject "Summary") 200 "application/json" "Summary")
             (api/make-apibinding "w7ctrl-show-doc" nil nil (oa/ShapeJsonObject (w7doc-api-name)) 200 "application/json" "Show")
-            (api/make-apibinding-ex "w7ctrl-update-doc" (w7-opt-str "put") (cat (w7doc-api-name) "Update")
-              (oa/ShapeJsonObject (w7doc-api-name)) 200 "application/json" "Update"
-              "Requires If-Match (428 absent, 412 stale)." (list im-p)))
+            (api/apibinding-with-statuses
+              (api/make-apibinding-ex "w7ctrl-update-doc" (w7-opt-str "put") (cat (w7doc-api-name) "Update")
+                (oa/ShapeJsonObject (w7doc-api-name)) 200 "application/json" "Update"
+                "Requires If-Match (428 absent, 412 stale)." (list im-p))
+              (list 412 428)))
       (list "w7ctrl-peer" "w7ctrl-plans") nil t (list sum-s))))
 
 ;; Build the exact flagship SaaS OpenAPI 3.1 MvcApiCfg for live dev-loopback byte-identity parity verification.
@@ -1281,10 +1283,12 @@
               "Get tenant document with strong ETag"
               "Returns the tenant document with a strong ETag header for optimistic PUT updates; cross-tenant IDs return 404 without ETag."
               nil)
-            (api/make-apibinding-ex "saasctrl-update-doc" (w7-opt-str "put") "docUpdate"
-              (oa/ShapeJsonObject "doc") 200 "application/json" "Optimistically update document with If-Match"
-              "Requires If-Match from GET /api/v1/docs/{id}: 428 if absent, 412 if stale/mismatched, 404 if missing/cross-tenant, 200 with bumped ETag on match."
-              (list im-p)))
+            (api/apibinding-with-statuses
+              (api/make-apibinding-ex "saasctrl-update-doc" (w7-opt-str "put") "docUpdate"
+                (oa/ShapeJsonObject "doc") 200 "application/json" "Optimistically update document with If-Match"
+                "Requires If-Match from GET /api/v1/docs/{id}: 428 if absent, 412 if stale/mismatched, 404 if missing/cross-tenant, 200 with bumped ETag on match."
+                (list im-p))
+              (list 412 428)))
       (list "saasctrl-peer" "saasctrl-list-plans") nil t (list peer-s plan-s sum-s))))
 
 ;; Controller exercising CSRF home, rate-limited /peer, cached /workspaces/summary, optimistic PUT /docs/:id, and /openapi.json.
@@ -1468,8 +1472,11 @@
          (r-pl-304 (tls-raw-req port pub (cat "GET /api/v1/plans HTTP/1.1\r\nHost: " host
                                               "\r\nAccept-Encoding: gzip\r\nIf-None-Match: " pl-etag
                                               "\r\nConnection: close\r\n\r\n")))
+         (r-pl-412 (tls-raw-req port pub (cat "GET /api/v1/plans HTTP/1.1\r\nHost: " host
+                                              "\r\nAccept-Encoding: gzip\r\nIf-Match: \"wrong-etag\""
+                                              "\r\nConnection: close\r\n\r\n")))
          (r-pl-429 (tls-burst-429 port pub
-                     (cat "GET /api/v1/plans?x=burst HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n") 5))
+                     (cat "GET /api/v1/plans?x=burst HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n") 6))
          (st0 (w7-cache-totals cache1 0 2 0 0))
          (r-sa1 (tls-raw-req port pub (cat "GET /api/v1/workspaces/summary HTTP/1.1\r\nHost: " host
                                            "\r\nAuthorization: Bearer " tok-a "\r\nConnection: close\r\n\r\n")))
@@ -1494,6 +1501,7 @@
                 (fx>= (fx- (car sp2) (car sp1)) 2)
                 (fx= (cdr sp2) (cdr sp1))))
          (chk "w7-plans-inm-304" (and (has-sub r-pl-304 "304") (equal (wire-hdr r-pl-304 "etag") pl-etag)))
+         (chk "w7-plans-if-match-412" (has-sub r-pl-412 "412"))
          (chk "w7-plans-burst-429-retry-after"
            (and (has-sub r-pl-429 "429") (not (equal (wire-hdr r-pl-429 "retry-after") ""))))
          (chk "w7-cache-per-principal-isolated"
@@ -1506,6 +1514,12 @@
   (let* ((r-dg (tls-raw-req port pub (cat "GET /api/v1/docs/1 HTTP/1.1\r\nHost: " host
                                           "\r\nAuthorization: Bearer " tok-a "\r\nConnection: close\r\n\r\n")))
          (et1 (wire-hdr r-dg "etag"))
+         (r-dg-304 (tls-raw-req port pub (cat "GET /api/v1/docs/1 HTTP/1.1\r\nHost: " host
+                                              "\r\nAuthorization: Bearer " tok-a
+                                              "\r\nIf-None-Match: " et1 "\r\nConnection: close\r\n\r\n")))
+         (r-dg-412 (tls-raw-req port pub (cat "GET /api/v1/docs/1 HTTP/1.1\r\nHost: " host
+                                              "\r\nAuthorization: Bearer " tok-a
+                                              "\r\nIf-Match: \"wrong-etag\"\r\nConnection: close\r\n\r\n")))
          (pbody "{\"title\":\"Alpha2\",\"body\":\"v2\"}")
          (r-put-428 (tls-raw-req port pub (cat "PUT /api/v1/docs/1 HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " tok-a
                                                "\r\nContent-Type: application/json\r\nContent-Length: "
@@ -1541,6 +1555,8 @@
          (r-att-429 (tls-burst-429 port pub att-raw 4))
          (r-oa-https (tls-raw-req port pub (cat "GET /openapi.json HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n"))))
     (and (chk "w7-optimistic-get-strong-etag" (and (has-sub r-dg "200 OK") (fx> (len et1) 2) (not (string-eq-at et1 0 "W/"))))
+         (chk "w7-optimistic-get-inm-304-and-if-match-412"
+           (and (has-sub r-dg-304 "304") (has-sub r-dg-412 "412")))
          (chk "w7-optimistic-missing-if-match-428-no-overwrite"
            (and (has-sub r-put-428 "428") (has-sub r-dg-after-428 "\"Alpha\"") (equal (wire-hdr r-dg-after-428 "etag") et1)))
          (chk "w7-optimistic-put-200-bumped-etag"
@@ -1649,7 +1665,7 @@
                         (mrl/make-mvcratecfg
                           (list (rlc/make-ratepolicy "w7-def" 600 60000 120 1 512)
                                 (rlc/make-ratepolicy "w7-peer" 2 1000 2 1 128)
-                                (rlc/make-ratepolicy "w7-plans" 4 60000 4 1 128)
+                                (rlc/make-ratepolicy "w7-plans" 5 60000 5 1 128)
                                 (rlc/make-ratepolicy "w7-att" 2 60000 2 1 128))
                           (rlc/make-ratetablecfg 50 64 16 32 salt-r)
                           (rlc/make-ratekeycfg (rlc/KeyPrincipalFirst) 32 64)
@@ -1823,22 +1839,41 @@
     (chk "w7-openapi-spec-zero-drift" (fx= oa-rc 0))
     (chk "w7-ts-client-zero-drift" (fx= ts-rc 0))
     (chk "w7-openapi-contract-and-zero-secrets"
-      (and (has-sub spec-txt "\"openapi\":\"3.1.0\"")
-           (has-sub spec-txt "/api/v1/plans")
-           (has-sub spec-txt "/api/v1/workspaces/summary")
-           (has-sub spec-txt "\"428\":{\"description\":\"Precondition Required\"}")
-           (has-sub spec-txt "\"412\":{\"description\":\"Precondition Failed\"}")
-           (has-sub spec-txt "\"304\":{\"description\":\"Not Modified\"}")
-           (has-sub spec-txt "\"429\":{\"description\":\"Too Many Requests\"}")
-           (has-sub spec-txt "\"if-match\"")
-           (not (has-sub spec-txt "saasctrl_upload_attachment"))
-           (not (has-sub spec-txt "webhook-secret"))
-           (not (has-sub spec-txt "webhook_secret"))
-           (not (has-sub spec-txt "blob-gen"))
-           (not (has-sub spec-txt "blob_gen"))))
+      (let* ((peer-i (string-find spec-txt "\"/peer\":" 0))
+             (peer-end (if (fx>= peer-i 0) (string-find spec-txt "}},\"/" peer-i) -1))
+             (peer-slice (if (and (fx>= peer-i 0) (fx> peer-end peer-i)) (sub spec-txt peer-i peer-end) ""))
+             (doc-i (string-find spec-txt "\"/api/v1/docs/{id}\":" 0))
+             (doc-put-i (if (fx>= doc-i 0) (string-find spec-txt "\"put\":" doc-i) -1))
+             (doc-get-slice (if (and (fx>= doc-i 0) (fx> doc-put-i doc-i)) (sub spec-txt doc-i doc-put-i) ""))
+             (doc-put-slice (if (fx>= doc-put-i 0) (sub spec-txt doc-put-i (len spec-txt)) "")))
+        (and (has-sub spec-txt "\"openapi\":\"3.1.0\"")
+             (has-sub spec-txt "/api/v1/plans")
+             (has-sub spec-txt "/api/v1/workspaces/summary")
+             (has-sub spec-txt "\"428\":{\"description\":\"Precondition Required\"}")
+             (has-sub spec-txt "\"412\":{\"description\":\"Precondition Failed\"}")
+             (has-sub spec-txt "\"304\":{\"description\":\"Not Modified\"}")
+             (has-sub spec-txt "\"429\":{\"description\":\"Too Many Requests\"}")
+             (has-sub peer-slice "\"304\":")
+             (has-sub peer-slice "\"412\":")
+             (not (has-sub peer-slice "\"428\":"))
+             (has-sub doc-get-slice "\"304\":")
+             (has-sub doc-get-slice "\"412\":")
+             (not (has-sub doc-get-slice "\"428\":"))
+             (has-sub doc-put-slice "\"412\":")
+             (has-sub doc-put-slice "\"428\":")
+             (not (has-sub doc-put-slice "\"304\":"))
+             (has-sub spec-txt "\"if-match\"")
+             (not (has-sub spec-txt "saasctrl_upload_attachment"))
+             (not (has-sub spec-txt "webhook-secret"))
+             (not (has-sub spec-txt "webhook_secret"))
+             (not (has-sub spec-txt "blob-gen"))
+             (not (has-sub spec-txt "blob_gen")))))
     (chk "w7-ts-client-if-match-and-zero-secrets"
-      (and (has-sub ts-txt "saasctrl_list_plans")
+      (and (has-sub ts-txt "export interface ApiResponse<T>")
+           (has-sub ts-txt "if (resp.status === 304)")
+           (has-sub ts-txt "saasctrl_list_plans")
            (has-sub ts-txt "saasctrl_workspace_summary")
+           (has-sub ts-txt "saasctrl_show_doc_with_headers")
            (has-sub ts-txt "saasctrl_update_doc")
            (has-sub ts-txt "\"if-match\": string")
            (has-sub ts-txt "headers[\"if-match\"]")

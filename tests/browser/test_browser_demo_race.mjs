@@ -1,0 +1,460 @@
+// Proxy-race regressions for the AlienBrowser web shell, run by tests/browser/run_browser_tests.aln (gate 6).
+// raceProxyAttempts must keep the page the user is already reading: once one gateway's stream has rendered a
+// partial, a sibling that finishes first (Jina reader mode against raw HTML, or the reverse) cannot replace it,
+// and is used only if the claimed stream then fails.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import {
+  hasLiveFrame,
+  isUnknownControlReply,
+  raceProxyAttempts,
+  readBoundedBytes,
+  rekeyFormValsForGen,
+  resetFieldForNewHtml,
+  resolveFollowHref,
+  AlienWasm,
+  decodeImageViaMediaWasm,
+  isInlineMediaDataUri,
+  putImageRgbaOnWasm,
+  tryCompileAndValidateWebWasm,
+  REQUIRED_WEB_EXPORTS,
+} from "../../examples/alien_browser/web/browser_demo.mjs";
+
+const TE = new TextEncoder();
+const TD = new TextDecoder();
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+// Scripted attempts: each exposes partial(), ok(page) and fail(err) to drive the race step by step.
+function scripted(names) {
+  const ctl = {};
+  const attempts = names.map((name) => ({ name }));
+  const start = (a, signal, emit) => new Promise((resolve, reject) => {
+    ctl[a.name] = { partial: (html) => emit && emit({ html, via: a.name }), ok: resolve, fail: reject, signal };
+  });
+  return { attempts, start, ctl };
+}
+
+async function claimedStreamWins() {
+  const { attempts, start, ctl } = scripted(["raw", "jina"]);
+  const shown = [];
+  const p = raceProxyAttempts(attempts, start, (info) => shown.push(info.via), null);
+  ctl.raw.partial("<p>raw page, first chunk");
+  ctl.jina.partial("reader mode");
+  ctl.jina.ok({ html: "reader mode page", via: "jina" });
+  await tick();
+  ctl.raw.ok({ html: "<p>raw page</p>", via: "raw" });
+  const res = await p;
+  assert.equal(res.via, "raw", "the stream on screen finishes the load");
+  assert.deepEqual(shown, ["raw"], "the sibling's partials never reach the screen");
+  assert.ok(ctl.jina.signal.aborted && ctl.raw.signal.aborted, "every attempt is aborted once settled");
+}
+
+async function heldResultAfterClaimedFailure() {
+  const { attempts, start, ctl } = scripted(["raw", "jina"]);
+  const p = raceProxyAttempts(attempts, start, () => {}, null);
+  ctl.raw.partial("<p>partial");
+  ctl.jina.ok({ html: "reader page", via: "jina" });
+  await tick();
+  ctl.raw.fail(new Error("stream reset"));
+  assert.equal((await p).via, "jina", "the held sibling result completes the load");
+}
+
+async function reclaimAfterFailure() {
+  const { attempts, start, ctl } = scripted(["raw", "jina"]);
+  const shown = [];
+  const p = raceProxyAttempts(attempts, start, (info) => shown.push(info.via), null);
+  ctl.raw.partial("<p>partial");
+  ctl.raw.fail(new Error("stream reset"));
+  await tick();
+  ctl.jina.partial("reader partial");
+  ctl.jina.ok({ html: "reader page", via: "jina" });
+  assert.equal((await p).via, "jina");
+  assert.deepEqual(shown, ["raw", "jina"], "a fresh stream claims the screen after the first one died");
+}
+
+async function firstFinisherWithoutPartials() {
+  const { attempts, start, ctl } = scripted(["raw", "jina"]);
+  const p = raceProxyAttempts(attempts, start, () => {}, null);
+  ctl.jina.ok({ via: "jina" });
+  ctl.raw.ok({ via: "raw" });
+  assert.equal((await p).via, "jina");
+}
+
+async function allFailAndAbort() {
+  const { attempts, start, ctl } = scripted(["raw", "jina"]);
+  const p = raceProxyAttempts(attempts, start, () => {}, null, new Error("direct blocked"));
+  ctl.raw.fail(new Error("raw 429"));
+  ctl.jina.fail(new Error("reader timeout"));
+  await assert.rejects(p, /reader timeout/);
+  const s2 = scripted(["raw", "jina"]);
+  const parent = new AbortController();
+  const p2 = raceProxyAttempts(s2.attempts, s2.start, () => {}, parent.signal);
+  parent.abort();
+  await assert.rejects(p2, (e) => e.name === "AbortError");
+  assert.ok(s2.ctl.raw.signal.aborted && s2.ctl.jina.signal.aborted);
+}
+
+// Real runtime tests for H2 (remote -> aml: guard), H4 (live frame overlay guard), and H5 (streaming byte cap).
+async function boundedSubresourceStream() {
+  const u8 = (n, v = 1) => new Uint8Array(n).fill(v);
+  function streamResp(chunks, { infinite = false, chunkBytes = 65536 } = {}) {
+    const st = { pulls: 0, canceled: false };
+    let i = 0;
+    const body = new ReadableStream({
+      pull(ctl) {
+        st.pulls++;
+        if (infinite) { ctl.enqueue(new Uint8Array(chunkBytes).fill(65)); return; }
+        if (i < chunks.length) ctl.enqueue(chunks[i++]); else ctl.close();
+      },
+      cancel() { st.canceled = true; },
+    }, { highWaterMark: 0 });
+    return { resp: { body, arrayBuffer: async () => { throw new Error("arrayBuffer must not be used"); } }, st };
+  }
+  // Exact cap multi-chunk concatenation.
+  {
+    const { resp, st } = streamResp([u8(10, 1), u8(20, 2), u8(30, 3)]);
+    const out = await readBoundedBytes(resp, 60);
+    assert.equal(out.length, 60);
+    assert.equal(out[0], 1);
+    assert.equal(out[10], 2);
+    assert.equal(out[59], 3);
+    assert.equal(st.canceled, false);
+  }
+  // Over-cap chunked stream throws and cancels immediately.
+  {
+    const { resp, st } = streamResp([u8(40), u8(40), u8(40)]);
+    await assert.rejects(() => readBoundedBytes(resp, 60), /too large/);
+    assert.equal(st.canceled, true);
+    assert.ok(st.pulls <= 3);
+  }
+  // Infinite 64 KiB stream against 1 MiB cap halts in <= 18 pulls and cancels.
+  {
+    const { resp, st } = streamResp([], { infinite: true });
+    await assert.rejects(() => readBoundedBytes(resp, 1024 * 1024), /too large/);
+    assert.equal(st.canceled, true);
+    assert.ok(st.pulls <= 18);
+  }
+  // Empty stream and oversized buffered fallback reject cleanly.
+  {
+    const { resp } = streamResp([]);
+    await assert.rejects(() => readBoundedBytes(resp, 10), /bad size/);
+    await assert.rejects(() => readBoundedBytes({ body: null, arrayBuffer: async () => new ArrayBuffer(11) }, 10), /bad size/);
+  }
+}
+
+async function overlayAndAmlFollowGuards() {
+  // H4: overlay redraw requires W.frame.ptr > 0 (never legacy undefined W.framePtr).
+  assert.equal(hasLiveFrame(true, { kind: "html" }, { frame: { ptr: 4096 } }), true);
+  assert.equal(hasLiveFrame(true, { kind: "html" }, { frame: { ptr: 0 } }), false);
+  assert.equal(hasLiveFrame(true, { kind: "html" }, { framePtr: 4096 }), false);
+  assert.equal(hasLiveFrame(false, { kind: "html" }, { frame: { ptr: 4096 } }), false);
+  assert.equal(hasLiveFrame(true, null, { frame: { ptr: 4096 } }), false);
+
+  // H2: remote pages cannot follow aml: links; aml: pages can.
+  assert.equal(resolveFollowHref("aml://home", "https://evil.example/p"), null);
+  assert.equal(resolveFollowHref("AML://HOME", "https://evil.example/p"), null);
+  assert.equal(resolveFollowHref("aml://html-js-demo", "http://evil.example/p"), null);
+  assert.equal(resolveFollowHref("aml://html-js-demo", "aml://home"), "aml://html-js-demo");
+  assert.equal(resolveFollowHref("/next", "https://ok.example/a"), "https://ok.example/next");
+}
+
+// HIGH-1 shell guard: re-rendering new HTML closes any active password overlay without committing and clears formVals.
+async function streamingFieldResetAndUnknownControl() {
+  const el = { value: "hunter2-SECRET" };
+  const st = {
+    renderedSrc: "<form><input name='user'><input type='password' name='pw'></form>",
+    field: { ctl: "n:1:798", kind: "password", el },
+    formVals: { "n:1:778": "alice" },
+  };
+  const closes = [];
+  const closeFn = (commit) => {
+    closes.push(commit);
+    if (!commit || st.field.kind === "password") st.field.el.value = "";
+    st.field = null;
+  };
+  // Same HTML is a no-op.
+  assert.equal(resetFieldForNewHtml(st, st.renderedSrc, closeFn), false);
+  assert.equal(closes.length, 0);
+  assert.equal(st.field.ctl, "n:1:798");
+  assert.equal(st.formVals["n:1:778"], "alice");
+
+  // New HTML (e.g. final streamed document with <script src> restored) closes without committing & clears password + formVals.
+  const finalHtml = "<head><script src='/app.js'></script></head>" + st.renderedSrc;
+  assert.equal(resetFieldForNewHtml(st, finalHtml, closeFn), true);
+  assert.deepEqual(closes, [false]);
+  assert.equal(st.field, null);
+  assert.equal(el.value, "");
+  assert.deepEqual(st.formVals, {});
+  assert.equal(st.renderedSrc, finalHtml);
+
+  // Stale handle reply detection.
+  assert.equal(isUnknownControlReply({ ok: false, error: "unknown control" }), true);
+  assert.equal(isUnknownControlReply({ ok: true, action: "update" }), false);
+  assert.equal(isUnknownControlReply({ ok: false, error: "form action blocked by URL policy" }), false);
+  assert.equal(isUnknownControlReply(null), false);
+
+  // Re-keying saved non-password form values across identical-document restores (back/forward, tab switch, recycle).
+  assert.deepEqual(
+    rekeyFormValsForGen({ "n:13:798": "alice", "n:13:804": "1", "__details:n:13:808": "open", "p:13:810": "secret", "pw": "spoof" }, 15),
+    { "n:15:798": "alice", "n:15:804": "1", "__details:n:15:808": "open" },
+  );
+  assert.deepEqual(rekeyFormValsForGen({ "n:2:10": "x" }, 1), { "n:1:10": "x" });
+  assert.deepEqual(rekeyFormValsForGen({ "n:2:10": "x" }, -1), {});
+  assert.deepEqual(rekeyFormValsForGen({ "n:2:10": "x" }, null), {});
+}
+
+function resolveSplitWasms() {
+  let webPath = process.env.ALIEN_WEB_WASM || "examples/alien_browser/web/alien_browser_web.wasm";
+  let mediaPath = process.env.ALIEN_MEDIA_WASM || "examples/alien_browser/web/alien_browser_media.wasm";
+  let fullPath = process.env.ALIEN_FULL_WASM || "examples/alien_browser/web/alien_browser.wasm";
+  let tmpDir = null;
+  if (!fs.existsSync(webPath) || !fs.existsSync(mediaPath) || !fs.existsSync(fullPath)) {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-race-wasm-"));
+    if (!fs.existsSync(webPath)) {
+      webPath = path.join(tmpDir, "ab_web.wasm");
+      execFileSync("./build/alien", [
+        "--target", "wasm32-web", "-O2", "--wasm-strip", "--lib-dir", "lib",
+        "--file", "examples/alien_browser/browser_wasm_web.aln", "--out-obj", webPath,
+      ], { stdio: "inherit" });
+    }
+    if (!fs.existsSync(mediaPath)) {
+      mediaPath = path.join(tmpDir, "ab_media.wasm");
+      execFileSync("./build/alien", [
+        "--target", "wasm32-web", "-O2", "--wasm-strip", "--lib-dir", "lib",
+        "--file", "examples/alien_browser/browser_wasm_media.aln", "--out-obj", mediaPath,
+      ], { stdio: "inherit" });
+    }
+    if (!fs.existsSync(fullPath)) {
+      fullPath = path.join(tmpDir, "ab_full.wasm");
+      execFileSync("./build/alien", [
+        "--target", "wasm32-web", "-O2", "--wasm-strip", "--lib-dir", "lib",
+        "--file", "examples/alien_browser/browser_wasm.aln", "--out-obj", fullPath,
+      ], { stdio: "inherit" });
+    }
+  }
+  return {
+    webPath,
+    mediaPath,
+    fullPath,
+    cleanup: () => { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); },
+  };
+}
+
+async function bootValidationFallback() {
+  // 1. Corrupt bytes must be rejected cleanly (return null, never throw)
+  assert.equal(await tryCompileAndValidateWebWasm(new Uint8Array([0, 1, 2, 3])), null);
+  // 2. Minimal valid empty Wasm module missing required exports must be rejected
+  const emptyWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  assert.equal(await tryCompileAndValidateWebWasm(emptyWasm, REQUIRED_WEB_EXPORTS), null);
+  // 3. Valid Wasm module with an import must be rejected (zero-import ABI)
+  // (module (import "e" "f" (func)))
+  const importingWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x02, 0x07, 0x01, 0x01, 0x65, 0x01, 0x66, 0x00, 0x00,
+  ]);
+  assert.equal(await tryCompileAndValidateWebWasm(importingWasm, []), null);
+}
+
+async function splitMediaDecodeAndPaintE2e() {
+  const { webPath, mediaPath, fullPath, cleanup } = resolveSplitWasms();
+  try {
+    const webCand = await tryCompileAndValidateWebWasm(fs.readFileSync(webPath), REQUIRED_WEB_EXPORTS);
+    assert.ok(webCand, "alien_browser_web.wasm must pass production ABI validation + instantiation");
+    const fullCand = await tryCompileAndValidateWebWasm(fs.readFileSync(fullPath), REQUIRED_WEB_EXPORTS);
+    assert.ok(fullCand, "alien_browser.wasm must pass production ABI validation + instantiation");
+
+    const mm = new WebAssembly.Module(fs.readFileSync(mediaPath));
+    assert.equal(WebAssembly.Module.imports(mm).length, 0);
+    const W = new AlienWasm(webCand.inst.exports);
+    const M = new AlienWasm((await WebAssembly.instantiate(mm, {})).exports);
+
+    // 1. Decode a real PNG via production decodeImageViaMediaWasm
+    const pngBytes = fs.readFileSync("tests/data/image/png_adam7_rgb8.png");
+    const decPng = decodeImageViaMediaWasm(M, pngBytes, false);
+    assert.ok(decPng && decPng.w > 0 && decPng.h > 0 && decPng.rgba.length === decPng.w * decPng.h * 4);
+
+    // 2. Decode an inline SVG and a data:image/svg+xml URI via production decodeImageViaMediaWasm
+    const redSvg = '<svg width="24" height="24"><rect width="24" height="24" fill="#ff0000"/></svg>';
+    const decSvg = decodeImageViaMediaWasm(M, TE.encode(redSvg), false);
+    assert.ok(decSvg && decSvg.w === 24 && decSvg.h === 24);
+    assert.equal(decSvg.rgba[0], 255);
+    assert.equal(decSvg.rgba[1], 0);
+    assert.equal(decSvg.rgba[2], 0);
+
+    const greenSvg = '<svg width="16" height="16"><rect width="16" height="16" fill="#00ff00"/></svg>';
+    const dataUri = "data:image/svg+xml;base64," + Buffer.from(greenSvg, "utf8").toString("base64");
+    const decData = decodeImageViaMediaWasm(M, TE.encode(dataUri), true);
+    assert.ok(decData && decData.w === 16 && decData.h === 16);
+    assert.equal(decData.rgba[0], 0);
+    assert.equal(decData.rgba[1], 255);
+    assert.equal(decData.rgba[2], 0);
+
+    // 3. Render HTML with PNG + data:image/svg+xml + inline <svg>, inject RGBA via production helper, verify pixels
+    const html = `<!doctype html><html><body style="margin:0;padding:0;background:#101010">` +
+      `<div style="margin:0;padding:0"><img src="https://v12.example.com/p.png" width="16" height="16">` +
+      `<img src="${dataUri}" width="16" height="16">` +
+      `${redSvg}</div></body></html>`;
+    const fbCap = 128 * 128 * 4;
+    const render0 = W.withStrings(["https://v12.example.com/", html], (u, h) =>
+      W.callRawBytes("browser_render_web_rgba", [...u, ...h, 128n, 128n, 16n, 0n, 0n], W.frame, fbCap, fbCap));
+    assert.ok(render0 && render0.length === fbCap);
+
+    const inlineItems = W.callJson("browser_web_inline_media_json", []);
+    assert.ok(Array.isArray(inlineItems) && inlineItems.length >= 2, "expected inline data URI + SVG items");
+
+    // Verify production inline-media classifier routes iseq:<idx> raw <svg> as non-data-URI and idata:/data: as data URI.
+    assert.equal(isInlineMediaDataUri({ key: "iseq:0", kind: "svg", payload: redSvg }), false);
+    assert.equal(isInlineMediaDataUri({ key: "iseq:1", payload: redSvg }), false);
+    assert.equal(isInlineMediaDataUri({ key: "idata:0", kind: "data", payload: dataUri }), true);
+    assert.equal(isInlineMediaDataUri({ key: "idata:1", payload: "opaque" }), true);
+    assert.equal(isInlineMediaDataUri({ key: "custom", payload: dataUri }), true);
+    assert.equal(isInlineMediaDataUri(null), false);
+
+    assert.equal(putImageRgbaOnWasm(W, "https://v12.example.com/p.png", decPng.w, decPng.h, decPng.rgba), 0);
+    for (const item of inlineItems) {
+      const isData = isInlineMediaDataUri(item);
+      const dec = decodeImageViaMediaWasm(M, TE.encode(item.payload), isData);
+      assert.ok(dec, `failed to decode inline item ${item.key}`);
+      assert.equal(putImageRgbaOnWasm(W, item.key, dec.w, dec.h, dec.rgba), 0, `putImageRgba failed for ${item.key}`);
+    }
+
+    const painted = W.withStrings(["https://v12.example.com/", html], (u, h) =>
+      W.callRawBytes("browser_render_web_rgba", [...u, ...h, 128n, 128n, 16n, 0n, 0n], W.frame, fbCap, fbCap));
+    assert.ok(painted && painted.length === fbCap);
+
+    // Verify real painted PNG pixels inside the 16x16 PNG layout rect (top-left of body)
+    let sawPngPixel = false;
+    const pngSampleR = decPng.rgba[0];
+    const pngSampleG = decPng.rgba[1];
+    const pngSampleB = decPng.rgba[2];
+    for (let y = 0; y < 24; y++) {
+      for (let x = 0; x < 24; x++) {
+        const off = (y * 128 + x) * 4;
+        const r = painted[off], g = painted[off + 1], b = painted[off + 2];
+        const isBg = r === 16 && g === 16 && b === 16;
+        const isRed = r >= 240 && g <= 15 && b <= 15;
+        const isGreen = r <= 15 && g >= 240 && b <= 15;
+        if (!isBg && !isRed && !isGreen &&
+            Math.abs(r - pngSampleR) <= 16 && Math.abs(g - pngSampleG) <= 16 && Math.abs(b - pngSampleB) <= 16) {
+          sawPngPixel = true;
+        }
+      }
+    }
+    assert.ok(sawPngPixel, "expected real painted PNG pixel from png_adam7_rgb8.png inside its layout rect");
+
+    let sawRed = false;
+    let sawGreen = false;
+    for (let i = 0; i < painted.length; i += 4) {
+      if (painted[i] >= 240 && painted[i + 1] <= 15 && painted[i + 2] <= 15) sawRed = true;
+      if (painted[i] <= 15 && painted[i + 1] >= 240 && painted[i + 2] <= 15) sawGreen = true;
+    }
+    assert.ok(sawRed, "expected painted red pixels from inline <svg> via browser_web_put_image_rgba");
+    assert.ok(sawGreen, "expected painted green pixels from data:image/svg+xml via browser_web_put_image_rgba");
+
+    // 4. Negative rejection cases on browser_web_put_image_rgba
+    const smallRgba = new Uint8Array(16);
+    assert.equal(putImageRgbaOnWasm(W, "https://v12.example.com/bad0", 0, 2, smallRgba), -1);
+    assert.equal(W.withStrings(["https://v12.example.com/bad1", smallRgba], (k, r) =>
+      Number(W.e.browser_web_put_image_rgba(k[0].v, k[1], 4097n, 1n, r[0].v, BigInt(4097 * 4)))), -1);
+    assert.equal(W.withStrings(["https://v12.example.com/bad2", smallRgba], (k, r) =>
+      Number(W.e.browser_web_put_image_rgba(k[0].v, k[1], 2n, 2n, r[0].v, 12n))), -1);
+    assert.equal(W.withStrings(["https://v12.example.com/bad3", smallRgba], (k, r) =>
+      Number(W.e.browser_web_put_image_rgba(k[0].v, k[1], 2049n, 2048n, r[0].v, BigInt(2049 * 2048 * 4)))), -1);
+
+    // 5. Restore -> Click -> GET Submit regression for <details> and <select> on BOTH Lean Web and Full
+    const formHtml = `<!doctype html><html><body style="margin:0;padding:8px">` +
+      `<details id="d1" open><summary>More info</summary><p>Hidden body</p></details>` +
+      `<form action="/go">` +
+      `<select id="sel1" name="choice"><option value="a">Alpha</option><option value="b">Beta</option><option value="c">Gamma</option></select>` +
+      `<button id="sub1" type="submit">Go</button>` +
+      `</form></body></html>`;
+
+    for (const [label, inst] of [["lean-web", webCand.inst], ["full", fullCand.inst]]) {
+      const A = new AlienWasm(inst.exports);
+      const cap = 400 * 300 * 4;
+      const r0 = A.withStrings(["https://v12.example.com/form", formHtml], (u, h) =>
+        A.callRawBytes("browser_render_web_rgba", [...u, ...h, 400n, 300n, 16n, 0n, 0n], A.frame, cap, cap));
+      assert.ok(r0 && r0.length === cap, `${label}: initial form render failed`);
+
+      // Discover generation-scoped control handles via Tab focus cycling (never relies on bare DOM id/name)
+      const f1 = A.callJson("browser_web_focus_next_json", [-1n, 1n]);
+      const f2 = A.callJson("browser_web_focus_next_json", [0n, 1n]);
+      const f3 = A.callJson("browser_web_focus_next_json", [1n, 1n]);
+      const ctls = [f1, f2, f3];
+      const detCtl = ctls.find((c) => c && c.kind === "summary");
+      const selCtl = ctls.find((c) => c && c.kind === "select");
+      const subCtl = ctls.find((c) => c && c.kind === "submit");
+      assert.ok(detCtl && selCtl && subCtl, `${label}: expected summary, select, and submit controls`);
+
+      // Bare un-scoped IDs must be rejected by parse-gen handle enforcement
+      assert.equal(isUnknownControlReply(A.withStrings(["sel1", "b"], (k, v) =>
+        A.callJson("browser_web_set_input_json", [...k, ...v, 0n]))), true, `${label}: bare sel1 must be rejected`);
+
+      // Restore <details> to "open" and <select> to "b" using generation-scoped handles
+      const setDet = A.withStrings([detCtl.ctl, "open"], (k, v) =>
+        A.callJson("browser_web_set_input_json", [...k, ...v, 0n]));
+      assert.ok(setDet && setDet.ok, `${label}: restore <details> failed`);
+      const setSel = A.withStrings([selCtl.ctl, "b"], (k, v) =>
+        A.callJson("browser_web_set_input_json", [...k, ...v, 0n]));
+      assert.ok(setSel && setSel.ok, `${label}: restore <select> failed`);
+
+      // Trigger relayout via scroll so controls reflect restored values and find their rects
+      const r1 = A.callRawBytes("browser_web_scroll_rgba", [0n, 400n, 300n, 16n], A.frame, cap, cap);
+      assert.ok(r1 && r1.length === cap, `${label}: scroll after restore failed`);
+
+      // Locate <summary> by probing until first hit (break immediately so we only click once)
+      let sumPt = null;
+      let selPt = null;
+      for (let y = 8; y < 220 && !sumPt; y += 8) {
+        for (let x = 12; x < 300 && !sumPt; x += 24) {
+          const hit = A.callJson("browser_web_click_json", [BigInt(x), BigInt(y), 0n]);
+          if (hit && hit.kind === "summary" && hit.info) {
+            sumPt = { x: Math.floor(hit.info.x + hit.info.w / 2), y: Math.floor(hit.info.y + hit.info.h / 2), hit };
+          }
+        }
+      }
+      assert.ok(sumPt, `${label}: could not find <summary> control`);
+      assert.equal(sumPt.hit.changed, true, `${label}: clicking restored open <details> must change state`);
+      assert.equal(sumPt.hit.info.value, "closed", `${label}: restored open <details> must close on click`);
+
+      // Click <summary> again -> must reopen (closed -> open)
+      const detReopen = A.callJson("browser_web_click_json", [BigInt(sumPt.x), BigInt(sumPt.y), 0n]);
+      assert.equal(detReopen.changed, true, `${label}: clicking closed <details> must change state`);
+      assert.equal(detReopen.info.value, "open", `${label}: closed <details> must reopen on click`);
+
+      // Now find and click <select> (currently restored to "b") -> must cycle to "c"
+      for (let y = sumPt.y + 16; y < 260 && !selPt; y += 8) {
+        for (let x = 12; x < 300 && !selPt; x += 20) {
+          const hit = A.callJson("browser_web_click_json", [BigInt(x), BigInt(y), 0n]);
+          if (hit && hit.kind === "select" && hit.info) {
+            selPt = { x: Math.floor(hit.info.x + hit.info.w / 2), y: Math.floor(hit.info.y + hit.info.h / 2), hit };
+            break;
+          }
+        }
+      }
+      assert.ok(selPt, `${label}: could not find <select> control`);
+      assert.equal(selPt.hit.changed, true, `${label}: clicking restored <select> must change state`);
+      assert.equal(selPt.hit.info.value, "c", `${label}: clicking restored <select>=b must cycle to c`);
+
+      // Submit form via generation-scoped submit handle -> GET URL must carry choice=c (NOT stale choice=b!)
+      const subRes = A.withStrings([subCtl.ctl, ""], (k, v) =>
+        A.callJson("browser_web_set_input_json", [...k, ...v, 1n]));
+      assert.ok(subRes && subRes.ok && subRes.action === "navigate", `${label}: form submit failed`);
+      assert.ok(subRes.url.includes("choice=c"), `${label}: expected choice=c in GET URL, got ${subRes.url}`);
+      assert.ok(!subRes.url.includes("choice=b"), `${label}: stale choice=b leaked into GET URL ${subRes.url}`);
+    }
+  } finally {
+    cleanup();
+  }
+}
+
+for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, splitMediaDecodeAndPaintE2e]) {
+  await t();
+  console.log(`[PASS] browser_demo proxy race: ${t.name}`);
+}
+console.log("PASS_BROWSER_DEMO_RACE");

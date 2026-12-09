@@ -1,0 +1,1644 @@
+;;; lib/os_ui_svc.aln -- Composite desktop OsDriver (profile 127 | 128 = 255), UI/IPC egress gates,
+;;; transfer reservations with committed scrub, DisplayCopySlot/SurfacePublication seqlocks,
+;;; fenced cross-domain derivations, object tiles, Inspector pages, scheduling-gap prelude,
+;;; closed host pre-filter dispatcher and full non-stubbed ui_* dispatch.
+;;;
+;;; Pure (--caps none); imports the exact Section 2.2 item 13 set (zero image/font parsers, zero
+;;; os_ui_decode, zero os_keystore_fixture). Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md
+;;; Sections 2.2, 3.2-3.5, 4.2, 5.6, 6.4, 7.8, Appendix A, Appendix C.
+
+(module os_ui_svc
+  (export
+    OS-PROFILE-DESKTOP OS-PROFILE-COMPOSITE UI-OUT-OK UI-OUT-ERR-CLEAN UI-OUT-COMMITTED RESV-FRAME RESV-AUDIO DERIV-PREPARED DERIV-PUBLISHED DERIV-CANCELLED UI-RESV-TTL-MS UI-OUTBOUND-MAX UI-TILE-INFLIGHT UI-TILE-SLOT-MS UI-TILE-MAX-BYTES UI-TILE-RESIDENT UI-AUDIO-STAGING UI-DIRTY-TILE-WORDS INSPECT-DOMAINS INSPECT-DESKTOP INSPECT-CONSENTS INSPECT-GRANTS INSPECT-NET
+    UiOutcome make-uioutcome uioutcome-p uioutcome-kind uioutcome-status uioutcome-code uioutcome-payload UiCustodyOut make-uicustodyout uicustodyout-p uicustodyout-state uicustodyout-ok uicustodyout-code uicustodyout-detail
+    DisplayCopySlot make-displaycopyslot displaycopyslot-p displaycopyslot-slot-id displaycopyslot-slot-gen displaycopyslot-owner-surface displaycopyslot-owner-surf-epoch displaycopyslot-published displaycopyslot-payload
+    PublishedFrameDescriptor make-publishedframedescriptor publishedframedescriptor-p publishedframedescriptor-frame-seq publishedframedescriptor-configure-seq publishedframedescriptor-format publishedframedescriptor-w publishedframedescriptor-h publishedframedescriptor-stride publishedframedescriptor-content-id publishedframedescriptor-dirty-tiles publishedframedescriptor-base-content-id
+    SurfacePublication make-surfacepublication surfacepublication-p surfacepublication-surface-id surfacepublication-surf-epoch surfacepublication-display-epoch surfacepublication-generation surfacepublication-slots surfacepublication-current-slot surfacepublication-current-slot-gen surfacepublication-descriptor surfacepublication-writer-token surfacepublication-return-move-id surfacepublication-credit-state surfacepublication-pub-version surfacepublication-configure-seq surfacepublication-last-frame-seq
+    KernelFocusRecord make-kernelfocusrecord kernelfocusrecord-p kernelfocusrecord-display-epoch kernelfocusrecord-focus-epoch kernelfocusrecord-dom kernelfocusrecord-gen kernelfocusrecord-surface kernelfocusrecord-surf-epoch kernelfocusrecord-route-ver kernelfocusrecord-accepted-evidence-gen kernelfocusrecord-secure-mode
+    UiReservation make-uireservation uireservation-p uireservation-handle uireservation-move-id uireservation-dom uireservation-gen uireservation-purpose uireservation-cap-handle uireservation-target-id uireservation-target-ep uireservation-seq uireservation-len uireservation-display-epoch uireservation-created-ms uireservation-custody-taken uireservation-custody-bytes uireservation-consumed uireservation-scrubbed
+    UiOutboundMove make-uioutboundmove uioutboundmove-p uioutboundmove-move-id uioutboundmove-dom uioutboundmove-gen uioutboundmove-surface-id uioutboundmove-kind uioutboundmove-len uioutboundmove-acked uioutboundmove-scrubbed
+    UiPreparedDerive make-uipreparedderive uipreparedderive-p uipreparedderive-prep-id uipreparedderive-state uipreparedderive-sender-dom uipreparedderive-sender-gen uipreparedderive-recv-dom uipreparedderive-recv-gen uipreparedderive-parent-handle uipreparedderive-surface-id uipreparedderive-display-epoch uipreparedderive-fence-gen uipreparedderive-snd-hwm uipreparedderive-snd-fhwm uipreparedderive-snd-sinks uipreparedderive-rect uipreparedderive-rights uipreparedderive-in-mask uipreparedderive-lease-exp uipreparedderive-ver-parent uipreparedderive-ver-surface uipreparedderive-ver-recv
+    UiObjectTileJob make-uiobjecttilejob uiobjecttilejob-p uiobjecttilejob-job-id uiobjecttilejob-dom uiobjecttilejob-surface-id uiobjecttilejob-space-slot uiobjecttilejob-obj-id uiobjecttilejob-x uiobjecttilejob-y uiobjecttilejob-w uiobjecttilejob-h uiobjecttilejob-admitted-ms uiobjecttilejob-release-ms uiobjecttilejob-cancelled
+    UiInspectorGrant make-uiinspectorgrant uiinspectorgrant-p uiinspectorgrant-ref-id uiinspectorgrant-owner-dom
+    uiinspectorgrant-space-id uiinspectorgrant-obj-id uiinspectorgrant-slot-id uiinspectorgrant-lease-exp uiinspectorgrant-active
+    UiKernelState make-uikernelstate uikernelstate-p uikernelstate-boot-id uikernelstate-display-epoch
+    uikernelstate-now-ms uikernelstate-watchdog-ms uikernelstate-wall-ms uikernelstate-watchdog-wall-ms uikernelstate-page-visible uikernelstate-pres-facts
+    uikernelstate-rows uikernelstate-domains uikernelstate-egress-epochs uikernelstate-caps uikernelstate-display
+    uikernelstate-ring uikernelstate-wm uikernelstate-shell uikernelstate-ledger uikernelstate-media uikernelstate-focus
+    uikernelstate-queues uikernelstate-gestures uikernelstate-pub-slots uikernelstate-pubs uikernelstate-pub-ver-seq
+    uikernelstate-reservations uikernelstate-next-ep-resv uikernelstate-outbound uikernelstate-preps
+    uikernelstate-tile-jobs uikernelstate-tile-resident uikernelstate-inspector-grants uikernelstate-next-id
+    uikernelstate-dom-names uikernelstate-op-gens uikernelstate-ref-state uikernelstate-effects
+    uikernelstate-pending-draw-id uikernelstate-pending-draw-written uikernelstate-pending-draw-settled
+    uikernelstate-recompose-needed uikernelstate-is-hw uikernelstate-takeover-qual uikernelstate-fs-catalog
+    UiPresFacts make-uipresfacts uipresfacts-p uipresfacts-fseq uipresfacts-ms uipresfacts-inds uipresfacts-ev-ok
+    os-ui-svc-routing-inventory os-ui-svc-permanent-confinement-ok-p os-ui-svc-op-allowed-p
+    os-ui-svc-interim-delegated-ok-p os-ui-svc-egress-gate-p os-ui-svc-resolve-principal-dom os-ui-svc-new
+    os-ui-svc-with-ref-state os-ui-svc-set-time os-ui-svc-set-domain os-ui-svc-register-grant
+    os-ui-svc-register-fs-slot os-ui-svc-register-fs-obj os-ui-svc-register-oneshot-slot os-ui-svc-revoke-fs-slot os-ui-svc-set-non-expand
+    os-ui-svc-record-presentation os-ui-svc-unlock-commit os-ui-svc-latch-neutral os-ui-svc-check-watchdog-gap os-ui-svc-reap-expired os-ui-svc-pub-init
+    os-ui-svc-pub-commit os-ui-svc-pub-read-check os-ui-svc-pub-destroy os-ui-svc-derive-prepare
+    os-ui-svc-derive-commit os-ui-svc-derive-cancel-all os-ui-svc-buf-reserve os-ui-svc-buf-accept-custody
+    os-ui-svc-outbound-ack os-ui-svc-object-tile-admit os-ui-svc-inspect-page os-ui-svc-host-prefilter os-ui-svc-dispatch os-ui-driver)
+  (import result :as res)
+  (import os_sys :as y)
+  (import os_ref_life :as rl)
+  (import os_access :as acc)
+  (import os_ui_access :as ui)
+  (import os_ui_caps :as caps)
+  (import os_ui_profiles :as prof)
+  (import os_display :as disp)
+  (import os_display_paint :as paint)
+  (import os_input :as inp)
+  (import os_wm :as wm)
+  (import os_shell :as sh)
+  (import os_consent :as con)
+  (import os_media :as med)
+  ;; Profile bits and outcome tags.
+  (def OS-PROFILE-DESKTOP () -> i64 128)
+  ;; Composite driver profile: reference (127) | desktop (128) = 255.
+  (def OS-PROFILE-COMPOSITE () -> i64 255)
+  ;; Outcome: completed cleanly (os-ok).
+  (def UI-OUT-OK () -> i64 0)
+  ;; Outcome: clean rejection before any state mutation (os-fail).
+  (def UI-OUT-ERR-CLEAN () -> i64 1)
+  ;; Outcome: committed denial/scrub/burn (returned as os-ok so os-trap never rolls back).
+  (def UI-OUT-COMMITTED () -> i64 2)
+  ;; Transfer purposes, derivation states and fixed limits.
+  (def RESV-FRAME () -> i64 1)
+  ;; Speaker PCM transfer reservation.
+  (def RESV-AUDIO () -> i64 2)
+  ;; Prepared cross-domain derivation state.
+  (def DERIV-PREPARED () -> i64 0)
+  ;; Published derivation state.
+  (def DERIV-PUBLISHED () -> i64 1)
+  ;; Cancelled derivation state.
+  (def DERIV-CANCELLED () -> i64 2)
+  ;; Reservation expiry TTL (ms).
+  (def UI-RESV-TTL-MS () -> i64 1000)
+  ;; Outbound move slot ceiling per endpoint.
+  (def UI-OUTBOUND-MAX () -> i64 8)
+  ;; In-flight object-tile slots per APP domain.
+  (def UI-TILE-INFLIGHT () -> i64 8)
+  ;; Fixed object-tile slot hold duration (ms).
+  (def UI-TILE-SLOT-MS () -> i64 3000)
+  ;; Fixed encoded tile charge per slot (8 MiB).
+  (def UI-TILE-MAX-BYTES () -> i64 8388608)
+  ;; Resident decoded tile bitmap ceiling per APP domain (32 MiB).
+  (def UI-TILE-RESIDENT () -> i64 33554432)
+  ;; Speaker staging quota per domain (64 KiB).
+  (def UI-AUDIO-STAGING () -> i64 65536)
+  ;; Inline dirty-tile bitset word count.
+  (def UI-DIRTY-TILE-WORDS () -> i64 64)
+  ;; Inspector table identifiers.
+  (def INSPECT-DOMAINS () -> i64 1)
+  ;; Desktop summary table.
+  (def INSPECT-DESKTOP () -> i64 2)
+  ;; Consent history ring table.
+  (def INSPECT-CONSENTS () -> i64 3)
+  ;; Consent-minted AlienFS grants table.
+  (def INSPECT-GRANTS () -> i64 4)
+  ;; AlienNet egress audit table.
+  (def INSPECT-NET () -> i64 5)
+  ;; Uniform UiOutcome envelope.
+  (struct UiOutcome (kind i64) (status str) (code str) (payload any))
+  ;; Committed custody acceptance / scrub result (always carries scrubbed state on failure; Opus M4/Neon #7).
+  (struct UiCustodyOut (state UiKernelState) (ok bool) (code str) (detail str))
+  ;; TCB display-copy pool slot with monotonic seqlock and owner tags.
+  (struct DisplayCopySlot (slot-id i64) (slot-gen i64) (owner-surface i64) (owner-surf-epoch i64) (published bool) (payload str))
+  ;; Fixed inline frame descriptor published with the current display copy.
+  (struct PublishedFrameDescriptor (frame-seq i64) (configure-seq i64) (format i64) (w i64) (h i64) (stride i64) (content-id i64) (dirty-tiles (vec i64)) (base-content-id i64))
+  ;; Kernel per-surface publication record.
+  (struct SurfacePublication (surface-id i64) (surf-epoch i64) (display-epoch i64) (generation i64) (slots (vec i64)) (current-slot i64) (current-slot-gen i64) (descriptor PublishedFrameDescriptor) (writer-token i64) (return-move-id i64) (credit-state i64) (pub-version i64) (configure-seq i64) (last-frame-seq i64))
+  ;; Kernel authoritative focus & accepted-evidence record.
+  (struct KernelFocusRecord (display-epoch i64) (focus-epoch i64) (dom i64) (gen i64) (surface i64) (surf-epoch i64) (route-ver i64) (accepted-evidence-gen i64) (secure-mode i64))
+  ;; One-use purpose-tagged buffer transfer reservation (keyed by "dom:gen:handle").
+  (struct UiReservation (handle i64) (move-id i64) (dom i64) (gen i64) (purpose i64) (cap-handle i64) (target-id i64) (target-ep i64) (seq i64) (len i64) (display-epoch i64) (created-ms i64) (custody-taken bool) (custody-bytes str) (consumed bool) (scrubbed bool))
+  ;; Outbound transfer move record (<= 8 per endpoint).
+  (struct UiOutboundMove (move-id i64) (dom i64) (gen i64) (surface-id i64) (kind i64) (len i64) (acked bool) (scrubbed bool))
+  ;; Prepared cross-domain sub-surface derivation bound to fence_gen and stable versions.
+  (struct UiPreparedDerive (prep-id i64) (state i64) (sender-dom i64) (sender-gen i64) (recv-dom i64) (recv-gen i64) (parent-handle i64) (surface-id i64) (display-epoch i64) (fence-gen i64) (snd-hwm i64) (snd-fhwm i64) (snd-sinks i64) (rect (vec i64)) (rights i64) (in-mask i64) (lease-exp i64) (ver-parent i64) (ver-surface i64) (ver-recv i64))
+  ;; In-flight object-tile job holding fixed UI-TILE-MAX-BYTES for UI-TILE-SLOT-MS.
+  (struct UiObjectTileJob (job-id i64) (dom i64) (surface-id i64) (space-slot i64) (obj-id i64) (x i64) (y i64) (w i64) (h i64) (admitted-ms i64) (release-ms i64) (cancelled bool))
+  ;; Consent-minted AlienFS grant tracked for Inspector visibility & revocation.
+  (struct UiInspectorGrant (ref-id i64) (owner-dom i64) (space-id i64) (obj-id i64) (slot-id i64) (lease-exp i64) (active bool))
+  ;; Kernel PresentationFacts updated by qualified host reports/latches (Opus H-B / Neon #2 / Codex #4).
+  (struct UiPresFacts (fseq i64) (ms i64) (inds (list i64)) (ev-ok bool))
+  ;; Composite kernel desktop state carried by os-ui-driver.
+  (struct UiKernelState
+    (boot-id i64) (display-epoch i64) (now-ms i64) (watchdog-ms i64) (wall-ms i64) (watchdog-wall-ms i64)
+    (page-visible bool) (pres-facts UiPresFacts)
+    (rows (map i64 prof/UiDomRow)) (domains (map i64 acc/DomainState)) (egress-epochs (map i64 i64))
+    (caps caps/UiCapTable) (display disp/UiDisplay) (ring disp/UiSceneRing) (wm wm/UiWm) (shell sh/UiShell)
+    (ledger con/UiConsentLedger) (media med/UiMediaBroker) (focus KernelFocusRecord)
+    (queues (map str inp/UiQueue)) (gestures inp/UiGestures)
+    (pub-slots (map i64 DisplayCopySlot)) (pubs (map i64 SurfacePublication)) (pub-ver-seq (map i64 i64))
+    (reservations (map str UiReservation)) (next-ep-resv (map str i64))
+    (outbound (map i64 UiOutboundMove)) (preps (map i64 UiPreparedDerive))
+    (tile-jobs (map i64 UiObjectTileJob)) (tile-resident (map i64 i64))
+    (inspector-grants (map i64 UiInspectorGrant)) (next-id i64)
+    (dom-names (map str i64)) (op-gens (map i64 i64)) (ref-state any) (effects (list (map str any)))
+    (pending-draw-id i64) (pending-draw-written bool) (pending-draw-settled bool)
+    (recompose-needed bool) (is-hw bool) (takeover-qual bool) (fs-catalog (map str any)))
+  ;; Endpoint key "dom:gen".
+  (def- ep-key ((dom i64) (gen i64)) -> str (cat (str dom) ":" (str gen)))
+  ;; Reservation key "dom:gen:handle" (dense per-endpoint handles, zero peer-activity leakage; Codex #20).
+  (def- resv-key ((dom i64) (gen i64) (h i64)) -> str (cat (str dom) ":" (str gen) ":" (str h)))
+  ;; Input queue key "dom:gen:surface_id" (prevents respawned generation reading old instance's keys; Opus M7).
+  (def- q-key ((dom i64) (gen i64) (sid i64)) -> str (cat (str dom) ":" (str gen) ":" (str sid)))
+  ;; Compact helper updating UiKernelState core maps/substates.
+  (def- st-upd ((st UiKernelState) (doms (map i64 acc/DomainState)) (ct caps/UiCapTable) (d disp/UiDisplay) (lg con/UiConsentLedger) (mb med/UiMediaBroker) (foc KernelFocusRecord) (qs (map str inp/UiQueue)) (gs inp/UiGestures) (nid i64)) -> UiKernelState
+    (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) doms (uikernelstate-egress-epochs st) ct d (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) lg mb foc qs gs (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-inspector-grants st) nid (uikernelstate-dom-names st) (uikernelstate-op-gens st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st) (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) (uikernelstate-fs-catalog st)))
+  ;; Compact helper updating publication, transfer, derivation and tile tables of UiKernelState.
+  (def- st-upd-io ((st UiKernelState) (ps (map i64 DisplayCopySlot)) (pubs (map i64 SurfacePublication)) (pvs (map i64 i64)) (resvs (map str UiReservation)) (nepr (map str i64)) (ob (map i64 UiOutboundMove)) (preps (map i64 UiPreparedDerive)) (tjobs (map i64 UiObjectTileJob)) (tres (map i64 i64)) (nid i64)) -> UiKernelState
+    (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) (uikernelstate-domains st) (uikernelstate-egress-epochs st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) ps pubs pvs resvs nepr ob preps tjobs tres (uikernelstate-inspector-grants st) nid (uikernelstate-dom-names st) (uikernelstate-op-gens st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st) (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) (uikernelstate-fs-catalog st)))
+  ;; Compact helper updating time/watchdog/visibility/pres/draw/ref/effects/grants metadata.
+  (def- st-upd-meta ((st UiKernelState) (now i64) (wd i64) (wall i64) (wdw i64) (vis bool) (pf UiPresFacts) (eg (map i64 i64)) (ig (map i64 UiInspectorGrant)) (nid i64) (rst any) (effs (list (map str any))) (pdid i64) (pdw bool) (pds bool) (rec bool)) -> UiKernelState
+    (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) now wd wall wdw vis pf (uikernelstate-rows st) (uikernelstate-domains st) eg (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) ig nid (uikernelstate-dom-names st) (uikernelstate-op-gens st) rst effs pdid pdw pds rec (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) (uikernelstate-fs-catalog st)))
+  ;; Helper replacing kernel-authoritative fs-catalog map.
+  (def- st-set-fs ((st UiKernelState) (fm (map str any))) -> UiKernelState
+    (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) (uikernelstate-domains st) (uikernelstate-egress-epochs st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-dom-names st) (uikernelstate-op-gens st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st) (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) fm))
+  ;; One-line helper replacing effects list on UiKernelState.
+  (def- st-set-effects ((st UiKernelState) (effs (list (map str any)))) -> UiKernelState
+    (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-ref-state st) effs (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st)))
+  ;; One-line helper replacing draw tracking flags on UiKernelState.
+  (def- st-set-draw ((st UiKernelState) (pdid i64) (pdw bool) (pds bool) (rec bool)) -> UiKernelState
+    (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-ref-state st) (uikernelstate-effects st) pdid pdw pds rec))
+  ;; One-line helper replacing media broker in UiKernelState.
+  (def- st-set-media ((st UiKernelState) (mb med/UiMediaBroker)) -> UiKernelState
+    (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ledger st) mb (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)))
+  ;; One-line helper replacing consent ledger in UiKernelState.
+  (def- st-set-ledger ((st UiKernelState) (lg con/UiConsentLedger)) -> UiKernelState
+    (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st) lg (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)))
+  ;; Compact helper updating UiPreparedDerive state only.
+  (def- prep-with-state ((p UiPreparedDerive) (st i64)) -> UiPreparedDerive
+    (make-uipreparedderive (uipreparedderive-prep-id p) st (uipreparedderive-sender-dom p) (uipreparedderive-sender-gen p) (uipreparedderive-recv-dom p) (uipreparedderive-recv-gen p) (uipreparedderive-parent-handle p) (uipreparedderive-surface-id p) (uipreparedderive-display-epoch p) (uipreparedderive-fence-gen p) (uipreparedderive-snd-hwm p) (uipreparedderive-snd-fhwm p) (uipreparedderive-snd-sinks p) (uipreparedderive-rect p) (uipreparedderive-rights p) (uipreparedderive-in-mask p) (uipreparedderive-lease-exp p) (uipreparedderive-ver-parent p) (uipreparedderive-ver-surface p) (uipreparedderive-ver-recv p)))
+  ;; Compact helper updating UiReservation custody/consumed/scrubbed flags only.
+  (def- resv-with-flags ((r UiReservation) (cust bool) (bytes str) (cons bool) (scrub bool)) -> UiReservation
+    (make-uireservation (uireservation-handle r) (uireservation-move-id r) (uireservation-dom r) (uireservation-gen r) (uireservation-purpose r) (uireservation-cap-handle r) (uireservation-target-id r) (uireservation-target-ep r) (uireservation-seq r) (uireservation-len r) (uireservation-display-epoch r) (uireservation-created-ms r) cust bytes cons scrub))
+  ;; One-line helper replacing reservations map in UiKernelState.
+  (def- st-set-resvs ((st UiKernelState) (rm (map str UiReservation))) -> UiKernelState
+    (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) rm (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-next-id st)))
+  ;; One-line helper replacing prepared derivations map and next-id in UiKernelState.
+  (def- st-set-preps ((st UiKernelState) (pm (map i64 UiPreparedDerive)) (nid i64)) -> UiKernelState
+    (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) pm (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) nid))
+  ;; One-line helper replacing outbound moves map in UiKernelState.
+  (def- st-set-outbound ((st UiKernelState) (ob (map i64 UiOutboundMove))) -> UiKernelState
+    (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) ob (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-next-id st)))
+  ;; One-line helper replacing display state in UiKernelState.
+  (def- st-set-display ((st UiKernelState) (d disp/UiDisplay)) -> UiKernelState
+    (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) d (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)))
+
+  ;; 1. Closed Routing Inventory, Permanent Confinement & Gates (Sections 3.2, 3.3)
+  ;; Complete closed allowlist of app-facing operations (Section 3.2, WO12).
+  (def os-ui-svc-routing-inventory () -> (list str)
+    '("ui_surface_create" "ui_buf_reserve" "ui_commit" "ui_surface_geometry"
+      "ui_surface_reserve_rects" "ui_surface_derive" "ui_surface_destroy" "ui_surface_revoke"
+      "ui_configure_ack" "ui_object_tile" "ui_input_recv" "ui_focus_request"
+      "ui_consent_request" "ui_consent_poll" "ui_result_read" "ui_tile_export"
+      "ui_consent_complete" "ui_media_place" "ui_media_recv" "ui_media_close"
+      "ui_audio_play" "ui_inspect" "ui_inspect_revoke" "ui_sys_confirm_request"
+      "ui_decode_reply" "fs_read" "fs_stat" "fs_write" "fs_list" "fs_create" "fs_delete"
+      "net_request" "net_open" "net_flow_export" "net_poll" "net_recv" "net_send" "net_close"
+      "clock_now" "sched_yield"))
+  ;; Host-only ingress operations bound strictly to the dedicated host endpoint (Appendix C).
+  (def- host-ingress-ops () -> (list str)
+    '("ui_host_input" "ui_host_input_watermark" "ui_host_present" "ui_host_sync_draw"
+      "ui_host_vblank" "ui_host_visibility" "ui_host_sensor" "ui_host_speaker"
+      "ui_host_sak" "ui_host_device"))
+  ;; Operations permanently forbidden for every desktop-bound principal in v1 (Section 3.2).
+  (def- v1-forbidden-ops () -> (list str)
+    '("checkpoint" "restore" "fork" "clock_ns" "yield" "mem_alloc_pages"
+      "net_derive" "net_revoke" "net_drop"))
+  ;; Background delegated AlienFS/AlienNet ops unaffected by desktop lock fence (Section 7.7; Codex #8).
+  (def- bg-delegated-op-p ((op str)) -> bool
+    (not (null (member op '("fs_read" "fs_stat" "fs_write" "fs_list" "fs_create" "fs_delete"
+                            "net_request" "net_open" "net_flow_export" "net_poll" "net_recv" "net_send" "net_close")))))
+  ;; Verify permanent confinement of dom=11 (Inspector) and dom=17 (ui-decode: reply channel to dom=14 ONLY).
+  (def os-ui-svc-permanent-confinement-ok-p ((dom-id i64) (op str)) -> bool
+    (cond
+      ((fx= dom-id 17) (equal op "ui_decode_reply"))
+      ((fx= dom-id 11)
+       (not (null (member op '("ui_buf_reserve" "ui_commit" "ui_configure_ack" "ui_input_recv"
+                               "ui_focus_request" "ui_result_read" "ui_inspect"
+                               "ui_inspect_revoke" "clock_now" "sched_yield")))))
+      (t (not (equal op "ui_decode_reply")))))
+  ;; True when op is admitted for non-TCB domain dom-id under Section 3.2 allowlist & permanent confinement.
+  (def os-ui-svc-op-allowed-p ((dom-id i64) (op str)) -> bool
+    (cond
+      ((not (null (member op (v1-forbidden-ops)))) nil)
+      ((not (null (member op (host-ingress-ops)))) nil)
+      ((not (os-ui-svc-permanent-confinement-ok-p dom-id op)) nil)
+      ((and (or (fx= dom-id 3) (fx= dom-id 6) (fx>= dom-id 64))
+            (not (null (member op '("ipc_send_move" "ipc_reserve_move" "ipc_commit_detach"
+                                    "dma_alloc_pinned" "vfs_write" "cap_derive" "cap_revoke")))))
+       nil)
+      (t (not (null (member op (os-ui-svc-routing-inventory)))))))
+  ;; Interim provenance rule (Section 3.3) for delegated reference ops.
+  (def os-ui-svc-interim-delegated-ok-p ((dom-st acc/DomainState) (op str)) -> bool
+    (let ((did (acc/domainstate-dom-id dom-st)))
+      (cond
+        ((or (fx= did 3) (fx= did 6) (fx= did 11) (fx= did 17) (fx>= did 64)) nil)
+        ((not (null (member op '("ipc_send_move" "ipc_reserve_move" "ipc_commit_detach"
+                                 "dma_alloc_pinned" "fs_write" "vfs_write" "cap_derive" "cap_revoke"))))
+         (and (fx= (acc/domainstate-hwm-cls dom-st) 0)
+              (fx= (acc/domainstate-foreign-hwm dom-st) 0)
+              (fx= (acc/domainstate-sinks-ceil dom-st) 63)))
+        (t t))))
+  ;; Evaluate the UI egress gate (req-sink=2) or IPC-class gate (req-sink=4) using extracted AlienFS
+  (def os-ui-svc-egress-gate-p ((cap caps/UiCapRecord) (anc-alive bool) (tgt-alive bool) (live-boot i64) (live-tgt-ep i64) (live-slot-ep i64)
+                                (dom-st acc/DomainState) (req-sink i64) (now-ms i64)) -> bool
+    (and tgt-alive
+         (acc/os-acc-egress-allowed-core
+           (if (caps/uicaprecord-active cap) 1 0) (if anc-alive 1 0)
+           (caps/uicaprecord-boot-id cap) live-boot
+           (caps/uicaprecord-owner-dom cap) (acc/domainstate-dom-id dom-st)
+           (caps/uicaprecord-owner-gen cap) (acc/domainstate-gen dom-st)
+           (caps/uicaprecord-target-epoch cap) live-tgt-ep
+           (caps/uicaprecord-slot-epoch cap) live-slot-ep
+           (caps/uicaprecord-sink-mask cap)
+           (acc/domainstate-hwm-cls dom-st) (acc/domainstate-foreign-hwm dom-st)
+           (acc/domainstate-sinks-ceil dom-st) req-sink now-ms (caps/uicaprecord-lease-exp cap))))
+  ;; Build real live UiCapTarget for cap kind from live display / media / fixed target state (Opus M1).
+  (def- live-cap-target ((st UiKernelState) (cap caps/UiCapRecord)) -> caps/UiCapTarget
+    (let ((ck (caps/uicaprecord-cap-kind cap)) (tid (caps/uicaprecord-target-id cap)))
+      (cond
+        ((fx= ck (ui/CAP-DESKTOP-ROOT)) (caps/make-uicaptarget (caps/TARGET-DESKTOP) t 1 -1))
+        ((fx= ck (ui/CAP-SPEAKER)) (caps/make-uicaptarget (caps/TARGET-SPEAKER) t 1 -1))
+        ((or (fx= ck (ui/CAP-SURFACE)) (fx= ck (ui/CAP-INPUT)))
+         (let ((rs (disp/os-display-surface (uikernelstate-display st) tid)))
+           (if (res/err-p rs)
+             (caps/make-uicaptarget tid nil 0 -1)
+             (let ((s (res/ok-val rs)))
+               (caps/make-uicaptarget tid t (disp/surface-surf-epoch s) (disp/surface-kind s))))))
+        ((or (fx= ck (ui/CAP-CAMERA)) (fx= ck (ui/CAP-MIC)))
+         (let ((sm (med/uimediabroker-sessions (uikernelstate-media st))))
+           (if (not (has sm tid))
+             (caps/make-uicaptarget tid nil 0 -1)
+             (let ((s (get sm tid)))
+               (caps/make-uicaptarget tid (not (fx= (med/mediasession-state s) (med/MEDIA-CLOSED)))
+                                      (med/mediasession-sess-epoch s) -1)))))
+        (t (caps/make-uicaptarget tid nil 0 -1)))))
+  ;; Full cap validation via caps/os-ui-caps-check (live ancestry, live target, live slot epoch; Opus M1).
+  (def- check-live-cap ((st UiKernelState) (dom i64) (gen i64) (handle i64) (want-kind i64) (want-rights i64)) -> (res/Result caps/UiCapRecord str)
+    (let ((rr (caps/os-ui-caps-resolve (uikernelstate-caps st) dom gen handle)))
+      (if (res/err-p rr) rr
+        (let* ((cap (res/ok-val rr))
+               (sa (con/uiconsentledger-scanout (uikernelstate-ledger st)))
+               (lv (caps/make-uicaplive (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (if (con/os-consent-quarantined-p sa) 1 0)))
+               (tgt (live-cap-target st cap)))
+          (caps/os-ui-caps-check (uikernelstate-caps st) lv dom gen handle want-kind want-rights tgt)))))
+  ;; Check live UI/IPC egress gate using real live ancestry, live target epoch and live slot epoch (Opus M1).
+  (def- check-live-egress ((st UiKernelState) (cap caps/UiCapRecord) (dom-st acc/DomainState) (req-sink i64)) -> bool
+    (let* ((ct (uikernelstate-caps st))
+           (anc-ok (caps/os-ui-caps-anc-alive-p ct cap))
+           (tgt (live-cap-target st cap))
+           (sid (caps/uicaprecord-slot-id cap))
+           (live-sep (if (has (caps/uicaptable-live-epochs ct) sid) (get (caps/uicaptable-live-epochs ct) sid) 0)))
+      (os-ui-svc-egress-gate-p cap anc-ok (caps/uicaptarget-alive tgt) (uikernelstate-boot-id st)
+                               (caps/uicaptarget-epoch tgt) live-sep dom-st req-sink (uikernelstate-now-ms st))))
+  ;; Resolve caller Principal against boot_id, domain table and live generation (for ALL principals incl. kernel/init/host; Codex #7).
+  (def os-ui-svc-resolve-principal-dom ((st UiKernelState) (p y/Principal)) -> (res/Result i64 str)
+    (let ((dname (y/principal-dom p)))
+      (cond
+        ((not (fx= (y/principal-boot-id p) (uikernelstate-boot-id st))) (res/Err "ERR_PRINCIPAL: boot_id mismatch"))
+        ((not (has (uikernelstate-dom-names st) dname)) (res/Err "ERR_PRINCIPAL: unknown principal domain"))
+        (t
+         (let ((did (get (uikernelstate-dom-names st) dname)))
+           (cond
+             ((has (uikernelstate-op-gens st) did)
+              (if (fx= (y/principal-gen p) (get (uikernelstate-op-gens st) did))
+                (res/Ok did) (res/Err "ERR_PRINCIPAL: stale operator or host generation")))
+             ((not (has (uikernelstate-domains st) did)) (res/Err "ERR_PRINCIPAL: domain not live"))
+             (t
+              (let ((ds (get (uikernelstate-domains st) did)))
+                (if (fx= (y/principal-gen p) (acc/domainstate-gen ds))
+                  (res/Ok did) (res/Err "ERR_PRINCIPAL: stale domain generation"))))))))))
+
+  ;; 2. Boot Construction, State Setters & SurfacePublication Seqlocks
+  ;; Build row and domain maps from AOSD1 rows at boot.
+  (def- index-rows ((rs (list prof/UiDomRow)) (rm (map i64 prof/UiDomRow)) (dm (map i64 acc/DomainState)) (em (map i64 i64)) (nm (map str i64))) -> (vec any)
+    (if (null rs) (vec rm dm em nm)
+      (let* ((r (car rs)) (did (prof/uidomrow-dom-id r)) (aid (prof/uidomrow-app-id r))
+             (ds (acc/make-domainstate did aid 1 (not (fx= (prof/uidomrow-untrusted r) 0)) 0 0 63 0)))
+        (index-rows (cdr rs) (put rm did r) (put dm did ds) (put em did 1) (put nm aid did)))))
+  ;; Construct a fresh composite desktop kernel state from validated AOSD1 params and rows.
+  (def os-ui-svc-new ((boot-id i64) (params prof/UiProfParams) (rows (list prof/UiDomRow)) (is-hw bool) (takeover-qual bool) (cam-boot-off bool) (mic-boot-off bool)
+                      (now-ms i64)) -> (res/Result UiKernelState str)
+    (let* ((rlg (con/os-consent-ledger-new boot-id 1))
+           (rmb (med/os-media-broker-new boot-id 1 (if is-hw (med/LED-SOFTWARE) (med/LED-NONE))
+                                         cam-boot-off mic-boot-off 1 1 is-hw 1 is-hw))
+           (rsh (sh/os-shell-from-rows rows nil)))
+      (cond
+        ((res/err-p rlg) (res/Err (res/err-err rlg)))
+        ((res/err-p rmb) (res/Err (res/err-err rmb)))
+        ((res/err-p rsh) (res/Err (res/err-err rsh)))
+        (t
+         (let* ((idx (index-rows rows (map) (map) (map) (map)))
+                (nm (put (put (put (vec-ref idx 3) "kernel" 1) "init" 2) "host" 999))
+                (opg (put (put (put (map) 1 1) 2 1) 999 1))
+                (foc (make-kernelfocusrecord 1 1 14 1 0 0 1 1 1)))
+           (res/Ok (make-uikernelstate
+                     boot-id 1 now-ms now-ms now-ms now-ms t (make-uipresfacts 0 now-ms nil nil)
+                     (vec-ref idx 0) (vec-ref idx 1) (vec-ref idx 2)
+                     (caps/os-ui-caps-empty) (disp/os-display-new params) (disp/os-display-ring-new 32)
+                     (wm/os-wm-new (sh/UI-DOCK-H)) (res/ok-val rsh) (res/ok-val rlg) (res/ok-val rmb)
+                     foc (map) (inp/os-input-gestures-new) (map) (map) (map) (map) (map) (map) (map)
+                     (map) (map) (map) 1 nm opg nil nil 0 nil t nil is-hw takeover-qual (map))))))))
+  ;; Register a kernel-authoritative AlienFS SpaceCap slot for endpoint (dom, gen) (never caller-supplied).
+  (def os-ui-svc-register-fs-slot ((st UiKernelState) (dom i64) (gen i64) (slot-id i64) (space-id i64) (slot-ep i64) (durable bool) (op-mask i64) (sink-mask i64)) -> UiKernelState
+    (st-set-fs st (put (uikernelstate-fs-catalog st) (cat "slot:" (str dom) ":" (str gen) ":" (str slot-id)) (map "space_id" space-id "slot_epoch" slot-ep "durable" durable "op_mask" op-mask "sink_mask" sink-mask "oneshot" nil "burned" nil "revoked" nil "lease_exp" 0 "obj_id" 0))))
+  ;; Register a kernel-authoritative AlienFS object descriptor for (space-id, obj-id) (never caller-supplied).
+  (def os-ui-svc-register-fs-obj ((st UiKernelState) (space-id i64) (obj-id i64) (cid str) (policy-ep i64) (type-bit i64) (conf-cls i64) (allowed-sinks i64) (origin-foreign i64) (owner-dom i64) (label str) (meta-rev i64) (decode-ok bool)) -> UiKernelState
+    (st-set-fs st (put (uikernelstate-fs-catalog st) (cat "obj:" (str space-id) ":" (str obj-id)) (map "cid" cid "policy_epoch" policy-ep "type_bit" type-bit "conf_cls" conf-cls "allowed_sinks" allowed-sinks "origin_foreign" origin-foreign "owner_dom" owner-dom "label" label "meta_rev" meta-rev "decode_ok" decode-ok))))
+  ;; Register a kernel-authoritative ONESHOT consent-minted ObjectCap slot for FLOW-only export.
+  (def os-ui-svc-register-oneshot-slot ((st UiKernelState) (dom i64) (gen i64) (slot-id i64) (space-id i64) (obj-id i64) (sink-mask i64)) -> UiKernelState
+    (st-set-fs st (put (uikernelstate-fs-catalog st) (cat "slot:" (str dom) ":" (str gen) ":" (str slot-id)) (map "space_id" space-id "slot_epoch" 1 "durable" nil "op_mask" (acc/OP-READ) "sink_mask" sink-mask "oneshot" t "burned" nil "revoked" nil "lease_exp" 0 "obj_id" obj-id))))
+  ;; Revoke a registered AlienFS slot for endpoint (dom, gen) (Opus M4).
+  (def os-ui-svc-revoke-fs-slot ((st UiKernelState) (dom i64) (gen i64) (slot-id i64)) -> UiKernelState
+    (let ((k (cat "slot:" (str dom) ":" (str gen) ":" (str slot-id))))
+      (if (not (has (uikernelstate-fs-catalog st) k)) st
+        (st-set-fs st (put (uikernelstate-fs-catalog st) k (put (get (uikernelstate-fs-catalog st) k) "revoked" t))))))
+  ;; Record whether kernel egress non-expansion / P5 certificate holds for endpoint (dom, gen) (fails closed!).
+  (def os-ui-svc-set-non-expand ((st UiKernelState) (dom i64) (gen i64) (ok bool)) -> UiKernelState
+    (st-set-fs st (put (uikernelstate-fs-catalog st) (cat "nonexp:" (str dom) ":" (str gen)) ok)))
+  ;; Attach a reference microkernel state for delegated os_ref_life calls.
+  (def os-ui-svc-with-ref-state ((st UiKernelState) (rst any)) -> UiKernelState
+    (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) rst (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st)))
+  ;; Advance monotonic clock and wall clock without touching watchdog references (Opus H-A / Neon #3).
+  (def os-ui-svc-set-time ((st UiKernelState) (now-ms i64) (wall-ms i64)) -> UiKernelState
+    (st-upd-meta st now-ms (uikernelstate-watchdog-ms st) wall-ms (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st)))
+  ;; Update authoritative PresentationFacts from a verified presentation latch/report (Opus H-B / Neon #2).
+  (def os-ui-svc-record-presentation ((st UiKernelState) (fseq i64) (pres-ms i64) (inds (list i64)) (ev-ok bool)) -> UiKernelState
+    (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (make-uipresfacts fseq pres-ms inds ev-ok) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st)))
+  ;; Cancel PREPARED derivations for a domain whose live generation changed.
+  (def- cancel-preps-by-sender ((ks (list i64)) (pm (map i64 UiPreparedDerive)) (dom i64) (old-gen i64)) -> (map i64 UiPreparedDerive)
+    (if (null ks) pm
+      (let* ((k (car ks)) (p (get pm k)))
+        (cancel-preps-by-sender (cdr ks)
+          (if (and (fx= (uipreparedderive-state p) (DERIV-PREPARED))
+                   (fx= (uipreparedderive-sender-dom p) dom)
+                   (fx= (uipreparedderive-sender-gen p) old-gen))
+            (put pm k (prep-with-state p (DERIV-CANCELLED))) pm) dom old-gen))))
+  ;; Update a domain's live DomainState and egress_epoch (cancels prepared derivations if sender gen changed; Codex #8).
+  (def os-ui-svc-set-domain ((st UiKernelState) (ds acc/DomainState) (egress-ep i64)) -> UiKernelState
+    (let* ((did (acc/domainstate-dom-id ds))
+           (had-old (has (uikernelstate-domains st) did))
+           (old-gen (if had-old (acc/domainstate-gen (get (uikernelstate-domains st) did)) 0))
+           (st-p (if (and had-old (not (fx= old-gen (acc/domainstate-gen ds))))
+                   (st-set-preps st (cancel-preps-by-sender (map-keys (uikernelstate-preps st)) (uikernelstate-preps st) did old-gen) (uikernelstate-next-id st))
+                   st))
+           (st0 (st-upd st-p (put (uikernelstate-domains st-p) did ds) (uikernelstate-caps st-p) (uikernelstate-display st-p) (uikernelstate-ledger st-p) (uikernelstate-media st-p) (uikernelstate-focus st-p) (uikernelstate-queues st-p) (uikernelstate-gestures st-p) (uikernelstate-next-id st-p))))
+      (st-upd-meta st0 (uikernelstate-now-ms st0) (uikernelstate-watchdog-ms st0) (uikernelstate-wall-ms st0) (uikernelstate-watchdog-wall-ms st0) (uikernelstate-page-visible st0) (uikernelstate-pres-facts st0) (put (uikernelstate-egress-epochs st0) did egress-ep) (uikernelstate-inspector-grants st0) (uikernelstate-next-id st0) (uikernelstate-ref-state st0) (uikernelstate-effects st0) (uikernelstate-pending-draw-id st0) (uikernelstate-pending-draw-written st0) (uikernelstate-pending-draw-settled st0) (uikernelstate-recompose-needed st0))))
+  ;; Register a consent-minted AlienFS grant for Inspector visibility & revocation.
+  (def os-ui-svc-register-grant ((st UiKernelState) (owner-dom i64) (space-id i64) (obj-id i64) (slot-id i64) (lease-exp i64)) -> UiKernelState
+    (let* ((rid (uikernelstate-next-id st)) (g (make-uiinspectorgrant rid owner-dom space-id obj-id slot-id lease-exp t)))
+      (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (put (uikernelstate-inspector-grants st) rid g) (fx+ rid 1) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st))))
+  ;; Combined kernel unlock commit: transitions NEVER-UNLOCKED/LOCKED -> UNLOCKING-DISPLAY WITHOUT
+  (def os-ui-svc-unlock-commit ((st UiKernelState) (verified-ok bool) (bound-fence-gen i64)
+                                (bound-lock-ev-gen i64) (handoff-token i64)) -> (res/Result UiKernelState str)
+    (let* ((lg (uikernelstate-ledger st))
+           (sa (con/uiconsentledger-scanout lg)))
+      (cond
+        ((not verified-ok) (res/Err "ERR_RIGHTS: keystore verdict not verified"))
+        ((or (not (fx= bound-fence-gen (con/scanoutauthority-fence-gen sa)))
+             (not (fx= bound-lock-ev-gen (con/scanoutauthority-lock-evidence-gen sa))))
+         (res/Err "ERR_STALE: lock fence or lock evidence superseded before unlock commit"))
+        (t
+         (let ((ru (con/os-consent-commit-unlock-handoff sa handoff-token)))
+           (if (res/err-p ru) (res/Err (res/err-err ru)) (res/Ok (st-with-sa st (res/ok-val ru)))))))))
+  ;; Complete UNLOCKING-DISPLAY -> UNLOCKED at neutral frame latch and flush deferred consent outcomes (Neon #4).
+  (def os-ui-svc-latch-neutral ((st UiKernelState) (handoff-token i64) (scanout-gen i64)) -> (res/Result UiKernelState str)
+    (let* ((lg (uikernelstate-ledger st))
+           (rn (con/os-consent-latch-neutral-frame (con/uiconsentledger-scanout lg) handoff-token scanout-gen)))
+      (if (res/err-p rn) (res/Err (res/err-err rn))
+        (res/Ok (st-set-ledger st (con/os-consent-on-unlock-flush lg (res/ok-val rn) (uikernelstate-now-ms st)))))))
+  ;; Allocate DisplayCopySlot pair and SurfacePublication with NEVER-RESETTING pub-version (Codex #11).
+  (def os-ui-svc-pub-init ((st UiKernelState) (surface-id i64) (surf-epoch i64) (cfg-seq i64)) -> UiKernelState
+    (let* ((s0id (uikernelstate-next-id st))
+           (s1id (fx+ s0id 1))
+           (prev-pv (if (has (uikernelstate-pub-ver-seq st) surface-id)
+                      (get (uikernelstate-pub-ver-seq st) surface-id) 0))
+           (pv (fx+ prev-pv 2))
+           (sl0 (make-displaycopyslot s0id 2 surface-id surf-epoch nil ""))
+           (sl1 (make-displaycopyslot s1id 2 surface-id surf-epoch nil ""))
+           (desc (make-publishedframedescriptor 0 cfg-seq 0 0 0 0 0 (vec) 0))
+           (pub (make-surfacepublication surface-id surf-epoch (uikernelstate-display-epoch st) pv
+                                         (vec s0id s1id) 0 0 desc 0 0 0 pv cfg-seq 0))
+           (ps (put (put (uikernelstate-pub-slots st) s0id sl0) s1id sl1)))
+      (st-upd-io st ps (put (uikernelstate-pubs st) surface-id pub) (put (uikernelstate-pub-ver-seq st) surface-id pv)
+                 (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st)
+                 (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (fx+ s1id 1))))
+  ;; Atomic per-surface publication swap under PermitLock fence (Codex #11):
+  (def os-ui-svc-pub-commit ((st UiKernelState) (surface-id i64) (expected-surf-ep i64) (expected-pub-ver i64) (frame-seq i64) (cfg-seq i64) (fmt i64)
+                             (w i64) (h i64) (stride i64) (payload str) (dirty-tiles (vec i64))
+                             (owner-dom i64) (owner-gen i64) (return-move-id i64)) -> (res/Result UiKernelState str)
+    (let ((sa (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+      (cond
+        ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
+         (res/Err "ERR_STATE: surface publication blocked by fence"))
+        ((not (has (uikernelstate-pubs st) surface-id)) (res/Err "ERR_PERM: unknown surface publication"))
+        ((and (fx= fmt 2) (or (fx< w 1) (fx< h 1) (not (fx= stride (fx* w 4))) (not (fx= (len payload) (fx* stride h)))))
+         (res/Err "ERR_SIZE: pixel payload length or stride does not match geometry"))
+        (t
+         (let ((pub (get (uikernelstate-pubs st) surface-id)))
+           (cond
+             ((or (not (fx= expected-surf-ep (surfacepublication-surf-epoch pub)))
+                  (not (fx= (fxand (surfacepublication-pub-version pub) 1) 0))
+                  (not (fx= expected-pub-ver (surfacepublication-pub-version pub)))
+                  (not (fx= (surfacepublication-display-epoch pub) (uikernelstate-display-epoch st))))
+              (res/Err "ERR_STALE: surface epoch or publication version mismatch"))
+             ((fx<= frame-seq (surfacepublication-last-frame-seq pub)) (res/Err "ERR_ARG: non-monotonic frame_seq"))
+             ((and (fx> return-move-id 0)
+                   (fx>= (count-outbound-loop (map-keys (uikernelstate-outbound st)) (uikernelstate-outbound st) owner-dom owner-gen 0)
+                         (UI-OUTBOUND-MAX))) (res/Err "ERR_LIMIT: outbound return move limit reached (BUFFER-SCRUBBED)"))
+             (t
+              (let* ((s0 (vec-ref (surfacepublication-slots pub) 0))
+                     (s1 (vec-ref (surfacepublication-slots pub) 1))
+                     (next-sl-id (if (fx= (surfacepublication-current-slot pub) s0) s1 s0))
+                     (old-sl (get (uikernelstate-pub-slots st) next-sl-id))
+                     (ng (fx+ (displaycopyslot-slot-gen old-sl) 2))
+                     (new-sl (make-displaycopyslot next-sl-id ng surface-id
+                                                   (surfacepublication-surf-epoch pub) t payload))
+                     (cid (uikernelstate-next-id st))
+                     (pv1 (fx+ (surfacepublication-pub-version pub) 2))
+                     (base-cid (publishedframedescriptor-content-id (surfacepublication-descriptor pub)))
+                     (desc (make-publishedframedescriptor frame-seq cfg-seq fmt w h stride cid dirty-tiles base-cid))
+                     (pub1 (make-surfacepublication
+                             surface-id (surfacepublication-surf-epoch pub) (uikernelstate-display-epoch st)
+                             pv1 (surfacepublication-slots pub) next-sl-id ng desc 0
+                             return-move-id (if (fx> return-move-id 0) 1 0) pv1 cfg-seq frame-seq))
+                     (ob1 (if (fx> return-move-id 0)
+                            (put (uikernelstate-outbound st) return-move-id
+                                 (make-uioutboundmove return-move-id owner-dom owner-gen surface-id 1 (len payload) nil nil))
+                            (uikernelstate-outbound st))))
+                (res/Ok (st-upd-io st (put (uikernelstate-pub-slots st) next-sl-id new-sl) (put (uikernelstate-pubs st) surface-id pub1)
+                                   (put (uikernelstate-pub-ver-seq st) surface-id pv1) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st)
+                                   ob1 (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (fx+ cid 1)))))))))))
+  ;; Reader-side seqlock validation (Section 3.3).
+  (def os-ui-svc-pub-read-check ((st UiKernelState) (surface-id i64) (expected-surf-ep i64)
+                                 (expected-cfg-seq i64) (captured-slot-id i64) (captured-slot-gen i64)) -> bool
+    (if (or (not (has (uikernelstate-pubs st) surface-id))
+            (not (has (uikernelstate-pub-slots st) captured-slot-id)))
+      nil
+      (let* ((pub (get (uikernelstate-pubs st) surface-id))
+             (sl (get (uikernelstate-pub-slots st) captured-slot-id)))
+        (and (fx= (surfacepublication-surf-epoch pub) expected-surf-ep)
+             (fx= (publishedframedescriptor-configure-seq (surfacepublication-descriptor pub)) expected-cfg-seq)
+             (fx= (surfacepublication-current-slot pub) captured-slot-id)
+             (fx= (surfacepublication-current-slot-gen pub) captured-slot-gen)
+             (fx= (fxand (displaycopyslot-slot-gen sl) 1) 0)
+             (fx= (displaycopyslot-slot-gen sl) captured-slot-gen)
+             (fx= (displaycopyslot-owner-surface sl) surface-id)
+             (fx= (displaycopyslot-owner-surf-epoch sl) expected-surf-ep)
+             (displaycopyslot-published sl)))))
+  ;; Destroy surface publication: advances non-resetting pub-ver-seq and scrubs both DisplayCopySlots.
+  (def os-ui-svc-pub-destroy ((st UiKernelState) (surface-id i64)) -> UiKernelState
+    (if (not (has (uikernelstate-pubs st) surface-id)) st
+      (let* ((pub (get (uikernelstate-pubs st) surface-id))
+             (s0 (vec-ref (surfacepublication-slots pub) 0))
+             (s1 (vec-ref (surfacepublication-slots pub) 1))
+             (sl0 (get (uikernelstate-pub-slots st) s0))
+             (sl1 (get (uikernelstate-pub-slots st) s1))
+             (ps (put (put (uikernelstate-pub-slots st) s0
+                           (make-displaycopyslot s0 (fx+ (displaycopyslot-slot-gen sl0) 2) 0 0 nil ""))
+                      s1 (make-displaycopyslot s1 (fx+ (displaycopyslot-slot-gen sl1) 2) 0 0 nil "")))
+             (pv1 (fx+ (surfacepublication-pub-version pub) 2)))
+        (st-upd-io st ps (del (uikernelstate-pubs st) surface-id) (put (uikernelstate-pub-ver-seq st) surface-id pv1)
+                   (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st)
+                   (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-next-id st)))))
+  ;; Count unacknowledged outbound moves for endpoint (dom, gen).
+  (def- count-outbound-loop ((ks (list i64)) (om (map i64 UiOutboundMove)) (dom i64) (gen i64) (acc i64)) -> i64
+    (if (null ks) acc
+      (let ((m (get om (car ks))))
+        (count-outbound-loop (cdr ks) om dom gen
+                             (if (and (fx= (uioutboundmove-dom m) dom) (fx= (uioutboundmove-gen m) gen)
+                                      (not (uioutboundmove-acked m)) (not (uioutboundmove-scrubbed m)))
+                               (fx+ acc 1) acc)))))
+
+  ;; 3. Fenced Derivation (Root 17), Transfer Primitive, Reap & Object Tiles
+  ;; Prepare an inaccessible cross-domain sub-surface derivation bound to custody-time provenance,
+  (def os-ui-svc-derive-prepare ((st UiKernelState) (sender-dom i64) (sender-gen i64) (recv-dom i64) (recv-gen i64) (parent-handle i64) (surface-id i64)
+                                 (rect (vec i64)) (rights i64) (in-mask i64) (lease-exp i64)
+                                 (tgt-supervised bool) (ver-parent i64) (ver-surface i64) (ver-recv i64))
+      -> (res/Result (pair UiKernelState i64) str)
+    (let ((sa (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+      (cond
+        ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
+         (res/Err "ERR_STATE: derivation blocked by fence"))
+        ((or (not (fx= (fxand ver-parent 1) 0)) (not (fx= (fxand ver-surface 1) 0))
+             (not (fx= (fxand ver-recv 1) 0)) (fx< (vec-len rect) 4)) (res/Err "ERR_STALE: updating version snapshot or invalid rect"))
+        ((or (not (has (uikernelstate-domains st) sender-dom)) (not (has (uikernelstate-domains st) recv-dom)))
+         (res/Err "ERR_PRINCIPAL: unknown sender or recipient"))
+        (t
+         (let* ((ds (get (uikernelstate-domains st) sender-dom))
+                (rds (get (uikernelstate-domains st) recv-dom))
+                (srow (if (has (uikernelstate-rows st) sender-dom) (get (uikernelstate-rows st) sender-dom) nil))
+                (rcap (check-live-cap st sender-dom sender-gen parent-handle (ui/CAP-SURFACE) (caps/RIGHT-DERIVE-SUB))))
+           (cond
+             ((res/err-p rcap) (res/Err (res/err-err rcap)))
+             ((or (null srow) (not (fx= (prof/uidomrow-sub-mode srow) 1)) (not tgt-supervised)
+                  (fx= recv-dom 17) (fx= recv-dom 11)) (res/Err "ERR_RIGHTS: caller lacks sub_mode=1 or recipient not supervised tab"))
+             ((not (fx= (acc/domainstate-gen rds) recv-gen)) (res/Err "ERR_STALE: recipient generation mismatch"))
+             ((or (not (check-live-egress st (res/ok-val rcap) ds (acc/SINK-UI-RENDER)))
+                  (not (check-live-egress st (res/ok-val rcap) ds (acc/SINK-IPC-LOCAL))))
+              (res/Err "ERR_RIGHTS: UI or IPC egress gate denied derivation"))
+             (t
+              (let* ((cap (res/ok-val rcap))
+                     (tgt (live-cap-target st cap))
+                     (c-untrust (if (acc/domainstate-untrusted rds) 1 0))
+                     (c-holder (if (acc/domainstate-untrusted rds) (ui/HOLDER-UNTRUSTED) (ui/HOLDER-APP)))
+                     (c-flags (if (acc/domainstate-untrusted rds) (caps/FLAG-UNTRUSTED) (caps/uicaprecord-flags cap)))
+                     (r17 (ui/os-ui-derive-sub-ok-core
+                            1 0 1 (caps/uicaprecord-boot-id cap) (uikernelstate-boot-id st)
+                            sender-dom sender-dom sender-gen sender-gen
+                            (caps/uicaprecord-target-epoch cap) (caps/uicaptarget-epoch tgt)
+                            (caps/uicaprecord-slot-epoch cap) (caps/uicaprecord-slot-epoch cap)
+                            (caps/uicaprecord-cap-kind cap) (caps/uicaptarget-kind tgt)
+                            (caps/uicaprecord-rights cap) 0 (caps/uicaprecord-depth cap)
+                            (caps/uicaprecord-flags cap) (caps/uicaprecord-lease-exp cap)
+                            rights in-mask (fx+ (caps/uicaprecord-depth cap) 1) c-flags lease-exp
+                            c-holder c-untrust 1 1
+                            (caps/os-ui-caps-dom-slots (uikernelstate-caps st) recv-dom recv-gen) (uikernelstate-now-ms st) 0)))
+                (if (not r17)
+                  (res/Err "ERR_RIGHTS: Root 17 denied sub-surface derivation")
+                  (let* ((pid (uikernelstate-next-id st))
+                         (real-sid (caps/uicaprecord-target-id cap))
+                         (p (make-uipreparedderive pid (DERIV-PREPARED) sender-dom sender-gen recv-dom recv-gen
+                                                   parent-handle real-sid (uikernelstate-display-epoch st)
+                                                   (con/scanoutauthority-fence-gen sa)
+                                                   (acc/domainstate-hwm-cls ds) (acc/domainstate-foreign-hwm ds)
+                                                   (acc/domainstate-sinks-ceil ds) rect rights in-mask lease-exp
+                                                   ver-parent ver-surface ver-recv))
+                         (st1 (st-set-preps st (put (uikernelstate-preps st) pid p) (fx+ pid 1))))
+                    (res/Ok (cons st1 pid))))))))))))
+  ;; Commit a PREPARED derivation under DomainProvLock[recv] -> PermitLock: revalidates sender live gen
+  (def os-ui-svc-derive-commit ((st UiKernelState) (prep-id i64) (live-ver-parent i64) (live-ver-surface i64) (live-ver-recv i64) (anc-deadline-ms i64))
+      -> (res/Result UiKernelState str)
+    (let ((sa (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+      (cond
+        ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
+         (res/Err "ERR_STATE: derivation commit blocked by fence"))
+        ((not (has (uikernelstate-preps st) prep-id)) (res/Err "ERR_PERM: unknown derivation prep"))
+        (t
+         (let ((p (get (uikernelstate-preps st) prep-id)))
+           (cond
+             ((not (fx= (uipreparedderive-state p) (DERIV-PREPARED))) (res/Err "ERR_STATE: prepared derivation already published or cancelled"))
+             ((or (not (fx= (uipreparedderive-fence-gen p) (con/scanoutauthority-fence-gen sa)))
+                  (not (fx= live-ver-parent (uipreparedderive-ver-parent p)))
+                  (not (fx= live-ver-surface (uipreparedderive-ver-surface p)))
+                  (not (fx= live-ver-recv (uipreparedderive-ver-recv p)))
+                  (not (fx= (uipreparedderive-display-epoch p) (uikernelstate-display-epoch st)))
+                  (not (ui/os-ui-lease-ok (uikernelstate-now-ms st) (uipreparedderive-lease-exp p)))
+                  (not (ui/os-ui-lease-ok (uikernelstate-now-ms st) anc-deadline-ms)))
+              (res/Err "ERR_STALE: derivation binding invalidated before commit"))
+             ((or (not (has (uikernelstate-domains st) (uipreparedderive-sender-dom p)))
+                  (not (has (uikernelstate-domains st) (uipreparedderive-recv-dom p)))) (res/Err "ERR_STATE: sender or recipient domain not live"))
+             ((or (not (fx= (acc/domainstate-gen (get (uikernelstate-domains st) (uipreparedderive-sender-dom p))) (uipreparedderive-sender-gen p)))
+                  (res/err-p (check-live-cap st (uipreparedderive-sender-dom p) (uipreparedderive-sender-gen p)
+                                             (uipreparedderive-parent-handle p) (ui/CAP-SURFACE) (caps/RIGHT-DERIVE-SUB))))
+              (res/Err "ERR_STALE: sender generation or parent cap no longer live"))
+             (t
+              (let ((rds (get (uikernelstate-domains st) (uipreparedderive-recv-dom p))))
+                (if (not (fx= (acc/domainstate-gen rds) (uipreparedderive-recv-gen p)))
+                  (res/Err "ERR_STALE: recipient generation changed before commit")
+                  (let ((merged (acc/os-acc-hwm-recv
+                                  (acc/domainstate-hwm-cls rds) (acc/domainstate-foreign-hwm rds)
+                                  (acc/domainstate-sinks-ceil rds)
+                                  (uipreparedderive-snd-hwm p) (uipreparedderive-snd-fhwm p)
+                                  (uipreparedderive-snd-sinks p)
+                                  (uipreparedderive-sender-dom p) (uipreparedderive-recv-dom p))))
+                    (if (fx< merged 0)
+                      (res/Err "ERR_RIGHTS: derivation provenance merge failed")
+                      (let* ((rds1 (acc/make-domainstate
+                                     (acc/domainstate-dom-id rds) (acc/domainstate-name rds)
+                                     (acc/domainstate-gen rds) (acc/domainstate-untrusted rds)
+                                     (fxand merged 15) (fxand (fxshr merged 4) 15) (fxand (fxshr merged 8) 63)
+                                     (acc/domainstate-slot-count rds)))
+                             (p1 (prep-with-state p (DERIV-PUBLISHED)))
+                             (st1 (st-upd st (put (uikernelstate-domains st) (uipreparedderive-recv-dom p) rds1) (uikernelstate-caps st) (uikernelstate-display st)
+                                          (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st)
+                                          (uikernelstate-gestures st) (uikernelstate-next-id st))))
+                        (res/Ok (st-set-preps st1 (put (uikernelstate-preps st1) prep-id p1) (uikernelstate-next-id st1)))))))))))))))
+  ;; Cancel PREPARED derivations globally (surf-filter=0) or for one destroyed surface.
+  (def- cancel-preps-loop ((ks (list i64)) (pm (map i64 UiPreparedDerive)) (sf i64)) -> (map i64 UiPreparedDerive)
+    (if (null ks) pm
+      (let* ((k (car ks)) (p (get pm k)))
+        (cancel-preps-loop (cdr ks)
+          (if (and (fx= (uipreparedderive-state p) (DERIV-PREPARED))
+                   (or (fx= sf 0) (fx= (uipreparedderive-surface-id p) sf)))
+            (put pm k (prep-with-state p (DERIV-CANCELLED))) pm) sf))))
+  ;; Public cancellation of prepared derivations.
+  (def os-ui-svc-derive-cancel-all ((st UiKernelState) (surf-filter i64)) -> UiKernelState
+    (st-set-preps st (cancel-preps-loop (map-keys (uikernelstate-preps st)) (uikernelstate-preps st) surf-filter) (uikernelstate-next-id st)))
+  ;; Count active (unconsumed and unscrubbed) reservations for domain dom.
+  (def- count-resv-loop ((ks (list str)) (rm (map str UiReservation)) (dom i64) (acc i64)) -> i64
+    (if (null ks) acc
+      (let ((r (get rm (car ks))))
+        (count-resv-loop (cdr ks) rm dom
+                         (if (and (fx= (uireservation-dom r) dom)
+                                  (not (uireservation-consumed r)) (not (uireservation-scrubbed r)))
+                           (fx+ acc 1) acc)))))
+  ;; Sum outstanding AUDIO reservation bytes for dom.
+  (def- sum-audio-resv ((ks (list str)) (rm (map str UiReservation)) (dom i64) (acc i64)) -> i64
+    (if (null ks) acc
+      (let ((r (get rm (car ks))))
+        (sum-audio-resv (cdr ks) rm dom
+                        (if (and (fx= (uireservation-dom r) dom) (fx= (uireservation-purpose r) (RESV-AUDIO))
+                                 (not (uireservation-consumed r)) (not (uireservation-scrubbed r)))
+                          (fx+ acc (uireservation-len r)) acc)))))
+  ;; True if surface-id has an active FRAME reservation.
+  (def- has-resv-for-surface ((ks (list str)) (rm (map str UiReservation)) (sid i64)) -> bool
+    (if (null ks) nil
+      (let ((r (get rm (car ks))))
+        (if (and (fx= (uireservation-purpose r) (RESV-FRAME)) (fx= (uireservation-target-id r) sid)
+                 (not (uireservation-consumed r)) (not (uireservation-scrubbed r)))
+          t (has-resv-for-surface (cdr ks) rm sid)))))
+  ;; True if surface-id has an unacknowledged return move.
+  (def- has-unacked-return ((ks (list i64)) (om (map i64 UiOutboundMove)) (sid i64)) -> bool
+    (if (null ks) nil
+      (let ((m (get om (car ks))))
+        (if (and (fx= (uioutboundmove-surface-id m) sid)
+                 (not (uioutboundmove-acked m)) (not (uioutboundmove-scrubbed m)))
+          t (has-unacked-return (cdr ks) om sid)))))
+  ;; True if surface app-side credit is occupied.
+  (def- surface-credit-busy-p ((st UiKernelState) (sid i64)) -> bool
+    (or (has-resv-for-surface (map-keys (uikernelstate-reservations st)) (uikernelstate-reservations st) sid)
+        (has-unacked-return (map-keys (uikernelstate-outbound st)) (uikernelstate-outbound st) sid)))
+  ;; ui_buf_reserve(slot, purpose, seq, len): uses real live cap check & dense per-endpoint handles (Codex #20).
+  (def os-ui-svc-buf-reserve ((st UiKernelState) (dom i64) (gen i64) (cap-handle i64) (purpose i64) (seq i64) (nbytes i64))
+      -> (res/Result (pair UiKernelState UiReservation) str)
+    (let ((sa (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+      (cond
+        ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
+         (res/Err "ERR_STATE: reservation blocked by fence"))
+        ((or (and (not (fx= purpose (RESV-FRAME))) (not (fx= purpose (RESV-AUDIO))))
+             (not (ui/os-ui-valid-id-p seq)) (fx< nbytes 1)) (res/Err "ERR_ARG: invalid reservation parameters"))
+        ((not (has (uikernelstate-domains st) dom)) (res/Err "ERR_PRINCIPAL: unknown caller"))
+        (t
+         (let* ((ds (get (uikernelstate-domains st) dom))
+                (row (if (has (uikernelstate-rows st) dom) (get (uikernelstate-rows st) dom) nil))
+                (max-surf (if (null row) 1 (let ((ms (prof/uidomrow-max-surfaces row))) (if (fx> ms 0) ms 1))))
+                (max-fb (if (null row) 4096000 (prof/uidomrow-max-frame-bytes row)))
+                (want-kind (if (fx= purpose (RESV-FRAME)) (ui/CAP-SURFACE) (ui/CAP-SPEAKER)))
+                (want-right (if (fx= purpose (RESV-FRAME)) (caps/RIGHT-COMMIT) 1))
+                (rcap (check-live-cap st dom gen cap-handle want-kind want-right)))
+           (if (res/err-p rcap) (res/Err (res/err-err rcap))
+             (let* ((cap (res/ok-val rcap))
+                    (max-resv (fx+ (fx* 2 max-surf) 2))
+                    (cur-resv (count-resv-loop (map-keys (uikernelstate-reservations st)) (uikernelstate-reservations st) dom 0)))
+               (cond
+                 ((not (check-live-egress st cap ds (acc/SINK-UI-RENDER))) (res/Err "ERR_RIGHTS: UI egress gate denied reservation"))
+                 ((and (fx= purpose (RESV-FRAME)) (fx> nbytes max-fb)) (res/Err "ERR_SIZE: FRAME reservation exceeds max_frame_bytes"))
+                 ((and (fx= purpose (RESV-AUDIO)) (fx> nbytes 16384)) (res/Err "ERR_SIZE: AUDIO reservation exceeds 16384 bytes"))
+                 ((fx>= cur-resv max-resv) (res/Err "ERR_LIMIT: outstanding reservation limit reached"))
+                 ((and (fx= purpose (RESV-FRAME)) (surface-credit-busy-p st (caps/uicaprecord-target-id cap)))
+                  (res/Err "ERR_QUOTA: surface app-side credit occupied"))
+                 ((and (fx= purpose (RESV-AUDIO))
+                       (fx> (fx+ (sum-audio-resv (map-keys (uikernelstate-reservations st)) (uikernelstate-reservations st) dom 0) nbytes) (UI-AUDIO-STAGING)))
+                  (res/Err "ERR_QUOTA: audio staging quota exceeded"))
+                 (t
+                  (let* ((ek (ep-key dom gen))
+                         (hid (if (has (uikernelstate-next-ep-resv st) ek) (get (uikernelstate-next-ep-resv st) ek) 1))
+                         (mid (uikernelstate-next-id st))
+                         (rk (resv-key dom gen hid))
+                         (r (make-uireservation hid mid dom gen purpose cap-handle
+                                                (caps/uicaprecord-target-id cap) (caps/uicaprecord-target-epoch cap)
+                                                seq nbytes (uikernelstate-display-epoch st) (uikernelstate-now-ms st)
+                                                nil "" nil nil))
+                         (st1 (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (put (uikernelstate-reservations st) rk r)
+                                         (put (uikernelstate-next-ep-resv st) ek (fx+ hid 1)) (uikernelstate-outbound st) (uikernelstate-preps st)
+                                         (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (fx+ mid 1))))
+                    (res/Ok (cons st1 r))))))))))))
+  ;; Accepted custody transition returning committed UiCustodyOut: ANY failure scrubs the reservation
+  (def os-ui-svc-buf-accept-custody ((st UiKernelState) (dom i64) (gen i64) (resv-handle i64) (move-id i64) (bytes str)) -> UiCustodyOut
+    (let ((rk (resv-key dom gen resv-handle))
+          (sa (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+      (if (or (not (has (uikernelstate-domains st) dom))
+              (not (has (uikernelstate-reservations st) rk)))
+        (make-uicustodyout st nil "ERR_PERM" "ERR_PERM: unknown or foreign reservation (BUFFER-SCRUBBED)")
+        (let* ((r (get (uikernelstate-reservations st) rk))
+               (st-sc (st-set-resvs st (put (uikernelstate-reservations st) rk (resv-with-flags r nil "" nil t)))))
+          (cond
+            ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa)
+                 (uireservation-custody-taken r) (uireservation-consumed r) (uireservation-scrubbed r)
+                 (not (fx= (uireservation-move-id r) move-id))
+                 (not (fx= (len bytes) (uireservation-len r)))
+                 (not (fx= (uireservation-display-epoch r) (uikernelstate-display-epoch st)))
+                 (fx> (fx- (uikernelstate-now-ms st) (uireservation-created-ms r)) (UI-RESV-TTL-MS)))
+             (make-uicustodyout st-sc nil "ERR_STATE"
+                                "ERR_STATE: reservation fenced, expired, duplicate or wrong length (BUFFER-SCRUBBED)"))
+            (t
+             (let* ((ds (get (uikernelstate-domains st) dom))
+                    (want-k (if (fx= (uireservation-purpose r) (RESV-FRAME)) (ui/CAP-SURFACE) (ui/CAP-SPEAKER)))
+                    (want-r (if (fx= (uireservation-purpose r) (RESV-FRAME)) (caps/RIGHT-COMMIT) 1))
+                    (rcap (check-live-cap st dom gen (uireservation-cap-handle r) want-k want-r)))
+               (if (or (res/err-p rcap) (not (check-live-egress st (res/ok-val rcap) ds (acc/SINK-UI-RENDER))))
+                 (make-uicustodyout st-sc nil "ERR_RIGHTS" "ERR_RIGHTS: UI egress gate denied at custody (BUFFER-SCRUBBED)")
+                 (make-uicustodyout (st-set-resvs st (put (uikernelstate-reservations st) rk (resv-with-flags r t bytes nil nil)))
+                                    t "OK" "OK")))))))))
+  ;; Acknowledge bootstrap copy-and-drop for an outbound return/media move.
+  (def os-ui-svc-outbound-ack ((st UiKernelState) (dom i64) (gen i64) (move-id i64)) -> (res/Result UiKernelState str)
+    (if (not (has (uikernelstate-outbound st) move-id))
+      (res/Err "ERR_PERM: unknown outbound move_id")
+      (let ((m (get (uikernelstate-outbound st) move-id)))
+        (cond
+          ((or (not (fx= (uioutboundmove-dom m) dom)) (not (fx= (uioutboundmove-gen m) gen))) (res/Err "ERR_PERM: foreign outbound move_id"))
+          ((or (uioutboundmove-acked m) (uioutboundmove-scrubbed m)) (res/Err "ERR_STALE: outbound move already retired"))
+          (t
+           (let ((m1 (make-uioutboundmove (uioutboundmove-move-id m) dom gen (uioutboundmove-surface-id m)
+                                          (uioutboundmove-kind m) (uioutboundmove-len m) t nil)))
+             (res/Ok (st-set-outbound st (put (uikernelstate-outbound st) move-id m1)))))))))
+  ;; Prune expired or retired reservations so reservation map stays bounded (Codex #12).
+  (def- reap-resv-loop ((ks (list str)) (rm (map str UiReservation)) (now-ms i64)) -> (map str UiReservation)
+    (if (null ks) rm
+      (let* ((k (car ks)) (r (get rm k))
+             (done (or (uireservation-consumed r) (uireservation-scrubbed r)
+                       (fx> (fx- now-ms (uireservation-created-ms r)) (UI-RESV-TTL-MS)))))
+        (reap-resv-loop (cdr ks) (if done (del rm k) rm) now-ms))))
+  ;; Prune acknowledged/scrubbed outbound move records so outbound map stays bounded (Codex #12).
+  (def- reap-outbound-loop ((ks (list i64)) (om (map i64 UiOutboundMove))) -> (map i64 UiOutboundMove)
+    (if (null ks) om
+      (let* ((k (car ks)) (m (get om k)))
+        (reap-outbound-loop (cdr ks) (if (or (uioutboundmove-acked m) (uioutboundmove-scrubbed m)) (del om k) om)))))
+  ;; Reclaim finished/cancelled object-tile jobs and release their tile-resident charges (Opus M4/Codex #21).
+  (def- reap-tiles-loop ((ks (list i64)) (jm (map i64 UiObjectTileJob)) (tr (map i64 i64)) (now-ms i64)) -> (pair (map i64 UiObjectTileJob) (map i64 i64))
+    (if (null ks) (cons jm tr)
+      (let* ((k (car ks)) (j (get jm k)))
+        (if (or (uiobjecttilejob-cancelled j) (fx>= now-ms (uiobjecttilejob-release-ms j)))
+          (let* ((d (uiobjecttilejob-dom j)) (b (fx* (fx* (uiobjecttilejob-w j) (uiobjecttilejob-h j)) 4))
+                 (cur (if (has tr d) (get tr d) 0)) (nv (if (fx> cur b) (fx- cur b) 0)))
+            (reap-tiles-loop (cdr ks) (del jm k) (put tr d nv) now-ms))
+          (reap-tiles-loop (cdr ks) jm tr now-ms)))))
+  ;; Reconcile expired consents FIRST, then tickets/outcomes, reservations, outbound moves & object tiles (Opus M-B).
+  (def os-ui-svc-reap-expired ((st UiKernelState)) -> UiKernelState
+    (let* ((now (uikernelstate-now-ms st))
+           (rm1 (reap-resv-loop (map-keys (uikernelstate-reservations st)) (uikernelstate-reservations st) now))
+           (ob1 (reap-outbound-loop (map-keys (uikernelstate-outbound st)) (uikernelstate-outbound st)))
+           (trp (reap-tiles-loop (map-keys (uikernelstate-tile-jobs st)) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) now))
+           (lg1 (con/os-consent-reap-expired (uikernelstate-ledger st) now))
+           (st0 (st-set-ledger st lg1)))
+      (st-upd-io st0 (uikernelstate-pub-slots st0) (uikernelstate-pubs st0) (uikernelstate-pub-ver-seq st0)
+                 rm1 (uikernelstate-next-ep-resv st0) ob1 (uikernelstate-preps st0)
+                 (car trp) (cdr trp) (uikernelstate-next-id st0))))
+  ;; Count active in-flight object-tile jobs for dom.
+  (def- count-tiles-inflight ((ks (list i64)) (jm (map i64 UiObjectTileJob)) (dom i64) (now-ms i64) (acc i64)) -> i64
+    (if (null ks) acc
+      (let ((j (get jm (car ks))))
+        (count-tiles-inflight (cdr ks) jm dom now-ms
+                              (if (and (fx= (uiobjecttilejob-dom j) dom)
+                                       (fx< now-ms (uiobjecttilejob-release-ms j))) (fx+ acc 1) acc)))))
+  ;; ui_object_tile synchronous caller-local admission (checks live cap + display_epoch; Neon #12).
+  (def os-ui-svc-object-tile-admit ((st UiKernelState) (dom i64) (gen i64) (surf-handle i64) (x i64) (y i64) (w i64) (h i64) (obj-id i64)
+                                    (space-slot i64) (slot-durable bool) (slot-op-mask i64) (slot-sink-mask i64))
+      -> (res/Result (pair UiKernelState UiObjectTileJob) str)
+    (let ((sa (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+      (cond
+        ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
+         (res/Err "ERR_STATE: object tile blocked by fence"))
+        ((or (fx< x 0) (fx< y 0) (fx< w 1) (fx> w 512) (fx< h 1) (fx> h 512)
+             (not (ui/os-ui-valid-id-p obj-id)) (not (ui/os-ui-valid-id-p space-slot))) (res/Err "ERR_ARG: invalid object tile geometry or id"))
+        ((not (has (uikernelstate-domains st) dom)) (res/Err "ERR_PRINCIPAL: unknown caller"))
+        (t
+         (let* ((ds (get (uikernelstate-domains st) dom))
+                (rcap (check-live-cap st dom gen surf-handle (ui/CAP-SURFACE) (caps/RIGHT-COMMIT))))
+           (if (res/err-p rcap) (res/Err (res/err-err rcap))
+             (let* ((cap (res/ok-val rcap))
+                    (rsf (disp/os-display-surface (uikernelstate-display st) (caps/uicaprecord-target-id cap)))
+                    (inflight (count-tiles-inflight (map-keys (uikernelstate-tile-jobs st)) (uikernelstate-tile-jobs st) dom (uikernelstate-now-ms st) 0))
+                    (need-res (fx* (fx* w h) 4))
+                    (cur-res (if (has (uikernelstate-tile-resident st) dom) (get (uikernelstate-tile-resident st) dom) 0)))
+               (cond
+                 ((res/err-p rsf) (res/Err "ERR_STALE: target surface not live"))
+                 ((or (fx> w (disp/surface-w (res/ok-val rsf))) (fx> x (fx- (disp/surface-w (res/ok-val rsf)) w))
+                      (fx> h (disp/surface-h (res/ok-val rsf))) (fx> y (fx- (disp/surface-h (res/ok-val rsf)) h)))
+                  (res/Err "ERR_ARG: object tile rect extends outside caller surface"))
+                 ((not (fx= (caps/uicaprecord-display-epoch cap) (uikernelstate-display-epoch st)))
+                  (res/Err "ERR_STALE: surface cap display_epoch mismatch"))
+                 ((not (check-live-egress st cap ds (acc/SINK-UI-RENDER))) (res/Err "ERR_RIGHTS: surface cap lacks UI egress"))
+                 ((or (not slot-durable) (not (fx= (fxand slot-op-mask (acc/OP-READ)) (acc/OP-READ)))
+                      (not (fx= (fxand slot-sink-mask (acc/SINK-LOCAL)) (acc/SINK-LOCAL))))
+                  (res/Err "ERR_RIGHTS: object tile requires durable slot with OP-READ and SINK-LOCAL"))
+                 ((fx>= inflight (UI-TILE-INFLIGHT)) (res/Err "ERR_LIMIT: UI-TILE-INFLIGHT slots full"))
+                 ((fx> (fx+ cur-res need-res) (UI-TILE-RESIDENT)) (res/Err "ERR_QUOTA: UI-TILE-RESIDENT bitmap budget exceeded"))
+                 (t
+                  (let* ((jid (uikernelstate-next-id st)) (now (uikernelstate-now-ms st))
+                         (job (make-uiobjecttilejob jid dom (caps/uicaprecord-target-id cap) space-slot
+                                                    obj-id x y w h now (fx+ now (UI-TILE-SLOT-MS)) nil))
+                         (st1 (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st)
+                                         (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (put (uikernelstate-tile-jobs st) jid job)
+                                         (put (uikernelstate-tile-resident st) dom (fx+ cur-res need-res))
+                                         (fx+ jid 1))))
+                    (res/Ok (cons st1 job))))))))))))
+
+  ;; 4. Inspector Pages, Scheduling-Gap Prelude & Closed Host Pre-Filter
+  ;; Project redacted domain rows (zero CIDs, labels, object bytes or pixels).
+  (def- inspect-domains-rows ((ks (list i64)) (dm (map i64 acc/DomainState)) (after i64) (budget i64) (acc (list (map str any)))) -> (list (map str any))
+    (if (or (null ks) (fx<= budget 0)) (reverse acc)
+      (let ((k (car ks)))
+        (if (fx<= k after) (inspect-domains-rows (cdr ks) dm after budget acc)
+          (let* ((d (get dm k))
+                 (row (map "dom_id" k "name" (acc/domainstate-name d) "gen" (acc/domainstate-gen d)
+                           "untrusted" (acc/domainstate-untrusted d) "hwm_cls" (acc/domainstate-hwm-cls d)
+                           "foreign_hwm" (acc/domainstate-foreign-hwm d) "sinks_ceil" (acc/domainstate-sinks-ceil d))))
+            (inspect-domains-rows (cdr ks) dm after (fx- budget 1) (cons row acc)))))))
+  ;; Project redacted consent history ring rows.
+  (def- inspect-history-rows ((hs (list con/UiConsentHistory)) (idx i64) (after i64) (budget i64) (acc (list (map str any)))) -> (list (map str any))
+    (cond
+      ((or (null hs) (fx<= budget 0)) (reverse acc))
+      ((fx<= idx after)
+       (inspect-history-rows (cdr hs) (fx+ idx 1) after budget acc))
+      (t
+       (let* ((h (car hs))
+              (row (map "id" idx "kind" (con/uiconsenthistory-kind h) "req_dom" (con/uiconsenthistory-req-dom h)
+                        "owner_dom" (con/uiconsenthistory-owner-dom h) "outcome" (con/uiconsenthistory-outcome h)
+                        "admitted_ms" (con/uiconsenthistory-admitted-ms h) "closed_ms" (con/uiconsenthistory-closed-ms h))))
+         (inspect-history-rows (cdr hs) (fx+ idx 1) after (fx- budget 1) (cons row acc))))))
+  ;; Project redacted consent-minted AlienFS grant rows.
+  (def- inspect-grants-rows ((ks (list i64)) (gm (map i64 UiInspectorGrant)) (after i64) (budget i64) (acc (list (map str any)))) -> (list (map str any))
+    (if (or (null ks) (fx<= budget 0)) (reverse acc)
+      (let ((k (car ks)))
+        (if (fx<= k after) (inspect-grants-rows (cdr ks) gm after budget acc)
+          (let* ((g (get gm k))
+                 (row (map "ref_id" (uiinspectorgrant-ref-id g) "owner_dom" (uiinspectorgrant-owner-dom g)
+                           "space_id" (uiinspectorgrant-space-id g) "obj_id" (uiinspectorgrant-obj-id g)
+                           "lease_exp" (uiinspectorgrant-lease-exp g) "active" (uiinspectorgrant-active g))))
+            (inspect-grants-rows (cdr ks) gm after (fx- budget 1) (cons row acc)))))))
+  ;; Project redacted per-domain AlienNet egress audit rows (egress_epoch and sinks_ceil).
+  (def- inspect-net-rows ((ks (list i64)) (dm (map i64 acc/DomainState)) (em (map i64 i64))
+                          (after i64) (budget i64) (acc (list (map str any)))) -> (list (map str any))
+    (if (or (null ks) (fx<= budget 0)) (reverse acc)
+      (let ((k (car ks)))
+        (if (fx<= k after) (inspect-net-rows (cdr ks) dm em after budget acc)
+          (let* ((d (get dm k)) (ep (if (has em k) (get em k) 1))
+                 (row (map "dom_id" k "egress_epoch" ep "sinks_ceil" (acc/domainstate-sinks-ceil d))))
+            (inspect-net-rows (cdr ks) dm em after (fx- budget 1) (cons row acc)))))))
+  ;; ui_inspect(root, table, after) paginated projection (< 8 KiB, <= 16 rows/page; dom=11 INSPECT cap checked).
+  (def os-ui-svc-inspect-page ((st UiKernelState) (caller-dom i64) (table i64) (after i64)) -> (res/Result (map str any) str)
+    (let ((row (if (has (uikernelstate-rows st) caller-dom) (get (uikernelstate-rows st) caller-dom) nil)))
+      (cond
+        ((or (not (fx= caller-dom 11)) (null row) (not (fx= (fxand (prof/uidomrow-sys-mask row) 1) 1)))
+         (res/Err "ERR_RIGHTS: caller lacks INSPECT authority"))
+        ((or (fx< table 1) (fx> table 5) (fx< after 0)) (res/Err "ERR_ARG: invalid inspector table or cursor"))
+        ((fx= table (INSPECT-DOMAINS))
+         (res/Ok (map "table" table "rows"
+                      (inspect-domains-rows (map-keys (uikernelstate-domains st)) (uikernelstate-domains st) after 16 nil))))
+        ((fx= table (INSPECT-DESKTOP))
+         (let ((foc (uikernelstate-focus st)))
+           (res/Ok (map "table" table "rows"
+                        (list (map "focus_dom" (kernelfocusrecord-dom foc) "focus_surface" (kernelfocusrecord-surface foc)
+                                   "focus_epoch" (kernelfocusrecord-focus-epoch foc)
+                                   "surface_count" (map-len (disp/uidisplay-surfaces (uikernelstate-display st)))
+                                   "media_sessions" (map-len (med/uimediabroker-sessions (uikernelstate-media st)))))))))
+        ((fx= table (INSPECT-CONSENTS))
+         (res/Ok (map "table" table "rows"
+                      (inspect-history-rows (con/uiconsentledger-history (uikernelstate-ledger st)) 1 after 16 nil))))
+        ((fx= table (INSPECT-GRANTS))
+         (res/Ok (map "table" table "rows"
+                      (inspect-grants-rows (map-keys (uikernelstate-inspector-grants st)) (uikernelstate-inspector-grants st) after 16 nil))))
+        (t
+         (res/Ok (map "table" table "rows"
+                      (inspect-net-rows (map-keys (uikernelstate-domains st)) (uikernelstate-domains st) (uikernelstate-egress-epochs st) after 16 nil)))))))
+  ;; Pause all active media sessions and collect OFF command effects.
+  (def- pause-all-media ((ks (list i64)) (mb med/UiMediaBroker) (effs (list (map str any)))) -> (pair med/UiMediaBroker (list (map str any)))
+    (if (null ks) (cons mb effs)
+      (let* ((st (med/os-media-pause mb (car ks) nil))
+             (cid (med/uimediasessionstep-cmd-id st))
+             (e1 (if (fx> cid 0) (cons (map "effect" "sensor_power_off" "sess_id" (car ks) "cmd_id" cid) effs) effs)))
+        (pause-all-media (cdr ks) (med/uimediasessionstep-broker st) e1))))
+  ;; Reset every endpoint input queue on scheduling gap (emits OVERFLOW + retires lifetimes; Opus H3).
+  (def- reset-all-queues ((ks (list str)) (qm (map str inp/UiQueue))) -> (map str inp/UiQueue)
+    (if (null ks) qm
+      (let ((k (car ks)))
+        (reset-all-queues (cdr ks) (put qm k (inp/os-input-endpoint-reset (get qm k) nil))))))
+  ;; Separately committed scheduling-gap prelude run before every kernel entry (Opus H-A / Neon #3):
+  (def os-ui-svc-check-watchdog-gap ((st UiKernelState) (now-ms i64) (wall-ms i64) (present-stall-ms i64)) -> (pair UiKernelState bool)
+    (let* ((mono-dt (fx- now-ms (uikernelstate-watchdog-ms st)))
+           (wall-dt (fx- wall-ms (uikernelstate-watchdog-wall-ms st)))
+           (gap (or (fx> mono-dt present-stall-ms) (fx> wall-dt present-stall-ms) (fx< wall-dt 0))))
+      (if (not gap)
+        (cons (st-upd-meta st now-ms now-ms wall-ms wall-ms (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st)
+                           (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-ref-state st) (uikernelstate-effects st)
+                           (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st))
+              nil)
+        (let* ((foc (uikernelstate-focus st))
+               (foc1 (make-kernelfocusrecord (kernelfocusrecord-display-epoch foc) (fx+ (kernelfocusrecord-focus-epoch foc) 1)
+                       (kernelfocusrecord-dom foc) (kernelfocusrecord-gen foc)
+                       (kernelfocusrecord-surface foc) (kernelfocusrecord-surf-epoch foc)
+                       (fx+ (kernelfocusrecord-route-ver foc) 1)
+                       (fx+ (kernelfocusrecord-accepted-evidence-gen foc) 1) (kernelfocusrecord-secure-mode foc)))
+               (lg1 (con/os-consent-ledger-bump-lock-evidence (uikernelstate-ledger st) now-ms))
+               (mp (pause-all-media (map-keys (med/uimediabroker-sessions (uikernelstate-media st)))
+                                    (med/os-media-revoke-all-permits (uikernelstate-media st)) (uikernelstate-effects st)))
+               (qs1 (reset-all-queues (map-keys (uikernelstate-queues st)) (uikernelstate-queues st)))
+               (st0 (os-ui-svc-derive-cancel-all
+                      (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st)
+                              lg1 (car mp) foc1 qs1 (inp/os-input-gestures-new) (uikernelstate-next-id st)) 0))
+               (st1 (st-upd-meta st0 now-ms now-ms wall-ms wall-ms (uikernelstate-page-visible st0)
+                                 (make-uipresfacts (uipresfacts-fseq (uikernelstate-pres-facts st0))
+                                                   (uipresfacts-ms (uikernelstate-pres-facts st0)) nil nil) (uikernelstate-egress-epochs st0) (uikernelstate-inspector-grants st0)
+                                 (uikernelstate-next-id st0) (uikernelstate-ref-state st0) (cdr mp)
+                                 (uikernelstate-pending-draw-id st0) (uikernelstate-pending-draw-written st0) t t)))
+          (cons st1 t)))))
+  ;; Serialize queued input events for ui_input_recv response (Opus M7 / Codex #25).
+  (def- serialize-events ((evs (list inp/UiQueued)) (acc (list (map str any)))) -> (list (map str any))
+    (if (null evs) (reverse acc)
+      (let* ((q (car evs)) (e (inp/uiqueued-event q))
+             (m (map "ev_seq" (inp/uiqueued-ev-seq q) "kind" (inp/uievent-kind e)
+                     "t_us" (inp/uievent-t-us e) "pointer_id" (inp/uievent-pointer-id e)
+                     "x" (inp/uievent-x e) "y" (inp/uievent-y e) "button" (inp/uievent-button e)
+                     "key" (inp/uievent-key e) "mods" (inp/uievent-mods e) "text" (inp/uievent-text e))))
+        (serialize-events (cdr evs) (cons m acc)))))
+  ;; Update ScanoutAuthority inside UiKernelState cleanly.
+  (def- st-with-sa ((st UiKernelState) (sa con/ScanoutAuthority)) -> UiKernelState
+    (let* ((lg (uikernelstate-ledger st))
+           (lg1 (con/make-uiconsentledger (con/uiconsentledger-boot-id lg) (con/uiconsentledger-display-epoch lg)
+                  (con/uiconsentledger-cooldown-base-ms lg) (con/uiconsentledger-next-consent-id lg)
+                  (con/uiconsentledger-next-ticket-id lg) (con/uiconsentledger-next-receipt-id lg)
+                  (con/uiconsentledger-next-owner-handle lg) (con/uiconsentledger-next-ep-handles lg) (con/uiconsentledger-active lg) (con/uiconsentledger-tiles lg)
+                  (con/uiconsentledger-selected-tile lg) (con/uiconsentledger-tickets lg) (con/uiconsentledger-outcomes lg) (con/uiconsentledger-receipts lg)
+                  (con/uiconsentledger-history lg) (con/uiconsentledger-cooldowns lg) (con/uiconsentledger-streaks lg) (con/uiconsentledger-recent-admits lg)
+                  (con/uiconsentledger-owner-handles lg) (con/uiconsentledger-req-handles lg) sa)))
+      (st-set-ledger st lg1)))
+  ;; Handle ui_host_present strict variant table (write-cut, report, cancelled; W1 settle-once).
+  (def- host-present-op ((st UiKernelState) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (let* ((variant (if (fx> (vec-len args) 0) (vec-ref args 0) ""))
+           (draw-id (if (fx> (vec-len args) 1) (vec-ref args 1) 0))
+           (pending (uikernelstate-pending-draw-id st)))
+      (cond
+        ((not (or (equal variant "write-cut") (equal variant "report") (equal variant "cancelled")))
+         (cons st (make-uioutcome (UI-OUT-COMMITTED) "ERR_ARG" "ERR_ARG" "ERR_ARG: unknown ui_host_present variant")))
+        ((or (fx<= draw-id 0) (not (fx= draw-id pending)))
+         (cons st (make-uioutcome (UI-OUT-COMMITTED) "ERR_ARG" "ERR_ARG" "ERR_ARG: unknown draw_id")))
+        ((equal variant "write-cut")
+         (let ((w (or (uikernelstate-pending-draw-written st) (and (fx> (vec-len args) 2) (not (null (vec-ref args 2)))))))
+           (cons (st-set-draw st pending w (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st))
+                 (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "recorded" t "settled" nil)))))
+        (t
+         (let ((already (uikernelstate-pending-draw-settled st)))
+           (cons (st-set-draw st pending (uikernelstate-pending-draw-written st) t nil)
+                 (make-uioutcome (UI-OUT-OK) "OK" "OK"
+                                 (map "settled_now" (not already) "written" (uikernelstate-pending-draw-written st)))))))))
+  ;; Handle ui_host_sensor closed variant table (power-ack, power-off-observed, power-state).
+  (def- host-sensor-op ((st UiKernelState) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (let ((kind (if (fx> (vec-len args) 0) (vec-ref args 0) "")))
+      (cond
+        ((and (equal kind "power-ack") (fx>= (vec-len args) 9))
+         (let* ((ao (med/os-media-on-power-ack (uikernelstate-media st) (vec-ref args 1) (vec-ref args 2)
+                                               (vec-ref args 3) (vec-ref args 4) (vec-ref args 5)
+                                               (vec-ref args 6) (vec-ref args 7) (vec-ref args 8) (uikernelstate-now-ms st)))
+                (st1 (st-set-media st (med/uimediaopout-broker ao))))
+           (if (med/uimediaopout-ok ao)
+             (cons st1 (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "sensor_ack" t)))
+             (cons st1 (make-uioutcome (UI-OUT-COMMITTED) (med/uimediaopout-code ao)
+                                       (med/uimediaopout-code ao) (med/uimediaopout-detail ao))))))
+        ((and (equal kind "power-off-observed") (fx>= (vec-len args) 5))
+         (let ((r (med/os-media-on-power-off-observed (uikernelstate-media st) (vec-ref args 1)
+                                                      (vec-ref args 2) (vec-ref args 3) (vec-ref args 4) (uikernelstate-now-ms st))))
+           (if (res/err-p r) (comm-err st (res/err-err r))
+             (let ((pl (res/ok-val r)))
+               (cons (st-set-media st (med/uipowerlostnotice-broker pl))
+                     (make-uioutcome (UI-OUT-OK) "OK" "OK"
+                                     (map "new_power_epoch" (med/uipowerlostnotice-new-epoch pl)
+                                          "terminal" (med/uipowerlostnotice-terminal pl))))))))
+        ((and (equal kind "power-state") (fx>= (vec-len args) 8))
+         (let ((r (med/os-media-on-power-state-resync (uikernelstate-media st) (vec-ref args 1) (vec-ref args 2)
+                                                      (vec-ref args 3) (vec-ref args 4) (vec-ref args 5)
+                                                      (vec-ref args 6) (vec-ref args 7) (uikernelstate-now-ms st))))
+           (if (res/err-p r) (comm-err st (res/err-err r))
+             (cons (st-set-media st (res/ok-val r))
+                   (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "resynced" t))))))
+        (t (comm-err st "ERR_ARG: invalid ui_host_sensor variant")))))
+  ;; Closed, zero-stub host pre-filter dispatcher (Opus H2 / Neon #11 / Codex #2).
+  (def os-ui-svc-host-prefilter ((st UiKernelState) (caller-dom str) (op str) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (cond
+      ((not (equal caller-dom "host"))
+       (cons st (make-uioutcome (UI-OUT-ERR-CLEAN) "ERR_PERM" "ERR_PERM" (y/os-err "ERR_PERM" "host-ingress endpoint required"))))
+      ((equal op "ui_host_present") (host-present-op st args))
+      ((equal op "ui_host_sensor") (host-sensor-op st args))
+      ((equal op "ui_host_sync_draw")
+       (if (fx< (vec-len args) 2) (comm-err st "ERR_ARG: ui_host_sync_draw arity")
+         (let ((rl (con/os-consent-latch-lock-frame (con/uiconsentledger-scanout (uikernelstate-ledger st))
+                                                    (vec-ref args 0) (vec-ref args 1))))
+           (if (res/err-p rl) (comm-err st (res/err-err rl))
+             (cons (st-with-sa st (res/ok-val rl))
+                   (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "lock_state" (con/scanoutauthority-lock-state (res/ok-val rl)))))))))
+      ((equal op "ui_host_speaker")
+       (let ((kind (if (fx> (vec-len args) 0) (vec-ref args 0) "")))
+         (cond
+           ((and (equal kind "period-retired") (fx>= (vec-len args) 3))
+            (let ((r (med/os-media-speaker-period-retired (uikernelstate-media st) (vec-ref args 1) (vec-ref args 2))))
+              (if (res/err-p r) (comm-err st (res/err-err r))
+                (cons (st-set-media st (res/ok-val r)) (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "speaker_ok" t))))))
+           ((and (equal kind "flush-ack") (fx>= (vec-len args) 5))
+            (let ((r (med/os-media-speaker-flush-ack (uikernelstate-media st) (vec-ref args 1) (vec-ref args 2)
+                                                     (vec-ref args 3) (vec-ref args 4))))
+              (if (res/err-p r) (comm-err st (res/err-err r))
+                (cons (st-set-media st (res/ok-val r)) (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "speaker_ok" t))))))
+           (t (comm-err st "ERR_ARG: invalid ui_host_speaker variant")))))
+      ((equal op "ui_host_sak")
+       (if (or (fx< (vec-len args) 2) (not (fx= (vec-ref args 0) 1))) (comm-err st "ERR_ARG: ui_host_sak requires auth_at_obs=1")
+         (let* ((was-lk (fx= (con/scanoutauthority-lock-state (con/uiconsentledger-scanout (uikernelstate-ledger st)))
+                             (inp/SESSION-LOCKING)))
+                (lg1 (con/os-consent-ledger-enter-locking (uikernelstate-ledger st) (uikernelstate-now-ms st)))
+                (mp (pause-all-media (map-keys (med/uimediabroker-sessions (uikernelstate-media st)))
+                                     (med/os-media-revoke-all-permits (uikernelstate-media st)) (uikernelstate-effects st)))
+                (spkf (if was-lk (med/make-uimediasessionstep (car mp) 0 0) (med/os-media-speaker-flush-begin (car mp))))
+                (effs1 (if (fx> (med/uimediasessionstep-cmd-id spkf) 0)
+                         (cons (map "effect" "speaker_flush" "cmd_id" (med/uimediasessionstep-cmd-id spkf)) (cdr mp))
+                         (cdr mp)))
+                (foc (uikernelstate-focus st))
+                (foc1 (make-kernelfocusrecord (kernelfocusrecord-display-epoch foc)
+                                              (fx+ (kernelfocusrecord-focus-epoch foc) 1)
+                                              (kernelfocusrecord-dom foc) (kernelfocusrecord-gen foc)
+                                              (kernelfocusrecord-surface foc) (kernelfocusrecord-surf-epoch foc)
+                                              (fx+ (kernelfocusrecord-route-ver foc) 1)
+                                              (kernelfocusrecord-accepted-evidence-gen foc) 1))
+                (st0 (os-ui-svc-derive-cancel-all st 0))
+                (st1 (st-set-effects
+                       (st-upd st0 (uikernelstate-domains st0) (uikernelstate-caps st0) (uikernelstate-display st0)
+                               lg1 (med/uimediasessionstep-broker spkf) foc1
+                               (reset-all-queues (map-keys (uikernelstate-queues st0)) (uikernelstate-queues st0))
+                               (inp/os-input-gestures-new) (uikernelstate-next-id st0)) effs1)))
+           (cons st1 (make-uioutcome (UI-OUT-OK) "OK" "OK"
+                                     (map "lock_state" (con/scanoutauthority-lock-state (con/uiconsentledger-scanout lg1))
+                                          "fence_gen" (con/scanoutauthority-fence-gen (con/uiconsentledger-scanout lg1))))))))
+      ((equal op "ui_host_visibility")
+       (if (fx< (vec-len args) 1) (comm-err st "ERR_ARG: ui_host_visibility requires visible bool")
+         (let* ((vis (not (null (vec-ref args 0))))
+                (mp (if vis (cons (uikernelstate-media st) (uikernelstate-effects st))
+                      (pause-all-media (map-keys (med/uimediabroker-sessions (uikernelstate-media st)))
+                                       (med/os-media-revoke-all-permits (uikernelstate-media st)) (uikernelstate-effects st))))
+                (lg1 (if vis (uikernelstate-ledger st)
+                       (con/os-consent-cancel (uikernelstate-ledger st) (uikernelstate-now-ms st) (con/uiconsentledger-cooldown-base-ms (uikernelstate-ledger st)))))
+                (st0 (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st)
+                             lg1 (car mp) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)))
+                (st1 (st-upd-meta st0 (uikernelstate-now-ms st0) (uikernelstate-watchdog-ms st0) (uikernelstate-wall-ms st0) (uikernelstate-watchdog-wall-ms st0)
+                                  vis (uikernelstate-pres-facts st0) (uikernelstate-egress-epochs st0) (uikernelstate-inspector-grants st0) (uikernelstate-next-id st0)
+                                  (uikernelstate-ref-state st0) (cdr mp) (uikernelstate-pending-draw-id st0)
+                                  (uikernelstate-pending-draw-written st0) (uikernelstate-pending-draw-settled st0) (uikernelstate-recompose-needed st0))))
+           (cons st1 (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "visible" vis))))))
+      ((equal op "ui_host_vblank")
+       (let ((kind (if (fx> (vec-len args) 0) (vec-ref args 0) "")))
+         (cond
+           ((equal kind "rejected")
+            (let* ((sa1 (con/os-consent-invalidate-takeover (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+                   (mp (pause-all-media (map-keys (med/uimediabroker-sessions (uikernelstate-media st)))
+                                        (med/os-media-revoke-all-permits (uikernelstate-media st)) (uikernelstate-effects st)))
+                   (st0 (st-set-media (st-with-sa st sa1) (car mp)))
+                   (pf0 (uikernelstate-pres-facts st0))
+                   (st2 (st-set-draw (st-set-effects (os-ui-svc-record-presentation st0 (uipresfacts-fseq pf0)
+                                                                                    (uipresfacts-ms pf0) nil nil) (cdr mp))
+                                     (uikernelstate-pending-draw-id st0) (uikernelstate-pending-draw-written st0) (uikernelstate-pending-draw-settled st0) t)))
+              (cons st2 (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "takeover_invalidated" t)))))
+           ((and (equal kind "blank-complete") (fx>= (vec-len args) 3))
+            (let ((rl (con/os-consent-latch-lock-frame (con/uiconsentledger-scanout (uikernelstate-ledger st))
+                                                       (vec-ref args 1) (vec-ref args 2))))
+              (if (res/err-p rl) (comm-err st (res/err-err rl))
+                (cons (st-with-sa st (res/ok-val rl)) (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "blank_complete" t))))))
+           (t (comm-err st "ERR_ARG: invalid ui_host_vblank variant")))))
+      (t (comm-err st (cat "ERR_NOSYS: unwired host op: " op)))))
+
+  ;; 5. Full Zero-Stub Composite Dispatch & OsDriver Binding (Sections 3.3, 3.5)
+  ;; Helper: build a committed error pair from an error string.
+  (def- comm-err ((st UiKernelState) (e str)) -> (pair UiKernelState UiOutcome)
+    (let ((c (y/os-err-code e))) (cons st (make-uioutcome (UI-OUT-COMMITTED) c c e))))
+  ;; Helper: build a clean OK outcome pair.
+  (def- ok-out ((st UiKernelState) (p any)) -> (pair UiKernelState UiOutcome)
+    (cons st (make-uioutcome (UI-OUT-OK) "OK" "OK" p)))
+  ;; Helper: true when v is a 4-element vector of fixnums.
+  (def- vec4-i64-p ((v any)) -> bool
+    (and (vecp v) (fx= (vec-len v) 4) (fixnump (vec-ref v 0)) (fixnump (vec-ref v 1)) (fixnump (vec-ref v 2)) (fixnump (vec-ref v 3))))
+  ;; Helper: replace gestures ring on UiKernelState.
+  (def- st-set-gestures ((st UiKernelState) (gs inp/UiGestures)) -> UiKernelState
+    (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) gs (uikernelstate-next-id st)))
+  ;; Helper: dispatch ui_commit (compact or custody-held pixel reservation).
+  (def- dispatch-commit-op ((st UiKernelState) (did i64) (gen i64) (ds acc/DomainState) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (if (or (fx< (vec-len args) 4) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))) (not (fixnump (vec-ref args 2))))
+      (comm-err st "ERR_ARG: ui_commit requires integer slot, frame_seq and format")
+      (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) (caps/RIGHT-COMMIT))))
+        (cond
+          ((res/err-p rc) (comm-err st (res/err-err rc)))
+          ((not (check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER))) (comm-err st "ERR_RIGHTS: UI egress gate denied ui_commit"))
+          (t
+           (let* ((cap (res/ok-val rc)) (sid (caps/uicaprecord-target-id cap)) (fseq (vec-ref args 1)) (fmt (vec-ref args 2)) (pay (vec-ref args 3)))
+             (cond
+               ((fx= fmt 1)
+                (if (not (stringp pay)) (comm-err st "ERR_ARG: compact commit requires string payload")
+                  (let ((rd (disp/os-display-commit-compact (uikernelstate-display st) sid did gen fseq pay (fx* (uikernelstate-now-ms st) 1000))))
+                    (if (res/err-p rd) (comm-err st (res/err-err rd)) (ok-out (st-set-display st (res/ok-val rd)) (map "frame_seq" fseq "return_move_id" 0))))))
+               ((fx= fmt 2)
+                (if (not (fixnump pay)) (comm-err st "ERR_ARG: pixel commit requires integer reservation handle")
+                  (let ((rk (resv-key did gen pay)))
+                    (if (not (has (uikernelstate-reservations st) rk)) (comm-err st "ERR_PERM: unknown FRAME reservation")
+                      (let* ((r (get (uikernelstate-reservations st) rk)) (st-sc (st-set-resvs st (put (uikernelstate-reservations st) rk (resv-with-flags r nil "" nil t))))
+                             (rsf (disp/os-display-surface (uikernelstate-display st) sid)))
+                        (cond
+                          ((or (not (fx= (uireservation-purpose r) (RESV-FRAME))) (not (uireservation-custody-taken r)) (uireservation-consumed r) (uireservation-scrubbed r)
+                               (not (fx= (uireservation-target-id r) sid)) (not (fx= (uireservation-target-ep r) (caps/uicaprecord-target-epoch cap)))
+                               (not (fx= (uireservation-display-epoch r) (uikernelstate-display-epoch st)))
+                               (not (fx= (uireservation-seq r) fseq)) (fx> (fx- (uikernelstate-now-ms st) (uireservation-created-ms r)) (UI-RESV-TTL-MS)))
+                           (comm-err st-sc "ERR_STATE: FRAME reservation stale, expired or invalid custody (BUFFER-SCRUBBED)"))
+                          ((res/err-p rsf) (comm-err st-sc "ERR_STALE: target surface not live (BUFFER-SCRUBBED)"))
+                          ((not (has (uikernelstate-pubs st) sid)) (comm-err st-sc "ERR_STATE: missing surface publication"))
+                          (t
+                           (let* ((sf (res/ok-val rsf)) (pub (get (uikernelstate-pubs st) sid))
+                                  (ret-mid (uikernelstate-next-id st)) (r-used (resv-with-flags r t "" t nil))
+                                  (st0 (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (put (uikernelstate-reservations st) rk r-used) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (fx+ ret-mid 1)))
+                                  (rp (os-ui-svc-pub-commit st0 sid (disp/surface-surf-epoch sf) (surfacepublication-pub-version pub) fseq (disp/surface-acked-seq sf) 2 (disp/surface-w sf) (disp/surface-h sf) (fx* (disp/surface-w sf) 4) (uireservation-custody-bytes r) (vec) did gen ret-mid)))
+                             (if (res/err-p rp) (comm-err st-sc (res/err-err rp)) (ok-out (res/ok-val rp) (map "frame_seq" fseq "return_move_id" ret-mid)))))))))))
+               (t (comm-err st "ERR_ARG: unknown commit format")))))))))
+  ;; Helper: read integer from map with default fallback.
+  (def- m-i64 ((m any) (k str) (d i64)) -> i64 (if (and (mapp m) (has m k) (fixnump (get m k))) (get m k) d))
+  ;; Helper: read string from map with default fallback.
+  (def- m-str ((m any) (k str) (d str)) -> str (if (and (mapp m) (has m k) (stringp (get m k))) (get m k) d))
+  ;; Helper: dispatch surface & window operations with full cap, egress-gate and display/WM checks.
+  (def- dispatch-surface-ops ((st UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (let ((ds (get (uikernelstate-domains st) did))
+          (row (if (has (uikernelstate-rows st) did) (get (uikernelstate-rows st) did) nil)))
+      (cond
+        ((equal op "ui_commit") (dispatch-commit-op st did gen ds args))
+        ((equal op "ui_surface_create")
+         (cond
+           ((fx= did 11) (comm-err st "ERR_RIGHTS: dom=11 cannot create surfaces"))
+           ((or (fx< (vec-len args) 5) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
+                (not (fixnump (vec-ref args 2))) (not (fixnump (vec-ref args 3))))
+            (comm-err st "ERR_ARG: ui_surface_create requires integer args"))
+           (t
+            (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-DESKTOP-ROOT) (caps/RIGHT-CREATE-SURFACE))))
+              (cond
+                ((res/err-p rc) (comm-err st (res/err-err rc)))
+                ((not (check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER))) (comm-err st "ERR_RIGHTS: UI egress gate denied ui_surface_create"))
+                ((or (null row) (not (fx= (vec-ref args 1) (ui/KIND-WINDOW)))) (comm-err st "ERR_ARG: ui_surface_create expects WINDOW(0)"))
+                (t
+                 (let* ((pos (wm/os-wm-cascade-pos (uikernelstate-wm st) (uikernelstate-display st) (vec-ref args 2) (vec-ref args 3)))
+                        (rw (disp/os-display-create-window (uikernelstate-display st) did gen (prof/uidomrow-max-surfaces row) (vec-ref pos 0) (vec-ref pos 1) (vec-ref args 2) (vec-ref args 3))))
+                   (if (res/err-p rw) (comm-err st (res/err-err rw))
+                     (let* ((made (res/ok-val rw)) (sid (disp/uisurfacemade-surface-id made)) (rcfg (disp/os-display-configure (disp/uisurfacemade-display made) sid)))
+                       (if (res/err-p rcfg) (comm-err st "ERR_STATE: initial window configure failed")
+                         (let* ((d1 (res/ok-val rcfg)) (sf (res/ok-val (disp/os-display-surface d1 sid))) (sep (disp/surface-surf-epoch sf))
+                                (lv (caps/make-uicaplive (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) 0))
+                                (srights (fxor 5 (fxor (if (fx= (prof/uidomrow-sub-mode row) 1) 2 0) (if (fx= (fxand (prof/uidomrow-consent-mask row) 2) 2) 8 0))))
+                                (ssinks (if (fx= (fxand srights 2) 2) 6 2))
+                                (ms (caps/os-ui-caps-mint-surface (uikernelstate-caps st) row gen lv (ui/CAP-SURFACE) sid sep (ui/KIND-WINDOW) srights ssinks 0)))
+                           (if (res/err-p ms) (comm-err st (res/err-err ms))
+                             (let* ((ct1 (caps/uicapminted-table (res/ok-val ms))) (sh (caps/uicapminted-handle (res/ok-val ms)))
+                                    (mi (caps/os-ui-caps-mint ct1 row gen lv (ui/CAP-INPUT) sid sep 31 2 0)))
+                               (if (res/err-p mi) (comm-err st (res/err-err mi))
+                                 (let* ((ct2 (caps/uicapminted-table (res/ok-val mi))) (ih (caps/uicapminted-handle (res/ok-val mi)))
+                                        (st0 (st-upd st (uikernelstate-domains st) ct2 d1 (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st))))
+                                   (ok-out (os-ui-svc-pub-init st0 sid sep (disp/surface-configure-seq sf)) (map "surface_handle" sh "input_handle" ih "configure_seq" (disp/surface-configure-seq sf))))))))))))))))))
+        ((equal op "ui_surface_destroy")
+         (cond
+           ((fx= did 11) (comm-err st "ERR_RIGHTS: dom=11 cannot destroy its window"))
+           ((or (fx< (vec-len args) 1) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: surface slot required"))
+           (t
+            (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) 0)))
+              (if (res/err-p rc) (comm-err st (res/err-err rc))
+                (let* ((sid (caps/uicaprecord-target-id (res/ok-val rc))) (rd (disp/os-display-destroy (uikernelstate-display st) sid)))
+                  (if (res/err-p rd) (comm-err st (res/err-err rd))
+                    (let* ((ct1 (caps/os-ui-caps-reclaim-target (uikernelstate-caps st) sid)) (st0 (os-ui-svc-derive-cancel-all (os-ui-svc-pub-destroy st sid) sid)))
+                      (ok-out (st-upd st0 (uikernelstate-domains st0) ct1 (res/ok-val rd) (uikernelstate-ledger st0) (uikernelstate-media st0) (uikernelstate-focus st0) (uikernelstate-queues st0) (uikernelstate-gestures st0) (uikernelstate-next-id st0)) (map "destroyed" t))))))))))
+        ((equal op "ui_surface_revoke")
+         (if (or (fx< (vec-len args) 1) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: child cap slot required")
+           (let ((rr (caps/os-ui-caps-revoke (uikernelstate-caps st) did gen (vec-ref args 0))))
+             (if (res/err-p rr) (comm-err st (res/err-err rr)) (ok-out (st-upd st (uikernelstate-domains st) (res/ok-val rr) (uikernelstate-display st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)) (map "revoked" t))))))
+        ((equal op "ui_surface_reserve_rects")
+         (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: ui_surface_reserve_rects arity")
+           (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) 0)))
+             (cond
+               ((res/err-p rc) (comm-err st (res/err-err rc)))
+               ((not (check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER))) (comm-err st "ERR_RIGHTS: UI egress gate denied reserve_rects"))
+               (t (let ((rd (disp/os-display-reserve-rects (uikernelstate-display st) (caps/uicaprecord-target-id (res/ok-val rc)) (vec-ref args 1))))
+                    (if (res/err-p rd) (comm-err st (res/err-err rd)) (ok-out (st-set-display st (res/ok-val rd)) (map "reserved" t)))))))))
+        ((equal op "ui_surface_geometry")
+         (cond
+           ((fx= did 11) (comm-err st "ERR_RIGHTS: dom=11 cannot resize its window"))
+           ((or (fx< (vec-len args) 3) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))) (not (fixnump (vec-ref args 2))))
+            (comm-err st "ERR_ARG: ui_surface_geometry requires integer args"))
+           (t
+            (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) (caps/RIGHT-GEOMETRY-REQ))))
+              (cond
+                ((res/err-p rc) (comm-err st (res/err-err rc)))
+                ((not (check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER))) (comm-err st "ERR_RIGHTS: UI egress gate denied geometry request"))
+                (t (let ((rw (wm/os-wm-app-geometry-req (uikernelstate-wm st) (uikernelstate-display st) did t (caps/uicaprecord-target-id (res/ok-val rc)) (vec-ref args 1) (vec-ref args 2))))
+                     (if (res/err-p rw) (comm-err st (res/err-err rw)) (ok-out (st-set-display st (wm/uiwmstep-display (res/ok-val rw))) (map "resized" t))))))))))
+        ((equal op "ui_configure_ack")
+         (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))))
+           (comm-err st "ERR_ARG: ui_configure_ack requires integer args")
+           (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) 0)))
+             (if (res/err-p rc) (comm-err st (res/err-err rc))
+               (let ((ra (disp/os-display-ack-configure (uikernelstate-display st) (caps/uicaprecord-target-id (res/ok-val rc)) (vec-ref args 1))))
+                 (if (res/err-p ra) (comm-err st (res/err-err ra)) (ok-out (st-set-display st (res/ok-val ra)) (map "acked" (vec-ref args 1)))))))))
+        ((equal op "ui_object_tile")
+         (if (or (not (fx= (vec-len args) 4)) (not (fixnump (vec-ref args 0))) (not (vec4-i64-p (vec-ref args 1))) (not (fixnump (vec-ref args 2))) (not (fixnump (vec-ref args 3))))
+           (comm-err st "ERR_ARG: ui_object_tile requires exact 4 args (slot [x y w h] obj_id space_slot)")
+           (let* ((sk (cat "slot:" (str did) ":" (str gen) ":" (str (vec-ref args 3)))) (rc (vec-ref args 1)))
+             (if (not (has (uikernelstate-fs-catalog st) sk)) (comm-err st "ERR_PERM: space_slot not in caller live AlienFS slot table")
+               (let* ((sl (get (uikernelstate-fs-catalog st) sk))
+                      (lexp (m-i64 sl "lease_exp" 0)))
+                 (if (or (not (null (get sl "burned"))) (not (null (get sl "revoked")))
+                         (and (fx> lexp 0) (fx> (uikernelstate-now-ms st) lexp)))
+                   (comm-err st "ERR_STALE: space_slot burned, revoked or expired")
+                   (let ((ro (os-ui-svc-object-tile-admit st did gen (vec-ref args 0) (vec-ref rc 0) (vec-ref rc 1) (vec-ref rc 2) (vec-ref rc 3) (vec-ref args 2) (vec-ref args 3) (not (null (get sl "durable"))) (m-i64 sl "op_mask" 0) (m-i64 sl "sink_mask" 0))))
+                     (if (res/err-p ro) (comm-err st (res/err-err ro)) (ok-out (car (res/ok-val ro)) (map "admitted" t))))))))))
+        ((equal op "ui_surface_derive")
+         (if (or (not (fx= (vec-len args) 6)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))) (not (vec4-i64-p (vec-ref args 2))) (not (fixnump (vec-ref args 3))) (not (fixnump (vec-ref args 4))) (not (fixnump (vec-ref args 5))))
+           (comm-err st "ERR_ARG: ui_surface_derive requires exact 6 typed args")
+           (let ((pc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) (caps/RIGHT-DERIVE-SUB))))
+             (if (res/err-p pc) (comm-err st (res/err-err pc)) (comm-err st "ERR_RIGHTS: supervised tab domains gated on Section 3.1 browser gate")))))
+        (t (comm-err st (cat "ERR_NOSYS: unsupported surface op: " op))))))
+  ;; Helper: dispatch input, media and speaker ops with full live checks.
+  (def- dispatch-media-ops ((st UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (let ((ds (get (uikernelstate-domains st) did)) (sa (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+      (cond
+        ((equal op "ui_input_recv")
+         (if (or (fx< (vec-len args) 3) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
+                 (not (fixnump (vec-ref args 2)))) (comm-err st "ERR_ARG: ui_input_recv arity")
+           (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-INPUT) 0)))
+             (if (res/err-p rc) (comm-err st (res/err-err rc))
+               (let* ((qk (q-key did gen (caps/uicaprecord-target-id (res/ok-val rc))))
+                      (q0 (if (has (uikernelstate-queues st) qk) (get (uikernelstate-queues st) qk) (inp/os-input-queue-new)))
+                      (rr (inp/os-input-recv q0 (vec-ref args 1) (vec-ref args 2))))
+                 (if (res/err-p rr) (comm-err st (res/err-err rr))
+                   (let* ((rv (res/ok-val rr))
+                          (st1 (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st)
+                                       (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (put (uikernelstate-queues st) qk (inp/uirecvresult-queue rv))
+                                       (uikernelstate-gestures st) (uikernelstate-next-id st))))
+                     (cons st1 (make-uioutcome (UI-OUT-OK) "OK" "OK"
+                                               (map "epoch" (inp/uirecvresult-epoch rv) "floor" (inp/uirecvresult-retired-floor rv)
+                                                    "events" (serialize-events (inp/uirecvresult-events rv) nil)))))))))))
+        ((equal op "ui_media_place")
+         (if (or (fx< (vec-len args) 3) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))))
+           (comm-err st "ERR_ARG: ui_media_place arity")
+           (let ((rm (check-live-cap st did gen (vec-ref args 0) (ui/CAP-CAMERA) 1))
+                 (rw (check-live-cap st did gen (vec-ref args 1) (ui/CAP-SURFACE) (caps/RIGHT-HOST-MEDIA))))
+             (cond
+               ((res/err-p rm) (comm-err st (res/err-err rm))) ((res/err-p rw) (comm-err st (res/err-err rw)))
+               ((not (check-live-egress st (res/ok-val rw) ds (acc/SINK-UI-RENDER)))
+                (comm-err st "ERR_RIGHTS: UI egress gate denied ui_media_place"))
+               (t
+                (let* ((mc (res/ok-val rm)) (wc (res/ok-val rw)) (pid (uikernelstate-next-id st))
+                       (rp (med/os-media-place-preview (uikernelstate-media st) (caps/uicaprecord-target-id mc)
+                                                       (caps/uicaprecord-target-id wc) (caps/uicaprecord-target-epoch wc) pid)))
+                  (if (res/err-p rp) (comm-err st (res/err-err rp))
+                    (cons (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st)
+                                  (uikernelstate-ledger st) (res/ok-val rp) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (fx+ pid 1))
+                          (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "preview_surface" pid))))))))))
+        ((equal op "ui_media_close")
+         (if (or (fx< (vec-len args) 1) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: ui_media_close arity")
+           (let* ((rc3 (check-live-cap st did gen (vec-ref args 0) (ui/CAP-CAMERA) 0))
+                  (rc (if (res/ok-p rc3) rc3 (check-live-cap st did gen (vec-ref args 0) (ui/CAP-MIC) 0))))
+             (if (res/err-p rc) (comm-err st (res/err-err rc))
+               (let ((ms (med/os-media-stop (uikernelstate-media st) (caps/uicaprecord-target-id (res/ok-val rc)))))
+                 (cons (st-set-media st (med/uimediasessionstep-broker ms))
+                       (make-uioutcome (UI-OUT-OK) "OK" "OK"
+                                       (map "closed" t "off_cmd_id" (med/uimediasessionstep-cmd-id ms)))))))))
+        ((equal op "ui_media_recv")
+         (if (or (fx< (vec-len args) 1) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: ui_media_recv arity")
+           (let* ((rc3 (check-live-cap st did gen (vec-ref args 0) (ui/CAP-CAMERA) 2))
+                  (rc (if (res/ok-p rc3) rc3 (check-live-cap st did gen (vec-ref args 0) (ui/CAP-MIC) 1))))
+             (if (res/err-p rc) (comm-err st (res/err-err rc))
+               (let* ((cap (res/ok-val rc)) (sid (caps/uicaprecord-target-id cap))
+                      (ct (uikernelstate-caps st)) (cslot (caps/uicaprecord-slot-id cap))
+                      (live-sep (if (has (caps/uicaptable-live-epochs ct) cslot) (get (caps/uicaptable-live-epochs ct) cslot) 0))
+                      (pf (uikernelstate-pres-facts st)) (sm (med/uimediabroker-sessions (uikernelstate-media st)))
+                      (sess (if (has sm sid) (get sm sid) nil))
+                      (latest-ind (and (not (null sess)) (not (null (member (med/mediasession-kind sess) (uipresfacts-inds pf))))))
+                      (wrs (if (null sess) (res/Err "") (disp/os-display-surface (uikernelstate-display st) (med/mediasession-req-surface-id sess))))
+                      (win-shown (and (res/ok-p wrs) (disp/surface-mapped (res/ok-val wrs)) (not (disp/surface-minimized (res/ok-val wrs)))))
+                      (eg (if (has (uikernelstate-egress-epochs st) did) (get (uikernelstate-egress-epochs st) did) 1))
+                      (ob-ok (fx< (count-outbound-loop (map-keys (uikernelstate-outbound st)) (uikernelstate-outbound st) did gen 0) (UI-OUTBOUND-MAX)))
+                      (dout (med/os-media-deliver (uikernelstate-media st) sid ds t (caps/os-ui-caps-anc-alive-p ct cap)
+                                                  (caps/uicaprecord-rights cap) (caps/uicaprecord-slot-epoch cap) live-sep
+                                                  eg latest-ind (uipresfacts-fseq pf) (uipresfacts-ms pf)
+                                                  win-shown (uikernelstate-page-visible st) (uipresfacts-ev-ok pf)
+                                                  (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa)
+                                                  ob-ok 1000 (uikernelstate-now-ms st)))
+                      (mid (uikernelstate-next-id st))
+                      (st0 (st-upd st (put (uikernelstate-domains st) did (med/uimediadeliverout-dom-state dout))
+                                   ct (uikernelstate-display st) (uikernelstate-ledger st)
+                                   (med/uimediadeliverout-broker dout) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st)
+                                   (if (med/uimediadeliverout-delivered dout) (fx+ mid 1) mid))))
+                 (if (med/uimediadeliverout-delivered dout)
+                   (let* ((smp (med/uimediadeliverout-sample dout))
+                          (item-id (if (null smp) 0 (med/sampleidentity-item-id (med/uimediasample-identity smp))))
+                          (slen (if (null smp) 0 (len (med/uimediasample-payload smp))))
+                          (st1 (st-set-outbound st0 (put (uikernelstate-outbound st0) mid
+                                                         (make-uioutboundmove mid did gen 0 2 slen nil nil)))))
+                     (cons st1 (make-uioutcome (UI-OUT-OK) "OK" "OK"
+                                               (map "delivered" t "move_id" mid "item_id" item-id
+                                                    "sample_rate" (if (and (not (null sess)) (fx= (med/mediasession-kind sess) (med/SENSOR-MIC))) 48000 0)
+                                                    "channels" (if (and (not (null sess)) (fx= (med/mediasession-kind sess) (med/SENSOR-MIC))) 1 0)
+                                                    "bits" 16 "frames" (if (and (not (null sess)) (fx= (med/mediasession-kind sess) (med/SENSOR-MIC))) 960 0)))))
+                   (cons st0 (make-uioutcome (UI-OUT-COMMITTED) (med/uimediadeliverout-code dout)
+                                             (med/uimediadeliverout-code dout) (med/uimediadeliverout-detail dout)))))))))
+        (t
+         (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: ui_audio_play arity")
+           (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SPEAKER) 1)))
+             (cond
+               ((res/err-p rc) (comm-err st (res/err-err rc)))
+               ((not (check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER)))
+                (comm-err st "ERR_RIGHTS: UI egress gate denied ui_audio_play"))
+               ((null (vec-ref args 1)) (comm-err st "ERR_ARG: expected Pcm payload"))
+               (t
+                (let ((rq (med/os-media-speaker-enqueue (uikernelstate-media st) did (vec-ref args 1) (uikernelstate-is-hw st) nil nil nil (uikernelstate-now-ms st))))
+                  (if (res/err-p rq) (comm-err st (res/err-err rq))
+                    (cons (st-set-media st (res/ok-val rq)) (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "queued" t)))))))))))))
+  ;; Find AOSD1 owner domain for consent kind (0 if none pinned).
+  (def- find-consent-owner ((ks (list i64)) (rm (map i64 prof/UiDomRow)) (kind i64)) -> i64
+    (if (null ks) 0
+      (let* ((d (car ks)) (r (get rm d)))
+        (if (fx= (fxand (prof/uidomrow-owner-mask r) kind) kind) d (find-consent-owner (cdr ks) rm kind)))))
+  ;; Verify all present values in consent params map are fixnums.
+  (def- params-all-i64-p ((ks (list str)) (m (map str any))) -> bool
+    (cond ((null ks) t) ((not (fixnump (get m (car ks)))) nil) (t (params-all-i64-p (cdr ks) m))))
+  ;; Handle ui_consent_request with AOSD1 owner lookup, live shown focus, secure-mode entry & NOT-ADMITTED status.
+  (def- handle-consent-request-op ((st UiKernelState) (did i64) (gen i64) (ds acc/DomainState) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (if (or (not (fx= (vec-len args) 4)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
+            (not (fixnump (vec-ref args 2))) (not (mapp (vec-ref args 3)))
+            (not (params-all-i64-p (map-keys (vec-ref args 3)) (vec-ref args 3))))
+      (comm-err st "ERR_ARG: ui_consent_request requires exact 4 typed args")
+      (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-DESKTOP-ROOT) 0)))
+        (cond
+          ((res/err-p rc) (comm-err st (res/err-err rc)))
+          ((not (check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER))) (comm-err st "ERR_RIGHTS: UI egress gate denied ui_consent_request"))
+          ((not (has (uikernelstate-rows st) did)) (comm-err st "ERR_PRINCIPAL: missing domain row"))
+          (t
+           (let* ((kind (vec-ref args 1)) (pm (vec-ref args 3)) (row (get (uikernelstate-rows st) did))
+                  (foc (uikernelstate-focus st))
+                  (odom (find-consent-owner (map-keys (uikernelstate-rows st)) (uikernelstate-rows st) kind))
+                  (rsf (if (fx> (kernelfocusrecord-surface foc) 0) (disp/os-display-surface (uikernelstate-display st) (kernelfocusrecord-surface foc)) (res/Err "")))
+                  (sf-ok (and (res/ok-p rsf) (fx= (disp/surface-owner-dom (res/ok-val rsf)) did)
+                              (fx= (disp/surface-owner-gen (res/ok-val rsf)) gen)
+                              (fx= (disp/surface-surf-epoch (res/ok-val rsf)) (kernelfocusrecord-surf-epoch foc))
+                              (disp/surface-mapped (res/ok-val rsf)) (not (disp/surface-minimized (res/ok-val rsf)))))
+                  (req-foc (and sf-ok (fx= (kernelfocusrecord-dom foc) did) (fx= (kernelfocusrecord-gen foc) gen)))
+                  (rg (inp/os-input-gesture-use (uikernelstate-gestures st) did gen (vec-ref args 2)
+                                                (uikernelstate-boot-id st) (kernelfocusrecord-focus-epoch foc)
+                                                (uikernelstate-display-epoch st) (uikernelstate-now-ms st) 5000)))
+             (cond
+               ((or (fx<= odom 0) (fx= odom did) (not (has (uikernelstate-domains st) odom))) (comm-err st "ERR_RIGHTS: no live distinct AOSD1 owner for consent kind"))
+               ((not req-foc) (comm-err st "ERR_RIGHTS: requester does not hold focus on a live shown window"))
+               ((res/err-p rg) (comm-err st (res/err-err rg)))
+               (t
+                (let* ((st-g (st-set-gestures st (res/ok-val rg)))
+                       (leg (if (has (uikernelstate-egress-epochs st-g) did) (get (uikernelstate-egress-epochs st-g) did) 1))
+                       (nk (cat "nonexp:" (str did) ":" (str gen)))
+                       (non-exp (and (has (uikernelstate-fs-catalog st-g) nk) (not (null (get (uikernelstate-fs-catalog st-g) nk)))))
+                       (ad (con/os-consent-admit-app
+                             (uikernelstate-ledger st-g) did gen (prof/uidomrow-holder row) (prof/uidomrow-untrusted row)
+                             t (kernelfocusrecord-surface foc) (disp/surface-surf-epoch (res/ok-val rsf))
+                             kind (prof/uidomrow-consent-mask row) odom t
+                             (m-i64 pm "sink" 0) (m-i64 pm "max_count" 0) (m-i64 pm "duration_ms" 0) (m-i64 pm "stills" 0)
+                             (m-i64 pm "egress_epoch" leg) leg t non-exp (uikernelstate-takeover-qual st-g) non-exp t
+                             (uikernelstate-page-visible st-g) (uikernelstate-now-ms st-g) 120000 6)))
+                  (if (res/err-p ad) (comm-err st-g (res/err-err ad))
+                    (let* ((ao (res/ok-val ad))
+                           (foc1 (if (con/uiadmitout-admitted ao)
+                                   (make-kernelfocusrecord (kernelfocusrecord-display-epoch foc) (fx+ (kernelfocusrecord-focus-epoch foc) 1)
+                                     (kernelfocusrecord-dom foc) (kernelfocusrecord-gen foc) (kernelfocusrecord-surface foc)
+                                     (kernelfocusrecord-surf-epoch foc) (fx+ (kernelfocusrecord-route-ver foc) 1)
+                                     (kernelfocusrecord-accepted-evidence-gen foc) 1)
+                                   foc))
+                           (st1 (st-upd st-g (uikernelstate-domains st-g) (uikernelstate-caps st-g) (uikernelstate-display st-g)
+                                        (con/uiadmitout-ledger ao) (uikernelstate-media st-g) foc1 (uikernelstate-queues st-g)
+                                        (uikernelstate-gestures st-g) (uikernelstate-next-id st-g))))
+                      (if (con/uiadmitout-admitted ao)
+                        (ok-out (st-set-effects st1 (cons (map "kind" "consent_notice" "owner_dom" odom "owner_handle" (con/uiadmitout-owner-handle ao) "consent_kind" kind) (uikernelstate-effects st1)))
+                                (map "admitted" t "req_handle" (con/uiadmitout-req-handle ao)))
+                        (cons st1 (make-uioutcome (UI-OUT-COMMITTED) "NOT-ADMITTED" "NOT-ADMITTED" (map "admitted" nil "status" "NOT-ADMITTED")))))))))))))))
+  ;; Handle ui_tile_export strictly from kernel-authoritative fs-catalog (NEVER caller metadata; Opus #1/Neon M4).
+  (def- handle-tile-export-op ((st UiKernelState) (did i64) (gen i64) (ds acc/DomainState) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (if (or (not (fx= (vec-len args) 4)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
+            (not (fixnump (vec-ref args 2))) (not (fixnump (vec-ref args 3))))
+      (comm-err st "ERR_ARG: ui_tile_export requires exact 4 args (owner_handle tile obj_id space_slot)")
+      (let ((sk (cat "slot:" (str did) ":" (str gen) ":" (str (vec-ref args 3)))))
+        (cond
+          ((not (fx= (fxand (acc/domainstate-sinks-ceil ds) (acc/SINK-UI-RENDER)) (acc/SINK-UI-RENDER))) (comm-err st "ERR_RIGHTS: caller lacks SINK-UI-RENDER for ui_tile_export"))
+          ((not (has (uikernelstate-fs-catalog st) sk)) (comm-err st "ERR_PERM: space_slot not in caller live AlienFS slot table"))
+          (t
+           (let* ((sl (get (uikernelstate-fs-catalog st) sk)) (spid (m-i64 sl "space_id" 0))
+                  (ok (cat "obj:" (str spid) ":" (str (vec-ref args 2))))
+                  (om (if (has (uikernelstate-fs-catalog st) ok) (get (uikernelstate-fs-catalog st) ok) nil))
+                  (lexp (m-i64 sl "lease_exp" 0)))
+             (cond
+               ((or (not (null (get sl "burned"))) (not (null (get sl "revoked"))) (and (fx> lexp 0) (fx> (uikernelstate-now-ms st) lexp)))
+                (comm-err st "ERR_STALE: space_slot burned, revoked or expired"))
+               ((or (null (get sl "durable")) (not (fx= (fxand (m-i64 sl "op_mask" 0) (acc/OP-READ)) (acc/OP-READ)))
+                    (not (fx= (fxand (m-i64 sl "sink_mask" 0) 3) 3)))
+                (comm-err st "ERR_RIGHTS: space_slot must be durable with OP-READ and LOCAL|UI sinks"))
+               (t
+                (let ((re (con/os-consent-picker-export-tile
+                            (uikernelstate-ledger st) (vec-ref args 0) did gen (acc/domainstate-hwm-cls ds) (acc/domainstate-foreign-hwm ds) (acc/domainstate-sinks-ceil ds)
+                            (vec-ref args 1) (vec-ref args 3) (m-i64 sl "slot_epoch" 1) spid (vec-ref args 2) (m-str om "cid" "") (m-i64 om "policy_epoch" 0)
+                            (m-i64 om "type_bit" 0) (m-i64 om "conf_cls" 3) (m-i64 om "allowed_sinks" 0) (m-i64 om "origin_foreign" 1) (m-i64 om "owner_dom" 0)
+                            (m-str om "label" "") (m-i64 om "meta_rev" 0) (and (not (null om)) (not (null (get om "decode_ok")))) (fx* (uikernelstate-now-ms st) 1000))))
+                  (if (res/err-p re) (comm-err st (res/err-err re)) (ok-out (st-set-ledger st (res/ok-val re)) (map "exported" t "tile" (vec-ref args 1)))))))))))))
+  ;; Handle ui_consent_complete using live requester domain, generation, window liveness and requester egress_epoch (Root 13).
+  (def- handle-consent-complete-op ((st UiKernelState) (did i64) (gen i64) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))))
+      (comm-err st "ERR_ARG: ui_consent_complete arity")
+      (let* ((lg (uikernelstate-ledger st))
+             (rec (con/uiconsentledger-active lg))
+             (req-dom (if (null rec) 0 (con/consentrecord-req-dom rec)))
+             (req-live (and (not (null rec)) (has (uikernelstate-domains st) req-dom)))
+             (live-req-gen (cond (req-live (acc/domainstate-gen (get (uikernelstate-domains st) req-dom)))
+                                 ((not (null rec)) (con/consentrecord-req-gen rec))
+                                 (t 1)))
+             (rsf (if (and (not (null rec)) (fx> (con/consentrecord-req-surface-id rec) 0))
+                    (disp/os-display-surface (uikernelstate-display st) (con/consentrecord-req-surface-id rec))
+                    (res/Err "")))
+             (req-win-live (and (not (null rec)) (res/ok-p rsf)
+                                (fx= (disp/surface-owner-dom (res/ok-val rsf)) req-dom)
+                                (fx= (disp/surface-owner-gen (res/ok-val rsf)) live-req-gen)
+                                (fx= (disp/surface-surf-epoch (res/ok-val rsf)) (con/consentrecord-req-surf-epoch rec))
+                                (disp/surface-mapped (res/ok-val rsf))
+                                (not (disp/surface-minimized (res/ok-val rsf)))))
+             (req-eg (if (and (not (null rec)) (has (uikernelstate-egress-epochs st) req-dom))
+                       (get (uikernelstate-egress-epochs st) req-dom) 0))
+             (rc (con/os-consent-complete lg (vec-ref args 0) did gen (vec-ref args 1)
+                                          req-live live-req-gen req-win-live req-eg
+                                          (uikernelstate-page-visible st) (uikernelstate-now-ms st) 3000 0)))
+        (if (res/err-p rc) (comm-err st (res/err-err rc))
+          (let ((co (res/ok-val rc)))
+            (ok-out (st-set-ledger st (con/uicompleteout-ledger co))
+                    (map "result" (con/uicompleteout-result co) "ticket_id" (con/uicompleteout-ticket-id co))))))))
+  ;; Helper: dispatch inspector, focus and consent ops with full live checks.
+  (def- dispatch-consent-inspect-ops ((st UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (let ((ds (get (uikernelstate-domains st) did)))
+      (cond
+        ((equal op "ui_consent_request") (handle-consent-request-op st did gen ds args))
+        ((equal op "ui_tile_export") (handle-tile-export-op st did gen ds args))
+        ((equal op "ui_consent_complete") (handle-consent-complete-op st did gen args))
+        ((equal op "ui_inspect")
+         (if (or (fx< (vec-len args) 3) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
+                 (not (fixnump (vec-ref args 2)))) (comm-err st "ERR_ARG: ui_inspect arity")
+           (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-DESKTOP-ROOT) 0)))
+             (if (res/err-p rc) (comm-err st (res/err-err rc))
+               (let ((ri (os-ui-svc-inspect-page st did (vec-ref args 1) (vec-ref args 2))))
+                 (if (res/err-p ri) (comm-err st (res/err-err ri))
+                   (cons st (make-uioutcome (UI-OUT-OK) "OK" "OK" (res/ok-val ri)))))))))
+        ((equal op "ui_inspect_revoke")
+         (if (or (not (fx= did 11)) (fx< (vec-len args) 3) (not (fixnump (vec-ref args 0)))
+                 (not (fixnump (vec-ref args 1))) (not (fixnump (vec-ref args 2))))
+           (comm-err st "ERR_RIGHTS: ui_inspect_revoke requires dom=11 and integer args")
+           (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-DESKTOP-ROOT) 0)))
+             (if (res/err-p rc) (comm-err st (res/err-err rc))
+               (let* ((tgt-ref (vec-ref args 1))
+                      (rg (inp/os-input-gesture-use (uikernelstate-gestures st) did gen (vec-ref args 2)
+                                                    (uikernelstate-boot-id st) (kernelfocusrecord-focus-epoch (uikernelstate-focus st))
+                                                    (uikernelstate-display-epoch st) (uikernelstate-now-ms st) 5000)))
+                 (if (res/err-p rg) (comm-err st (res/err-err rg))
+                   (let ((st-g (st-set-gestures st (res/ok-val rg))))
+                     (if (not (has (uikernelstate-inspector-grants st-g) tgt-ref))
+                       (comm-err st-g "ERR_PERM: unknown grant ref")
+                       (let* ((g (get (uikernelstate-inspector-grants st-g) tgt-ref))
+                              (ad (con/os-consent-admit-inspector-revoke (uikernelstate-ledger st-g) tgt-ref (sha256 (cat "REVOKE|" (str tgt-ref))) 1 (uiinspectorgrant-slot-id g) 1 14 1 (uikernelstate-page-visible st-g) (uikernelstate-now-ms st-g) 120000 6)))
+                         (if (res/err-p ad) (comm-err st-g (res/err-err ad))
+                           (let ((ao (res/ok-val ad)))
+                             (if (not (con/uiadmitout-admitted ao)) (comm-err st-g "ERR_LIMIT: inspector revocation rate limited")
+                               (let* ((foc (uikernelstate-focus st-g))
+                                      (foc1 (make-kernelfocusrecord (kernelfocusrecord-display-epoch foc) (fx+ (kernelfocusrecord-focus-epoch foc) 1) (kernelfocusrecord-dom foc) (kernelfocusrecord-gen foc) (kernelfocusrecord-surface foc) (kernelfocusrecord-surf-epoch foc) (fx+ (kernelfocusrecord-route-ver foc) 1) (kernelfocusrecord-accepted-evidence-gen foc) 1)))
+                                 (ok-out (st-upd st-g (uikernelstate-domains st-g) (uikernelstate-caps st-g) (uikernelstate-display st-g) (con/uiadmitout-ledger ao) (uikernelstate-media st-g) foc1 (uikernelstate-queues st-g) (uikernelstate-gestures st-g) (uikernelstate-next-id st-g)) (map "admitted" t)))))))))))))))
+        ((equal op "ui_sys_confirm_request")
+         (cond
+           ((not (fx= did 2)) (comm-err st "ERR_RIGHTS: ui_sys_confirm_request is os_init only"))
+           ((or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: ui_sys_confirm_request arity"))
+           (t
+            (let* ((a1 (vec-ref args 1)) (rid (if (fixnump a1) a1 1))
+                   (ad (con/os-consent-admit-sys (uikernelstate-ledger st) (vec-ref args 0) 2 rid (sha256 (cat "SYS|" (str a1))) (con/SYSTGT-STAGING) rid 64 0 "" 2 1 1 (uikernelstate-page-visible st) (uikernelstate-now-ms st) 120000)))
+              (if (res/err-p ad) (comm-err st (res/err-err ad)) (ok-out (st-set-ledger st (con/uiadmitout-ledger (res/ok-val ad))) (map "consent_id" (con/uiadmitout-consent-id (res/ok-val ad)))))))))
+        ((equal op "ui_focus_request")
+         (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))))
+           (comm-err st "ERR_ARG: ui_focus_request arity")
+           (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-INPUT) (caps/IN-FOCUS-REQ))))
+             (cond
+               ((res/err-p rc) (comm-err st (res/err-err rc)))
+               ((not (check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER))) (comm-err st "ERR_RIGHTS: UI egress gate denied focus request"))
+               (t
+                (let ((rg (inp/os-input-gesture-use (uikernelstate-gestures st) did gen (vec-ref args 1) (uikernelstate-boot-id st) (kernelfocusrecord-focus-epoch (uikernelstate-focus st)) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) 1000)))
+                  (if (res/err-p rg) (comm-err st (res/err-err rg))
+                    (let* ((st-g (st-set-gestures st (res/ok-val rg))) (cap (res/ok-val rc)) (foc (uikernelstate-focus st-g))
+                           (sid (caps/uicaprecord-target-id cap)) (rsf (disp/os-display-surface (uikernelstate-display st-g) sid))
+                           (tvis (and (res/ok-p rsf) (disp/surface-mapped (res/ok-val rsf)) (not (disp/surface-minimized (res/ok-val rsf)))))
+                           (r9 (ui/os-ui-focus-allowed-core 3 (kernelfocusrecord-secure-mode foc) (if (res/ok-p rsf) 1 0) (if tvis 1 0)
+                                                            (if (res/ok-p rsf) (disp/surface-owner-dom (res/ok-val rsf)) 0) did
+                                                            (if (and (fx= (kernelfocusrecord-dom foc) did) (fx= (kernelfocusrecord-gen foc) gen)) 1 0) 1 0 0)))
+                      (if (not r9) (comm-err st-g "ERR_RIGHTS: Root 9 denied ui_focus_request")
+                        (let ((foc1 (make-kernelfocusrecord (kernelfocusrecord-display-epoch foc) (fx+ (kernelfocusrecord-focus-epoch foc) 1) did gen sid (caps/uicaprecord-target-epoch cap) (fx+ (kernelfocusrecord-route-ver foc) 1) (kernelfocusrecord-accepted-evidence-gen foc) (kernelfocusrecord-secure-mode foc))))
+                          (ok-out (st-upd st-g (uikernelstate-domains st-g) (uikernelstate-caps st-g) (uikernelstate-display st-g) (uikernelstate-ledger st-g) (uikernelstate-media st-g) foc1 (uikernelstate-queues st-g) (uikernelstate-gestures st-g) (uikernelstate-next-id st-g)) (map "focused" t))))))))))))
+        (t (comm-err st (cat "ERR_NOSYS: unsupported desktop op: " op))))))
+  ;; Dispatch one desktop or delegated operation with Appendix C exact error precedence (ZERO NO-OP STUBS!).
+  (def os-ui-svc-dispatch ((st UiKernelState) (p y/Principal) (op str) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (let ((rc (os-ui-svc-resolve-principal-dom st p)))
+      (if (res/err-p rc)
+        (cons st (make-uioutcome (UI-OUT-ERR-CLEAN) "ERR_PRINCIPAL" "ERR_PRINCIPAL" (res/err-err rc)))
+        (let ((did (res/ok-val rc)) (gen (y/principal-gen p))
+              (sa (con/uiconsentledger-scanout (uikernelstate-ledger st))))
+          (cond
+            ((not (null (member op (host-ingress-ops))))
+             (os-ui-svc-host-prefilter st (y/principal-dom p) op args))
+            ((and (not (fx= did 1)) (not (fx= did 2)) (not (fx= did 14)) (not (fx= did 16))
+                  (not (os-ui-svc-op-allowed-p did op)))
+             (comm-err st (cat "ERR_RIGHTS: op refused by allowlist/confinement: " op)))
+            ((equal op "ui_decode_reply")
+             (cond
+               ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa) (con/os-consent-locked-p sa))
+                (comm-err st "ERR_STATE: ui_decode_reply fenced"))
+               ((not (fx= did 17)) (comm-err st "ERR_RIGHTS: ui_decode_reply is dom=17 only"))
+               ((or (not (fx= (vec-len args) 4)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
+                    (not (fixnump (vec-ref args 2))) (not (fixnump (vec-ref args 3))))
+                (comm-err st "ERR_ARG: ui_decode_reply requires (job_id w h byte_len)"))
+               ((not (has (uikernelstate-tile-jobs st) (vec-ref args 0))) (comm-err st "ERR_STALE: unknown or retired decode job_id"))
+               (t
+                (let* ((jid (vec-ref args 0)) (j (get (uikernelstate-tile-jobs st) jid))
+                       (w (vec-ref args 1)) (h (vec-ref args 2)) (bl (vec-ref args 3)))
+                  (cond
+                    ((or (uiobjecttilejob-cancelled j) (fx>= (uikernelstate-now-ms st) (uiobjecttilejob-release-ms j)))
+                     (comm-err st "ERR_STALE: decode job already consumed or expired"))
+                    ((or (fx< w 1) (fx> w (uiobjecttilejob-w j)) (fx< h 1) (fx> h (uiobjecttilejob-h j))
+                         (not (fx= bl (fx* (fx* w h) 4)))) (comm-err st "ERR_SIZE: decode reply dimensions or length invalid"))
+                    (t
+                     (let* ((j1 (make-uiobjecttilejob jid (uiobjecttilejob-dom j) (uiobjecttilejob-surface-id j) (uiobjecttilejob-space-slot j) (uiobjecttilejob-obj-id j) (uiobjecttilejob-x j) (uiobjecttilejob-y j) (uiobjecttilejob-w j) (uiobjecttilejob-h j) (uiobjecttilejob-admitted-ms j) (uiobjecttilejob-release-ms j) t))
+                            (st1 (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (put (uikernelstate-tile-jobs st) jid j1) (uikernelstate-tile-resident st) (uikernelstate-next-id st))))
+                       (ok-out st1 (map "reply_accepted" t)))))))))
+            ((equal op "net_flow_export")
+             (cond
+               ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa)) (comm-err st "ERR_STATE: net_flow_export fenced"))
+               ((or (not (fx= (vec-len args) 2)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))) (comm-err st "ERR_ARG: net_flow_export requires (slot_id obj_id)"))
+               ((not (has (uikernelstate-domains st) did)) (comm-err st "ERR_PRINCIPAL: caller not in domain table"))
+               (t
+                (let* ((sk (cat "slot:" (str did) ":" (str gen) ":" (str (vec-ref args 0)))) (ds (get (uikernelstate-domains st) did)))
+                  (cond
+                    ((not (has (uikernelstate-fs-catalog st) sk)) (comm-err st "ERR_PERM: unknown export slot"))
+                    ((or (fx> (acc/domainstate-hwm-cls ds) 1) (not (fx= (acc/domainstate-foreign-hwm ds) 0))
+                         (not (fx= (fxand (acc/domainstate-sinks-ceil ds) (acc/SINK-NET-EXTERNAL)) (acc/SINK-NET-EXTERNAL))))
+                     (comm-err st "ERR_RIGHTS: caller provenance denies SINK-NET-EXTERNAL"))
+                    (t
+                     (let* ((sl (get (uikernelstate-fs-catalog st) sk)) (spid (m-i64 sl "space_id" 0))
+                            (ok (cat "obj:" (str spid) ":" (str (vec-ref args 1)))) (lexp (m-i64 sl "lease_exp" 0))
+                            (om (if (has (uikernelstate-fs-catalog st) ok) (get (uikernelstate-fs-catalog st) ok) nil)))
+                       (cond
+                         ((or (not (null (get sl "burned"))) (not (null (get sl "revoked"))) (and (fx> lexp 0) (fx> (uikernelstate-now-ms st) lexp)))
+                          (comm-err st "ERR_STALE: export slot burned, revoked or expired"))
+                         ((or (null (get sl "oneshot")) (not (fx= (fxand (m-i64 sl "op_mask" 0) (acc/OP-READ)) (acc/OP-READ)))
+                              (not (fx= (fxand (m-i64 sl "sink_mask" 0) (acc/SINK-NET-EXTERNAL)) (acc/SINK-NET-EXTERNAL))))
+                          (comm-err st "ERR_RIGHTS: net_flow_export requires ONESHOT slot with OP-READ and NET-EXTERNAL"))
+                         ((not (fx= (m-i64 sl "obj_id" 0) (vec-ref args 1))) (comm-err st "ERR_PERM: ONESHOT slot bound to different object"))
+                         ((or (null om) (fx> (m-i64 om "conf_cls" 3) 1) (not (fx= (m-i64 om "origin_foreign" 1) 0))
+                              (not (fx= (fxand (m-i64 om "allowed_sinks" 0) (acc/SINK-NET-EXTERNAL)) (acc/SINK-NET-EXTERNAL))))
+                          (comm-err st "ERR_RIGHTS: object policy denies SINK-NET-EXTERNAL FLOW export"))
+                         (t (ok-out (st-set-fs st (put (uikernelstate-fs-catalog st) sk (put sl "burned" t))) (map "exported" t "mode" "FLOW_ONLY" "obj_id" (vec-ref args 1))))))))))))
+            ((equal op "ui_consent_poll")
+             (let* ((h (if (and (fx> (vec-len args) 0) (fixnump (vec-ref args 0))) (vec-ref args 0) 0))
+                    (rp (con/os-consent-poll (uikernelstate-ledger st) did gen h (uikernelstate-now-ms st))))
+               (if (res/err-p rp) (comm-err st (res/err-err rp))
+                 (let ((e (res/ok-val rp))) (ok-out st (map "outcome" (con/uioutcomeentry-outcome e) "closed" (con/uioutcomeentry-closed e) "minted_slot" (con/uioutcomeentry-minted-slot e) "space_id" (con/uioutcomeentry-space-id e) "obj_id" (con/uioutcomeentry-obj-id e)))))))
+            ((equal op "clock_now") (ok-out st (map "now_ms" (uikernelstate-now-ms st))))
+            ((equal op "sched_yield") (ok-out st (map "yielded" t)))
+            ((and (not (null (uikernelstate-ref-state st))) (y/os-op-known-p op))
+             (let ((ds (if (has (uikernelstate-domains st) did) (get (uikernelstate-domains st) did) nil))
+                   (bad-recip (and (equal op "cap_derive") (fx> (vec-len args) 1) (or (equal (vec-ref args 1) "sec-inspector") (equal (vec-ref args 1) "ui-decode") (and (fixnump (vec-ref args 1)) (or (fx= (vec-ref args 1) 11) (fx= (vec-ref args 1) 17)))))))
+               (cond
+                 ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa)) (comm-err st "ERR_STATE: delegated op fenced by quarantine or framed_ro"))
+                 ((and (con/os-consent-locked-p sa) (not (bg-delegated-op-p op))) (comm-err st "ERR_STATE: non-background delegated op blocked while locked"))
+                 (bad-recip (comm-err st "ERR_RIGHTS: permanent confinement refuses cap_derive into dom=11 or dom=17"))
+                 ((and (not (null ds)) (not (os-ui-svc-interim-delegated-ok-p ds op))) (comm-err st "ERR_RIGHTS: interim provenance rule denied delegated op"))
+                 (t
+                  (let* ((resv (y/os-trap (rl/os-ref-driver) (uikernelstate-ref-state st) p op args)) (st1 (os-ui-svc-with-ref-state st (vec-ref resv 0))))
+                    (if (vec-ref resv 1) (ok-out st1 (vec-ref resv 2)) (let ((ec (y/os-err-code (vec-ref resv 2)))) (cons st1 (make-uioutcome (UI-OUT-ERR-CLEAN) ec ec (vec-ref resv 2))))))))))
+            ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa) (con/os-consent-locked-p sa)) (comm-err st "ERR_STATE: desktop fenced, locked or quarantined"))
+            ((equal op "ui_buf_reserve")
+             (if (or (fx< (vec-len args) 4) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))) (not (fixnump (vec-ref args 2))) (not (fixnump (vec-ref args 3))))
+               (comm-err st "ERR_ARG: ui_buf_reserve requires 4 integers")
+               (let ((rr (os-ui-svc-buf-reserve st did gen (vec-ref args 0) (vec-ref args 1) (vec-ref args 2) (vec-ref args 3))))
+                 (if (res/err-p rr) (comm-err st (res/err-err rr)) (let* ((pr (res/ok-val rr)) (rv (cdr pr))) (ok-out (car pr) (map "handle" (uireservation-handle rv) "move_id" (uireservation-move-id rv))))))))
+            ((not (null (member op '("ui_surface_create" "ui_surface_destroy" "ui_surface_revoke" "ui_surface_derive" "ui_surface_reserve_rects" "ui_surface_geometry" "ui_configure_ack" "ui_object_tile" "ui_commit"))))
+             (dispatch-surface-ops st did gen op args))
+            ((not (null (member op '("ui_input_recv" "ui_media_place" "ui_media_close" "ui_media_recv" "ui_audio_play")))) (dispatch-media-ops st did gen op args))
+            ((not (null (member op '("ui_inspect" "ui_inspect_revoke" "ui_sys_confirm_request" "ui_consent_request" "ui_tile_export" "ui_consent_complete" "ui_focus_request"))))
+             (dispatch-consent-inspect-ops st did gen op args))
+            (t (cons st (make-uioutcome (UI-OUT-COMMITTED) "ERR_NOSYS" "ERR_NOSYS" (y/os-err "ERR_NOSYS" (cat "unimplemented or unknown op: " op))))))))))
+  ;; Trap adapter implementing os_sys/OsDriver: if scheduling-gap prelude fired, NEVER let os-fail roll it back (Codex #1)!
+  (def- driver-trap ((kst any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+    (let* ((gp (os-ui-svc-check-watchdog-gap kst (uikernelstate-now-ms kst) (uikernelstate-wall-ms kst) 1000))
+           (st0 (car gp)) (gap-hit (cdr gp))
+           (pr (os-ui-svc-dispatch st0 p op args))
+           (st1 (car pr)) (out (cdr pr)))
+      (cond
+        ((and (fx= (uioutcome-kind out) (UI-OUT-ERR-CLEAN)) gap-hit)
+         (y/os-ok st0 (map "committed" t "gap_committed" t "status" (uioutcome-status out)
+                           "code" (uioutcome-code out) "detail" (uioutcome-payload out))))
+        ((fx= (uioutcome-kind out) (UI-OUT-ERR-CLEAN))
+         (y/os-fail st0 (uioutcome-code out) (uioutcome-payload out)))
+        ((fx= (uioutcome-kind out) (UI-OUT-COMMITTED))
+         (y/os-ok st1 (map "committed" t "status" (uioutcome-status out)
+                           "code" (uioutcome-code out) "detail" (uioutcome-payload out))))
+        (t (y/os-ok st1 (uioutcome-payload out))))))
+  ;; Drain pending composite desktop effects as a vector matching os_sys/os-drain contract (Codex #2)!
+  (def- driver-drain ((kst any)) -> (vec any)
+    (vec (st-set-effects kst nil) (apply vec (uikernelstate-effects kst))))
+  ;; Construct the composite desktop OsDriver with profile 127 | 128 = 255 (Section 3.3).
+  (def os-ui-driver () -> y/OsDriver
+    (y/make-osdriver "os-ui-composite" (OS-PROFILE-COMPOSITE) driver-trap driver-drain)))

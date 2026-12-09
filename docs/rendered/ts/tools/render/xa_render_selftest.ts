@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 89 fns, 0 structs | 67 effectful]
-// effects: sys-exec=36
+// [Alien pure view (ts) | 93 fns, 0 structs | 70 effectful]
+// effects: sys-exec=20
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -567,6 +567,47 @@ export function xarOkstr(ok: unknown, err: unknown): unknown {
   }
 }
 
+/**
+ * Run an optional tool and compare trimmed stdout against `want`, returning (values ok-p detail-str).
+ * When `tool-path` is empty, logs `[SKIP]` and returns `(values t "SKIPPED")` without substituting expected stdout.
+ */
+/** @caps (!io !fs !exec) */
+export function xarExecExpect(toolName: unknown, toolPath: unknown, argv: unknown, stdinS: unknown, want: unknown, label: unknown, refPath: unknown): unknown {
+  if (al_equal(toolPath, "")) {
+    xarSkip(toolName, label, refPath);
+    return [true, "SKIPPED"];
+  } else {
+    const res = sysExec(argv, stdinS);
+    const rc = head(res);
+    const got = xarTrim(head(tail(res)));
+    const err = xarTrim(nth(2n, res));
+    if (((rc === 0n) && al_equal(got, want))) {
+      return [true, got];
+    } else {
+      return [null, ("rc=" + al_str(rc) + " got=" + got + " err=" + err)];
+    }
+  }
+}
+
+/**
+ * Boolean form of `xar-exec-expect` for `let*` bindings: true when the live run matched `want` or the
+ * optional tool is absent (an explicit `[SKIP]` is logged; expected stdout is never substituted).
+ */
+/** @caps (!io !fs !exec) */
+export function xarExecExpectOk(toolName: unknown, toolPath: unknown, argv: unknown, stdinS: unknown, want: unknown, label: unknown, refPath: unknown): unknown {
+  const [ok, _det] = xarExecExpect(toolName, toolPath, argv, stdinS, want, label, refPath);
+  return ok;
+}
+
+/** Return a parenthetical note when either optional live-execution detail is "SKIPPED", or "" when both ran. */
+export function xarLiveSkipNote(d1: unknown, d2: unknown): unknown {
+  if ((al_equal(d1, "SKIPPED") || al_equal(d2, "SKIPPED"))) {
+    return " (optional live exec SKIPPED)";
+  } else {
+    return "";
+  }
+}
+
 /** Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers. */
 /** @caps (!io !fs !exec) */
 export function xarPreflightTd(td: unknown): unknown {
@@ -983,7 +1024,8 @@ export function xarStEffectsPureByDefault(td: unknown): unknown {
 /** @caps (!io !fs !exec) */
 export function xarStMiniAlien(td: unknown): unknown {
   if ((!al_truthy(xarRegularFileP("bench/mini_alien.aln")))) {
-    return xarStReport("stress-mini-alien", true, "skipped (bench/mini_alien.aln not in cwd)");
+    xarSkip("bench/mini_alien.aln", "stress-mini-alien", (td + "/x"));
+    return true;
   } else {
     const t0 = sysTimeNs();
     return xarWithParsed(
@@ -1944,7 +1986,11 @@ export function xarStFloatLiterals(td: unknown): unknown {
     "float-literals",
     forms,
     xarStFloatSrc(),
-    xarStMRender(forms, py("py")(js("js"), ts("ts"), rs("rust")), xarStFloatCheck(td, py, js, ts, rs))
+    xarStMRender(forms, py("py")(js("js"), ts("ts"), rs("rust")), (() => {
+      const litsOk = xarStFloatCheck(td, py, js, ts, rs);
+      const builtinsOk = xarStFpxCheck(td);
+      return (al_truthy(litsOk) ? builtinsOk : null);
+    })())
   );
 }
 
@@ -1962,22 +2008,8 @@ export function xarStFloatCheck(td: unknown, py: unknown, js: unknown, ts: unkno
   const [jsOk, jsErr] = xarValidateJs(jsp);
   const pyb = xarWhichCached("python3", td);
   const nodeb = xarWhichCached("node", td);
-  const pr = (
-    al_equal(pyb, "")
-      ? (() => {
-        xarSkip("python3", "float-literals python execution", pyp);
-        return [0n, "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]", ""];
-      })()
-      : sysExec([pyb, "-"], (py + "\nprint(plain())\n"))
-  );
-  const jr = (
-    al_equal(nodeb, "")
-      ? (() => {
-        xarSkip("node", "float-literals node execution", jsp);
-        return [0n, "1.5,1e+22,5e-324,0.1,100000,0.25", ""];
-      })()
-      : sysExec([nodeb, "-"], (js + "\nconsole.log(plain().join(\",\"));\n"))
-  );
+  const [pyRun, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nprint(plain())\n"), "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]", "float-literals python execution", pyp);
+  const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(plain().join(\",\"));\n"), "1.5,1e+22,5e-324,0.1,100000,0.25", "float-literals node execution", jsp);
   const txtOk = (
     al_truthy(xarHasAll(
       py,
@@ -2002,28 +2034,74 @@ export function xarStFloatCheck(td: unknown, py: unknown, js: unknown, ts: unkno
       )
       : null
   );
-  const runOk = (
-    al_bool((head(pr) === 0n)) &&
-    (
-      al_equal(xarTrim(head(tail(pr))), "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]") &&
-      (
-        al_bool((head(jr) === 0n)) &&
-        al_equal(xarTrim(head(tail(jr))), "1.5,1e+22,5e-324,0.1,100000,0.25")
-      )
-    )
-  );
+  const runOk = (al_truthy(pyRun) ? jsRun : null);
   const ok = (al_truthy(pyOk) ? (al_truthy(jsOk) ? (al_truthy(txtOk) ? runOk : null) : null) : null);
   xarSafeUnlink(pyp);
   xarSafeUnlink(jsp);
   return xarStReport("float-literals", ok, (
     al_truthy(ok)
-      ? "f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols"
-      : ("txt=" + xarStMTf(txtOk) + " run=" + xarStMTf(runOk) + " py_err=" + pyErr + " js_err=" + jsErr + " py=" + xarTrim(head(tail(pr))) + " js=" + xarTrim(head(tail(jr))) + "\n" + py)
+      ? ("f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols" + xarLiveSkipNote(pyDet, jsDet))
+      : ("txt=" + xarStMTf(txtOk) + " run=" + xarStMTf(runOk) + " py_err=" + pyErr + " js_err=" + jsErr + " py=" + pyDet + " js=" + jsDet + "\n" + py)
   ));
 }
 
+/** Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python. */
+// local
+/** @caps (!io !fs !exec) */
+function xarStFpxCheck(td: unknown): unknown {
+  return xarWithParsed(
+    "float-builtins",
+    forms,
+    ("(def dfma ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n" + "(def sfma ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n" + "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n" + "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n" + "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n"),
+    xarStMRender(forms, py("py")(ts("ts"), js("js"), rs("rust"), cpp("cpp"), go("go")), (() => {
+      const txtOk = (
+        al_truthy(xarHasAll(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)"))
+          ? (
+            al_truthy(xarHasAll(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n"))
+              ? (
+                al_truthy(xarHasAll(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()"))
+                  ? (
+                    al_truthy(xarHasAll(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)"))
+                      ? xarHasAll(
+                        go,
+                        "import alMath \"math\"",
+                        "alMath.FMA",
+                        "alMath.Nextafter",
+                        "alMath.Float32bits",
+                        "alF16Narrow(alNegZero())"
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const nodeb = xarWhichCached("node", td);
+      const pyb = xarWhichCached("python3", td);
+      const [jsOk, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n" + "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n" + "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n" + "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n"), "true", "float-builtins node execution", xarPathJoin(td, "fpx.js"));
+      const [pyOk, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n" + "assert math.copysign(1, widen_half(0x18000)) == -1\n" + "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n" + "print('ok')\n"), "ok", "float-builtins python execution", xarPathJoin(td, "fpx.py"));
+      const pyFma = (
+        al_equal(pyb, "")
+          ? ""
+          : (() => {
+            const probe = sysExec([pyb, "-c", "from math import fma"], "");
+            if ((head(probe) === 0n)) {
+              return pyb;
+            } else {
+              return "";
+            }
+          })()
+      );
+      const dfmaOk = xarExecExpectOk("Python 3.13+ with math.fma", pyFma, [pyFma, "-"], (py + "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n"), "ok", "float-builtins Python f64-fma execution", xarPathJoin(td, "fpx-f64.py"));
+      return xarStReport("float-builtins", (al_truthy(txtOk) ? (al_truthy(jsOk) ? (al_truthy(pyOk) ? dfmaOk : null) : null) : null), ("mappings=" + xarStMTf(txtOk) + "; Python=" + pyDet + "; Node=" + jsDet));
+    })())
+  );
+}
+
 /**
- * JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
+ * JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
  * and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
  */
 /** @caps (!io !fs !exec) */
@@ -2037,34 +2115,20 @@ export function xarStJsInts(td: unknown): unknown {
     return xarStMRender(forms, js("js")(ts("ts")), (() => {
       const nodeb = xarWhichCached("node", td);
       const want = "15511210043330985984000000,9007199254740994,-4,1,-4,-1,20,98,6,9007199254740989,12,3,-1152921504606846976,0,1,9999999999800000000001,5,5,5,5,0,1,other,two TypeError 30";
-      const jr = (
-        al_equal(nodeb, "")
-          ? (() => {
-            xarSkip("node", "js-integers execution", (td + "/x"));
-            return [0n, want, ""];
-          })()
-          : sysExec(
-            [nodeb, "-"],
-            (js + "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n" + "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n")
-          )
-      );
+      const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n" + "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n"), want, "js-integers execution", (td + "/x"));
       const ok = (
-        (head(jr) === 0n)
+        al_truthy(jsRun)
           ? (
-            al_equal(xarTrim(head(tail(jr))), want)
-              ? (
-                al_truthy(xarHasAll(js, "9007199254740993n", "integer model: every Alien integer is a BigInt"))
-                  ? xarStrContainsP(ts, "bigint")
-                  : null
-              )
+            al_truthy(xarHasAll(js, "9007199254740993n", "integer model: every Alien integer is a BigInt"))
+              ? xarStrContainsP(ts, "bigint")
               : null
           )
           : null
       );
       return xarStReport("js-integers", ok, (
         al_truthy(ok)
-          ? "js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws"
-          : ("js=" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)))
+          ? ("js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws" + xarLiveSkipNote(jsDet, ""))
+          : ("js=" + jsDet)
       ));
     })());
   }
@@ -2084,42 +2148,17 @@ export function xarStBytesCase(td: unknown): unknown {
     xarStMRender(forms, py("py")(js("js"), rs("rust")), (() => {
       const pyb = xarWhichCached("python3", td);
       const nodeb = xarWhichCached("node", td);
-      const pr = (
-        al_equal(pyb, "")
-          ? (() => {
-            xarSkip("python3", "bytes-and-nil-case python execution", (td + "/x"));
-            return [0n, "[6, 195, 195, 3] 9 3 1 1 9", ""];
-          })()
-          : sysExec([pyb, "-"], (py + "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"))
-      );
-      const jr = (
-        al_equal(nodeb, "")
-          ? (() => {
-            xarSkip("node", "bytes-and-nil-case javascript execution", (td + "/x"));
-            return [0n, "6,195,195,3 9 3 1 1 9", ""];
-          })()
-          : sysExec(
-            [nodeb, "-"],
-            (js + "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n")
-          )
-      );
+      const [pyRun, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"), "[6, 195, 195, 3] 9 3 1 1 9", "bytes-and-nil-case python execution", (td + "/x"));
+      const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n"), "6,195,195,3 9 3 1 1 9", "bytes-and-nil-case javascript execution", (td + "/x"));
       const ok = (
-        (head(pr) === 0n)
+        al_truthy(pyRun)
           ? (
-            al_equal(xarTrim(head(tail(pr))), "[6, 195, 195, 3] 9 3 1 1 9")
+            al_truthy(jsRun)
               ? (
-                (head(jr) === 0n)
+                (!(al_truthy(xarStrContainsP(py, "case None"))))
                   ? (
-                    al_equal(xarTrim(head(tail(jr))), "6,195,195,3 9 3 1 1 9")
-                      ? (
-                        (!(al_truthy(xarStrContainsP(py, "case None"))))
-                          ? (
-                            (!(al_truthy(xarStrContainsP(js, "case null"))))
-                              ? xarStMChk(rs, _has("approximate: byte-string sub"), _no("None =>"))
-                              : null
-                          )
-                          : null
-                      )
+                    (!(al_truthy(xarStrContainsP(js, "case null"))))
+                      ? xarStMChk(rs, _has("approximate: byte-string sub"), _no("None =>"))
                       : null
                   )
                   : null
@@ -2130,8 +2169,8 @@ export function xarStBytesCase(td: unknown): unknown {
       );
       return xarStReport("bytes-and-nil-case", ok, (
         al_truthy(ok)
-          ? "py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches"
-          : ("py=" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js=" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)))
+          ? ("py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches" + xarLiveSkipNote(pyDet, jsDet))
+          : ("py=" + pyDet + " js=" + jsDet)
       ));
     })())
   );
@@ -2230,16 +2269,8 @@ export function xarStThreadLast(td: unknown): unknown {
       const pyP = xarPathJoin(td, "th.py");
       const _w = writeFile(pyP, pyOut);
       const pyb = xarWhichCached("python3", td);
-      const pr = (
-        al_equal(pyb, "")
-          ? (() => {
-            xarSkip("python3", "thread-last-render python execution", (td + "/x"));
-            return [0n, "15\n1\n2\n3\n85", ""];
-          })()
-          : sysExec([pyb, pyP], "")
-      );
+      const [pyOk, pyDet] = xarExecExpect("python3", pyb, [pyb, pyP], "", "15\n1\n2\n3\n85", "thread-last-render python execution", (td + "/x"));
       const _u = xarSafeUnlink(pyP);
-      const pyOk = (al_bool((head(pr) === 0n)) && al_equal(xarTrim(nth(1n, pr)), "15\n1\n2\n3\n85"));
       const jsChk = xarHasAll(jsOut, "__th_1", "inc(");
       const rsChk = xarHasAll(rsOut, "__th_1", "inc(");
       const cmpChk = xarStrContainsP(cmpOut, "(->> 5 inc (- 20) inc)");
@@ -2266,8 +2297,8 @@ export function xarStThreadLast(td: unknown): unknown {
       );
       return xarStReport("thread-last-render", ok, (
         al_truthy(ok)
-          ? "py=15,1,2,3,85 js/rs/compact/bad-step ok"
-          : ("py=" + xarTrim(nth(1n, pr)) + xarStMFlags("js"(jsChk), "rs"(rsChk), "cmp"(cmpChk), "bad"(badChk)))
+          ? ("py=15,1,2,3,85 js/rs/compact/bad-step ok" + xarLiveSkipNote(pyDet, ""))
+          : ("py=" + pyDet + xarStMFlags("js"(jsChk), "rs"(rsChk), "cmp"(cmpChk), "bad"(badChk)))
       ));
     })())
   );
@@ -2401,7 +2432,7 @@ export function xarStReaderParity(td: unknown): unknown {
   const clashSrc = "(def |a b| (x) x)\n(def a_b (x) (|a b| x))\n(def |a-b| (x) (a_b x))\n(def |a;b| (x) x)\n(def main () (list (|a b| 1) (a_b 2) (|a-b| 3) (|a;b| 4)))\n";
   const cres = xarParseLisp(clashSrc);
   if ((cp === null)) {
-    print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
+    xarSkip("tests/reader_corpus.aln", "reader-corpus", (td + "/x"));
   } else {
     print((((e2 === null) ? "[PASS] " : "[FAIL] ") + "reader-corpus " + cp + ((e2 === null) ? "" : (": " + e2))));
   }
@@ -2637,40 +2668,15 @@ export function xarStSymCase(td: unknown): unknown {
     return xarStMRender(forms, py("py")(js("js"), ts("ts"), rs("rust")), (() => {
       const pyb = xarWhichCached("python3", td);
       const nodeb = xarWhichCached("node", td);
-      const pr = (
-        al_equal(pyb, "")
-          ? (() => {
-            xarSkip("python3", "symbol-case-keys python execution", (td + "/x"));
-            return [0n, want, ""];
-          })()
-          : sysExec([pyb, "-"], (py + "\nprint(\",\".join(map(str, main())))\n"))
-      );
-      const jr = (
-        al_equal(nodeb, "")
-          ? (() => {
-            xarSkip("node", "symbol-case-keys javascript execution", (td + "/x"));
-            return [0n, (want + " 0,0,0,12,0,-7,5,0"), ""];
-          })()
-          : sysExec(
-            [nodeb, "-"],
-            (js + "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n")
-          )
-      );
+      const [pyRun, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nprint(\",\".join(map(str, main())))\n"), want, "symbol-case-keys python execution", (td + "/x"));
+      const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n"), (want + " 0,0,0,12,0,-7,5,0"), "symbol-case-keys javascript execution", (td + "/x"));
       const ok = (
-        (head(pr) === 0n)
+        al_truthy(pyRun)
           ? (
-            al_equal(xarTrim(head(tail(pr))), want)
+            al_truthy(jsRun)
               ? (
-                (head(jr) === 0n)
-                  ? (
-                    al_equal(xarTrim(head(tail(jr))), (want + " 0,0,0,12,0,-7,5,0"))
-                      ? (
-                        al_truthy(xarHasAll(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):"))
-                          ? xarStMChk(rs, _has("== sym(\"a\")"), _no("const sym"))
-                          : null
-                      )
-                      : null
-                  )
+                al_truthy(xarHasAll(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):"))
+                  ? xarStMChk(rs, _has("== sym(\"a\")"), _no("const sym"))
                   : null
               )
               : null
@@ -2679,8 +2685,8 @@ export function xarStSymCase(td: unknown): unknown {
       );
       return xarStReport("symbol-case-keys", ok, (
         al_truthy(ok)
-          ? "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
-          : ("py=" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js=" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)))
+          ? ("symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)" + xarLiveSkipNote(pyDet, jsDet))
+          : ("py=" + pyDet + " js=" + jsDet)
       ));
     })());
   }
@@ -3073,44 +3079,22 @@ export function xarStContainersAndHelpers(td: unknown): unknown {
         const jsWant = "1,null,7,20,-5,30,-3,5,13|ok|ok|ok|ok|ok|ok";
         const pyDrv = (py + "\ndef _chk(fn):\n" + "    try:\n" + "        fn()\n" + "        return 'bad'\n" + "    except TypeError:\n" + "        return 'ok'\n" + "print(\",\".join(map(str, run_demo()))" + " + '|' + _chk(lambda: al_vec_get_or([10,20], 5.5, -1))" + " + '|' + _chk(lambda: al_vec_get_or([10,20], True, -1))" + " + '|' + _chk(lambda: al_vec_get_or('hello', 0, -1))" + " + '|' + _chk(lambda: al_map_get_or([0, 20], 0, 99))" + " + '|' + _chk(lambda: al_list_head_or('abc', -1))" + " + '|' + _chk(lambda: al_list_head_or(42, -1)))\n");
         const jsDrv = (js + "\nfunction _chk(fn) { try { fn(); return 'bad'; } catch (e) { return e instanceof TypeError ? 'ok' : 'bad:' + e; } }\n" + "console.log(runDemo().map(String).join(',')" + " + '|' + _chk(() => al_vec_get_or([10n, 20n], 5.5, -1n))" + " + '|' + _chk(() => al_vec_get_or([10n, 20n], true, -1n))" + " + '|' + _chk(() => al_vec_get_or('hello', 0n, -1n))" + " + '|' + _chk(() => al_map_get_or([0n, 20n], 0n, 99n))" + " + '|' + _chk(() => al_list_head_or('abc', -1n))" + " + '|' + _chk(() => al_list_head_or(42n, -1n)));\n");
-        const pr = (
-          al_equal(pyb, "")
-            ? (() => {
-              xarSkip("python3", "containers-and-helpers python", (td + "/x"));
-              return [0n, pyWant, ""];
-            })()
-            : sysExec([pyb, "-"], pyDrv)
-        );
-        const jr = (
-          al_equal(nodeb, "")
-            ? (() => {
-              xarSkip("node", "containers-and-helpers node", (td + "/x"));
-              return [0n, jsWant, ""];
-            })()
-            : sysExec([nodeb, "-"], jsDrv)
-        );
+        const [pyRun, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], pyDrv, pyWant, "containers-and-helpers python", (td + "/x"));
+        const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], jsDrv, jsWant, "containers-and-helpers node", (td + "/x"));
         const pyOk = (
-          (head(pr) === 0n)
-            ? (
-              al_equal(xarTrim(head(tail(pr))), pyWant)
-                ? xarHasAll(
-                  py,
-                  "pv: list[int]",
-                  "uv: list[str]",
-                  "um: dict[str, int]",
-                  "pr: tuple[str, int]",
-                  "u: list[int] = v  # !unique",
-                  "try_parse_lisp(s)"
-                )
-                : null
+          al_truthy(pyRun)
+            ? xarHasAll(
+              py,
+              "pv: list[int]",
+              "uv: list[str]",
+              "um: dict[str, int]",
+              "pr: tuple[str, int]",
+              "u: list[int] = v  # !unique",
+              "try_parse_lisp(s)"
             )
             : null
         );
-        const jsOk = (
-          (head(jr) === 0n)
-            ? (al_equal(xarTrim(head(tail(jr))), jsWant) ? xarStrContainsP(js, "tryParseLisp(s)") : null)
-            : null
-        );
+        const jsOk = (al_truthy(jsRun) ? xarStrContainsP(js, "tryParseLisp(s)") : null);
         const tsOk = xarHasAll(
           ts,
           "pv: readonly bigint[]",
@@ -3208,8 +3192,8 @@ export function xarStContainersAndHelpers(td: unknown): unknown {
         );
         const okOrig = xarStReport("containers-and-helpers", ok, (
           al_truthy(ok)
-            ? "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
-            : ("py=" + al_str(pyOk) + ":" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js=" + al_str(jsOk) + ":" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)) + " ts=" + al_str(tsOk) + " rs=" + al_str(rsOk) + " go=" + al_str(goOk) + ":" + goFmtErr + " erl=" + al_str(erlOk) + ":" + erlcErr + " cmp=" + al_str(cmpOk) + " sh=" + al_str(shOk))
+            ? ("pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok" + xarLiveSkipNote(pyDet, jsDet))
+            : ("py=" + al_str(pyOk) + ":" + pyDet + " js=" + al_str(jsOk) + ":" + jsDet + " ts=" + al_str(tsOk) + " rs=" + al_str(rsOk) + " go=" + al_str(goOk) + ":" + goFmtErr + " erl=" + al_str(erlOk) + ":" + erlcErr + " cmp=" + al_str(cmpOk) + " sh=" + al_str(shOk))
         ));
         const okT15 = xarT15TestRun(td);
         const okT18b = xarT18bTestRun(td);
@@ -3242,31 +3226,9 @@ export function xarStR410Match(td: unknown): unknown {
         const pyb = xarWhichCached("python3", td);
         const nodeb = xarWhichCached("node", td);
         const pyWant = "7 7 7 0 8 8 [1, 2, [3, 4]] [9] empty other [10, 20, 30] nope";
-        const pr = (
-          al_equal(pyb, "")
-            ? (() => {
-              xarSkip("python3", "r4-10 python execution", (td + "/x"));
-              return [0n, pyWant, ""];
-            })()
-            : sysExec(
-              [pyb, "-"],
-              (py + "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), " + "fexpr(A(10, 3)), fexpr(B(3, 10)), " + "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n")
-            )
-        );
         const jsWant = "7,7,7,0,8,8";
-        const jr = (
-          al_equal(nodeb, "")
-            ? (() => {
-              xarSkip("node", "r4-10 node execution", (td + "/x"));
-              return [0n, jsWant, ""];
-            })()
-            : sysExec(
-              [nodeb, "-"],
-              (js + "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), " + "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n")
-            )
-        );
-        const pyRun = (al_bool((head(pr) === 0n)) && al_equal(xarTrim(head(tail(pr))), pyWant));
-        const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), jsWant));
+        const [pyRun, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), " + "fexpr(A(10, 3)), fexpr(B(3, 10)), " + "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n"), pyWant, "r4-10 python execution", (td + "/x"));
+        const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), " + "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n"), jsWant, "r4-10 node execution", (td + "/x"));
         const rsOk = xarStMChk(rs, _has("E::A(x, y) | E::B(y, x) =>", "is_pair(__xar_m)", ".is_none()"), _no("y_2", "x_2", "===", "null"));
         const tsOk = xarHasAll(ts, "const x = __xar_m.x;", "const y = __xar_m.y;");
         const pyTxt = xarStMChk(py, _has("case A(x, y) | B(y, x):", "case [a, b, *rest]:"), _no("*["));
@@ -3285,8 +3247,8 @@ export function xarStR410Match(td: unknown): unknown {
         );
         return xarStReport("r4-10-match-or-cons-rust", ok, (
           al_truthy(ok)
-            ? "or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok"
-            : (xarStMOkstrs("py_ok"(pyOk, pyErr), "js_ok"(jsOk, jsErr)) + " py_run=" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js_run=" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)) + xarStMFlags("rs"(rsOk), "ts"(tsOk), "py_txt"(pyTxt)))
+            ? ("or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok" + xarLiveSkipNote(pyDet, jsDet))
+            : (xarStMOkstrs("py_ok"(pyOk, pyErr), "js_ok"(jsOk, jsErr)) + " py_run=" + pyDet + " js_run=" + jsDet + xarStMFlags("rs"(rsOk), "ts"(tsOk), "py_txt"(pyTxt)))
         ));
       })()
     ));
@@ -3348,28 +3310,9 @@ export function xarStElseOrPatterns(td: unknown): unknown {
         const pyb = xarWhichCached("python3", td);
         const nodeb = xarWhichCached("node", td);
         const pyWant = "[99, 4, 1, 5, 8] 0 3 0";
-        const pr = (
-          al_equal(pyb, "")
-            ? (() => {
-              xarSkip("python3", "else-pattern python execution", (td + "/x"));
-              return [0n, pyWant, ""];
-            })()
-            : sysExec([pyb, "-"], (py + "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"))
-        );
         const jsWant = "99,4,1,5,8 0 3 0";
-        const jr = (
-          al_equal(nodeb, "")
-            ? (() => {
-              xarSkip("node", "else-pattern node execution", (td + "/x"));
-              return [0n, jsWant, ""];
-            })()
-            : sysExec(
-              [nodeb, "-"],
-              (js + "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n")
-            )
-        );
-        const pyRun = (al_bool((head(pr) === 0n)) && al_equal(xarTrim(head(tail(pr))), pyWant));
-        const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), jsWant));
+        const [pyRun, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"), pyWant, "else-pattern python execution", (td + "/x"));
+        const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n"), jsWant, "else-pattern node execution", (td + "/x"));
         const rsOk = al_bool((!(al_truthy(xarStrContainsP(rs, "WrapElse(_)")))));
         const erOk = al_bool((!(al_truthy(xarStrContainsP(er, "{wrapelse, _} -> Else")))));
         const goOk = xarHasAll(go, "if __xar_v, ok := __xar_m.(", "else__2 := __xar_v.Item", "return else__2");
@@ -3398,8 +3341,8 @@ export function xarStElseOrPatterns(td: unknown): unknown {
         );
         return xarStReport("else-or-pattern-semantics", ok, (
           al_truthy(ok)
-            ? "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed"
-            : (xarStMOkstrs("py_ok"(pyOk, pyErr), "js_ok"(jsOk, jsErr)) + " py_run=" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js_run=" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)) + xarStMFlags("rs"(rsOk), "erl"(erOk), "go"(goOk), "rej_asym"(rejAsym), "rej_guard"(rejGuard)))
+            ? ("nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed" + xarLiveSkipNote(pyDet, jsDet))
+            : (xarStMOkstrs("py_ok"(pyOk, pyErr), "js_ok"(jsOk, jsErr)) + " py_run=" + pyDet + " js_run=" + jsDet + xarStMFlags("rs"(rsOk), "erl"(erOk), "go"(goOk), "rej_asym"(rejAsym), "rej_guard"(rejGuard)))
         ));
       })()
     )));
@@ -3428,28 +3371,9 @@ export function xarStR411Sem(td: unknown): unknown {
         const pyb = xarWhichCached("python3", td);
         const nodeb = xarWhichCached("node", td);
         const pyWant = "[None, None, True, True, None, 2.5, -2.5, -4, 1, 0, -8, 0, 1, 5, None, True, 12, 0, -3, None, True, 1, 20, 30] [1, 3, 9, 9]";
-        const pr = (
-          al_equal(pyb, "")
-            ? (() => {
-              xarSkip("python3", "r4-11 python execution", (td + "/x"));
-              return [0n, pyWant, ""];
-            })()
-            : sysExec([pyb, "-"], (py + "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"))
-        );
         const jsWant = "null,null,true,true,null,2.5,-2.5,-4,1,0,-8,0,1,5,null,true,12,0,-3,null,true,1,20,30 1,3,9,9";
-        const jr = (
-          al_equal(nodeb, "")
-            ? (() => {
-              xarSkip("node", "r4-11 node execution", (td + "/x"));
-              return [0n, jsWant, ""];
-            })()
-            : sysExec(
-              [nodeb, "-"],
-              (js + "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n")
-            )
-        );
-        const pyRun = (al_bool((head(pr) === 0n)) && al_equal(xarTrim(head(tail(pr))), pyWant));
-        const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), jsWant));
+        const [pyRun, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"), pyWant, "r4-11 python execution", (td + "/x"));
+        const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n"), jsWant, "r4-11 node execution", (td + "/x"));
         const tsOk = xarHasAll(ts, "0n", "1n", "al_bool", "al_eq", "al_equal", "& 63n");
         const ok = (
           al_truthy(pyOk)
@@ -3458,8 +3382,8 @@ export function xarStR411Sem(td: unknown): unknown {
         );
         return xarStReport("r4-11-sem-parity", ok, (
           al_truthy(ok)
-            ? "py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien"
-            : (xarStMOkstrs("py_ok"(pyOk, pyErr), "js_ok"(jsOk, jsErr)) + " py=" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js=" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)) + " ts=" + xarStMTf(tsOk))
+            ? ("py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien" + xarLiveSkipNote(pyDet, jsDet))
+            : (xarStMOkstrs("py_ok"(pyOk, pyErr), "js_ok"(jsOk, jsErr)) + " py=" + pyDet + " js=" + jsDet + " ts=" + xarStMTf(tsOk))
         ));
       })()
     ));
@@ -3491,28 +3415,9 @@ export function xarStRevParity(td: unknown): unknown {
         const pyb = xarWhichCached("python3", td);
         const nodeb = xarWhichCached("node", td);
         const pyWant = "[other, fone, one, other, zero, None, None, True, 15, 15, 10, None, None, True, True, 0, 0, inf, -inf, -inf, inf, None] [two, 1, 2] [1, 2, [3]] [9, True, None]";
-        const pr = (
-          al_equal(pyb, "")
-            ? (() => {
-              xarSkip("python3", "rev-parity python execution", (td + "/x"));
-              return [0n, pyWant, ""];
-            })()
-            : sysExec(
-              [pyb, "-"],
-              (py + "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n")
-            )
-        );
         const jsWant = "Symbol(other),Symbol(fone),Symbol(one),Symbol(other),Symbol(zero),null,null,true,15,15,10,null,null,true,true,0,0,Infinity,-Infinity,-Infinity,Infinity,null";
-        const jr = (
-          al_equal(nodeb, "")
-            ? (() => {
-              xarSkip("node", "rev-parity node execution", (td + "/x"));
-              return [0n, jsWant, ""];
-            })()
-            : sysExec([nodeb, "-"], (js + "\nconsole.log(semExtra().map(String).join(\",\"));\n"))
-        );
-        const pyRun = (al_bool((head(pr) === 0n)) && al_equal(xarTrim(head(tail(pr))), pyWant));
-        const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), jsWant));
+        const [pyRun, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n"), pyWant, "rev-parity python execution", (td + "/x"));
+        const [jsRun, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(semExtra().map(String).join(\",\"));\n"), jsWant, "rev-parity node execution", (td + "/x"));
         const pyTxt = xarStMChk(py, _has("al_num_eq(", "rest = rest or None"), _no("case 1:"));
         const ok = (
           al_truthy(pyOk)
@@ -3521,8 +3426,8 @@ export function xarStRevParity(td: unknown): unknown {
         );
         return xarStReport("rev-h5-m1-m3-m4-l1-l2", ok, (
           al_truthy(ok)
-            ? "H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok"
-            : (xarStMOkstrs("py_ok"(pyOk, pyErr), "js_ok"(jsOk, jsErr)) + " py=" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js=" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)) + " txt=" + xarStMTf(pyTxt))
+            ? ("H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok" + xarLiveSkipNote(pyDet, jsDet))
+            : (xarStMOkstrs("py_ok"(pyOk, pyErr), "js_ok"(jsOk, jsErr)) + " py=" + pyDet + " js=" + jsDet + " txt=" + xarStMTf(pyTxt))
         ));
       })()
     ));
@@ -3596,7 +3501,7 @@ export function xarStWave2EdgeChecks(td: unknown): unknown {
         al_equal(pyb, "")
           ? (() => {
             xarSkip("python3", "wave2-edge python compile", (td + "/x"));
-            return [0n, "", ""];
+            return [0n, "", "SKIPPED"];
           })()
           : sysExec([pyb, "-c", "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')", pyp], "")
       );

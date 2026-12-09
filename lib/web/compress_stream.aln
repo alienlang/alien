@@ -1,0 +1,234 @@
+;;; lib/web/compress_stream.aln -- Pure bounded-chunk streaming gzip/zlib encoder, HTTP chunk framing, and E4 sidecar digest
+;;; 100% pure (--caps none --strict-types) and wasm32-clean. Enforces Wave 8 §6.5 and §5.8 E4:
+;;; affine CStream handle (shaped like AeadStream), 0..65,535 B pushes with empty-push no-op, bit-carry across
+;;; chunks, CompressPublic-only streaming policy with BREACH Tier-1 floor, and O(1)-memory 64 KiB chained SHA-256.
+
+(module web.compress_stream
+  (export
+    StreamCoding StreamGzip StreamZlib
+    CStreamSt CStream
+    cstream-new cstream-init cstream-push! cstream-finish! cstream-out cstream-total-in cstream-finished-p
+    http-chunk-frame http-chunk-last
+    compress-stream-decide
+    SidecarDigest sidecar-digest-new sidecar-digest-update sidecar-digest-finish sidecar-digest-hex
+    sidecar-digest-bytes sidecar-bytes->hex sidecar-gzip-header sidecar-max-size)
+
+  (import result :as res)
+  (import crypto :as c)
+  (import deflate :as df)
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import web.compress_core :as cmpc)
+
+  ;; Streaming container coding supported in Wave 8 (gzip for offline sidecars, zlib for future transport).
+  (data StreamCoding
+    (StreamGzip)
+    (StreamZlib))
+
+  ;; Opaque running state of one streaming compression handle (O(1) memory between pushes).
+  (struct CStreamSt
+    (coding StreamCoding)
+    (level i64)
+    (crc i64)
+    (adler i64)
+    (total i64)
+    (pbits i64)
+    (pcnt i64)
+    (started bool)
+    (finished bool))
+
+  ;; Affine streaming compression handle (:out holds the last push/finish result).
+  (type CStream (!record (:st CStreamSt) (:out (res/Result str str))))
+
+  ;; Maximum safe integer count matching JS 2^53 - 1 and §6.5 total-input bound.
+  (def- MAX-STREAM-BYTES () -> i64 9007199254740991)
+
+  ;; Fixed 10-byte RFC 1952 gzip header written by streaming gzip and required at sidecar admission.
+  (def sidecar-gzip-header () -> str
+    (bytes-concat (list (bytes-byte 31) (bytes-byte 139) (bytes-byte 8) (bytes-byte 0)
+                        (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                        (bytes-byte 0) (bytes-byte 255))))
+
+  ;; Fixed 2-byte RFC 1950 zlib header (78 9c, default deflate window 32 KiB).
+  (def- zlib-header () -> str
+    (cat (bytes-byte 120) (bytes-byte 156)))
+
+  ;; Container header bytes for coding c.
+  (def- coding-header ((c StreamCoding)) -> str
+    (match c
+      ((StreamGzip) (sidecar-gzip-header))
+      ((StreamZlib) (zlib-header))))
+
+  ;; Encode unsigned 32-bit integer big-endian (4 bytes).
+  (def- u32be ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255))
+                        (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand v 255)))))
+
+  ;; Encode unsigned 64-bit integer big-endian (8 bytes; fits fixnum domain 0 <= v < 2^60).
+  (def- u64be ((v i64)) -> str
+    (cat (u32be (fxshr v 32)) (u32be (fxand v 4294967295))))
+
+  ;; Create a new affine streaming compressor; an invalid level yields a closed handle with :out Err.
+  (def cstream-new ((c StreamCoding) (level i64)) -> CStream
+    (let ((ok (and (fx>= level 0) (fx<= level 9))))
+      (map ':st (make-cstreamst c (if ok level 0) 0 1 0 0 0 nil (not ok))
+           ':out (if ok (res/Ok "") (res/Err "compress-stream: level must be 0..9")))))
+
+  ;; Alias for cstream-new.
+  (def cstream-init ((c StreamCoding) (level i64)) -> CStream
+    (cstream-new c level))
+
+  ;; Last result of a compression stream (borrowed: the handle stays uniquely owned by the caller).
+  (def cstream-out ((s (&record (:st CStreamSt) (:out (res/Result str str))))) -> (res/Result str str)
+    (get s ':out))
+
+  ;; Total uncompressed bytes accepted by the stream so far (borrowed).
+  (def cstream-total-in ((s (&record (:st CStreamSt) (:out (res/Result str str))))) -> i64
+    (cstreamst-total (get s ':st)))
+
+  ;; True iff the stream is finished or closed (borrowed).
+  (def cstream-finished-p ((s (&record (:st CStreamSt) (:out (res/Result str str))))) -> bool
+    (cstreamst-finished (get s ':st)))
+
+  ;; Update state and :out into the consumed affine CStream handle.
+  (def- cstream-put ((s CStream) (st CStreamSt) (out (res/Result str str))) -> CStream
+    (let (((s1 CStream) (put s ':st st))) (put s1 ':out out)))
+
+  ;; Push one chunk (0..65,535 bytes) into the affine stream; "" is a no-op, >=65,536 B fails leaving state unchanged.
+  (def cstream-push! ((s CStream) (chunk str)) -> CStream
+    (let* ((st (get s ':st)) (n (len chunk)) (tot (cstreamst-total st)))
+      (cond
+        ((cstreamst-finished st) (cstream-put s st (res/Err "finished")))
+        ((fx= n 0) (cstream-put s st (res/Ok "")))
+        ((fx> n 65535) (cstream-put s st (res/Err "chunk-too-large")))
+        ((fx> n (fx- (MAX-STREAM-BYTES) tot)) (cstream-put s st (res/Err "stream-too-large")))
+        (t
+         (let* ((cod (cstreamst-coding st))
+                (dc (df/deflate-compress-chunk chunk (cstreamst-level st) nil
+                                               (cstreamst-pbits st) (cstreamst-pcnt st)))
+                (hdr (if (cstreamst-started st) "" (coding-header cod)))
+                (out-bytes (if (equal hdr "") (df/deflatechunk-bytes dc) (cat hdr (df/deflatechunk-bytes dc))))
+                (ncrc (match cod ((StreamGzip) (df/crc32-update (cstreamst-crc st) chunk)) (_ (cstreamst-crc st))))
+                (nadl (match cod ((StreamZlib) (df/adler32-update (cstreamst-adler st) chunk)) (_ (cstreamst-adler st))))
+                (st1 (make-cstreamst cod (cstreamst-level st) ncrc nadl (fx+ tot n)
+                                     (df/deflatechunk-pending-bits dc) (df/deflatechunk-pending-cnt dc) t nil)))
+           (cstream-put s st1 (res/Ok out-bytes)))))))
+
+  ;; Finish the affine stream, emitting header (if empty), final DEFLATE block, and gzip/zlib trailer.
+  (def cstream-finish! ((s CStream)) -> CStream
+    (let ((st (get s ':st)))
+      (if (cstreamst-finished st)
+        (cstream-put s st (res/Err "finished"))
+        (let* ((cod (cstreamst-coding st))
+               (hdr (if (cstreamst-started st) "" (coding-header cod)))
+               (dc (df/deflate-compress-chunk "" (cstreamst-level st) t
+                                              (cstreamst-pbits st) (cstreamst-pcnt st)))
+               (tr (match cod
+                     ((StreamGzip) (cat (bytes-u32 (fxand (cstreamst-crc st) 4294967295))
+                                        (bytes-u32 (fxand (cstreamst-total st) 4294967295))))
+                     ((StreamZlib) (u32be (fxand (cstreamst-adler st) 4294967295)))))
+               (st1 (make-cstreamst cod (cstreamst-level st) (cstreamst-crc st) (cstreamst-adler st)
+                                    (cstreamst-total st) 0 0 t t)))
+          (cstream-put s st1 (res/Ok (cat hdr (df/deflatechunk-bytes dc) tr)))))))
+
+  ;; Encode non-negative integer n as lowercase ASCII hexadecimal digits.
+  (def- hex-u64-loop ((n i64) (acc (list i64))) -> str
+    (if (fx= n 0)
+      (hex-digits-str (if (null acc) (list 0) acc) (strbuf-new 16))
+      (hex-u64-loop (fxshr n 4) (cons (fxand n 15) acc))))
+
+  ;; Materialize a list of nibbles (0..15) as lowercase ASCII hex characters.
+  (def- hex-digits-str ((ns (list i64)) (sb !strbuf)) -> str
+    (if (null ns)
+      (strbuf-to-str sb)
+      (let ((d (car ns)))
+        (hex-digits-str (cdr ns) (strbuf-push-byte! sb (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))))
+
+  ;; Format one RFC 9112 section 7.1 HTTP/1.1 chunked-transfer frame (empty string yields "").
+  (def http-chunk-frame ((bytes str)) -> str
+    (let ((n (len bytes)))
+      (if (fx= n 0) "" (cat (hex-u64-loop n nil) "\r\n" bytes "\r\n"))))
+
+  ;; Return the RFC 9112 section 7.1 terminal zero-length chunk frame.
+  (def http-chunk-last () -> str "0\r\n\r\n")
+
+  ;; Admit dynamic streaming compression ONLY for CompressPublic routes passing the Wave 7 BREACH Tier-1 floor.
+  (def compress-stream-decide ((plan cmpc/CompressPlan) (policy cmpc/CompressPolicy)
+                               (req wt/WebReq) (env wt/ReqEnv) (head wt/WebResp)) -> cmpc/CompressDecision
+    (match policy
+      ((cmpc/CompressPublic _) (cmpc/compress-decide plan policy req env head))
+      (_ (cmpc/CompressSkip (cmpc/SkipPolicy) nil))))
+
+  ;; ===========================================================================
+  ;; Co-sign Row E4: O(1)-memory chained 64 KiB SHA-256 identity digest
+  ;; ===========================================================================
+
+  ;; O(1)-memory running state for E4 chained 64 KiB SHA-256 digest (32 B hash + <=64 KiB reassembly buffer).
+  (struct SidecarDigest
+    (h str)
+    (buf str)
+    (chunks i64)
+    (total i64))
+
+  ;; Initialize E4 digest with h_0 = SHA-256("aw8/sidecar-digest/v1").
+  (def sidecar-digest-new () -> SidecarDigest
+    (make-sidecardigest (c/sha256 "aw8/sidecar-digest/v1") "" 0 0))
+
+  ;; Fold piece[off..plen) through the 64 KiB reassembly buffer, hashing exact 65,536-byte non-final chunks.
+  (def- digest-update-loop ((d SidecarDigest) (piece str) (off i64) (plen i64)) -> SidecarDigest
+    (if (fx>= off plen)
+      d
+      (let* ((buf (sidecardigest-buf d))
+             (blen (len buf))
+             (need (fx- 65536 blen))
+             (avail (fx- plen off)))
+        (if (fx< avail need)
+          (make-sidecardigest (sidecardigest-h d) (cat buf (sub piece off plen))
+                              (sidecardigest-chunks d) (fx+ (sidecardigest-total d) avail))
+          (let* ((chunk (if (fx= blen 0)
+                          (sub piece off (fx+ off 65536))
+                          (cat buf (sub piece off (fx+ off need)))))
+                 (nh (c/sha256 (cat (sidecardigest-h d) (u32be 65536) chunk)))
+                 (d1 (make-sidecardigest nh "" (fx+ (sidecardigest-chunks d) 1)
+                                         (fx+ (sidecardigest-total d) need))))
+            (digest-update-loop d1 piece (fx+ off need) plen))))))
+
+  ;; Append arbitrary-length identity bytes into the E4 reassembly buffer and fold complete 64 KiB chunks.
+  (def sidecar-digest-update ((d SidecarDigest) (piece str)) -> SidecarDigest
+    (digest-update-loop d piece 0 (len piece)))
+
+  ;; Finalize the E4 digest: fold any trailing 1..65535 B chunk and apply h_final terminator.
+  (def sidecar-digest-finish ((d SidecarDigest)) -> str
+    (let* ((buf (sidecardigest-buf d))
+           (blen (len buf))
+           (h1 (if (fx> blen 0) (c/sha256 (cat (sidecardigest-h d) (u32be blen) buf)) (sidecardigest-h d)))
+           (n (if (fx> blen 0) (fx+ (sidecardigest-chunks d) 1) (sidecardigest-chunks d))))
+      (c/sha256 (cat h1 "aw8/sidecar-end/v1" (u64be n) (u64be (sidecardigest-total d))))))
+
+  ;; Lowercase ASCII hex encoding of raw bytes (used without importing extra crypto helpers beyond crypto/sha256).
+  (def- bytes-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i)) (hi (fxshr b 4)) (lo (fxand b 15))
+             (ch1 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+             (ch2 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
+        (bytes-hex-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb ch1) ch2)))))
+
+  ;; Convert raw bytes (e.g., 32-byte E4 digest) to lowercase hexadecimal string.
+  (def sidecar-bytes->hex ((raw str)) -> str
+    (bytes-hex-loop raw 0 (len raw) (strbuf-new (fxshl (len raw) 1))))
+
+  ;; Finalize the E4 digest and return its 64-character lowercase hexadecimal representation.
+  (def sidecar-digest-hex ((d SidecarDigest)) -> str
+    (sidecar-bytes->hex (sidecar-digest-finish d)))
+
+  ;; One-shot E4 chained digest hex for an in-memory byte string (useful for tests and verification).
+  (def sidecar-digest-bytes ((bs str)) -> str
+    (sidecar-digest-hex (sidecar-digest-update (sidecar-digest-new) bs)))
+
+  ;; Maximum admitted gzip sidecar byte length for an identity file of n bytes per §6.5 and W8-M5.
+  (def sidecar-max-size ((n i64)) -> i64
+    (let ((pieces (if (fx<= n 0) 0 (fx/ (fx+ n 65534) 65535))))
+      (fx+ n (fx+ (fx* 6 pieces) 82)))))

@@ -546,19 +546,27 @@
                (black-log-far fwd m (if gt lb la) x (if gt (f64- 0.0 d2) d1) (if gt (f64- 0.0 d1) d2))))))))
 
   ;; Former flat-or-black value of discounted legs, kept for legs whose logs are not finite (NaN or inf inputs, an
-  ;; overflowing lattice node); an infinite sd takes the infinite-volatility limit (call a, put b), not inf * 0.
+  ;; overflowing lattice node); an infinite sd takes the infinite-volatility limit (call a, put b), while indeterminate
+  ;; infinite legs (both +inf, or one +inf against huge sd) return NaN so callers fail closed instead of clamping to 0.
   (def- black-legs ((call bool) (a f64) (b f64) (sd f64)) -> f64
     (cond
-      ((or (not (f64> sd 0.0)) (f64= a 0.0) (f64= b 0.0)) (let ((d (if call (f64- a b) (f64- b a)))) (fmax-v d 0.0)))
+      ((not (f64= sd sd)) sd)
+      ((or (not (f64> sd 0.0)) (f64= a 0.0) (f64= b 0.0))
+       (let ((d (if call (f64- a b) (f64- b a)))) (if (f64< d 0.0) 0.0 d)))
       ((not (fin-v sd)) (if call a b))
-      (t (black call a b (log-ratio a b) sd))))
+      ((and (fin-v a) (fin-v b)) (black call a b (log-ratio a b) sd))
+      ((or (not (and (f64= a a) (f64= b b))) (and (not (fin-v a)) (not (fin-v b))) (not (f64< sd 1.0e153)))
+       (f64/ 0.0 0.0))
+      ((not (fin-v a)) (if call a 0.0))
+      (t (if call 0.0 b))))
 
   ;; Prices from finite log legs through black-log, else returns the precomputed fallback value.
   (def- log-legs-value ((call bool) (la f64) (lb f64) (lnfk f64) (sd f64) (fallback f64)) -> f64
     (if (and (fin-v la) (fin-v lb) (fin-v lnfk)) (black-log call la lb lnfk sd) fallback))
 
   ;; Cold arm of bs-value-raw (recomputed here so the hot path stays small): T = 0 intrinsic, the sigma = 0 flat
-  ;; limit of finite legs, then finite logs through black-log and logs that are not finite through black-legs.
+  ;; limit of finite legs, then finite logs through black-log, sign-determined OTM 0.0 when rate*maturity overflows,
+  ;; and remaining non-finite logs through black-legs.
   (def- bs-value-cold ((call bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64)) -> f64
     (let* ((tab (bs-tab))
            (a (f64* s (bs-exp-inline-t tab (f64- 0.0 (f64* q tau)))))
@@ -568,8 +576,22 @@
         ((not (f64> tau 0.0)) (let ((d (if call (f64- s k) (f64- k s)))) (fmax-v d 0.0)))
         ((and (not (f64> sd 0.0)) (f64> (fmin-v a b) 0.0) (not (f64> (fmax-v a b) 1.7976931348623157e+308)))
          (let ((d (if call (f64- a b) (f64- b a)))) (fmax-v d 0.0)))
-        (t (log-legs-value call (f64- (bs-log s) (f64* q tau)) (f64- (bs-log k) (f64* r tau))
-             (f64+ (log-ratio-acc s k) (f64* (f64- r q) tau)) sd (black-legs call a b sd))))))
+        (t
+         (let* ((rt (f64* r tau))
+                (qt (f64* q tau))
+                (la (f64- (bs-log s) qt))
+                (lb (f64- (bs-log k) rt))
+                (rq (f64- r q))
+                (drt (if (fin-v rq) (f64* rq tau) (f64- rt qt)))
+                (lnfk (f64+ (log-ratio-acc s k) drt))
+                (otm-inf (if call (and (fin-v la) (not (fin-v lnfk)) (f64< lnfk 0.0))
+                           (and (fin-v lb) (not (fin-v lnfk)) (f64> lnfk 0.0))))
+                (flat-otm (and (f64= sd 0.0) (f64= la la) (f64= lb lb)
+                               (if call (f64< lnfk 0.0) (f64> lnfk 0.0)))))
+           (cond
+             ((and (fin-v la) (fin-v lb) (fin-v lnfk)) (black-log call la lb lnfk sd))
+             ((or (and otm-inf (not (f64< sd 0.0)) (f64< sd 1.0e153)) flat-otm) 0.0)
+             (t (black-legs call a b sd))))))))
 
   ;; Unboxed private BS pricer shared by bs-price, bs-value and barrier pricing (shared bs-tab for both discount exps).
   ;; T > 0 with both legs and sd in (0, inf) (one min and one max test) prices here, everything else in bs-value-cold.
@@ -1021,24 +1043,47 @@
                         (t (barrier-flat-ab call down out a b lhs tau r q)))))))
            (if (fin-v v) (let ((v0 (fmax-v v 0.0))) (finite-ok (fmin-v v0 van))) (res/Err "bs: non-finite result")))))))
 
-  ;; Geometric Asian value from its log legs la = log S - T (r (n - 1) + q (n + 1)) / 2n - sigma^2 T (n^2 - 1) / 12n^2
-  ;; and lb = log K - r T, simplified so no huge drift, variance and discount terms cancel (n = 1 is bs-price's legs).
+  ;; Geometric Asian value for n > 1 from its log legs la = log S - T (r (n - 1) + q (n + 1)) / 2n - sigma^2 T (n^2 - 1) / 12n^2
+  ;; and lb = log K - r T, using (st * cv) * st so variance never overflows prematurely; when la is collapsed (< -800 without
+  ;; drift/variance cancellation), a call is 0 and a put is K e^(-rT) using K * disc whenever disc is normal.
   (def- asian-log-legs ((call bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (n f64) (fallback f64)) -> f64
-    (let* ((s2 (f64* sigma sigma)) (c1 (f64/ (f64+ n 1.0) (f64* 2.0 n)))
+    (let* ((st (f64* sigma (f64sqrt tau)))
+           (c0 (f64/ (f64- n 1.0) (f64* 2.0 n)))
+           (c1 (f64/ (f64+ n 1.0) (f64* 2.0 n)))
            (cv (f64/ (f64* (f64+ n 1.0) (f64- n 1.0)) (f64* 12.0 (f64* n n))))
-           (la (f64- (bs-log s) (f64* tau (f64+ (f64* r (f64/ (f64- n 1.0) (f64* 2.0 n))) (f64+ (f64* q c1) (f64* s2 cv))))))
-           (lnfk (f64+ (log-ratio-acc s k) (f64* (f64* tau c1) (f64- (f64- r q) (f64* s2 (f64/ (f64- n 1.0) (f64* 6.0 n)))))))
-           (sd (f64* sigma (f64sqrt (f64* tau (f64/ (f64* (f64+ n 1.0) (f64+ (f64* 2.0 n) 1.0)) (f64* 6.0 (f64* n n))))))))
-      (log-legs-value call la (f64- (bs-log k) (f64* r tau)) lnfk sd fallback)))
+           (dr (f64* tau (f64+ (f64* r c0) (f64* q c1))))
+           (v2cv (f64* (f64* st cv) st))
+           (la (f64- (bs-log s) (f64+ dr v2cv)))
+           (lb (f64- (bs-log k) (f64* r tau)))
+           (rq (f64- r q))
+           (tc1 (f64* tau c1))
+           (drq (if (fin-v rq) (f64* tc1 rq) (f64- (f64* tc1 r) (f64* tc1 q))))
+           (lnfk (f64+ (log-ratio-acc s k) (f64- drq v2cv)))
+           (sd (f64* st (f64sqrt (f64/ (f64* (f64+ n 1.0) (f64+ (f64* 2.0 n) 1.0)) (f64* 6.0 (f64* n n))))))
+           (collapsed
+             (cond
+               ((and (fin-v la) (f64< la -800.0))
+                (or (not (f64< dr 0.0)) (f64> (f64+ dr v2cv) (f64* 1.0e-10 v2cv))))
+               ((and (not (fin-v la)) (f64< la 0.0))
+                (or (fin-v v2cv) (f64> dr -1.0e307)
+                    (not (fin-v (f64* (f64* (f64* 0.5 st) cv) st)))
+                    (f64> (f64+ (f64* 0.5 dr) (f64* (f64* (f64* 0.5 st) cv) st)) 1000.0)))
+               (t nil))))
+      (if (and collapsed (fin-v lb))
+        (if call 0.0
+          (let ((d (bs-exp (f64- 0.0 (f64* r tau)))))
+            (if (and (fin-v d) (f64> d 2.2250738585072014e-308)) (f64* k d) (bs-exp lb))))
+        (log-legs-value call la lb lnfk sd fallback))))
 
-  ;; Discrete geometric-average fixed-strike Asian price (Kemna-Vorst moments for n fixings at t_i = i T / n); a
-  ;; forward or discount outside (0, inf) prices from log legs with -rT folded in, never as 0 * inf.
+  ;; Discrete geometric-average fixed-strike Asian price (Kemna-Vorst moments for n fixings at t_i = i T / n);
+  ;; steps = 1 is identically the European option, and n > 1 prices from log legs whenever forward or discount leaves (0, inf).
   (def bs-asian-geometric-price ((kind OptionKind) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64)) -> (res/Result f64 str)
     (let ((e (input-err s k tau r q sigma)))
       (cond
         ((fx> (len e) 0) (res/Err e))
         ((not (and (fx>= steps 1) (fx<= steps 1000000))) (res/Err "bs-asian-geometric-price: steps must be in [1, 1000000]"))
         ((not (f64> tau 0.0)) (res/Ok (intrinsic kind s k)))
+        ((fx= steps 1) (finite-ok (bs-value-raw (eq kind 'call) s k tau r q sigma)))
         (t (let* ((n (f64 steps))
                   (drift (f64* (f64* (f64- (f64- r q) (f64* 0.5 (f64* sigma sigma))) tau) (f64/ (f64+ n 1.0) (f64* 2.0 n))))
                   (mu (f64+ (bs-log s) drift))

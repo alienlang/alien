@@ -1,0 +1,1433 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_dev_access_test.aln -- HW-HAL Proven Device Access adversarial runtime & Lean 4 formal gate
+;;;
+;;; Verifies track ahal-1-proven-dev-lean (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 4 and 11):
+;;;   1. Runtime parity of all 28 roots of lib/os_dev_access.aln with their H1..H27 statements: the 116
+;;;      Appendix C.7 witness tuples, 112,000 boundary-biased mutation checks (28 x 4,000) and 136,432
+;;;      exhaustive small-domain checks (Roots 9, 8, 26, 25 and 24).
+;;;   2. Root 1 (os-dev-chain-alive) parity with AlienFS os-acc-chain-alive (lib/os_access.aln) over an
+;;;      exhaustive small domain.
+;;;   3. Profiles and certificate: both demo profiles pass the row-level validators V1..V12 and one targeted
+;;;      mutation per rule group fails closed; aosh1_demo_t3hw (1,222 B) and aosh1_demo_t1enc (486 B) match the
+;;;      Appendix C.1 digests; the demo key and media IDs are their stated sha256 derivations; the emitted
+;;;      bench/verify/os/AlienOsDevCert.lean is byte-fresh.
+;;;   4. DevOutcome ABI (lib/os_dev.aln): the os_sys registry entries, the Root 23 projection table, the
+;;;      command-free rule, payload validation, and the trusted adapter through os-trap (a malformed payload
+;;;      keeps kst' as DevErrIndeterminate; a burned slot and a quarantine latch persist).
+;;;   5. With `lean` (failing closed under `--require-lean`): the exact Lean 4.36.0 version token, then
+;;;      `bench/verify/run_verify.aln --verify-acr-file` on every HW-HAL module (0-drift re-extraction,
+;;;      parsed required theorem inventory, strict local-only imports, 100% #print axioms), then negative
+;;;      mutations: extraction drift, a deleted headline theorem, a forbidden Std import, incompatible CLI
+;;;      flags, and four semantic root mutations (an unremapped untrusted MSI, a unit certified below
+;;;      cert_from, a time downgrade, a dropped power-of-two page check) that must each break their theorem,
+;;;      a weakened H5 that must break its statement-type obligation, a dropped witness that must fail the
+;;;      Obl_W inventory, and a certificate row mutation that must break its manifest theorem. The 116 witness
+;;;      theorems are pinned verbatim, the Obligations file by digest, and Appendix D of the design must stay
+;;;      byte-identical to lib/os_dev_access.aln.
+;;;   6. Section 11 item 2: argument-swap mutations and 52-bit / JS safe-integer boundaries.
+
+(import str :as s)
+(import sh :as sh)
+(import os_dev_access :as d)
+(import os_access :as acc)
+(import result :as res)
+(import os_dev_profiles :as prof)
+(import os_dev_cert :as cert)
+(import os_sys :as sys)
+(import os_dev :as od)
+
+;; ACC_MAX_ID = 2^52 - 1.
+(def- MAXV () -> i64 4503599627370495)
+
+;; Boundary-biased value pool used by mutations.
+(def- pool () -> (vec i64)
+  (vec -1 0 1 2 3 4 5 6 7 8 12 14 15 16 20 30 31 32 33 40 48 63 64 100 127 128 255 256 511 512
+       1000 2048 2049 4095 4096 4097 8192 12288 16384 65535 65536 65537 1048576 4294967296
+       4503599627370494 4503599627370495 4503599627370496))
+
+;; Linear congruential step modulo 2^31.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Replace element i of v by x (fresh vector).
+(def- vset ((v (vec any)) (i i64) (x any)) -> (vec any)
+  (vset-loop v i x 0 (vec)))
+
+;; Copy loop of vset.
+(def- vset-loop ((v (vec any)) (i i64) (x any) (j i64) (acc (vec any))) -> (vec any)
+  (if (fx>= j (len v)) acc
+    (vset-loop v i x (fx+ j 1) (vec-push acc (if (fx= j i) x (at v j))))))
+
+;; Apply k random mutations (boundary pool or +/-1 of the current value) to v.
+(def- mutate ((v (vec any)) (k i64) (seed i64)) -> (vec any)
+  (if (fx<= k 0) v
+    (let* ((s1 (lcg seed)) (s2 (lcg s1)) (s3 (lcg s2))
+           (i (fxmod s1 (len v)))
+           (p (pool))
+           (choice (fxmod s2 4))
+           (cur (at v i))
+           (x (cond ((fx= choice 0) (fx+ cur 1)) ((fx= choice 1) (fx- cur 1)) (t (at p (fxmod s3 (len p)))))))
+      (mutate (vset v i x) (fx- k 1) (lcg s3)))))
+
+;; 1 for true, 0 for false.
+(def- b2i ((b bool)) -> i64 (if b 1 0))
+;; Material implication p -> q.
+(def- imp ((p bool) (q bool)) -> bool (or (not p) q))
+;; True iff 0 <= x <= ACC_MAX_ID.
+(def- nat ((x i64)) -> bool (and (fx>= x 0) (fx<= x (MAXV))))
+;; True iff 1 <= x <= ACC_MAX_ID.
+(def- idp ((x i64)) -> bool (and (fx>= x 1) (fx<= x (MAXV))))
+;; True iff x is 4 KiB aligned.
+(def- page ((x i64)) -> bool (fx= (fxand x 4095) 0))
+
+;; Lifecycle conditions shared by Roots 2-6 (args 0..14).
+(def- life-holds ((a (vec any))) -> bool
+  (and (fx= (at a 0) 1) (fx= (at a 1) 1) (idp (at a 2)) (fx= (at a 2) (at a 3)) (idp (at a 4)) (fx= (at a 4) (at a 5))
+       (idp (at a 6)) (fx= (at a 6) (at a 7)) (idp (at a 8)) (fx= (at a 8) (at a 9)) (idp (at a 10)) (fx= (at a 10) (at a 11))
+       (nat (at a 12)) (nat (at a 13)) (or (fx= (at a 13) 0) (and (fx>= (at a 12) 1) (fx<= (at a 12) (at a 13))))
+       (fx= (at a 14) 0)))
+
+;; An accepting Root 2 lifecycle tuple shared by Roots 2-6.
+(def- LIFE () -> (vec any) (vec 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0))
+
+;; Concatenate two vectors.
+(def- cat-vec ((x (vec any)) (y (vec any))) -> (vec any)
+  (cat-loop x y 0))
+;; Copy loop of cat-vec.
+(def- cat-loop ((x (vec any)) (y (vec any)) (i i64)) -> (vec any)
+  (if (fx>= i (len y)) x (cat-loop (vec-push x (at y i)) y (fx+ i 1))))
+
+;; ---- theorem predicates: (args result) -> bool ----
+
+;; Theorem predicate of the chain root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-chain ((a (vec any)) (r any)) -> bool
+  (let* ((depth (at a 0))
+         (spec (and (fx>= depth 0) (fx<= depth 8) (hops-ok a depth 0))))
+    (eq r spec)))
+;; Hop i..7 conditions of H2.
+(def- hops-ok ((a (vec any)) (depth i64) (i i64)) -> bool
+  (if (fx>= i 8) t
+    (let ((h (at a (fx+ i 1))))
+      (and (if (fx< i depth) (fx= h 31) (fx= h 0)) (hops-ok a depth (fx+ i 1))))))
+
+;; Theorem predicate of the life root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-life ((a (vec any)) (r any)) -> bool (imp r (life-holds a)))
+
+;; Theorem predicate of the mmio root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-mmio ((a (vec any)) (r any)) -> bool
+  (imp r (and (life-holds a) (fx= (at a 13) 0) (fx= (at a 15) 0)
+              (or (fx= (at a 17) 1) (fx= (at a 17) 3)) (fx= (fxand (at a 16) (at a 17)) (at a 17))
+              (page (at a 20)) (page (at a 21)) (fx>= (at a 21) 4096) (fx<= (fx+ (at a 18) (at a 19)) (MAXV))
+              (fx>= (at a 20) (at a 18)) (fx<= (fx+ (at a 20) (at a 21)) (fx+ (at a 18) (at a 19)))
+              (or (fx= (at a 22) (at a 23)) (fx<= (fx+ (at a 20) (at a 21)) (at a 22)) (fx>= (at a 20) (at a 23))))))
+
+;; Theorem predicate of the irq root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-irq ((a (vec any)) (r any)) -> bool
+  (imp r (and (life-holds a) (fx= (at a 13) 0) (fx>= (at a 18) 0) (fx< (at a 18) (at a 19))
+              (imp (and (fx= (at a 20) 1) (not (fx= (fxand (at a 17) 20) 0)))
+                   (and (fx= (at a 21) 1) (fx= (at a 22) 1))))))
+
+;; Theorem predicate of the dma root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-dma ((a (vec any)) (r any)) -> bool
+  (let ((kind (at a 23)))
+    (imp r (and (life-holds a) (fx= (at a 13) 0) (fx= (at a 25) (at a 5)) (or (fx= kind 0) (fx= kind 2))
+                (imp (fx= kind 0) (and (fx= (at a 24) (at a 5)) (fx<= (at a 26) 1) (fx= (at a 27) 63) (fx= (at a 28) 0)))
+                (imp (fx= kind 2) (fx= (at a 24) 1))
+                (fx>= (at a 21) 4096) (page (at a 20)) (page (at a 21))
+                (fx>= (at a 20) (at a 18)) (fx<= (fx+ (at a 20) (at a 21)) (at a 19))
+                (fx>= (at a 22) 1) (fx<= (at a 22) 3) (fx= (fxand (at a 16) (at a 22)) (at a 22))
+                (imp (fx= (fxand (at a 17) 4) 4) (fx= (at a 29) 1))))))
+
+;; Theorem predicate of the derive root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-derive ((a (vec any)) (r any)) -> bool
+  (let ((pk (at a 15)) (ck (at a 16)) (po (at a 17)) (co (at a 18)) (pof (at a 19)) (pl (at a 20))
+        (cof (at a 21)) (cl (at a 22)) (pi (at a 23)) (ci (at a 24)) (pf (at a 25)) (cf (at a 26))
+        (pd (at a 27)) (cd (at a 28)) (clz (at a 29)) (tu (at a 30)) (ds (at a 31)) (plz (at a 13)))
+    (imp r (and (life-holds a) (fx= (fxand pf 1) 0) (fx= (fxand cf 1) 0) (or (fx= pk 0) (fx= pk 2) (fx= pk 3)) (fx= ck pk) (fx= (fxand co po) co)
+                (fx>= cof pof) (fx<= (fx+ cof cl) (fx+ pof pl)) (fx<= ci pi)
+                (fx= (fxand cf (fxand pf 30)) (fxand pf 30))
+                (imp (fx= tu 1) (and (fx= (fxand cf 12) 12) (fx= (fxand co 48) 0) (imp (fx= ck 2) (fx= (fxand cf 16) 16))))
+                (fx= cd (fx+ pd 1)) (fx<= cd 8)
+                (fx= plz 0) (fx= clz 0) (fx< ds 128)))))
+
+;; Theorem predicate of the blk root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-blk ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx<= (at a 0) (at a 2)) (fx<= (fx+ (at a 2) (at a 3)) (at a 1)) (fx<= (at a 1) (at a 4))
+              (fx>= (at a 3) 1) (fx<= (at a 3) 65536))))
+
+;; Theorem predicate of the input root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-input ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx= (at a 1) 0) (fx= (at a 2) 1) (fx= (at a 9) 1) (fx= (at a 10) (at a 5))
+              (or (fx= (at a 0) 1) (and (fx= (at a 4) 1) (fx= (at a 15) 1) (fx= (at a 16) 1) (fx= (at a 3) 0)))
+              (imp (fx= (at a 4) 1) (fx= (at a 5) (at a 6)))
+              (imp (fx= (at a 4) 0) (and (imp (fx= (at a 3) 1) (fx= (at a 5) (at a 8)))
+                                         (imp (fx= (at a 3) 0) (fx= (at a 5) (at a 7))))))))
+
+;; Time: sample acceptance plus merge soundness (args: cur-q cur-lo cur-hi floor src-q s-lo s-hi quorum).
+(def- th-time ((a (vec any)) (r any)) -> bool
+  (let* ((cq (at a 0)) (clo (at a 1)) (chi (at a 2)) (fl (at a 3)) (sq (at a 4)) (slo (at a 5)) (shi (at a 6))
+         (mlo (d/os-time-merge-lo cq clo sq slo fl)) (mhi (d/os-time-merge-hi cq chi sq shi)))
+    (imp r (and (fx>= sq cq) (imp (fx= sq 3) (fx= (at a 7) 1)) (fx>= shi fl)
+                (fx>= mlo 0) (fx>= mhi 0) (fx<= mlo mhi) (fx>= mlo fl)
+                (imp (fx= sq cq) (and (fx>= mlo clo) (fx<= mhi chi)))))))
+
+;; Widening (args: lo hi elapsed ppm floor delta).
+(def- th-widen ((a (vec any)) (r any)) -> bool
+  (let* ((lo (at a 0)) (hi (at a 1)) (e (at a 2)) (ppm (at a 3)) (fl (at a 4)) (de (at a 5))
+         (la (d/os-time-lo-at lo e ppm fl)) (ha (d/os-time-hi-at hi e ppm))
+         (la2 (d/os-time-lo-at lo (fx+ e (fxand de 1023)) ppm fl)))
+    (and (imp (and (fx>= la 0) (fx>= ha 0) (fx<= lo hi) (fx<= fl hi)) (fx<= la ha))
+         (imp (fx>= la 0) (fx>= la fl))
+         (imp (and (fx>= la 0) (fx>= la2 0)) (fx<= la la2)))))
+
+;; Theorem predicate of the cert root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-cert ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx>= (at a 0) (at a 5)) (fx>= (at a 5) 2) (fx<= (at a 3) (at a 1)) (fx<= (at a 2) (at a 4)))))
+
+;; The H14 specification of Root 15.
+(def- rct-spec ((count i64) (same i64) (cutoff i64)) -> i64
+  (cond ((or (fx< cutoff 2) (fx> cutoff 65535) (fx< count 1) (fx>= count cutoff) (fx< same 0) (fx> same 1)) -1)
+        ((fx= same 0) 1) ((fx>= (fx+ count 1) cutoff) -1) (t (fx+ count 1))))
+;; Theorem predicate of the rct root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-rct ((a (vec any)) (r any)) -> bool (fx= r (rct-spec (at a 0) (at a 1) (at a 2))))
+
+;; The H15 specification of Root 16.
+(def- apt-spec ((c i64) (p i64) (m i64) (w i64) (cut i64)) -> i64
+  (cond ((or (fx< w 2) (fx> w 4096) (fx< cut 2) (fx> cut w) (fx< p 1) (fx>= p w) (fx< c 1) (fx> c p) (fx>= c cut)
+             (fx< m 0) (fx> m 1)) -1)
+        ((fx>= (fx+ c m) cut) -1)
+        ((fx= (fx+ p 1) w) 0)
+        (t (fx+ (fx+ c m) (fx* 65536 (fx+ p 1))))))
+;; Theorem predicate of the apt root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-apt ((a (vec any)) (r any)) -> bool (fx= r (apt-spec (at a 0) (at a 1) (at a 2) (at a 3) (at a 4))))
+
+;; Theorem predicate of the release root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-release ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx>= (at a 0) 256) (fx= (at a 1) 1) (fx< (at a 2) (at a 3)) (fx>= (at a 2) 0) (idp (at a 4))
+              (fx= (at a 4) (at a 5)) (fx= (at a 6) 1) (fx= (at a 7) 0))))
+
+;; Theorem predicate of the wdt-alive root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-wdt-alive ((a (vec any)) (r any)) -> bool
+  (let ((now (at a 0)) (last (at a 1)) (per (at a 2)) (gr (at a 3)))
+    (eq r (and (nat now) (nat last) (fx<= last now) (fx>= per 1) (fx<= per 86400000) (fx>= gr 0) (fx<= gr 86400000)
+               (fx<= (fx- now last) (fx+ per gr))))))
+
+;; Theorem predicate of the pet root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-pet ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx= (at a 1) (at a 0)) (fx= (at a 2) 1) (fx= (at a 4) 0) (fx= (at a 5) 0)
+              (imp (fx= (at a 6) 1) (fx= (at a 7) 1)) (imp (fx= (at a 6) 0) (fx= (at a 3) 1)))))
+
+;; Theorem predicate of the admit root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-admit ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx= (at a 0) 1) (fx= (at a 1) (at a 2)) (fx= (at a 3) (at a 4)) (fx= (at a 5) (at a 6))
+              (or (fx= (at a 7) 1) (fx= (at a 7) 2)) (fx= (fxand (at a 8) (at a 7)) (at a 7))
+              (imp (fx= (at a 9) 1) (and (fx= (at a 10) 1) (fx= (at a 11) 1))) (fx= (at a 12) 0))))
+
+;; Theorem predicate of the commit root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-commit ((a (vec any)) (r any)) -> bool
+  (imp r (or (and (fx= (at a 1) 1) (fx= (at a 2) 1) (fx= (at a 3) 1))
+             (and (fx= (at a 4) 1) (fx= (at a 5) 1) (fx= (at a 6) 1)))))
+
+;; Theorem predicate of the flash root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-flash ((a (vec any)) (r any)) -> bool
+  (let ((op (at a 0)) (off (at a 1)) (ln (at a 2)) (pu (at a 4)) (pp (at a 5)) (ps (at a 6)) (po (at a 7))
+        (wlo (at a 8)) (whi (at a 9)))
+    (imp r (and (fx>= ln 1) (fx>= off 0) (fx<= (fx+ off ln) ps) (fx<= pu pp) (fx<= pp (at a 3))
+                (or (fx= wlo whi) (fx<= (fx+ (fx+ po off) ln) wlo) (fx>= (fx+ po off) whi))
+                (imp (fx= op 2) (and (fx= (at a 10) 1) (fx= (at a 13) 0) (fx= (at a 14) 0) (fx= (at a 15) 0) (fx= (at a 16) 0)
+                                     (fx= (fxand off (fx- pu 1)) 0) (fx<= (fx+ (fxand off (fx- pp 1)) ln) pp)))
+                (imp (fx= op 3) (and (fx= ln (at a 3)) (fx= (at a 14) 0) (fx= (at a 15) 0) (fx= (at a 16) 0)))
+                (imp (fx= op 4) (and (fx= (at a 13) 1) (fx= (at a 11) 1) (fx= (at a 12) 1)
+                                     (fx= (at a 14) 0) (fx= (at a 15) 0) (fx= (at a 16) 0)
+                                     (fx<= (fx+ (fxand off (fx- pp 1)) ln) pp)))))))
+
+;; Theorem predicate of the outcome root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-outcome ((a (vec any)) (r any)) -> bool
+  ;; Exact oracle for Root 23: the result must equal the specified partition, valid or not.
+  (let* ((op (at a 0))
+         (st (at a 1))
+         (ok (at a 2))
+         (it (at a 3))
+         (du (at a 4))
+         (ecc (at a 5))
+         (to (at a 6))
+         (valid (and (fx>= op 1) (fx<= op 4)
+                     (or (fx= st 0) (fx= st 1)) (or (fx= ok 0) (fx= ok 1)) (or (fx= it 0) (fx= it 1))
+                     (or (fx= du 0) (fx= du 1)) (or (fx= ecc 0) (fx= ecc 1)) (or (fx= to 0) (fx= to 1))
+                     (or (fx= ok 0) (and (fx= st 1) (fx= to 0) (fx= ecc 0)))
+                     (or (fx= ecc 0) (and (fx= op 1) (fx= st 1))))))
+    (fx= r (cond ((not valid) -1)
+                 ((fx= ok 1) 0)
+                 ((and (fx= st 0) (fx= it 0) (fx= du 0)) 1)
+                 ((fx= ecc 1) 3)
+                 (t 2)))))
+
+;; Theorem predicate of the blank root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-blank ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx= (at a 0) 1) (fx= (at a 1) 1) (or (fx= (at a 2) 0) (fx= (at a 2) 1))
+              (imp (fx= (at a 2) 0) (fx= (at a 4) 0)) (imp (fx= (at a 2) 1) (fx>= (at a 4) 1))
+              (fx>= (at a 3) (at a 4)) (fx< (at a 3) (at a 5)))))
+
+;; Theorem predicate of the replay root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-replay ((a (vec any)) (r any)) -> bool
+  (let ((st (at a 0)) (cf (at a 1)) (k (at a 3)) (ra (at a 4)) (rb (at a 5)))
+    (and (imp (and (fx>= r 0) (fx= k 5)) (and (fx= (fxand r 3) 1) (fx= (fx/ r 4) rb) (fx>= rb cf) (fx>= ra cf) (fx< ra rb) (fx<= st 1)))
+         (imp (and (fx>= r 0) (fx= k 4)) (and (fx= r 0) (fx= st 2)))
+         (imp (and (fx>= r 0) (fx= k 3)) (and (fx= (fxand r 3) 2) (fx= (fx/ r 4) (at a 2)) (fx= ra 0) (fx= rb 0)))
+         (imp (and (fx>= r 0) (fx= k 6)) (and (fx= ra 0) (fx= rb 0)))
+         (imp (and (fx>= r 0) (fx= st 1)) (fx>= cf 1))
+         (imp (and (fx>= r 0) (fx= k 6)) (and (fx= (fx/ r 4) (at a 2)) (if (fx= st 2) (fx= (fxand r 3) 2) (fx= (fxand r 3) 3))))
+         (imp (fx>= r 0) (and (fx>= (at a 2) 1) (fx<= (at a 2) 32768)))
+         (imp (and (fx= k 5) (fx< ra cf)) (fx= r -1))
+         (imp (not (or (fx= k 3) (fx= k 4) (fx= k 5) (fx= k 6))) (fx= r -1)))))
+
+;; Theorem predicate of the otp root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-otp ((a (vec any)) (r any)) -> bool
+  (eq r (and (fx>= (at a 2) 1) (fx<= (at a 2) 65535) (fx>= (at a 0) 0) (fx<= (at a 0) (at a 1)) (fx<= (at a 1) (at a 2)))))
+
+;; Theorem predicate of the sensor root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-sensor ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx= (at a 0) 1) (idp (at a 4)) (fx= (at a 4) (at a 5)) (idp (at a 7)) (fx= (at a 6) (at a 7))
+              (idp (at a 9)) (fx= (at a 8) (at a 9)) (idp (at a 11)) (fx= (at a 10) (at a 11))
+              (nat (at a 12)) (fx< (at a 12) (at a 13))
+              (imp (fx= (at a 1) 1) (fx= (at a 2) 1))
+              (imp (fx= (at a 1) 0) (fx= (at a 3) 1)))))
+
+;; Theorem predicate of the consent root(s): the Section 4.5 statement holds for arguments a and result r.
+(def- th-consent ((a (vec any)) (r any)) -> bool
+  (imp r (and (fx= (at a 0) 1) (idp (at a 1)) (fx= (at a 1) (at a 2)) (idp (at a 3)) (fx= (at a 3) (at a 4))
+              (idp (at a 5)) (fx= (at a 5) (at a 6)) (fx= (at a 7) 1) (fx= (at a 8) 1) (idp (at a 9)) (fx= (at a 9) (at a 10))
+              (idp (at a 12)) (fx= (at a 11) (at a 12)) (idp (at a 14)) (fx= (at a 13) (at a 14)) (fx= (at a 15) 1)
+              (nat (at a 16)) (fx< (at a 16) (at a 17)))))
+
+;; ---- exhaustive small-domain enumeration ----
+
+;; Advance an odometer of indices over the domain sizes; returns nil when it wraps.
+(def- odo-next ((ix (vec any)) (doms (vec any)) (i i64)) -> any
+  (if (fx< i 0) nil
+    (let ((v (fx+ (at ix i) 1)))
+      (if (fx< v (len (at doms i))) (vset ix i v) (odo-next (vset ix i 0) doms (fx- i 1))))))
+
+;; Arguments selected by the odometer.
+(def- odo-args ((ix (vec any)) (doms (vec any))) -> (vec any) (odo-args-loop ix doms 0 (vec)))
+;; Collect loop of odo-args.
+(def- odo-args-loop ((ix (vec any)) (doms (vec any)) (i i64) (acc (vec any))) -> (vec any)
+  (if (fx>= i (len ix)) acc (odo-args-loop ix doms (fx+ i 1) (vec-push acc (at (at doms i) (at ix i))))))
+
+;; Check th on every combination of the domains; returns the number of violations.
+(def- exhaust ((name str) (f any) (th any) (doms (vec any))) -> i64 !io
+  (exhaust-loop name f th doms (zeros-vec (len doms)) 0 0))
+;; A vector of n zeros.
+(def- zeros-vec ((n i64)) -> (vec any) (zeros-loop n (vec)))
+;; Fill loop of zeros-vec.
+(def- zeros-loop ((n i64) (acc (vec any))) -> (vec any) (if (fx<= n 0) acc (zeros-loop (fx- n 1) (vec-push acc 0))))
+;; Odometer loop of exhaust: count cases and violations.
+(def- exhaust-loop ((name str) (f any) (th any) (doms (vec any)) (ix any) (bad i64) (cnt i64)) -> i64 !io
+  (if (null ix) (progn (print (cat "EXHAUST " name " cases=" (str cnt) " violations=" (str bad))) bad)
+    (let* ((a (odo-args ix doms)) (r (apply f (v2l a))) (ok (funcall th a r)))
+      (if (not ok) (print (cat "VIOLATION-EX " name " args=" (format-sexp a) " r=" (format-sexp r))))
+      (exhaust-loop name f th doms (odo-next ix doms (fx- (len doms) 1)) (if ok bad (fx+ bad 1)) (fx+ cnt 1)))))
+
+;; ---- driver ----
+
+;; Vector to list (order preserved).
+(def- v2l ((v (vec any))) -> (list any) (v2l-loop v (fx- (len v) 1) nil))
+;; Collect loop of v2l.
+(def- v2l-loop ((v (vec any)) (i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc (v2l-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Sum of an integer vector.
+(def- sum-vec ((v (vec any))) -> i64 (sum-loop v 0 0))
+;; Sum loop of sum-vec.
+(def- sum-loop ((v (vec any)) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (sum-loop v (fx+ i 1) (fx+ acc (at v i)))))
+
+;; Fuzz one root: n mutation rounds from the positive witness; returns the number of violations.
+(def- fuzz ((name str) (f any) (th any) (w (vec any)) (n i64) (seed i64) (bad i64)) -> i64 !io
+  (if (fx<= n 0) bad
+    (let* ((k (fx+ 1 (fxmod seed 5)))
+           (a (mutate w k (lcg seed)))
+           (r (apply f (v2l a)))
+           (ok (funcall th a r)))
+      (if (not ok) (print (cat "VIOLATION " name " args=" (format-sexp a) " r=" (format-sexp r))))
+      (fuzz name f th w (fx- n 1) (lcg (lcg seed)) (if ok bad (fx+ bad 1))))))
+
+;; Check one witness tuple's exact expected result.
+(def- witness ((name str) (f any) (a (vec any)) (expect any)) -> i64 !io
+  (let ((r (apply f (v2l a))))
+    (if (equal r expect) 0
+      (progn (print (cat "WITNESS-FAIL " name " args=" (format-sexp a) " got=" (format-sexp r) " want=" (format-sexp expect))) 1))))
+
+;; Base witness tuples (Appendix C.7 of the design).
+(def- w-chain () -> (vec any) (vec 2 31 31 0 0 0 0 0 0))
+;; Appendix C.7 base witness tuple mmio.
+(def- w-mmio () -> (vec any) (cat-vec (LIFE) (vec 0 3 3 0 8192 0 8192 8192 16384)))
+;; Appendix C.7 base witness tuple irq.
+(def- w-irq () -> (vec any) (cat-vec (LIFE) (vec 2 8 30 1 2 1 1 1)))
+;; Appendix C.7 base witness tuple dma.
+(def- w-dma () -> (vec any) (cat-vec (LIFE) (vec 3 7 14 268435456 335544320 268435456 4096 3 0 40 40 0 63 0 1)))
+;; Appendix C.7 base witness tuple der.
+(def- w-der () -> (vec any) (cat-vec (LIFE) (vec 3 3 7 3 0 67108864 0 4096 0 0 14 14 0 1 0 1 3)))
+;; Appendix C.7 base witness tuple blk.
+(def- w-blk () -> (vec any) (vec 2048 526336 2048 8 1000000))
+;; Appendix C.7 base witness tuple in.
+(def- w-in () -> (vec any) (vec 1 0 1 0 1 14 14 14 14 1 14 2 2 7 7 0 1))
+;; Appendix C.7 base witness tuple time.
+(def- w-time () -> (vec any) (vec 1 1000 2000 500 3 1500 1600 1))
+;; Appendix C.7 base witness tuple widen.
+(def- w-widen () -> (vec any) (vec 1796682878000 1796682878500 3600000 100 1796682000000 77))
+;; Appendix C.7 base witness tuple cert.
+(def- w-cert () -> (vec any) (vec 3 1000 2000 0 3000 3))
+;; Appendix C.7 base witness tuple rct.
+(def- w-rct () -> (vec any) (vec 3 1 11))
+;; Appendix C.7 base witness tuple apt.
+(def- w-apt () -> (vec any) (vec 5 100 1 512 178))
+;; Appendix C.7 base witness tuple rel.
+(def- w-rel () -> (vec any) (vec 256 1 0 1048576 7 7 1 0))
+;; Appendix C.7 base witness tuple alive.
+(def- w-alive () -> (vec any) (vec 2000 1600 500 500))
+;; Appendix C.7 base witness tuple pet.
+(def- w-pet () -> (vec any) (vec 3 3 1 1 0 0 0 0))
+;; Appendix C.7 base witness tuple admit.
+(def- w-admit () -> (vec any) (vec 1 14 14 2 2 7 7 1 3 1 1 1 0))
+;; Appendix C.7 base witness tuple commit.
+(def- w-commit () -> (vec any) (vec 1 1 1 1 0 14 0))
+;; Appendix C.7 base witness tuple flash.
+(def- w-flash () -> (vec any) (vec 2 4096 256 4096 1 256 6291456 1048576 0 1048576 1 0 0 0 0 0 0))
+;; Appendix C.7 base witness tuple out.
+(def- w-out () -> (vec any) (vec 2 0 0 0 0 0 0))
+;; Appendix C.7 base witness tuple blank.
+(def- w-blank () -> (vec any) (vec 1 1 1 100 100 4096))
+;; Appendix C.7 base witness tuple rep.
+(def- w-rep () -> (vec any) (vec 1 100 4096 5 100 200))
+;; Appendix C.7 base witness tuple otp.
+(def- w-otp () -> (vec any) (vec 3 5 64))
+;; Appendix C.7 base witness tuple sen.
+(def- w-sen () -> (vec any) (vec 1 1 1 0 7 7 2 2 9 9 3 3 1000 1250))
+;; Appendix C.7 base witness tuple con.
+(def- w-con () -> (vec any) (vec 1 14 14 2 2 7 7 1 1 5 5 4 4 6 6 1 1000 1250))
+;; Appendix C.7 base witness tuple time0.
+(def- w-time0 () -> (vec any) (vec 0 0 4503599627370495 500 1 1500 1600 0))
+;; Appendix C.7 base witness tuple sak.
+(def- w-sak () -> (vec any) (vec 1 0 1 1 1 14 14 14 14 1 14 2 2 7 7 0 1))
+;; Appendix C.7 base witness tuple repbad.
+(def- w-repbad () -> (vec any) (vec 3 4096 4096 3 0 0))
+
+;; Appendix C.7 witnesses, part 1 (lifecycle, device and input roots).
+(def- run-witnesses-a () -> i64 !io
+  (sum-vec (vec
+    (witness "chain+" d/os-dev-chain-alive (w-chain) t)
+    (witness "chain-" d/os-dev-chain-alive (vset (w-chain) 3 31) nil)
+    (witness "life+" d/os-dev-lifecycle-ok (LIFE) t)
+    (witness "life-q" d/os-dev-lifecycle-ok (vset (LIFE) 14 1) nil)
+    (witness "mmio+" d/os-dev-mmio-map-ok (w-mmio) t)
+    (witness "mmio-msix" d/os-dev-mmio-map-ok (vset (w-mmio) 22 4096) nil)
+    (witness "mmio-lease" d/os-dev-mmio-map-ok (vset (w-mmio) 13 2000) nil)
+    (witness "mmio-winend" d/os-dev-mmio-map-ok
+                       (vset (vset (vset (vset (vset (vset (w-mmio) 18 4503599627366400) 19 8192) 20 4503599627366400) 21 4096) 22 0) 23 0) nil)
+    (witness "mmio-winend+" d/os-dev-mmio-map-ok
+                       (vset (vset (vset (vset (vset (vset (w-mmio) 18 4503599627358208) 19 8192) 20 4503599627358208) 21 4096) 22 0) 23 0) t)
+    (witness "irq+" d/os-dev-irq-allowed-core (w-irq) t)
+    (witness "irq-noir" d/os-dev-irq-allowed-core (vset (w-irq) 21 0) nil)
+    (witness "dma+" d/os-dev-dma-map-allowed-core (w-dma) t)
+    (witness "dma-hwm2" d/os-dev-dma-map-allowed-core (vset (w-dma) 26 2) nil)
+    (witness "dma-kind1" d/os-dev-dma-map-allowed-core (vset (w-dma) 23 1) nil)
+    (witness "dma-kind2+" d/os-dev-dma-map-allowed-core (vset (vset (w-dma) 23 2) 24 1) t)
+    (witness "der+" d/os-dev-derive-allowed-core (w-der) t)
+    (witness "der-reset" d/os-dev-derive-allowed-core (vset (w-der) 18 19) nil)
+    (witness "der-oneshot" d/os-dev-derive-allowed-core (vset (w-der) 26 15) nil)
+    (witness "der-class" d/os-dev-derive-allowed-core (vset (vset (w-der) 15 4) 16 4) nil)
+    (witness "der-lease" d/os-dev-derive-allowed-core (vset (w-der) 29 5000) nil)
+    (witness "der-trusted+" d/os-dev-derive-allowed-core (vset (vset (vset (w-der) 30 0) 25 0) 26 0) t)
+    (witness "der-irq-untrusted+" d/os-dev-derive-allowed-core
+                       (vset (vset (vset (vset (vset (vset (vset (vset (w-der) 15 2) 16 2) 17 8) 18 8) 23 4) 24 2) 25 30) 26 30) t)
+    (witness "der-irq-untrusted-noir" d/os-dev-derive-allowed-core
+                       (vset (vset (vset (vset (vset (vset (vset (vset (w-der) 15 2) 16 2) 17 8) 18 8) 23 4) 24 2) 25 14) 26 14) nil)
+    (witness "blk+" d/os-dev-blk-range-ok (w-blk) t)
+    (witness "blk-over" d/os-dev-blk-range-ok (vset (w-blk) 2 526329) nil)
+    (witness "in+" d/os-dev-input-route-ok (w-in) t)
+    (witness "in-app" d/os-dev-input-route-ok (vset (vset (w-in) 5 6) 10 6) nil)
+    (witness "in-sak+" d/os-dev-input-route-ok (w-sak) t)
+    (witness "in-sak-unauth" d/os-dev-input-route-ok (vset (w-sak) 0 0) nil)
+    (witness "in-unauth" d/os-dev-input-route-ok (vset (w-in) 0 0) nil)
+    (witness "in-boot-kbd" d/os-dev-input-route-ok (vset (vset (w-in) 0 0) 15 1) t)
+    (witness "in-desk-nofocus" d/os-dev-input-route-ok (vset (vset (w-in) 7 0) 8 0) t)
+    (witness "in-nodesk+" d/os-dev-input-route-ok (vset (w-in) 4 0) t)
+    (witness "in-nodesk-nofocus" d/os-dev-input-route-ok (vset (vset (w-in) 4 0) 7 0) nil)
+    (witness "in-nodesk-sak-nofocus" d/os-dev-input-route-ok (vset (vset (vset (vset (vset (w-sak) 4 0) 5 4) 8 4) 7 0) 10 4) t)
+    (witness "in-boot-sak" d/os-dev-input-route-ok (vset (vset (w-sak) 0 0) 15 1) nil)
+    (witness "in-boot-ptr" d/os-dev-input-route-ok (vset (vset (vset (w-in) 0 0) 15 1) 16 0) nil)
+    (witness "time+" d/os-time-sample-ok (w-time) t))))
+
+;; Appendix C.7 witnesses, part 2 (time, RNG, watchdog, power and flash roots).
+(def- run-witnesses-b () -> i64 !io
+  (sum-vec (vec
+    (witness "time-noq" d/os-time-sample-ok (vset (w-time) 7 0) nil)
+    (witness "time-q0+" d/os-time-sample-ok (w-time0) t)
+    (witness "time-q0-bad" d/os-time-sample-ok (vec 0 -1 -1 0 1 0 10 0) nil)
+    (witness "lo-at" d/os-time-lo-at (vec 1796682878000 3600000 100 1796682000000) 1796686477640)
+    (witness "hi-at" d/os-time-hi-at (vec 1796682878500 3600000 100) 1796686478860)
+    (witness "lo-at-floor" d/os-time-lo-at (vec 1000 0 0 5000) 5000)
+    (witness "lo-at-max" d/os-time-lo-at (vec 4503599627370495 1 0 0) -1)
+    (witness "hi-at-max" d/os-time-hi-at (vec 4503599627370495 1 0) -1)
+    (witness "mlo-up" d/os-time-merge-lo (vec 1 1000 3 900 950) 950)
+    (witness "mlo-eq" d/os-time-merge-lo (vec 3 1000 3 1500 0) 1500)
+    (witness "mlo-down" d/os-time-merge-lo (vec 3 1000 1 1500 0) -1)
+    (witness "mhi-eq" d/os-time-merge-hi (vec 3 2000 3 1600) 1600)
+    (witness "mhi-down" d/os-time-merge-hi (vec 3 2000 1 1600) -1)
+    (witness "cert+" d/os-time-cert-ok (w-cert) t)
+    (witness "cert-q1" d/os-time-cert-ok (vset (w-cert) 0 1) nil)
+    (witness "rct+" d/os-rng-rct-next (w-rct) 4)
+    (witness "rct-fail" d/os-rng-rct-next (vec 10 1 11) -1)
+    (witness "rct-reset" d/os-rng-rct-next (vec 5 0 11) 1)
+    (witness "apt+" d/os-rng-apt-next (w-apt) (fx+ 6 (fx* 65536 101)))
+    (witness "apt-fail-last" d/os-rng-apt-next (vec 177 511 1 512 178) -1)
+    (witness "apt-done" d/os-rng-apt-next (vec 176 511 1 512 178) 0)
+    (witness "rel+" d/os-rng-release-ok (w-rel) t)
+    (witness "rel-gen" d/os-rng-release-ok (vset (w-rel) 6 0) nil)
+    (witness "alive+" d/os-wdt-client-alive (w-alive) t)
+    (witness "alive-late" d/os-wdt-client-alive (vset (w-alive) 0 2601) nil)
+    (witness "pet+" d/os-wdt-pet-ok (w-pet) t)
+    (witness "pet-trial" d/os-wdt-pet-ok (vec 3 3 1 0 0 0 1 1) t)
+    (witness "pet-trial-stall" d/os-wdt-pet-ok (vec 3 3 1 0 0 0 1 0) nil)
+    (witness "admit+" d/os-power-admit-ok (w-admit) t)
+    (witness "admit-nobind" d/os-power-admit-ok (vset (w-admit) 11 0) nil)
+    (witness "commit+" d/os-power-commit-ok (w-commit) t)
+    (witness "commit-nofs" d/os-power-commit-ok (vset (w-commit) 1 0) nil)
+    (witness "commit-force" d/os-power-commit-ok (vec 1 0 1 1 1 1 1) t)
+    (witness "flash+" d/os-flash-op-ok (w-flash) t)
+    (witness "flash-uncert" d/os-flash-op-ok (vset (w-flash) 10 0) nil)
+    (witness "flash-xpage" d/os-flash-op-ok (vset (w-flash) 1 4224) nil)
+    (witness "flash-inval" d/os-flash-op-ok (vec 4 4096 256 4096 1 256 6291456 1048576 0 1048576 0 1 1 1 0 0 0) t)
+    (witness "flash-inval-cert" d/os-flash-op-ok (vec 4 4096 256 4096 1 256 6291456 1048576 0 1048576 0 1 0 1 0 0 0) nil)
+    (witness "flash-erase+" d/os-flash-op-ok (vec 3 4096 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 0) t))))
+
+;; Appendix C.7 witnesses, part 3 (flash outcome, journal, OTP, sensor and consent roots).
+(def- run-witnesses-c () -> i64 !io
+  (sum-vec (vec
+    (witness "flash-erase-ro" d/os-flash-op-ok (vec 3 4096 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 1) nil)
+    (witness "flash-read+" d/os-flash-op-ok (vec 1 4096 100 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 1 1 1) t)
+    (witness "out-not-issued" d/os-flash-outcome (w-out) 1)
+    (witness "out-untrusted" d/os-flash-outcome (vset (w-out) 4 1) 2)
+    (witness "out-ok" d/os-flash-outcome (vec 2 1 1 0 0 0 0) 0)
+    (witness "out-ecc" d/os-flash-outcome (vec 1 1 0 0 0 1 0) 3)
+    (witness "out-invalid" d/os-flash-outcome (vec 5 0 0 0 0 0 0) -1)
+    (witness "blank+" d/os-ej-blank-cert (w-blank) t)
+    (witness "blank-below" d/os-ej-blank-cert (vset (w-blank) 3 99) nil)
+    (witness "blank-open0" d/os-ej-blank-cert (vec 1 1 1 0 0 4096) nil)
+    (witness "rep-prog" d/os-ej-cert-next (w-rep) (fx+ 1 (fx* 4 200)))
+    (witness "rep-back" d/os-ej-cert-next (vset (w-rep) 4 99) -1)
+    (witness "rep-intent" d/os-ej-cert-next (vec 1 200 4096 3 0 0) (fx+ 2 (fx* 4 4096)))
+    (witness "rep-intent-args" d/os-ej-cert-next (vec 1 200 4096 3 5 0) -1)
+    (witness "rep-intent-range" d/os-ej-cert-next (vec 1 200 4096 3 -1 4503599627370496) -1)
+    (witness "rep-done" d/os-ej-cert-next (vec 2 4096 4096 4 0 0) 0)
+    (witness "rep-done-orphan" d/os-ej-cert-next (vec 1 200 4096 4 0 0) -1)
+    (witness "rep-intent-bad" d/os-ej-cert-next (w-repbad) (fx+ 2 (fx* 4 4096)))
+    (witness "rep-bad" d/os-ej-cert-next (vec 1 200 4096 6 0 0) (fx+ 3 (fx* 4 4096)))
+    (witness "rep-bad-pending" d/os-ej-cert-next (vec 2 4096 4096 6 0 0) (fx+ 2 (fx* 4 4096)))
+    (witness "rep-units-max" d/os-ej-cert-next (vec 0 0 32769 5 0 1) -1)
+    (witness "otp+" d/os-otp-advance-ok (w-otp) t)
+    (witness "otp-back" d/os-otp-advance-ok (vec 5 3 64) nil)
+    (witness "otp-neg-cur" d/os-otp-advance-ok (vec -1 0 1) nil)
+    (witness "sen+" d/os-sensor-on-ok (w-sen) t)
+    (witness "sen-dark" d/os-sensor-on-ok (vset (w-sen) 2 0) nil)
+    (witness "sen-led0+" d/os-sensor-on-ok (vset (vset (vset (w-sen) 1 0) 2 0) 3 1) t)
+    (witness "sen-led0-noui" d/os-sensor-on-ok (vset (vset (w-sen) 1 0) 3 0) nil)
+    (witness "sen-led2+" d/os-sensor-on-ok (vset (vset (w-sen) 1 2) 2 0) t)
+    (witness "sen-expired" d/os-sensor-on-ok (vset (w-sen) 12 1250) nil)
+    (witness "sen-epoch" d/os-sensor-on-ok (vset (w-sen) 10 2) nil)
+    (witness "sen-sess" d/os-sensor-on-ok (vset (w-sen) 8 8) nil)
+    (witness "con+" d/os-consent-ok (w-con) t)
+    (witness "con-expired" d/os-consent-ok (vset (w-con) 16 1250) nil)
+    (witness "con-locked" d/os-consent-ok (vset (w-con) 15 0) nil)
+    (witness "con-consumer" d/os-consent-ok (vset (w-con) 13 5) nil)
+    (witness "con-epoch" d/os-consent-ok (vset (w-con) 11 3) nil)
+    (witness "con-minter" d/os-consent-ok (vset (w-con) 9 4) nil)
+    (witness "con-nobind" d/os-consent-ok (vset (w-con) 8 0) nil))))
+
+;; Boundary-biased mutation checks of every root against its theorem predicate (n per root).
+(def- run-fuzz ((n i64)) -> i64 !io
+  (sum-vec (vec
+    (fuzz "chain" d/os-dev-chain-alive th-chain (w-chain) n 11 0)
+    (fuzz "life" d/os-dev-lifecycle-ok th-life (LIFE) n 12 0)
+    (fuzz "mmio" d/os-dev-mmio-map-ok th-mmio (w-mmio) n 13 0)
+    (fuzz "irq" d/os-dev-irq-allowed-core th-irq (w-irq) n 14 0)
+    (fuzz "dma" d/os-dev-dma-map-allowed-core th-dma (w-dma) n 15 0)
+    (fuzz "derive" d/os-dev-derive-allowed-core th-derive (w-der) n 16 0)
+    (fuzz "blk" d/os-dev-blk-range-ok th-blk (w-blk) n 17 0)
+    (fuzz "input" d/os-dev-input-route-ok th-input (w-in) n 18 0)
+    (fuzz "time" d/os-time-sample-ok th-time (w-time) n 19 0)
+    (fuzz "widen" (lambda (lo hi e ppm fl de) 0) th-widen (w-widen) n 20 0)
+    (fuzz "cert" d/os-time-cert-ok th-cert (w-cert) n 21 0)
+    (fuzz "rct" d/os-rng-rct-next th-rct (w-rct) n 22 0)
+    (fuzz "apt" d/os-rng-apt-next th-apt (w-apt) n 23 0)
+    (fuzz "release" d/os-rng-release-ok th-release (w-rel) n 24 0)
+    (fuzz "alive" d/os-wdt-client-alive th-wdt-alive (w-alive) n 25 0)
+    (fuzz "pet" d/os-wdt-pet-ok th-pet (w-pet) n 26 0)
+    (fuzz "admit" d/os-power-admit-ok th-admit (w-admit) n 27 0)
+    (fuzz "commit" d/os-power-commit-ok th-commit (w-commit) n 28 0)
+    (fuzz "flash" d/os-flash-op-ok th-flash (w-flash) n 29 0)
+    (fuzz "outcome" d/os-flash-outcome th-outcome (w-out) n 30 0)
+    (fuzz "blank" d/os-ej-blank-cert th-blank (w-blank) n 31 0)
+    (fuzz "replay" d/os-ej-cert-next th-replay (w-rep) n 32 0)
+    (fuzz "otp" d/os-otp-advance-ok th-otp (w-otp) n 33 0)
+    (fuzz "sensor" d/os-sensor-on-ok th-sensor (w-sen) n 34 0)
+    (fuzz "consent" d/os-consent-ok th-consent (w-con) n 35 0)
+    (fuzz "time0" d/os-time-sample-ok th-time (w-time0) n 36 0)
+    (fuzz "input-sak" d/os-dev-input-route-ok th-input (w-sak) n 37 0)
+    (fuzz "replay-bad" d/os-ej-cert-next th-replay (w-repbad) n 38 0))))
+
+;; Exhaustive small-domain checks of Roots 9, 8, 26, 25 and 24.
+(def- run-exhaustive () -> i64 !io
+  (sum-vec (vec
+    (exhaust "time" d/os-time-sample-ok th-time
+                       (vec (vec -1 0 1 3 4) (vec -1 0 10 (MAXV) (fx+ (MAXV) 1)) (vec -1 0 10 (MAXV) (fx+ (MAXV) 1)) (vec -1 0 10 (fx+ (MAXV) 1))
+                            (vec 0 1 3) (vec -1 0 10 (MAXV)) (vec -1 0 10 (MAXV)) (vec 0 1 2)))
+              (exhaust "input" d/os-dev-input-route-ok th-input
+                       (vec (vec 0 1 2) (vec 0 1) (vec 0 1) (vec 0 1) (vec 0 1) (vec 6 14) (vec 14) (vec 6 14) (vec 4 14)
+                            (vec 0 1) (vec 6 14) (vec 2) (vec 2 3) (vec 7) (vec 7 8) (vec 0 1 2) (vec 0 1)))
+              (exhaust "otp" d/os-otp-advance-ok th-otp
+                       (vec (vec -1 0 1 2 64 65535 65536) (vec -1 0 1 2 64 65535 65536) (vec -1 0 1 2 64 65535 65536)))
+              (exhaust "replay" d/os-ej-cert-next th-replay
+                       (vec (vec -1 0 1 2 3 4) (vec -1 0 1 5 8 9) (vec 0 1 8 32768 32769) (vec 2 3 4 5 6 7)
+                            (vec -1 0 5 8) (vec 0 1 5 8 9)))
+              (exhaust "blank" d/os-ej-blank-cert th-blank
+                       (vec (vec 0 1 2) (vec 0 1 2) (vec -1 0 1 2 3) (vec -1 0 5 8 9) (vec -1 0 5 8 9) (vec 0 1 8 32768 32769))))))
+;; The 116 Appendix C.7 witness theorems pinned in bench/verify/os/OsDevAccessObligations.lean (name and
+;; proposition), emitted by the generator of that file from the same Appendix C.7 tuples.
+(def- lean-witness-pins () -> (list str)
+  (list
+    "theorem Obl_W_chain_pos :\n    os_dev_access_os_dev_chain_alive_typed 2 31 31 0 0 0 0 0 0 = true := by decide"
+    "theorem Obl_W_chain_ :\n    os_dev_access_os_dev_chain_alive_typed 2 31 31 31 0 0 0 0 0 = false := by decide"
+    "theorem Obl_W_life_pos :\n    os_dev_access_os_dev_lifecycle_ok_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 = true := by decide"
+    "theorem Obl_W_life_q :\n    os_dev_access_os_dev_lifecycle_ok_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 1 = false := by decide"
+    "theorem Obl_W_mmio_pos :\n    os_dev_access_os_dev_mmio_map_ok_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 0 3 3 0 8192 0 8192 8192 16384 = true := by decide"
+    "theorem Obl_W_mmio_msix :\n    os_dev_access_os_dev_mmio_map_ok_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 0 3 3 0 8192 0 8192 4096 16384 = false := by decide"
+    "theorem Obl_W_mmio_lease :\n    os_dev_access_os_dev_mmio_map_ok_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 2000 0 0 3 3 0 8192 0 8192 8192 16384 = false := by decide"
+    "theorem Obl_W_mmio_winend :\n    os_dev_access_os_dev_mmio_map_ok_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 0 3 3 4503599627366400 8192 4503599627366400 4096 0 0 = false := by decide"
+    "theorem Obl_W_mmio_winend_pos :\n    os_dev_access_os_dev_mmio_map_ok_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 0 3 3 4503599627358208 8192 4503599627358208 4096 0 0 = true := by decide"
+    "theorem Obl_W_irq_pos :\n    os_dev_access_os_dev_irq_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 2 8 30 1 2 1 1 1 = true := by decide"
+    "theorem Obl_W_irq_noir :\n    os_dev_access_os_dev_irq_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 2 8 30 1 2 1 0 1 = false := by decide"
+    "theorem Obl_W_dma_pos :\n    os_dev_access_os_dev_dma_map_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 7 14 268435456 335544320 268435456 4096 3 0 40 40 0 63 0 1 = true := by decide"
+    "theorem Obl_W_dma_hwm2 :\n    os_dev_access_os_dev_dma_map_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 7 14 268435456 335544320 268435456 4096 3 0 40 40 2 63 0 1 = false := by decide"
+    "theorem Obl_W_dma_kind1 :\n    os_dev_access_os_dev_dma_map_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 7 14 268435456 335544320 268435456 4096 3 1 40 40 0 63 0 1 = false := by decide"
+    "theorem Obl_W_dma_kind2_pos :\n    os_dev_access_os_dev_dma_map_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 7 14 268435456 335544320 268435456 4096 3 2 1 40 0 63 0 1 = true := by decide"
+    "theorem Obl_W_der_pos :\n    os_dev_access_os_dev_derive_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 3 7 3 0 67108864 0 4096 0 0 14 14 0 1 0 1 3 = true := by decide"
+    "theorem Obl_W_der_reset :\n    os_dev_access_os_dev_derive_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 3 7 19 0 67108864 0 4096 0 0 14 14 0 1 0 1 3 = false := by decide"
+    "theorem Obl_W_der_oneshot :\n    os_dev_access_os_dev_derive_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 3 7 3 0 67108864 0 4096 0 0 14 15 0 1 0 1 3 = false := by decide"
+    "theorem Obl_W_der_class :\n    os_dev_access_os_dev_derive_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 4 4 7 3 0 67108864 0 4096 0 0 14 14 0 1 0 1 3 = false := by decide"
+    "theorem Obl_W_der_lease :\n    os_dev_access_os_dev_derive_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 3 7 3 0 67108864 0 4096 0 0 14 14 0 1 5000 1 3 = false := by decide"
+    "theorem Obl_W_der_trusted_pos :\n    os_dev_access_os_dev_derive_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 3 3 7 3 0 67108864 0 4096 0 0 0 0 0 1 0 0 3 = true := by decide"
+    "theorem Obl_W_der_irq_untrusted_pos :\n    os_dev_access_os_dev_derive_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 2 2 8 8 0 67108864 0 4096 4 2 30 30 0 1 0 1 3 = true := by decide"
+    "theorem Obl_W_der_irq_untrusted_noir :\n    os_dev_access_os_dev_derive_allowed_core_typed 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 2 2 8 8 0 67108864 0 4096 4 2 14 14 0 1 0 1 3 = false := by decide"
+    "theorem Obl_W_blk_pos :\n    os_dev_access_os_dev_blk_range_ok_typed 2048 526336 2048 8 1000000 = true := by decide"
+    "theorem Obl_W_blk_over :\n    os_dev_access_os_dev_blk_range_ok_typed 2048 526336 526329 8 1000000 = false := by decide"
+    "theorem Obl_W_in_pos :\n    os_dev_access_os_dev_input_route_ok_typed 1 0 1 0 1 14 14 14 14 1 14 2 2 7 7 0 1 = true := by decide"
+    "theorem Obl_W_in_app :\n    os_dev_access_os_dev_input_route_ok_typed 1 0 1 0 1 6 14 14 14 1 6 2 2 7 7 0 1 = false := by decide"
+    "theorem Obl_W_in_sak_pos :\n    os_dev_access_os_dev_input_route_ok_typed 1 0 1 1 1 14 14 14 14 1 14 2 2 7 7 0 1 = true := by decide"
+    "theorem Obl_W_in_sak_unauth :\n    os_dev_access_os_dev_input_route_ok_typed 0 0 1 1 1 14 14 14 14 1 14 2 2 7 7 0 1 = false := by decide"
+    "theorem Obl_W_in_unauth :\n    os_dev_access_os_dev_input_route_ok_typed 0 0 1 0 1 14 14 14 14 1 14 2 2 7 7 0 1 = false := by decide"
+    "theorem Obl_W_in_boot_kbd :\n    os_dev_access_os_dev_input_route_ok_typed 0 0 1 0 1 14 14 14 14 1 14 2 2 7 7 1 1 = true := by decide"
+    "theorem Obl_W_in_desk_nofocus :\n    os_dev_access_os_dev_input_route_ok_typed 1 0 1 0 1 14 14 0 0 1 14 2 2 7 7 0 1 = true := by decide"
+    "theorem Obl_W_in_nodesk_pos :\n    os_dev_access_os_dev_input_route_ok_typed 1 0 1 0 0 14 14 14 14 1 14 2 2 7 7 0 1 = true := by decide"
+    "theorem Obl_W_in_nodesk_nofocus :\n    os_dev_access_os_dev_input_route_ok_typed 1 0 1 0 0 14 14 0 14 1 14 2 2 7 7 0 1 = false := by decide"
+    "theorem Obl_W_in_nodesk_sak_nofocus :\n    os_dev_access_os_dev_input_route_ok_typed 1 0 1 1 0 4 14 0 4 1 4 2 2 7 7 0 1 = true := by decide"
+    "theorem Obl_W_in_boot_sak :\n    os_dev_access_os_dev_input_route_ok_typed 0 0 1 1 1 14 14 14 14 1 14 2 2 7 7 1 1 = false := by decide"
+    "theorem Obl_W_in_boot_ptr :\n    os_dev_access_os_dev_input_route_ok_typed 0 0 1 0 1 14 14 14 14 1 14 2 2 7 7 1 0 = false := by decide"
+    "theorem Obl_W_time_pos :\n    os_dev_access_os_time_sample_ok_typed 1 1000 2000 500 3 1500 1600 1 = true := by decide"
+    "theorem Obl_W_time_noq :\n    os_dev_access_os_time_sample_ok_typed 1 1000 2000 500 3 1500 1600 0 = false := by decide"
+    "theorem Obl_W_time_q0_pos :\n    os_dev_access_os_time_sample_ok_typed 0 0 4503599627370495 500 1 1500 1600 0 = true := by decide"
+    "theorem Obl_W_time_q0_bad :\n    os_dev_access_os_time_sample_ok_typed 0 (-1) (-1) 0 1 0 10 0 = false := by decide"
+    "theorem Obl_W_lo_at :\n    os_dev_access_os_time_lo_at_typed 1796682878000 3600000 100 1796682000000 = 1796686477640 := by decide"
+    "theorem Obl_W_hi_at :\n    os_dev_access_os_time_hi_at_typed 1796682878500 3600000 100 = 1796686478860 := by decide"
+    "theorem Obl_W_lo_at_floor :\n    os_dev_access_os_time_lo_at_typed 1000 0 0 5000 = 5000 := by decide"
+    "theorem Obl_W_lo_at_max :\n    os_dev_access_os_time_lo_at_typed 4503599627370495 1 0 0 = (-1) := by decide"
+    "theorem Obl_W_hi_at_max :\n    os_dev_access_os_time_hi_at_typed 4503599627370495 1 0 = (-1) := by decide"
+    "theorem Obl_W_mlo_up :\n    os_dev_access_os_time_merge_lo_typed 1 1000 3 900 950 = 950 := by decide"
+    "theorem Obl_W_mlo_eq :\n    os_dev_access_os_time_merge_lo_typed 3 1000 3 1500 0 = 1500 := by decide"
+    "theorem Obl_W_mlo_down :\n    os_dev_access_os_time_merge_lo_typed 3 1000 1 1500 0 = (-1) := by decide"
+    "theorem Obl_W_mhi_eq :\n    os_dev_access_os_time_merge_hi_typed 3 2000 3 1600 = 1600 := by decide"
+    "theorem Obl_W_mhi_down :\n    os_dev_access_os_time_merge_hi_typed 3 2000 1 1600 = (-1) := by decide"
+    "theorem Obl_W_cert_pos :\n    os_dev_access_os_time_cert_ok_typed 3 1000 2000 0 3000 3 = true := by decide"
+    "theorem Obl_W_cert_q1 :\n    os_dev_access_os_time_cert_ok_typed 1 1000 2000 0 3000 3 = false := by decide"
+    "theorem Obl_W_rct_pos :\n    os_dev_access_os_rng_rct_next_typed 3 1 11 = 4 := by decide"
+    "theorem Obl_W_rct_fail :\n    os_dev_access_os_rng_rct_next_typed 10 1 11 = (-1) := by decide"
+    "theorem Obl_W_rct_reset :\n    os_dev_access_os_rng_rct_next_typed 5 0 11 = 1 := by decide"
+    "theorem Obl_W_apt_pos :\n    os_dev_access_os_rng_apt_next_typed 5 100 1 512 178 = 6619142 := by decide"
+    "theorem Obl_W_apt_fail_last :\n    os_dev_access_os_rng_apt_next_typed 177 511 1 512 178 = (-1) := by decide"
+    "theorem Obl_W_apt_done :\n    os_dev_access_os_rng_apt_next_typed 176 511 1 512 178 = 0 := by decide"
+    "theorem Obl_W_rel_pos :\n    os_dev_access_os_rng_release_ok_typed 256 1 0 1048576 7 7 1 0 = true := by decide"
+    "theorem Obl_W_rel_gen :\n    os_dev_access_os_rng_release_ok_typed 256 1 0 1048576 7 7 0 0 = false := by decide"
+    "theorem Obl_W_alive_pos :\n    os_dev_access_os_wdt_client_alive_typed 2000 1600 500 500 = true := by decide"
+    "theorem Obl_W_alive_late :\n    os_dev_access_os_wdt_client_alive_typed 2601 1600 500 500 = false := by decide"
+    "theorem Obl_W_pet_pos :\n    os_dev_access_os_wdt_pet_ok_typed 3 3 1 1 0 0 0 0 = true := by decide"
+    "theorem Obl_W_pet_trial :\n    os_dev_access_os_wdt_pet_ok_typed 3 3 1 0 0 0 1 1 = true := by decide"
+    "theorem Obl_W_pet_trial_stall :\n    os_dev_access_os_wdt_pet_ok_typed 3 3 1 0 0 0 1 0 = false := by decide"
+    "theorem Obl_W_admit_pos :\n    os_dev_access_os_power_admit_ok_typed 1 14 14 2 2 7 7 1 3 1 1 1 0 = true := by decide"
+    "theorem Obl_W_admit_nobind :\n    os_dev_access_os_power_admit_ok_typed 1 14 14 2 2 7 7 1 3 1 1 0 0 = false := by decide"
+    "theorem Obl_W_commit_pos :\n    os_dev_access_os_power_commit_ok_typed 1 1 1 1 0 14 0 = true := by decide"
+    "theorem Obl_W_commit_nofs :\n    os_dev_access_os_power_commit_ok_typed 1 0 1 1 0 14 0 = false := by decide"
+    "theorem Obl_W_commit_force :\n    os_dev_access_os_power_commit_ok_typed 1 0 1 1 1 1 1 = true := by decide"
+    "theorem Obl_W_flash_pos :\n    os_dev_access_os_flash_op_ok_typed 2 4096 256 4096 1 256 6291456 1048576 0 1048576 1 0 0 0 0 0 0 = true := by decide"
+    "theorem Obl_W_flash_uncert :\n    os_dev_access_os_flash_op_ok_typed 2 4096 256 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 0 = false := by decide"
+    "theorem Obl_W_flash_xpage :\n    os_dev_access_os_flash_op_ok_typed 2 4224 256 4096 1 256 6291456 1048576 0 1048576 1 0 0 0 0 0 0 = false := by decide"
+    "theorem Obl_W_flash_inval :\n    os_dev_access_os_flash_op_ok_typed 4 4096 256 4096 1 256 6291456 1048576 0 1048576 0 1 1 1 0 0 0 = true := by decide"
+    "theorem Obl_W_flash_inval_cert :\n    os_dev_access_os_flash_op_ok_typed 4 4096 256 4096 1 256 6291456 1048576 0 1048576 0 1 0 1 0 0 0 = false := by decide"
+    "theorem Obl_W_flash_erase_pos :\n    os_dev_access_os_flash_op_ok_typed 3 4096 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 0 = true := by decide"
+    "theorem Obl_W_flash_erase_ro :\n    os_dev_access_os_flash_op_ok_typed 3 4096 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 1 = false := by decide"
+    "theorem Obl_W_flash_read_pos :\n    os_dev_access_os_flash_op_ok_typed 1 4096 100 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 1 1 1 = true := by decide"
+    "theorem Obl_W_out_not_issued :\n    os_dev_access_os_flash_outcome_typed 2 0 0 0 0 0 0 = 1 := by decide"
+    "theorem Obl_W_out_untrusted :\n    os_dev_access_os_flash_outcome_typed 2 0 0 0 1 0 0 = 2 := by decide"
+    "theorem Obl_W_out_ok :\n    os_dev_access_os_flash_outcome_typed 2 1 1 0 0 0 0 = 0 := by decide"
+    "theorem Obl_W_out_ecc :\n    os_dev_access_os_flash_outcome_typed 1 1 0 0 0 1 0 = 3 := by decide"
+    "theorem Obl_W_out_invalid :\n    os_dev_access_os_flash_outcome_typed 5 0 0 0 0 0 0 = (-1) := by decide"
+    "theorem Obl_W_blank_pos :\n    os_dev_access_os_ej_blank_cert_typed 1 1 1 100 100 4096 = true := by decide"
+    "theorem Obl_W_blank_below :\n    os_dev_access_os_ej_blank_cert_typed 1 1 1 99 100 4096 = false := by decide"
+    "theorem Obl_W_blank_open0 :\n    os_dev_access_os_ej_blank_cert_typed 1 1 1 0 0 4096 = false := by decide"
+    "theorem Obl_W_rep_prog :\n    os_dev_access_os_ej_cert_next_typed 1 100 4096 5 100 200 = 801 := by decide"
+    "theorem Obl_W_rep_back :\n    os_dev_access_os_ej_cert_next_typed 1 100 4096 5 99 200 = (-1) := by decide"
+    "theorem Obl_W_rep_intent :\n    os_dev_access_os_ej_cert_next_typed 1 200 4096 3 0 0 = 16386 := by decide"
+    "theorem Obl_W_rep_intent_args :\n    os_dev_access_os_ej_cert_next_typed 1 200 4096 3 5 0 = (-1) := by decide"
+    "theorem Obl_W_rep_intent_range :\n    os_dev_access_os_ej_cert_next_typed 1 200 4096 3 (-1) 4503599627370496 = (-1) := by decide"
+    "theorem Obl_W_rep_done :\n    os_dev_access_os_ej_cert_next_typed 2 4096 4096 4 0 0 = 0 := by decide"
+    "theorem Obl_W_rep_done_orphan :\n    os_dev_access_os_ej_cert_next_typed 1 200 4096 4 0 0 = (-1) := by decide"
+    "theorem Obl_W_rep_intent_bad :\n    os_dev_access_os_ej_cert_next_typed 3 4096 4096 3 0 0 = 16386 := by decide"
+    "theorem Obl_W_rep_bad :\n    os_dev_access_os_ej_cert_next_typed 1 200 4096 6 0 0 = 16387 := by decide"
+    "theorem Obl_W_rep_bad_pending :\n    os_dev_access_os_ej_cert_next_typed 2 4096 4096 6 0 0 = 16386 := by decide"
+    "theorem Obl_W_rep_units_max :\n    os_dev_access_os_ej_cert_next_typed 0 0 32769 5 0 1 = (-1) := by decide"
+    "theorem Obl_W_otp_pos :\n    os_dev_access_os_otp_advance_ok_typed 3 5 64 = true := by decide"
+    "theorem Obl_W_otp_back :\n    os_dev_access_os_otp_advance_ok_typed 5 3 64 = false := by decide"
+    "theorem Obl_W_otp_neg_cur :\n    os_dev_access_os_otp_advance_ok_typed (-1) 0 1 = false := by decide"
+    "theorem Obl_W_sen_pos :\n    os_dev_access_os_sensor_on_ok_typed 1 1 1 0 7 7 2 2 9 9 3 3 1000 1250 = true := by decide"
+    "theorem Obl_W_sen_dark :\n    os_dev_access_os_sensor_on_ok_typed 1 1 0 0 7 7 2 2 9 9 3 3 1000 1250 = false := by decide"
+    "theorem Obl_W_sen_led0_pos :\n    os_dev_access_os_sensor_on_ok_typed 1 0 0 1 7 7 2 2 9 9 3 3 1000 1250 = true := by decide"
+    "theorem Obl_W_sen_led0_noui :\n    os_dev_access_os_sensor_on_ok_typed 1 0 1 0 7 7 2 2 9 9 3 3 1000 1250 = false := by decide"
+    "theorem Obl_W_sen_led2_pos :\n    os_dev_access_os_sensor_on_ok_typed 1 2 0 0 7 7 2 2 9 9 3 3 1000 1250 = true := by decide"
+    "theorem Obl_W_sen_expired :\n    os_dev_access_os_sensor_on_ok_typed 1 1 1 0 7 7 2 2 9 9 3 3 1250 1250 = false := by decide"
+    "theorem Obl_W_sen_epoch :\n    os_dev_access_os_sensor_on_ok_typed 1 1 1 0 7 7 2 2 9 9 2 3 1000 1250 = false := by decide"
+    "theorem Obl_W_sen_sess :\n    os_dev_access_os_sensor_on_ok_typed 1 1 1 0 7 7 2 2 8 9 3 3 1000 1250 = false := by decide"
+    "theorem Obl_W_con_pos :\n    os_dev_access_os_consent_ok_typed 1 14 14 2 2 7 7 1 1 5 5 4 4 6 6 1 1000 1250 = true := by decide"
+    "theorem Obl_W_con_expired :\n    os_dev_access_os_consent_ok_typed 1 14 14 2 2 7 7 1 1 5 5 4 4 6 6 1 1250 1250 = false := by decide"
+    "theorem Obl_W_con_locked :\n    os_dev_access_os_consent_ok_typed 1 14 14 2 2 7 7 1 1 5 5 4 4 6 6 0 1000 1250 = false := by decide"
+    "theorem Obl_W_con_consumer :\n    os_dev_access_os_consent_ok_typed 1 14 14 2 2 7 7 1 1 5 5 4 4 5 6 1 1000 1250 = false := by decide"
+    "theorem Obl_W_con_epoch :\n    os_dev_access_os_consent_ok_typed 1 14 14 2 2 7 7 1 1 5 5 3 4 6 6 1 1000 1250 = false := by decide"
+    "theorem Obl_W_con_minter :\n    os_dev_access_os_consent_ok_typed 1 14 14 2 2 7 7 1 1 4 5 4 4 6 6 1 1000 1250 = false := by decide"
+    "theorem Obl_W_con_nobind :\n    os_dev_access_os_consent_ok_typed 1 14 14 2 2 7 7 1 0 5 5 4 4 6 6 1 1000 1250 = false := by decide"))
+
+;; 2. Root 1 parity with the AlienFS chain predicate over depth -1..9 and hops {0, 1, 31} (72,171 tuples).
+(def- chain-parity-loop ((ix any) (bad i64) (cnt i64)) -> (vec i64) !io
+  (if (null ix)
+    (vec bad cnt)
+    (let* ((a (odo-args ix (chain-doms)))
+           (r1 (apply d/os-dev-chain-alive (v2l a)))
+           (r2 (apply acc/os-acc-chain-alive (v2l a)))
+           (ok (equal r1 r2)))
+      (if (not ok) (print-err (cat "[FAIL] chain parity args=" (format-sexp a))))
+      (chain-parity-loop (odo-next ix (chain-doms) 8) (if ok bad (fx+ bad 1)) (fx+ cnt 1)))))
+
+;; The small domains of the Root 1 parity check.
+(def- chain-doms () -> (vec any)
+  (vec (vec -1 0 1 2 3 4 5 6 7 8 9) (vec 0 1 31) (vec 0 1 31) (vec 0 1 31) (vec 0 1 31)
+       (vec 0 1 31) (vec 0 1 31) (vec 0 1 31) (vec 0 1 31)))
+
+;; Root 1 parity with os-acc-chain-alive; returns the violation count.
+(def- run-chain-parity () -> i64 !io
+  (let ((r (chain-parity-loop (zeros-vec 9) 0 0)))
+    (print (cat "PARITY chain cases=" (str (at r 1)) " violations=" (str (at r 0))))
+    (at r 0)))
+
+;; 4. Profiles, validator, AOSH1 vectors and certificate freshness (Section 4.6, Appendix C.1).
+;; AOSP1 DomainState trust values of every domain the T3-HW rows name (drivers 40 and 41 untrusted).
+(def- aosp1-t3 () -> (map i64 bool)
+  (put (put (put (put (put (put (put (put (put (put (put (map) 2 nil) 3 nil) 5 nil) 6 nil) 14 nil) 33 nil) 34 nil) 35 nil) 36 nil) 40 t) 41 t))
+;; AOSP1 DomainState trust values of every domain the T1-Enc rows name.
+(def- aosp1-t1 () -> (map i64 bool) (put (put (map) 2 nil) 6 nil))
+
+;; A copy of p with one row list replaced.
+(def- with-grants ((p prof/HalProfile) (gs (list prof/DevGrantSpec))) -> prof/HalProfile
+  (prof/make-halprofile gs (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+;; A copy of p with its broker rows replaced.
+(def- with-brokers ((p prof/HalProfile) (bs (list prof/BrokerGrantSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) bs (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+;; A copy of p with its entropy rows replaced.
+(def- with-rngs ((p prof/HalProfile) (rs (list prof/EntropySourceSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) rs
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+;; A copy of p with its watchdog rows replaced.
+(def- with-wdts ((p prof/HalProfile) (ws (list prof/WdtClientSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        ws (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+;; A copy of p with its time source rows replaced.
+(def- with-times ((p prof/HalProfile) (xs (list prof/TimeSourceSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) xs (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+;; A copy of p with its partition rows replaced.
+(def- with-parts ((p prof/HalProfile) (xs (list prof/StorePartSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) xs (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+;; A copy of p with its constant rows replaced.
+(def- with-consts ((p prof/HalProfile) (cs (list prof/PlatConstSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) cs (prof/halprofile-sensors p)))
+;; A copy of p with its sensor rows replaced.
+(def- with-sensors ((p prof/HalProfile) (xs (list prof/SensorSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) xs))
+
+;; A T3 MMIO grant for dom 40 with the given grant-id, flags and BDF selector.
+(def- g40 ((gid i64) (fl i64) (mb i64)) -> prof/DevGrantSpec
+  (prof/make-devgrantspec 40 gid t 0 1 0 "" 67586 mb 3 0 0 8192 0 0 0 fl))
+
+;; True iff validation of p fails closed with an ERR_ARG naming rule tag.
+(def- rejects-p ((p prof/HalProfile) (m (map i64 bool)) (present bool) (tag str)) -> bool
+  (let ((r (prof/os-dev-prof-validate p m present)))
+    (and (res/err-p r) (s/starts-with (res/err-err r) (cat "ERR_ARG: " tag " ")))))
+
+;; n copies of the one-character string c.
+(def- rep-str ((c str) (n i64)) -> str (if (fx<= n 0) "" (cat c (rep-str c (fx- n 1)))))
+
+;; 32 zero bytes (an unused time-source key).
+(def- zkey () -> str (prof/os-dev-prof-hex-decode "0000000000000000000000000000000000000000000000000000000000000000"))
+
+;; A kernel NIC DMA mapping-authority row (BDF 00:06.0) with holder trust u and op mask ops.
+(def- nic-row ((u bool) (ops i64)) -> prof/DevGrantSpec
+  (prof/make-devgrantspec 1 1 u 3 14 0 "" 131072 4294967344 ops 0 0 0 0 268435456 335544320 12))
+
+;; T1-Enc with its partition rows replaced.
+(def- t1-parts ((xs (list prof/StorePartSpec))) -> prof/HalProfile (with-parts (prof/os-dev-prof-demo-t1enc) xs))
+
+;; A raw-flash (kernel) partition row on the demo NOR chip with write protection [0, 1 MiB).
+(def- nor-part ((pid i64) (off i64) (size i64) (eb i64) (role i64) (ga i64) (gb i64)) -> prof/StorePartSpec
+  (prof/make-storepartspec pid 1 0 0 (prof/os-dev-prof-demo-media-nor) off size eb 1 256 2 role 0 1048576 ga gb))
+
+;; Review-driven fail-open and false-reject regressions (string bounds, trust completeness, the kernel NIC
+;; row, aperture and vector counts, raw-flash caps, geometry, dangling grants, cross-row write protection,
+;; dialects, fixnum overflow, the router constant, DT instance identity, the architecture-dependent budget).
+(def- test-validator-regressions () -> bool !io
+  (let* ((t3 (prof/os-dev-prof-demo-t3hw)) (t1 (prof/os-dev-prof-demo-t1enc)) (m3 (aosp1-t3)) (m1 (aosp1-t1))
+         (gs (prof/halprofile-grants t3))
+         (ok t)
+         (ok (chk (rejects-p (with-grants t3 (append gs (list (prof/make-devgrantspec 41 4 t 0 3 2 (rep-str "a" 129) 4096 0 3 0 0 4096 0 0 0 14)))) m3 t "V1")
+                  "V1 DT compatible string over 128 bytes" ok))
+         (ok (chk (rejects-p (prof/make-halprofile gs (prof/halprofile-brokers t3)
+                                                   (list (prof/make-timesourcespec 1 2 2 0 100 (rep-str "h" 254) 4460 0 (zkey)))
+                                                   (prof/halprofile-rngs t3) (prof/halprofile-wdts t3) (prof/halprofile-parts t3) (prof/halprofile-consts t3) nil)
+                             m3 t "V1")
+                  "V1 time host over 253 bytes" ok))
+         (ok (chk (and (not (rejects-p t3 m3 t "V2")) (rejects-p t3 (put (aosp1-t3) 40 nil) t "V2"))
+                  "V2 a complete AOSP1 map accepts T3-HW, and a trust mismatch fails" ok))
+         (ok (chk (rejects-p t3 (put (put (put (put (put (put (put (put (put (put (map) 2 nil) 3 nil) 5 nil) 6 nil) 14 nil) 33 nil) 34 nil) 35 nil) 36 nil) 41 t) t "V2")
+                  "V2 a driver domain missing from a present AOSP1 table" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (nic-row t 7) gs)) m3 t "V2") "V2 kernel NIC row marked untrusted" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (nic-row nil 36) gs)) m3 t "V3") "V3 kernel NIC row with ADMIN" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (prof/make-devgrantspec 40 1 t 0 1 0 "" 67586 4294967328 3 0 4503599627366400 8192 0 0 0 14) (cdr gs))) m3 t "V3")
+                  "V3 MMIO window past ACC_MAX_ID" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (car gs) (cons (prof/make-devgrantspec 40 2 t 2 1 0 "" 67586 4294967328 8 0 0 0 0 0 0 30) (cdr (cdr gs))))) m3 t "V3")
+                  "V3 IRQ grant with zero vectors" ok))
+         (ok (chk (rejects-p (t1-parts (list (nor-part 1 1048576 81920000 4096 1 20000 0))) m1 t "V7") "V7 raw partition over 16,384 erase blocks" ok))
+         (ok (chk (rejects-p (t1-parts (list (nor-part 1 1048576 6291456 512 1 1536 0))) m1 t "V7") "V7 raw erase block below 4 KiB" ok))
+         (ok (chk (rejects-p (t1-parts (list (nor-part 1 1048576 6291456 4096 1 1537 0) (nor-part 2 7340032 1048576 4096 3 16 4))) m1 t "V7")
+                  "V7 n_logical beyond the store extent" ok))
+         (ok (chk (rejects-p (t1-parts (list (nor-part 1 1048576 6291456 4096 1 1536 0)
+                                             (prof/make-storepartspec 2 1 0 0 (prof/os-dev-prof-demo-media-nor) 0 1048576 4096 1 256 2 3 0 0 16 4)))
+                             m1 t "V7")
+                  "V7 a HAL-RESERVED pool inside another row's write-protected range" ok))
+         (ok (chk (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 40 999 1 (prof/os-dev-prof-demo-media-nvme) 1048576 268435456 4096 512 512 3 1 0 0 0 0))) m3 t "V7")
+                  "V7 a partition naming a nonexistent controller grant" ok))
+         (ok (chk (rejects-p (prof/make-halprofile gs (prof/halprofile-brokers t3)
+                                                   (list (prof/make-timesourcespec 1 2 2 0 100 "nts.example" 4460 1 (zkey)))
+                                                   (prof/halprofile-rngs t3) (prof/halprofile-wdts t3) (prof/halprofile-parts t3) (prof/halprofile-consts t3) nil)
+                             m3 t "V6")
+                  "V6 a non-Roughtime source with a dialect" ok))
+         (ok (chk (rejects-p (with-consts t3 (list (prof/make-platconstspec 1 1796601600000) (prof/make-platconstspec 3 30000)
+                                                   (prof/make-platconstspec 4 576460752303423488) (prof/make-platconstspec 8 1) (prof/make-platconstspec 16 1))) m3 t "V8")
+                  "V8 WDT_PET_MS of 2^59 does not wrap past the timeout bound" ok))
+         (ok (chk (rejects-p (with-consts t3 (cons (car (prof/halprofile-consts t3)) (cons (prof/make-platconstspec 2 604800000)
+                                                   (cons (prof/make-platconstspec 3 30000) (cons (prof/make-platconstspec 4 10000)
+                                                   (cons (prof/make-platconstspec 5 33) (cdr (cdr (cdr (cdr (cdr (prof/halprofile-consts t3)))))))))))) m3 t "V8")
+                  "V8 INPUT_ROUTER_DOM names a domain other than the router" ok))
+         (ok (chk (res/ok-p (prof/os-dev-prof-validate
+                              (with-grants t3 (append gs (list (prof/make-devgrantspec 41 4 t 0 3 2 "vendor,usb-phy" 4096 0 3 0 0 4096 0 0 0 14)
+                                                               (prof/make-devgrantspec 41 5 t 0 3 2 "vendor,usb-phy" 8192 0 3 0 0 4096 0 0 0 14))))
+                              m3 t))
+                  "V9 two DT instances with distinct register bases are distinct selectors" ok))
+         (ok (chk (rejects-p (with-grants t3 (append gs (list (prof/make-devgrantspec 41 4 t 0 3 2 "vendor,phy" 4096 0 3 0 0 4096 0 0 0 14)
+                                                              (prof/make-devgrantspec 41 5 t 0 9 2 "vendor,phy" 4096 0 3 0 0 4096 0 0 0 14))))
+                             m3 t "V9")
+                  "V9 one DT selector with conflicting device classes" ok))
+         (ok (chk (rejects-p (with-parts t3 (append (prof/halprofile-parts t3)
+                                                    (list (prof/make-storepartspec 2 40 1 1 (prof/os-dev-prof-demo-media-nor) 1048576 4096 4096 512 512 0 4 0 0 0 0))))
+                             m3 t "V7")
+                  "V7 a different media id does not hide overlap on one NVMe namespace" ok))
+         (ok (chk (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 41 1 1 (prof/os-dev-prof-demo-media-nvme) 1048576 268435456 4096 512 512 3 1 0 0 0 0)))
+                             m3 t "V7")
+                  "V7 a store naming a non-BLOCK controller grant" ok))
+         (ok (chk (rejects-p (with-sensors (with-grants t3 (cons (prof/make-devgrantspec 16 1 nil 4 9 3 "VEND0009" 1 0 1 0 0 0 0 0 0 0) gs))
+                                           (list (prof/make-sensorspec 1 16 1 1 1 0)))
+                             (put m3 16 nil) t "V12")
+                  "V12 a sensor naming a non-SENSOR grant" ok))
+         (ok (chk (res/ok-p (prof/os-dev-prof-validate
+                              (with-grants t3 (append (list (car gs) (car (cdr gs)) (car (cdr (cdr gs)))
+                                                            (prof/make-devgrantspec 40 4 t 0 1 1 "" 305419896 4294967328 3 0 8192 4096 0 0 0 14))
+                                                      (cdr (cdr (cdr gs)))))
+                              m3 t))
+                  "V9 PCI-CLASS and PCI-ID selectors may both name one BDF" ok))
+         (ok (chk (rejects-p (with-grants t3 (append (list (car gs) (car (cdr gs)) (car (cdr (cdr gs)))
+                                                           (prof/make-devgrantspec 40 4 t 0 1 1 "" 4294967296 4294967328 3 0 8192 4096 0 0 0 14))
+                                                     (cdr (cdr (cdr gs)))))
+                             m3 t "V9")
+                  "V9 a PCI-ID wider than 32 bits" ok))
+         (ok (chk (res/ok-p (prof/os-dev-prof-validate
+                              (with-grants t3 (cons (car gs) (cons (prof/make-devgrantspec 40 2 t 2 1 0 "" 67586 4294967328 8 0 0 0 17 0 0 30) (cdr (cdr gs)))))
+                              m3 t))
+                  "V3 the x86-64 designated-CPU vector budget is the boot minter's (architecture-dependent)" ok)))
+    ok))
+
+;; Every rule group rejects one targeted mutation of a demo profile.
+(def- test-validator-negatives () -> bool !io
+  (let* ((t3 (prof/os-dev-prof-demo-t3hw)) (t1 (prof/os-dev-prof-demo-t1enc)) (m3 (aosp1-t3)) (m1 (aosp1-t1))
+         (gs (prof/halprofile-grants t3)) (ok t)
+         (ok (chk (rejects-p (with-grants t3 (cons (car (cdr gs)) (cons (car gs) (cdr (cdr gs))))) m3 t "V1") "V1 unsorted grants" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (prof/make-devgrantspec 15 1 t 0 1 0 "" 67586 4294967328 3 0 0 8192 0 0 0 14) gs)) m3 t "V2")
+                  "V2 refused registry ID 15" ok))
+         (ok (chk (rejects-p t3 m3 nil "V2") "V2 rows beyond kernel and os_init without AOSP1" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (g40 1 2 4294967328) (cdr gs))) m3 t "V3") "V3 untrusted grant without UNTRUSTED|NO-ATS" ok))
+         (ok (chk (rejects-p (with-consts t3 (list (prof/make-platconstspec 1 1796601600000))) m3 t "V3")
+                  "V3 DMA grant without DMA_RESET_QUALIFIED" ok))
+         (ok (chk (rejects-p (with-brokers t3 (append (prof/halprofile-brokers t3) (list (prof/make-brokergrantspec 40 2 1 4 65536)))) m3 t "V4")
+                  "V4 driver-role domain with an RNG broker grant" ok))
+         (ok (chk (rejects-p (with-brokers t1 (list (prof/make-brokergrantspec 2 4 3 1 0) (prof/make-brokergrantspec 6 1 7 1 0)
+                                                   (prof/make-brokergrantspec 6 2 1 0 65536))) m1 t "V5")
+                  "V5 time SET to an app domain" ok))
+         (ok (chk (rejects-p (with-rngs t1 (list (prof/make-entropysourcespec 1 4 1 2000 11 177 512) (prof/make-entropysourcespec 2 6 2 0 0 0 0))) m1 t "V6")
+                  "V6 raw TRNG with the SP 800-90B APT cutoff while RNG_APT_STANDARD = 0" ok))
+         (ok (chk (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 40 1 1 (prof/os-dev-prof-demo-media-nvme) 1049088 268435456 4096 512 512 3 1 0 0 0 0))) m3 t "V7")
+                  "V7 misaligned partition" ok))
+         (ok (chk (rejects-p (with-consts t3 (append (prof/halprofile-consts t3) (list (prof/make-platconstspec 17 0)))) m3 t "V8")
+                  "V8 unknown constant key" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (g40 1 14 32) (cdr gs))) m3 t "V9") "V9 PCI grant without the BDF present bit" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (g40 1 15 4294967328) (cdr gs))) m3 t "V10") "V10 ONESHOT on a boot grant" ok))
+         (ok (chk (rejects-p (with-wdts t3 (list (car (prof/halprofile-wdts t3)))) m3 t "V11") "V11 driver-role domain without its watchdog row" ok))
+         (ok (chk (rejects-p (with-sensors t3 (list (prof/make-sensorspec 1 6 1 1 1 0))) m3 t "V12") "V12 sensor outside the media domain" ok))
+         (ok (chk (res/ok-p (prof/os-dev-prof-validate
+                              (with-consts (with-rngs t1 (list (prof/make-entropysourcespec 1 4 1 2000 11 177 512) (prof/make-entropysourcespec 2 6 2 0 0 0 0)))
+                                           (append (prof/halprofile-consts t1) (list (prof/make-platconstspec 15 1))))
+                              m1 t))
+                  "V6 RNG_APT_STANDARD = 1 admits the SP 800-90B cutoff 177" ok)))
+    ok))
+
+;; Additional V3/V5/V6/V7 adversarial audit regressions (time quality classes, AUTH port 0, DNS host
+;; grammar and aliasing, one store per physical NVMe controller across all grant rows, raw/NVMe NSID
+;; sentinel, multiple kernel NIC rows, STATIC aperture bounds, and untrusted consent-bound broker holders).
+(def- test-validator-audit-regressions () -> bool !io
+  (let* ((t3 (prof/os-dev-prof-demo-t3hw)) (t1 (prof/os-dev-prof-demo-t1enc)) (m3 (aosp1-t3)) (m1 (aosp1-t1))
+         (gs (prof/halprofile-grants t3)) (nvme (prof/os-dev-prof-demo-media-nvme)) (k1 (prof/os-dev-prof-demo-key))
+         (k2 (prof/os-dev-prof-hex-decode "1111111111111111111111111111111111111111111111111111111111111111"))
+         (nic1 (prof/make-devgrantspec 1 1 nil 3 14 0 "" 131072 4294967344 7 0 0 0 0 268435456 335544320 12))
+         (nic2 (prof/make-devgrantspec 1 2 nil 3 14 0 "" 131072 4294967352 7 0 0 0 0 335544320 402653184 12))
+         (g4 (prof/make-devgrantspec 40 4 t 0 1 0 "" 67586 4294967352 3 0 0 8192 0 0 0 14))
+         (gs4 (append (list (car gs) (car (cdr gs)) (car (cdr (cdr gs))) g4) (cdr (cdr (cdr gs)))))
+         (ok t)
+         (ok (chk (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 1 2 0 100 "" 0 0 (zkey)))) m3 t "V6")
+                  "V6 RTC source cannot claim HOST-TRUSTED quality 2" ok))
+         (ok (chk (and (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 2 0 100 "time.alienos.example" 2002 2147483660 (zkey)))) m3 t "V6")
+                       (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 2 0 100 "" 0 2147483660 (zkey)))) m3 t "V6")
+                       (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 2 2 0 100 "nts.example" 4460 0 (zkey)))) m3 t "V6")
+                       (res/ok-p (prof/os-dev-prof-validate (with-times t3 (list (prof/make-timesourcespec 1 4 2 0 100 "" 0 0 (zkey)))) m3 t)))
+                  "V6 quality 2 HOST-TRUSTED is limited to HOST-CLOCK; keyless Roughtime/NTS cannot claim quality 2" ok))
+         (ok (chk (rejects-p (with-times t3 (list (prof/make-timesourcespec 2 3 3 1 100 "time.alienos.example" 0 2147483660 k1))) m3 t "V6")
+                  "V6 AUTH time source rejects port 0" ok))
+         (ok (chk (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 "time.alienos.example" 2002 2147483660 k1)
+                                                  (prof/make-timesourcespec 2 3 3 2 100 "TIME.ALIENOS.EXAMPLE." 2002 2147483660 k2)))
+                             m3 t "V6")
+                  "V6 distinct operators cannot alias the same DNS host by case or trailing dot" ok))
+         (ok (chk (and (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 "time..alienos.example" 2002 2147483660 k1))) m3 t "V6")
+                       (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 "time.alienos.example.." 2002 2147483660 k1))) m3 t "V6")
+                       (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 ".time.alienos.example" 2002 2147483660 k1))) m3 t "V6")
+                       (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 "." 2002 2147483660 k1))) m3 t "V6")
+                       (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 "192.0.2.01" 2002 2147483660 k1))) m3 t "V6")
+                       (rejects-p (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 "-time.alienos.example" 2002 2147483660 k1))) m3 t "V6")
+                       (res/ok-p (prof/os-dev-prof-validate (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 "time.alienos.example." 2002 2147483660 k1))) m3 t))
+                       (res/ok-p (prof/os-dev-prof-validate (with-times t3 (list (prof/make-timesourcespec 1 3 3 1 100 "192.0.2.1" 2002 2147483660 k1))) m3 t)))
+                  "V6 rejects malformed DNS and non-canonical IPv4 hosts while admitting valid DNS and IPv4" ok))
+         (ok (chk (and (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 40 1 1 nvme 1048576 268435456 4096 512 512 3 1 0 0 0 0)
+                                                       (prof/make-storepartspec 2 40 1 2 (prof/os-dev-prof-demo-media-nor) 1048576 268435456 4096 512 512 3 1 0 0 0 0)))
+                                  m3 t "V7")
+                       (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 40 1 1 nvme 1048576 268435456 4096 512 512 3 1 0 0 0 0)
+                                                       (prof/make-storepartspec 2 40 2 2 nvme 1048576 268435456 4096 512 512 3 1 0 0 0 0)))
+                                  m3 t "V7")
+                       (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 40 1 1 nvme 1048576 268435456 4096 512 512 3 1 0 0 0 0)
+                                                       (prof/make-storepartspec 2 40 3 1 nvme 536870912 268435456 4096 512 512 3 1 0 0 0 0)))
+                                  m3 t "V7")
+                       (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 40 1 1 nvme 1048576 268435456 4096 512 512 3 1 0 0 0 0)
+                                                       (prof/make-storepartspec 2 40 2 1 nvme 1048576 268435456 4096 512 512 0 2 0 0 0 0)))
+                                  m3 t "V7")
+                       (res/ok-p (prof/os-dev-prof-validate
+                                   (with-grants (with-parts t3 (list (prof/make-storepartspec 1 40 1 1 nvme 1048576 268435456 4096 512 512 3 1 0 0 0 0)
+                                                                     (prof/make-storepartspec 2 40 4 1 nvme 1048576 268435456 4096 512 512 3 1 0 0 0 0)))
+                                                gs4)
+                                   m3 t)))
+                  "V7 enforces one store and disjoint extents per physical NVMe controller across all grant rows" ok))
+         (ok (chk (and (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 40 1 0 nvme 1048576 268435456 4096 512 512 3 1 0 0 0 0))) m3 t "V7")
+                       (rejects-p (t1-parts (list (prof/make-storepartspec 1 1 0 1 (prof/os-dev-prof-demo-media-nor) 1048576 6291456 4096 1 256 2 1 0 1048576 1536 0))) m1 t "V7"))
+                  "V7 requires positive NSID on NVMe partitions and zero NSID on raw flash" ok))
+         (ok (chk (and (res/ok-p (prof/os-dev-prof-validate (with-grants t3 (cons nic1 gs)) m3 t))
+                       (rejects-p (with-grants t3 (cons nic1 (cons nic2 gs))) m3 t "V3"))
+                  "V3 admits one kernel NIC DMA row and rejects a second NIC group" ok))
+         (ok (chk (and (rejects-p (with-grants t3 (append gs (list (prof/make-devgrantspec 41 4 t 0 3 4 "" 4503599627366400 8192 3 0 0 4096 0 0 0 14)))) m3 t "V3")
+                       (rejects-p (with-grants t3 (append gs (list (prof/make-devgrantspec 41 4 t 0 3 4 "" 4096 0 3 0 0 4096 0 0 0 14)))) m3 t "V3"))
+                  "V3 rejects empty or overflowing STATIC physical apertures" ok))
+         (ok (chk (and (rejects-p t1 (put m1 2 t) t "V5")
+                       (rejects-p t3 (put m3 14 t) t "V5"))
+                  "V5 rejects untrusted domains holding POWER, INPUT or TIME SET" ok)))
+    ok))
+
+;; Demo digests, wire lengths, demo constants, cutoff table and byte-exact certificate freshness.
+(def- test-profiles-and-cert ((root str)) -> bool (!io !fs)
+  (let* ((t3 (prof/os-dev-prof-demo-t3hw)) (t1 (prof/os-dev-prof-demo-t1enc))
+         (b3 (cert/os-dev-cert-aosh1-bytes t3 (aosp1-t3) t)) (b1 (cert/os-dev-cert-aosh1-bytes t1 (aosp1-t1) t))
+         (h3 (cert/os-dev-cert-aosh1-hex t3 (aosp1-t3) t)) (h1 (cert/os-dev-cert-aosh1-hex t1 (aosp1-t1) t))
+         (ok t)
+         (ok (chk (and (res/ok-p b3) (fx= (len (res/ok-val b3)) 1222)
+                       (equal (res/ok-val h3) "763f8c3ec6ea57796c3d411e390c5e76771a85d34e529b4ba90fead7778ddef4"))
+                  "aosh1_demo_t3hw: 1,222 B and the Appendix C.1 digest" ok))
+         (ok (chk (and (res/ok-p b1) (fx= (len (res/ok-val b1)) 486)
+                       (equal (res/ok-val h1) "812f116f04ee48e5352a0d4034c87a3b99329526015591064540b8f4b653cf72"))
+                  "aosh1_demo_t1enc: 486 B and the Appendix C.1 digest" ok))
+         (ok (chk (and (equal (prof/os-dev-prof-demo-key) (sha256 "AOSH1-DEMO-ROUGHTIME-KEY-V1"))
+                       (equal (prof/os-dev-prof-demo-media-nvme) (sub (sha256 "AOSH1-DEMO-NVME-NGUID-V1") 0 16))
+                       (equal (prof/os-dev-prof-demo-media-nor) (sub (sha256 "AOSH1-DEMO-SPINOR-UID-V1") 0 16)))
+                  "demo key K, M_nvme and M_nor are the stated sha256 derivations" ok))
+         (ok (chk (and (fx= (prof/os-dev-prof-rct-cutoff 2000) 11) (fx= (prof/os-dev-prof-apt-cutoff 2000 nil) 178)
+                       (fx= (prof/os-dev-prof-apt-cutoff 2000 t) 177) (fx= (prof/os-dev-prof-apt-cutoff 2500 nil) -1)
+                       (fx= (prof/os-dev-prof-rct-cutoff 1000) 21) (fx= (prof/os-dev-prof-apt-cutoff 1000 nil) 590))
+                  "SP 800-90B cutoff table (H = 2: RCT 11, APT 178 / standard 177; fractional credit refused)" ok))
+         (emitted (cert/os-dev-cert-emit-lean t3 (res/ok-val h3) t1 (res/ok-val h1)))
+         (checked (read-file (sh/path-join root "bench/verify/os/AlienOsDevCert.lean")))
+         (ok (chk (equal emitted checked) "AlienOsDevCert.lean matches live os-dev-cert-emit-lean byte-for-byte" ok)))
+    (and ok (test-validator-negatives) (test-validator-regressions) (test-validator-audit-regressions)
+         (test-lean-witness-pins root))))
+
+;; Index of the first newline at or after i in src (or n).
+(def- skip-to-nl ((src str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n) ((fx= (byte src i) 10) i) (t (skip-to-nl src (fx+ i 1) n))))
+
+;; Lean source with -- line comments and nested /- ... -/ block comments (docstrings included) removed.
+(def- strip-lean ((src str)) -> str
+  (strip-lean-loop src 0 (len src) 0 (strbuf-new (len src))))
+
+;; Scan loop of strip-lean at block-comment nesting depth depth.
+(def- strip-lean-loop ((src str) (i i64) (n i64) (depth i64) (sb !strbuf)) -> str
+  (cond ((fx>= i n) (strbuf-to-str sb))
+        ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+         (strip-lean-loop src (fx+ i 2) n (fx+ depth 1) sb))
+        ((and (fx> depth 0) (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 47))
+         (strip-lean-loop src (fx+ i 2) n (fx- depth 1) sb))
+        ((fx> depth 0) (strip-lean-loop src (fx+ i 1) n depth sb))
+        ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 45))
+         (strip-lean-loop src (skip-to-nl src i n) n depth sb))
+        (t (strip-lean-loop src (fx+ i 1) n depth (strbuf-push-byte! sb (byte src i))))))
+
+;; True iff every pinned witness theorem occurs in the comment-stripped source st (quiet).
+(def- pins-all-p ((ps (list str)) (st str)) -> bool
+  (or (null ps) (and (s/contains st (car ps)) (pins-all-p (cdr ps) st))))
+
+;; Report each pinned witness theorem missing from the comment-stripped source st.
+(def- pins-loop ((ps (list str)) (st str) (ok bool)) -> bool !io
+  (if (null ps)
+    ok
+    (pins-loop (cdr ps) st (chk (s/contains st (car ps)) (cat "pinned witness missing or altered: " (sub (car ps) 0 60)) ok))))
+
+;; sha256 of the generated bench/verify/os/OsDevAccessObligations.lean, pinned so that no in-file text (comment,
+;; string literal or other decoy) can stand in for a weakened witness or statement obligation, and weakening a
+;; theorem in both OsDevAccessSafety.lean and OsDevAccessObligations.lean together still fails. Regenerating the
+;; file updates this pin.
+(def- obl-file-pin () -> str "76b4eabdfdf84ddae19cd90884c4ce374d57d1e294c8f5c395eab2a7d9293695")
+
+;; The fenced Appendix D source of the design document, or "" when absent.
+(def- appendix-d-source ((doc str)) -> str
+  (let* ((a (string-find doc "## Appendix D" 0))
+         (b (if (fx>= a 0) (string-find doc "```lisp\n" a) -1))
+         (c (if (fx>= b 0) (string-find doc "\n```" (fx+ b 8)) -1)))
+    (if (fx> c b) (cat (sub doc (fx+ b 8) c) "\n") "")))
+;; Check every pinned witness theorem is present in OsDevAccessObligations.lean.
+(def- test-lean-witness-pins ((root str)) -> bool (!io !fs)
+  (let* ((txt (read-file (sh/path-join root "bench/verify/os/OsDevAccessObligations.lean")))
+         (pin (car (lean-witness-pins)))
+         (weak (s/replace-all txt pin (cat "/- " pin " -/\ntheorem Obl_W_chain_pos :\n    True := trivial")))
+         (sdecoy (s/replace-all txt pin (cat "private def decoy : String := \"" pin "\"\ntheorem Obl_W_chain_pos :\n    True := trivial")))
+         (doc (read-file (sh/path-join root "docs/ALIEN-OS-HW-HAL-DESIGN.md")))
+         (lib-src (read-file (sh/path-join root "lib/os_dev_access.aln")))
+         (ok t)
+         (ok (chk (fx= (len (lean-witness-pins)) 116) "116 pinned witness theorems" ok))
+         (ok (pins-loop (lean-witness-pins) (strip-lean txt) ok))
+         (ok (chk (and (s/contains txt pin) (not (pins-all-p (lean-witness-pins) (strip-lean weak))))
+                  "a weakened witness hidden behind a comment decoy of its pinned text fails the pin check" ok))
+         (ok (chk (equal (cert/os-dev-cert-bytes-to-hex (sha256 txt)) (obl-file-pin))
+                  "OsDevAccessObligations.lean matches its pinned digest" ok))
+         (ok (chk (not (equal (cert/os-dev-cert-bytes-to-hex (sha256 sdecoy)) (obl-file-pin)))
+                  "a weakened witness behind a string-literal decoy of its pinned text fails the file digest" ok))
+         (ok (chk (equal (appendix-d-source doc) lib-src) "Appendix D of the design is byte-identical to lib/os_dev_access.aln" ok))
+         (ok (chk (not (equal (appendix-d-source (s/replace-all doc "(in-p cur 0 capacity)" "(in-p cur 1 capacity)")) lib-src))
+                  "a doc-only Appendix D drift is detected" ok)))
+    ok))
+
+;; 5. DevOutcome ABI, Root 23 projection, the trusted adapter and broker encodings (lib/os_dev.aln, Section 4.2).
+;; A stub driver: dev_mmio_map succeeds, dev_dma_map returns a malformed payload after a state change,
+;; dev_dma_unmap fails pre-validation, dev_reset reports DevErrIndeterminate after burning and latching.
+(def- stub-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
+  (cond ((equal op "dev_mmio_map") (vec (cat kst "+mapped") t (vec 0 "" "map#1" 0)))
+        ((equal op "dev_dma_map")
+         (cond ((fx= (at args 0) 9) (vec (cat kst "+map9") t (vec 0 "" 5 0)))
+               ((fx= (at args 0) 10) (vec (cat kst "+map10") t (vec 0 "" (at args 2) 0)))
+               ((fx= (at args 0) 11) (vec (cat kst "+map11") t (vec 0 "" 1 0)))
+               (t (vec (cat kst "+burned") t (vec 9 "bogus")))))
+        ((equal op "dev_dma_unmap") (sys/os-fail kst "ERR_RIGHTS" "slot lacks MAP"))
+        ((equal op "dev_reset") (vec (cat kst "+burned+latched") t (vec 3 "ERR_DEV_FAULT" nil 0)))
+        ((equal op "dev_dma_lend") (if (fx= (at args 0) 7) (vec (cat kst "+lent") t (vec 0 "" "not-an-iova" 0))
+                                     (sys/os-fail kst "ERR_NOSYS" (cat "unknown op " op))))
+        (t (sys/os-fail kst "ERR_NOSYS" (cat "unknown op " op)))))
+;; The stub driver drain: no effects.
+(def- stub-drain ((kst any)) -> (vec any) (vec kst (vec)))
+
+;; True iff outcome o has exactly tag, token and diag (and value v).
+(def- outcome-is-p ((o (vec any)) (tag i64) (tok str) (v any) (diag i64)) -> bool
+  (and (od/os-dev-outcome-valid-p o) (fx= (od/os-dev-outcome-tag o) tag) (equal (od/os-dev-outcome-token o) tok)
+       (equal (od/os-dev-outcome-value o) v) (fx= (od/os-dev-outcome-diag o) diag)))
+
+;; Registry entries and the Root 23 projection table.
+(def- test-os-dev-projection () -> bool !io
+  (let* ((ok t)
+         (ok (chk (and (sys/os-err-known-p "ERR_DEV_FAULT") (sys/os-err-known-p "ERR_DEV_TIMEOUT")) "os_sys registers ERR_DEV_FAULT and ERR_DEV_TIMEOUT" ok))
+         (ok (chk (and (sys/os-op-known-p "dev_mmio_map") (sys/os-op-known-p "dev_dma_map") (sys/os-op-known-p "dev_dma_unmap")
+                       (sys/os-op-known-p "dev_dma_lend") (sys/os-op-known-p "dev_reset") (fx= (len (od/os-dev-service-names)) 5))
+                  "os_sys registers the five dev_* services" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 0 nil nil "" 42 0) 0 "" 42 0) "Root 23 0 -> DevOk" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 1 nil nil "" 42 0) 1 "ERR_DEV_TIMEOUT" nil 0) "Root 23 1 -> DevErrClean ERR_DEV_TIMEOUT" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 1 nil t "" nil 0) 2 "ERR_DEV_TIMEOUT" nil 0) "Root 23 1 after a burn -> DevErrReset" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 1 nil nil "ERR_QUOTA" nil 0) 1 "ERR_QUOTA" nil 0) "Root 23 1 keeps the refusal code" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 2 nil nil "" nil 5) 3 "ERR_DEV_FAULT" nil 5) "Root 23 2 mutation -> DevErrIndeterminate" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 2 t nil "" nil 5) 1 "ERR_DEV_FAULT" nil 2) "Root 23 2 read -> DevErrClean, class in diag" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 3 t nil "" nil 0) 1 "ERR_DEV_FAULT" nil 3) "Root 23 3 read -> DevErrClean, ECC class in diag" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 3 nil nil "" nil 0) 3 "ERR_STATE" nil 0) "Root 23 3 on a mutation is a wrapper bug" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 -1 nil nil "" nil 0) 3 "ERR_STATE" nil 0) "Root 23 -1 -> DevErrIndeterminate ERR_STATE" ok))
+         (ok (chk (outcome-is-p (od/os-dev-commandfree-outcome t t "" 7) 0 "" 7 0) "command-free success -> DevOk" ok))
+         (ok (chk (outcome-is-p (od/os-dev-commandfree-outcome nil nil "ERR_STATE" nil) 1 "ERR_STATE" nil 0) "command-free failure before the burn -> DevErrClean" ok))
+         (ok (chk (outcome-is-p (od/os-dev-commandfree-outcome nil t "ERR_STATE" nil) 2 "ERR_STATE" nil 0) "command-free failure after the burn -> DevErrReset" ok))
+         (ok (chk (not (or (od/os-dev-outcome-valid-p (vec 0 "" nil)) (od/os-dev-outcome-valid-p (vec 4 "ERR_STATE" nil 0))
+                           (od/os-dev-outcome-valid-p (vec 0 "ERR_STATE" nil 0)) (od/os-dev-outcome-valid-p (vec 1 "ERR_STATE" 5 0))
+                           (od/os-dev-outcome-valid-p (vec 1 "ERR_BOGUS" nil 0)) (od/os-dev-outcome-valid-p (vec 1 "" nil 0))))
+                  "malformed payloads are rejected" ok)))
+    ok))
+
+;; The trusted adapter through os-trap, and the broker encodings.
+(def- test-os-dev-adapter () -> bool !io
+  (let* ((drv (sys/make-osdriver "stub" 0 stub-trap stub-drain))
+         (pr (sys/make-principal 1 "blk_drv" 1))
+         (r-map (od/os-dev-mmio-map drv "k0" pr 3 0 8192 3))
+         (r-bad (od/os-dev-dma-map drv "k0" pr 4 "f1@0" 268435456 4096 3))
+         (r-unm (od/os-dev-dma-unmap drv "k0" pr 4 268435456 4096))
+         (r-lend (od/os-dev-dma-lend drv "k0" pr 4 "f2@0" 268435456 4096 1))
+         (r-rst (od/os-dev-reset drv "k0" pr 3))
+         (tcap (od/make-brokercap 1 7 1 0)) (rcap (od/make-brokercap 2 1 0 1048576)) (pcap (od/make-brokercap 4 3 1 0))
+         (ok t)
+         (ok (chk (and (equal (at r-map 0) "k0+mapped") (outcome-is-p (at r-map 1) 0 "" "map#1" 0)) "adapter passes a valid DevOk" ok))
+         (ok (chk (and (equal (at r-bad 0) "k0+burned") (outcome-is-p (at r-bad 1) 3 "ERR_STATE" nil 0))
+                  "a malformed payload keeps kst' and becomes DevErrIndeterminate ERR_STATE" ok))
+         (ok (chk (and (equal (at r-unm 0) "k0") (outcome-is-p (at r-unm 1) 1 "ERR_RIGHTS" nil 0))
+                  "a failed trap keeps kst and becomes DevErrClean with its code" ok))
+         (ok (chk (and (equal (at r-lend 0) "k0") (outcome-is-p (at r-lend 1) 1 "ERR_NOSYS" nil 0)) "a driver without the service answers ERR_NOSYS" ok))
+         (ok (chk (and (equal (at r-rst 0) "k0+burned+latched") (outcome-is-p (at r-rst 1) 3 "ERR_DEV_FAULT" nil 0))
+                  "a burned slot and a quarantine latch persist after DevErrIndeterminate" ok))
+         (r-lv (od/os-dev-dma-lend drv "k0" pr 7 "f3@0" 268435456 4096 1))
+         (r-m9 (od/os-dev-dma-map drv "k0" pr 9 "f9@0" 268435456 4096 3))
+         (r-m10 (od/os-dev-dma-map drv "k0" pr 10 "f10@0" 268435456 4096 3))
+         (ok (chk (and (equal (at r-m9 0) "k0+map9") (outcome-is-p (at r-m9 1) 3 "ERR_STATE" nil 0)
+                       (equal (at r-m10 0) "k0+map10") (outcome-is-p (at r-m10 1) 0 "" 268435456 0))
+                  "a DevOk IOVA must equal the requested IOVA" ok))
+         (r-m11 (od/os-dev-dma-map drv "k0" pr 11 "f11@0" 1 4096 3))
+         (r-m10-hi (od/os-dev-dma-map drv "k0" pr 10 "f10@0" 4503599627370496 4096 3))
+         (r-vk99 (od/os-dev-adapt (vec "k0+vk" t (vec 0 "" nil 0)) 99 0))
+         (r-nonstr (od/os-dev-adapt (vec "k0" nil 42) 0 0))
+         (ok (chk (and (equal (at r-m11 0) "k0+map11") (outcome-is-p (at r-m11 1) 3 "ERR_STATE" nil 0)
+                       (equal (at r-m10-hi 0) "k0+map10") (outcome-is-p (at r-m10-hi 1) 3 "ERR_STATE" nil 0)
+                       (equal (at r-vk99 0) "k0+vk") (outcome-is-p (at r-vk99 1) 3 "ERR_STATE" nil 0)
+                       (equal (at r-nonstr 0) "k0") (outcome-is-p (at r-nonstr 1) 1 "ERR_STATE" nil 0)
+                       (outcome-is-p (od/os-dev-commandfree-outcome nil t "bogus" nil) 2 "ERR_STATE" nil 0))
+                  "an unaligned or > ACC_MAX_ID IOVA, unknown vkind and non-string failed trap fail closed; command-free outcomes normalize their token" ok))
+         (ok (chk (and (equal (at r-lv 0) "k0+lent") (outcome-is-p (at r-lv 1) 3 "ERR_STATE" nil 0))
+                  "a DevOk whose value is not the service's typed value keeps kst' as DevErrIndeterminate" ok))
+         (ok (chk (and (not (od/os-dev-broker-op-ok-p (od/make-brokercap 99 7 0 0) 1))
+                       (outcome-is-p (od/os-dev-project-root23 1 nil nil "bogus" nil 0) 1 "ERR_STATE" nil 0))
+                  "an unknown broker grants nothing; an unknown refusal token becomes ERR_STATE" ok))
+         (ok (chk (and (od/os-dev-broker-op-ok-p tcap 4) (od/os-dev-broker-needs-oneshot-p tcap 4) (not (od/os-dev-broker-needs-oneshot-p tcap 1))
+                       (od/os-dev-broker-op-ok-p rcap 1) (not (od/os-dev-broker-op-ok-p rcap 2)) (not (od/os-dev-broker-op-ok-p rcap 3))
+                       (od/os-dev-broker-needs-oneshot-p pcap 2) (not (od/os-dev-broker-consent-op-p 2 1)))
+                  "broker op masks and the consent rule (SET, AUTHORIZE, REBOOT, POWEROFF)" ok)))
+    ok))
+
+;; v with positions i and j exchanged.
+(def- swap ((v (vec any)) (i i64) (j i64)) -> (vec any) (vset (vset v i (at v j)) j (at v i)))
+
+;; True iff f accepts v and rejects v with positions i and j exchanged (an asymmetric argument pair).
+(def- swap-rejected-p ((f any) (v (vec any)) (i i64) (j i64)) -> bool
+  (and (eq (apply f (v2l v)) t) (not (eq (apply f (v2l (swap v i j))) t))))
+
+;; Section 11 item 2: argument-swap mutations (exchanged pairs of asymmetric accepting tuples, and mismatched
+;; lifecycle pairs), and 52-bit / JS safe-integer boundaries (ACC_MAX_ID accepted, 2^52 and
+;; Number.MAX_SAFE_INTEGER 2^53 - 1 refused).
+(def- test-arg-swaps-and-js-ints () -> bool !io
+  (let* ((L (LIFE)) (M (MAXV)) (ok t)
+         (ok (chk (apply d/os-dev-lifecycle-ok (v2l L)) "lifecycle base tuple accepted" ok))
+         (ok (chk (not (or (apply d/os-dev-lifecycle-ok (v2l (vset L 3 8))) (apply d/os-dev-lifecycle-ok (v2l (vset L 5 41)))
+                           (apply d/os-dev-lifecycle-ok (v2l (vset L 7 4))) (apply d/os-dev-lifecycle-ok (v2l (vset L 9 6)))
+                           (apply d/os-dev-lifecycle-ok (v2l (vset L 11 10)))))
+                  "argument-swap mutations of boot, owner, generation, device and slot epochs are refused" ok))
+         (ok (chk (and (swap-rejected-p d/os-dev-blk-range-ok (w-blk) 0 1) (swap-rejected-p d/os-otp-advance-ok (w-otp) 0 1)
+                       (swap-rejected-p d/os-time-sample-ok (w-time) 1 2) (swap-rejected-p d/os-time-cert-ok (w-cert) 3 4)
+                       (swap-rejected-p d/os-wdt-client-alive (w-alive) 0 1) (swap-rejected-p d/os-flash-op-ok (w-flash) 1 2))
+                  "exchanged argument pairs are refused (Roots 7, 26, 9, 14, 18, 22)" ok))
+         (ok (chk (apply d/os-dev-lifecycle-ok (v2l (vset (vset L 2 M) 3 M))) "ACC_MAX_ID boot id accepted" ok))
+         (ok (chk (not (or (apply d/os-dev-lifecycle-ok (v2l (vset (vset L 2 (fx+ M 1)) 3 (fx+ M 1))))
+                           (apply d/os-dev-lifecycle-ok (v2l (vset (vset L 2 9007199254740991) 3 9007199254740991)))))
+                  "2^52 and 2^53 - 1 boot ids refused" ok))
+         (ok (chk (and (d/os-dev-blk-range-ok 0 M (fx- M 8) 8 M) (not (d/os-dev-blk-range-ok 0 (fx+ M 1) 0 8 (fx+ M 1))))
+                  "Root 7 at the 52-bit boundary" ok)))
+    ok))
+
+;; 3. Lean gate. True iff `lean --version` declares the exact version token 4.36.0.
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,")
+      (s/contains out "version 4.36.0 ")
+      (s/contains out "version 4.36.0\n")
+      (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; Run --verify-acr-file on each HW-HAL Lean 4 module in order.
+(def- verify-lean-mods ((ar str) (ld str) (rv str) (root str) (lean-bin str)
+                        (mods (list str)) (ok bool)) -> bool (!io !exec)
+  (if (or (not ok) (null mods))
+    ok
+    (let* ((m (car mods))
+           (p (sh/path-join root (cat "bench/verify/os/" m)))
+           (r (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" p "--lean" lean-bin) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods) ok))
+        (progn (print-err (cat "[FAIL] verify-alienhal: " m " failed:\n" (at r 1) (at r 2))) nil)))))
+
+;; Static negative mutations through run_verify.aln: drift, deleted theorem, forbidden import, CLI flags.
+(def- test-lean-negatives-gate ((ar str) (ld str) (rv str) (root str) (lean-bin str) (tdir str))
+    -> bool (!io !fs !exec !try)
+  (let* ((ext-raw (read-file (sh/path-join root "bench/verify/os/OsDevAccessExtracted.lean")))
+         (ext-tamp (sh/path-join tdir "OsDevAccessExtracted.lean"))
+         (_ (write-file ext-tamp (cat ext-raw "\n-- tampered\n")))
+         (r-drift (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" ext-tamp "--lean" lean-bin) ""))
+         (saf-raw (read-file (sh/path-join root "bench/verify/os/OsDevAccessSafety.lean")))
+         (saf-tamp (sh/path-join tdir "OsDevAccessSafety.lean"))
+         (saf-del (s/replace-all saf-raw "H22_outcome_classification" "H22_renamed"))
+         (_ (write-file saf-tamp (cat saf-del "\n-- theorem H22_outcome_classification\n")))
+         (r-del (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" saf-tamp "--lean" lean-bin) ""))
+         (_ (write-file saf-tamp (s/replace-all saf-raw "import OsDevAccessExtracted" "import Std\nimport OsDevAccessExtracted")))
+         (r-std (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" saf-tamp "--lean" lean-bin) ""))
+         (obl-raw (read-file (sh/path-join root "bench/verify/os/OsDevAccessObligations.lean")))
+         (obl-tamp (sh/path-join tdir "OsDevAccessObligations.lean"))
+         (obl-del (s/replace-all (s/replace-all obl-raw "theorem Obl_W_irq_pos :" "theorem Obl_W_irq_dropped :")
+                                 "#print axioms OsDevAccessObligations.Obl_W_irq_pos" "#print axioms OsDevAccessObligations.Obl_W_irq_dropped"))
+         (_ (write-file obl-tamp obl-del))
+         (r-wdel (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" obl-tamp "--lean" lean-bin) ""))
+         (r-cli1 (sh/exec-cmd (list ar "--lib-dir" ld rv "--alienhal-extract" "--verify-acr-file" ext-tamp) ""))
+         (r-cli2 (sh/exec-cmd (list ar "--lib-dir" ld rv "--alienhal-extract" "--alienfs-extract") ""))
+         (m-drift (cat (at r-drift 1) (at r-drift 2)))
+         (m-del (cat (at r-del 1) (at r-del 2)))
+         (m-std (cat (at r-std 1) (at r-std 2)))
+         (ok t)
+         (ok (chk (and (not (fx= (at r-drift 0) 0)) (s/contains m-drift "stale or hand-edited")
+                       (s/contains m-drift "--alienhal-extract"))
+                  "neg-1: tampered OsDevAccessExtracted.lean fails drift with the --alienhal-extract hint" ok))
+         (ok (chk (and (not (fx= (at r-del 0) 0)) (s/contains m-del "missing required headline theorem")
+                       (s/contains m-del "H22_outcome_classification"))
+                  "neg-2: a deleted H22 fails the parsed inventory even with a comment decoy" ok))
+         (ok (chk (and (not (fx= (at r-std 0) 0)) (s/contains m-std "strict HW-HAL local-only allowlist"))
+                  "neg-3: a forbidden Std import fails the HW-HAL allowlist" ok))
+         (ok (chk (and (fx= (at r-cli1 0) 2) (fx= (at r-cli2 0) 2))
+                  "neg-4: incompatible --alienhal-extract flags exit 2" ok))
+         (ok (chk (and (not (fx= (at r-wdel 0) 0)) (s/contains (cat (at r-wdel 1) (at r-wdel 2)) "Obl_W_irq_pos"))
+                  "neg-10: a dropped Appendix C.7 witness fails the parsed Obl_W inventory" ok)))
+    ok))
+
+;; True iff some line of out reports theorem nm as depending on sorryAx (its proof broke).
+(def- sorry-report-p ((out str) (nm str)) -> bool
+  (sorry-line-loop (s/split-lines out) (cat "'OsDevAccessSafety." nm "' depends on axioms:")))
+
+;; Scan loop of sorry-report-p.
+(def- sorry-line-loop ((lines (list str)) (key str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((and (s/contains (car lines) key) (s/contains (car lines) "sorryAx")) t)
+    (t (sorry-line-loop (cdr lines) key))))
+
+;; Line numbers (1-based) of the first line of theorem nm and of the next theorem in src, or (0 0).
+(def- theorem-span ((src str) (nm str)) -> (vec i64)
+  (span-loop (s/split-lines src) 1 (cat "theorem " nm " ") 0))
+;; Scan loop of theorem-span.
+(def- span-loop ((ls (list str)) (n i64) (key str) (start i64)) -> (vec i64)
+  (cond ((null ls) (vec start n))
+        ((and (fx= start 0) (s/starts-with (car ls) key)) (span-loop (cdr ls) (fx+ n 1) key n))
+        ((and (fx> start 0) (s/starts-with (car ls) "theorem ")) (vec start n))
+        (t (span-loop (cdr ls) (fx+ n 1) key start))))
+
+;; True iff out reports an error at a line of OsDevAccessSafety.lean inside the span of theorem nm.
+(def- error-in-theorem-p ((out str) (src str) (nm str)) -> bool
+  (let ((sp (theorem-span src nm)))
+    (and (fx> (at sp 0) 0) (err-line-loop (s/split-lines out) (at sp 0) (at sp 1)))))
+;; Scan loop of error-in-theorem-p.
+(def- err-line-loop ((ls (list str)) (lo i64) (hi i64)) -> bool
+  (cond ((null ls) nil)
+        ((and (s/contains (car ls) "OsDevAccessSafety.lean:") (s/contains (car ls) ": error"))
+         (let* ((l (car ls)) (i (fx+ (string-find l "OsDevAccessSafety.lean:" 0) 23)) (j (string-find l ":" i))
+                (n (if (fx> j i) (s/parse-uint (sub l i j)) 0)))
+           (if (and (fixnump n) (fx>= n lo) (fx< n hi)) t (err-line-loop (cdr ls) lo hi))))
+        (t (err-line-loop (cdr ls) lo hi))))
+
+;; Compile a mutated OsDevAccessExtracted into tdir, then the real OsDevAccessSafety against it; returns
+;; (extracted-rc . safety-output).
+(def- mutated-safety-run ((root str) (lean-bin str) (tdir str) (from str) (to str)) -> (vec any) (!io !fs !exec !try)
+  (let* ((ext-raw (read-file (sh/path-join root "bench/verify/os/OsDevAccessExtracted.lean")))
+         (p-ext (sh/path-join tdir "OsDevAccessExtracted.lean"))
+         (_ (write-file p-ext (s/replace-all ext-raw from to)))
+         (r-ext (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir
+                                   "-o" (sh/path-join tdir "OsDevAccessExtracted.olean") p-ext) ""))
+         (r-saf (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin
+                                   "-R" (sh/path-join root "bench/verify/os")
+                                   (sh/path-join root "bench/verify/os/OsDevAccessSafety.lean")) "")))
+    (vec (at r-ext 0) (s/contains ext-raw from) (at r-saf 0) (cat (at r-saf 1) (at r-saf 2)))))
+
+;; Semantic negative mutations: each root weakening must break exactly the theorem that forbids it.
+(def- test-lean-negatives-semantic ((root str) (lean-bin str) (tdir str)) -> bool (!io !fs !exec !try)
+  (let* ((r-pre (sh/exec-cmd (list lean-bin "-R" (sh/path-join root "bench/verify")
+                                   "-o" (sh/path-join tdir "AlienPrelude.olean")
+                                   (sh/path-join root "bench/verify/AlienPrelude.lean")) ""))
+         (msi (mutated-safety-run root lean-bin tdir
+                "((decide ((aFxWrap __xal_var_ir_45_enabled) = (aFxWrap 1))) && (decide ((aFxWrap __xal_var_cfi_45_blocked) = (aFxWrap 1))))"
+                "true"))
+         (blank (mutated-safety-run root lean-bin tdir
+                  "(aFxWrap __xal_var_unit_45_idx) >= (aFxWrap __xal_var_cert_45_from)"
+                  "(aFxWrap __xal_var_unit_45_idx) >= (aFxWrap 0)"))
+         (down (mutated-safety-run root lean-bin tdir
+                 "(aFxWrap __xal_var_src_45_q) >= (aFxWrap __xal_var_cur_45_q)"
+                 "(aFxWrap __xal_var_src_45_q) >= (aFxWrap 0)"))
+         (pow2 (mutated-safety-run root lean-bin tdir "(os_dev_access_pow2_p_typed __xal_var_ppage)" "true"))
+         (weak (weakened-obligations-run root lean-bin tdir))
+         (crt (cert-mutation-run root lean-bin tdir))
+         (ok t)
+         (ok (chk (and (fx= (at r-pre 0) 0) (fx= (at msi 0) 0) (fx= (at blank 0) 0) (fx= (at down 0) 0)
+                       (fx= (at pow2 0) 0) (at msi 1) (at blank 1) (at down 1) (at pow2 1))
+                  "neg semantic setups: every mutation applies and the mutated extraction compiles" ok))
+         (ok (chk (and (not (fx= (at msi 2) 0)) (sorry-report-p (at msi 3) "H4_irq_remap_required"))
+                  "neg-5: an unremapped untrusted MSI breaks H4_irq_remap_required" ok))
+         (ok (chk (and (not (fx= (at blank 2) 0)) (sorry-report-p (at blank 3) "H23_blank_cert_conservative"))
+                  "neg-6: certifying a unit below cert_from breaks H23_blank_cert_conservative" ok))
+         (ok (chk (and (not (fx= (at down 2) 0)) (sorry-report-p (at down 3) "H10_time_no_downgrade"))
+                  "neg-7: accepting a time downgrade breaks H10_time_no_downgrade" ok))
+         (saf-src (read-file (sh/path-join root "bench/verify/os/OsDevAccessSafety.lean")))
+         (ok (chk (and (not (fx= (at pow2 2) 0))
+                       (or (sorry-report-p (at pow2 3) "H21_flash_discipline")
+                           (error-in-theorem-p (at pow2 3) saf-src "H21_flash_discipline")))
+                  "neg-11: dropping the power-of-two program-page check breaks H21_flash_discipline" ok))
+         (ok (chk (and (at weak 0) (not (fx= (at weak 1) 0)) (s/contains (at weak 2) "Obl_H5_dma_frame_confinement"))
+                  "neg-8: weakening H5_dma_frame_confinement breaks OsDevAccessObligations on Obl_H5" ok))
+         (ok (chk (and (at crt 0) (fx= (at crt 1) 0) (not (fx= (at crt 2) 0))
+                       (s/contains (at crt 3) "'AlienOsDevCert.manifest_untrusted_drivers_flagged' depends on axioms: [propext, sorryAx]"))
+                  "neg-9: the unmutated certificate passes; dropping UNTRUSTED|NO-ATS from a row breaks manifest_untrusted_drivers_flagged" ok)))
+    ok))
+
+;; Recompile the real safety module into tdir, check the real certificate (positive control), then a copy
+;; whose first T3 grant lost its UNTRUSTED|NO-ATS flags: (setup-ok positive-rc negative-rc negative-output).
+(def- cert-mutation-run ((root str) (lean-bin str) (tdir str)) -> (vec any) (!io !fs !exec !try)
+  (let* ((r-saf (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" (sh/path-join root "bench/verify/os")
+                                   "-o" (sh/path-join tdir "OsDevAccessSafety.olean")
+                                   (sh/path-join root "bench/verify/os/OsDevAccessSafety.lean")) ""))
+         (raw (read-file (sh/path-join root "bench/verify/os/AlienOsDevCert.lean")))
+         (from "{ dom_id := 40, untrusted := true, cap_kind := 0, dev_class := 1, op_mask := 3, flags := 14 }")
+         (p-crt (sh/path-join tdir "AlienOsDevCert.lean"))
+         (_ (write-file p-crt raw))
+         (r-pos (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir p-crt) ""))
+         (_ (write-file p-crt (s/replace-all raw from "{ dom_id := 40, untrusted := true, cap_kind := 0, dev_class := 1, op_mask := 3, flags := 2 }")))
+         (r-neg (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir p-crt) "")))
+    (vec (and (fx= (at r-saf 0) 0) (s/contains raw from)) (at r-pos 0) (at r-neg 0) (cat (at r-neg 1) (at r-neg 2)))))
+
+;; Weaken H5 (drop its lease conjunct) in a copy of OsDevAccessSafety compiled into tdir against the real
+;; extraction, then compile the real OsDevAccessObligations against it: (setup-ok rc output).
+(def- weakened-obligations-run ((root str) (lean-bin str) (tdir str)) -> (vec any) (!io !fs !exec !try)
+  (let* ((r-ext (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" (sh/path-join root "bench/verify/os")
+                                   "-o" (sh/path-join tdir "OsDevAccessExtracted.olean")
+                                   (sh/path-join root "bench/verify/os/OsDevAccessExtracted.lean")) ""))
+         (saf-raw (read-file (sh/path-join root "bench/verify/os/OsDevAccessSafety.lean")))
+         (from "lease_exp = 0 /\\ frame_holder = caller_dom")
+         (p-saf (sh/path-join tdir "OsDevAccessSafety.lean"))
+         (_ (write-file p-saf (s/replace-all saf-raw from "frame_holder = caller_dom")))
+         (r-saf (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir
+                                   "-o" (sh/path-join tdir "OsDevAccessSafety.olean") p-saf) ""))
+         (r-obl (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" (sh/path-join root "bench/verify/os")
+                                   (sh/path-join root "bench/verify/os/OsDevAccessObligations.lean")) "")))
+    (vec (and (fx= (at r-ext 0) 0) (fx= (at r-saf 0) 0) (s/contains saf-raw from))
+         (at r-obl 0) (cat (at r-obl 1) (at r-obl 2)))))
+
+;; Exact Lean 4.36.0, every module through run_verify.aln, then all negative mutations.
+;; Returns 1 (ok with Lean), 0 (skipped without Lean), or -1 (failed).
+(def- test-lean-gate ((root str) (require-lean bool) (mods (list str))) -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (sh/find-lean)))
+    (if (null lean-bin)
+      (if require-lean
+        (progn (print-err "[FAIL] verify-alienhal: lean not found (--require-lean)") -1)
+        (progn (print "[SKIP] verify-alienhal: lean not found") 0))
+      (let* ((ver (sh/exec-cmd (list lean-bin "--version") ""))
+             (ver-ok (and (fx= (at ver 0) 0) (exact-lean-4360-p (at ver 1))))
+             (rv (sh/path-join root "bench/verify/run_verify.aln"))
+             (ar (sh/path-join root "build/alien-run"))
+             (ld (sh/path-join root "lib")))
+        (cond
+          ((not ver-ok)
+           (progn (print-err (cat "[FAIL] verify-alienhal: expected exact Lean 4.36.0, got: " (at ver 1))) -1))
+          ((not (verify-lean-mods ar ld rv root lean-bin mods t)) -1)
+          (t
+           (let ((tdir (sh/mktemp-dir "alienhal_neg_test")))
+             (if (null tdir)
+               (progn (print-err "[FAIL] could not create temp dir") -1)
+               (let* ((g-ok (test-lean-negatives-gate ar ld rv root lean-bin tdir))
+                      (s-ok (if g-ok (test-lean-negatives-semantic root lean-bin tdir) nil))
+                      (_ (sh/rm-rf tdir)))
+                 (if (and g-ok s-ok)
+                   (progn (print "[OK] verify-alienhal all 11 negative mutation tests passed") 1)
+                   -1))))))))))
+
+;; Assert condition is true; prints [FAIL] and returns nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_dev_access: " msg)) nil)))
+
+;; CLI entrypoint: supports --require-lean.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (wf (fx+ (run-witnesses-a) (fx+ (run-witnesses-b) (run-witnesses-c))))
+         (fz (run-fuzz 4000))
+         (ex (run-exhaustive))
+         (cp (run-chain-parity))
+         (pc (test-profiles-and-cert root))
+         (dv (and (test-os-dev-projection) (test-os-dev-adapter) (test-arg-swaps-and-js-ints)))
+         (_ (print (cat "WITNESS_FAILURES=" (str wf) " FUZZ_VIOLATIONS=" (str fz)
+                        " EXHAUSTIVE_VIOLATIONS=" (str ex) " PARITY_VIOLATIONS=" (str cp))))
+         (rt-ok (and (fx= wf 0) (fx= fz 0) (fx= ex 0) (fx= cp 0) pc dv))
+         (lg (if rt-ok (test-lean-gate root req-lean (list "OsDevAccessExtracted.lean" "OsDevAccessSafety.lean" "OsDevAccessObligations.lean" "AlienOsDevCert.lean")) -1)))
+    (if (and rt-ok (fx>= lg 0))
+      (progn
+        (print (if (fx= lg 1)
+                 "[PASS] run_os_dev_access_test: 28 roots, 116 witnesses, mutation, exhaustive & chain parity, V1..V12 validator, AOSH1 vectors, cert, DevOutcome ABI & Lean 4.36.0 gate OK"
+                 "[PASS] run_os_dev_access_test: runtime checks OK (Lean gate SKIPPED)"))
+        0)
+      1)))

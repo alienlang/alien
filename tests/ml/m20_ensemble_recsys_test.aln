@@ -1,0 +1,198 @@
+;;; tests/ml/m20_ensemble_recsys_test.aln -- Unit + numerical invariants for
+;;; ml.ensemble_recsys (convex non-negative logit blend, shrunk per-group Platt,
+;;; within-group residual correlation diagnostics, and group-clustered K-fold OOF CV).
+
+(import ml.num :as num)
+(import ml.eval_recsys :as ev)
+(import ml.ensemble_recsys :as ens)
+
+(def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
+
+(def assert-true ((cond bool) (msg str)) -> i64
+  (if cond 0 (error (cat "FAIL: " msg))))
+
+(def assert-near ((got f64) (want f64) (tol f64) (msg str)) -> i64
+  (if (num/f64-le (abs-f64 (f64- got want)) tol)
+    0
+    (error (cat "FAIL: "
+      (cat msg (cat " got=" (cat (f64->str got)
+        (cat " want=" (f64->str want)))))))))
+
+(def mk-f64-loop ((rem (list f64)) (i i64) (acc !f64-vec)) -> f64-vec
+  (if (null rem) acc (mk-f64-loop (cdr rem) (fx+ i 1) (f64-vec-set acc i (car rem)))))
+
+(def mk-f64 ((xs (list f64))) -> f64-vec
+  (let* ((n (length xs))
+         ((v !f64-vec) (f64-vec-make n 0.0)))
+    (mk-f64-loop xs 0 v)))
+
+(def mk-i64-loop ((rem (list i64)) (i i64) (acc !i64-vec)) -> i64-vec
+  (if (null rem) acc (mk-i64-loop (cdr rem) (fx+ i 1) (i64-vec-set acc i (car rem)))))
+
+(def mk-i64 ((xs (list i64))) -> i64-vec
+  (let* ((n (length xs))
+         ((v !i64-vec) (i64-vec-make n 0)))
+    (mk-i64-loop xs 0 v)))
+
+;; Test 1: Active-set non-negative blend zeroes out an inverted/anti-correlated model
+;; and recovers the strong model + optimal calibration strictly reducing NE.
+(def test-nonneg-blend () -> i64
+  (let* ((m0 (mk-f64 (list 2.0 1.5 -1.8 -2.2 1.1 -1.3 0.9 -0.8 1.7 -1.6 0.5 -0.4)))
+         (m1 (mk-f64 (list 1.0 0.8 -0.9 -1.1 0.6 -0.7 0.4 -0.5 0.9 -0.8 0.3 -0.2)))
+         (m2 (mk-f64 (list -2.0 -1.5 1.8 2.2 -1.1 1.3 -0.9 0.8 -1.7 1.6 -0.5 0.4)))
+         (y  (mk-f64 (list 1.0 1.0 0.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0)))
+         (w  (mk-f64 (list 2.0 1.0 1.5 2.0 1.0 1.0 1.5 1.0 2.0 1.5 1.0 1.0)))
+         (models (vec m0 m1 m2))
+         (fit (ens/fit-nonneg-logit-blend models y w 1e-4 50))
+         (ws (ens/blendfit-weights fit))
+         (w0 (f64-vec-ref ws 0))
+         (w1 (f64-vec-ref ws 1))
+         (w2 (f64-vec-ref ws 2))
+         (_1 (assert-true (num/f64-ge w0 0.0) "w0 >= 0"))
+         (_2 (assert-true (num/f64-ge w1 0.0) "w1 >= 0"))
+         (_3 (assert-true (num/f64-ge w2 0.0) "w2 >= 0"))
+         (_4 (assert-near w2 0.0 1e-6 "anti-correlated model zeroed"))
+         (_5 (assert-true (f64> (f64+ w0 w1) 0.5) "good models get positive weight"))
+         (_6 (assert-true (f64< (ens/blendfit-post-ne fit) (ens/blendfit-pre-ne fit))
+               "blend post-ne < pre-ne"))
+         (blended (ens/apply-logit-blend models ws (ens/blendfit-bias fit)))
+         (ne-check (ev/weighted-ne-from-logits blended y w)))
+    (assert-near ne-check (ens/blendfit-post-ne fit) 1e-12 "apply-logit-blend matches post-ne")))
+
+;; Test 2: Shrunk per-group Platt calibration shifts opposite-bias groups cleanly
+;; while shrinking an empty/tiny group back to the global Platt fit.
+(def test-group-platt () -> i64
+  (let* ((z  (mk-f64 (list 0.2 -0.3 0.5 -0.1 0.4 -0.2  0.2 -0.3 0.5 -0.1 0.4 -0.2)))
+         (y  (mk-f64 (list 1.0  1.0 1.0  1.0 1.0  0.0  0.0  0.0 0.0  0.0 1.0  0.0)))
+         (w  (mk-f64 (list 5.0  5.0 5.0  5.0 5.0  5.0  5.0  5.0 5.0  5.0 5.0  5.0)))
+         (gr (mk-i64 (list 0    0   0    0   0    0    1    1   1    1   1    1)))
+         (gp (ens/fit-group-platt-calibration z y w gr 3 1.0 40))
+         (sc (ens/groupplatt-scales gp))
+         (bi (ens/groupplatt-biases gp))
+         (b0 (f64-vec-ref bi 0))
+         (b1 (f64-vec-ref bi 1))
+         (a2 (f64-vec-ref sc 2))
+         (b2 (f64-vec-ref bi 2))
+         (_1 (assert-true (f64> b0 0.5) "high-CTR group 0 positive bias"))
+         (_2 (assert-true (f64< b1 -0.5) "low-CTR group 1 negative bias"))
+         (_3 (assert-near a2 (ens/groupplatt-global-scale gp) 1e-10 "empty group 2 scale = global"))
+         (_4 (assert-near b2 (ens/groupplatt-global-bias gp) 1e-10 "empty group 2 bias = global"))
+         (_5 (assert-true (f64< (ens/groupplatt-post-ne gp) (ens/groupplatt-pre-ne gp))
+               "group platt reduces NE")))
+    0))
+
+;; Test 3: Within-group residual correlation exact match against closed form.
+;; Two requests of size 2 + one singleton request (ignored):
+;; req 10: rows 0,1; req 20: rows 2,3; req 99: row 4 (singleton)
+(def test-residual-diag () -> i64
+  (let* ((z   (mk-f64 (list 1.0 1.0 -1.0 -1.0 0.0)))
+         (y   (mk-f64 (list 1.0 1.0  0.0  0.0 1.0)))
+         (w   (mk-f64 (list 1.0 1.0  1.0  1.0 10.0)))
+         (rid (mk-i64 (list 10  20   10   20  99)))
+         ;; Wait: pair (row 0, row 2) share req 10; (row 1, row 3) share req 20
+         ;; Row 0: p=sig(1)=0.73105858, r=1-p=+0.26894142, other_p=sig(-1)=0.26894142, other_r=-0.26894142
+         ;; Row 2: p=sig(-1)=0.26894142, r=-0.26894142, other_p=sig(1)=0.73105858, other_r=+0.26894142
+         ;; Exact perfect negative correlation (-1.0) with both other_p and other_r!
+         (diag (ens/group-residual-correlation z y w rid))
+         (_1 (assert-true (fx= (ens/residualdiag-n-used diag) 4) "singleton excluded, n_used=4"))
+         (_2 (assert-near (ens/residualdiag-weight-used diag) 4.0 1e-12 "weight_used=4.0"))
+         (_3 (assert-near (ens/residualdiag-corr-other-p diag) -1.0 1e-12 "corr_other_p=-1.0"))
+         (_4 (assert-near (ens/residualdiag-corr-other-res diag) -1.0 1e-12 "corr_other_res=-1.0")))
+    0))
+
+;; Test 4: Group-clustered K-fold OOF CV keeps identical req-ids together and produces
+;; valid finite OOF logits for both blend and shrunk group Platt.
+(def test-oof-cv () -> i64
+  (let* ((m0  (mk-f64 (list 1.5 -1.4 1.2 -1.1 1.6 -1.5 1.3 -1.2 1.4 -1.3 1.1 -1.0)))
+         (m1  (mk-f64 (list 0.8 -0.9 0.7 -0.6 0.9 -0.8 0.5 -0.7 0.6 -0.8 0.7 -0.5)))
+         (y   (mk-f64 (list 1.0  0.0 1.0  0.0 1.0  0.0 1.0  0.0 1.0  0.0 1.0  0.0)))
+         (w   (mk-f64 (list 1.0  1.0 1.0  1.0 1.0  1.0 1.0  1.0 1.0  1.0 1.0  1.0)))
+         (gr  (mk-i64 (list 0    0   0    0   0    0   1    1   1    1   1    1)))
+         (rid (mk-i64 (list 101  101 102  102 103  103 104  104 105  105 106  106)))
+         (folds (ens/assign-group-folds rid 3 42))
+         (_1 (assert-true (fx= (i64-vec-ref folds 0) (i64-vec-ref folds 1)) "req 101 same fold"))
+         (_2 (assert-true (fx= (i64-vec-ref folds 2) (i64-vec-ref folds 3)) "req 102 same fold"))
+         (_3 (assert-true (fx= (i64-vec-ref folds 10) (i64-vec-ref folds 11)) "req 106 same fold"))
+         (oof-b (ens/cv-oof-nonneg-blend (vec m0 m1) y w rid 3 1e-2 42))
+         (ne-b (ev/weighted-ne-from-logits oof-b y w))
+         (_4 (assert-true (and (f64> ne-b 0.0) (f64< ne-b 0.5)) "oof blend NE well below 0.5"))
+         (oof-gp (ens/cv-oof-group-platt m0 y w gr 2 rid 3 2.0 42))
+         (ne-gp (ev/weighted-ne-from-logits oof-gp y w))
+         (_5 (assert-true (and (f64> ne-gp 0.0) (f64< ne-gp 0.5)) "oof group platt NE well below 0.5")))
+    0))
+
+
+;; Test 5: Greedy logit ensemble selection zeroes out inverted model and beats uniform average.
+(def test-greedy-ensemble () -> i64
+  (let* ((m0 (mk-f64 (list 2.0 1.5 -1.8 -2.2 1.1 -1.3 0.9 -0.8 1.7 -1.6 0.5 -0.4)))
+         (m1 (mk-f64 (list 1.0 0.8 -0.9 -1.1 0.6 -0.7 0.4 -0.5 0.9 -0.8 0.3 -0.2)))
+         (m2 (mk-f64 (list -2.0 -1.5 1.8 2.2 -1.1 1.3 -0.9 0.8 -1.7 1.6 -0.5 0.4)))
+         (y  (mk-f64 (list 1.0 1.0 0.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0)))
+         (w  (mk-f64 (list 2.0 1.0 1.5 2.0 1.0 1.0 1.5 1.0 2.0 1.5 1.0 1.0)))
+         (rid (mk-i64 (list 1 1 2 2 3 3 4 4 5 5 6 6)))
+         (models (vec m0 m1 m2))
+         (gf (ens/fit-greedy-logit-ensemble models y w 20))
+         (ws (ens/blendfit-weights gf))
+         (_1 (assert-near (f64-vec-ref ws 2) 0.0 1e-12 "greedy zeroes anti-correlated model"))
+         (_2 (assert-true (f64< (ens/blendfit-post-ne gf) (ens/blendfit-pre-ne gf))
+               "greedy post-ne < pre-ne"))
+         (oof (ens/cv-oof-greedy-ensemble models y w rid 3 15 42))
+         (one (ev/weighted-ne-from-logits oof y w))
+         (_3 (assert-true (and (f64> one 0.0) (f64< one 0.50)) "greedy OOF CV NE < 0.4")))
+    0))
+
+
+;; Test 6: Exact simplex projection + BB-SPG convex simplex logit blender (unit-sum, non-negative).
+(def test-simplex-blend () -> i64
+  (let* ((v (mk-f64 (list 0.2 1.5 -0.4 0.8)))
+         (pv (ens/project-simplex v))
+         (psum (f64+ (f64+ (f64-vec-ref pv 0) (f64-vec-ref pv 1))
+                     (f64+ (f64-vec-ref pv 2) (f64-vec-ref pv 3))))
+         (_1 (assert-near psum 1.0 1e-12 "project-simplex sums to 1"))
+         (_2 (assert-near (f64-vec-ref pv 2) 0.0 1e-12 "project-simplex zeroes negative entry"))
+         (m0 (mk-f64 (list 2.0 1.5 -1.8 -2.2 1.1 -1.3 0.9 -0.8 1.7 -1.6 0.5 -0.4)))
+         (m1 (mk-f64 (list 1.0 0.8 -0.9 -1.1 0.6 -0.7 0.4 -0.5 0.9 -0.8 0.3 -0.2)))
+         (m2 (mk-f64 (list -2.0 -1.5 1.8 2.2 -1.1 1.3 -0.9 0.8 -1.7 1.6 -0.5 0.4)))
+         (y  (mk-f64 (list 1.0 1.0 0.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0)))
+         (w  (mk-f64 (list 2.0 1.0 1.5 2.0 1.0 1.0 1.5 1.0 2.0 1.5 1.0 1.0)))
+         (rid (mk-i64 (list 1 1 2 2 3 3 4 4 5 5 6 6)))
+         (models (vec m0 m1 m2))
+         (sf (ens/fit-simplex-logit-blend models y w 0.001 t 120))
+         (ws (ens/blendfit-weights sf))
+         (wsum (f64+ (f64-vec-ref ws 0) (f64+ (f64-vec-ref ws 1) (f64-vec-ref ws 2))))
+         (_3 (assert-near wsum 1.0 1e-12 "simplex weights sum to 1"))
+         (_4 (assert-near (f64-vec-ref ws 2) 0.0 1e-12 "simplex zeroes inverted model"))
+         (_5 (assert-true (f64< (ens/blendfit-post-ne sf) (ens/blendfit-pre-ne sf))
+               "simplex post-ne < pre-ne"))
+         (oof (ens/cv-oof-simplex-blend models y w rid 3 0.001 t 100 42))
+         (one (ev/weighted-ne-from-logits oof y w))
+         (_6 (assert-true (and (f64> one 0.0) (f64< one 0.50)) "simplex OOF CV NE < 0.4")))
+    0))
+
+
+;; Test 7: Within-group LOO sibling probability calibrator captures positive session affinity.
+(def test-sibling-calibrator () -> i64
+  (let* (;; 6 groups of 2: high-prob groups (1,2,3) have positive labels; low-prob groups (4,5,6) negative.
+         (z   (mk-f64 (list 0.8 0.9 0.7 0.85 0.6 0.75 -0.8 -0.9 -0.7 -0.85 -0.6 -0.75)))
+         (y   (mk-f64 (list 1.0 1.0 1.0 1.0  1.0 1.0   0.0  0.0  0.0  0.0   0.0  0.0)))
+         (w   (mk-f64 (list 1.0 1.0 1.0 1.0  1.0 1.0   1.0  1.0  1.0  1.0   1.0  1.0)))
+         (rid (mk-i64 (list 1 1 2 2 3 3 4 4 5 5 6 6)))
+         (cal (ens/fit-group-sibling-calibrator z y w rid 1e-3 25))
+         (_1 (assert-true (f64> (ens/siblingcal-coef cal) 0.5) "positive sibling affinity coefficient"))
+         (_2 (assert-true (f64< (ens/siblingcal-post-ne cal) (ens/siblingcal-pre-ne cal))
+               "sibling calibration lowers NE"))
+         (oof (ens/cv-oof-group-sibling-calibrator z y w rid 3 1e-3 25 42))
+         (ne-pre (ev/weighted-ne-from-logits z y w))
+         (ne-oof (ev/weighted-ne-from-logits oof y w))
+         (_3 (assert-true (f64< ne-oof ne-pre) "sibling calibrator lowers OOF CV NE")))
+    0))
+
+(def main () -> str
+  (let* ((_1 (test-nonneg-blend))
+         (_2 (test-group-platt))
+         (_3 (test-residual-diag))
+         (_4 (test-oof-cv))
+         (_5 (test-greedy-ensemble))
+         (_6 (test-simplex-blend))
+         (_7 (test-sibling-calibrator)))
+    "M20_ENSEMBLE_RECSYS_OK"))

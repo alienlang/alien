@@ -392,7 +392,8 @@
             'far (nth 0 far)))))
 
 ;; Regression checks for the AIR SIMD backend fixes: memory-staged v.or/v.widen/v.extract, vfmadd213 aliasing,
-;; the post-emission opcode range, and fail-closed 256-bit function boundaries and operands. Returns t or failures.
+;; the post-emission opcode range, fail-closed 256-bit function boundaries and operands, and the AVX2 dual-width loop
+;; lowering (xa-be-x64-avx2-dual-selftest). Returns t or failures.
 (def xa-be-x64-simd-selftest ()
   (let* ((pos-src
            "(air-module simd_pos (attrs privileged)
@@ -459,13 +460,18 @@
               (func t_fma ((p ptr)) -> ()
                 (attrs (effects read write sync) noguard)
                 (block b0 ((p ptr))
-                  (= (a (vec f64 4)) (v.load (type (vec f64 4)) p (i 0)))
-                  (= (b (vec f64 4)) (v.load (type (vec f64 4)) p (i 32)))
-                  (= (c (vec f64 4)) (v.load (type (vec f64 4)) p (i 64)))
+                  (= (has b1) (l.cpu.has (sym avx2-fma)))
+                  (br has (b1 p) (b2)))
+                (block b1 ((p1 ptr))
+                  (= (a (vec f64 4)) (v.load (type (vec f64 4)) p1 (i 0)))
+                  (= (b (vec f64 4)) (v.load (type (vec f64 4)) p1 (i 32)))
+                  (= (c (vec f64 4)) (v.load (type (vec f64 4)) p1 (i 64)))
                   (= (d (vec f64 4)) (v.fma a b c))
                   (= (e (vec f64 4)) (v.add d c))
-                  (v.store (type (vec f64 4)) p (i 96) e)
+                  (v.store (type (vec f64 4)) p1 (i 96) e)
                   (v.zeroupper)
+                  (ret))
+                (block b2 ()
                   (ret))))")
          (neg-src
            "(air-module simd_neg (attrs privileged)
@@ -498,7 +504,7 @@
              (cons (if (and (xa-be-a64-v-wide-ty-p v4) (not (xa-be-a64-v-wide-ty-p v2))) nil (list 'a64-wide)))
              (cons (if (and (equal lg-ir (list (list 2 0 5 -64))) (equal sg-ir (list (list 3 5 -48 2)))) nil
                      (list 'gpr-slot-moves lg-ir sg-ir)))))
-         (bad (xa-be-x64-simd-st-nonnil fails nil)))
+         (bad (xa-be-x64-simd-st-nonnil (append fails (xa-be-x64-avx2-dual-selftest)) nil)))
     (if (null bad) t bad)))
 
 ;; Collects the non-nil entries of a failure list.
@@ -948,6 +954,7 @@
          (_crf-demote-check (xa-be-x64-crf-demote-selftest))
          (_nhr-harden-check (xa-be-x64-nhr-harden-selftest))
          (_dss-nhr-check (xa-be-x64-dss-nhr-selftest))
+         (_vsib-check (xa-be-x64-vsib-selftest))
          (_word-abi-check (xa-word-abi-selftest))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
          (abi-vec (xa-be-x64-rt-abi "rt_b_vec"))
@@ -1074,7 +1081,7 @@
                 (xa-be-x64-ir-has-op-p arith-ir 162)
                 (not (xa-be-x64-ir-has-op-p arith-ir 105))
                 (xa-be-x64-ir-has-op-p simd-ir 110)
-                (xa-be-x64-ir-has-op-p simd-ir 105)
+                (not (xa-be-x64-ir-has-op-p simd-ir 105))
                 ;; Compare+branch fusion eliminated cmovcc (76) and test-rr (28) in tail_leaf
                 (not (xa-be-x64-ir-has-op-p leaf-ir 76))
                 (not (xa-be-x64-ir-has-op-p leaf-ir 28))

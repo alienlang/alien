@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,8 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -959,11 +961,7 @@ func xaireBits32ToF64(u32 any) float64 {
 	frac := alMod(rem1, p23)
 	mag := func() any {
 		if (exp == 255) {
-			if (frac == 0) {
-				return xaireF64Inf()
-			} else {
-				return xaireF64Nan()
-			}
+			return xaireF64Inf()
 		} else if (exp == 0) {
 			if (frac == 0) {
 				return f64(0)
@@ -974,8 +972,8 @@ func xaireBits32ToF64(u32 any) float64 {
 			return xaireF64Ldexp(f64((p23 + frac)), (exp - 150))
 		}
 	}()
-	if alTruthy(xaireF64NanP(mag)) {
-		return mag
+	if (exp == 255) {
+		return xaireBitsToF64(((sign * alBigInt("9223372036854775808")) + 9218868437227405312 + (frac * 536870912)))
 	} else if (sign == 1) {
 		return (mag * f64(-1))
 	} else {
@@ -986,7 +984,10 @@ func xaireBits32ToF64(u32 any) float64 {
 // Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
 func xaireF64ToBits32(x float64) int64 {
 	if alTruthy(xaireF64NanP(x)) {
-		return 2143289344
+		u := xaireF64ToBits(x)
+		sign := alDiv(u, alBigInt("9223372036854775808"))
+		payload := alDiv(alMod(u, 4503599627370496), 536870912)
+		return ((sign * 2147483648) + 2139095040 + func() any { if (payload == 0) { return 4194304 }; return payload }())
 	} else if (x == xaireF64Inf()) {
 		return 2139095040
 	} else if (x == xaireF64Ninf()) {
@@ -1034,6 +1035,73 @@ func xaireF64ToBits32(x float64) int64 {
 				}
 			}
 		}
+	}
+}
+
+// Normalize the nonzero binary16 subnormal significand before rebiasing it to binary32.
+// local
+func xaireF16Subnormal(frac int64, exp int64) int64 {
+	if (frac < 1024) {
+		return xaireF16Subnormal(alWrap(alShl(frac, 1)), alWrap((exp - 1)))
+	} else {
+		return (alWrap(alShl(exp, 23)) | alWrap(alShl((frac & 1023), 13)))
+	}
+}
+
+// Widen raw binary16 bits to binary32, preserving NaN sign/payload and setting the quiet bit.
+func xaireF16WidenBits(bits int64) int64 {
+	sign := alWrap(alShl((bits & 32768), 16))
+	exp := (alShr(bits, 10) & 31)
+	frac := (bits & 1023)
+	mant := alWrap(alShl(frac, 13))
+	return (sign | func() any {
+		if (exp == 0) {
+			if (frac == 0) {
+				return 0
+			} else {
+				return xaireF16Subnormal(frac, 113)
+			}
+		} else if (exp == 31) {
+			return (2139095040 | func() any { if (frac == 0) { return 0 }; return (mant | 4194304) }())
+		} else {
+			return (alWrap(alShl(alWrap((exp + 112)), 23)) | mant)
+		}
+	}())
+}
+
+// Drop low significand bits without using the host floating-point rounding mode.
+// local
+func xaireF16Rne(mant int64, shift int64) int64 {
+	q := alShr(mant, shift)
+	den := alWrap(alShl(1, shift))
+	r := (mant & alWrap((den - 1)))
+	half := alShr(den, 1)
+	if ((r > half) || ((r == half) && ((q & 1) == 1))) {
+		return alWrap((q + 1))
+	} else {
+		return q
+	}
+}
+
+// Narrow raw binary32 to binary16 with one RNE step and a positive canonical NaN.
+func xaireF16NarrowBits(bits int64) int64 {
+	sign := (alShr(bits, 16) & 32768)
+	exp := (alShr(bits, 23) & 255)
+	frac := (bits & 8388607)
+	if ((exp == 255) && (!(frac == 0))) {
+		return 32256
+	} else {
+		return (sign | func() any {
+			if (exp >= 143) {
+				return 31744
+			} else if (exp >= 113) {
+				return alWrap((alWrap(alShl(alWrap((exp - 112)), 10)) + xaireF16Rne(frac, 13)))
+			} else if (exp >= 102) {
+				return xaireF16Rne((frac | 8388608), alWrap((126 - exp)))
+			} else {
+				return 0
+			}
+		}())
 	}
 }
 
@@ -1215,20 +1283,26 @@ func xaireF64UnpackFin(x float64) XaaeIntList {
 	}
 }
 
+// Use the portable FMA NaN rather than relying on the host's invalid-operation sign and payload.
+// local
+func xaireFmaNan() float64 {
+	return xaireBitsToF64(9221120237041090560)
+}
+
 // Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
 func xaireFmaCore(a float64, b float64, c float64, isF32 bool) float64 {
 	if (alTruthy(xaireF64NanP(a)) || alTruthy(xaireF64NanP(b)) || alTruthy(xaireF64NanP(c))) {
-		return xaireF64Nan()
+		return xaireFmaNan()
 	} else if ((a == xaireF64Inf()) || (a == xaireF64Ninf()) || (b == xaireF64Inf()) || (b == xaireF64Ninf())) {
 		if ((a == f64(0)) || (b == f64(0))) {
-			return xaireF64Nan()
+			return xaireFmaNan()
 		} else {
 			p := (a * b)
 			pneg := (p < f64(0))
 			if ((c == xaireF64Inf()) && alTruthy(pneg)) {
-				return xaireF64Nan()
+				return xaireFmaNan()
 			} else if ((c == xaireF64Ninf()) && (!alTruthy(pneg))) {
-				return xaireF64Nan()
+				return xaireFmaNan()
 			} else {
 				return p
 			}
@@ -3391,7 +3465,7 @@ func xaireValLen(v any, deadGens XaaeGenSet, mem XaaeMemMap) any {
 	}
 }
 
-// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
+// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 func xaireCheckFact(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) any {
 	ok0, dv := xaireDeref(v, deadGens)
 	if (ok0 == nil) {
@@ -3483,11 +3557,78 @@ func xaireCheckFact(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem Xa
 					})
 				}
 			}
+		} else if alEqual(hd, "len-lin") {
+			return xaireCheckLenLin(v, fact, env, deadGens, mem, ctx)
+		} else if alEqual(hd, "shape") {
+			return xaireCheckShape(dv, alStr(nth(1, fact)), ctx)
 		} else {
 			return alValues(true, nil)
 		}
 	} else {
 		return alValues(true, nil)
+	}
+}
+
+// Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`.
+func xaireLenLinRhs(ts any, acc any, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) (any, any) {
+	if (ts == nil) {
+		return true, acc
+	} else {
+		pn := alStr(nth(1, alHead(ts)))
+		if (!(alHas(env, pn))) {
+			return nil, []any{alSym("fact-fail"), alCat(ctx, ": len-lin peer not in scope: ", pn)}
+		} else {
+			ok, l := xaireValLen(alGet(env, pn), deadGens, mem)
+			if (ok == nil) {
+				return nil, l
+			} else if (!numberp(l)) {
+				return nil, []any{alSym("fact-fail"), alCat(ctx, ": len-lin peer ", alCat(pn, " has no length"))}
+			} else {
+				return xaireLenLinRhs(alTail(ts), (acc + (nth(0, alHead(ts)) * l)), env, deadGens, mem, ctx)
+			}
+		}
+	}
+}
+
+// Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic.
+func xaireCheckLenLin(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) (any, any) {
+	ok, l := xaireValLen(v, deadGens, mem)
+	if (ok == nil) {
+		return nil, l
+	} else {
+		okr, rhs := xaireLenLinRhs(alTail(alTail(fact)), nth(1, fact), env, deadGens, mem, ctx)
+		if (okr == nil) {
+			return nil, rhs
+		} else if (numberp(l) && (l == rhs)) {
+			return true, nil
+		} else {
+			return nil, []any{
+				alSym("fact-fail"),
+				alCat(ctx, ": expected len-lin length ", alCat(alStr(rhs), alCat(", got ", alStr(l)))),
+			}
+		}
+	}
+}
+
+// Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`.
+func xaireCheckShape(dv any, nm string, ctx string) (any, any) {
+	ok := func() any {
+		if alTruthy(xaireTagHeadP(dv, alSym("xaire-struct"))) {
+			return alEqual(alStr(nth(1, dv)), nm)
+		} else if (vecp(dv) && (alLen(dv) > 0)) {
+			s0 := alStr(alVecRef(dv, 0))
+			return (alEqual(s0, nm) || alEqual(s0, alCat("__struct_", nm)))
+		} else {
+			return nil
+		}
+	}()
+	if alTruthy(ok) {
+		return true, nil
+	} else {
+		return nil, []any{
+			alSym("fact-fail"),
+			alCat(ctx, ": expected (shape ", alCat(nm, alCat("), got ", xaireFormatVal(dv)))),
+		}
 	}
 }
 

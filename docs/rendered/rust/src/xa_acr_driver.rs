@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 127 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 129 fns, 0 structs | 30 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1005,10 +1005,10 @@ fn xa_acr_reactor_asm_leaves(roots: Val, m: Val) -> Val {
     }
 }
 
-/// Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+/// Add the optional reactor syscall labels to the assembly leaf map.
 // local
 fn xa_acr_optional_asm_leaves(m: Val) -> Val {
-    xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(true), xa_sb_put("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m))
+    xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(true), m)
 }
 
 /// Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
@@ -2115,7 +2115,6 @@ fn xa_acr_st_fill_forms(i: Val, n: Val, acc: Val) -> Val {
 // !caps: (!jit !io !try)
 fn xa_acr_st_front_run(forms: Val, o2_p: Val, fast_p: Val) -> Val {
     let cmod0 = xa_air_prep_cmod_opts(forms, "all", true, None, true, o2_p, None, None, true);
-    let _bchk = xa_borp_acr_reject(cmod0);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let lm = xa_air_build_fn_lbl_map(cmod0, top_fn);
     if al_truthy(&(fast_p)) {
@@ -3512,6 +3511,150 @@ fn xa_acr_st_inline_poll_cases() -> Val {
     ])
 }
 
+/// Run the prefixed x86-64 verifier on IR with jump-table map jm and unit prefix pfx, asserting an acr-cfg reject.
+// local
+// !caps: !try
+fn xa_acr_st_expect_cfg_pfx_msg(label: Val, ir: Val, jm: Val, pfx: Val, needle: Val) -> Val {
+    let r = xa_try(
+        (|| {
+            xa_acr_verify_post_ra_cfg_norm_pfx(label, ir, jm, None, pfx)
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("err")) &&
+        al_truthy(&(xa_acr_p_starts_with_p(al_at(r, 1), "acr-cfg:"))) &&
+        (string_find(al_at(r, 1), needle, 0) >= 0)) {
+        true
+    } else {
+        panic!("{}", concat("acr-pass-selftest FAILED (expected acr-cfg reject containing \"", needle, "\" for ", label, "): ", format_sexp(r)));
+    }
+}
+
+/// Verify exact unit-prefix anchoring in xa-acr-extract-jtbls-pfx and xa-acr-verify-post-ra-cfg-norm-pfx: accept the
+/// unit's own prefixed switch tables and reject unprefixed, foreign-unit, collision-prefix and unclaimed targets, and
+/// treat whole-program-style unprefixed xjta_/xjtd_ labels inside an XAO unit as entry roots.
+// local
+// !caps: !try
+fn xa_acr_st_jtbl_pfx_cases() -> Val {
+    let pfx = "o16070c67_";
+    let data = vec![
+        vec![47, "o16070c67_xjta_b_1"],
+        vec![0, "o16070c67_xjtbl_1"],
+        vec![47, "xjta_b_2"],
+        vec![0, "xjtbl_2"],
+        vec![47, "o99999999_xjta_b_3"],
+        vec![0, "o99999999_xjtbl_3"],
+        vec![47, "o16070c67_3_xjta_b_4"],
+        vec![0, "o16070c67_3_xjtbl_4"]
+    ];
+    let ext = xa_acr_extract_jtbls_pfx(data, None, None, HashMap::new(), concat(pfx, "xjtbl_"));
+    let ok_ir = vec![
+        vec![0, "xfn:m/sw"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "o16070c67_xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "o16070c67_xjta_b_1"],
+        vec![7, "o16070c67_xfn:m/b"],
+        vec![0, "o16070c67_xjta_b_2"],
+        vec![21]
+    ];
+    let ok_jm = xa_sb_put("o16070c67_xjtbl_7", vec!["o16070c67_xjta_b_1", "o16070c67_xjta_b_2"], HashMap::new());
+    let t03_ir = vec![
+        vec![0, "xfn:m/sw"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "o16070c67_xjta_b_1"],
+        vec![7, "o16070c67_xfn:m/b"]
+    ];
+    let t03_jm = xa_sb_put("xjtbl_7", vec!["o16070c67_xjta_b_1"], HashMap::new());
+    let t04_ir = vec![
+        vec![0, "xfn:m/sw"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "o99999999_xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "o16070c67_xjta_b_1"],
+        vec![7, "o16070c67_xfn:m/b"]
+    ];
+    let t04_jm = xa_sb_put("o99999999_xjtbl_7", vec!["o16070c67_xjta_b_1"], HashMap::new());
+    let t06_ir = vec![
+        vec![0, "xfn:m/sw"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "o16070c67_xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "o16070c67_xjta_b_1"],
+        vec![21],
+        vec![0, "o16070c67_xjta_b_2"],
+        vec![7, "o16070c67_xfn:m/b"]
+    ];
+    let t06_jm = xa_sb_put("o16070c67_xjtbl_7", vec!["o16070c67_xjta_b_1"], HashMap::new());
+    let t23_ir = vec![
+        vec![0, "xfn:m/sw"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "o16070c67_3_xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "o16070c67_3_xjta_b_1"],
+        vec![7, "o16070c67_xfn:m/b"],
+        vec![0, "o16070c67_3_xjta_b_2"],
+        vec![21]
+    ];
+    let t23_jm = xa_sb_put(
+        "o16070c67_3_xjtbl_7",
+        vec!["o16070c67_3_xjta_b_1", "o16070c67_3_xjta_b_2"],
+        HashMap::new()
+    );
+    let t24_ir = vec![
+        vec![0, "xfn:m/sw"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "o16070c67_xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "o16070c67_xjta_b_1"],
+        vec![21],
+        vec![0, "o16070c67_xjtd_b_9"],
+        vec![7, "o16070c67_xfn:m/b"]
+    ];
+    let t31_ir = vec![
+        vec![0, "xfn:m/sw"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "o16070c67_xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "o16070c67_xjta_b_1"],
+        vec![21],
+        vec![0, "xjta_b_5"],
+        vec![7, "o16070c67_xfn:m/b"]
+    ];
+    let t31d_ir = vec![
+        vec![0, "xfn:m/sw"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "o16070c67_xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "o16070c67_xjta_b_1"],
+        vec![21],
+        vec![0, "xjtd_b_9"],
+        vec![7, "o16070c67_xfn:m/b"]
+    ];
+    xa_acr_st_assert((xa_sb_get_val("o16070c67_xjtbl_1", ext) == vec!["o16070c67_xjta_b_1"]), "extract-jtbls-pfx dropped own prefixed table");
+    xa_acr_st_assert((!(al_truthy(&(xa_sb_has_p("xjtbl_2", ext))))), "extract-jtbls-pfx accepted unprefixed table");
+    xa_acr_st_assert((!(al_truthy(&(xa_sb_has_p("o99999999_xjtbl_3", ext))))), "extract-jtbls-pfx accepted foreign-unit table");
+    xa_acr_st_assert((!(al_truthy(&(xa_sb_has_p("o16070c67_3_xjtbl_4", ext))))), "extract-jtbls-pfx accepted collision-prefix table");
+    xa_acr_st_assert(al_eq(head(xa_acr_verify_post_ra_cfg_norm_pfx("pfx_ok", ok_ir, ok_jm, None, pfx)), true), "prefixed jump-table verifier rejected valid XAO switch arm tail-call");
+    xa_acr_st_expect_cfg_pfx_msg("pfx_wp_reject", ok_ir, ok_jm, "", "unpolled external tail-jump");
+    xa_acr_st_expect_cfg_pfx_msg("pfx_unprefixed_tbl", t03_ir, t03_jm, pfx, "unclaimed jump-table target");
+    xa_acr_st_expect_cfg_pfx_msg("pfx_foreign_tbl", t04_ir, t04_jm, pfx, "unclaimed jump-table target");
+    xa_acr_st_expect_cfg_pfx_msg("pfx_orphan_arm", t06_ir, t06_jm, pfx, "unclaimed jump-table target");
+    xa_acr_st_expect_cfg_pfx_msg("pfx_collide_unit", t23_ir, t23_jm, pfx, "unpolled external tail-jump");
+    xa_acr_st_expect_cfg_pfx_msg("pfx_unclaimed_default", t24_ir, t06_jm, pfx, "unclaimed jump-table target");
+    xa_acr_st_expect_cfg_pfx_msg("pfx_unprefixed_arm", t31_ir, t06_jm, pfx, "unpolled external tail-jump");
+    xa_acr_st_expect_cfg_pfx_msg("pfx_unprefixed_default", t31d_ir, t06_jm, pfx, "unpolled external tail-jump")
+}
+
 /// Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_pass() -> Val {
@@ -3522,6 +3665,7 @@ pub fn xa_acr_selftest_pass() -> Val {
     xa_acr_st_cfg_cases();
     xa_acr_st_jtbl_move_cases();
     xa_acr_st_jt_restore_cases();
+    xa_acr_st_jtbl_pfx_cases();
     xa_acr_st_inline_poll_cases();
     xa_acr_st_front_fast_path();
     concat("acr-pass-selftest ok: funcs=", head(cv).to_string(), " rewrites=", (nth(1, stats)).to_string(), " polls=", (nth(2, stats)).to_string(), " max_nonpoll=", tail(cv).to_string())

@@ -33,7 +33,9 @@ That single declaration automatically powers **four layers**:
 1. **Runtime projection (`mvc-privacy-project-row`)**: Derives `owner-id` authoritatively from the DB row (`creator-id`, never from client input) and strips undeclared or unauthorized fields (deny-by-default).
 2. **Sync, Warehouse, ML & AI gates**: `mvc-privacy-guard-sync-delta`, `mvc-dw-derive-schema` / `mvc-dw-project-snap`, `mvc-ml-validate-feature-spec`, and `mvc-ai-build-chat-prompt` all call the exact same extracted decision kernel.
 3. **Startup sink audits (`mvc-privacy-audit-sink`)**: Rejects view/CDC/ML/AI field lists that reference disallowed fields before serving traffic.
-4. **Free Lean 4 proofs (`privacy-emit-lean-cert` + `make verify-mvc`)**: `build/alien-lean` mechanically extracts the real executable checker from `lib/privacy/policy.aln` into `bench/verify/privacy/PrivacyPolicyExtracted.lean`. `bench/verify/privacy/PrivacySafety.lean` proves universal theorems (`P1`-`P10`) directly over that extracted Alien code, and `privacy-emit-lean-cert` emits concrete, named Lean 4 theorems for your app's own fields with **zero Lean written by you** (see [`bench/verify/privacy/AlienPicPrivacyCert.lean`](../bench/verify/privacy/AlienPicPrivacyCert.lean)).
+4. **Free Lean 4 proofs (`privacy-emit-lean-cert` + `make verify-mvc`)**:
+   - `build/alien-lean` mechanically extracts the real executable checker from `lib/privacy/policy.aln` into `bench/verify/privacy/PrivacyPolicyExtracted.lean`, and `bench/verify/privacy/PrivacySafety.lean` proves universal theorems (`P1`-`P10`) directly over that extracted Alien code.
+   - `privacy-emit-lean-cert` emits concrete, named Lean 4 theorems for your app's own fields with **zero Lean written by you** (see [`bench/verify/privacy/AlienPicPrivacyCert.lean`](../bench/verify/privacy/AlienPicPrivacyCert.lean)).
 
 ---
 
@@ -41,25 +43,57 @@ That single declaration automatically powers **four layers**:
 
 ### Visibility Codes (`vis`)
 
-| Constant | Code | Who May Read | Shared WH / ML Training Export? |
-| :--- | :---: | :--- | :---: |
-| `VIS-PUBLIC` | `0` | Anyone (including guests) | Allowed if purpose + consent match |
-| `VIS-AUTH` | `1` | Any authenticated viewer (`1 <= viewer-id <= 2^52 - 1`) | Allowed if purpose + consent match |
-| `VIS-OWNER` | `2` | **Strictly the owner ONLY** (`viewer-id == owner-id`; ignores all admin roles!) | **NEVER** (proved by `P4`) |
-| `VIS-OWNER-OR-ROLE` | `3` | Owner OR viewer holding all `req-roles` bits (`req-roles > 0`) | **NEVER** (proved by `P4`) |
-| `VIS-ROLE` | `4` | Viewer holding all `req-roles` bits (`req-roles > 0`) | **NEVER** (proved by `P4`) |
-| `VIS-DENY` (or any other code) | `5` | Nobody (fail closed) | **NEVER** (proved by `P7`) |
+- **`VIS-PUBLIC`:**
+  - **Code:** `0`
+  - **Who May Read:** Anyone (including guests)
+  - **Shared WH / ML Training Export?:** Allowed if purpose + consent match
+- **`VIS-AUTH`:**
+  - **Code:** `1`
+  - **Who May Read:** Any authenticated viewer (`1 <= viewer-id <= 2^52 - 1`)
+  - **Shared WH / ML Training Export?:** Allowed if purpose + consent match
+- **`VIS-OWNER`:**
+  - **Code:** `2`
+  - **Who May Read:** **Strictly the owner ONLY** (`viewer-id == owner-id`; ignores all admin roles!)
+  - **Shared WH / ML Training Export?:** **NEVER** (proved by `P4`)
+- **`VIS-OWNER-OR-ROLE`:**
+  - **Code:** `3`
+  - **Who May Read:** Owner OR viewer holding all `req-roles` bits (`req-roles > 0`)
+  - **Shared WH / ML Training Export?:** **NEVER** (proved by `P4`)
+- **`VIS-ROLE`:**
+  - **Code:** `4`
+  - **Who May Read:** Viewer holding all `req-roles` bits (`req-roles > 0`)
+  - **Shared WH / ML Training Export?:** **NEVER** (proved by `P4`)
+- **`VIS-DENY` (or any other code):**
+  - **Code:** `5`
+  - **Who May Read:** Nobody (fail closed)
+  - **Shared WH / ML Training Export?:** **NEVER** (proved by `P7`)
 
 ### Purpose Bits (`req-purpose`, Fixed by Each Sink)
 
-| Constant | Bit | Sink | Opt-In Consent (`req-consent = t`) |
-| :--- | :---: | :--- | :--- |
-| `PURP-CORE` | `1` | Interactive UI, API responses, owner Sync | Always exempt (core operation never deadlocks) |
-| `PURP-ANALYTICS` | `2` | AlienDW zero-ETL CDC & AQL analytics | Enforced when `req-consent = t` |
-| `PURP-ML-RANKING` | `4` | Online RecSys scoring & filtered ANN | Enforced when `req-consent = t` |
-| `PURP-ML-TRAINING` | `8` | Offline AlienDW -> Alien-ML matrix export | Enforced when `req-consent = t` |
-| `PURP-AI-ASSIST` | `16` | Policy-checked record-field LLM prompt projection | Enforced when `req-consent = t` |
-| `PURP-SECURITY` | `32` | Security audit & erasure verification | Always exempt (erasure/audit never deadlocks) |
+- **`PURP-CORE`:**
+  - **Bit:** `1`
+  - **Sink:** Interactive UI, API responses, owner Sync
+  - **Opt-In Consent (`req-consent = t`):** Always exempt (core operation never deadlocks)
+- **`PURP-ANALYTICS`:**
+  - **Bit:** `2`
+  - **Sink:** AlienDW zero-ETL CDC & AQL analytics
+  - **Opt-In Consent (`req-consent = t`):** Enforced when `req-consent = t`
+- **`PURP-ML-RANKING`:**
+  - **Bit:** `4`
+  - **Sink:** Online RecSys scoring & filtered ANN
+  - **Opt-In Consent (`req-consent = t`):** Enforced when `req-consent = t`
+- **`PURP-ML-TRAINING`:**
+  - **Bit:** `8`
+  - **Sink:** Offline AlienDW -> Alien-ML matrix export
+  - **Opt-In Consent (`req-consent = t`):** Enforced when `req-consent = t`
+- **`PURP-AI-ASSIST`:**
+  - **Bit:** `16`
+  - **Sink:** Policy-checked record-field LLM prompt projection
+  - **Opt-In Consent (`req-consent = t`):** Enforced when `req-consent = t`
+- **`PURP-SECURITY`:**
+  - **Bit:** `32`
+  - **Sink:** Security audit & erasure verification
+  - **Opt-In Consent (`req-consent = t`):** Always exempt (erasure/audit never deadlocks)
 
 All masks are range-checked unconditionally inside the extracted kernel (`0 <= purposes/consent <= 63`, `0 <= roles <= 2^30 - 1`, single-bit purpose only), so negative sentinels like `-1` always fail closed.
 
@@ -103,5 +137,6 @@ Run `make verify-mvc` to re-extract `PrivacyPolicyExtracted.lean` byte-for-byte,
 - **No differential privacy or statistical re-identification defense** on public aggregate sums or counts.
 - **No hermetic OS / side-channel / timing / compromised-root defense**.
 - **Logical deletion vs physical reclamation**: Tombstones and `ALNDVD1` delete vectors immediately exclude erased subjects from live queries, sync, and ML; physical reclamation of historical stripes, WAL segments, backups, already-downloaded client copies, and already-trained model weights is out of scope.
-- **AI free-text inputs**: `mvc-ai-build-chat-prompt` certifies structured record-field projection only; arbitrary free-text `system-prompt` and `user-instruction` strings remain caller-controlled. Record-field names and values are neutralized before templating (every `<|` special-token opener is broken and CR/LF fold to spaces), so stored record text cannot open or close a Llama-3/ChatML turn or forge another `field: value` context line.
+- **AI free-text inputs**: `mvc-ai-build-chat-prompt` certifies structured record-field projection only; arbitrary free-text `system-prompt` and `user-instruction` strings remain caller-controlled.
+  - Record-field names and values are neutralized before templating (every `<|` special-token opener is broken and CR/LF fold to spaces), so stored record text cannot open or close a Llama-3/ChatML turn or forge another `field: value` context line.
 - **Policy certificates prove the decision rules** over the extracted kernel; sink audits and integration tests verify controllers invoke the gates.

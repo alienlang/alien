@@ -133,7 +133,8 @@ xa_air_rt_core_data() ->
         [data, "rt_d_profj_esc_bs", "string", "\\\\"],
         [data, "rt_d_profj_ufffd", "string", "\\ufffd"],
         [data, "rt_d_env_profjson", "string", "ALIEN_PROFILE_JSON="],
-        [data, "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="]
+        [data, "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="],
+        [data, "rt_d_env_noavx2", "string", "ALIEN_NO_AVX2="]
     ].
 
 %% Core I/O and error-trap routines rt_write_all through rt_fatal_str (part 1 of 4 of xa-air-rt-core-io-err-routines).
@@ -391,6 +392,7 @@ xa_air_rt_core_io_err_part_1b() ->
                                 ['if', ['and', ['u>=', ct, 4096], ['==', ['and', ct, 7], 0]], [load, i64, ['i64->ptr', ct], 8], 0]
                             ],
                             [cur_fp, i64, ['fp-get']],
+                            [child_fp, i64, 0],
                             [stop0, i64, ['if', ['u>', sb_fp, cur_fp], sb_fp, 0]],
                             [
                                 stop_fp,
@@ -415,18 +417,31 @@ xa_air_rt_core_io_err_part_1b() ->
                                     'if',
                                     ['==', [shr, hdr, 8], 5921370],
                                     [
-                                        'let',
-                                        [[q12, i64, ['and', [shr, hdr, 4], 15]], [q13, i64, ['and', hdr, 15]]],
-                                        [store, i64, ['i64->ptr', ['-', cur_fp, 8]], 0, 0],
+                                        'let*',
                                         [
-                                            'if',
-                                            ['and', ['>=', q12, 2], ['<=', q12, 6]],
-                                            ['hp-set', [load, i64, ['i64->ptr', ['-', cur_fp, [shl, q12, 3]]], 0]]
+                                            [q12, i64, ['and', [shr, hdr, 4], 15]],
+                                            [q13, i64, ['and', hdr, 15]],
+                                            [q12_ok, b1, ['or', ['==', q12, 0], ['and', ['>=', q12, 2], ['<=', q12, 6]]]],
+                                            [q13_ok, b1, ['or', ['==', q13, 0], ['and', ['>=', q13, 2], ['<=', q13, 6]]]],
+                                            [max_q, i64, ['if', ['>', q12, q13], q12, q13]]
                                         ],
                                         [
                                             'if',
-                                            ['and', ['>=', q13, 2], ['<=', q13, 6]],
-                                            ['hl-set', [load, i64, ['i64->ptr', ['-', cur_fp, [shl, q13, 3]]], 0]]
+                                            [
+                                                'and',
+                                                q12_ok,
+                                                q13_ok,
+                                                ['or', ['!=', q12, 0], ['!=', q13, 0]],
+                                                ['or', ['==', q12, 0], ['!=', q12, q13]],
+                                                ['!=', child_fp, 0],
+                                                ['u>=', ['-', cur_fp, child_fp], ['+', [shl, max_q, 3], 8]]
+                                            ],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', ['-', cur_fp, 8]], 0, 0],
+                                                ['if', ['!=', q12, 0], ['hp-set', [load, i64, ['i64->ptr', ['-', cur_fp, [shl, q12, 3]]], 0]]],
+                                                ['if', ['!=', q13, 0], ['hl-set', [load, i64, ['i64->ptr', ['-', cur_fp, [shl, q13, 3]]], 0]]]
+                                            ]
                                         ]
                                     ]
                                 ]
@@ -444,6 +459,7 @@ xa_air_rt_core_io_err_part_1b() ->
                                     ],
                                     [break]
                                 ],
+                                ['set!', child_fp, cur_fp],
                                 ['set!', cur_fp, prev_fp],
                                 ['set!', steps, ['+', steps, 1]]
                             ]
@@ -492,21 +508,26 @@ xa_air_rt_core_io_err_part_2() ->
                     'if',
                     ['==', tag, 5],
                     [
-                        'let',
-                        [[kind, i64, ['and', [load, i64, ['i64->ptr', ['-', word, 5]], 0], 248]]],
-                        ['if', ['==', kind, 104], [ret, [data, "rt_d_type_vec"]]],
-                        ['if', ['==', kind, 88], [ret, [data, "rt_d_type_f32v"]]],
-                        ['if', ['==', kind, 136], [ret, [data, "rt_d_type_i64v"]]],
-                        ['if', ['==', kind, 168], [ret, [data, "rt_d_type_map"]]],
-                        ['if', ['==', kind, 184], [ret, [data, "rt_d_type_i32v"]]],
-                        ['if', ['==', kind, 200], [ret, [data, "rt_d_type_slice"]]],
-                        ['if', ['==', kind, 208], [ret, [data, "rt_d_type_strbuf"]]],
-                        ['if', ['==', kind, 216], [ret, [data, "rt_d_type_f64"]]],
-                        ['if', ['==', kind, 248], [ret, [data, "rt_d_type_u8v"]]],
-                        ['if', ['==', kind, 56], [ret, [data, "rt_d_type_f64v"]]],
-                        ['if', ['==', kind, 72], [ret, [data, "rt_d_type_pid"]]],
-                        ['if', ['or', ['==', kind, 120], ['==', kind, 152]], [ret, [data, "rt_d_type_struct"]]],
-                        [ret, [data, "rt_d_type_obj"]]
+                        'if',
+                        ['u<', word, 4096],
+                        [ret, [data, "rt_d_type_obj"]],
+                        [
+                            'let',
+                            [[kind, i64, ['and', [load, i64, ['i64->ptr', ['-', word, 5]], 0], 248]]],
+                            ['if', ['==', kind, 104], [ret, [data, "rt_d_type_vec"]]],
+                            ['if', ['==', kind, 88], [ret, [data, "rt_d_type_f32v"]]],
+                            ['if', ['==', kind, 136], [ret, [data, "rt_d_type_i64v"]]],
+                            ['if', ['==', kind, 168], [ret, [data, "rt_d_type_map"]]],
+                            ['if', ['==', kind, 184], [ret, [data, "rt_d_type_i32v"]]],
+                            ['if', ['==', kind, 200], [ret, [data, "rt_d_type_slice"]]],
+                            ['if', ['==', kind, 208], [ret, [data, "rt_d_type_strbuf"]]],
+                            ['if', ['==', kind, 216], [ret, [data, "rt_d_type_f64"]]],
+                            ['if', ['==', kind, 248], [ret, [data, "rt_d_type_u8v"]]],
+                            ['if', ['==', kind, 56], [ret, [data, "rt_d_type_f64v"]]],
+                            ['if', ['==', kind, 72], [ret, [data, "rt_d_type_pid"]]],
+                            ['if', ['or', ['==', kind, 120], ['==', kind, 152]], [ret, [data, "rt_d_type_struct"]]],
+                            [ret, [data, "rt_d_type_obj"]]
+                        ]
                     ]
                 ],
                 [ret, [data, "rt_d_type_nil"]]
@@ -724,20 +745,25 @@ xa_air_rt_core_io_err_part_3() ->
                     'if',
                     ['==', tg, 5],
                     [
-                        'let',
-                        [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]],
-                        ['if', ['==', sub, 104], [ret, [data, "rt_d_msg_i64ty_vec"]]],
-                        ['if', ['==', sub, 88], [ret, [data, "rt_d_msg_i64ty_f32v"]]],
-                        ['if', ['==', sub, 136], [ret, [data, "rt_d_msg_i64ty_i64v"]]],
-                        ['if', ['==', sub, 168], [ret, [data, "rt_d_msg_i64ty_map"]]],
-                        ['if', ['==', sub, 184], [ret, [data, "rt_d_msg_i64ty_i32v"]]],
-                        ['if', ['==', sub, 200], [ret, [data, "rt_d_msg_i64ty_slice"]]],
-                        ['if', ['==', sub, 216], [ret, [data, "rt_d_msg_i64ty_f64"]]],
-                        ['if', ['==', sub, 248], [ret, [data, "rt_d_msg_i64ty_u8v"]]],
-                        ['if', ['==', sub, 56], [ret, [data, "rt_d_msg_i64ty_f64v"]]],
-                        ['if', ['==', sub, 72], [ret, [data, "rt_d_msg_i64ty_pid"]]],
-                        ['if', ['or', ['==', sub, 120], ['==', sub, 152]], [ret, [data, "rt_d_msg_i64ty_struct"]]],
-                        [ret, [data, "rt_d_msg_i64ty_obj"]]
+                        'if',
+                        ['u<', w, 4096],
+                        [ret, [data, "rt_d_msg_i64ty_obj"]],
+                        [
+                            'let',
+                            [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]],
+                            ['if', ['==', sub, 104], [ret, [data, "rt_d_msg_i64ty_vec"]]],
+                            ['if', ['==', sub, 88], [ret, [data, "rt_d_msg_i64ty_f32v"]]],
+                            ['if', ['==', sub, 136], [ret, [data, "rt_d_msg_i64ty_i64v"]]],
+                            ['if', ['==', sub, 168], [ret, [data, "rt_d_msg_i64ty_map"]]],
+                            ['if', ['==', sub, 184], [ret, [data, "rt_d_msg_i64ty_i32v"]]],
+                            ['if', ['==', sub, 200], [ret, [data, "rt_d_msg_i64ty_slice"]]],
+                            ['if', ['==', sub, 216], [ret, [data, "rt_d_msg_i64ty_f64"]]],
+                            ['if', ['==', sub, 248], [ret, [data, "rt_d_msg_i64ty_u8v"]]],
+                            ['if', ['==', sub, 56], [ret, [data, "rt_d_msg_i64ty_f64v"]]],
+                            ['if', ['==', sub, 72], [ret, [data, "rt_d_msg_i64ty_pid"]]],
+                            ['if', ['or', ['==', sub, 120], ['==', sub, 152]], [ret, [data, "rt_d_msg_i64ty_struct"]]],
+                            [ret, [data, "rt_d_msg_i64ty_obj"]]
+                        ]
                     ]
                 ],
                 [ret, [data, "rt_d_msg_i64ty_nil"]]
@@ -858,13 +884,37 @@ xa_air_rt_core_io_err_part_3() ->
             [attrs, noreturn],
             ['call-void', "rt_restore_heap_regs"],
             [
-                'let*',
+                'let',
+                [[pw, i64, ['val->i64', pfx]]],
+                ['if', ['or', ['!=', ['and', pw, 7], 2], ['u<', pw, 4096]], [tailcall, "rt_err_type"]],
                 [
-                    [ty, val, [call, "rt_type_name", ['i64->val', w]]],
-                    [m1, val, [call, "rt_str_append2", pfx, ty]],
-                    [m2, val, [call, "rt_str_append2", m1, [data, "rt_d_nl"]]]
-                ],
-                [tailcall, "rt_fatal_str", m2]
+                    'let*',
+                    [
+                        [hdr, i64, [load, i64, ['i64->ptr', ['-', pw, 2]], 0]],
+                        [totb, i64, [shr, hdr, 8]],
+                        [slen, i64, [load, i64, ['i64->ptr', ['+', pw, 6]], 0]]
+                    ],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['!=', ['and', hdr, 255], 16],
+                            ['!=', ['and', totb, 7], 0],
+                            ['u>', slen, 256],
+                            ['u<', totb, ['+', slen, 16]]
+                        ],
+                        [tailcall, "rt_err_type"]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [ty, val, [call, "rt_type_name", ['i64->val', w]]],
+                            [m1, val, [call, "rt_str_append2", pfx, ty]],
+                            [m2, val, [call, "rt_str_append2", m1, [data, "rt_d_nl"]]]
+                        ],
+                        [tailcall, "rt_fatal_str", m2]
+                    ]
+                ]
             ]
         ],
         [
@@ -966,28 +1016,60 @@ xa_air_rt_core_io_err_part_4() ->
             [attrs, noreturn],
             ['call-void', "rt_restore_heap_regs"],
             [
-                'let*',
-                [[w, i64, ['val->i64', clo]], [ar, i64, [load, i64, ['i64->ptr', ['+', w, 12]], 0]]],
+                'let',
+                [[w, i64, ['val->i64', clo]]],
                 [
-                    'let',
-                    [[nm, val, [call, "rt_clo_name", clo]]],
+                    'if',
+                    ['or', ['!=', ['and', w, 7], 4], ['u<', w, 4096], ['u>', got, 1030]],
+                    [tailcall, "rt_err_arity"]
+                ],
+                [
+                    'let*',
                     [
-                        'let*',
+                        [hdr, i64, [load, i64, ['i64->ptr', ['-', w, 4]], 0]],
+                        [totb, i64, [shr, hdr, 8]],
+                        [ar, i64, [load, i64, ['i64->ptr', ['+', w, 12]], 0]],
+                        [nenv, i64, [load, i64, ['i64->ptr', ['+', w, 20]], 0]]
+                    ],
+                    [
+                        'if',
                         [
-                            [m1, val, [call, "rt_str_append2", [data, "rt_d_ar_pfx"], nm]],
-                            [m2, val, [call, "rt_str_append2", m1, [data, "rt_d_ar_expects"]]],
-                            [m3, val, [call, "rt_str_append2", m2, [call, "rt_b_number_to_string", ['fix-word', [shl, ar, 3]]]]],
-                            [m4, val, [call, "rt_str_append2", m3, [data, "rt_d_ar_arg"]]],
-                            [m5, val, ['if', ['==', ar, 1], m4, [call, "rt_str_append2", m4, [data, "rt_d_ar_s"]]]],
-                            [m6, val, [call, "rt_str_append2", m5, [data, "rt_d_ar_got"]]],
+                            'or',
+                            ['!=', ['and', hdr, 255], 32],
+                            ['!=', ['and', totb, 7], 0],
+                            ['u>', ar, 1030],
                             [
-                                m7,
-                                val,
-                                [call, "rt_str_append2", m6, [call, "rt_b_number_to_string", ['fix-word', [shl, got, 3]]]]
-                            ],
-                            [m8, val, [call, "rt_str_append2", m7, [data, "rt_d_nl"]]]
+                                'not',
+                                [
+                                    'or',
+                                    ['and', ['==', totb, 32], ['==', nenv, 0]],
+                                    ['and', ['>=', totb, 40], ['u<=', nenv, 67108864], ['==', totb, ['+', 40, [shl, nenv, 3]]]]
+                                ]
+                            ]
                         ],
-                        [tailcall, "rt_fatal_str", m8]
+                        [tailcall, "rt_err_arity"]
+                    ],
+                    [
+                        'let',
+                        [[nm, val, [call, "rt_clo_name", clo]]],
+                        [
+                            'let*',
+                            [
+                                [m1, val, [call, "rt_str_append2", [data, "rt_d_ar_pfx"], nm]],
+                                [m2, val, [call, "rt_str_append2", m1, [data, "rt_d_ar_expects"]]],
+                                [m3, val, [call, "rt_str_append2", m2, [call, "rt_b_number_to_string", ['fix-word', [shl, ar, 3]]]]],
+                                [m4, val, [call, "rt_str_append2", m3, [data, "rt_d_ar_arg"]]],
+                                [m5, val, ['if', ['==', ar, 1], m4, [call, "rt_str_append2", m4, [data, "rt_d_ar_s"]]]],
+                                [m6, val, [call, "rt_str_append2", m5, [data, "rt_d_ar_got"]]],
+                                [
+                                    m7,
+                                    val,
+                                    [call, "rt_str_append2", m6, [call, "rt_b_number_to_string", ['fix-word', [shl, got, 3]]]]
+                                ],
+                                [m8, val, [call, "rt_str_append2", m7, [data, "rt_d_nl"]]]
+                            ],
+                            [tailcall, "rt_fatal_str", m8]
+                        ]
                     ]
                 ]
             ]

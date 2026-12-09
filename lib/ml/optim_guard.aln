@@ -13,9 +13,16 @@
 ;;;     enqueue (GuardLoop), pushing scaler changes with GRAD_GUARD_SCALE_SET.
 ;;; Verdict polling is delayed by design: the scale change after an overflow reaches the device one or more
 ;;; steps later, and every step in between is checked (and skipped) on the device on its own.
+;;; Fused path (lib/ml/cuda_optim_guard_fused.aln): optim-guard-fused-step-spec / -kernels / -step-lines /
+;;; -plan-compile! collapse the per-tensor checks, guarded updates and step advance into one multi-tensor finite
+;;; check launch and one combined AdamW + rowwise Adagrad launch (bf16 cast of the table gradient fused in),
+;;; and compile one zero-input plan per input variant (for example a clean and a NaN batch baked in as resident
+;;; handles), which optim-guard-fused-run! replays by run-length schedule with zero CG_PATCH pointer patching,
+;;; zero staged input copies and zero host joins. The verdict flag stays pollable with og-poll-async!.
 
 (module ml.optim_guard
   (import str :as s)
+  (import ml.cuda_optim_guard_fused :as ogf)
   (export AdamCfg make-adamcfg adamcfg-p adamcfg-lr adamcfg-beta1 adamcfg-beta2 adamcfg-eps adamcfg-wd
           AdagradCfg make-adagradcfg adagradcfg-p adagradcfg-lr adagradcfg-wd adagradcfg-eps
           AdamParam make-adamparam adamparam-p adamparam-param adamparam-grad adamparam-m adamparam-v
@@ -30,7 +37,11 @@
           og-scale-set! og-poll-async! og-poll-read! og-poll-wait! og-info! og-plan-run!
           GuardLoop guardloop-p guardloop-plan guardloop-flag guardloop-inv guardloop-scaler guardloop-pending
           guardloop-applied guardloop-skipped guardloop-outs guardloop-async
-          og-loop-new og-loop-step! og-loop-drain! og-loop-free!)
+          og-loop-new og-loop-step! og-loop-drain! og-loop-free!
+          optim-guard-run-inproc!
+          optim-guard-fused-step-spec optim-guard-fused-kernels optim-guard-fused-step-lines
+          optim-guard-fused-plan-cmd optim-guard-fused-plan-compile! optim-guard-fused-schedule
+          optim-guard-fused-run!)
 
   ;; ---------------------------------------------------------------------------
   ;; Pure plan-line builders
@@ -300,4 +311,156 @@
 
   ;; Frees handles through FREE.
   (def- (free-handles! !e) ((rpc (fn (str) (pair sym any) !e)) (hs (list i64))) -> bool !e
-    (if (null hs) t (let ((_f (funcall rpc (cat "FREE " (str (car hs)))))) (free-handles! rpc (cdr hs))))))
+    (if (null hs) t (let ((_f (funcall rpc (cat "FREE " (str (car hs)))))) (free-handles! rpc (cdr hs)))))
+
+  ;; Runs n-steps of a guarded optimizer plan in-process via repeat-fn with zero per-step host joins or
+  ;; verdict waits, enabling CG_PATCH and REUSE_OUTS when reuse-outs is provided.
+  (def (optim-guard-run-inproc! !e)
+    ((repeat-fn (fn (i64 i64 (list i64) i64 bool (list i64) i64 i64) (pair sym any) !e))
+     (plan-id i64) (n-steps i64) (ins-table (list i64)) (n-in i64) (per-step bool)
+     (reuse-outs (list i64)) (max-outs i64))
+    -> (pair sym any) !e
+    (let ((flags (if (null reuse-outs) 2 6)))
+      (funcall repeat-fn plan-id n-steps ins-table n-in per-step reuse-outs max-outs flags)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused guarded step (lib/ml/cuda_optim_guard_fused.aln): 2 launches, zero-CG_PATCH plan variants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pairs AdamW tensors with their element counts as fused dense specs (pdt / gdt dtypes).
+  (def- fused-dense ((ap (list AdamParam)) (ns (list i64)) (pdt sym) (gdt sym) (acc (list ogf/OgfDense))) -> (list ogf/OgfDense)
+    (cond
+      ((and (null ap) (null ns)) (reverse acc))
+      ((or (null ap) (null ns)) (error "optim-guard-fused-step-spec: one element count per AdamW tensor"))
+      (t (let ((p (car ap)))
+           (fused-dense (cdr ap) (cdr ns) pdt gdt
+                        (cons (ogf/make-ogfdense (adamparam-param p) (adamparam-grad p) (adamparam-m p) (adamparam-v p) pdt gdt (car ns))
+                              acc))))))
+
+  ;; Adagrad tables as fused sparse specs (wdt weight dtype, sgdt grad dtype or 'cast).
+  (def- fused-sparse ((gp (list AdagradParam)) (wdt sym) (sgdt sym) (acc (list ogf/OgfSparse))) -> (list ogf/OgfSparse)
+    (if (null gp) (reverse acc)
+      (let ((p (car gp)))
+        (fused-sparse (cdr gp) wdt sgdt
+                      (cons (ogf/make-ogfsparse (adagradparam-weight p) (adagradparam-grad p) (adagradparam-sum p)
+                                                (adagradparam-rows p) (adagradparam-dim p) wdt sgdt)
+                            acc)))))
+
+  ;; Fused guarded step spec from the CR11 operand structs: resident flag (i32[1]), step state (f64[3]),
+  ;; counters (i32[8], ogf/ogf-ctr-init), tick (f64[3], og-state-init), optional f32[1] unscale inv
+  ;; ("" = none), the AdamW tensors with their element counts ns and the Adagrad tables; dts = (pdt gdt wdt
+  ;; sgdt) picks the param / grad / table / table-grad dtypes (sgdt 'cast reads the paired f32 AdamW grad
+  ;; rounded to bf16). Validated.
+  (def optim-guard-fused-step-spec ((flag str) (state str) (ctr str) (tick str) (inv str) (ac AdamCfg) (ap (list AdamParam)) (ns (list i64))
+                                    (gc AdagradCfg) (gp (list AdagradParam)) (dts (list sym))) -> ogf/OgfSpec
+    (if (not (fx= (length dts) 4)) (error "optim-guard-fused-step-spec: dts = (pdt gdt wdt sgdt)") nil)
+    (let* ((h (ogf/make-ogfhyper (adamcfg-lr ac) (adamcfg-beta1 ac) (adamcfg-beta2 ac) (adamcfg-eps ac) (adamcfg-wd ac)
+                                 (adagradcfg-lr gc) (adagradcfg-wd gc) (adagradcfg-eps gc)))
+           (sp (ogf/make-ogfspec (ogf/make-ogfguard flag state ctr tick inv) h
+                                 (fused-dense ap ns (at dts 0) (at dts 1) nil) (fused-sparse gp (at dts 2) (at dts 3) nil))))
+      (ogf/ogf-spec-ok sp)
+      sp))
+
+  ;; Distinct PTX kernels (name, module, threads) the fused step needs; load each once per session.
+  (def optim-guard-fused-kernels ((sp ogf/OgfSpec)) -> (list ogf/OgfKernel)
+    (ogf/ogf-spec-kernels sp))
+
+  ;; Fused guarded step lines (pre, the GRAD_GUARD_STEP_ADVANCE tick, check and update launches) as a GuardStep whose
+  ;; out-regs / verdict-reg name the final launch's u32[1] status register (the verdict is the flag).
+  (def optim-guard-fused-step-lines ((sp ogf/OgfSpec) (pre (list str)) (kids (map str i64))) -> GuardStep
+    (let ((pl (ogf/ogf-plan-lines sp pre kids)))
+      (make-guardstep (ogf/ogfplan-lines pl) (list (ogf/ogfplan-status-reg pl)) (ogf/ogfplan-status-reg pl))))
+
+  ;; PLAN_CREATE_INLINE command of a step with n-in plan inputs; with-out exposes the status register as
+  ;; the single output (GuardLoop / og-plan-run! need one), else the plan has zero outputs (no output copy).
+  (def optim-guard-fused-plan-cmd ((gs GuardStep) (n-in i64) (with-out bool)) -> str
+    (let ((ls (guardstep-lines gs)))
+      (cat "PLAN_CREATE_INLINE INPUTS " (str n-in) ";OUTPUTS " (if with-out (cat "1 " (str (guardstep-verdict-reg gs))) "0")
+           ";NOPS " (str (length ls)) ";" (string-join ls ";"))))
+
+  ;; Loads every kernel through load-fn (name ptx threads -> (ok . kid)) into a name -> kid map.
+  (def- (fused-load! !e) ((load-fn (fn (str str i64) (pair sym any) !e)) (ks (list ogf/OgfKernel)) (acc (map str i64)))
+    -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (r (funcall load-fn (ogf/ogfkernel-name k) (ogf/ogfkernel-ptx k) (ogf/ogfkernel-threads k))))
+        (if (eq (car r) 'err) r (fused-load! load-fn (cdr ks) (put acc (ogf/ogfkernel-name k) (cdr r)))))))
+
+  ;; Creates one plan per pre-line variant (for example the clean and the NaN batch of a training loop,
+  ;; each baked in as resident h: refs), so alternating inputs replay cached CUDA Graphs with zero pointer
+  ;; patching and zero staged input copies. Returns (ok . plan ids) in variant order.
+  (def- (fused-create! !e) ((rpc (fn (str) (pair sym any) !e)) (sp ogf/OgfSpec) (kids (map str i64)) (pres (list (list str)))
+                            (n-in i64) (with-out bool) (acc (list i64))) -> (pair sym any) !e
+    (if (null pres) (cons 'ok (reverse acc))
+      (let* ((gs (optim-guard-fused-step-lines sp (car pres) kids))
+             (r (funcall rpc (optim-guard-fused-plan-cmd gs n-in with-out)))
+             (pid (if (eq (car r) 'ok) (s/parse-int-strict (s/trim (cdr r))) nil)))
+        (cond
+          ((eq (car r) 'err) r)
+          ((or (null pid) (fx<= pid 0)) (cons 'err (cat "optim-guard-fused-plan-compile!: bad plan reply " (str (cdr r)))))
+          (t (fused-create! rpc sp kids (cdr pres) n-in with-out (cons pid acc)))))))
+
+  ;; Runs pre lines once in each of k throwaway zero-output plans (each first run executes its ops eagerly
+  ;; before the capture), so shape-tuned library kernels (cuBLASLt tunes a GEMM shape on its 3rd hot eager
+  ;; call) are picked before the fused plans record their graphs. Returns (ok . t) or the first error.
+  (def- (fused-prime! !e) ((rpc (fn (str) (pair sym any) !e)) (pre (list str)) (k i64)) -> (pair sym any) !e
+    (if (or (fx<= k 0) (null pre)) (cons 'ok t)
+      (let* ((r (funcall rpc (cat "PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 0;NOPS " (str (length pre)) ";" (string-join pre ";"))))
+             (pid (if (eq (car r) 'ok) (s/parse-int-strict (s/trim (cdr r))) nil)))
+        (cond
+          ((eq (car r) 'err) r)
+          ((null pid) (cons 'err (cat "optim-guard-fused-plan-compile!: bad prime plan reply " (str (cdr r)))))
+          (t (let* ((rr (funcall rpc (cat "PLAN_RUN " (str pid) " 0 0"))) (_f (funcall rpc (cat "PLAN_FREE " (str pid)))))
+               (if (eq (car rr) 'err) rr (fused-prime! rpc pre (fx- k 1)))))))))
+
+  ;; Primes every pre variant (zero-input plans only).
+  (def- (fused-prime-all! !e) ((rpc (fn (str) (pair sym any) !e)) (pres (list (list str))) (k i64)) -> (pair sym any) !e
+    (if (null pres) (cons 'ok t)
+      (let ((r (fused-prime! rpc (car pres) k))) (if (eq (car r) 'err) r (fused-prime-all! rpc (cdr pres) k)))))
+
+  ;; Loads the fused kernels (load-fn) and compiles one CUDA-Graph-capturable plan per pre variant over rpc,
+  ;; first priming each zero-input variant's pre lines prime times (3 selects tuned GEMMs; 0 = off; the
+  ;; pre lines must be side-effect free, e.g. a gradient GEMM). Returns (ok . (plan-ids . kid-map)).
+  (def (optim-guard-fused-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e)) (rpc (fn (str) (pair sym any) !e))
+                                             (sp ogf/OgfSpec) (pres (list (list str))) (n-in i64) (with-out bool) (prime i64))
+    -> (pair sym any) !e
+    (let ((kr (fused-load! load-fn (ogf/ogf-spec-kernels sp) (map)))
+          (pm (if (fx= n-in 0) (fused-prime-all! rpc pres prime) (cons 'ok t))))
+      (cond
+        ((eq (car kr) 'err) kr)
+        ((eq (car pm) 'err) pm)
+        (t (let ((pr (fused-create! rpc sp (cdr kr) pres n-in with-out nil)))
+             (if (eq (car pr) 'err) pr (cons 'ok (cons (cdr pr) (cdr kr)))))))))
+
+  ;; Run-length schedule ((variant . count) ...) of n steps where step i uses variant (pick i).
+  (def optim-guard-fused-schedule ((n i64) (pick (fn (i64) i64))) -> (list (pair i64 i64))
+    (sched-acc 0 n pick nil))
+
+  ;; Tail loop of optim-guard-fused-schedule.
+  (def- sched-acc ((i i64) (n i64) (pick (fn (i64) i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= i n) (reverse acc)
+      (let ((v (funcall pick i)))
+        (sched-acc (fx+ i 1) n pick
+                   (if (and (not (null acc)) (fx= (car (car acc)) v))
+                     (cons (cons v (fx+ (cdr (car acc)) 1)) (cdr acc))
+                     (cons (cons v 1) acc))))))
+
+  ;; Replays a run-length schedule of zero-input, zero-output fused plans through repeat-fn (the
+  ;; optim-guard-run-inproc! signature, e.g. ffi-gpu-plan-run-repeat!): one repeat call per run, zero host
+  ;; joins and zero pointer patching. Returns (ok . steps run) or the first error.
+  (def (optim-guard-fused-run! !e)
+    ((repeat-fn (fn (i64 i64 (list i64) i64 bool (list i64) i64 i64) (pair sym any) !e)) (plans (list i64))
+     (sched (list (pair i64 i64))))
+    -> (pair sym any) !e
+    (fused-run-acc repeat-fn plans sched 0))
+
+  ;; Tail loop of optim-guard-fused-run!.
+  (def- (fused-run-acc !e)
+    ((repeat-fn (fn (i64 i64 (list i64) i64 bool (list i64) i64 i64) (pair sym any) !e)) (plans (list i64))
+     (sched (list (pair i64 i64))) (done i64))
+    -> (pair sym any) !e
+    (if (null sched) (cons 'ok done)
+      (let* ((v (car (car sched))) (k (cdr (car sched))))
+        (if (or (fx< v 0) (fx>= v (length plans)))
+          (cons 'err (cat "optim-guard-fused-run!: no plan for variant " (str v)))
+          (let ((r (funcall repeat-fn (at plans v) k nil 0 nil nil 0 0)))
+            (if (eq (car r) 'err) r (fused-run-acc repeat-fn plans (cdr sched) (fx+ done k)))))))))

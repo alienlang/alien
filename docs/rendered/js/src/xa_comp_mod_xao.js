@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 152 fns, 0 structs | 7 effectful]
+// [Alien pure view (js) | 162 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -45,6 +45,11 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_mod(a, b) { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -724,7 +729,21 @@ function xaPkBytesLoop(val, cnt, acc) {
   }
 }
 
-/** Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string. */
+/** Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order. */
+// local
+function xaPvecChunkBytesLoop(pvec, plen, rvec, rlen, pi, ri, acc) {
+  if ((pi >= plen)) {
+    return acc;
+  } else {
+    const hasRel = (al_bool((ri < rlen)) && al_bool((pi === al_vec_ref(rvec, ri))));
+    const v = (al_truthy(hasRel) ? al_vec_ref(rvec, al_wrap((ri + 1n))) : al_vec_ref(pvec, pi));
+    const nri = (al_truthy(hasRel) ? al_wrap((ri + 2n)) : ri);
+    const acc1 = ((v < 0n) ? xaZeroBytesLoop((0n - v), acc) : xaPkBytesLoop(v, (v >> 56n), acc));
+    return xaPvecChunkBytesLoop(pvec, plen, rvec, rlen, al_wrap((pi + 1n)), nri, acc1);
+  }
+}
+
+/** Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string. */
 function xaChunksToBytesLoop(xs, acc) {
   if ((xs === null)) {
     if ((acc === null)) {
@@ -736,6 +755,10 @@ function xaChunksToBytesLoop(xs, acc) {
     const ch = head(xs);
     if (stringp(ch)) {
       return xaChunksToBytesLoop(tail(xs), cons(ch, acc));
+    } else if (vecp(ch)) {
+      const pvec = al_at(ch, 0n);
+      const rvec = al_at(ch, 1n);
+      return xaChunksToBytesLoop(tail(xs), xaPvecChunkBytesLoop(pvec, al_len(pvec), rvec, al_len(rvec), 0n, 0n, acc));
     } else if ((ch < 0n)) {
       return xaChunksToBytesLoop(tail(xs), xaZeroBytesLoop((0n - ch), acc));
     } else {
@@ -2511,7 +2534,7 @@ function xaXaoUnpackExtforms(extforms) {
     const _ok1 = xaXaoChkExtalist(head(extforms));
     const rawItems = head(tail(extforms));
     const _ok2 = xaXaoChkIfitems(rawItems);
-    const items = xaNteItems(rawItems);
+    const items = xaXaoAbiEntryStaleRebuild(xaNteItems(rawItems));
     const _t18 = xaTrefChkItemsT18(items, null, null);
     return cons(head(extforms), items);
   } else {
@@ -2617,7 +2640,8 @@ function xaXaoA64ExtSigsLoop(extlist, localSet, mvRetMap, acc) {
     const raw = tail(ent);
     const ar = (pairp(raw) ? head(raw) : raw);
     const rest = (pairp(raw) ? tail(raw) : 0n);
-    const cmask0 = (pairp(rest) ? tail(rest) : 0n);
+    const crest = (pairp(rest) ? tail(rest) : 0n);
+    const cmask0 = (pairp(crest) ? head(crest) : crest);
     const cmask = (numberp(cmask0) ? cmask0 : 0n);
     const nm = xaXaoExtName(sym_2);
     if ((!(xaSbGet(nm, localSet) === null))) {
@@ -2696,9 +2720,10 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
       ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
-  const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
+  const mod0 = xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP());
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
+  const _ffi = xaFfiValidateMod(mod1a);
   const genRefs = xaXaoGenStdRefs(xaCmodXcmfuns(mod1a));
   const mod1 = xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
@@ -2724,19 +2749,25 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const fnLblMap0 = xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt);
   const dataMap = xaBeA64BuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
+  const verifyIr = xaCliVerifyIrP();
+  const _verify = (
+    al_truthy(verifyIr)
+      ? xaAirM4bRequireVerified(xaAirVerifyModExtOpts(lmod, null, extSigs))
+      : true
+  );
   const lfuncs = xaAirModFuncs(lmod);
   const fnLblMap = xaAirRegLiftedLamsPfxLoop(lfuncs, fnLblMap0, objid, 0n);
   const lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(mod1ty), xaCmodXcmdata(mod1ty));
   const cmod0b = xaBeA64CmodSetData(mod1ty, lamDacc);
   const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
-  const uRes = xaBeA64CompileModLoopOpts(head(fSp), fnLblMap, dataMap, cmod0b, null, null, null);
+  const uRes = xaBeA64CompileModLoopOpts(head(fSp), fnLblMap, dataMap, cmod0b, null, verifyIr, null);
   const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
   const uIrs = nth(0n, uPl);
   const cmod0c1 = xaBeA64CmodResetCode(nth(1n, uPl));
   const tRes = (
     (tail(fSp) === null)
       ? xaAirOk([null, cmod0c1])
-      : xaBeA64CompileModLoopOpts(tail(fSp), fnLblMap, dataMap, cmod0c1, null, null, null)
+      : xaBeA64CompileModLoopOpts(tail(fSp), fnLblMap, dataMap, cmod0c1, null, verifyIr, null)
   );
   const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
   const tIrs = nth(0n, tPl);
@@ -2776,11 +2807,11 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const ca = xaBeA64X86dataToA64Loop(reverse(c5), null);
   const cres = (al_truthy(xao7P) ? xaBeA64EncDataXaoBin(ca) : xaBeA64EncDataXao(ca));
   const expnames = xaExportNamesFor(mod5);
-  if (al_truthy(xao7P)) {
-    return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, true, userTextEnd);
-  } else {
-    return xaXaoFormatA64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
-  }
+  return xaXaoAbiDescEmit(mod5, lmod, xao7P, (
+    al_truthy(xao7P)
+      ? xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, true, userTextEnd)
+      : xaXaoFormatA64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd)
+  ));
 }
 
 /** Compile one AArch64 module into `XAO1` text format. */
@@ -2796,11 +2827,12 @@ function xaCompileXao7A64Core(forms0, objid, extalist, forcehooks, ifitems) {
 }
 
 /** Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`. */
+/** @caps (!io !try) */
 function xaCompileRtXaoA64Fmt(xao7P) {
   const rtPr = xaAirRtFullModAndLblMap("aarch64");
   const rtMod = head(rtPr);
   const rtFnLblMap = tail(rtPr);
-  const cmod0 = xaCmodUpd(xaCmodNew(), _objpfx, "_rt_");
+  const cmod0 = xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP());
   const rtRes = xaBeA64CompileModParOpts(rtMod, rtFnLblMap, cmod0, null, true, null, null);
   const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
   const rtIrs = nth(0n, rtPl);
@@ -2836,11 +2868,13 @@ function xaCompileRtXaoA64Fmt(xao7P) {
 }
 
 /** Compile the AArch64 runtime into `XAO1` text format. */
+/** @caps (!io !try) */
 function xaCompileRtXaoA64() {
   return xaCompileRtXaoA64Fmt(null);
 }
 
 /** Compile the AArch64 runtime into `XAO7` binary format. */
+/** @caps (!io !try) */
 function xaCompileRtXao7A64() {
   return xaCompileRtXaoA64Fmt(true);
 }
@@ -2869,5 +2903,105 @@ function xaCompileXaoA64(forms, objid, extforms) {
 function xaCompileXao7A64(forms, objid, extforms) {
   const u = xaXaoUnpackExtforms(extforms);
   return xaCompileXao7A64Core(forms, objid, head(u), null, tail(u));
+}
+
+/**
+ * `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
+ * Stage-0, where sys-argv is unavailable).
+ */
+/** @caps (!io !try) */
+function xaCliFpContract() {
+  const r = xaTry(
+    (() => {
+      return sysArgv();
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
+    return xaCliFpContractLoop(xaObjCliAfterDd(tail(al_at(r, 1n))), null);
+  } else {
+    return null;
+  }
+}
+
+/** Last `--fp-contract=` value among the delimited driver flags `av`, or `v`. */
+function xaCliFpContractLoop(av, v) {
+  if ((av === null)) {
+    return v;
+  } else if (al_equal(head(av), "--fp-contract=fast")) {
+    return xaCliFpContractLoop(tail(av), "fast");
+  } else if (al_equal(head(av), "--fp-contract=off")) {
+    return xaCliFpContractLoop(tail(av), "off");
+  } else {
+    return xaCliFpContractLoop(tail(av), v);
+  }
+}
+
+/**
+ * Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
+ * and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
+ * build-mode suffix, which keys the XAO cache).
+ */
+function xaXaoFpContractKey(mode) {
+  if (al_equal(mode, "fast")) {
+    return "fp-contract=fast";
+  } else {
+    return "";
+  }
+}
+
+/** Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`. */
+/** @caps (!io !try) */
+function xaXaoCmodFpContractMode(cmod, mode) {
+  const eff = (stringp(mode) ? mode : xaCliFpContract());
+  const k = xaXaoFpContractKey(eff);
+  if (al_equal(k, "")) {
+    return cmod;
+  } else {
+    return xaCmodSetCflags(cmod, xaXaoCflagsPut11(xaCmodCflags(cmod), 0n, k, null));
+  }
+}
+
+/**
+ * XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+ * xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+ */
+/** @caps (!io !try) */
+function xaXaoCmodFpContract(cmod) {
+  return xaXaoCmodFpContractMode(cmod, null);
+}
+
+/** Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped). */
+function xaXaoCflagsPut11(cf, i, k, acc) {
+  if ((i === 11n)) {
+    return reverse(cons(k, acc));
+  } else {
+    return xaXaoCflagsPut11((pairp(cf) ? tail(cf) : null), al_wrap((i + 1n)), k, cons((pairp(cf) ? head(cf) : null), acc));
+  }
+}
+
+/** Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off). */
+function xaCmodFpContractKey(cmod) {
+  const k = xaNthSafe(11n, xaCmodCflags(cmod));
+  if (stringp(k)) {
+    return k;
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Formatted XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) extended with the `(abi-desc ...)` records of the
+ * finalized guard-eliding workers of `lmod`, through B's xa-air-dual-abi-desc; returns `obj` itself while none exist.
+ */
+function xaXaoAbiDescEmit(cmod, lmod, xao7P, obj) {
+  return xaAirDualAbiDesc(cmod, lmod, xao7P, obj);
+}
+
+/**
+ * Interface items an XAO unit compiles against, after C's stale-record check (src/xa_comp_mod_iface.aln) drops every
+ * XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
+ */
+function xaXaoAbiEntryStaleRebuild(items) {
+  return xaXifAbiEntryStaleItems(items);
 }
 

@@ -25,8 +25,8 @@
       (and (vecp r) (eq (at r 0) 'ok))))
 
 
-  ;; A single TLS application direction; each actor owns only its own record keys and sequence.
-  (struct GrpcTlsDir (secret str) (key str) (iv str) (seq-hi i64) (seq-lo i64))
+  ;; A single TLS application direction; each actor owns its non-moving SecretSlots (zero GC key copies) and sequence.
+  (struct GrpcTlsDir (secret str) (key str) (iv str) (seq-hi i64) (seq-lo i64) (cipher i64) (key-slot i64) (sec-slot i64))
 
   ;; Create an I/O deadline once, not once per record or TCP wait.
   (def tls-until ((ms i64)) -> i64 !io
@@ -46,9 +46,17 @@
       (or (fx> (grpctlsdir-seq-hi d) hi)
           (and (fx= (grpctlsdir-seq-hi d) hi) (fx>= (grpctlsdir-seq-lo d) (fxand n 4294967295))))))
 
+  ;; Effective key-length tag of a direction for RFC 8446 5.5 record budgets.
+  (def- tls-dir-klen ((d GrpcTlsDir)) -> i64
+    (if (fx> (grpctlsdir-key-slot d) 0) (tpq/tls-slot-klen-tag (grpctlsdir-cipher d)) (len (grpctlsdir-key d))))
+
+  ;; Wipe a direction's SecretSlots deterministically on actor exit/teardown.
+  (def- tls-dir-wipe! ((d GrpcTlsDir)) -> bool
+    (tpq/tls-slot-wipe-all! (grpctlsdir-key-slot d) (grpctlsdir-sec-slot d) 0 0))
+
   ;; The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
   (def- tls-dir-tx-full ((d GrpcTlsDir)) -> bool
-    (tls-dir-count-ge d (fx- (tls/acr-tls-record-limit (len (grpctlsdir-key d)) nil) 1)))
+    (tls-dir-count-ge d (fx- (tls/acr-tls-record-limit (tls-dir-klen d) nil) 1)))
 
   ;; Advance after exactly one successfully authenticated or transmitted record.
   (def tls-dir-next ((d GrpcTlsDir)) -> GrpcTlsDir
@@ -57,29 +65,33 @@
         (grpctlsdir-with-seq-hi (grpctlsdir-with-seq-lo d 0) (fx+ (grpctlsdir-seq-hi d) 1))
         (grpctlsdir-with-seq-lo d lo))))
 
-  ;; KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
-  ;; direction at sequence zero.
+  ;; KeyUpdate installs the next traffic secret directly SecretSlot -> SecretSlot (wiping old slots) and restarts at seq 0.
   (def tls-dir-rotate ((d GrpcTlsDir)) -> GrpcTlsDir
-    (let ((nx (tpq/tls-next-traffic (grpctlsdir-secret d) (grpctlsdir-key d))))
-      (make-grpctlsdir (at nx 0) (at nx 1) (at nx 2) 0 0)))
+    (if (fx> (grpctlsdir-sec-slot d) 0)
+      (let ((nx (tpq/tls-slot-next-traffic (grpctlsdir-cipher d) (grpctlsdir-sec-slot d) (grpctlsdir-key-slot d))))
+        (make-grpctlsdir "" "" (at nx 2) 0 0 (grpctlsdir-cipher d) (at nx 1) (at nx 0)))
+      (let ((nx (tpq/tls-next-traffic (grpctlsdir-secret d) (grpctlsdir-key d))))
+        (make-grpctlsdir (at nx 0) (at nx 1) (at nx 2) 0 0 (grpctlsdir-cipher d) 0 0))))
 
-  ;; XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
-  (def- tls-nonce-xor ((iv str) (seq str) (i i64) (acc (list str))) -> str
-    (if (fx< i 0) (bytes-concat acc)
-      (tls-nonce-xor iv seq (fx- i 1) (cons (bytes-byte (fxxor (byte iv i) (byte seq i))) acc))))
+  ;; XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
+  (def- tls-nonce-xor ((iv str) (seq str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 12) (strbuf-to-str sb)
+      (tls-nonce-xor iv seq (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte iv i) (byte seq i))))))
 
   ;; Derive the nonce from the current direction's record sequence.
   (def- tls-dir-nonce ((d GrpcTlsDir)) -> str
-    (tls-nonce-xor (grpctlsdir-iv d) (cat (gc/u32-be 0) (gc/u32-be (grpctlsdir-seq-hi d)) (gc/u32-be (grpctlsdir-seq-lo d))) 11 nil))
+    (tls-nonce-xor (grpctlsdir-iv d) (cat (gc/u32-be 0) (gc/u32-be (grpctlsdir-seq-hi d)) (gc/u32-be (grpctlsdir-seq-lo d))) 0 (strbuf-new 12)))
 
-  ;; Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
+  ;; Encrypt one TLSInnerPlaintext using the negotiated cipher's SecretSlot (or legacy key) and outer header as AAD.
   (def tls-record-write ((fd i64) (d GrpcTlsDir) (typ i64) (body str) (until i64)) -> bool !io
-    (if (or (not (tls-dir-live d)) (tls-dir-count-ge d (tls/acr-tls-record-limit (len (grpctlsdir-key d)) nil))) nil
-      (let* ((key (grpctlsdir-key d))
-             (nonce (tls-dir-nonce d))
+    (if (or (not (tls-dir-live d)) (tls-dir-count-ge d (tls/acr-tls-record-limit (tls-dir-klen d) nil))) nil
+      (let* ((nonce (tls-dir-nonce d))
              (header (cat (bytes-byte 23) (gc/u16-be 771) (gc/u16-be (fx+ (len body) 17))))
              (inner (cat body (bytes-byte typ)))
-             (wire (cat header (tpq/tls-record-seal key nonce header inner)))
+             (ct (if (fx> (grpctlsdir-key-slot d) 0)
+                   (tpq/tls-slot-seal (grpctlsdir-cipher d) (grpctlsdir-key-slot d) nonce header inner)
+                   (tpq/tls-record-seal (grpctlsdir-key d) nonce header inner)))
+             (wire (cat header ct))
              (left (tls-left until)))
         (and (not (fx= left 0)) (equal (net/acr-tcp-write-opt fd wire left) (len wire))))))
 
@@ -119,7 +131,7 @@
   ;; Authenticate exactly one encrypted application-epoch record from buffered input raw (read ahead as
   ;; needed), returning its (type . content) and the unconsumed input, or nil.
   (def tls-record-read ((fd i64) (d GrpcTlsDir) (raw str) (until i64)) -> (? (pair (pair i64 str) str)) !io
-    (let ((buf (if (and (tls-dir-live d) (not (tls-dir-count-ge d (tls/acr-tls-record-limit (len (grpctlsdir-key d)) t))))
+    (let ((buf (if (and (tls-dir-live d) (not (tls-dir-count-ge d (tls/acr-tls-record-limit (tls-dir-klen d) t))))
                  (tls-fill fd raw 5 until) nil)))
       (if (or (null buf) (not (fx= (byte buf 0) 23)) (not (fx= (gc/rd-u16 buf 1) 771))) nil
         (let* ((n (gc/rd-u16 buf 3))
@@ -127,9 +139,10 @@
           (if (null all) nil
             (let* ((header (sub all 0 5))
                    (wire (sub all 5 (fx+ 5 n)))
-                   (key (grpctlsdir-key d))
                    (nonce (tls-dir-nonce d))
-                   (inner (tpq/tls-record-open key nonce header wire))
+                   (inner (if (fx> (grpctlsdir-key-slot d) 0)
+                            (tpq/tls-slot-open (grpctlsdir-cipher d) (grpctlsdir-key-slot d) nonce header wire)
+                            (tpq/tls-record-open (grpctlsdir-key d) nonce header wire)))
                    (rec (if (null inner) nil (tls-inner inner (fx- (len inner) 1)))))
               (if (null rec) nil (cons rec (sub all (fx+ 5 n) (len all))))))))))
 
@@ -218,19 +231,26 @@
   (def- tls-write-owed ((fd i64) (d GrpcTlsDir) (until i64)) -> (? GrpcTlsDir) (!io !actors)
     (recv-match
       ((GrpcTlsPeerUpdated)
-       (let ((next (tls-write-update fd d nil until)))
-         (if (null next) nil (tls-write-owed fd next until))))
+       (let* ((next (tls-write-update fd d nil until))
+              (res (if (null next) nil (tls-write-owed fd next until))))
+         (if (and (not (null next)) (null res)) (tls-dir-wipe! next) nil)
+         res))
       ((:after 0) d)))
 
   ;; Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
-  ;; KeyUpdate before a key reaches its record budget.
+  ;; KeyUpdate before a key reaches its record budget; wipe any rotated slots before returning nil on failure.
   (def- tls-write-data ((fd i64) (d GrpcTlsDir) (data str) (off i64) (until i64)) -> (? GrpcTlsDir) (!io !actors)
     (if (fx= off (len data)) d
       (let* ((end (gc/imin (len data) (fx+ off 16384)))
              (owed (tls-write-owed fd d until))
-             (ready (if (or (null owed) (not (tls-dir-tx-full owed))) owed (tls-write-update fd owed nil until))))
-        (if (and (not (null ready)) (tls-record-write fd ready 23 (sub data off end) until))
-          (tls-write-data fd (tls-dir-next ready) data end until) nil))))
+             (ready (if (or (null owed) (not (tls-dir-tx-full owed))) owed
+                      (let ((r (tls-write-update fd owed nil until)))
+                        (if (null r) (progn (tls-dir-wipe! owed) nil) r)))))
+        (if (null ready) nil
+          (if (not (tls-record-write fd ready 23 (sub data off end) until))
+            (progn (tls-dir-wipe! ready) nil)
+            (let ((res (tls-write-data fd (tls-dir-next ready) data end until)))
+              (if (null res) (progn (tls-dir-wipe! ready) nil) res)))))))
 
   ;; Serialize all writes and close_notify. A failed or partial record write closes the socket
   ;; without attempting another encrypted record at that record number.
@@ -239,10 +259,11 @@
       (recv-match
         ((h2/H2TrWrite reply data ms)
          (let* ((next (if (null d) nil (tls-write-data fd d data 0 (tls-until ms))))
+                (_w (if (and (not (null d)) (null next)) (tls-dir-wipe! d) nil))
                 (done (if (or (null d) (not (null next))) closed (net/acr-tcp-close fd))))
            (if (grpc-send reply (h2/H2TrWriteRes me (if (null next) nil (len data))))
              (tls-writer-loop fd next done)
-             (progn (if (null next) nil (net/acr-tcp-close fd)) 'reply-failed))))
+             (progn (if (null next) nil (progn (tls-dir-wipe! next) (net/acr-tcp-close fd))) 'reply-failed))))
         ((GrpcTlsKeyUpdate request)
          (tls-writer-update fd d closed request))
         ((GrpcTlsPeerUpdated)
@@ -252,7 +273,7 @@
          (tls-writer-loop fd d closed))
         ((h2/H2TrClose reply)
          (let ((done (if (null d) closed
-                       (progn (tls-record-write fd d 21 (gc/u16-be 256) (tls-until 500)) (net/acr-tcp-close fd)))))
+                       (progn (tls-record-write fd d 21 (gc/u16-be 256) (tls-until 500)) (tls-dir-wipe! d) (net/acr-tcp-close fd)))))
            (grpc-send reply (h2/H2TrCloseRes me done))
            (if done 'closed (error "TLS socket close unconfirmed"))))
         (_ (tls-writer-loop fd d closed)))))
@@ -261,6 +282,7 @@
   (def- tls-writer-update ((fd i64) (d (? GrpcTlsDir)) (closed bool) (request bool)) -> sym (!io !actors !try)
     (if (null d) (tls-writer-loop fd nil closed)
       (let ((next (tls-write-update fd d request (tls-until 1500))))
+        (if (null next) (tls-dir-wipe! d) nil)
         (tls-writer-loop fd next (if (null next) (net/acr-tcp-close fd) nil)))))
 
   ;; Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
@@ -305,7 +327,9 @@
           (cond
             ((fx= typ 22)
              (let ((up (tls-post-read next body 0 p client writer)))
-               (if (null up) nil (tls-read-data fd (car up) rest client writer until (cdr up) (fx- budget 1)))))
+               (if (null up) nil
+                 (let ((r2 (tls-read-data fd (car up) rest client writer until (cdr up) (fx- budget 1))))
+                   (if (null r2) (progn (tls-dir-wipe! (car up)) nil) r2)))))
             ((not (fx= (grpctlspost-have p) 0)) nil)
             ((and (fx= typ 23) (fx> (len body) 0)) (vec next body rest))
             ((fx= typ 23) (tls-read-data fd next rest client writer until p (fx- budget 1)))
@@ -323,6 +347,7 @@
                     (tls-read-data fd d raw client writer (tls-until ms) (make-grpctlspost nil 0 4) 32))))
            (if (or (null r) (fx= (len (at r 1)) 0))
              (progn
+               (tls-dir-wipe! d)
                (if (null r) (net/acr-tcp-close fd) nil)
                (grpc-send reply (h2/H2TrReadRes me (if (null r) nil "")))
                'input-ended)
@@ -330,8 +355,9 @@
                     (n (len data))
                     (take (if (fx> max-bytes 0) (gc/imin n max-bytes) n)))
                (if (grpc-send reply (h2/H2TrReadRes me (sub data 0 take)))
-                 (tls-reader-loop fd (at r 0) (sub data take n) (at r 2) client writer) 'reply-failed)))))
-        ((h2/H2TrClose reply) (grpc-send reply (h2/H2TrCloseRes me t)) 'closed)
+                 (tls-reader-loop fd (at r 0) (sub data take n) (at r 2) client writer)
+                 (progn (tls-dir-wipe! (at r 0)) 'reply-failed))))))
+        ((h2/H2TrClose reply) (tls-dir-wipe! d) (grpc-send reply (h2/H2TrCloseRes me t)) 'closed)
         ((h2/H2TrWrite reply _ _) (grpc-send reply (h2/H2TrWriteRes me nil)) (tls-reader-loop fd d buf raw client writer))
         (_ (tls-reader-loop fd d buf raw client writer)))))
 
@@ -340,11 +366,13 @@
   (def- tls-start-split ((fd i64) (out GrpcTlsDir) (in GrpcTlsDir) (raw str) (client bool))
       -> (? (pair h2/H2Transport (pid GrpcTlsCtl))) (!io !actors !try)
     (let ((w (xa-try (lambda () (spawn (lambda () (tls-writer-loop fd out nil)) nil)))))
-      (if (not (and (vecp w) (eq (at w 0) 'ok))) (progn (net/acr-tcp-close fd) nil)
+      (if (not (and (vecp w) (eq (at w 0) 'ok)))
+        (progn (tls-dir-wipe! out) (tls-dir-wipe! in) (net/acr-tcp-close fd) nil)
         (let* (((w-ctl (pid GrpcTlsCtl)) (at w 1))
                ((w-cmd (pid h2/H2TransportCmd)) (at w 1))
                (r (xa-try (lambda () (spawn (lambda () (tls-reader-loop fd in "" raw client w-ctl)) nil)))))
-          (if (not (and (vecp r) (eq (at r 0) 'ok))) (progn (net/acr-tcp-close fd) (sup/exit-actor w-cmd 'kill) nil)
+          (if (not (and (vecp r) (eq (at r 0) 'ok)))
+            (progn (tls-dir-wipe! out) (tls-dir-wipe! in) (net/acr-tcp-close fd) (sup/exit-actor w-cmd 'kill) nil)
             (cons (h2/H2ActorTransport (at r 1) w-cmd) w-ctl))))))
 
   ;; Split a handshaken connection into disjoint read/write state, consuming it through the one-shot
@@ -356,11 +384,12 @@
       (if (null owned) nil
         (match owned
           ((tls/TLSConnection fd client ck ci sk si cq sq cs ss _)
-           (let* ((c (make-grpctlsdir cs ck ci (at cq 1) (at cq 2)))
-                  (s (make-grpctlsdir ss sk si (at sq 1) (at sq 2)))
+           (let* ((sl (tls/acr-tls-dir-slots owned))
+                  (c (make-grpctlsdir cs ck ci (at cq 1) (at cq 2) (at sl 0) (at sl 1) (at sl 3)))
+                  (s (make-grpctlsdir ss sk si (at sq 1) (at sq 2) (at sl 0) (at sl 2) (at sl 4)))
                   (raw (tls/acr-tls-read-ahead owned))
                   (out (if client c s))
                   (in (if client s c))
                   (ready (if (tls/acr-tls-update-owed owned) (tls-write-update fd out nil (tls-until 1500)) out)))
-             (if (null ready) (progn (net/acr-tcp-close fd) nil)
+             (if (null ready) (progn (tls-dir-wipe! out) (tls-dir-wipe! in) (net/acr-tcp-close fd) nil)
                (tls-start-split fd ready in raw client)))))))))

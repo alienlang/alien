@@ -1175,12 +1175,38 @@ theorem window_rank_ge_dense_rank (i rk drk : Nat) (h_inv : drk ≤ rk) (h_pos :
   cases samePeer <;> simp <;> omega
 
 /-- Theorem 73: `PlanWith` CTE substitution equivalence — binding `cte` once into catalog `env`
-    is identical to evaluating `body` under `env[name := eval cte env]`. -/
-theorem cte_with_subst_equiv {Env Res : Type} (eval : Env → Res) (bind : Env → Res → Env)
-    (evalBody : Env → Res) (env : Env) :
-    let v := eval env
-    evalBody (bind env v) = evalBody (bind env (eval env)) := by
-  rfl
+    evaluates `body` identically to syntactically inlining `cte` across table/filter/union plans. -/
+inductive CteQuery (Row : Type) where
+  | table (name : String) : CteQuery Row
+  | filter (pred : Row → Bool) (q : CteQuery Row) : CteQuery Row
+  | union (q1 q2 : CteQuery Row) : CteQuery Row
+
+def cteLookupEnv {Row : Type} (env : List (String × List Row)) (name : String) : List Row :=
+  match env with
+  | [] => []
+  | (k, v) :: rest => if k == name then v else cteLookupEnv rest name
+
+def cteEval {Row : Type} (env : List (String × List Row)) : CteQuery Row → List Row
+  | .table nm => cteLookupEnv env nm
+  | .filter p q => (cteEval env q).filter p
+  | .union q1 q2 => cteEval env q1 ++ cteEval env q2
+
+def cteSubst {Row : Type} (target : String) (cte : CteQuery Row) : CteQuery Row → CteQuery Row
+  | .table nm => if target == nm then cte else .table nm
+  | .filter p q => .filter p (cteSubst target cte q)
+  | .union q1 q2 => .union (cteSubst target cte q1) (cteSubst target cte q2)
+
+theorem cte_with_subst_equiv {Row : Type} (env : List (String × List Row))
+    (name : String) (cte body : CteQuery Row) :
+    cteEval ((name, cteEval env cte) :: env) body = cteEval env (cteSubst name cte body) := by
+  induction body with
+  | table nm =>
+    simp only [cteEval, cteLookupEnv, cteSubst]
+    cases h : (name == nm) <;> simp [cteEval]
+  | filter p q ih =>
+    simp only [cteEval, cteSubst, ih]
+  | union q1 q2 ih1 ih2 =>
+    simp only [cteEval, cteSubst, ih1, ih2]
 
 /-- Theorem 74: `HashI64Pair` (`mode == 4`) composite key packing `k0 * dom1 + k1` is strictly injective
     on `[0, dom0) × [0, dom1)`. -/
@@ -1237,11 +1263,15 @@ theorem parquet_rg_minmax_prune_sound (rgMin rgMax lo hi v : Int)
     ¬ (lo ≤ v ∧ v ≤ hi) := by
   omega
 
-/-- Theorem 80: Wave 8B Parquet footer-only `COUNT(*)` equals the exact sum of row-group counts
-    and decomposes across concatenated row-group batches. -/
-theorem parquet_footer_count_exact (rgs1 rgs2 : List Nat) :
-    (rgs1 ++ rgs2).foldl (· + ·) 0 =
-    rgs1.foldl (· + ·) 0 + rgs2.foldl (· + ·) 0 := by
+/-- Theorem 80: Wave 8B Parquet footer-only `COUNT(*)` consistency guard:
+    when `FileMetaData.num_rows == sum(RowGroup.num_rows)` holds, `fileNumRows` equals
+    the exact sum of row-group counts and decomposes across concatenated row-group batches. -/
+def parquetFooterConsistent (fileNumRows : Nat) (rgRows : List Nat) : Bool :=
+  decide (fileNumRows = rgRows.foldl (· + ·) 0)
+
+theorem parquet_footer_count_exact (fileNumRows : Nat) (rgs1 rgs2 : List Nat)
+    (hguard : parquetFooterConsistent fileNumRows (rgs1 ++ rgs2) = true) :
+    fileNumRows = rgs1.foldl (· + ·) 0 + rgs2.foldl (· + ·) 0 := by
   have hgen : ∀ (xs : List Nat) (acc : Nat), xs.foldl (· + ·) acc = acc + xs.foldl (· + ·) 0 := by
     intro xs
     induction xs with
@@ -1250,14 +1280,48 @@ theorem parquet_footer_count_exact (rgs1 rgs2 : List Nat) :
       intro acc
       simp only [List.foldl]
       rw [ih (acc + x), ih (0 + x), Nat.zero_add, Nat.add_assoc]
-  rw [List.foldl_append, hgen rgs2 (rgs1.foldl (· + ·) 0)]
+  simp only [parquetFooterConsistent, decide_eq_true_eq] at hguard
+  rw [hguard, List.foldl_append, hgen rgs2 (rgs1.foldl (· + ·) 0)]
 
-/-- Theorem 81: Wave 8B Parquet byte-range column projection invariance — a predicate depending only
-    on projected columns evaluates identically whether unprojected columns are decoded or omitted. -/
-theorem parquet_col_proj_invariance {Proj Rest : Type} (pred : Proj → Bool)
-    (p : Proj) (r1 r2 : Rest) :
-    (fun (x : Proj × Rest) => pred x.1) (p, r1) = (fun (x : Proj × Rest) => pred x.1) (p, r2) := by
-  rfl
+/-- Theorem 80b: Parquet fast-path `raw <= cap` decompression upper-bound guard prevents
+    allocation beyond `DW-MAX-COL-UNCOMP` and rejects oversized pages. -/
+def parquetDecompCapGuard (raw cap : Nat) : Bool :=
+  decide (raw ≤ cap)
+
+theorem parquet_decomp_cap_guard_safe (raw cap maxColUncomp : Nat)
+    (hcap : cap ≤ maxColUncomp) :
+    (parquetDecompCapGuard raw cap = true → raw ≤ cap ∧ raw ≤ maxColUncomp) ∧
+    (maxColUncomp < raw → parquetDecompCapGuard raw cap = false) := by
+  unfold parquetDecompCapGuard
+  refine ⟨?_, ?_⟩
+  · intro h
+    simp only [decide_eq_true_eq] at h
+    exact ⟨h, Nat.le_trans h hcap⟩
+  · intro hgt
+    simp only [decide_eq_false_iff_not]
+    omega
+
+/-- Theorem 81: Wave 8B Parquet byte-range column projection invariance: projecting a row
+    to `projCols` commutes with filtering for any predicate depending only on `projCols`. -/
+def projectRow (projCols : List Nat) (r : Nat → Int) : Nat → Int :=
+  fun c => if projCols.contains c then r c else 0
+
+theorem parquet_col_proj_invariance (projCols : List Nat) (pred : (Nat → Int) → Bool)
+    (hdep : ∀ r1 r2 : Nat → Int, (∀ c, projCols.contains c = true → r1 c = r2 c) → pred r1 = pred r2)
+    (rows : List (Nat → Int)) :
+    (rows.map (projectRow projCols)).filter pred = (rows.filter pred).map (projectRow projCols) := by
+  have hrow : ∀ r : Nat → Int, pred (projectRow projCols r) = pred r := by
+    intro r
+    apply hdep
+    intro c hc
+    simp only [projectRow, hc, ↓reduceIte]
+  induction rows with
+  | nil => rfl
+  | cons r tl ih =>
+    simp only [List.map_cons, List.filter_cons, hrow r]
+    cases pred r with
+    | true => simp [ih]
+    | false => exact ih
 
 /-- Theorem 82: Wave 8C GPU HLL `check-before-atomic` (`k12`) register presence equivalence —
     conditional marking `if h[s] = 0 then h[s] + 1 else h[s]` preserves non-zero presence identically
@@ -1268,11 +1332,68 @@ theorem gpu_hll_check_before_atomic_equiv (cur : Nat) :
   | zero => simp
   | succ k => simp
 
-/-- Theorem 83: Wave 8C GPU Hillis-Steele double-buffered inclusive prefix sum (`k14`) associative
-    tile split — summing a tile `[a, b]` then adding `c` equals summing `a` plus `[b, c]`. -/
-theorem gpu_hillis_steele_prefix_exact (a b c : Int) :
-    (a + b) + c = a + (b + c) := by
-  omega
+/-- Theorem 83: Wave 8C GPU Hillis-Steele double-buffered inclusive prefix sum (`k14`) multi-pass
+    doubling recurrence exactness: after `k` doubling passes (`stride = 2^0, 2^1, ..., 2^(k-1)`),
+    every index `i < 2^k` equals the exact inclusive prefix sum `rangeSum a 0 (i + 1)`. -/
+def hillisSteelePass (a : Nat → Int) : Nat → Nat → Int
+  | 0, i => a i
+  | k + 1, i =>
+    if i < 2 ^ k then hillisSteelePass a k i
+    else hillisSteelePass a k (i - 2 ^ k) + hillisSteelePass a k i
+
+private theorem hillisSteelePass_inv (a : Nat → Int) (k : Nat) :
+    ∀ i : Nat,
+      hillisSteelePass a k i =
+        rangeSum a (i + 1 - Nat.min (i + 1) (2 ^ k)) (Nat.min (i + 1) (2 ^ k)) := by
+  induction k with
+  | zero =>
+    intro i
+    have hmin : Nat.min (i + 1) (2 ^ 0) = 1 := by simp
+    have hsub : i + 1 - 1 = i := by omega
+    simp [hillisSteelePass, hmin, hsub, rangeSum]
+  | succ k ih =>
+    intro i
+    simp only [hillisSteelePass]
+    by_cases hlt : i < 2 ^ k
+    · simp only [hlt, ↓reduceIte]
+      rw [ih i]
+      have hpow : 2 ^ (k + 1) = 2 ^ k + 2 ^ k := by rw [Nat.pow_succ]; omega
+      have hm1 : Nat.min (i + 1) (2 ^ k) = i + 1 := by simp [Nat.min_def]; omega
+      have hm2 : Nat.min (i + 1) (2 ^ (k + 1)) = i + 1 := by simp [Nat.min_def]; omega
+      rw [hm1, hm2]
+    · simp only [hlt, ↓reduceIte]
+      rw [ih (i - 2 ^ k), ih i]
+      have hpow : 2 ^ (k + 1) = 2 ^ k + 2 ^ k := by rw [Nat.pow_succ]; omega
+      have hm_hi : Nat.min (i + 1) (2 ^ k) = 2 ^ k := by simp [Nat.min_def]; omega
+      rw [hm_hi]
+      let len1 := Nat.min (i - 2 ^ k + 1) (2 ^ k)
+      have hlo : (i - 2 ^ k + 1 - len1) + len1 = i + 1 - 2 ^ k := by
+        have : len1 ≤ i - 2 ^ k + 1 := Nat.min_le_left _ _
+        omega
+      change rangeSum a (i - 2 ^ k + 1 - len1) len1 + rangeSum a (i + 1 - 2 ^ k) (2 ^ k) = _
+      rw [← hlo, ← rangeSum_split]
+      have hlen_eq : len1 + 2 ^ k = Nat.min (i + 1) (2 ^ (k + 1)) := by
+        simp only [len1, Nat.min_def]
+        split <;> split <;> omega
+      have hstart_eq : i - 2 ^ k + 1 - len1 = i + 1 - Nat.min (i + 1) (2 ^ (k + 1)) := by
+        rw [← hlen_eq]
+        have : len1 ≤ i - 2 ^ k + 1 := Nat.min_le_left _ _
+        omega
+      rw [hlen_eq, hstart_eq]
+
+/-- Theorem 83: Exact associative integer-monoid Hillis-Steele doubling recurrence.
+    Formalizes the parallel prefix-sum doubling schedule over `Int` (strictly associative `+`):
+    after `k` doubling passes (`i < 2^k`), `hillisSteelePass a k i` equals the exact sequential
+    prefix sum `rangeSum a 0 (i + 1)`.
+    Semantic boundary: the IEEE-754 `f64` GPU kernel (`dw_gpu_win_prefix_sum_f64`) executes the
+    same index/synchronization schedule, but IEEE-754 floating-point addition is non-associative,
+    so GPU `f64` parallel prefix sums may differ from left-to-right sequential sums by rounding ULPs. -/
+theorem gpu_hillis_steele_prefix_exact (a : Nat → Int) (k i : Nat) (hi : i < 2 ^ k) :
+    hillisSteelePass a k i = rangeSum a 0 (i + 1) := by
+  rw [hillisSteelePass_inv a k i]
+  have hmin : Nat.min (i + 1) (2 ^ k) = i + 1 := by simp [Nat.min_def]; omega
+  have hsub : i + 1 - (i + 1) = 0 := Nat.sub_self _
+  rw [hmin, hsub]
 
 /-- Theorem 84: Wave 8C GPU single-pass threshold Top-K compaction (`k13`) completeness —
     if threshold `T` is bounded above by the `k`-th value `vk`, every element `v ≥ vk` passes `v ≥ T`. -/
@@ -1542,25 +1663,113 @@ theorem sql_render_quote_injective (a b : List Char)
       simp only [List.foldl_cons, List.flatten_cons, List.foldl_append]
       rw [ih, hshift rg init]
 
-  -- 105. GPU K17 bit-pack/unpack exact roundtrip for width `w` values in [0, 2^w) shifted by `base`.
-  theorem gpu_bitunpack_roundtrip (base v shift w : Nat) (hv : v < 2 ^ w) :
-      base + (((v * 2 ^ shift) / 2 ^ shift) % 2 ^ w) = base + v := by
-    have hpos : 0 < 2 ^ shift := Nat.pow_pos (by omega)
-    rw [Nat.mul_div_cancel v hpos, Nat.mod_eq_of_lt hv]
+  -- 105. GPU K17 32-bit word-packed bit-unpack WITH word-straddling (`boff + bw > 32`) exact roundtrip
+  --      for all widths `1 <= bw <= 32` (including word-straddling widths like 3, 5, 7, 12, 17, 32)
+  --      and all offsets `boff < 32` (`boff + bw <= 64`), matching `dw_gpu_bitunpack_i32`.
+  def gpuBitPack32W0 (lo v hi0 boff bw : Nat) : Nat :=
+    if boff + bw ≤ 32 then
+      lo + v * 2 ^ boff + hi0 * 2 ^ (boff + bw)
+    else
+      lo + (v % 2 ^ (32 - boff)) * 2 ^ boff
+
+  def gpuBitPack32W1 (v hi1 boff bw : Nat) : Nat :=
+    if boff + bw ≤ 32 then
+      hi1
+    else
+      (v / 2 ^ (32 - boff)) + hi1 * 2 ^ (bw - (32 - boff))
+
+  def gpuBitUnpack32 (w0 w1 boff bw : Nat) : Nat :=
+    if boff + bw ≤ 32 then
+      (w0 / 2 ^ boff) % 2 ^ bw
+    else
+      let loBits := 32 - boff
+      let hiBits := bw - loBits
+      ((w0 / 2 ^ boff) + (w1 % 2 ^ hiBits) * 2 ^ loBits) % 2 ^ bw
+
+  theorem gpu_bitunpack_roundtrip (base lo v hi0 hi1 boff bw : Nat)
+      (_hbw_lo : 1 ≤ bw) (_hbw_hi : bw ≤ 32) (hboff : boff < 32) (_hspan : boff + bw ≤ 64)
+      (hlo : lo < 2 ^ boff) (hv : v < 2 ^ bw) :
+      base + gpuBitUnpack32 (gpuBitPack32W0 lo v hi0 boff bw) (gpuBitPack32W1 v hi1 boff bw) boff bw = base + v := by
+    unfold gpuBitUnpack32 gpuBitPack32W0 gpuBitPack32W1
+    have hpb : 0 < 2 ^ boff := Nat.pow_pos (by decide : 0 < 2)
+    by_cases hfit : boff + bw ≤ 32
+    · simp only [hfit, ↓reduceIte]
+      have hpow : 2 ^ (boff + bw) = 2 ^ bw * 2 ^ boff := by rw [Nat.pow_add, Nat.mul_comm]
+      rw [hpow, ← Nat.mul_assoc, Nat.add_assoc, ← Nat.add_mul]
+      rw [Nat.add_mul_div_right _ _ hpb, Nat.div_eq_of_lt hlo, Nat.zero_add]
+      rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hv]
+    · simp only [hfit, ↓reduceIte]
+      let loBits := 32 - boff
+      let hiBits := bw - loBits
+      have hsum : loBits + hiBits = bw := by omega
+      have hdiv0 : (lo + (v % 2 ^ loBits) * 2 ^ boff) / 2 ^ boff = v % 2 ^ loBits := by
+        rw [Nat.add_mul_div_right _ _ hpb, Nat.div_eq_of_lt hlo, Nat.zero_add]
+      have hvhi_lt : v / 2 ^ loBits < 2 ^ hiBits := by
+        have hmul : v < 2 ^ loBits * 2 ^ hiBits := by
+          rw [← Nat.pow_add, hsum]; exact hv
+        exact Nat.div_lt_of_lt_mul hmul
+      have hmod1 : (v / 2 ^ loBits + hi1 * 2 ^ hiBits) % 2 ^ hiBits = v / 2 ^ loBits := by
+        rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hvhi_lt]
+      change base + ((lo + (v % 2 ^ loBits) * 2 ^ boff) / 2 ^ boff +
+        (v / 2 ^ loBits + hi1 * 2 ^ hiBits) % 2 ^ hiBits * 2 ^ loBits) % 2 ^ bw = base + v
+      rw [hdiv0, hmod1]
+      have hrec : v % 2 ^ loBits + (v / 2 ^ loBits) * 2 ^ loBits = v := by
+        have hdm := Nat.div_add_mod v (2 ^ loBits)
+        rw [Nat.mul_comm] at hdm
+        omega
+      rw [hrec, Nat.mod_eq_of_lt hv]
 
   -- 106. GPU K18 bounds-checked gather always accesses within [0, src_len).
   theorem gpu_gather_bounds_safe (r srcLen : Int)
       (h : 0 ≤ r ∧ r < srcLen) : r.toNat < srcLen.toNat := by
     omega
 
-  -- 107. GPU K21 SEMI/ANTI compaction count never exceeds input row count n.
-  theorem gpu_semi_anti_count_bounded (flags : List Bool) :
-      (flags.filter (fun b => b)).length ≤ flags.length :=
-    List.length_filter_le _ _
+  -- 107. GPU K21 SEMI/ANTI signed 32-bit `atomic-add` slot guard `(0 <= slot && slot < max_out)`
+  --      prevents any negative-offset or past-end VRAM write even if `out_cnt` wraps negative,
+  --      and exact compaction count never exceeds input row count.
+  def toI32Signed (x : Int) : Int :=
+    let m := x.emod 4294967296
+    if m < 2147483648 then m else m - 4294967296
 
-  -- 108. GPU K19 3-table Star-Join conjunction commutes across build table probe order (ht_a then ht_b == ht_b then ht_a).
-  theorem gpu_star3_join_probe_comm (pA pB : Bool) : (pA && pB) = (pB && pA) :=
-    Bool.and_comm pA pB
+  def gpuSlotGuard (slot maxOut : Int) : Bool :=
+    decide (0 ≤ slot) && decide (slot < maxOut)
+
+  theorem gpu_semi_anti_count_bounded (outCnt maxOut : Int) (flags : List Bool) :
+      let slot := toI32Signed outCnt
+      (gpuSlotGuard slot maxOut = true → 0 ≤ slot ∧ slot < maxOut) ∧
+      (slot < 0 → gpuSlotGuard slot maxOut = false) ∧
+      (flags.filter (fun b => b)).length ≤ flags.length := by
+    dsimp only
+    refine ⟨?_, ?_, List.length_filter_le _ _⟩
+    · intro h
+      simp only [gpuSlotGuard, Bool.and_eq_true, decide_eq_true_eq] at h
+      exact h
+    · intro hneg
+      simp only [gpuSlotGuard, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      left
+      omega
+
+  -- 108. GPU K19 3-table Star-Join multi-table probe commutativity over a fact table:
+  --      probing `htA` then `htB` produces the exact same fact rows as probing `htB` then `htA`
+  --      and equals fused single-pass conjunction filtering.
+  theorem gpu_star3_join_probe_comm {F : Type} (facts : List F)
+      (kA kB : F → Int) (htA htB : Int → Bool) :
+      (facts.filter (fun f => htA (kA f))).filter (fun f => htB (kB f)) =
+        (facts.filter (fun f => htB (kB f))).filter (fun f => htA (kA f)) ∧
+      (facts.filter (fun f => htA (kA f))).filter (fun f => htB (kB f)) =
+        facts.filter (fun f => htA (kA f) && htB (kB f)) := by
+    have hseq : ∀ (p q : F → Bool),
+        (facts.filter p).filter q = facts.filter (fun f => p f && q f) := by
+      intro p q
+      induction facts with
+      | nil => rfl
+      | cons f tl ih =>
+        cases hp : p f <;> cases hq : q f <;> simp [hp, hq, ih]
+    refine ⟨?_, hseq _ _⟩
+    rw [hseq, hseq]
+    congr 1
+    funext f
+    exact Bool.and_comm _ _
 
   -- 109. GPU K20 CASE-ratio numerator never exceeds denominator for non-negative revenues!
   theorem gpu_case_ratio_num_le_den (xs : List (Bool × Int)) (hnn : ∀ p ∈ xs, 0 ≤ p.2) :
@@ -2039,6 +2248,149 @@ theorem sql_render_quote_injective (a b : List Char)
     rw [← last]
     exact csr_offsets_monotone offset rows (i + 1) rows step (by omega) (Nat.le_refl _)
 
+  -- ==========================================================================
+  -- Nimble-Compatible Columnar & Jagged Stream Codec Proofs (ALNNMB1)
+  -- ==========================================================================
+
+  def nimbleRleDecode {α : Type} : List (α × Nat) → List α
+    | [] => []
+    | (v, k) :: rest => List.replicate k v ++ nimbleRleDecode rest
+
+  def nimbleRleTotalLen {α : Type} : List (α × Nat) → Nat
+    | [] => 0
+    | (_, k) :: rest => k + nimbleRleTotalLen rest
+
+  -- RLE total-length conservation: decoding (val, runLen) pairs yields exact sum of run lengths.
+  theorem nimble_rle_length_conservation {α : Type} (runs : List (α × Nat)) :
+      (nimbleRleDecode runs).length = nimbleRleTotalLen runs := by
+    induction runs with
+    | nil => rfl
+    | cons hd tl ih =>
+      rcases hd with ⟨v, k⟩
+      simp [nimbleRleDecode, nimbleRleTotalLen, List.length_append, List.length_replicate, ih]
+
+  def nimbleBitpackPack (lo val hi shift w : Nat) : Nat :=
+    lo + val * 2 ^ shift + hi * 2 ^ (shift + w)
+
+  def nimbleBitpackUnpack (packed shift w : Nat) : Nat :=
+    (packed / 2 ^ shift) % 2 ^ w
+
+  -- Bit-pack width/mask roundtrip: any val < 2^w packed at offset shift with arbitrary lo < 2^shift
+  -- and hi unpacks identically to val.
+  theorem nimble_bitpack_width_mask_roundtrip (lo val hi shift w : Nat)
+      (hlo : lo < 2 ^ shift) (hval : val < 2 ^ w) :
+      nimbleBitpackUnpack (nimbleBitpackPack lo val hi shift w) shift w = val := by
+    unfold nimbleBitpackUnpack nimbleBitpackPack
+    have hs : 0 < 2 ^ shift := Nat.pow_pos (by decide : 0 < 2)
+    have hpow : 2 ^ (shift + w) = 2 ^ w * 2 ^ shift := by
+      rw [Nat.pow_add, Nat.mul_comm]
+    rw [hpow, ← Nat.mul_assoc, Nat.add_assoc, ← Nat.add_mul]
+    rw [Nat.add_mul_div_right _ _ hs]
+    rw [Nat.div_eq_of_lt hlo, Nat.zero_add]
+    rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hval]
+
+  def nimbleZigzagEncode (x : Int) : Nat :=
+    if x ≥ 0 then 2 * x.toNat else 2 * (-x).toNat - 1
+
+  def nimbleZigzagDecode (u : Nat) : Int :=
+    if u % 2 = 0 then (u / 2 : Nat) else -((u / 2 : Nat) : Int) - 1
+
+  -- ZigZag bijection (left inverse): zigzagDecode (zigzagEncode x) = x for all integers x.
+  theorem nimble_zigzag_decode_encode (x : Int) :
+      nimbleZigzagDecode (nimbleZigzagEncode x) = x := by
+    unfold nimbleZigzagDecode nimbleZigzagEncode
+    by_cases hx : x ≥ 0
+    · simp only [hx, ite_true]
+      have heven : (2 * x.toNat) % 2 = 0 := by omega
+      simp only [heven, ite_true]
+      omega
+    · simp only [hx, ite_false]
+      have hpos : (-x).toNat ≥ 1 := by omega
+      have hodd : (2 * (-x).toNat - 1) % 2 ≠ 0 := by omega
+      simp only [hodd, ite_false]
+      omega
+
+  -- ZigZag bijection (right inverse): zigzagEncode (zigzagDecode u) = u for all naturals u.
+  theorem nimble_zigzag_encode_decode (u : Nat) :
+      nimbleZigzagEncode (nimbleZigzagDecode u) = u := by
+    unfold nimbleZigzagEncode nimbleZigzagDecode
+    by_cases he : u % 2 = 0
+    · simp only [he, ite_true]
+      have hge : ((u / 2 : Nat) : Int) ≥ 0 := Int.natCast_nonneg _
+      simp only [hge, ite_true, Int.toNat_natCast]
+      omega
+    · simp only [he, ite_false]
+      have hneg : ¬ (-((u / 2 : Nat) : Int) - 1 ≥ 0) := by omega
+      simp only [hneg, ite_false]
+      omega
+
+  def nimbleDeltaEncAux (prev : Int) : List Int → List Int
+    | [] => []
+    | x :: xs => (x - prev) :: nimbleDeltaEncAux x xs
+
+  def nimbleDeltaDecAux (prev : Int) : List Int → List Int
+    | [] => []
+    | d :: ds => let v := prev + d; v :: nimbleDeltaDecAux v ds
+
+  def nimbleDeltaEncode (xs : List Int) : List Int := nimbleDeltaEncAux 0 xs
+  def nimbleDeltaDecode (ds : List Int) : List Int := nimbleDeltaDecAux 0 ds
+
+  private theorem nimble_delta_aux_roundtrip (prev : Int) (xs : List Int) :
+      nimbleDeltaDecAux prev (nimbleDeltaEncAux prev xs) = xs := by
+    induction xs generalizing prev with
+    | nil => rfl
+    | cons x tl ih =>
+      simp only [nimbleDeltaEncAux, nimbleDeltaDecAux]
+      have hv : prev + (x - prev) = x := by omega
+      rw [hv, ih x]
+
+  -- Delta prefix-sum roundtrip: decoding delta-encoded integer sequences recovers exact input.
+  theorem nimble_delta_roundtrip (xs : List Int) :
+      nimbleDeltaDecode (nimbleDeltaEncode xs) = xs :=
+    nimble_delta_aux_roundtrip 0 xs
+
+  -- ==========================================================================
+  -- AlienDW-Lite HLL p=10 (m = 1024) Register & LinearCounting Bounds Safety
+  -- ==========================================================================
+
+  def liteHllRegIdx (h : Nat) : Nat := h % 1024
+
+  def liteHllRhoAux : Nat → Nat → Nat → Nat
+    | 0, _, r => if r ≥ 52 then 52 else r
+    | fuel + 1, w, r =>
+      if r ≥ 52 then 52
+      else if w % 2 = 1 then r
+      else liteHllRhoAux fuel (w / 2) (r + 1)
+
+  def liteHllRho (w : Nat) : Nat := liteHllRhoAux 52 w 1
+
+  private theorem liteHllRhoAux_bounds (fuel w r : Nat) (hr : 1 ≤ r) :
+      1 ≤ liteHllRhoAux fuel w r ∧ liteHllRhoAux fuel w r ≤ 52 := by
+    induction fuel generalizing w r with
+    | zero =>
+      unfold liteHllRhoAux
+      split <;> omega
+    | succ fuel ih =>
+      unfold liteHllRhoAux
+      by_cases hge : r ≥ 52
+      · simp only [hge, ↓reduceIte]; omega
+      · simp only [hge, ↓reduceIte]
+        by_cases hodd : w % 2 = 1
+        · simp only [hodd, ↓reduceIte]; omega
+        · simp only [hodd, ↓reduceIte]
+          exact ih (w / 2) (r + 1) (by omega)
+
+  -- Lite HLL p=10 register index & rho bounds + LinearCounting division/ratio safety:
+  -- 0 <= regIdx < 1024, 1 <= rho <= 52, and when 0 < zeros <= 1024, 1024 / zeros >= 1.
+  theorem lite_hll_reg_rho_and_lc_safe (h w zeros : Nat)
+      (hz_pos : 0 < zeros) (hz_le : zeros ≤ 1024) :
+      liteHllRegIdx h < 1024 ∧
+      1 ≤ liteHllRho w ∧ liteHllRho w ≤ 52 ∧
+      1 ≤ 1024 / zeros := by
+    have hrho := liteHllRhoAux_bounds 52 w 1 (by omega)
+    refine ⟨Nat.mod_lt h (by decide), hrho.1, hrho.2, ?_⟩
+    exact (Nat.le_div_iff_mul_le hz_pos).mpr (by omega)
+
 end AlienDwProofs
 
 -- Strict axiom audit (allowed axioms: propext, Quot.sound, Classical.choice; no sorryAx).
@@ -2122,6 +2474,7 @@ end AlienDwProofs
 #print axioms AlienDwProofs.pred_in_list_sound
 #print axioms AlienDwProofs.parquet_rg_minmax_prune_sound
 #print axioms AlienDwProofs.parquet_footer_count_exact
+#print axioms AlienDwProofs.parquet_decomp_cap_guard_safe
 #print axioms AlienDwProofs.parquet_col_proj_invariance
 #print axioms AlienDwProofs.gpu_hll_check_before_atomic_equiv
 #print axioms AlienDwProofs.gpu_hillis_steele_prefix_exact
@@ -2185,3 +2538,9 @@ end AlienDwProofs
 #print axioms AlienDwProofs.topn_non_nan_cutoff_pruning_sound
 #print axioms AlienDwProofs.sumCaseInt_fold_shift
 #print axioms AlienDwProofs.sumFilteredInt_fold_shift
+#print axioms AlienDwProofs.nimble_rle_length_conservation
+#print axioms AlienDwProofs.nimble_bitpack_width_mask_roundtrip
+#print axioms AlienDwProofs.nimble_zigzag_decode_encode
+#print axioms AlienDwProofs.nimble_zigzag_encode_decode
+#print axioms AlienDwProofs.nimble_delta_roundtrip
+#print axioms AlienDwProofs.lite_hll_reg_rho_and_lc_safe

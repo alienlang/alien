@@ -213,7 +213,7 @@ export function xaGtypEval(expr: unknown, env: unknown, kstk: unknown, state: un
         case sym("catch-return"):
         case sym("return-val"):
         {
-          return xaGtypEvalDiscardArgs(args, env, kstk, state, dyn);
+          return xaGtypEvalEscape(al_str(hd), args, env, kstk, state, dyn);
         }
         default:
         {
@@ -327,7 +327,7 @@ function xaGtypEvalElseArm(hd: unknown, args: unknown, expr: unknown, env: unkno
     if (pairp(lps)) {
       throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": xa-try expects a 0-argument thunk, got " + (al_str(xaListLen(lps)) + "-arg lambda")))));
     } else {
-      return xaGtypEval(head(args), env, cons([12n, "vec", env], kstk), state, dyn);
+      return xaGtypEval(head(args), env, cons([12n, "vec", env, "xa-try"], kstk), state, dyn);
     }
   } else if ((args === null)) {
     return xaGtypApplyCall(hn, null, null, env, kstk, state, dyn);
@@ -385,7 +385,11 @@ export function xaGtypCont(val: unknown, env: unknown, kstk: unknown, state: unk
   return xaGtypContAt(val, env, kstk, state, ((wlim === null) ? dyn : xaGtypCharge(val, wlim, dyn)));
 }
 
-/** Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. */
+/**
+ * Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
+ * kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
+ * `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
+ */
 export function xaGtypContAt(val: unknown, env: unknown, kstk: unknown, state: unknown, dyn: unknown): unknown {
   if ((kstk === null)) {
     return cons(val, dyn);
@@ -516,7 +520,7 @@ export function xaGtypContAt(val: unknown, env: unknown, kstk: unknown, state: u
       }
       case 12n:
       {
-        return xaGtypCont(al_vec_ref(fr, 1n), al_vec_ref(fr, 2n), rem, state, dyn);
+        return xaGtypCont(al_vec_ref(fr, 1n), al_vec_ref(fr, 2n), rem, state, xaGtypChkAnyArgs(al_vec_ref(fr, 3n), [val], state, dyn));
       }
       case 13n:
       {
@@ -724,6 +728,7 @@ function xaGtypContAt11(val: unknown, fr: unknown, rem: unknown, state: unknown,
     return xaGtypCont(declt, oenv, rem, state, dyn);
   } else {
     const _bc = xaGtrecChkBinderCast(cval, declt, head(dyn), "let binder");
+    const _nt = xaNtGchkRefined(cval, declt, state, dyn);
     const ur0 = xaGtypCompatOne(cval, declt, dyn);
     const ur = (al_truthy(head(ur0)) ? ur0 : xaGtypLitFit(al_vec_ref(fr, 3n), cval, declt, oenv, state, dyn));
     if (al_truthy(head(ur))) {
@@ -759,7 +764,7 @@ export function xaGtypChkRet(expr: unknown, env: unknown, exp: unknown, state: u
   const er = xaGtypEval(expr, env, null, state, dyn);
   const tr = head(er);
   const dyn1 = tail(er);
-  const _nt = ((exp === null) ? true : xaNtGchkRefined(tr, exp, state, dyn1));
+  const _nt = xaNtGchkRefined(tr, exp, state, dyn1);
   if (((exp === null) && (xaGtypEffClaimNegP(tr, head(dyn1)) === null))) {
     return dyn1;
   } else {
@@ -837,7 +842,8 @@ export function xaGtypChkLetBnds(bnds: unknown, isstar: unknown, oenv: unknown, 
 
 /**
  * Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
- * test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+ * test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+ * returns as a refined newtype); a `nil`-typed test never takes the clause.
  */
 export function xaGtypChkTestOnly(tt: unknown, exp: unknown, state: unknown, dyn: unknown): unknown {
   const dt = xaGtypDeref(xaGtypPrimaryType(tt, head(dyn)), head(dyn));
@@ -849,6 +855,7 @@ export function xaGtypChkTestOnly(tt: unknown, exp: unknown, state: unknown, dyn
         ? xaGtypDeref(nth(1n, dt), head(dyn))
         : dt
     );
+    const _nt = (al_equal(vt, "nil") ? true : xaNtGchkRefined(vt, exp, state, dyn));
     const ur = (al_equal(vt, "nil") ? cons(true, dyn) : xaGtypCompatOne(vt, exp, dyn));
     if (al_truthy(head(ur))) {
       return tail(ur);
@@ -1755,7 +1762,7 @@ export function xaGtypBuildMono(ks: unknown, gidx: unknown, tpidx: unknown, efid
     } else if (((rawret === null) && al_truthy(xaGtypAllNilP(rawps)))) {
       return xaGtypBuildMono(tail(ks), gidx, tpidx, efidx, alltp, st0, mapPut(acc, fn, [xaListLen(rawps), rawps, null, null, null, true]));
     } else if (((!(alltp === null)) &&
-      (!(head(xaGtypFreshTmapLoop([rawps, rawret], alltp, null, 0n)) === null)))) {
+      (!(head(xaGtypFreshTmapLoop([rawps, rawret], alltp, null, 0n, st0)) === null)))) {
       return xaGtypBuildMono(tail(ks), gidx, tpidx, efidx, alltp, st0, acc);
     } else {
       const iptypes = xaGtypRawList(rawps, null, st0, null);

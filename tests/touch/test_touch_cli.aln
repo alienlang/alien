@@ -26,7 +26,7 @@
          (args (sh/exec-cmd (list cli "build" app "--target" "ambc" "--target" "aot-c11" "--out" out) ""))
          (expected (cat out "/reference.ambc")))
     (if (not (= (at b 0) 0)) (result "build ambc" b nil)
-      (let* ((r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "examples/touch/emit_bytecode.aln" app expected) ""))
+      (let* ((r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" app expected) ""))
              (f1 (check (and (= (at r 0) 0) (equal (read-file path) (read-file expected))) "AMBC byte-for-byte parity with standalone emitter"))
              (_ (write-file bad "(def invalid ()"))
              (bad-build (build cli bad "ambc" out nil)))
@@ -183,17 +183,276 @@
               (check (and (= rc 0) (= prc 0) (stringp ack) (s/starts-with ack "patched seq=1 "))
                      "offline edit applies on external peer connection without a second save"))))))))
 
+;; Core sources linked into the reference peer and the AMDV push harness.
+(def- core-sources () -> (list str)
+  (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_reload.c"))
+
+;; Build tests/touch/test_touch_dev_push.c, which speaks AMDV v2 on its own and verifies every frame tag.
+(def- build-push-harness ((cc str) (out str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core")
+                       (core-sources) (list "tests/touch/test_touch_dev_push.c" "-o" out)) ""))
+
+;; Release guard, then the hub harness: watch wake, authenticated broadcast and eviction, refusal of
+;; peers without the key, reconnect catch-up from the ring or the newest image, and hub exit paths.
+(def- push-hub-tests ((dir str) (tool str) (harness str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rel (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE"
+                                 "-Iext/touch/core" "-Iext/touch/ios" "-c" "examples/touch/touch_dev_posix.c"
+                                 "-o" (cat dir "/rel.o")) ""))
+         (f1 (check (and (not (= (at rel 0) 0)) (s/contains (at rel 2) "must not be linked into release"))
+                    "touch_dev_posix rejects ALIEN_TOUCH_RELEASE"))
+         (wdir (cat dir "/push-watch"))
+         (_m (sh/mkdir-p wdir))
+         (run (sh/exec-cmd (list timeout "-k" "2" "30" harness "hub" tool wdir) "")))
+    (if (= (at run 0) 0) (print (s/trim (at run 1))) nil)
+    (+ f1 (result "inotify watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards"
+                  run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub"))))))
+
+;; A stand-in push hub for one daemon exit path: never starts, exits before acking the seed image,
+;; exits with an edit pending (the daemon's next write hits a closed pipe), or exits while idle.
+(def- fake-hub ((mode str)) -> str
+  (cat "#!/bin/sh\n"
+       (if (equal mode "never") "exit 3\n"
+         (cat "echo 'LISTEN 1'\n"
+              (if (equal mode "unseeded") "exit 0\n"
+                (cat "read -r cmd seq n\nhead -c \"$n\" >/dev/null\necho 'OK 0 0'\n"
+                     (if (equal mode "edit")
+                       "sed 's/\"Increment\"/\"Fake edit\"/' \"$4\" > \"$4.tmp\" && mv \"$4.tmp\" \"$4\"\n" "")
+                     "echo 'W 5'\nexit 0\n"))))))
+
+;; Human-readable name of a fake-hub exit path.
+(def- exit-label ((mode str)) -> str
+  (cond
+    ((equal mode "never") "never starts")
+    ((equal mode "unseeded") "exits before acking the seed image")
+    ((equal mode "edit") "exits with an edit pending")
+    (t "exits while idle")))
+
+;; Run the daemon against one fake hub; every hub exit must end the daemon with rc 1 and its own message.
+(def- daemon-exit-case ((daemon str) (app str) (dir str) (mode str) (timeout str) (out str) (err str)) -> i64
+    (!io !fs !fs-ro !exec)
+  (let* ((hub (cat dir "/hub-" mode))
+         (copy (cat dir "/app-" mode ".aln"))
+         (_h (write-file hub (fake-hub mode)))
+         (_c (sh/chmod "755" hub))
+         (_a (write-file copy (read-file app)))
+         (r (sh/exec-cmd (list timeout "-k" "2" "20" daemon copy "--port" "0" "--tool" hub
+                               "--key-out" (cat dir "/k-" mode) "--delta") "")))
+    (result (cat "daemon exits 1 when its hub " (exit-label mode) " (" (if (equal err "") out err) ")") r
+            (and (= (at r 0) 1) (s/contains (at r 1) out)
+                 (if (equal err "") (equal (at r 2) "") (s/contains (at r 2) err))))))
+
+;; Daemon hub-exit guards and the daemon + real hub end-to-end catch-up run of the push harness.
+(def- daemon-tests ((app str) (dir str) (tool str) (harness str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((daemon (cat dir "/touch-dev-daemon"))
+         (built (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--file" "examples/touch/touch_dev_daemon.aln"
+                                   "--bin" daemon) "")))
+    (if (not (= (at built 0) 0)) (result "touch_dev_daemon compilation" built nil)
+      (let* ((gdir (cat dir "/daemon-guards"))
+             (_m (sh/mkdir-p gdir))
+             (nokey (sh/exec-cmd (list timeout "-k" "2" "20" daemon app "--port" "0" "--tool" tool) ""))
+             (e2e (cat dir "/push-daemon"))
+             (_d (sh/mkdir-p e2e))
+             (run (sh/exec-cmd (list timeout "-k" "2" "60" harness "daemon" daemon tool app e2e) "")))
+        (+ (result "daemon refuses to start without a push key option" nokey
+                   (and (= (at nokey 0) 2) (s/contains (at nokey 2) "--key-out KEY or --key KEY")))
+           (daemon-exit-case daemon app gdir "never" timeout "" "push-hub failed to start")
+           (daemon-exit-case daemon app gdir "unseeded" timeout "" "push-hub failed to start")
+           (daemon-exit-case daemon app gdir "edit" timeout "kind=amdp ack=eof" "")
+           (daemon-exit-case daemon app gdir "idle" timeout "mode=noop" "push-hub exited")
+           (result "daemon + hub: epoch-0 image, deltas, reconnect replay == fresh snapshot, DIAG, exit" run
+                   (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH daemon"))))))))
+
+;; Pure-JVM harness: AMDV framing and bounds, then, given the hub binary, a live AMDV v2 session against
+;; it: epoch-0 image, tagged delta, resume after reconnect, refusal under a wrong key, forged tag rejection.
+(def- java-frame-harness () -> str
+  (cat "import com.alien.touch.sdk.AlienDevPushClient;\n"
+       "import java.io.*; import java.net.*; import java.nio.charset.StandardCharsets; import java.nio.file.*;\n"
+       "import java.security.SecureRandom; import java.util.Arrays;\n"
+       "public final class AmdvFrameCheck {\n"
+       "  static void need(boolean ok, String what) { if (!ok) throw new AssertionError(what); }\n"
+       "  static String line(InputStream in) throws IOException { StringBuilder b = new StringBuilder(); for (int c; (c = in.read()) >= 0 && c != '\\n';) b.append((char) c); return b.toString(); }\n"
+       "  static String cmd(Process p, String hdr, byte[]... parts) throws IOException { OutputStream o = p.getOutputStream(); o.write(hdr.getBytes(StandardCharsets.US_ASCII)); for (byte[] x : parts) o.write(x); o.flush(); return line(p.getInputStream()); }\n"
+       "  static AlienDevPushClient.Frame next(AlienDevPushClient.Session s, InputStream in, int kind, long seq) throws IOException {\n"
+       "    AlienDevPushClient.Frame f = s.readFrame(in); need(f != null && f.kind == kind && f.seq == seq, \"frame \" + kind + \"/\" + seq); return f; }\n"
+       "  public static void main(String[] args) throws Exception {\n"
+       "    int[] kinds = {1, 2, 3, 4, 5};\n"
+       "    long[] seqs = {1L, 42L, 9999999999L, 7L, 8L};\n"
+       "    byte[][] bodies = {new byte[]{1,2,3,4}, new byte[]{9,8}, \"err:1:2\".getBytes(StandardCharsets.UTF_8), new byte[]{7}, new byte[0]};\n"
+       "    ByteArrayOutputStream bos = new ByteArrayOutputStream();\n"
+       "    for (int i = 0; i < kinds.length; i++) bos.write(AlienDevPushClient.encodeFrame(kinds[i], seqs[i], bodies[i]));\n"
+       "    ByteArrayInputStream bis = new ByteArrayInputStream(bos.toByteArray());\n"
+       "    for (int i = 0; i < kinds.length; i++) {\n"
+       "      AlienDevPushClient.Frame f = AlienDevPushClient.readFrame(bis);\n"
+       "      if (f == null || f.kind != kinds[i] || f.seq != seqs[i] || !Arrays.equals(f.payload, bodies[i])) throw new AssertionError(\"mismatch \" + i);\n"
+       "    }\n"
+       "    if (AlienDevPushClient.readFrame(bis) != null) throw new AssertionError(\"expected EOF\");\n"
+       "    byte[] badMagic = AlienDevPushClient.encodeFrame(1, 1L, new byte[0]); badMagic[0] = 0;\n"
+       "    boolean caught = false; try { AlienDevPushClient.readFrame(new ByteArrayInputStream(badMagic)); } catch (IOException e) { caught = true; }\n"
+       "    if (!caught) throw new AssertionError(\"bad magic accepted\");\n"
+       "    byte[] huge = AlienDevPushClient.encodeFrame(1, 1L, new byte[0]); huge[15] = 0x41;\n"
+       "    caught = false; try { AlienDevPushClient.readFrame(new ByteArrayInputStream(huge)); } catch (IOException e) { caught = true; }\n"
+       "    if (!caught) throw new AssertionError(\"oversized payload accepted\");\n"
+       "    if (args.length == 2) live(args[0], args[1]);\n"
+       "    System.out.println(args.length == 2 ? \"PASS_AMDV_JVM_LIVE\" : \"PASS_AMDV_JVM\");\n"
+       "  }\n"
+       "  static void live(String tool, String dir) throws Exception {\n"
+       "    String keyPath = dir + \"/java.key\"; SecureRandom rng = new SecureRandom();\n"
+       "    Process hub = new ProcessBuilder(tool, \"push-hub\", \"0\", \"--key-out\", keyPath).redirectError(ProcessBuilder.Redirect.INHERIT).start();\n"
+       "    String ready = line(hub.getInputStream()); need(ready.startsWith(\"LISTEN \"), \"hub ready\");\n"
+       "    int port = Integer.parseInt(ready.substring(7).trim()); byte[] key = Files.readAllBytes(Paths.get(keyPath));\n"
+       "    need(cmd(hub, \"S 0 3\\n\", new byte[]{1, 2, 3}).equals(\"OK 0 0\"), \"seed image\");\n"
+       "    Socket a = new Socket(\"127.0.0.1\", port); InputStream ain = new BufferedInputStream(a.getInputStream());\n"
+       "    AlienDevPushClient.Session s = AlienDevPushClient.Session.handshake(ain, a.getOutputStream(), key, null, 0L, rng);\n"
+       "    need(Arrays.equals(next(s, ain, 1, 0L).payload, new byte[]{1, 2, 3}), \"epoch-0 image\"); next(s, ain, 5, 0L);\n"
+       "    need(cmd(hub, \"P 2 1 2 4\\n\", new byte[]{9, 9}, new byte[]{1, 2, 3, 4}).startsWith(\"OK 1 \"), \"delta 1 sent to 1 client\");\n"
+       "    need(Arrays.equals(next(s, ain, 2, 1L).payload, new byte[]{9, 9}), \"tagged delta\"); a.close();\n"
+       "    need(cmd(hub, \"P 2 2 1 5\\n\", new byte[]{8}, new byte[]{1, 2, 3, 4, 5}).startsWith(\"OK 0 \"), \"delta 2 while offline\");\n"
+       "    Socket b = new Socket(\"127.0.0.1\", port); InputStream bin = new BufferedInputStream(b.getInputStream());\n"
+       "    AlienDevPushClient.Session s2 = AlienDevPushClient.Session.handshake(bin, b.getOutputStream(), key, s.sessionId, 1L, rng);\n"
+       "    need(Arrays.equals(next(s2, bin, 2, 2L).payload, new byte[]{8}), \"missed delta replayed\"); next(s2, bin, 5, 2L); b.close();\n"
+       "    Socket c = new Socket(\"127.0.0.1\", port); InputStream cin = new BufferedInputStream(c.getInputStream()); c.setSoTimeout(3000);\n"
+       "    byte[] wrong = new byte[32]; rng.nextBytes(wrong);\n"
+       "    AlienDevPushClient.Session s3 = AlienDevPushClient.Session.handshake(cin, c.getOutputStream(), wrong, null, 0L, rng);\n"
+       "    boolean refused; try { refused = s3.readFrame(cin) == null; } catch (IOException e) { refused = true; }\n"
+       "    need(refused, \"wrong key gets no frame\"); c.close();\n"
+       "    byte[] nh = new byte[32], nc = new byte[32], sid = new byte[8];\n"
+       "    ByteArrayOutputStream hello = new ByteArrayOutputStream(); byte[] hp = new byte[44]; hp[0] = 2; hello.write(AlienDevPushClient.encodeFrame(1, 0L, new byte[0]), 0, 17);\n"
+       "    byte[] h = hello.toByteArray(); h[4] = 6; h[13] = 44; ByteArrayOutputStream fake = new ByteArrayOutputStream(); fake.write(h); fake.write(hp);\n"
+       "    byte[] frame = AlienDevPushClient.encodeFrame(1, 3L, new byte[]{4});\n"
+       "    byte[] tag = AlienDevPushClient.frameTag(AlienDevPushClient.connKey(key, nh, nc), 0L, Arrays.copyOf(frame, 17), new byte[]{4});\n"
+       "    tag[5] ^= 1; fake.write(frame); fake.write(tag);\n"
+       "    SecureRandom zero = new SecureRandom() { private static final long serialVersionUID = 1L; @Override public void nextBytes(byte[] x) { Arrays.fill(x, (byte) 0); } };\n"
+       "    InputStream fin = new ByteArrayInputStream(fake.toByteArray());\n"
+       "    AlienDevPushClient.Session s4 = AlienDevPushClient.Session.handshake(fin, new ByteArrayOutputStream(), key, sid, 0L, zero);\n"
+       "    boolean forged = false; try { s4.readFrame(fin); } catch (IOException e) { forged = true; }\n"
+       "    need(forged, \"forged tag rejected\");\n"
+       "    hub.getOutputStream().write(\"Q\\n\".getBytes(StandardCharsets.US_ASCII)); hub.getOutputStream().flush();\n"
+       "    need(hub.waitFor() == 0, \"hub stops on Q\");\n"
+       "  }\n"
+       "}\n"))
+
+;; AlienDevPushClient's own connect loop on a plain JVM, with the android.os stubs of
+;; tests/touch/wave3_loader_test ahead of android.jar: listeners that stall the handshake lose the client
+;; within its 5 s budget, refused connections back off, and only a verified frame restarts the backoff.
+(def- android-push-loop-check ((javac str) (java str) (jar str) (cls str) (dir str) (tool str) (timeout str))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ldir (cat dir "/java-push-loop"))
+         (_m (sh/mkdir-p ldir))
+         (cp (cat ldir ":" cls ":" jar))
+         (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-d" ldir
+                                "tests/touch/wave3_loader_test/android/os/Handler.java"
+                                "tests/touch/wave3_loader_test/android/os/Looper.java") ""))
+         (c2 (if (= (at c1 0) 0)
+               (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" cp "-d" ldir
+                                  "tests/touch/AlienDevPushClientLoopCheck.java") "")
+               c1))
+         (r (if (= (at c2 0) 0)
+              (sh/exec-cmd (list timeout "-k" "2" "60" java "-cp" cp "AlienDevPushClientLoopCheck" tool ldir) "")
+              c2)))
+    (result "AlienDevPushClient connect loop: stalled handshakes time out, refusals back off, a verified frame resets it"
+            r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_AMDV_JVM_LOOP")))))
+
+;; Compile AlienDevPushClient.java under --release 8 -Xlint:all -Werror, verify AMDV framing and, given the
+;; reference peer, run the live AMDV v2 session and the connect-loop check against its push hub.
+(def- android-push-client-check ((dir str) (tool (? str)) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sdk (sh/getenv-or "ANDROID_HOME" ""))
+         (jdk (sh/getenv-or "JAVA_HOME" ""))
+         (jar (cat sdk "/platforms/android-35/android.jar"))
+         (javac (if (equal jdk "") (sh/which "javac") (cat jdk "/bin/javac")))
+         (java (if (equal jdk "") (sh/which "java") (cat jdk "/bin/java"))))
+    (if (or (null javac) (not (sh/exec-p javac)) (not (sh/file-p jar)))
+      (progn (print "[SKIP] CLI AlienDevPushClient.java: javac or ANDROID_HOME SDK 35 not configured") 0)
+      (let* ((cls (cat dir "/java-push"))
+             (hsrc (cat dir "/AmdvFrameCheck.java"))
+             (_m (sh/mkdir-p cls))
+             (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" jar
+                                    "-sourcepath" "ext/touch/android/src/main/java" "-d" cls
+                                    "ext/touch/android/sdk/java/com/alien/touch/sdk/AlienDevPushClient.java") ""))
+             (f1 (result "AlienDevPushClient.java compiles with --release 8 -Xlint:all -Werror" c1 (= (at c1 0) 0))))
+        (if (or (not (= f1 0)) (null java) (not (sh/exec-p java))) f1
+          (progn
+            (write-file hsrc (java-frame-harness))
+            (let* ((c2 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" (cat cls ":" jar)
+                                          "-d" cls hsrc) ""))
+                   (live (if (null tool) nil (list tool dir)))
+                   (want (if (null tool) "PASS_AMDV_JVM" "PASS_AMDV_JVM_LIVE"))
+                   (r2 (if (= (at c2 0) 0)
+                         (sh/exec-cmd (append (list java "-cp" (cat cls ":" jar) "AmdvFrameCheck") live) "")
+                         c2)))
+              (+ f1 (result (if (null tool) "AlienDevPushClient pure-JVM AMDV frame parser roundtrip"
+                              "AlienDevPushClient AMDV v2 live session against the push hub")
+                            r2 (and (= (at c2 0) 0) (= (at r2 0) 0) (s/contains (at r2 1) want)))
+                 (if (null tool) 0 (android-push-loop-check javac java jar cls dir tool timeout))))))))))
+
+;; The web dev client's keyed AMDV v2 path end to end against the reference peer's push hub.
+(def- web-push-check ((dir str) (tool str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] CLI Web AMDV v2 session: node not found") 0)
+      (let* ((wdir (cat dir "/web-push"))
+             (_m (sh/mkdir-p wdir))
+             (r (sh/exec-cmd (list timeout "-k" "2" "30" node "tests/touch/test_touch_dev_push_web.mjs" tool wdir) "")))
+        (result "Web am_web_dev_client.mjs AMDV v2: keyed handshake, tagged deltas, reconnect replay, rogue listener refused"
+                r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_WEB_AMDV2")))))))
+
+;; Verify am_web_dev_client.mjs non-destructive DIAG_ERR HUD (JSON + binary AMDV) and auto-dismiss.
+(def- web-diag-hud-check () -> i64 (!io !fs-ro !exec)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] CLI Web DIAG_ERR HUD: node not found") 0)
+      (let* ((code (cat "import assert from 'node:assert/strict';\n"
+                        "import { connectDevClient } from './ext/touch/web/am_web_dev_client.mjs';\n"
+                        "const kids = [{ id: 'app-root', attrs: {} }];\n"
+                        "const body = { children: kids, appendChild(n){ kids.push(n); n.parentNode = body; return n; },\n"
+                        "  removeChild(n){ const i = kids.indexOf(n); if (i >= 0) kids.splice(i, 1); } };\n"
+                        "const doc = { body,\n"
+                        "  getElementById: (id) => id === 'aw-dev-cfg' ? { textContent: '{\"path\":\"/__alien_dev/ws\"}' } : null,\n"
+                        "  createElement: (tag) => ({ tag, attrs: {}, style: {}, setAttribute(k,v){ this.attrs[k]=v; }, remove(){ body.removeChild(this); } }),\n"
+                        "  querySelector: (s) => s === '[data-alien-dev-hud=\"1\"]' ? kids.find(k => k.attrs['data-alien-dev-hud']==='1') || null : null };\n"
+                        "const socks = []; class WS { constructor(u,p){ socks.push(this); } close(){} }\n"
+                        "const errs = [], host = { x:{ am_wasm_hot_reload(){} }, state:'READY', busy:false, guard:f=>f(), write:()=>true, drain(){}, pump:r=>r, call:()=>0, transact(){}, onDevError:e=>errs.push(e) };\n"
+                        "const win = { location:{ hostname:'127.0.0.1', search:'?dev=1', protocol:'http:', host:'127.0.0.1:8080' }, document:doc, setTimeout };\n"
+                        "const c = connectDevClient({ host, win, WS }); const s = socks[0];\n"
+                        "s.onmessage({ data: JSON.stringify({ type:'hello', protocol:'alien-dev-v1', sessionId:'s1' }) });\n"
+                        "s.onmessage({ data: JSON.stringify({ type:'diag_err', seq:2, msg:'syntax err' }) });\n"
+                        "assert.equal(kids[0].id, 'app-root'); const h1 = doc.querySelector('[data-alien-dev-hud=\"1\"]'); assert(h1 && h1.textContent.includes('syntax err'));\n"
+                        "const f1 = new Uint8Array(8); new DataView(f1.buffer).setUint32(0, 2, true); s.onmessage({ data: f1.buffer });\n"
+                        "assert.equal(doc.querySelector('[data-alien-dev-hud=\"1\"]'), null); assert.equal(kids[0].id, 'app-root');\n"
+                        "const msg = new TextEncoder().encode('amdv err'); const f2 = new Uint8Array(17 + msg.length); const dv = new DataView(f2.buffer);\n"
+                        "dv.setUint32(0, 0x56444D41, true); f2[4] = 3; dv.setUint32(5, 3, true); dv.setUint32(13, msg.length, true); f2.set(msg, 17);\n"
+                        "s.onmessage({ data: f2.buffer }); const h2 = doc.querySelector('[data-alien-dev-hud=\"1\"]'); assert(h2 && h2.textContent.includes('amdv err'));\n"
+                        "const f3 = new Uint8Array(17 + 4); const dv3 = new DataView(f3.buffer); dv3.setUint32(0, 0x56444D41, true); f3[4] = 1; dv3.setUint32(5, 3, true); dv3.setUint32(13, 4, true);\n"
+                        "s.onmessage({ data: f3.buffer }); assert.equal(doc.querySelector('[data-alien-dev-hud=\"1\"]'), null); assert.equal(errs.length, 2);\n"
+                        "const f4 = new Uint8Array(17 + 4); const dv4 = new DataView(f4.buffer); dv4.setUint32(0, 0x56444D41, true); f4[4] = 1; dv4.setBigUint64(5, (1n << 53n) + 1n, true); dv4.setUint32(13, 4, true);\n"
+                        "const f5 = new Uint8Array(17 + 4); const dv5 = new DataView(f5.buffer); dv5.setUint32(0, 0x56444D41, true); f5[4] = 1; dv5.setBigUint64(5, (1n << 53n) + 2n, true); dv5.setUint32(13, 4, true);\n"
+                        "s.onmessage({ data: f4.buffer }); s.onmessage({ data: f5.buffer });\n"
+                        "assert.equal(c.state.applied.length, 4);\n"
+                        "const f6 = new Uint8Array(8); new DataView(f6.buffer).setUint32(0, 3, true); s.onmessage({ data: f6.buffer });\n"
+                        "assert.equal(c.state.applied.length, 5); c.close();\n"
+                        "console.log('PASS_WEB_HUD');\n"))
+             (r (sh/exec-cmd (list node "--input-type=module" "-e" code) "")))
+        (result "Web am_web_dev_client.mjs DIAG_ERR HUD (JSON + binary AMDV) + auto-dismiss"
+                r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_WEB_HUD")))))))
+
 ;; Build the peer using the same warning settings, independent of the CLI's managed-host launch, then run the
-;; late external peer and the verbose --host-bin host against it.
-(def- external-reload ((cli str) (app str) (dir str) (ambc str) (cc str) (timeout str)) -> i64 (!io !fs !exec)
+;; late external peer, verbose --host-bin host, push-hub and daemon checks against it.
+(def- external-reload ((cli str) (app str) (dir str) (ambc str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((tool (cat dir "/reference-peer"))
-         (r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"
-                    "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                    "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_reload.c"
-                    "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
-                    "examples/touch/touch_dev_posix.c" "-o" tool) "")))
-    (if (= (at r 0) 0) (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout))
-      (result "external reference peer compilation" r nil))))
+         (harness (cat dir "/dev-push"))
+         (r (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios")
+                                 (core-sources)
+                                 (list "ext/touch/core/am_ambp_stream.c"
+                                       "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                                       "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                                       "examples/touch/touch_dev_posix.c" "-o" tool)) ""))
+         (hb (build-push-harness cc harness)))
+    (cond
+      ((not (= (at r 0) 0)) (result "external reference peer compilation" r nil))
+      ((not (= (at hb 0) 0)) (result "AMDV push harness compilation" hb nil))
+      (t (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout)
+            (push-hub-tests dir tool harness cc timeout) (daemon-tests app dir tool harness timeout)
+            (android-push-client-check dir tool timeout) (web-push-check dir tool timeout))))))
 
 ;; Verify simultaneous multi-target fanout (native HMAC peer + Web alien-dev-v1 frame + Android AMBC).
 (def- multitarget-fanout ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
@@ -224,6 +483,79 @@
                       (s/contains w-rev "\"rev\":1"))
                  "multi-target dev fanout delivers byte-identical AMBC to native + Web + Android on 1 save"))))))
 
+;; Verify a11y-lint catches let-bound style/label/bind bypasses and fails cleanly on bad CLI inputs.
+(def- a11y-lint-checks ((cli str) (app str) (out str)) -> i64 (!io !fs !exec)
+  (let* ((bad-src (cat "(struct State (n i64))\n"
+                       "(def init () -> State (make-State 0))\n"
+                       "(def update ((s State) (ev Event)) (cons s nil))\n"
+                       "(def view ((s State))\n"
+                       "  (let ((tiny (make-style 1536 400 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255))\n"
+                       "        (blank \"   \")\n"
+                       "        (tapb (vec (make-bind 2 1))))\n"
+                       "    (v-vstack 1 (default-style)\n"
+                       "      (vec (v-button 2 tiny blank 1)\n"
+                       "           (v-node 7 3 (vec (make-prop 100 \"not-a11y\")) tapb nil tiny nil)))))\n"))
+         (bad-path (cat out "/a11y_bad.aln"))
+         (_ (write-file bad-path bad-src))
+         (ok1 (sh/exec-cmd (list cli "a11y-lint" "--strict" app) ""))
+         (ok2 (sh/exec-cmd (list cli "a11y-lint" app "--strict") ""))
+         (miss (sh/exec-cmd (list cli "a11y-lint" (cat out "/missing_a11y.aln")) ""))
+         (dup (sh/exec-cmd (list cli "a11y-lint" "--strict" "--strict" app) ""))
+         (bad (sh/exec-cmd (list cli "a11y-lint" "--strict" bad-path) ""))
+         (pre (cat "(data Lb (NoLb) (Lb1 (lbl str)))\n(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n"))
+         (big "(make-style 1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)")
+         (shadow-ok-path (cat out "/a11y_shadow_ok.aln"))
+         (_ (write-file shadow-ok-path
+                        (cat pre "(def view ((s State))\n  (let ((lbl \"\") (big " big "))\n"
+                             "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) lbl)\n"
+                             "      (match (if (= (State-n s) 0) (Lb1 \"Go\") (NoLb))\n"
+                             "        ((Lb1 lbl) (v-button 3 big lbl 1)) ((NoLb) (v-text 4 (default-style) \"-\")))))))\n")))
+         (shadow-bad-path (cat out "/a11y_shadow_bad.aln"))
+         (_ (write-file shadow-bad-path
+                        (cat pre "(def view ((s State))\n"
+                             "  (let* ((a \"   \") (b a) (a \"Visible\") (tiny (make-style 1536 400 0 536870911 0 536870911"
+                             " 0 0 0 0 0 0 0 -1 0 0 255)) (st tiny) (tiny " big "))\n"
+                             "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) a) (v-button 3 " big " b 1)"
+                             " (v-button 4 st \"Go\" 2) (v-button 5 tiny \"Ok\" 3)))))\n")))
+         (shadow-comp-path (cat out "/a11y_shadow_comp.aln"))
+         (_ (write-file shadow-comp-path
+                        (cat pre "(def view ((s State))\n"
+                             "  (let* ((lbl \"\") (props (vec (make-prop 103 lbl))) (lbl \"OK\"))\n"
+                             "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) lbl)"
+                             " (v-node 5 3 props (vec (make-bind 2 1)) nil " big " nil)))))\n")))
+         (sok (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-ok-path) ""))
+         (sbad (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-bad-path) ""))
+         (scomp (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-comp-path) ""))
+         (unr-path (cat out "/a11y_unreadable.aln"))
+         (_ (write-file unr-path bad-src))
+         (uid-r (sh/exec-cmd (list "id" "-u") ""))
+         (is-root (and (= (at uid-r 0) 0) (equal (s/trim (at uid-r 1)) "0")))
+         (_ (if is-root nil (sh/exec-cmd (list "chmod" "000" unr-path) "")))
+         (unr (if is-root nil (sh/exec-cmd (list cli "a11y-lint" unr-path) "")))
+         (_ (if is-root nil (sh/exec-cmd (list "chmod" "644" unr-path) ""))))
+    (+ (result "a11y-lint --strict clean counter (leading flag)" ok1 (= (at ok1 0) 0))
+       (result "a11y-lint --strict clean counter (trailing flag)" ok2 (= (at ok2 0) 0))
+       (result "a11y-lint --strict composite lexical capture rejects later shadow" scomp
+               (and (= (at scomp 0) 1) (s/contains (at scomp 1) "a11y label")))
+       (result "a11y-lint missing and unreadable files fail cleanly with exit 1" (if is-root miss unr)
+               (and (= (at miss 0) 1) (s/contains (at miss 2) "not a regular file")
+                    (or is-root
+                        (and (= (at unr 0) 1) (s/contains (at unr 2) "cannot read file")
+                             (not (s/contains (at unr 2) "LispError"))))))
+       (result "a11y-lint duplicate --strict exits 2" dup (= (at dup 0) 2))
+       (result "a11y-lint catches let-bound tiny style, blank label & tappable image" bad
+               (and (= (at bad 0) 1)
+                    (s/contains (at bad 1) "4 finding(s)")
+                    (s/contains (at bad 1) "missing non-empty text or a11y label")
+                    (s/contains (at bad 1) "tappable image VNode kind=7 missing non-empty a11y label")
+                    (s/contains (at bad 1) "tap target height 400 q4")))
+       (result "a11y-lint: a match binder shadowing a blank let label is not flagged" sok (= (at sok 0) 0))
+       (result "a11y-lint resolves let* values at their binding site (blank alias, undersized alias)" sbad
+               (and (= (at sbad 0) 1) (s/contains (at sbad 1) "2 finding(s)")
+                    (s/contains (at sbad 1) "missing non-empty text or a11y label")
+                    (s/contains (at sbad 1) "tap target height 400 q4"))))))
+
 ;; Verify the quick subcommand executes the actual smoke and differential replay.
 (def- smoke ((cli str) (out str)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (list cli "test" "--quick" "--out" out) "")))
@@ -231,26 +563,93 @@
             (and (= (at r 0) 0) (s/contains (at r 1) "checked Alien counter")
                  (s/contains (at r 1) "cases byte-for-byte identical")))))
 
-;; Accept only caller-owned scratch output and bound the live subprocess.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+;; Wave 15D: Verify --target wasm --release --aot-only --a11y-strict and fail-closed a11y rejection.
+(def- release-wasm-a11y-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wout (cat out "/wasm-rel"))
+         (bad-aln (cat out "/bad_a11y.aln"))
+         (bad-out (cat out "/bad-rel"))
+         (r1 (sh/exec-cmd (list cli "build" app "--target" "wasm" "--release" "--aot-only" "--a11y-strict" "--out" wout) ""))
+         (f1 (result "CLI build --target wasm --release --aot-only --a11y-strict" r1
+                     (and (= (at r1 0) 0) (sh/file-p (cat wout "/app.aot.wasm"))
+                          (sh/file-p (cat wout "/app.linemap.tsv")))))
+         (_ (write-file bad-aln
+              (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event)) (cons s nil))\n"
+                   "(def view ((s State))\n"
+                   "  (v-node 5 1 (vec (make-prop 100 \"Tiny\")) (vec (make-bind 2 1)) nil\n"
+                   "    (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255) nil))\n")))
+         (r2 (sh/exec-cmd (list cli "build" bad-aln "--target" "wasm" "--release" "--aot-only" "--a11y-strict" "--out" bad-out) ""))
+         (f2 (result "CLI --a11y-strict rejects <44pt tap target before emitting artifact" r2
+                     (and (not (= (at r2 0) 0)) (not (sh/file-p (cat bad-out "/app.aot.wasm")))))))
+    (+ f1 f2)))
+
+;; Wave 17C: Verify doctor, multi-backend bench, and deterministic gesture replay (+ fail-closed digest mismatch).
+(def- doctor-bench-replay-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((r-doc (sh/exec-cmd (list cli "doctor") ""))
+         (f1 (result "CLI doctor" r-doc
+                     (and (= (at r-doc 0) 0) (s/contains (at r-doc 1) "[PASS] doctor"))))
+         (r-bn (sh/exec-cmd (list cli "bench" app) ""))
+         (f2 (result "CLI bench 4/4 backends" r-bn
+                     (and (= (at r-bn 0) 0) (s/contains (at r-bn 1) "4/4 backends compiled"))))
+         (tape (cat out "/counter.tape.tsv"))
+         (_ (write-file tape "# deterministic counter tap tape\nTAP 1 1 0 0 0\nTAP 1 1 0 0 0\n"))
+         (r-rp1 (sh/exec-cmd (list cli "replay" app tape) ""))
+         (out1 (at r-rp1 1))
+         (f3 (result "CLI replay gesture tape" r-rp1
+                     (and (= (at r-rp1 0) 0) (s/contains out1 "[PASS] replay 2 turn(s)")
+                          (s/contains out1 "sig="))))
+         (sig-pos (s/index-of out1 "sig="))
+         (sig-hex (if (>= sig-pos 0) (sub out1 (+ sig-pos 4) (+ sig-pos 20)) ""))
+         (r-rp2 (sh/exec-cmd (list cli "replay" app tape "--expect-sig" sig-hex) ""))
+         (f4 (result "CLI replay --expect-sig exact match" r-rp2
+                     (and (= (at r-rp2 0) 0) (= (len sig-hex) 16))))
+         (r-rp3 (sh/exec-cmd (list cli "replay" app tape "--expect-sig" "0000000000000000") ""))
+         (f5 (result "CLI replay --expect-sig fail-closed mismatch" r-rp3
+                     (not (= (at r-rp3 0) 0))))
+         (bad-tape (cat out "/malformed.tape.tsv"))
+         (_ (write-file bad-tape "TAP\n"))
+         (r-rp4 (sh/exec-cmd (list cli "replay" app bad-tape) ""))
+         (f6 (result "CLI replay fail-closed on malformed tape row" r-rp4
+                     (not (= (at r-rp4 0) 0))))
+         (long-tape (cat out "/overlong.tape.tsv"))
+         (_ (write-file long-tape (cat "TAP 1 1 0 0 0 " (s/repeat "x" 600) "\n")))
+         (r-rp5 (sh/exec-cmd (list cli "replay" app long-tape) ""))
+         (f7 (result "CLI replay fail-closed on overlong tape row" r-rp5
+                     (not (= (at r-rp5 0) 0))))
+         (r-aot-bad (sh/exec-cmd (list cli "build" app "--target" "ambc" "--out" (cat out "/aot_bad") "--aot-only") ""))
+         (f8 (result "CLI build rejects --aot-only on --target ambc" r-aot-bad
+                     (not (= (at r-aot-bad 0) 0)))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8)))
+
+;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
+(def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
+         (product (cat out "/CLI artifacts"))
+         (_ (sh/mkdir-p product))
+         (built (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--file"
+                                  "examples/touch/touch_cli.aln" "--bin" cli) "")))
+    (if (not (= (at built 0) 0)) (result "script compilation" built nil)
+      (let* ((b (bytecode cli app product)) (c (native-builds cli app product))
+             (wa (release-wasm-a11y-check cli app product))
+             (dbr (doctor-bench-replay-check cli app product)) (k (apk cli app product))
+             (a (a11y-lint-checks cli app out))
+             (j (if (null cc) (android-push-client-check out nil timeout) 0))
+             (w (web-diag-hud-check))
+             (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
+                  (+ (reload-app cli app out timeout) (failed-host cli app timeout)
+                     (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
+                     (multitarget-fanout cli app out timeout)
+                     (smoke cli (cat out "/smoke"))))))
+        (if (= (+ b c wa dbr k a j w d) 0) 0 1)))))
+
+;; Accept an optional caller-owned scratch directory and bound live subprocesses.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (timeout (sh/sys-which "timeout"))
          (cc (sh/sys-which "cc")))
     (cond
-      ((not (= (len args) 1)) (progn (print-err "usage: test_touch_cli.aln SCRATCH_DIR") 2))
+      ((> (len args) 1) (progn (print-err "usage: test_touch_cli.aln [SCRATCH_DIR]") 2))
       ((or (null timeout) (not (sh/exec-p "./build/alien")))
        (progn (print "[SKIP] CLI integration: timeout or build/alien not found") 77))
-      (t
-       (let* ((out (car args)) (cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
-              (product (cat out "/CLI artifacts"))
-              (_ (sh/mkdir-p product))
-              (built (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--file"
-                                       "examples/touch/touch_cli.aln" "--bin" cli) "")))
-         (if (not (= (at built 0) 0)) (result "script compilation" built nil)
-           (let* ((b (bytecode cli app product)) (c (native-builds cli app product)) (k (apk cli app product))
-                  (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
-                       (+ (reload-app cli app out timeout) (failed-host cli app timeout)
-                          (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
-                          (multitarget-fanout cli app out timeout)
-                          (smoke cli (cat out "/smoke"))))))
-             (if (= (+ b c k d) 0) 0 1))))))))
+      ((= (len args) 1) (run-all (car args) timeout cc))
+      (t (sh/with-temp-dir "touch-cli-test" (lambda ((dir str)) (run-all dir timeout cc)))))))

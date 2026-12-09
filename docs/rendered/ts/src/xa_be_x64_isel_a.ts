@@ -457,7 +457,7 @@ export function xaBeX64EntryParamSplit(params: unknown, gidx: unknown, fidx: unk
     const targs = xaAirRaTgtArgs(target);
     const tfp = xaAirRaTgtFp(target);
     if (al_truthy(fpOrSimd)) {
-      if ((fidx < 8n)) {
+      if (al_truthy(xaAirIntFpArgRegP(null, fidx))) {
         return xaBeX64EntryParamSplit(tail(params), gidx, al_wrap((fidx + 1n)), eidx, locMap, vmap, liveM, target, ((loc === null) ? regPairs : cons(cons(loc, nth(fidx, tfp)), regPairs)), extras);
       } else {
         const nextEidx = al_wrap((eidx + (al_truthy(simdP) ? 2n : 1n)));
@@ -560,19 +560,23 @@ export function xaBeX64CloSelfPairs(vids: unknown, locMap: unknown, liveM: unkno
 
 /** Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads. */
 export function xaBeX64EmitEntryParams(airFn: unknown, raRes: unknown, locMap: unknown, vmap: unknown, fr: unknown, target: unknown, cloSelfVids: unknown, st: unknown): unknown {
-  const params = xaAirFnParams(airFn);
-  const liveM = xaBeX64FrLiveM(fr);
-  const sp = xaBeX64EntryParamSplit(params, 0n, 0n, 0n, locMap, vmap, liveM, target, null, null);
-  const cloPairs = xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, null);
-  const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
-  const extras = nth(1n, sp);
-  const hasExtraP = nth(2n, sp);
-  const movs = ((regPairs === null) ? null : xaBeX64ResolveParcopyFr(regPairs, fr));
-  if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
-    throw new Error(("Entry parcopy error: " + nth(1n, movs)));
+  if (al_truthy(xaAirIntFnV2P(airFn))) {
+    return xaBeX64EmitEntryParamsV2(airFn, raRes, locMap, vmap, fr, target, cloSelfVids, st);
   } else {
-    const st1 = xaBeX64EmitParcopyMovs(movs, fr, st);
-    return xaBeX64LoadExtraParams(hasExtraP, extras, fr, st1);
+    const params = xaAirFnParams(airFn);
+    const liveM = xaBeX64FrLiveM(fr);
+    const sp = xaBeX64EntryParamSplit(params, 0n, 0n, 0n, locMap, vmap, liveM, target, null, null);
+    const cloPairs = xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, null);
+    const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
+    const extras = nth(1n, sp);
+    const hasExtraP = nth(2n, sp);
+    const movs = ((regPairs === null) ? null : xaBeX64ResolveParcopyFr(regPairs, fr));
+    if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
+      throw new Error(("Entry parcopy error: " + nth(1n, movs)));
+    } else {
+      const st1 = xaBeX64EmitParcopyMovs(movs, fr, st);
+      return xaBeX64LoadExtraParams(hasExtraP, extras, fr, st1);
+    }
   }
 }
 
@@ -1110,52 +1114,48 @@ export function xaBeX64WrapRegWidth(reg: unknown, wty: unknown, signedP: unknown
 /**
  * Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
  * and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
+ * Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+ * 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+ * (skipped when numerator is a known non-INT64_MIN immediate).
  */
-export function xaBeX64EmitDivrem(opstr: unknown, d0Ty: unknown, dstXloc: unknown, opA: unknown, opB: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+export function xaBeX64EmitDivrem(opstr: unknown, d0Ty: unknown, dstXloc: unknown, opA: unknown, opB: unknown, attrs: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const signedP = (al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem"));
   const remP = (al_equal(opstr, "l.srem") || al_equal(opstr, "l.urem"));
+  const nzP = xaBeX64AttrFlagP(attrs, "nz");
   const wty = al_str(d0Ty);
-  const lzR = xaBeX64NewLbl(".Ldivz_", st);
-  const ldivz = head(lzR);
-  const st1 = (() => {
-    const __th_1 = tail(lzR);
+  const u32P = (
+    (!al_truthy(signedP))
+      ? ((!al_truthy(remP)) ? (al_equal(wty, "i64") ? xaBeX64AttrFlagP(attrs, "u32") : null) : null)
+      : null
+  );
+  const st0 = (() => {
+    const __th_1 = st;
     const __th_2 = xaBeX64LoadOpGpr(opB, 11n, locMap, vmap, fr, null, dataMap, __th_1);
     const __th_3 = xaBeX64LoadOpGpr(opA, 0n, locMap, vmap, fr, null, dataMap, __th_2);
     const __th_4 = xaBeX64WrapRegWidth(11n, wty, signedP, __th_3);
-    const __th_5 = xaBeX64WrapRegWidth(0n, wty, signedP, __th_4);
-    const __th_6 = xaBeX64Emit([28n, 11n, 11n], __th_5);
-    const __th_7 = xaBeX64Emit([5n, "e", ldivz], __th_6);
-    const __th_8 = xaBeX64EmitCold([0n, ldivz], __th_7);
-    return xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_8);
+    return xaBeX64WrapRegWidth(0n, wty, signedP, __th_4);
   })();
+  const st1 = (
+    al_truthy(nzP)
+      ? st0
+      : (() => {
+        const lzR = xaBeX64NewLbl(".Ldivz_", st0);
+        const ldivz = head(lzR);
+        const __th_1 = tail(lzR);
+        const __th_2 = xaBeX64Emit([28n, 11n, 11n], __th_1);
+        const __th_3 = xaBeX64Emit([5n, "e", ldivz], __th_2);
+        const __th_4 = xaBeX64EmitCold([0n, ldivz], __th_3);
+        return xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_4);
+      })()
+  );
   if (al_truthy(signedP)) {
-    const l1 = xaBeX64NewLbl(".Ldivok_", st1);
-    const lok = head(l1);
-    const l2 = xaBeX64NewLbl(".Ldivdn_", tail(l1));
-    const ldn = head(l2);
-    const resR = (al_truthy(remP) ? 2n : 0n);
-    const st2 = (() => {
-      const __th_1 = tail(l2);
-      const __th_2 = xaBeX64Emit([10n, 11n, -1n], __th_1);
-      const __th_3 = xaBeX64Emit([5n, "ne", lok], __th_2);
-      const __th_4 = xaBeX64Emit([4n, 2n, -9223372036854775808n], __th_3);
-      const __th_5 = xaBeX64Emit([22n, 0n, 2n], __th_4);
-      const __th_6 = xaBeX64Emit([5n, "ne", lok], __th_5);
-      const __th_7 = xaBeX64Emit([4n, resR, (al_truthy(remP) ? 0n : -9223372036854775808n)], __th_6);
-      const __th_8 = xaBeX64Emit([7n, ldn], __th_7);
-      const __th_9 = xaBeX64Emit([0n, lok], __th_8);
-      const __th_10 = xaBeX64Emit([52n], __th_9);
-      const __th_11 = xaBeX64Emit([66n, 11n], __th_10);
-      const __th_12 = xaBeX64Emit([0n, ldn], __th_11);
-      return xaBeX64WrapRegWidth(resR, wty, signedP, __th_12);
-    })();
-    return xaBeX64StoreGpr(dstXloc, resR, st2);
+    return xaBeX64EmitDivremSigned(remP, wty, dstXloc, opA, st1);
   } else {
     const resR = (al_truthy(remP) ? 2n : 0n);
     const st2 = (() => {
       const __th_1 = st1;
-      const __th_2 = xaBeX64Emit([27n, 2n, 2n], __th_1);
-      const __th_3 = xaBeX64Emit([65n, 11n], __th_2);
+      const __th_2 = xaBeX64Emit([163n, 2n, 2n], __th_1);
+      const __th_3 = xaBeX64Emit([(al_truthy(u32P) ? 238n : 65n), 11n], __th_2);
       return xaBeX64WrapRegWidth(resR, wty, true, __th_3);
     })();
     return xaBeX64StoreGpr(dstXloc, resR, st2);
@@ -2237,18 +2237,11 @@ export function xaBeX64EmitCspRestoresIn(coldP: unknown, saves: unknown, fr: unk
  */
 export function xaBeX64LowerInstOpC(ins: unknown, ipos: unknown, airFn: unknown, ctx: unknown, st: unknown, opstr: unknown, c0: unknown, c2: unknown, args: unknown, dsts: unknown, dataMap: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, hasD0: unknown, d0: unknown, d0Ty: unknown, d0Xloc: unknown): unknown {
   const saves = xaBeX64CspSaves(ctx, ipos);
-  return xaBeX64EmitCspRestoresIn(null, saves, fr, xaBeX64LowerCallOp(
-    ins,
-    ctx,
-    xaBeX64EmitCspSavesIn(null, saves, fr, st),
-    opstr,
-    args,
-    dsts,
-    dataMap,
-    locMap,
-    vmap,
-    fr,
-    valtbl
+  const st0 = xaBeX64EmitCspSavesIn(null, saves, fr, st);
+  return xaBeX64EmitCspRestoresIn(null, saves, fr, (
+    ((al_equal(opstr, "call") || al_equal(opstr, "call.u")) && (!(xaAirIntAbiAttr(ins) === null)))
+      ? xaBeX64LowerAbiCall(ins, ctx, st0, args, dsts, dataMap, locMap, vmap, fr, valtbl)
+      : xaBeX64LowerCallOp(ins, ctx, st0, opstr, args, dsts, dataMap, locMap, vmap, fr, valtbl)
   ));
 }
 
@@ -2678,7 +2671,7 @@ export function xaBeX64SplitCallArgs(args: unknown, gidx: unknown, fidx: unknown
     const targs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
     const tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"];
     if (al_truthy(fpOrSimd)) {
-      if ((fidx < 8n)) {
+      if (al_truthy(xaAirIntFpArgRegP(null, fidx))) {
         const dstReg = nth(fidx, tfp);
         if (al_eq(tag, sym("var"))) {
           const loc0 = (locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(op))) ?? null);

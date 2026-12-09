@@ -2,9 +2,10 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/db/).
 
-  Proves core database invariants in sections 1-13 and 16-43 (356 sealed public theorems in this
-  file, plus 10 `--verify` contract proofs = 366 total, 0 `sorry`) using only Lean 4
-  core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
+  Proves core database invariants in sections 1-13 and 16-43 (356 sealed public model theorems
+  in this file, plus 68 extracted-code proofs in `AlienDbExtractedProof.lean` across 11 shipped
+  `lib/db/*.aln` modules, plus 10 `--verify` contract proofs = 434 total, 0 `sorry`) using only
+  Lean 4 core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
     2. WAL Crash-Recovery Atomicity (wal_recovery_atomic, wal_torn_tail_preserves_committed,
@@ -45,25 +46,31 @@
    11. PITR WAL-Prefix Monotonicity & Recovery Soundness (`pitr.aln`): prefix monotonicity
        of LSN-bounded replay, zero post-disaster contamination, exact target recovery
        equivalence, contiguous archive segment gap-freedom, and fail-closed CRC rejection.
-   12. Online Shard-Split Dual-Write Linearizability (`acr_elastic.aln`): disjoint total
-       keyspace partitioning, dual-write catchup mirror preservation across arbitrary write
-       sequences, cutover read equivalence, stale-epoch fencing, and strict epoch monotonicity.
-   13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln`):
-       silent rollback, FIFO delivery of committed notifications on subscribed channels,
-       `UNLISTEN` delivery stop, channel isolation, and zero premature visibility before commit.
-   16. Distributed Scatter-Gather Top-k Merge Equivalence (`acr_dist_aql.aln`): merged per-shard
-       top-k equals the global top-k of the union, deterministic (score, pk) tie-break and
-       re-sharding invariance, empty-shard identity, exact `min k N` cardinality.
-   17. Multi-Shard Co-Located & Broadcast Join Equivalence: lossless shard partitioning,
-       co-located per-shard joins equal the global INNER join, broadcast INNER and LEFT joins
-       equal the global joins, and exact LEFT JOIN NULL padding.
-   18. Distributed Cross-Shard SSI Safety (`SsiSt` certifier): local rw-edges lift to the global
-       graph, cross-shard dangerous structures abort the pivot, cross-shard write skew is
-       impossible, disjoint footprints give zero false aborts, and a witness that per-shard
-       checks alone miss a cross-shard dangerous structure.
-   19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-aql-merge`): merge conserves
-       every key across dual-write drain, cutover read equivalence, epoch strict monotonicity
-       with stale-epoch rejection, split-then-merge round trip, and auto-rebalance bounds/cooldown.
+   12. Online Shard-Split Dual-Write Linearizability (surviving multi-process TCP/mTLS `ALNR`
+       shard-split protocol in `acr_dist_alnr*.aln`): disjoint total keyspace partitioning,
+       dual-write catchup mirror preservation across arbitrary write sequences, cutover read
+       equivalence, stale-epoch fencing, and strict epoch monotonicity.
+   13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (surviving multi-process TCP/mTLS `ALNR`
+       reactive change-stream protocol in `acr_dist_stream.aln`): silent rollback, FIFO delivery
+       of committed notifications on subscribed channels, `UNLISTEN` delivery stop, channel
+       isolation, and zero premature visibility before commit.
+   16. Distributed Scatter-Gather Top-k Merge Equivalence (surviving multi-process TCP/mTLS `ALNR`
+       distributed AQL protocol in `acr_dist_aql_{alnr,push}.aln`): merged per-shard top-k equals
+       the global top-k of the union, deterministic (score, pk) tie-break and re-sharding
+       invariance, empty-shard identity, exact `min k N` cardinality.
+   17. Multi-Shard Co-Located & Broadcast Join Equivalence (surviving multi-process TCP/mTLS `ALNR`
+       distributed join protocol in `acr_dist_aql_{alnr,join,push}.aln`): lossless shard
+       partitioning, co-located per-shard joins equal the global INNER join, broadcast INNER and
+       LEFT joins equal the global joins, and exact LEFT JOIN NULL padding.
+   18. Distributed Cross-Shard SSI Safety (`SsiSt` certifier for surviving multi-process TCP/mTLS
+       `ALNR` distributed transactions in `acr_dist_alnr*.aln` & `acr_dist_aql_alnr.aln`): local
+       rw-edges lift to the global graph, cross-shard dangerous structures abort the pivot,
+       cross-shard write skew is impossible, disjoint footprints give zero false aborts, and a
+       witness that per-shard checks alone miss a cross-shard dangerous structure.
+   19. Elastic Shard Merge & Auto-Rebalance Linearizability (surviving multi-process TCP/mTLS
+       `ALNR` merge protocol in `acr_dist_alnr*.aln`): merge conserves every key across dual-write
+       drain, cutover read equivalence, epoch strict monotonicity with stale-epoch rejection,
+       split-then-merge round trip, and auto-rebalance bounds/cooldown.
    20. Composite Index (`cidx.aln`) Order-Preserving Encoding & Range Soundness: tag-prefix
        ordering (`NULL < BOOL < INT < REAL < TEXT < BYTES`), strict monotonicity, 15-hex-digit
        bounds, and injectivity of `cidx.aln`'s sign-split integer encoding (`"20" + biased` for
@@ -109,10 +116,11 @@
        `SortMergeJoin` == nested-loop join equivalence, and equi-depth histogram bucket count
        conservation.
    28. O(1) CoW DB Branching, 3-Way Merge & Reactive Stream Delta Soundness (`branch.aln` &
-       `acr_aql_stream.aln`): O(1) persistent fork isolation, monotonic LSN commits, exact
-       `branch-as-of` maximal-LSN lookup, 3-way `branch-merge` commutativity on disjoint writes,
-       convergent-edit idempotence, zero partial mutation on conflict, reactive `COUNT`/`SUM`
-       incremental delta conservation, and `UNSUBSCRIBE` LSN barrier ordering.
+       surviving multi-process TCP/mTLS `ALNR` change-stream protocol in `acr_dist_stream.aln`):
+       O(1) persistent fork isolation, monotonic LSN commits, exact `branch-as-of` maximal-LSN
+       lookup, 3-way `branch-merge` commutativity on disjoint writes, convergent-edit idempotence,
+       zero partial mutation on conflict, reactive `COUNT`/`SUM` incremental delta conservation,
+       and `UNSUBSCRIBE` LSN barrier ordering.
    29. Fast KV WAL Durability, Fencing & Torn-Tail Recovery (`wal_fast.aln`): 24-byte header
        and 48-byte positional CRC32C frames (`offset = 24 + n * 48`), `WalFastMode` strict
        `sync=true` durable-before-visible invariant, I/O error fencing with zero publication,
@@ -142,6 +150,40 @@
        modules, `acr_net` isolation from embedded modules, 200k-row staging overflow poisoning,
        duplicate-PK atomic abort, rollback bit-identity, and `alndb_stage_row` null/alignment/
        4 GiB bounds and 24-byte span disjointness.
+   34. Pager Write-Buffer, No-WAL Crash Barrier, Mmap Error Fencing & 16 MiB Pool Budget
+       (`pager.aln`, `pager_wb.aln`, `pager_mmap.aln`): read-your-writes, key isolation, flush
+       equivalence, `pager-mmap-get` error fencing, `nowal-group` sync-before-WAL barrier, and
+       bounded write-buffer frame borrowing (`stage-size` / `stage-fit`).
+   35. Portable Wasm WAL Codec & Accounts Fast-Path Fallback (`embed_wasm_wal.aln`,
+       `embed_wasm_accounts.aln`): ADBW v2/v3 frame header/length/checksum validation, torn-tail
+       truncation, ordered fast-path vs unordered fallback snapshot equivalence, and balance
+       conservation.
+   36. Async `direct-items` Fast-Path Guard, Rolling Membership & Snapshot-Chunk Rejoin
+       (`acr_dist_alnr_node.aln`, `acr_dist_alnr.aln`): async direct-read eligibility fencing,
+       rolling membership epoch monotonicity, quorum preservation during add/remove, and
+       chunked snapshot rejoin completeness.
+   37. Distributed AQL Scatter-Gather Pushdown Merge Soundness (`acr_dist_aql_alnr.aln`,
+       `acr_dist_aql_push.aln`): `lo < 0` scan-state clamp, `DaqPart` partial aggregate
+       associativity/commutativity/identity, per-shard pushdown filter/limit equivalence, and
+       `dist-aql-rrf` rank fusion determinism.
+   38. Live Zero-ETL HTAP Delta Table (`dw_htap_delta.aln`): delta-log append/compact
+       equivalence, point-lookup shadowing of base stripes, LSN watermark monotonicity, and
+       exact aggregate parity with materialized snapshots.
+   39. Online Vacuum & EIO Safety (`pager_vacuum.aln`, `pager_wb.aln`, `pager.aln`): vacuum
+       live-key preservation, dead-slot reclamation, error-code fencing on EIO, and zero
+       corruption on aborted swap.
+   40. Wasm Release Stripping & Zero-Alloc Fast Paths (`--wasm-strip`, `embed_wasm_accounts.aln`,
+       `store.aln`): custom-section strip semantic invariance, zero-alloc bulk-load sortedness
+       and duplicate-PK rejection, and store snapshot immutability.
+   41. Distributed AQL Joins, Secondary Index `SIDX` & 2PC Coalescing (`acr_dist_aql_join.aln`,
+       `acr_dist_aql_push.aln`): 2-way PK-ordered merge join equivalence, secondary-index
+       covering/lookup soundness, and coalesced 2PC batch atomicity.
+   42. Live Multi-Shard Reactive Change Streams & Leaderless-Window Rediscovery
+       (`acr_dist_stream.aln`, `acr_dist_alnr_node.aln`): cross-shard LSN cursor monotonicity,
+       duplicate-free redelivery across leader failover, and leaderless-window route rediscovery.
+   43. Multi-Shard HTAP Vector Watermarks & `ADBE` v1 AEAD/GCM-SIV Encryption (`dw_dist_htap.aln`,
+       `backup_enc.aln`): per-shard vector watermark dominance, disjoint shard-range coverage,
+       and `ADBE` v1 chunk-count/nonce/AAD uniqueness & fail-closed decryption.
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
@@ -2169,7 +2211,7 @@ theorem pitr_corrupt_manifest_rejected (manifest : PitrCrcItem) (segs : List Pit
   rw [hfalse]
   rfl
 
-/-! ## 12. Online Shard-Split Dual-Write Linearizability (`acr_elastic.aln`) -/
+/-! ## 12. Online Shard-Split Dual-Write Linearizability (multi-process TCP/mTLS `ALNR`, `acr_dist_alnr*.aln`) -/
 
 abbrev ShardMap := Nat → Option Nat
 
@@ -2345,7 +2387,7 @@ theorem split_stale_epoch_rejected (r : ElasticRouter)
   rw [split_run_rounds_epoch]
   simp [Nat.not_le_of_gt hstale]
 
-/-! ## 13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln`) -/
+/-! ## 13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (multi-process TCP/mTLS `ALNR`, `acr_dist_stream.aln`) -/
 
 structure NotifyMsg where
   channel : Nat
@@ -2527,7 +2569,7 @@ theorem notify_channel_isolation (l : NotifyListener) (ch1 ch2 : Nat) (steps : L
     exact hne.symm
   rw [list_filter_all_false _ _ hnone, List.append_nil]
 
-/-! ## 16. Distributed Scatter-Gather Top-k Merge Equivalence (`acr_dist_aql.aln`) -/
+/-! ## 16. Distributed Scatter-Gather Top-k Merge Equivalence (multi-process TCP/mTLS `ALNR`, `acr_dist_aql_{alnr,push}.aln`) -/
 
 /-- A ranked candidate `(score, pk)`: lower score ranks first (L2/cosine distance, or a negated
     BM25/RRF/inner-product score), ties broken deterministically by ascending primary key. -/
@@ -2671,7 +2713,7 @@ theorem dist_topk_length_and_sound (k : Nat) (shards : List (List TopkItem)) :
   have hm : x ∈ shards.flatten := List.mem_mergeSort.mp (List.mem_of_mem_take hx)
   exact List.mem_flatten.mp hm
 
-/-! ## 17. Multi-Shard Co-Located & Broadcast Join Equivalence (`acr_dist_aql.aln`) -/
+/-! ## 17. Multi-Shard Co-Located & Broadcast Join Equivalence (multi-process TCP/mTLS `ALNR`, `acr_dist_aql_{alnr,join,push}.aln`) -/
 
 /-- A join-side row `(joinKey, payload)`. -/
 abbrev JoinRow := Nat × Nat
@@ -2873,7 +2915,7 @@ theorem left_join_null_padding_exact (L R : List JoinRow) (l r : JoinRow) :
       · simp only [List.mem_map, Prod.mk.injEq, Option.some.injEq] at hm ⊢
         exact hm
 
-/-! ## 18. Distributed Cross-Shard SSI Safety (`SsiSt` certifier, `acr_dist_aql.aln`) -/
+/-! ## 18. Distributed Cross-Shard SSI Safety (`SsiSt` certifier, multi-process TCP/mTLS `ALNR` in `acr_dist_alnr*.aln` & `acr_dist_aql_alnr.aln`) -/
 
 /-- A distributed SERIALIZABLE transaction: global versions plus a per-shard footprint of SIREAD
     predicate locks and written `(tableId, pk)` keys reported to the coordinator. -/
@@ -3021,7 +3063,7 @@ theorem dist_ssi_local_check_insufficient :
       by simp [distSsiWitness], rfl, rfl, rfl, ⟨?_, 0, 1, ?_, ?_⟩, ⟨?_, 0, 2, ?_, ?_⟩⟩ <;>
       simp [distSsiWitness, distGlobalRec, ssiConcurrent, predsMatchKey, predMatches]
 
-/-! ## 19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-aql-merge`, `acr_dist_aql.aln`) -/
+/-! ## 19. Elastic Shard Merge & Auto-Rebalance Linearizability (multi-process TCP/mTLS `ALNR`, `acr_dist_alnr*.aln`) -/
 
 /-- Online merge of two adjacent shards `[lo, mid)` and `[mid, hi)` into one destination shard. -/
 structure MergeRouter where
@@ -6089,7 +6131,7 @@ theorem opt_histogram_bucket_count_conservation (xs : List Int) (depth : Nat)
     (optBuildHistogram xs depth).foldl (fun acc b => acc + b.rows) 0 = xs.length := by
   simpa using optHistogram_foldl_aux depth hd 0 xs
 
-/-! ## 28. O(1) CoW DB Branching, 3-Way Merge & Reactive Stream Delta Soundness (`branch.aln` & `acr_aql_stream.aln`) -/
+/-! ## 28. O(1) CoW DB Branching, 3-Way Merge & Reactive Stream Delta Soundness (`branch.aln` & multi-process TCP/mTLS `ALNR` in `acr_dist_stream.aln`) -/
 
 /-- Revision entry matching `Revision` in `lib/db/branch.aln`. -/
 structure BranchRev where
@@ -6310,8 +6352,8 @@ theorem branch_merge_conflict_zero_partial_mutation (base ours theirs : Table)
     exact ⟨k, hk, by simp [hnone]⟩
   simp [dbBranchMerge, hany]
 
-/-- Reactive stream helpers matching `member-row`, `contribution`, and `delta` in
-    `lib/db/acr_aql_stream.aln`. -/
+/-- Reactive stream helpers modeling incremental delta maintenance for the surviving
+    multi-process TCP/mTLS `ALNR` change-stream protocol (`lib/db/acr_dist_stream.aln`). -/
 def streamTblSet (tbl : Table) (k : Nat) (v : Option Row) : Table :=
   fun j => if j == k then v else tbl j
 
@@ -6441,8 +6483,9 @@ theorem stream_sum_delta_conservation (p : Row → Bool) (val : Row → Int) (ks
       simp only [streamTblSet, beq_iff_eq, hne, ↓reduceIte]
       omega
 
-/-- Mirrors `State` (`subs` active session list + current `lsn`) and serialized `owner-loop`
-    mailbox messages in `lib/db/acr_aql_stream.aln`. -/
+/-- Mirrors subscriber session state (`subs` active session list + current `lsn`) and
+    serialized subscription barrier messages for the surviving multi-process TCP/mTLS `ALNR`
+    change-stream protocol (`lib/db/acr_dist_stream.aln`). -/
 structure StreamSrvSt where
   lsn : Nat
   subs : List Nat
@@ -10014,7 +10057,7 @@ theorem w14_mins_replay_bounds_guard_rejects_malformed (cnt sz : Nat) (allFixnum
 
 /-!
 ================================================================================
-Section 40: Wasm Release Stripping (`lib/db/wasm_release.aln`) & Zero-Alloc
+Section 40: Wasm Release Stripping (native `--wasm-strip`, formerly `lib/db/wasm_release.aln`) & Zero-Alloc
 Fast Paths (`lib/db/embed_wasm_accounts.aln`, `lib/db/store.aln`)
 ================================================================================
 -/
@@ -10032,12 +10075,12 @@ structure W14WasmMod where
   ver   : Nat
   secs  : List W14WasmSec
 
-/-- Exact debug-section predicate of `wasm_release.aln:debug-section?`. -/
+/-- Debug-section predicate of the release strip (the compiler emits only `name`, which `--wasm-strip` omits). -/
 def w14IsDebugSec (s : W14WasmSec) : Bool :=
   (s.secId == 0) &&
   (s.customName == "name" || s.customName == "producers" || s.customName == "sourceMappingURL")
 
-/-- Exact model of `wasm_release.aln:strip-debug-sections`. -/
+/-- Release strip model: drop debug sections, keep every other section verbatim and in order. -/
 def w14StripDebug (m : W14WasmMod) : Option W14WasmMod :=
   if m.magic == 1836278016 && m.ver == 1 then
     some { magic := m.magic, ver := m.ver, secs := m.secs.filter (fun s => !w14IsDebugSec s) }
@@ -10499,10 +10542,10 @@ private theorem w14_strict_sorted_getElem (xs : List Int) (hs : w14StrictSorted 
 theorem w14_fill_colseg_pks_length_exact (t : W14OrdTree) (hv : w14OrdSizeValid t)
     (start : Nat) (arr : Nat → Int) :
     (w14InOrder t).length = w14OrdSize t ∧
-    ∀ (i : Nat) (hi : i < w14OrdSize t),
-      w14FillColsegAt t start arr (start + i) =
-        (w14InOrder t)[i]'(by rw [w14_in_order_len_eq_size t hv]; exact hi) :=
-  ⟨w14_in_order_len_eq_size t hv, fun i hi => w14_fill_colseg_at_eq_in_order t hv start i arr hi⟩
+    ∀ (i : Nat) (hi : i < (w14InOrder t).length),
+      w14FillColsegAt t start arr (start + i) = (w14InOrder t)[i]'hi :=
+  ⟨w14_in_order_len_eq_size t hv, fun i hi =>
+    w14_fill_colseg_at_eq_in_order t hv start i arr (by rwa [← w14_in_order_len_eq_size t hv])⟩
 
 /-- 40.10 `fill-colseg-pks` indexed scatter on any size-valid BST produces a strictly ascending
     output array slice `[start, start + ordSize t)`. -/

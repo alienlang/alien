@@ -100,6 +100,7 @@ func xanStT21aGood() any {
 		alCat(port, " (newtype PrivPort (Port q (<= q 1023)))", " (def ok-pp ((p PrivPort)) -> i64 (ensures (and (>= result 1) (<= result 1023))) (port-val (privport-val p)))", " (def ok-pp-mk () -> PrivPort (make-privport (make-port 80)))"),
 		alCat("(module acct (export UserId make-userid userid-val) (newtype UserId i64))", " (import acct)", " (def ok-mod ((x i64)) -> i64 (ensures (= result x)) (userid-val (make-userid x)))"),
 		alCat("(newtype Buf (!vec i64))", " (def peek ((b &Buf)) -> i64 (ensures (>= result 0)) (len (buf-val b)))"),
+		alCat("(newtype Names (vec str)) (newtype Ids i64-vec)", " (def nn ((n &Names)) -> i64 (ensures (>= result 0)) (vec-len (names-val n)))", " (def il ((m &Ids)) -> i64 (ensures (>= result 0)) (i64-vec-len (ids-val m)))", " (def both ((n &Names) (m &Ids)) -> i64 (ensures (>= result 0)) (+ (nn n) (il m)))"),
 		alCat("(struct OldBox ((val i64)))", " (def ok-old ((x i64)) -> i64 (ensures (= result x)) (OldBox-val (make-OldBox x)))"),
 		alCat("(struct Pt (x i64)) (newtype Wrap Pt)", " (def ok-w ((w Wrap)) -> bool (ensures (eq result t)) (wrap-p w))", " (def ok-opt ((x (? Wrap))) -> bool (ensures (if (null x) (not result) (eq result t))) (if (null x) (wrap-p x) (wrap-p x)))", " (def ok-str ((s str)) -> bool (ensures (not result)) (wrap-p s))"),
 		alCat("(data Color Red Blue) (newtype CWrap Color)", " (def ok-c ((c CWrap)) -> bool (ensures (eq result t)) (cwrap-p c))", " (def ok-cs ((s str)) -> bool (ensures (not result)) (cwrap-p s))"),

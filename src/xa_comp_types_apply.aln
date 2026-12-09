@@ -8,7 +8,9 @@
     (xa-gtyp-chk-apply-unk-callee hn arg_vals args_orig env state dyn)))
 
 ;; Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
-;; enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it.
+;; enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
+;; unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
+;; two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
 (def- xa-gtyp-apply-map-fold (hn args_orig arg_vals env state dyn)
   (let* ((gid (cdr dyn))
          (uk (list "uv" gid))
@@ -58,8 +60,8 @@
     (cond
       ((equal tinit "__err__") (cons tret dyn4))
       ((equal tret "__err__") (cons tinit dyn4))
-      ((null tinit) (cons (if (xa-gtyp-claim-bot-p (list tret) (car dyn4)) nil tret) dyn4))
-      ((null tret) (cons (if (xa-gtyp-claim-bot-p (list tinit) (car dyn4)) nil tinit) dyn4))
+      ((null tinit) (cons (xa-gtyp-fold-unk-join tret (car dyn4)) dyn4))
+      ((null tret) (cons (xa-gtyp-fold-unk-join tinit (car dyn4)) dyn4))
       (t
        (let ((ur (xa-gtyp-unify-one tinit tret dyn4)))
          (if (car ur)
@@ -69,9 +71,11 @@
                (let ((dyn5 (cdr ur2))) (cons (xa-gtyp-bot-keep tret tinit (car dyn5)) dyn5))
                (cons (list "u" tinit tret) dyn4)))))))))
 
-;; Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
-;; `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
-;; `xa-gtyp-eval-apply-like`.
+;; Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
+;; `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and `spawn` route through `xa-gtyp-eval-apply-like` in
+;; every mode, so a spawned function's claiming parameters (a refined newtype, an effect contract) are checked as a
+;; direct call checks them; `xa-try` erases its thunk's result into the `any` slot of its `#(ok val)` vector, so the
+;; thunk is checked as an `any` argument (`xa-gtyp-chk-any-args`).
 (def xa-gtyp-eval-ho-bi-core (hn argc args_orig arg_vals env state dyn)
   (cond
     ((and (equal hn "map-fold") (equal argc 3))
@@ -83,8 +87,10 @@
      (cons (list "g" "vec" (list (car (xa-gtyp-apply-vec-elem args_orig arg_vals env state (car dyn))))) dyn))
     ((and (equal hn "apply") (pairp arg_vals))
      (xa-gtyp-eval-apply-like "apply" args_orig arg_vals env state dyn))
-    ((and (equal hn "spawn") (equal argc 2) (vec-ref state 10) (pairp arg_vals))
+    ((and (equal hn "spawn") (equal argc 2) (pairp arg_vals))
      (xa-gtyp-eval-apply-like "spawn" args_orig arg_vals env state dyn))
+    ((and (equal hn "xa-try") (equal argc 1))
+     (cons (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)) (xa-gtyp-chk-any-args hn arg_vals state dyn)))
     ((and (or (equal hn "pmap-vec") (equal hn "pmap")) (equal argc 2))
      (let* ((ctor (if (equal hn "pmap-vec") "vec" "list"))
             (gid (cdr dyn))
@@ -164,12 +170,13 @@
                     (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list cexp2) state dyn4a)))
                 dyn3)))
        ;; An empty collection makes `pfold` return the initial value unchanged and every fold step returns the
-       ;; combiner's result, so an unknown side never lets the other side's definite effect claim stand.
+       ;; combiner's result, so an unknown side never lets the other side's definite effect claim stand, nor drops
+       ;; the negative effect obligation it owes (`xa-gtyp-fold-unk-join`).
        (cond
          ((equal tinit "__err__") (cons tret dyn4))
          ((equal tret "__err__") (cons tinit dyn4))
-         ((null tinit) (cons (if (xa-gtyp-claim-bot-p (list tret) (car dyn4)) nil tret) dyn4))
-         ((null tret) (cons (if (xa-gtyp-claim-bot-p (list tinit) (car dyn4)) nil tinit) dyn4))
+         ((null tinit) (cons (xa-gtyp-fold-unk-join tret (car dyn4)) dyn4))
+         ((null tret) (cons (xa-gtyp-fold-unk-join tinit (car dyn4)) dyn4))
          (t
           (let ((ur (xa-gtyp-unify-one tinit tret dyn4)))
             (if (car ur)
@@ -182,11 +189,14 @@
                   (cons (list "u" tinit tret) dyn4)))))))))
     (t nil)))
 
-;; Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
-;; higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+;; Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3), or outside
+;; `--strict-types` (which keeps the elements opaque) a refined type parameter whose instance owes one, as the
+;; collection of a higher-order builtin, whose callback would receive its elements as `any`
+;; (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
 (def xa-gtyp-ho-het-chk (hn tc state dyn)
   (let ((d (xa-gtyp-deref tc (car dyn))))
-    (if (and (pairp d) (equal (car d) "h") (null (xa-gtyp-het-elems d)))
+    (if (or (and (pairp d) (equal (car d) "h") (null (xa-gtyp-het-elems d)))
+            (and (pairp d) (equal (car d) "tp") (null (vec-ref state 10))))
       (cdr (xa-gtyp-vecref-neg-chk hn d nil state (cons nil dyn)))
       dyn)))
 
@@ -350,10 +360,13 @@
 (def xa-gtyp-tmap-names (tmap)
   (if (null tmap) nil (map-keys tmap)))
 
-;; The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
-;; own explicit `(def (name tp ...) ...)` parameters.
-(def xa-gtyp-fn-tparam-set (fn st0)
-  (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) (xa-sb-get-val " ?all_tparams" st0)))
+;; Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+;; explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+;; shadows (or that it uses as a length or row variable).
+(def xa-gtyp-fn-tparam-tmap (fn rawps rawret st0)
+  (let* ((sig (list rawps rawret))
+         (fr (xa-gtyp-fresh-tmap-loop sig (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil) nil 0 nil)))
+    (car (xa-gtyp-fresh-tmap-loop sig (xa-sb-get-val " ?all_tparams" st0) (car fr) (cdr fr) st0))))
 
 ;; Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
 ;; probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
@@ -454,8 +467,7 @@
                (t nil))))
       (if (or (null ghit) (null raw) (null (nth 3 (get funs fn))))
         (xa-gtyp-flag-cands-idx (cdr names) funs st0 gidx grtbl decl acc)
-        (let* ((alltp (xa-gtyp-fn-tparam-set fn st0))
-               (qs (xa-gtyp-tmap-names (car (xa-gtyp-fresh-tmap-loop (list raw) alltp nil 0))))
+        (let* ((qs (xa-gtyp-tmap-names (xa-gtyp-fn-tparam-tmap fn (if decl nil raw) (if decl raw nil) st0)))
                (c (if (null qs)
                     nil
                     (let* ((tm (xa-gtyp-marker-tmap qs nil))
@@ -561,7 +573,7 @@
                (alltp (vec-ref spec 6))
                (st0 (vec-ref spec 11))
                (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
-               (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+               (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
                (tmap1 (car fr))
                (dyn1 (cons (car dyn) (cdr fr)))
                (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
@@ -598,7 +610,7 @@
            (dm (xa-gtyp-deref (car ms) (car dyn)))
            (av (list dm))
            (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
-           (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+           (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
            (tmap1 (car fr))
            (dyn1 (cons (car dyn) (cdr fr)))
            (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
@@ -859,7 +871,7 @@
              (fneff (xa-sb-get-val (cat " ?gfneff:" hn) st0))
              (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
              (alltp (xa-sb-get-val " ?all_tparams" st0))
-             (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+             (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
              (tmap1 (car fr))
              (dyn1 (cons (car dyn) (cdr fr)))
              (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
@@ -1178,6 +1190,15 @@
     (xa-gtyp-cont nil env kstk state dyn)
     (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn)))
 
+;; Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
+;; `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
+;; unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
+;; trusting a pure callback never leaves through it.
+(def xa-gtyp-eval-escape (hn args env kstk state dyn)
+  (if (null args)
+    (xa-gtyp-cont nil env kstk state dyn)
+    (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t (vec 12 nil env hn)) kstk) state dyn)))
+
 ;; `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
 ;; emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 (def xa-gtyp-mfld-spec (args)
@@ -1194,8 +1215,10 @@
 ;; carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
 ;; value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
 ;; own erased typing (an unknown effect charges `!dyn`); under `--strict-types`, rigid type parameters evaluate `rhs`
-;; directly (preserving opaque `<a#e>`) and non-ADT or shadowed-accessor scrutinees carrying typed `(pid M)` or rigid
-;; parameters bind a fresh opaque rigid type instead of `any`.
+;; directly (preserving opaque `<a#e>`), a known non-ADT scrutinee (a vector or union the variant test may meet as a
+;; forgery) and a shadowed-accessor one carrying typed `(pid M)` or rigid parameters bind a fresh opaque rigid type
+;; instead of `any`. A matched union holding a newtype over the ADT is refused (`xa-mty-chk-nom-member`): the variant
+;; test passes the newtype's erased values too.
 (def xa-gtyp-eval-mfld (rhs spec env kstk state dyn)
   (let* ((vs (if (and (pairp rhs) (pairp (cdr rhs)) (symbolp (nth 1 rhs)) (not (null (nth 1 rhs)))) (nth 1 rhs) nil))
          (acc (str (car spec)))
@@ -1205,12 +1228,13 @@
          (adt-p (or (and (stringp vt) (equal vt (cat "struct:" tname)))
                   (and (pairp vt) (equal (car vt) "g") (equal (nth 1 vt) tname))))
          (shad (not (null (xa-avl-get acc (car env)))))
-         (strict-p (vec-ref state 10)))
+         (strict-p (vec-ref state 10))
+         (_nt (if (or adt-p (null vt)) t (xa-mty-chk-nom-member vt tname (xa-mty-cx state dyn)))))
     (cond
       ((and strict-p (pairp vt) (equal (car vt) "tp"))
        (xa-gtyp-eval rhs env kstk state dyn))
-      ((and strict-p (not (null vt)) (or (not adt-p) shad)
-            (or (xa-gtyp-type-has-typed-pid-p vt (car dyn)) (xa-gtyp-type-has-tp-p vt (car dyn))))
+      ((and strict-p (not (null vt))
+            (or (not adt-p) (and shad (or (xa-gtyp-type-has-typed-pid-p vt (car dyn)) (xa-gtyp-type-has-tp-p vt (car dyn))))))
        (let ((gid (cdr dyn)))
          (xa-gtyp-cont (list "tp" (cons nil (cat "#mf:" (str gid)))) env kstk state (cons (car dyn) (+ gid 1)))))
       ((or shad (null vs))

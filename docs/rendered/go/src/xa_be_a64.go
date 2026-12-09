@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1138,6 +1138,8 @@ func xaBeA64InstWord(ins any, pcVaddr any, lbls any) any {
 		return xaBeA64Dproc2Word(2596277248, a1, a2, a3)
 	case alSym("udiv"):
 		return xaBeA64Dproc2Word(2596276224, a1, a2, a3)
+	case alSym("udiv32"):
+		return xaBeA64Dproc2Word(448792576, a1, a2, a3)
 	case alSym("lslv"):
 		return xaBeA64Dproc2Word(2596282368, a1, a2, a3)
 	case alSym("lsrv"):
@@ -1189,6 +1191,44 @@ func xaBeA64InstWord(ins any, pcVaddr any, lbls any) any {
 		return xaBeA64LdstUnscaledWord(3095396352, a1, a2, a3)
 	default:
 		return xaBeA64InstWordG2(pcVaddr, lbls, op, a1, a2, a3, a4)
+	}
+}
+
+// Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+// local
+func xaBeA64SysWord(op any, a1 any, a2 any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("svc"):
+		return xaBeA64U32((3556769793 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "svc"), 5))))
+	case alSym("hvc"):
+		return xaBeA64U32((3556769794 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "hvc"), 5))))
+	case alSym("smc"):
+		return xaBeA64U32((3556769795 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "smc"), 5))))
+	case alSym("brk"):
+		return xaBeA64U32((3558866944 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "brk"), 5))))
+	case alSym("dc-cvau"):
+		return xaBeA64U32((3574299424 | xaBeA64ChkReg31(a1, "dc-cvau")))
+	case alSym("dc-cvac"):
+		return xaBeA64U32((3574299168 | xaBeA64ChkReg31(a1, "dc-cvac")))
+	case alSym("dc-civac"):
+		return xaBeA64U32((3574300192 | xaBeA64ChkReg31(a1, "dc-civac")))
+	case alSym("dc-ivac"):
+		return xaBeA64U32((3574101536 | xaBeA64ChkReg31(a1, "dc-ivac")))
+	case alSym("ic-ivau"):
+		return xaBeA64U32((3574297888 | xaBeA64ChkReg31(a1, "ic-ivau")))
+	case alSym("mrs-ctr-el0"):
+		return xaBeA64U32((3577413664 | xaBeA64ChkReg31(a1, "mrs-ctr-el0")))
+	case alSym("msr-tpidr"):
+		return xaBeA64U32((3575369792 | xaBeA64ChkReg31(a1, "msr")))
+	case alSym("mrs-tpidr"):
+		return xaBeA64U32((3577466944 | xaBeA64ChkReg31(a1, "mrs")))
+	case alSym("mrs-cntvct"):
+		return xaBeA64U32((3577471040 | xaBeA64ChkReg31(a1, "cntvct")))
+	case alSym("mrs-sysreg"):
+		return xaBeA64U32((3576692736 | (alWrap(alShl(xaBeA64ChkU(a2, 32767, "mrs-sysreg"), 5)) | xaBeA64ChkReg31(a1, "mrs-sysreg"))))
+	default:
+		return xaBeA64U32((3574595584 | (alWrap(alShl(xaBeA64ChkU(a2, 32767, "msr-sysreg"), 5)) | xaBeA64ChkReg31(a1, "msr-sysreg"))))
 	}
 }
 
@@ -1344,10 +1384,14 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return 3573758911
 	case alSym("dsb-ish"):
 		return 3573758879
+	case alSym("dsb-ishst"):
+		return 3573758623
 	case alSym("dsb-sy"):
 		return 3573759903
 	case alSym("isb"):
 		return 3573759967
+	case alSym("wfi"):
+		return 3573751935
 	case alSym("yield"):
 		return 3573751871
 	case alSym("clrex"):
@@ -1372,24 +1416,10 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return xaBeA64Dproc2Word(3594452992, 0, a1, 0)
 	case alSym("ret"):
 		return 3596551104
-	case alSym("svc"):
-		return xaBeA64U32((3556769793 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "svc"), 5))))
-	case alSym("brk"):
-		return xaBeA64U32((3558866944 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "brk"), 5))))
+	case alSym("svc"), alSym("hvc"), alSym("smc"), alSym("brk"), alSym("dc-cvau"), alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"), alSym("mrs-ctr-el0"), alSym("msr-tpidr"), alSym("mrs-tpidr"), alSym("mrs-cntvct"), alSym("mrs-sysreg"), alSym("msr-sysreg"):
+		return xaBeA64SysWord(op, a1, a2)
 	case alSym("nop"):
 		return 3573751839
-	case alSym("dc-cvau"):
-		return xaBeA64U32((3574299424 | xaBeA64ChkReg31(a1, "dc-cvau")))
-	case alSym("ic-ivau"):
-		return xaBeA64U32((3574297888 | xaBeA64ChkReg31(a1, "ic-ivau")))
-	case alSym("mrs-ctr-el0"):
-		return xaBeA64U32((3577413664 | xaBeA64ChkReg31(a1, "mrs-ctr-el0")))
-	case alSym("msr-tpidr"):
-		return xaBeA64U32((3575369792 | xaBeA64ChkReg31(a1, "msr")))
-	case alSym("mrs-tpidr"):
-		return xaBeA64U32((3577466944 | xaBeA64ChkReg31(a1, "mrs")))
-	case alSym("mrs-cntvct"):
-		return xaBeA64U32((3577471040 | xaBeA64ChkReg31(a1, "cntvct")))
 	case alSym("fadd-d"):
 		return xaBeA64Dproc2Word(509618176, a1, a2, a3)
 	case alSym("fsub-d"):
@@ -1477,6 +1507,8 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 	switch __xar_case_k {
 	case alSym("v-fmla"):
 		return xaBeA64Dproc2Word((237030400 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-fmls"):
+		return xaBeA64Dproc2Word((245419008 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
 	case alSym("v-fcmeq"):
 		return xaBeA64Dproc2Word((237036544 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
 	case alSym("v-cmgt"):
@@ -1659,6 +1691,18 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word(2596297728, a1, a2, a3)
 	case alSym("v-rev32"):
 		return xaBeA64Dproc2Word(1847592960, a1, a2, 0)
+	case alSym("v-sha1c"):
+		return xaBeA64Dproc2Word(1577058304, a1, a2, a3)
+	case alSym("v-sha1p"):
+		return xaBeA64Dproc2Word(1577062400, a1, a2, a3)
+	case alSym("v-sha1m"):
+		return xaBeA64Dproc2Word(1577066496, a1, a2, a3)
+	case alSym("v-sha1su0"):
+		return xaBeA64Dproc2Word(1577070592, a1, a2, a3)
+	case alSym("v-sha1h"):
+		return xaBeA64Dproc2Word(1579681792, a1, a2, 0)
+	case alSym("v-sha1su1"):
+		return xaBeA64Dproc2Word(1579685888, a1, a2, 0)
 	case alSym("v-sha256h"):
 		return xaBeA64Dproc2Word(1577074688, a1, a2, a3)
 	case alSym("v-sha256h2"):
@@ -1693,6 +1737,14 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word(3468722176, a1, a2, 0)
 	case alSym("v-rev64"):
 		return xaBeA64Dproc2Word(1310722048, a1, a2, 0)
+	case alSym("v-eor3"):
+		return xaBeA64Dproc3Word(3456106496, a1, a2, a3, a4)
+	case alSym("v-bcax"):
+		return xaBeA64Dproc3Word(3458203648, a1, a2, a3, a4)
+	case alSym("v-rax1"):
+		return xaBeA64Dproc2Word(3462433792, a1, a2, a3)
+	case alSym("v-xar"):
+		return xaBeA64Dproc2ShWord(3464495104, a1, a2, a3, a4)
 	case alSym("v-rev32-h"):
 		return xaBeA64Dproc2Word(1851787264, a1, a2, 0)
 	case alSym("v-shl-s4"):
@@ -1719,6 +1771,56 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word(3120562176, a1, a2, a3)
 	case alSym("adc"):
 		return xaBeA64Dproc2Word(2583691264, a1, a2, a3)
+	default:
+		return xaBeA64InstWordPq(op, a1, a2, a3, a4)
+	}
+}
+
+// Extended integer NEON and binary16 conversion encodings.
+// local
+func xaBeA64InstWordPq(op any, a1 any, a2 any, a3 any, a4 any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("v-uzp1-s4"):
+		return xaBeA64Dproc2Word(1317017600, a1, a2, a3)
+	case alSym("v-rev64-s4"):
+		return xaBeA64Dproc2Word(1319110656, a1, a2, 0)
+	case alSym("v-addp-s4"):
+		return xaBeA64Dproc2Word(1319156736, a1, a2, a3)
+	case alSym("v-umull-s2"):
+		return xaBeA64Dproc2Word(782286848, a1, a2, a3)
+	case alSym("v-smull-s2"):
+		return xaBeA64Dproc2Word(245415936, a1, a2, a3)
+	case alSym("v-smull-s4"):
+		return xaBeA64Dproc2Word(241221632, a1, a2, a3)
+	case alSym("v-smull2-s4"):
+		return xaBeA64Dproc2Word(1314963456, a1, a2, a3)
+	case alSym("v-smull-h8"):
+		return xaBeA64Dproc2Word(237027328, a1, a2, a3)
+	case alSym("v-smull2-h8"):
+		return xaBeA64Dproc2Word(1310769152, a1, a2, a3)
+	case alSym("v-saddlp-s4"):
+		return xaBeA64Dproc2Word(1314924544, a1, a2, 0)
+	case alSym("fcvt-sh"):
+		return xaBeA64Dproc2Word(518144000, a1, a2, 0)
+	case alSym("fcvt-hs"):
+		return xaBeA64Dproc2Word(505659392, a1, a2, 0)
+	case alSym("v-fcvtl-h"):
+		return xaBeA64Dproc2Word(237074432, a1, a2, 0)
+	case alSym("v-fcvtl2-h"):
+		return xaBeA64Dproc2Word(1310816256, a1, a2, 0)
+	case alSym("v-fcvtn-h"):
+		return xaBeA64Dproc2Word(237070336, a1, a2, 0)
+	case alSym("v-fcvtn2-h"):
+		return xaBeA64Dproc2Word(1310812160, a1, a2, 0)
+	case alSym("v-shll-s2"):
+		return xaBeA64Dproc2Word(782317568, a1, a2, 0)
+	case alSym("v-sshr"):
+		return xaBeA64VShrWord(251659264, a1, a2, a3, a4)
+	case alSym("v-shl-d2"):
+		return xaBeA64Dproc2Word((1329615872 | alWrap(alShl(xaBeA64ChkU(a3, 63, "shl imm"), 16))), a1, a2, 0)
+	case alSym("v-shl-s2"):
+		return xaBeA64Dproc2Word((253776896 | alWrap(alShl(xaBeA64ChkU(a3, 31, "shl imm"), 16))), a1, a2, 0)
 	default:
 		panic(alCat("Unknown AArch64 opcode: ", alStr(op)))
 	}

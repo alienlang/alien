@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 121 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_sym/1, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs_loop/2, xa_be_a64_join_errs/1, xa_be_a64_hex_digit/1, xa_be_a64_parse_hex_loop/4, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_float_special_bits/1, xa_be_a64_norm_qval_push_vec/4, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_clo_lbl/2, xa_be_a64_fn_arity/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_fx_ones_len/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_data_form_p/1, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop_ex/6, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_data_seg_layout/2, xa_be_a64_emit_elf/3, xa_be_a64_obj_opt/3, xa_be_a64_obj_ext_set/2, xa_be_a64_obj_bss_map/2, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_emit_obj_bundle/7]).
 -export_type([xa_be_a64_str_list/0, xa_be_a64_i64_list/0, xa_be_a64_i64_pair/0, xa_be_a64_slot_map/0, xa_be_a64_reg_off_list/0, xa_be_a64_reg_pair_list/0, xa_be_a64_alist/2]).
@@ -861,6 +861,7 @@ xa_be_a64_inst_word(Ins, PcVaddr, Lbls) ->
         umulh -> xa_be_a64_dproc2_word(2613083136, A1, A2, A3);
         sdiv -> xa_be_a64_dproc2_word(2596277248, A1, A2, A3);
         udiv -> xa_be_a64_dproc2_word(2596276224, A1, A2, A3);
+        udiv32 -> xa_be_a64_dproc2_word(448792576, A1, A2, A3);
         lslv -> xa_be_a64_dproc2_word(2596282368, A1, A2, A3);
         lsrv -> xa_be_a64_dproc2_word(2596283392, A1, A2, A3);
         asrv -> xa_be_a64_dproc2_word(2596284416, A1, A2, A3);
@@ -888,6 +889,27 @@ xa_be_a64_inst_word(Ins, PcVaddr, Lbls) ->
         'stur-w' -> xa_be_a64_ldst_unscaled_word(3087007744, A1, A2, A3);
         'ldursw-x' -> xa_be_a64_ldst_unscaled_word(3095396352, A1, A2, A3);
         _ -> xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4)
+    end.
+
+%% Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+% local
+xa_be_a64_sys_word(Op, A1, A2) ->
+    case Op of
+        svc -> xa_be_a64_u32((3556769793 bor al_wrap((xa_be_a64_chk_u(A1, 65535, "svc") bsl 5))));
+        hvc -> xa_be_a64_u32((3556769794 bor al_wrap((xa_be_a64_chk_u(A1, 65535, "hvc") bsl 5))));
+        smc -> xa_be_a64_u32((3556769795 bor al_wrap((xa_be_a64_chk_u(A1, 65535, "smc") bsl 5))));
+        brk -> xa_be_a64_u32((3558866944 bor al_wrap((xa_be_a64_chk_u(A1, 65535, "brk") bsl 5))));
+        'dc-cvau' -> xa_be_a64_u32((3574299424 bor xa_be_a64_chk_reg31(A1, "dc-cvau")));
+        'dc-cvac' -> xa_be_a64_u32((3574299168 bor xa_be_a64_chk_reg31(A1, "dc-cvac")));
+        'dc-civac' -> xa_be_a64_u32((3574300192 bor xa_be_a64_chk_reg31(A1, "dc-civac")));
+        'dc-ivac' -> xa_be_a64_u32((3574101536 bor xa_be_a64_chk_reg31(A1, "dc-ivac")));
+        'ic-ivau' -> xa_be_a64_u32((3574297888 bor xa_be_a64_chk_reg31(A1, "ic-ivau")));
+        'mrs-ctr-el0' -> xa_be_a64_u32((3577413664 bor xa_be_a64_chk_reg31(A1, "mrs-ctr-el0")));
+        'msr-tpidr' -> xa_be_a64_u32((3575369792 bor xa_be_a64_chk_reg31(A1, "msr")));
+        'mrs-tpidr' -> xa_be_a64_u32((3577466944 bor xa_be_a64_chk_reg31(A1, "mrs")));
+        'mrs-cntvct' -> xa_be_a64_u32((3577471040 bor xa_be_a64_chk_reg31(A1, "cntvct")));
+        'mrs-sysreg' -> xa_be_a64_u32((3576692736 bor (al_wrap((xa_be_a64_chk_u(A2, 32767, "mrs-sysreg") bsl 5)) bor xa_be_a64_chk_reg31(A1, "mrs-sysreg"))));
+        _ -> xa_be_a64_u32((3574595584 bor (al_wrap((xa_be_a64_chk_u(A2, 32767, "msr-sysreg") bsl 5)) bor xa_be_a64_chk_reg31(A1, "msr-sysreg"))))
     end.
 
 %% Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
@@ -968,8 +990,10 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         'dmb-ishld' -> 3573758399;
         'dmb-ish' -> 3573758911;
         'dsb-ish' -> 3573758879;
+        'dsb-ishst' -> 3573758623;
         'dsb-sy' -> 3573759903;
         isb -> 3573759967;
+        wfi -> 3573751935;
         yield -> 3573751871;
         clrex -> 3573759839;
         b -> xa_be_a64_branch_word(335544320, A1, PcVaddr, Lbls);
@@ -982,15 +1006,8 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         br -> xa_be_a64_dproc2_word(3592355840, 0, A1, 0);
         blr -> xa_be_a64_dproc2_word(3594452992, 0, A1, 0);
         ret -> 3596551104;
-        svc -> xa_be_a64_u32((3556769793 bor al_wrap((xa_be_a64_chk_u(A1, 65535, "svc") bsl 5))));
-        brk -> xa_be_a64_u32((3558866944 bor al_wrap((xa_be_a64_chk_u(A1, 65535, "brk") bsl 5))));
+        AlCase_1 when AlCase_1 =:= svc; AlCase_1 =:= hvc; AlCase_1 =:= smc; AlCase_1 =:= brk; AlCase_1 =:= 'dc-cvau'; AlCase_1 =:= 'dc-cvac'; AlCase_1 =:= 'dc-civac'; AlCase_1 =:= 'dc-ivac'; AlCase_1 =:= 'ic-ivau'; AlCase_1 =:= 'mrs-ctr-el0'; AlCase_1 =:= 'msr-tpidr'; AlCase_1 =:= 'mrs-tpidr'; AlCase_1 =:= 'mrs-cntvct'; AlCase_1 =:= 'mrs-sysreg'; AlCase_1 =:= 'msr-sysreg' -> xa_be_a64_sys_word(Op, A1, A2);
         nop -> 3573751839;
-        'dc-cvau' -> xa_be_a64_u32((3574299424 bor xa_be_a64_chk_reg31(A1, "dc-cvau")));
-        'ic-ivau' -> xa_be_a64_u32((3574297888 bor xa_be_a64_chk_reg31(A1, "ic-ivau")));
-        'mrs-ctr-el0' -> xa_be_a64_u32((3577413664 bor xa_be_a64_chk_reg31(A1, "mrs-ctr-el0")));
-        'msr-tpidr' -> xa_be_a64_u32((3575369792 bor xa_be_a64_chk_reg31(A1, "msr")));
-        'mrs-tpidr' -> xa_be_a64_u32((3577466944 bor xa_be_a64_chk_reg31(A1, "mrs")));
-        'mrs-cntvct' -> xa_be_a64_u32((3577471040 bor xa_be_a64_chk_reg31(A1, "cntvct")));
         'fadd-d' -> xa_be_a64_dproc2_word(509618176, A1, A2, A3);
         'fsub-d' -> xa_be_a64_dproc2_word(509622272, A1, A2, A3);
         'fmul-d' -> xa_be_a64_dproc2_word(509609984, A1, A2, A3);
@@ -1037,6 +1054,7 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
 xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
     case Op of
         'v-fmla' -> xa_be_a64_dproc2_word((237030400 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
+        'v-fmls' -> xa_be_a64_dproc2_word((245419008 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-fcmeq' -> xa_be_a64_dproc2_word((237036544 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-cmgt' -> xa_be_a64_dproc2_word((236991488 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
         'v-fcmgt' -> xa_be_a64_dproc2_word((782296064 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
@@ -1137,6 +1155,12 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         crc32cw -> xa_be_a64_dproc2_word(448813056, A1, A2, A3);
         crc32cx -> xa_be_a64_dproc2_word(2596297728, A1, A2, A3);
         'v-rev32' -> xa_be_a64_dproc2_word(1847592960, A1, A2, 0);
+        'v-sha1c' -> xa_be_a64_dproc2_word(1577058304, A1, A2, A3);
+        'v-sha1p' -> xa_be_a64_dproc2_word(1577062400, A1, A2, A3);
+        'v-sha1m' -> xa_be_a64_dproc2_word(1577066496, A1, A2, A3);
+        'v-sha1su0' -> xa_be_a64_dproc2_word(1577070592, A1, A2, A3);
+        'v-sha1h' -> xa_be_a64_dproc2_word(1579681792, A1, A2, 0);
+        'v-sha1su1' -> xa_be_a64_dproc2_word(1579685888, A1, A2, 0);
         'v-sha256h' -> xa_be_a64_dproc2_word(1577074688, A1, A2, A3);
         'v-sha256h2' -> xa_be_a64_dproc2_word(1577078784, A1, A2, A3);
         'v-sha256su0' -> xa_be_a64_dproc2_word(1579689984, A1, A2, 0);
@@ -1159,6 +1183,10 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-sha512su1' -> xa_be_a64_dproc2_word(3462432768, A1, A2, A3);
         'v-sha512su0' -> xa_be_a64_dproc2_word(3468722176, A1, A2, 0);
         'v-rev64' -> xa_be_a64_dproc2_word(1310722048, A1, A2, 0);
+        'v-eor3' -> xa_be_a64_dproc3_word(3456106496, A1, A2, A3, A4);
+        'v-bcax' -> xa_be_a64_dproc3_word(3458203648, A1, A2, A3, A4);
+        'v-rax1' -> xa_be_a64_dproc2_word(3462433792, A1, A2, A3);
+        'v-xar' -> xa_be_a64_dproc2_sh_word(3464495104, A1, A2, A3, A4);
         'v-rev32-h' -> xa_be_a64_dproc2_word(1851787264, A1, A2, 0);
         'v-shl-s4' -> xa_be_a64_dproc2_word(
             (1325421568 bor al_wrap(((32 + xa_be_a64_chk_u(A3, 31, "shl imm")) bsl 16))),
@@ -1177,6 +1205,43 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-zip2-d' -> xa_be_a64_dproc2_word(1321236480, A1, A2, A3);
         adcs -> xa_be_a64_dproc2_word(3120562176, A1, A2, A3);
         adc -> xa_be_a64_dproc2_word(2583691264, A1, A2, A3);
+        _ -> xa_be_a64_inst_word_pq(Op, A1, A2, A3, A4)
+    end.
+
+%% Extended integer NEON and binary16 conversion encodings.
+% local
+xa_be_a64_inst_word_pq(Op, A1, A2, A3, A4) ->
+    case Op of
+        'v-uzp1-s4' -> xa_be_a64_dproc2_word(1317017600, A1, A2, A3);
+        'v-rev64-s4' -> xa_be_a64_dproc2_word(1319110656, A1, A2, 0);
+        'v-addp-s4' -> xa_be_a64_dproc2_word(1319156736, A1, A2, A3);
+        'v-umull-s2' -> xa_be_a64_dproc2_word(782286848, A1, A2, A3);
+        'v-smull-s2' -> xa_be_a64_dproc2_word(245415936, A1, A2, A3);
+        'v-smull-s4' -> xa_be_a64_dproc2_word(241221632, A1, A2, A3);
+        'v-smull2-s4' -> xa_be_a64_dproc2_word(1314963456, A1, A2, A3);
+        'v-smull-h8' -> xa_be_a64_dproc2_word(237027328, A1, A2, A3);
+        'v-smull2-h8' -> xa_be_a64_dproc2_word(1310769152, A1, A2, A3);
+        'v-saddlp-s4' -> xa_be_a64_dproc2_word(1314924544, A1, A2, 0);
+        'fcvt-sh' -> xa_be_a64_dproc2_word(518144000, A1, A2, 0);
+        'fcvt-hs' -> xa_be_a64_dproc2_word(505659392, A1, A2, 0);
+        'v-fcvtl-h' -> xa_be_a64_dproc2_word(237074432, A1, A2, 0);
+        'v-fcvtl2-h' -> xa_be_a64_dproc2_word(1310816256, A1, A2, 0);
+        'v-fcvtn-h' -> xa_be_a64_dproc2_word(237070336, A1, A2, 0);
+        'v-fcvtn2-h' -> xa_be_a64_dproc2_word(1310812160, A1, A2, 0);
+        'v-shll-s2' -> xa_be_a64_dproc2_word(782317568, A1, A2, 0);
+        'v-sshr' -> xa_be_a64_v_shr_word(251659264, A1, A2, A3, A4);
+        'v-shl-d2' -> xa_be_a64_dproc2_word(
+            (1329615872 bor al_wrap((xa_be_a64_chk_u(A3, 63, "shl imm") bsl 16))),
+            A1,
+            A2,
+            0
+        );
+        'v-shl-s2' -> xa_be_a64_dproc2_word(
+            (253776896 bor al_wrap((xa_be_a64_chk_u(A3, 31, "shl imm") bsl 16))),
+            A1,
+            A2,
+            0
+        );
         _ -> error(("Unknown AArch64 opcode: " ++ al_str(Op)))
     end.
 

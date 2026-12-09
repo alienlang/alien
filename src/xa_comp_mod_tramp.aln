@@ -157,7 +157,7 @@
     (call "rt_sigaction_ign_pipe")
     (call "rt_init_main_stk")
     (call "m4b_detect_cpu_features")
-    ;; ALIEN_GC_STATS=1 / ALIEN_PROFILE_JSON=1 environment telemetry (bit 0 / bit 1 of rt_cli_env_telemetry)
+    ;; Apply GC and profile telemetry. CPU overrides are handled inside the detector before it sets either flag.
     (call "rt_cli_env_telemetry")
     (test-ri 0 1)
     (jcc "e" ".Lm4b_env_nogc")
@@ -260,23 +260,27 @@
     xa-air-m4b-tramp-cli-helpers-ir-b
     xa-air-m4b-tramp-cli-helpers-ir-c))
 
-;; Segment A of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_detect_cpu_features`, `m4b_cstr_eq`.
+;; Emit the startup feature detector and the C-string equality helper.
 (def xa-air-m4b-tramp-cli-helpers-ir-a (acc)
-  (xa-asm acc
-    ;; m4b_detect_cpu_features(): sets rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA unless ALIEN_NO_SHA_NI=1)
+  (let* ((a (xa-asm acc
     (label "m4b_detect_cpu_features")
     (call "m4b_detect_sse42")
     (push 3)
     (mov-ri 0 0)
     (mov-ripr "rt_has_avx2_fma" 0)
+    (mov-ripr "rt_has_f16c" 0)
     (mov-ripr "rt_has_sha_ni" 0)
     (cpuid)
     (mov-rr 8 0)
-    (cmp-ri 8 7)
+    (cmp-ri 8 1)
     (jcc "b" ".Lm4b_cpu_done")
     (mov-ri 0 1)
     (cpuid)
-    (mov-rr 9 1)
+    (mov-rr 9 1)))
+    (b (xa-air-m4b-tramp-detect-f16c a))
+    (c (xa-asm b
+    (cmp-ri 8 7)
+    (jcc "b" ".Lm4b_cpu_done")
     (mov-rr 10 9)
     (and-ri 10 402657280)
     (cmp-ri 10 402657280)
@@ -290,7 +294,10 @@
     (xor-rr 1 1)
     (cpuid)
     (test-ri 3 32)
-    (jcc "e" ".Lm4b_cpu_chk_shani")
+    (jcc "e" ".Lm4b_cpu_chk_shani")))
+    (d (xa-air-m4b-tramp-fpx-override "m4b_env_force_no_fma3" ".Lm4b_no_fma3" ".Lm4b_cpu_chk_shani" c))
+    (e (xa-air-m4b-tramp-fpx-override "m4b_env_no_avx2" ".Lm4b_no_avx2" ".Lm4b_cpu_chk_shani" d)))
+    (xa-asm e
     (mov-ri 0 1)
     (mov-ripr "rt_has_avx2_fma" 0)
     (label ".Lm4b_cpu_chk_shani")
@@ -354,7 +361,7 @@
     (ret)
     (label ".Lm4b_ce_no")
     (mov-ri 0 0)
-    (ret)))
+    (ret))))
 
 ;; Segment B of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_cstr_len`, `m4b_write_u64`, `m4b_print_gc_stats`.
 (def xa-air-m4b-tramp-cli-helpers-ir-b (acc)
@@ -2162,11 +2169,11 @@
     (pop 5)
     (ret)))
 
-;; Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+;; Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 ;; Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
 ;; before return so no hash state or message words survive.
-(def xa-air-m4b-tramp-shani-ir (acc)
-  (xa-asm (xa-rt-crc32c-hw-onto acc)
+(def xa-air-m4b-tramp-shani-only-ir (acc)
+  (xa-asm acc
     (label "rt_sha256_blocks_shani")
     (cmp-ri 2 0)
     (jcc "le" ".Lm4b_shani_ret")
@@ -2199,6 +2206,10 @@
     (label ".Lm4b_shani_ret")
     (ret)))
 
+;; Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both).
+(def xa-air-m4b-tramp-shani-ir (acc)
+  (xa-air-m4b-tramp-shani-only-ir (xa-rt-crc32c-hw-onto acc)))
+
 ;; Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 (def xa-air-m4b-trampoline-ir-opts (cli-main-p)
   (let* ((a0 (xa-air-m4b-tramp-start-prefix-ir nil))
@@ -2212,7 +2223,7 @@
         xa-air-m4b-tramp-clo-ir
         xa-air-m4b-tramp-try-unwind-ir
         xa-air-m4b-tramp-par-sb-ir
-        xa-air-m4b-tramp-shani-ir))))
+        xa-rt-crc32c-hw-onto))))
 
 ;; General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 (def xa-air-m4b-trampoline-ir ()
@@ -2545,6 +2556,50 @@
       xa-rt-ffi-bmi2-dec-one-onto
       xa-rt-ffi-bmi2-enc-arr-onto
       xa-rt-ffi-bmi2-enc-one-onto)))
+
+;; Skip a feature's set-to-one block if the environment contains an exact override string.
+;; Keep r8 (maximum CPUID leaf) and r9 (CPUID.1 ECX) live across the scan.
+(def- xa-air-m4b-tramp-fpx-override (word prefix disabled acc)
+  (let ((lp (cat prefix "_next")) (cmp (cat prefix "_cmp")) (done (cat prefix "_done")))
+    (xa-asm acc
+      (mov-rrip 11 "rt_cli_envp")
+      (cmp-ri 11 0)
+      (jcc "e" done)
+      (label lp)
+      (mov-rm 1 11 0)
+      (add-ri 11 8)
+      (cmp-ri 1 0)
+      (jcc "e" done)
+      (lea-rip 10 word)
+      (label cmp)
+      (movzx-rm8 0 1 0)
+      (movzx-rm8 2 10 0)
+      (cmp-rr 0 2)
+      (jcc "ne" lp)
+      (cmp-ri 0 0)
+      (jcc "e" disabled)
+      (add-ri 1 1)
+      (add-ri 10 1)
+      (jmp cmp)
+      (label done))))
+
+;; Detect F16C independently of AVX2 or FMA, including operating system support for XMM/YMM state.
+(def- xa-air-m4b-tramp-detect-f16c (acc)
+  (let* ((a (xa-asm acc
+              (mov-rr 10 9)
+              (and-ri 10 939524096)
+              (cmp-ri 10 939524096)
+              (jcc "ne" ".Lm4b_cpu_chk_avx2")
+              (xor-rr 1 1)
+              (xgetbv)
+              (and-ri 0 6)
+              (cmp-ri 0 6)
+              (jcc "ne" ".Lm4b_cpu_chk_avx2")))
+         (b (xa-air-m4b-tramp-fpx-override "m4b_env_force_no_f16c" ".Lm4b_no_f16c" ".Lm4b_cpu_chk_avx2" a)))
+    (xa-asm b
+      (mov-ri 0 1)
+      (mov-ripr "rt_has_f16c" 0)
+      (label ".Lm4b_cpu_chk_avx2"))))
 
 ;; Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
 ;; `mov-ri rax, imm` and the contiguous 4- or 1-byte rax store after it (self-test guard), or nil when not contiguous.

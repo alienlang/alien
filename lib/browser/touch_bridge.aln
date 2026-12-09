@@ -1,139 +1,637 @@
-;;; lib/browser/touch_bridge.aln -- Pure Shared AML <-> AlienTouch (`touch.ui`) Bridge
+;;; lib/browser/touch_bridge.aln -- Pure Shared AML <-> AlienTouch (`touch.ui`) Bridge (V12 / Wave 17E)
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
-;;; Compiles any verified AlienBrowser `AmlDoc` into a native AlienTouch `VNode` tree (`v-vstack`,
-;;; `v-hstack`, `v-zstack`, `v-scroll-view`, `v-text`, `v-button`, `v-text-field`, `v-toggle`, `v-image`)
-;;; so one `.aml` / `.amlb` UI document renders natively across both AlienBrowser (desktop/Wasm32)
-;;; and AlienTouch (iOS UIKit / Android Views) under identical depth, node, and capability budgets.
+;;; Lowers verified AlienBrowser `AmlDoc` and `BrowserShell` trees into native AlienTouch `VNode`s
+;;; with canonical iOS/Android a11y roles ("header", "button", "text"), ADML v1 WAL bookmarks via
+;;; `browser.storage_wal`, Find-in-Page bar, Omnibox prefix filter, and prefers-color-scheme theme.
 
 (module browser.touch_bridge
   (export TouchBridgeSummary make-touchbridgesummary touchbridgesummary-p
           touchbridgesummary-vnodes touchbridgesummary-buttons touchbridgesummary-inputs
           touchbridgesummary-images touchbridgesummary-max-depth touchbridgesummary-zero-ambient
-          aml-style-to-touch aml-doc-to-touch-vnode aml-doc-touch-summary)
+          TouchEvent TouchTap TouchTextInput TouchToggle TouchScroll
+          TouchBridgeSession make-touchbridgesession touchbridgesession-p
+          touchbridgesession-doc touchbridgesession-vm-state touchbridgesession-limits
+          touchbridgesession-vnode touchbridgesession-summary
+          touchbridgesession-scroll-y-q4 touchbridgesession-rev
+          TouchDispatchResult make-touchdispatchresult touchdispatchresult-p
+          touchdispatchresult-session touchdispatchresult-vnode touchdispatchresult-dirty
+          touchdispatchresult-summary touchdispatchresult-effects
+          aml-style-to-touch aml-doc-to-touch-vnode aml-doc-to-touch-vnode-with-state
+          aml-doc-touch-summary browser-shell-to-touch-vnode
+          touch-tab-surface-confined? touch-v10-transport-label browser-shell-to-touch-vnode-v10
+          TouchA11yAudit make-toucha11yaudit toucha11yaudit-p
+          toucha11yaudit-issues toucha11yaudit-focus-order toucha11yaudit-ok
+          touch-wal-bookmarks-encode touch-wal-bookmarks-summary
+          touch-omnibox-filter touch-wal-bookmarks-filter
+          browser-shell-to-touch-vnode-v11 browser-shell-to-touch-vnode-v12
+          touch-browser-a11y-audit
+          touch-bridge-new touch-bridge-from-session touch-bridge-dispatch)
 
   (import result :as res)
+  (import os_ui_access :as oua)
+  (import browser.verify_sec :as vs)
   (import touch.ui :as tui)
+  (import touch.dsl :as dsl)
+  (import touch.primitives :as prim)
+  (import touch.proto_ids :as p)
+  (import touch.layout :as tl)
+  (import browser.storage_wal :as wal)
+  (import unicode :as uc)
+  (import browser.browser_shell :as sh)
+  (import browser.reader :as rdr)
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
+  (import browser.aml_vm :as vm)
+  (import browser.sec_validate :as sv)
+  (import browser.session :as sess)
 
   ;; Structural & capability summary of a lowered AlienTouch VNode tree.
-  (struct TouchBridgeSummary
-    (vnodes i64)
-    (buttons i64)
-    (inputs i64)
-    (images i64)
-    (max-depth i64)
-    (zero-ambient bool))
+  (struct TouchBridgeSummary (vnodes i64) (buttons i64) (inputs i64) (images i64) (max-depth i64) (zero-ambient bool))
+
+  ;; Native AlienTouch UI events dispatched back into AMLV1 reactive state.
+  (data TouchEvent
+    (TouchTap (handler-id i64)) (TouchTextInput (handler-id i64) (text str))
+    (TouchToggle (handler-id i64) (checked bool)) (TouchScroll (delta-y-q4 i64)))
+
+  ;; Live bidirectional AML <-> AlienTouch session holding doc, AMLV1 state, and latest VNode tree.
+  (struct TouchBridgeSession
+    (doc ast/AmlDoc) (vm-state (? vm/VmState)) (limits lim/BrowserLimits)
+    (vnode tui/VNode) (summary TouchBridgeSummary) (scroll-y-q4 i64) (rev i64))
+
+  ;; Result of dispatching one TouchEvent through TouchBridgeSession.
+  (struct TouchDispatchResult
+    (session TouchBridgeSession) (vnode tui/VNode) (dirty bool)
+    (summary TouchBridgeSummary) (effects (list vm/AmlEffect)))
+
+  ;; Result of auditing a rendered AlienTouch browser chrome tree with touch.primitives a11y lint.
+  (struct TouchA11yAudit (issues (list prim/A11yIssue)) (focus-order (list i64)) (ok bool))
+
+  ;; Accumulator carrying lowered VNode(s) plus monotonic next-key & remaining-node budget.
+  (struct LowerNodeRes (node tui/VNode) (next-key i64) (rem i64))
+  (struct LowerKidsRes (nodes (list tui/VNode)) (next-key i64) (rem i64))
 
   ;; Convert an AML Q4 ComputedStyle into an AlienTouch Style (preserving exact Q4 geometry & padding).
   (def aml-style-to-touch ((cs ast/ComputedStyle)) -> tui/Style
-    (let* ((s0 (tui/default-style))
-           (w (ast/computedstyle-w-q4 cs))
-           (h (ast/computedstyle-h-q4 cs))
-           (s1 (if (or (fx>= w 0) (fx>= h 0)) (tui/style-with-size s0 w h) s0))
-           (s2 (tui/style-with-min s1 (ast/computedstyle-min-w-q4 cs) (ast/computedstyle-min-h-q4 cs)))
-           (s3 (tui/style-with-max s2 (ast/computedstyle-max-w-q4 cs) (ast/computedstyle-max-h-q4 cs)))
-           (s4 (tui/style-with-pad s3 (ast/computedstyle-pad-t-q4 cs) (ast/computedstyle-pad-r-q4 cs)
+    (let* ((w (ast/computedstyle-w-q4 cs)) (h (ast/computedstyle-h-q4 cs))
+           (s1 (if (or (fx>= w 0) (fx>= h 0)) (tui/style-with-size (tui/default-style) w h) (tui/default-style)))
+           (s4 (tui/style-with-pad
+                 (tui/style-with-max
+                   (tui/style-with-min s1 (ast/computedstyle-min-w-q4 cs) (ast/computedstyle-min-h-q4 cs))
+                   (ast/computedstyle-max-w-q4 cs) (ast/computedstyle-max-h-q4 cs))
+                 (ast/computedstyle-pad-t-q4 cs) (ast/computedstyle-pad-r-q4 cs)
                  (ast/computedstyle-pad-b-q4 cs) (ast/computedstyle-pad-l-q4 cs)))
            (g (ast/computedstyle-gap-q4 cs)))
       (if (fx> g 0) (tui/style-with-gap s4 g) s4)))
 
-  (def- lookup-style ((styles (vec ast/ComputedStyle)) (sid i64)) -> tui/Style
-    (if (and (fx>= sid 0) (fx< sid (len styles)))
-      (aml-style-to-touch (at styles sid))
-      (tui/default-style)))
+  ;; Resolve dynamic text for NK-BIND-TEXT against AMLV1 VmState, or fall back to static text.
+  (def- resolve-bind-text ((nd ast/AmlNode) (actn (? ast/AmlActn)) (vst (? vm/VmState))
+                           (lims lim/BrowserLimits)) -> str
+    (if (or (null actn) (null vst)) (ast/amlnode-text nd)
+      (match (vm/aml-vm-eval-expr actn vst (ast/amlnode-aux-a nd) lims)
+        ((res/Err _) (ast/amlnode-text nd))
+        ((res/Ok v) (match v ((vm/VStr s) s) ((vm/VI64 x) (str x)) ((vm/VBool b) (if b "true" "false")) (_ (ast/amlnode-text nd)))))))
 
-  ;; Accumulator carrying lowered VNode plus monotonic next-key & remaining-node budget (zero 59-bit key overflow!).
-  (struct LowerNodeRes (node tui/VNode) (next-key i64) (rem i64))
-  (struct LowerKidsRes (nodes (list tui/VNode)) (next-key i64) (rem i64))
+  ;; Find optional integer prop by key ID on an AmlNode (returns fallback when absent).
+  (def- find-prop-i64 ((ps (list ast/AmlProp)) (kid i64) (fallback i64)) -> i64
+    (cond
+      ((null ps) fallback)
+      ((and (fx= (ast/amlprop-key-id (car ps)) kid) (fx= (ast/amlprop-val-kind (car ps)) (ast/VK-I64-Q4))) (ast/amlprop-val-i (car ps)))
+      (t (find-prop-i64 (cdr ps) kid fallback))))
 
-  (def- lower-children ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle)) (next-key i64)
-                        (depth i64) (max-d i64) (rem i64) (acc (list tui/VNode))) -> LowerKidsRes
-    (if (or (null cs) (fx<= rem 0))
-      (make-lowerkidsres (reverse acc) next-key rem)
-      (let ((r (lower-node (car cs) styles next-key depth max-d rem)))
-        (lower-children (cdr cs) styles (lowernoderes-next-key r) depth max-d
+  ;; Resolve clamped column count [1..16] for an NK-GRID container.
+  (def- resolve-grid-cols ((cs ast/ComputedStyle) (nd ast/AmlNode)) -> i64
+    (let ((c0 (if (fx> (ast/computedstyle-grid-cols cs) 0) (ast/computedstyle-grid-cols cs)
+                (find-prop-i64 (ast/amlnode-props nd) (ast/PK-COLS-SPEC) 2))))
+      (cond ((fx< c0 1) 1) ((fx> c0 16) 16) (t c0))))
+
+  ;; Split up to `n` VNodes from the front of `xs` for one grid row.
+  (def- take-row ((xs (list tui/VNode)) (n i64) (acc (list tui/VNode))) -> (pair (list tui/VNode) (list tui/VNode))
+    (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs) (take-row (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Group lowered grid children into horizontal `v-hstack` rows of `cols` items each under budget `rem`.
+  (def- group-grid-rows ((xs (list tui/VNode)) (cols i64) (row-st tui/Style) (nk i64) (rem i64)
+                         (acc (list tui/VNode))) -> LowerKidsRes
+    (if (or (null xs) (fx<= rem 0)) (make-lowerkidsres (reverse acc) nk rem)
+      (let ((sp (take-row xs cols nil)))
+        (group-grid-rows (cdr sp) cols row-st (fx+ nk 1) (fx- rem 1) (cons (tui/v-hstack nk row-st (car sp)) acc)))))
+
+  ;; Lower a list of AmlNode children sequentially, threading monotonic keys and node budget.
+  (def- lower-children ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle)) (actn (? ast/AmlActn))
+                        (vst (? vm/VmState)) (lims lim/BrowserLimits) (next-key i64) (depth i64)
+                        (max-d i64) (rem i64) (acc (list tui/VNode))) -> LowerKidsRes
+    (if (or (null cs) (fx<= rem 0)) (make-lowerkidsres (reverse acc) next-key rem)
+      (let ((r (lower-node (car cs) styles actn vst lims next-key depth max-d rem)))
+        (lower-children (cdr cs) styles actn vst lims (lowernoderes-next-key r) depth max-d
           (lowernoderes-rem r) (cons (lowernoderes-node r) acc)))))
 
+  ;; True when node kind `k` is a text/inline leaf tag that lowers to `v-text` when childless.
+  (def- text-leaf-kind? ((k i64)) -> bool
+    (or (fx= k (ast/NK-TEXT)) (fx= k (ast/NK-P)) (fx= k (ast/NK-SPAN)) (fx= k (ast/NK-STRONG))
+        (fx= k (ast/NK-EM)) (fx= k (ast/NK-CODE)) (fx= k (ast/NK-PRE)) (fx= k (ast/NK-LINK))
+        (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6)))))
+
   ;; Lower one AmlNode into an AlienTouch VNode under strict max-depth and remaining-node budgets.
-  ;; Assigns strictly monotonic unique positive keys in [1 .. max_nodes] (Neon R1 M9 fix!).
-  (def- lower-node ((nd ast/AmlNode) (styles (vec ast/ComputedStyle)) (next-key i64)
-                    (depth i64) (max-d i64) (rem i64)) -> LowerNodeRes
-    (let* ((key next-key)
-           (nk1 (fx+ next-key 1))
-           (st (lookup-style styles (ast/amlnode-style-id nd)))
-           (k (ast/amlnode-kind nd))
-           (txt (ast/amlnode-text nd))
-           (aid (ast/amlnode-action-id nd))
-           (handler (if (fx= aid (ast/SENTINEL-ACTION-NONE)) 0 (fx+ aid 1)))
-           (rem1 (fx- rem 1)))
+  (def- lower-node ((nd ast/AmlNode) (styles (vec ast/ComputedStyle)) (actn (? ast/AmlActn))
+                    (vst (? vm/VmState)) (lims lim/BrowserLimits) (next-key i64) (depth i64)
+                    (max-d i64) (rem i64)) -> LowerNodeRes
+    (let* ((sid (ast/amlnode-style-id nd))
+           (cs (if (and (fx>= sid 0) (fx< sid (len styles))) (at styles sid) (ast/default-computed-style)))
+           (st (aml-style-to-touch cs)) (k (ast/amlnode-kind nd)) (txt (ast/amlnode-text nd))
+           (aid (ast/amlnode-action-id nd)) (handler (if (fx= aid (ast/SENTINEL-ACTION-NONE)) 0 (fx+ aid 1)))
+           (nk1 (fx+ next-key 1)) (rem1 (fx- rem 1)))
       (cond
-        ((or (fx>= depth max-d) (fx<= rem1 0))
-         (make-lowernoderes (tui/v-text key st txt) nk1 0))
-        ((or (fx= k (ast/NK-TEXT)) (fx= k (ast/NK-P)) (fx= k (ast/NK-SPAN))
-             (fx= k (ast/NK-STRONG)) (fx= k (ast/NK-EM)) (fx= k (ast/NK-CODE))
-             (fx= k (ast/NK-PRE)) (fx= k (ast/NK-LINK)) (fx= k (ast/NK-BIND-TEXT))
-             (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6))))
-         (make-lowernoderes (tui/v-text key st txt) nk1 rem1))
-        ((fx= k (ast/NK-BTN))
-         (make-lowernoderes (tui/v-button key st (if (fx> (len txt) 0) txt "Button") handler) nk1 rem1))
-        ((fx= k (ast/NK-INPUT))
-         (make-lowernoderes (tui/v-text-field key st key txt handler) nk1 rem1))
-        ((fx= k (ast/NK-TOGGLE))
-         (make-lowernoderes (tui/v-toggle key st nil handler) nk1 rem1))
-        ((fx= k (ast/NK-IMG))
-         (make-lowernoderes (tui/v-image key st txt) nk1 rem1))
+        ((or (fx>= depth max-d) (fx<= rem1 0)) (make-lowernoderes (tui/v-text next-key st txt) nk1 0))
+        ((fx= k (ast/NK-BIND-TEXT)) (make-lowernoderes (tui/v-text next-key st (resolve-bind-text nd actn vst lims)) nk1 rem1))
+        ((and (text-leaf-kind? k) (null (ast/amlnode-children nd))) (make-lowernoderes (tui/v-text next-key st txt) nk1 rem1))
+        ((fx= k (ast/NK-BTN)) (make-lowernoderes (tui/v-button next-key st (if (fx> (len txt) 0) txt "Button") handler) nk1 rem1))
+        ((fx= k (ast/NK-INPUT)) (make-lowernoderes (tui/v-text-field next-key st next-key txt handler) nk1 rem1))
+        ((fx= k (ast/NK-TOGGLE)) (make-lowernoderes (tui/v-toggle next-key st nil handler) nk1 rem1))
+        ((fx= k (ast/NK-IMG)) (make-lowernoderes (tui/v-image next-key st txt) nk1 rem1))
         (t
-         (let* ((cp (lower-children (ast/amlnode-children nd) styles nk1
-                      (fx+ depth 1) max-d rem1 nil))
-                (kids (lowerkidsres-nodes cp))
-                (nk2 (lowerkidsres-next-key cp))
-                (rem2 (lowerkidsres-rem cp)))
+         (let* ((cp (lower-children (ast/amlnode-children nd) styles actn vst lims nk1 (fx+ depth 1) max-d rem1 nil))
+                (kids (lowerkidsres-nodes cp)) (nk2 (lowerkidsres-next-key cp)) (rem2 (lowerkidsres-rem cp)))
            (cond
-             ((or (fx= k (ast/NK-HSTACK)) (fx= k (ast/NK-GRID)))
-              (make-lowernoderes (tui/v-hstack key st kids) nk2 rem2))
-             ((fx= k (ast/NK-ZSTACK))
-              (make-lowernoderes (tui/v-zstack key st kids) nk2 rem2))
-             ((fx= k (ast/NK-SCROLL))
-              (make-lowernoderes (tui/v-scroll-view key st kids) nk2 rem2))
-             ((fx= k (ast/NK-BOX))
-              (make-lowernoderes (tui/v-box key st kids) nk2 rem2))
-             (t (make-lowernoderes (tui/v-vstack key st kids) nk2 rem2))))))))
+             ((fx= k (ast/NK-GRID))
+              (if (null kids) (make-lowernoderes (tui/v-vstack next-key st nil) nk2 rem2)
+                (let* ((gap (ast/computedstyle-gap-q4 cs))
+                       (row-st (if (fx> gap 0) (tui/style-with-gap (tui/default-style) gap) (tui/default-style)))
+                       (gr (group-grid-rows kids (resolve-grid-cols cs nd) row-st nk2 rem2 nil)))
+                  (make-lowernoderes (tui/v-vstack next-key st (lowerkidsres-nodes gr)) (lowerkidsres-next-key gr) (lowerkidsres-rem gr)))))
+             ((fx= k (ast/NK-HSTACK)) (make-lowernoderes (tui/v-hstack next-key st kids) nk2 rem2))
+             ((fx= k (ast/NK-ZSTACK)) (make-lowernoderes (tui/v-zstack next-key st kids) nk2 rem2))
+             ((fx= k (ast/NK-SCROLL)) (make-lowernoderes (tui/v-scroll-view next-key st kids) nk2 rem2))
+             ((fx= k (ast/NK-BOX)) (make-lowernoderes (tui/v-box next-key st kids) nk2 rem2))
+             (t (make-lowernoderes (tui/v-vstack next-key st kids) nk2 rem2))))))))
+
+  ;; Compile a verified AmlDoc with explicit AMLV1 VmState into a native AlienTouch VNode tree.
+  (def aml-doc-to-touch-vnode-with-state ((doc ast/AmlDoc) (vst (? vm/VmState))
+                                          (limits lim/BrowserLimits)) -> (res/Result tui/VNode str)
+    (let* ((l (lim/browser-clamp-limits limits))
+           (max-d (lim/browserlimits-max-depth l)) (max-n (lim/browserlimits-max-nodes l)))
+      (if (or (fx<= max-d 0) (fx<= max-n 0))
+        (res/Err "ERR_TOUCH_LIMIT: invalid depth or node budget")
+        (res/Ok (lowernoderes-node (lower-node (ast/amldoc-root doc) (ast/amldoc-styles doc)
+                                     (ast/amldoc-actn doc) vst l 1 0 max-d max-n))))))
 
   ;; Compile a verified AmlDoc into a native AlienTouch VNode tree under BrowserLimits.
   (def aml-doc-to-touch-vnode ((doc ast/AmlDoc) (limits lim/BrowserLimits)) -> (res/Result tui/VNode str)
-    (let* ((l (lim/browser-clamp-limits limits))
-           (max-d (lim/browserlimits-max-depth l))
-           (max-n (lim/browserlimits-max-nodes l)))
-      (if (or (fx<= max-d 0) (fx<= max-n 0))
-        (res/Err "ERR_TOUCH_LIMIT: invalid depth or node budget")
-        (res/Ok (lowernoderes-node (lower-node (ast/amldoc-root doc) (ast/amldoc-styles doc) 1 0 max-d max-n))))))
+    (let ((actn (ast/amldoc-actn doc)))
+      (aml-doc-to-touch-vnode-with-state doc (if (null actn) nil (vm/aml-vm-init-state actn)) limits)))
 
-  ;; Collect structural metrics & zero-ambient-authority attestation over a lowered AmlDoc,
-  ;; using identical depth=0 start & max-nodes budget as lower-node (Opus R2 LOW fix!).
+  ;; Paint shell labels with the selected palette without restyling document content.
+  (def- shell-label ((key i64) (dark bool) (text str)) -> tui/VNode
+    (tui/make-vnode (p/AM-VIEW-TEXT) key (tui/default-style)
+      (list (tui/make-propi32 (p/AM-PROP-FG-RGBA) (if dark -252380161 320017151)))
+      (list (tui/make-propstr (p/AM-PROP-TEXT) text)) nil nil (res/None) (res/None)))
+
+  ;; Replace control characters and invalid UTF-8 before untrusted strings reach chrome.
+  (def- chrome-text-loop ((s str) (i i64) (cap i64) (acc !strbuf)) -> str
+    (cond
+      ((fx>= i (len s)) (strbuf-to-str acc))
+      ((fx>= i cap) (strbuf-to-str (strbuf-push-str! acc "...")))
+      (t
+       (let ((cp (uc/utf8-decode-at s i)) (end (uc/utf8-next s i)))
+         (cond
+           ((fx< end 0) (chrome-text-loop s (fx+ i 1) cap (strbuf-push-byte! acc 63)))
+           ((fx> end cap) (strbuf-to-str (strbuf-push-str! acc "...")))
+           ((or (fx< cp 32) (and (fx>= cp 127) (fx<= cp 159)) (fx= cp 1564) (fx= cp 8206) (fx= cp 8207)
+                (and (fx>= cp 8232) (fx<= cp 8238)) (and (fx>= cp 8294) (fx<= cp 8303)))
+            (chrome-text-loop s end cap (strbuf-push-byte! acc 32)))
+           (t (chrome-text-loop s end cap (strbuf-push-str! acc (sub s i end)))))))))
+
+  ;; Bound native chrome text independently of caller or page input length.
+  (def- chrome-text ((s str) (cap i64)) -> str (chrome-text-loop s 0 cap (strbuf-new (fx+ cap 3))))
+
+  ;; Check whether a BrowserShell tab vector and active index pass fail-closed slot bounds.
+  (def- shell-slot-valid? ((sh sh/BrowserShell)) -> bool
+    (let ((nt (len (sh/browsershell-tabs sh))) (aidx (sh/browsershell-active-idx sh)))
+      (and (fx> nt 0) (fx<= nt 1000000) (fx>= aidx -1000000) (fx<= aidx 1000000) (fx= (vs/sec-tab-slot-ok nt aidx) 1))))
+
+  ;; Format bounded address bar text for chrome labels.
+  (def- shell-url-text ((url str)) -> str (if (equal url "") "Address: (empty)" (cat "Address: " (chrome-text url 80))))
+
+  ;; Format Find-in-Page label: when find-idx < 0 emits "(n)", else emits 1-based cursor "(cur/n)".
+  (def- shell-find-text ((bs sess/BrowserSession) (query str) (find-idx i64)) -> str
+    (cond
+      ((and (fx>= find-idx 0) (equal query "")) "Find: (type query)")
+      ((fx> (len query) 256) "Find: query exceeds 256 bytes")
+      (t
+       (let ((root (sess/browsersession-root-box bs)) (q (chrome-text query 24)))
+         (if (null root) (cat "Find: " q (if (fx< find-idx 0) " (0)" " (0/0)"))
+           (let* ((found (rdr/find-in-page root query nil nil 256)) (n (len (rdr/findresult-matches found)))
+                  (suf (if (rdr/findresult-truncated found) "+)" ")")))
+             (if (fx< find-idx 0) (cat "Find: " q " (" (str n) suf)
+               (let ((cur (if (fx<= n 0) 0 (fx+ (mod (if (fx< find-idx 0) 0 find-idx) n) 1))))
+                 (cat "Find: " q " (" (str cur) "/" (str n) suf)))))))))
+
+  ;; Normalize AML auto min/max sentinels across the document subtree at the shell boundary.
+  (def- shell-doc-node ((vn tui/VNode)) -> tui/VNode
+    (let* ((s (tui/vnode-style vn))
+           (s1 (tui/style-with-max
+                 (tui/style-with-min s (if (fx= (tui/style-min-w-q4 s) -1) 0 (tui/style-min-w-q4 s))
+                   (if (fx= (tui/style-min-h-q4 s) -1) 0 (tui/style-min-h-q4 s)))
+                 (if (fx= (tui/style-max-w-q4 s) -1) 536870911 (tui/style-max-w-q4 s))
+                 (if (fx= (tui/style-max-h-q4 s) -1) 536870911 (tui/style-max-h-q4 s)))))
+      (tui/make-vnode (tui/vnode-kind vn) (tui/vnode-key vn) s1 (tui/vnode-props-i32 vn) (tui/vnode-props-str vn)
+        (tui/vnode-binds vn) (shell-doc-kids (tui/vnode-children vn) nil) (tui/vnode-lazy-spec vn) (tui/vnode-scroll-spec vn))))
+
+  ;; Normalize sibling document VNodes iteratively.
+  (def- shell-doc-kids ((nodes (list tui/VNode)) (acc (list tui/VNode))) -> (list tui/VNode)
+    (if (null nodes) (reverse acc) (shell-doc-kids (cdr nodes) (cons (shell-doc-node (car nodes)) acc))))
+
+  ;; Lower only the active audited document, preserving its current reactive values.
+  (def- shell-document ((tab sh/BrowserTab)) -> tui/VNode
+    (let* ((bs (sh/browsertab-session tab)) (doc (sess/browsersession-doc bs))
+           (vst (sess/browsersession-vm-state bs)) (limits (sv/auditpolicy-limits (sess/browsersession-policy bs))))
+      (cond
+        ((sh/browsertab-crashed tab) (shell-label 100007 nil "Tab unavailable"))
+        ((null doc) (shell-label 100007 nil "No document loaded"))
+        (t (match (if (null vst) (aml-doc-to-touch-vnode doc limits) (aml-doc-to-touch-vnode-with-state doc vst limits))
+             ((res/Err _) (shell-label 100007 nil "Document unavailable"))
+             ((res/Ok vn) (shell-doc-node vn)))))))
+
+  ;; Scope scroll and widget identity to a valid navigation token in a negative key namespace.
+  (def- shell-content ((tab sh/BrowserTab) (doc tui/VNode)) -> tui/VNode
+    (let ((token (sh/browsertab-nav-token tab)))
+      (tui/make-vnode (p/AM-VIEW-SCROLL-VIEW) (if (fx> token 0) (fx- 0 token) -1)
+        (tui/style-with-flex (tui/default-style) 1 1 0) (list (tui/make-propi32 (p/AM-PROP-BG-RGBA) -1))
+        nil nil (list doc) (res/None) (res/Some (tui/make-scrollspec 0 0)))))
+
+  ;; Paint trusted chrome behind native text, with a light surface reserved for legacy AML.
+  (def- shell-root ((gap tui/Style) (dark bool) (children (list tui/VNode))) -> tui/VNode
+    (tui/make-vnode (p/AM-VIEW-VSTACK) 100001 gap
+      (list (tui/make-propi32 (p/AM-PROP-BG-RGBA) (if dark 269752575 -168363009)))
+      nil nil children (res/None) (res/None)))
+
+  ;; Admit a projected shell root under `profile`, falling back to a safe placeholder document on rejection.
+  (def- shell-admit-or-fallback ((profile i64) (gap tui/Style) (dark bool) (tab sh/BrowserTab)
+                                 (chrome (list tui/VNode)) (root tui/VNode)) -> tui/VNode
+    (if (fx= (tl/view-admit-err profile (tui/make-view-tree (res/Some root) nil)) 0) root
+      (shell-root gap dark (append chrome (list (shell-content tab (shell-label 100007 nil "Document unavailable")))))))
+
+  ;; Verify untrusted tab sub-surface confinement via AlienOS Desktop roots (KIND-SUB, LAYER-APP, c_in_mask=0).
+  (def touch-tab-surface-confined? ((slot-idx i64) (slot-gen i64) (crashed bool)) -> bool
+    (let ((gen (if (and (fx>= slot-gen 1) (fx<= slot-gen (oua/UI-MAX-ID))) slot-gen 0))
+          (slots (if (and (fx>= slot-idx 0) (fx< slot-idx (oua/UI-MAX-DOM-SLOTS))) slot-idx (oua/UI-MAX-DOM-SLOTS)))
+          (quar (if crashed 1 0)))
+      (and (fx>= gen 1)
+           (oua/os-ui-layer-allowed-core (oua/KIND-SUB) (oua/LAYER-APP) (oua/HOLDER-UNTRUSTED) quar)
+           (oua/os-ui-derive-sub-ok-core 1 0 1 1 1 1 1 gen gen 1 1 1 1 (oua/CAP-SURFACE) (oua/KIND-WINDOW)
+             3 31 0 0 0 1 0 1 4 0 (oua/HOLDER-UNTRUSTED) 1 1 1 slots 1 quar))))
+
+  ;; Derive a bounded audio/PDF indicator pill from caller hint or active tab URL.
+  (def- v10-media-pill-text ((url str) (media-pill str)) -> str
+    (if (not (equal media-pill "")) (cat "Media: " (chrome-text media-pill 48))
+      (let ((n (len url)))
+        (cond
+          ((and (fx>= n 4) (equal (sub url (fx- n 4) n) ".pdf")) "Media: PDF viewer ready")
+          ((and (fx>= n 4) (equal (sub url (fx- n 4) n) ".wav")) "Media: Pure-Alien WAV audio")
+          (t "Media: Standby (PDF / WAV ready)")))))
+
+  ;; Classify transport security label truthfully from the tab URL scheme (never claims TLS on plain http://).
+  (def touch-v10-transport-label ((url str)) -> str
+    (let ((lo (bytes-ascii-downcase url)))
+      (cond
+        ((and (fx>= (len lo) 8) (equal (sub lo 0 8) "https://")) "HTTPS")
+        ((and (fx>= (len lo) 7) (equal (sub lo 0 7) "http://")) "Not Secure (HTTP)")
+        ((or (and (fx>= (len lo) 6) (equal (sub lo 0 6) "aml://"))
+             (and (fx>= (len lo) 6) (equal (sub lo 0 6) "about:"))) "Local Sandbox")
+        (t "No Transport"))))
+
+  ;; Format the AlienOS Shield badge truthfully from surface confinement and active URL scheme.
+  (def- v10-shield-text ((confined bool) (url str) (reader-active bool)) -> str
+    (if (not confined) "AlienOS Shield: confined surface unavailable"
+      (let ((base (cat "AlienOS Shield: AOSN1+AOSD1 Confined | " (touch-v10-transport-label url) " | 0 WebView")))
+        (if reader-active (cat base " | Reader") base))))
+
+  ;; Build a chrome label with canonical AlienTouch a11y role, label, test-id, and optional traits.
+  (def- shell-label-a11y ((key i64) (dark bool) (rtl bool) (text str) (role str)
+                          (label str) (tid str) (traits i64)) -> tui/VNode
+    (let ((n3 (dsl/p-test-id (dsl/p-a11y-label (dsl/p-a11y-role (dsl/p-text-align (shell-label key dark text) (if rtl 2 0)) role) label) tid)))
+      (if (fx> traits 0) (dsl/p-a11y-traits n3 traits) n3)))
+
+  ;; Build an accessible 44pt+ chrome button with canonical role="button", label, and test-id.
+  (def- shell-btn-a11y ((key i64) (dark bool) (rtl bool) (txt str) (lbl str) (tid str) (hid i64) (traits i64)) -> tui/VNode
+    (let* ((btn (dsl/p-fg (dsl/p-text-align (tui/v-button key (tui/style-with-min (tui/default-style) 704 704) txt hid) (if rtl 2 0))
+                  (if dark -252380161 320017151)))
+           (n3 (dsl/p-test-id (dsl/p-a11y-label (dsl/p-a11y-role btn "button") lbl) tid)))
+      (if (fx> traits 0) (dsl/p-a11y-traits n3 traits) n3)))
+
+  ;; Project tabs in order as legacy labels (`a11y=nil`) or accessible 44pt+ buttons (`a11y=t`).
+  (def- shell-tab-items ((tabs (vec sh/BrowserTab)) (active-id i64) (dark bool) (rtl bool) (a11y bool)
+                         (i i64) (acc (list tui/VNode))) -> (list tui/VNode)
+    (if (fx>= i (len tabs)) (reverse acc)
+      (let* ((tab (at tabs i)) (slot (sh/browsertab-slot-idx tab))
+             (active (fx= (sh/browsertab-tab-id tab) active-id))
+             (title (chrome-text (sh/browsertab-title tab) 12))
+             (txt (cat (if active "Active: " "Tab: ") title))
+             (nd (if a11y
+                   (shell-btn-a11y (fx+ 100016 slot) dark rtl txt (cat "Tab " title) (cat "ab-tab-" (str slot)) (fx+ slot 1) (if active 2 0))
+                   (shell-label (fx+ 100016 slot) dark txt))))
+        (shell-tab-items tabs active-id dark rtl a11y (fx+ i 1) (cons nd acc)))))
+
+  ;; Shared legacy V9/V10 shell projector controlled by `v10` flag.
+  (def- shell-to-vnode-legacy ((sh sh/BrowserShell) (dark bool) (reader-mode bool)
+                                (find-query str) (media-pill str) (v10 bool)) -> tui/VNode
+    (let* ((base (tui/default-style)) (gap (tui/style-with-gap base 128)))
+      (if (not (shell-slot-valid? sh))
+        (shell-root gap dark
+          (append (list (shell-label 100003 dark "Address: (unavailable)")
+                        (shell-label 100004 dark (if v10 "AlienOS Shield: tab unavailable" "Security Shield: tab unavailable")))
+                  (if v10 (list (shell-label 100006 dark "Media: unavailable") (shell-label 100007 dark "Tab unavailable"))
+                      (list (shell-label 100007 dark "Tab unavailable")))))
+        (let* ((tab (sh/shell-active-tab sh)) (bs (sh/browsertab-session tab)) (url (sh/browsertab-url tab))
+               (crashed (sh/browsertab-crashed tab))
+               (ok (if v10 (touch-tab-surface-confined? (sh/browsertab-slot-idx tab) (sh/browsertab-slot-gen tab) crashed) (not crashed)))
+               (rdr-on (and reader-mode (sh/browsertab-reader-mode tab)))
+               (shield (cond (v10 (v10-shield-text ok url rdr-on)) (crashed "Security Shield: tab unavailable")
+                         (rdr-on "Security Shield: 0 WebView | 350 Lean 4 Proofs | Pure Alien | Reader")
+                         (t "Security Shield: 0 WebView | 350 Lean 4 Proofs | Pure Alien")))
+               (rows (group-grid-rows (shell-tab-items (sh/browsershell-tabs sh) (sh/browsertab-tab-id tab) dark nil nil 0 nil)
+                       (if v10 4 2) gap 100032 4 nil))
+               (head (list (tui/v-vstack 100002 base (lowerkidsres-nodes rows))
+                           (shell-label 100003 dark (shell-url-text url)) (shell-label 100004 dark shield)))
+               (chrome (if v10 (append head (list (shell-label 100006 dark (if ok (v10-media-pill-text url media-pill) "Media: unavailable")))) head))
+               (content (shell-content tab (if ok (shell-document tab) (shell-label 100007 dark "Tab unavailable"))))
+               (tail (if (or (equal find-query "") (not ok)) (list content)
+                       (list (shell-label 100005 dark (shell-find-text bs find-query -1)) content))))
+          (shell-admit-or-fallback (p/AM-PROFILE-LEGACY-V1) gap dark tab chrome (shell-root gap dark (append chrome tail)))))))
+
+  ;; Project an existing shell into native chrome and document widgets (V9 API).
+  (def browser-shell-to-touch-vnode ((sh sh/BrowserShell) (dark bool) (reader-mode bool) (find-query str)) -> tui/VNode
+    (shell-to-vnode-legacy sh dark reader-mode find-query "" nil))
+
+  ;; V10 AlienTouch bridge projection with AOSN1+AOSD1 confinement, truthful transport label, and media pill.
+  (def browser-shell-to-touch-vnode-v10 ((sh sh/BrowserShell) (dark bool) (reader-mode bool)
+                                         (find-query str) (media-pill str)) -> tui/VNode
+    (shell-to-vnode-legacy sh dark reader-mode find-query media-pill t))
+
+  ;; Fixed 8-byte ADML v1 salt for mobile browser bookmark WAL frames (corruption/truncation detection).
+  (def- wal-bm-salt () -> str "ABV11BM!")
+
+  ;; Recursively add bookmark URLs into a BrowserWalState.
+  (def- wal-add-bms ((bms (list str)) (st wal/BrowserWalState)) -> (res/Result wal/BrowserWalState str)
+    (if (null bms) (res/Ok st)
+      (match (wal/browser-wal-append-bookmark st (car bms) (car bms))
+        ((res/Err e) (res/Err e)) ((res/Ok st1) (wal-add-bms (cdr bms) st1)))))
+
+  ;; Encode browser bookmarks into a commit-trailer-framed ADML v1 WAL via browser.storage_wal.
+  (def touch-wal-bookmarks-encode ((bookmarks (list str))) -> (res/Result str str)
+    (match (wal-add-bms bookmarks (wal/browser-wal-empty))
+      ((res/Err e) (res/Err e)) ((res/Ok st) (wal/browser-wal-encode st (wal-bm-salt)))))
+
+  ;; Summarize a commit-trailer-framed ADML v1 bookmark WAL, failing closed on corruption or truncation.
+  (def touch-wal-bookmarks-summary ((wal-bytes str)) -> str
+    (if (equal wal-bytes "") "Bookmarks: 0 (ADML v1 WAL empty)"
+      (match (wal/browser-wal-decode wal-bytes (wal-bm-salt))
+        ((res/Ok st) (let ((nb (len (wal/browserwalstate-bookmarks st))))
+                       (cat "Bookmarks: " (str nb) " (ADML v1 WAL LSN " (str nb) ")")))
+        ((res/Err e) (cat "Bookmarks: WAL err (" (chrome-text e 40) ")")))))
+
+  ;; Case-insensitive ASCII prefix match helper for Omnibox instant bookmark/history filtering.
+  (def- omnibox-filter-loop ((xs (list str)) (plo str) (rem i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= rem 0)) (reverse acc)
+      (let* ((x (car xs)) (tlo (bytes-ascii-downcase x)) (pn (len plo)))
+        (if (or (equal plo "") (and (fx<= pn (len tlo)) (equal (sub tlo 0 pn) plo)))
+          (omnibox-filter-loop (cdr xs) plo (fx- rem 1) (cons x acc))
+          (omnibox-filter-loop (cdr xs) plo rem acc)))))
+
+  ;; Slice an omnibox search prefix to at most `cap` bytes without appending `"..."` ellipsis.
+  (def- prefix-cap ((s str) (cap i64)) -> str
+    (if (fx> (len s) cap) (sub s 0 cap) s))
+
+  ;; Instant Omnibox prefix filter over bookmark/history strings (matches up to 32 entries).
+  (def touch-omnibox-filter ((entries (list str)) (prefix str)) -> (list str)
+    (omnibox-filter-loop entries (bytes-ascii-downcase (prefix-cap prefix 64)) 32 nil))
+
+  ;; Filter decoded WAL bookmark pairs directly by case-insensitive ASCII URL prefix.
+  (def- wal-filter-pairs ((ps (list (pair str str))) (plo str) (rem i64) (acc (list str))) -> (list str)
+    (if (or (null ps) (fx<= rem 0)) (reverse acc)
+      (let* ((u (car (car ps))) (tlo (bytes-ascii-downcase u)) (pn (len plo)))
+        (if (or (equal plo "") (and (fx<= pn (len tlo)) (equal (sub tlo 0 pn) plo)))
+          (wal-filter-pairs (cdr ps) plo (fx- rem 1) (cons u acc))
+          (wal-filter-pairs (cdr ps) plo rem acc)))))
+
+  ;; Decode ADML v1 bookmark WAL via browser.storage_wal and filter bookmark URLs by prefix.
+  (def touch-wal-bookmarks-filter ((wal-bytes str) (prefix str)) -> (list str)
+    (if (equal wal-bytes "") nil
+      (match (wal/browser-wal-decode wal-bytes (wal-bm-salt))
+        ((res/Ok st) (wal-filter-pairs (wal/browserwalstate-bookmarks st)
+                       (bytes-ascii-downcase (prefix-cap prefix 64)) 32 nil))
+        ((res/Err _) nil))))
+
+  ;; V11 AlienTouch bridge projection (preserves V11 title, `ab-v11-*` test IDs, and `(n)` Find badge).
+  (def browser-shell-to-touch-vnode-v11 ((sh sh/BrowserShell) (dark bool) (reader-mode bool)
+                                         (rtl bool) (find-query str) (media-pill str) (wal-bytes str)) -> tui/VNode
+    (let* ((base (tui/default-style)) (gap (tui/style-with-gap base 128))
+           (title-nd (shell-label-a11y 100008 dark rtl "AlienBrowser V11" "header" "AlienBrowser V11" "ab-v11-title" 1)))
+      (if (not (shell-slot-valid? sh))
+        (shell-root gap dark
+          (list title-nd
+                (shell-label-a11y 100003 dark rtl "Address: (unavailable)" "text" "Address unavailable" "ab-v11-url" 0)
+                (shell-label-a11y 100004 dark rtl "AlienOS Shield: tab unavailable" "text" "Shield unavailable" "ab-v11-shield" 0)
+                (shell-label-a11y 100007 dark rtl "Tab unavailable" "text" "Tab unavailable" "ab-v11-body" 0)))
+        (let* ((tab (sh/shell-active-tab sh)) (bs (sh/browsertab-session tab)) (url (sh/browsertab-url tab))
+               (confined (touch-tab-surface-confined? (sh/browsertab-slot-idx tab) (sh/browsertab-slot-gen tab) (sh/browsertab-crashed tab)))
+               (reader-on (and reader-mode (sh/browsertab-reader-mode tab)))
+               (url-txt (shell-url-text url)) (wal-txt (touch-wal-bookmarks-summary wal-bytes))
+               (shield (v10-shield-text confined url reader-on))
+               (pill (if confined (v10-media-pill-text url media-pill) "Media: unavailable"))
+               (rows (group-grid-rows (shell-tab-items (sh/browsershell-tabs sh) (sh/browsertab-tab-id tab) dark rtl t 0 nil)
+                       4 gap 100032 4 nil))
+               (chrome (list title-nd
+                             (tui/v-vstack 100002 base (lowerkidsres-nodes rows))
+                             (shell-label-a11y 100003 dark rtl url-txt "text" url-txt "ab-v11-url" 0)
+                             (shell-label-a11y 100009 dark rtl (if rtl "Dir: RTL" "Dir: LTR") "text" "Layout direction" "ab-v11-dir" 0)
+                             (shell-label-a11y 100010 dark rtl (if reader-on "Reader Mode: Active" "Reader Mode: Off") "text" "Reader mode" "ab-v11-reader" 0)
+                             (shell-label-a11y 100011 dark rtl wal-txt "text" wal-txt "ab-v11-wal" 0)
+                             (shell-label-a11y 100004 dark rtl shield "text" shield "ab-v11-shield" 0)
+                             (shell-label-a11y 100006 dark rtl pill "text" pill "ab-v11-media" 0)))
+               (content (shell-content tab (if confined (shell-document tab)
+                                             (shell-label-a11y 100007 dark rtl "Tab unavailable" "text" "Tab unavailable" "ab-v11-body" 0))))
+               (tail (if (or (equal find-query "") (not confined))
+                       (list content)
+                       (let ((ft (shell-find-text bs find-query -1)))
+                         (list (shell-label-a11y 100005 dark rtl ft "text" ft "ab-v11-find" 0) content)))))
+          (shell-admit-or-fallback (p/AM-PROFILE-WAVE3-V1) gap dark tab chrome (shell-root gap dark (append chrome tail)))))))
+
+  ;; Format Omnibox instant filter summary from ADML v1 WAL bookmarks and prefix query.
+  (def- shell-omnibox-summary ((wal-bytes str) (query str)) -> str
+    (if (equal query "") "Omnibox: ready (Search bookmarks/history)"
+      (let ((hits (touch-wal-bookmarks-filter wal-bytes query)))
+        (if (null hits) (cat "Omnibox: 0 matches for " (chrome-text query 24))
+          (cat "Omnibox: " (str (len hits)) " match(es) -> " (chrome-text (car hits) 40))))))
+
+  ;; V12 Wave 17E AlienTouch bridge projection: canonical iOS/Android a11y roles ("header", "button",
+  ;; "text"), prefers-color-scheme Dark/Light toggle, Find-in-Page bar (toggle + counter + Next/Close),
+  ;; Omnibox instant bookmark prefix filter, LTR/RTL, Reader Mode, and ADML v1 WAL summary.
+  (def browser-shell-to-touch-vnode-v12 ((sh sh/BrowserShell) (dark bool) (reader-mode bool)
+                                         (rtl bool) (find-open bool) (find-query str) (find-idx i64)
+                                         (omnibox-query str) (media-pill str) (wal-bytes str)) -> tui/VNode
+    (let* ((base (tui/default-style)) (gap (tui/style-with-gap base 128))
+           (title-nd (shell-label-a11y 100008 dark rtl "AlienBrowser V12" "header" "AlienBrowser V12" "ab-v12-title" 1)))
+      (if (not (shell-slot-valid? sh))
+        (shell-root gap dark
+          (list title-nd
+                (shell-label-a11y 100003 dark rtl "Address: (unavailable)" "text" "Address unavailable" "ab-v12-url" 0)
+                (shell-label-a11y 100004 dark rtl "AlienOS Shield: tab unavailable" "text" "Shield unavailable" "ab-v12-shield" 0)
+                (shell-label-a11y 100007 dark rtl "Tab unavailable" "text" "Tab unavailable" "ab-v12-body" 0)))
+        (let* ((tab (sh/shell-active-tab sh)) (bs (sh/browsertab-session tab)) (url (sh/browsertab-url tab))
+               (confined (touch-tab-surface-confined? (sh/browsertab-slot-idx tab) (sh/browsertab-slot-gen tab) (sh/browsertab-crashed tab)))
+               (reader-on (and reader-mode (sh/browsertab-reader-mode tab)))
+               (url-txt (shell-url-text url)) (omni-txt (shell-omnibox-summary wal-bytes omnibox-query))
+               (wal-txt (touch-wal-bookmarks-summary wal-bytes)) (shield (v10-shield-text confined url reader-on))
+               (pill (if confined (v10-media-pill-text url media-pill) "Media: unavailable"))
+               (rows (group-grid-rows (shell-tab-items (sh/browsershell-tabs sh) (sh/browsertab-tab-id tab) dark rtl t 0 nil)
+                       4 gap 100032 4 nil))
+               (chrome (list title-nd
+                             (tui/v-vstack 100002 base (lowerkidsres-nodes rows))
+                             (shell-label-a11y 100003 dark rtl url-txt "text" url-txt "ab-v12-url" 0)
+                             (shell-label-a11y 100015 dark rtl omni-txt "text" omni-txt "ab-v12-omni" 0)
+                             (tui/v-hstack 100012 gap
+                               (list (shell-btn-a11y 100013 dark rtl (if dark "Light Theme" "Dark Theme")
+                                       "Toggle prefers-color-scheme theme" "ab-v12-theme-btn" 20 0)
+                                     (shell-btn-a11y 100014 dark rtl (if find-open "Hide Find" "Find")
+                                       "Toggle Find in Page bar" "ab-v12-find-btn" 22 0)))
+                             (shell-label-a11y 100009 dark rtl (if rtl "Dir: RTL" "Dir: LTR") "text" "Layout direction" "ab-v12-dir" 0)
+                             (shell-label-a11y 100043 dark rtl (if dark "Theme: Dark (prefers-color-scheme)" "Theme: Light (prefers-color-scheme)")
+                               "text" "Color scheme" "ab-v12-theme" 0)
+                             (shell-label-a11y 100010 dark rtl (if reader-on "Reader Mode: Active" "Reader Mode: Off") "text" "Reader mode" "ab-v12-reader" 0)
+                             (shell-label-a11y 100011 dark rtl wal-txt "text" wal-txt "ab-v12-wal" 0)
+                             (shell-label-a11y 100004 dark rtl shield "text" shield "ab-v12-shield" 0)
+                             (shell-label-a11y 100006 dark rtl pill "text" pill "ab-v12-media" 0)))
+               (content (shell-content tab (if confined (shell-document tab)
+                                             (shell-label-a11y 100007 dark rtl "Tab unavailable" "text" "Tab unavailable" "ab-v12-body" 0))))
+               (tail (if (and find-open confined)
+                       (let ((ft (shell-find-text bs find-query find-idx)))
+                         (list (tui/v-hstack 100005 gap
+                                 (list (shell-label-a11y 100040 dark rtl ft "text" ft "ab-v12-find-count" 0)
+                                       (shell-btn-a11y 100041 dark rtl "Next" "Next find match" "ab-v12-find-next" 24 0)
+                                       (shell-btn-a11y 100042 dark rtl "Close" "Close find bar" "ab-v12-find-close" 25 0)))
+                               content))
+                       (list content))))
+          (shell-admit-or-fallback (p/AM-PROFILE-WAVE3-V1) gap dark tab chrome (shell-root gap dark (append chrome tail)))))))
+
+  ;; Look up a string property by prop-id on a VNode prop list, returning "" when absent.
+  (def- vnode-str-prop ((ps (list tui/PropStr)) (pid i64)) -> str
+    (cond ((null ps) "") ((fx= (tui/propstr-prop-id (car ps)) pid) (tui/propstr-val (car ps))) (t (vnode-str-prop (cdr ps) pid))))
+
+  ;; Look up an i32 property by prop-id on a VNode prop list, returning fallback when absent.
+  (def- vnode-i32-prop ((ps (list tui/PropI32)) (pid i64) (fallback i64)) -> i64
+    (cond ((null ps) fallback) ((fx= (tui/propi32-prop-id (car ps)) pid) (tui/propi32-val (car ps))) (t (vnode-i32-prop (cdr ps) pid fallback))))
+
+  ;; Map canonical native AlienTouch role string or VNode view kind to A11yNode role symbol.
+  (def- vnode-a11y-role ((kind i64) (rstr str)) -> sym
+    (cond
+      ((or (equal rstr "header") (equal rstr "heading")) 'heading)
+      ((equal rstr "button") 'button) ((equal rstr "tab") 'tab) ((equal rstr "textbox") 'textbox)
+      ((equal rstr "switch") 'switch) ((equal rstr "link") 'link) ((equal rstr "searchbox") 'searchbox)
+      ((equal rstr "dialog") 'dialog) ((fx= kind (p/AM-VIEW-BUTTON)) 'button)
+      ((fx= kind (p/AM-VIEW-TEXT-FIELD)) 'textbox) ((fx= kind (p/AM-VIEW-TOGGLE)) 'switch)
+      ((fx= kind (p/AM-VIEW-TEXT)) 'text) (t 'group)))
+
+  ;; Convert a VNode subtree into a touch.primitives A11yNode tree preserving reading order and geometry.
+  (def- vnode-to-a11y ((vn tui/VNode) (ord i64)) -> prim/A11yNode
+    (let* ((kind (tui/vnode-kind vn)) (ps (tui/vnode-props-str vn)) (pi (tui/vnode-props-i32 vn))
+           (role (vnode-a11y-role kind (vnode-str-prop ps (p/AM-PROP-A11Y-ROLE))))
+           (lbl0 (vnode-str-prop ps (p/AM-PROP-A11Y-LABEL)))
+           (traits (vnode-i32-prop pi (p/AM-PROP-A11Y-TRAITS) 0))
+           (heading? (or (eq role 'heading) (not (fx= (fxand traits 1) 0))))
+           (inter (or (fx= kind (p/AM-VIEW-BUTTON)) (fx= kind (p/AM-VIEW-TEXT-FIELD))
+                      (fx= kind (p/AM-VIEW-TOGGLE)) (not (null (tui/vnode-binds vn)))))
+           (st (tui/vnode-style vn)))
+      (prim/make-A11yNode (tui/vnode-key vn) (if heading? 'heading role)
+        (if (equal lbl0 "") (vnode-str-prop ps (p/AM-PROP-TEXT)) lbl0)
+        inter (or inter heading?) (not (fx= (fxand traits 4) 0)) nil nil nil
+        (if heading? 1 0) (vnode-i32-prop pi (p/AM-PROP-Z-INDEX) 0) ord
+        (if (fx> (tui/style-w-q4 st) (tui/style-min-w-q4 st)) (tui/style-w-q4 st) (tui/style-min-w-q4 st))
+        (if (fx> (tui/style-h-q4 st) (tui/style-min-h-q4 st)) (tui/style-h-q4 st) (tui/style-min-h-q4 st))
+        (vnodes-to-a11y (tui/vnode-children vn) 0 nil))))
+
+  ;; Project sibling VNodes to A11yNodes in source order.
+  (def- vnodes-to-a11y ((vs (list tui/VNode)) (idx i64) (acc (list prim/A11yNode))) -> (list prim/A11yNode)
+    (if (null vs) (reverse acc) (vnodes-to-a11y (cdr vs) (fx+ idx 1) (cons (vnode-to-a11y (car vs) idx) acc))))
+
+  ;; Run touch.primitives lint-a11y and focus-order on a rendered AlienTouch browser VNode tree.
+  (def touch-browser-a11y-audit ((root tui/VNode)) -> TouchA11yAudit
+    (let* ((aroot (vnode-to-a11y root 0)) (issues (prim/lint-a11y aroot)) (order (prim/focus-order aroot)))
+      (make-toucha11yaudit issues order (and (null issues) (not (null order))))))
+
+  ;; Collect structural metrics & zero-ambient-authority attestation over a lowered AmlDoc.
   (def- count-summary ((nd ast/AmlNode) (depth i64) (max-d i64) (rem i64)
                        (vn i64) (bt i64) (inp i64) (img i64) (md i64)) -> (vec i64)
-    (let* ((k (ast/amlnode-kind nd))
-           (vn1 (fx+ vn 1))
-           (rem1 (fx- rem 1))
+    (let* ((k (ast/amlnode-kind nd)) (vn1 (fx+ vn 1)) (rem1 (fx- rem 1))
            (bt1 (if (fx= k (ast/NK-BTN)) (fx+ bt 1) bt))
            (inp1 (if (or (fx= k (ast/NK-INPUT)) (fx= k (ast/NK-TOGGLE))) (fx+ inp 1) inp))
-           (img1 (if (fx= k (ast/NK-IMG)) (fx+ img 1) img))
-           (md1 (if (fx> depth md) depth md)))
-      (if (or (fx>= depth max-d) (fx<= rem1 0))
-        (vec vn1 bt1 inp1 img1 md1 0)
+           (img1 (if (fx= k (ast/NK-IMG)) (fx+ img 1) img)) (md1 (if (fx> depth md) depth md)))
+      (if (or (fx>= depth max-d) (fx<= rem1 0)) (vec vn1 bt1 inp1 img1 md1 0)
         (count-summary-kids (ast/amlnode-children nd) (fx+ depth 1) max-d rem1 vn1 bt1 inp1 img1 md1))))
 
+  ;; Fold structural summary counts across sibling AmlNodes.
   (def- count-summary-kids ((cs (list ast/AmlNode)) (depth i64) (max-d i64) (rem i64)
                             (vn i64) (bt i64) (inp i64) (img i64) (md i64)) -> (vec i64)
-    (if (or (null cs) (fx<= rem 0))
-      (vec vn bt inp img md rem)
+    (if (or (null cs) (fx<= rem 0)) (vec vn bt inp img md rem)
       (let ((r (count-summary (car cs) depth max-d rem vn bt inp img md)))
         (count-summary-kids (cdr cs) depth max-d (at r 5) (at r 0) (at r 1) (at r 2) (at r 3) (at r 4)))))
 
+  ;; Compute structural & zero-ambient-authority summary of an AmlDoc under BrowserLimits.
   (def aml-doc-touch-summary ((doc ast/AmlDoc) (limits lim/BrowserLimits)) -> TouchBridgeSummary
     (let* ((l (lim/browser-clamp-limits limits))
-           (r (count-summary (ast/amldoc-root doc) 0 (lim/browserlimits-max-depth l)
-                (lim/browserlimits-max-nodes l) 0 0 0 0 0))
-           (zero-amb (fx= (ast/capmanifest-cap-mask (ast/amldoc-caps doc)) 0)))
-      (make-touchbridgesummary (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) zero-amb))))
+           (r (count-summary (ast/amldoc-root doc) 0 (lim/browserlimits-max-depth l) (lim/browserlimits-max-nodes l) 0 0 0 0 0)))
+      (make-touchbridgesummary (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (fx= (ast/capmanifest-cap-mask (ast/amldoc-caps doc)) 0))))
+
+  ;; Shared constructor for TouchBridgeSession from doc, state, limits, and scroll offset.
+  (def- build-bridge-session ((doc ast/AmlDoc) (vst (? vm/VmState))
+                              (limits lim/BrowserLimits) (scroll-y i64)) -> (res/Result TouchBridgeSession str)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (match (aml-doc-to-touch-vnode-with-state doc vst l)
+        ((res/Err e) (res/Err e))
+        ((res/Ok vn) (res/Ok (make-touchbridgesession doc vst l vn (aml-doc-touch-summary doc l) scroll-y 1))))))
+
+  ;; Create a new bidirectional TouchBridgeSession from a verified AmlDoc under BrowserLimits.
+  (def touch-bridge-new ((doc ast/AmlDoc) (limits lim/BrowserLimits)) -> (res/Result TouchBridgeSession str)
+    (let ((actn (ast/amldoc-actn doc)))
+      (build-bridge-session doc (if (null actn) nil (vm/aml-vm-init-state actn)) limits 0)))
+
+  ;; Construct a TouchBridgeSession directly from an active BrowserSession's doc, VmState, and scroll offset.
+  (def touch-bridge-from-session ((bsess sess/BrowserSession)) -> (res/Result TouchBridgeSession str)
+    (let ((doc (sess/browsersession-doc bsess)))
+      (if (null doc) (res/Err "ERR_TOUCH_EMPTY: BrowserSession has no loaded document")
+        (build-bridge-session doc (sess/browsersession-vm-state bsess)
+          (sv/auditpolicy-limits (sess/browsersession-policy bsess)) (sess/browsersession-scroll-y-q4 bsess)))))
+
+  ;; Run one AMLV1 action handler from a TouchEvent, re-lower the VNode tree, and return TouchDispatchResult.
+  (def- dispatch-aml-action ((ts TouchBridgeSession) (handler-id i64) (arg vm/VmVal)) -> (res/Result TouchDispatchResult str)
+    (let* ((doc (touchbridgesession-doc ts)) (actn (ast/amldoc-actn doc))
+           (vst (touchbridgesession-vm-state ts)) (lims (touchbridgesession-limits ts)))
+      (cond
+        ((fx<= handler-id 0) (res/Ok (make-touchdispatchresult ts (touchbridgesession-vnode ts) nil (touchbridgesession-summary ts) nil)))
+        ((or (null actn) (null vst)) (res/Err "ERR_TOUCH_ACTION: document has no reactive AMLV1 state"))
+        (t
+         (match (vm/aml-vm-run-handler actn vst (fx- handler-id 1) arg nil lims)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ro)
+            (let ((vst1 (vm/vmrunok-state ro)))
+              (match (aml-doc-to-touch-vnode-with-state doc vst1 lims)
+                ((res/Err e) (res/Err e))
+                ((res/Ok vn1)
+                 (let* ((sum1 (aml-doc-touch-summary doc lims))
+                        (ts1 (make-touchbridgesession doc vst1 lims vn1 sum1 (touchbridgesession-scroll-y-q4 ts) (fx+ (touchbridgesession-rev ts) 1))))
+                   (res/Ok (make-touchdispatchresult ts1 vn1 t sum1 (vm/vmrunok-effects ro)))))))))))))
+
+  ;; Dispatch a native AlienTouch UI event (`TouchTap`, `TouchTextInput`, `TouchToggle`, `TouchScroll`).
+  (def touch-bridge-dispatch ((ts TouchBridgeSession) (ev TouchEvent)) -> (res/Result TouchDispatchResult str)
+    (match ev
+      ((TouchTap hid) (dispatch-aml-action ts hid (vm/VI64 0)))
+      ((TouchTextInput hid txt)
+       (if (fx> (len txt) 65536) (res/Err "ERR_TOUCH_INPUT: text payload exceeds 65536 bytes")
+         (dispatch-aml-action ts hid (vm/VStr txt))))
+      ((TouchToggle hid chk) (dispatch-aml-action ts hid (vm/VBool chk)))
+      ((TouchScroll dy)
+       (let* ((old-y (touchbridgesession-scroll-y-q4 ts)) (raw-y (fx+ old-y dy))
+              (new-y (cond ((fx< raw-y 0) 0) ((fx> raw-y 1073741824) 1073741824) (t raw-y)))
+              (dirty (not (fx= new-y old-y)))
+              (ts1 (if dirty (make-touchbridgesession (touchbridgesession-doc ts) (touchbridgesession-vm-state ts)
+                               (touchbridgesession-limits ts) (touchbridgesession-vnode ts) (touchbridgesession-summary ts)
+                               new-y (fx+ (touchbridgesession-rev ts) 1)) ts)))
+         (res/Ok (make-touchdispatchresult ts1 (touchbridgesession-vnode ts1) dirty (touchbridgesession-summary ts1) nil)))))))

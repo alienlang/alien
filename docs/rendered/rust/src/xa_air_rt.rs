@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -565,34 +565,103 @@ pub fn xa_air_rt_nogc_ext_p(fnm: Val) -> Val {
     (
         (fnm == "rt_sha256_blocks_shani") ||
         (
-            (fnm == "rt_crc32c_hw") ||
+            (fnm == "rt_sha1_blocks_shani") ||
             (
-                (fnm == "rt_aead_hw_probe") ||
+                (fnm == "rt_crc32c_hw") ||
                 (
-                    (fnm == "rt_aead_aes128_ecb_hw") ||
+                    (fnm == "rt_aead_hw_probe") ||
                     (
-                        (fnm == "rt_aead_aes128_gcm_hw") ||
+                        (fnm == "rt_aead_aes128_ecb_hw") ||
                         (
-                            (fnm == "rt_aead_aes256_gcm_hw") ||
+                            (fnm == "rt_aead_aes128_gcm_hw") ||
                             (
-                                (fnm == "rt_aead_chacha20_avx2") ||
+                                (fnm == "rt_aead_aes256_gcm_hw") ||
                                 (
-                                    (fnm == "rt_sha512_hw_probe") ||
+                                    (fnm == "rt_aead_chacha20_avx2") ||
                                     (
-                                        (fnm == "rt_sha512_blocks_hw") ||
+                                        (fnm == "rt_aead_chacha20_avx512") ||
                                         (
-                                            (fnm == "rt_pqc_hw_probe") ||
+                                            (fnm == "rt_aead_aes256_gcm_siv_hw") ||
                                             (
-                                                (fnm == "rt_keccak4x_hw") ||
+                                                (fnm == "rt_sha512_hw_probe") ||
                                                 (
-                                                    (fnm == "rt_keccak1x_hw") ||
+                                                    (fnm == "rt_sha512_blocks_hw") ||
                                                     (
-                                                        (fnm == "rt_pqmul_avx2") ||
+                                                        (fnm == "rt_sha512_blocks_avx512") ||
                                                         (
-                                                            (fnm == "rt_ntt_avx2") ||
+                                                            (fnm == "rt_pqc_hw_probe") ||
                                                             (
-                                                                (fnm == "rt_ffi_bmi2_probe") ||
-                                                                ((fnm == "rt_ffi_leb128_dec_bmi2") || (fnm == "rt_ffi_leb128_enc_bmi2"))
+                                                                (fnm == "rt_keccak4x_hw") ||
+                                                                (
+                                                                    (fnm == "rt_keccak1x_hw") ||
+                                                                    (
+                                                                        (fnm == "rt_pqmul_avx2") ||
+                                                                        (
+                                                                            (fnm == "rt_ntt_avx2") ||
+                                                                            (
+                                                                                (fnm == "rt_ecc_hw_probe") ||
+                                                                                (
+                                                                                    (fnm == "rt_fe25519_mul_hw") ||
+                                                                                    (
+                                                                                        (fnm == "rt_fe25519_sq_hw") ||
+                                                                                        (
+                                                                                            (fnm == "rt_p256_mont_mul_hw") ||
+                                                                                            (
+                                                                                                (fnm == "rt_p256_mont_sq_hw") ||
+                                                                                                (
+                                                                                                    (fnm == "rt_fe25519_add_hw") ||
+                                                                                                    (
+                                                                                                        (fnm == "rt_fe25519_sub_hw") ||
+                                                                                                        (
+                                                                                                            (fnm == "rt_p256_add_hw") ||
+                                                                                                            (
+                                                                                                                (fnm == "rt_p256_sub_hw") ||
+                                                                                                                (
+                                                                                                                    (fnm == "rt_p256_dbl_hw") ||
+                                                                                                                    (
+                                                                                                                        (fnm == "rt_p256_madd_hw") ||
+                                                                                                                        (
+                                                                                                                            (fnm == "rt_fe25519_ed_dbl_hw") ||
+                                                                                                                            (
+                                                                                                                                (fnm == "rt_fe25519_ed_add_hw") ||
+                                                                                                                                (
+                                                                                                                                    (fnm == "rt_ecc_lookup_hw") ||
+                                                                                                                                    (
+                                                                                                                                        (fnm == "rt_modexp_hw_probe") ||
+                                                                                                                                        (
+                                                                                                                                            (fnm == "rt_mont_mul_hw") ||
+                                                                                                                                            (
+                                                                                                                                                (fnm == "rt_mont_sqr_hw") ||
+                                                                                                                                                (
+                                                                                                                                                    (fnm == "rt_mont_gather_hw") ||
+                                                                                                                                                    (
+                                                                                                                                                        (fnm == "rt_mont_rmodn_hw") ||
+                                                                                                                                                        (
+                                                                                                                                                            (fnm == "rt_ffi_bmi2_probe") ||
+                                                                                                                                                            ((fnm == "rt_ffi_leb128_dec_bmi2") || (fnm == "rt_ffi_leb128_enc_bmi2"))
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -622,28 +691,51 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_8 = xa_sb_put("rt_jit_invoke_tramp", vec!["val"], m_7);
     let m_9 = xa_sb_put("rt_sb_longjmp", None, m_8);
     let m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9);
-    let m_11 = xa_sb_put("rt_crc32c_hw", vec!["i64"], m_10);
-    let m_12 = xa_sb_put("rt_aead_hw_probe", vec!["i64"], m_11);
-    let m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["i64"], m_12);
-    let m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["i64"], m_13);
-    let m_15 = xa_sb_put("rt_aead_aes256_gcm_hw", vec!["i64"], m_14);
-    let m_16 = xa_sb_put("rt_aead_chacha20_avx2", vec!["i64"], m_15);
-    let m_17 = xa_sb_put("rt_sha512_hw_probe", vec!["i64"], m_16);
-    let m_18 = xa_sb_put("rt_sha512_blocks_hw", vec!["i64"], m_17);
-    let m_19 = xa_sb_put("rt_pqc_hw_probe", vec!["i64"], m_18);
-    let m_20 = xa_sb_put("rt_keccak4x_hw", vec!["i64"], m_19);
-    let m_21 = xa_sb_put("rt_keccak1x_hw", vec!["i64"], m_20);
-    let m_22 = xa_sb_put("rt_pqmul_avx2", vec!["i64"], m_21);
-    let m_23 = xa_sb_put("rt_ntt_avx2", vec!["i64"], m_22);
-    let m_24 = xa_sb_put("rt_ffi_bmi2_probe", vec!["i64"], m_23);
-    let m_25 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["val"], m_24);
-    let m_26 = xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["val"], m_25);
-    let m_27 = xa_sb_put("rt_b_xa_try", vec!["val"], m_26);
-    let m_28 = xa_sb_put("rt_unwind_return", None, m_27);
-    let m_29 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_28);
-    let m_30 = xa_sb_put("rt_restore_heap_regs", None, m_29);
-    let m_31 = xa_sb_put("xa_init_program", None, m_30);
-    m_31
+    let m_11 = xa_sb_put("rt_sha1_blocks_shani", None, m_10);
+    let m_12 = xa_sb_put("rt_crc32c_hw", vec!["i64"], m_11);
+    let m_13 = xa_sb_put("rt_aead_hw_probe", vec!["i64"], m_12);
+    let m_14 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["i64"], m_13);
+    let m_15 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["i64"], m_14);
+    let m_16 = xa_sb_put("rt_aead_aes256_gcm_hw", vec!["i64"], m_15);
+    let m_17 = xa_sb_put("rt_aead_chacha20_avx2", vec!["i64"], m_16);
+    let m_18 = xa_sb_put("rt_aead_chacha20_avx512", vec!["i64"], m_17);
+    let m_19 = xa_sb_put("rt_aead_aes256_gcm_siv_hw", vec!["i64"], m_18);
+    let m_20 = xa_sb_put("rt_sha512_hw_probe", vec!["i64"], m_19);
+    let m_21 = xa_sb_put("rt_sha512_blocks_hw", vec!["i64"], m_20);
+    let m_22 = xa_sb_put("rt_sha512_blocks_avx512", vec!["i64"], m_21);
+    let m_23 = xa_sb_put("rt_pqc_hw_probe", vec!["i64"], m_22);
+    let m_24 = xa_sb_put("rt_keccak4x_hw", vec!["i64"], m_23);
+    let m_25 = xa_sb_put("rt_keccak1x_hw", vec!["i64"], m_24);
+    let m_26 = xa_sb_put("rt_pqmul_avx2", vec!["i64"], m_25);
+    let m_27 = xa_sb_put("rt_ntt_avx2", vec!["i64"], m_26);
+    let m_28 = xa_sb_put("rt_ecc_hw_probe", vec!["i64"], m_27);
+    let m_29 = xa_sb_put("rt_fe25519_mul_hw", vec!["i64"], m_28);
+    let m_30 = xa_sb_put("rt_fe25519_sq_hw", vec!["i64"], m_29);
+    let m_31 = xa_sb_put("rt_p256_mont_mul_hw", vec!["i64"], m_30);
+    let m_32 = xa_sb_put("rt_p256_mont_sq_hw", vec!["i64"], m_31);
+    let m_33 = xa_sb_put("rt_fe25519_add_hw", vec!["i64"], m_32);
+    let m_34 = xa_sb_put("rt_fe25519_sub_hw", vec!["i64"], m_33);
+    let m_35 = xa_sb_put("rt_p256_add_hw", vec!["i64"], m_34);
+    let m_36 = xa_sb_put("rt_p256_sub_hw", vec!["i64"], m_35);
+    let m_37 = xa_sb_put("rt_p256_dbl_hw", vec!["i64"], m_36);
+    let m_38 = xa_sb_put("rt_p256_madd_hw", vec!["i64"], m_37);
+    let m_39 = xa_sb_put("rt_fe25519_ed_dbl_hw", vec!["i64"], m_38);
+    let m_40 = xa_sb_put("rt_fe25519_ed_add_hw", vec!["i64"], m_39);
+    let m_41 = xa_sb_put("rt_ecc_lookup_hw", vec!["i64"], m_40);
+    let m_42 = xa_sb_put("rt_modexp_hw_probe", vec!["i64"], m_41);
+    let m_43 = xa_sb_put("rt_mont_mul_hw", vec!["i64"], m_42);
+    let m_44 = xa_sb_put("rt_mont_sqr_hw", vec!["i64"], m_43);
+    let m_45 = xa_sb_put("rt_mont_gather_hw", vec!["i64"], m_44);
+    let m_46 = xa_sb_put("rt_mont_rmodn_hw", vec!["i64"], m_45);
+    let m_47 = xa_sb_put("rt_ffi_bmi2_probe", vec!["i64"], m_46);
+    let m_48 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["val"], m_47);
+    let m_49 = xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["val"], m_48);
+    let m_50 = xa_sb_put("rt_b_xa_try", vec!["val"], m_49);
+    let m_51 = xa_sb_put("rt_unwind_return", None, m_50);
+    let m_52 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_51);
+    let m_53 = xa_sb_put("rt_restore_heap_regs", None, m_52);
+    let m_54 = xa_sb_put("xa_init_program", None, m_53);
+    m_54
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -1382,6 +1474,22 @@ pub fn xa_air_rt_fresh_mv_dsts(bs: Val, pfx: Val, st: Val, dsts_rev: Val, vars_r
     }
 }
 
+/// Emits branchless 64-bit SWAR Hamming weight using pure integer ALU ops (ISR-safe, zero CPUID/FP/SIMD).
+pub fn xa_air_rt_emit_popcnt_swar(op: Val, st: Val) -> Val {
+    let s1 = xa_air_rt_emit1("ps_", "i64", "l.shr", vec![op, vec![sym("imm-i"), 1]], st);
+    let m1 = xa_air_rt_emit1("ps_", "i64", "l.and", vec![head(head(s1)), vec![sym("imm-i"), 6148914691236517205]], tail(s1));
+    let x1 = xa_air_rt_emit1("ps_", "i64", "l.sub", vec![op, head(head(m1))], tail(m1));
+    let a2 = xa_air_rt_emit1("ps_", "i64", "l.and", vec![head(head(x1)), vec![sym("imm-i"), 3689348814741910323]], tail(x1));
+    let s2 = xa_air_rt_emit1("ps_", "i64", "l.shr", vec![head(head(x1)), vec![sym("imm-i"), 2]], tail(a2));
+    let b2 = xa_air_rt_emit1("ps_", "i64", "l.and", vec![head(head(s2)), vec![sym("imm-i"), 3689348814741910323]], tail(s2));
+    let x2 = xa_air_rt_emit1("ps_", "i64", "l.add", vec![head(head(a2)), head(head(b2))], tail(b2));
+    let s3 = xa_air_rt_emit1("ps_", "i64", "l.shr", vec![head(head(x2)), vec![sym("imm-i"), 4]], tail(x2));
+    let a3 = xa_air_rt_emit1("ps_", "i64", "l.add", vec![head(head(x2)), head(head(s3))], tail(s3));
+    let x3 = xa_air_rt_emit1("ps_", "i64", "l.and", vec![head(head(a3)), vec![sym("imm-i"), 1085102592571150095]], tail(a3));
+    let p4 = xa_air_rt_emit1("ps_", "i64", "l.mul", vec![head(head(x3)), vec![sym("imm-i"), 72340172838076673]], tail(x3));
+    xa_air_rt_emit1("ps_", "i64", "l.shr", vec![head(head(p4)), vec![sym("imm-i"), 56]], tail(p4))
+}
+
 /// Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not).
 pub fn xa_air_rt_apply_unop(hd: Val, pair_op: Val, st: Val) -> Val {
     let op = head(pair_op);
@@ -1409,6 +1517,8 @@ pub fn xa_air_rt_apply_unop(hd: Val, pair_op: Val, st: Val) -> Val {
         xa_air_rt_emit1("cf_", "f32", "l.cvt.f32.f64", vec![op], st)
     } else if (hd == "popcnt") {
         xa_air_rt_emit1("pc_", "i64", "l.popcnt", vec![op], st)
+    } else if (hd == "popcnt-swar") {
+        xa_air_rt_emit_popcnt_swar(op, st)
     } else if (hd == "clz") {
         xa_air_rt_emit1("lz_", "i64", "l.clz", vec![op], st)
     } else if (hd == "ctz") {
@@ -1635,33 +1745,66 @@ pub fn xa_air_rt_s_put_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx:
 
 /// Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 /// Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
-/// offset only needs to test `base & mask`.
+/// offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
 pub fn xa_air_rt_s_mmio_checked(w: Val, mode: Val, len_2: Val, base: Val, idx: Val, val: Val, st: Val) -> Val {
-    let mask = (if (w == 4) { 3 } else { (if (w == 8) { 7 } else { panic!("{}", "xa-air-rt: invalid MMIO width") }) });
+    let mask = (if (w == 1) { 0 } else { (if (w == 2) { 1 } else { (if (w == 4) { 3 } else { (if (w == 8) { 7 } else { panic!("{}", "xa-air-rt: invalid MMIO width") }) }) }) });
     let native_p = if al_truthy(&(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))) {
         panic!("{}", "Alien-S: MMIO is not supported on wasm32")
     } else {
         true
     };
-    let idx_al = (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(idx), w) == 0));
-    let low = if al_truthy(&(idx_al)) {
-        xa_air_rt_emit1("ma_", "i64", "l.and", vec![base, vec![sym("imm-i"), mask]], st)
+    let vmax = (if (w == 1) { 255 } else { (if (w == 2) { 65535 } else { (if (w == 4) { 4294967295 } else { -1 }) }) });
+    let bchecks = xa_air_rt_s_idx_specs(mode, len_2, idx, w);
+    let vchecks = if (al_truthy(&(val)) && (vmax >= 0) && (!(al_truthy(&(xa_air_rt_s_imm_fits_p(val, vmax)))))) {
+        xa_append_fast(bchecks, vec![vec!["l.ugt", val, vec![sym("imm-i"), vmax]]])
     } else {
-        {
-            let bits = xa_air_rt_emit1("mo_", "i64", "l.or", vec![base, idx], st);
-            xa_air_rt_emit1("ma_", "i64", "l.and", vec![head(head(bits)), vec![sym("imm-i"), mask]], tail(bits))
+        bchecks
+    };
+    if (mask == 0) {
+        if vchecks.is_none() {
+            st
+        } else {
+            xa_air_rt_s_guarded(vchecks, st)
         }
-    };
-    let checks = cons(
-        vec!["l.ne", head(head(low)), vec![sym("imm-i"), 0]],
-        xa_air_rt_s_idx_specs(mode, len_2, idx, w)
-    );
-    let checks_2 = if (al_truthy(&(val)) && (w == 4) && (!(al_truthy(&(xa_air_rt_s_imm_fits_p(val, 4294967295)))))) {
-        xa_append_fast(checks, vec![vec!["l.ugt", val, vec![sym("imm-i"), 4294967295]]])
     } else {
-        checks
+        let idx_al = (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(idx), w) == 0));
+        let low = if al_truthy(&(idx_al)) {
+            xa_air_rt_emit1("ma_", "i64", "l.and", vec![base, vec![sym("imm-i"), mask]], st)
+        } else {
+            {
+                let bits = xa_air_rt_emit1("mo_", "i64", "l.or", vec![base, idx], st);
+                xa_air_rt_emit1("ma_", "i64", "l.and", vec![head(head(bits)), vec![sym("imm-i"), mask]], tail(bits))
+            }
+        };
+        xa_air_rt_s_guarded(cons(vec!["l.ne", head(head(low)), vec![sym("imm-i"), 0]], vchecks), tail(low))
+    }
+}
+
+/// Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list.
+// local
+fn xa_air_rt_isa_attrs(kind: Val, sysreg: Val, st: Val) -> Val {
+    let info = xa_air_isa_info(kind);
+    let _ok = if info.is_none() {
+        panic!("{}", concat("xa-air-rt: unknown ISA intrinsic ", kind))
+    } else {
+        true
     };
-    xa_air_rt_s_guarded(checks_2, tail(low))
+    let arch = nth(0, info);
+    let chain = xa_air_rt_target_chain(xa_air_rt_st_target(st));
+    let _tgt = (if (arch == "x64") { if al_truthy(&(xa_air_rt_in_list_p("x86-64", chain))) {
+        true
+    } else {
+        panic!("{}", concat("Alien-S: x86-64 ISA intrinsic ", kind, " is not supported on this target"))
+    } } else { (if (arch == "a64") { if al_truthy(&(xa_air_rt_in_list_p("aarch64", chain))) {
+        true
+    } else {
+        panic!("{}", concat("Alien-S: AArch64 ISA intrinsic ", kind, " is not supported on this target"))
+    } } else { panic!("{}", concat("Alien-S: unsupported ISA arch for ", kind)) }) });
+    if sysreg.is_none() {
+        vec![vec!["isa", kind]]
+    } else {
+        vec![vec!["isa", kind], vec!["sysreg", sysreg]]
+    }
 }
 
 /// Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
@@ -1700,10 +1843,99 @@ pub fn xa_air_rt_s_mmio_put(extra: Val, vals: Val, st: Val) -> Val {
     xa_air_rt_emit0("l.store.vol", vec![vec![sym("imm-type"), ty], ptr, idx, head(v)], tail(v))
 }
 
+/// Checks 8-byte alignment (unless already proven) and bounds for a 64-bit atomic slice operation.
+pub fn xa_air_rt_s_atomic_checked(extra: Val, len_2: Val, base: Val, idx: Val, st: Val) -> Val {
+    let al_p = head(extra);
+    let mode = xa_air_rt_kw_str(tail(extra));
+    let _chk = if al_truthy(&(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))) {
+        panic!("{}", "Alien-S: atomic slice ops are not supported on wasm32")
+    } else {
+        true
+    };
+    let bchecks = xa_air_rt_s_idx_specs(mode, len_2, idx, 8);
+    if al_truthy(&(al_p)) {
+        if bchecks.is_none() {
+            st
+        } else {
+            xa_air_rt_s_guarded(bchecks, st)
+        }
+    } else {
+        let idx_al = (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(idx), 8) == 0));
+        let low = if al_truthy(&(idx_al)) {
+            xa_air_rt_emit1("aa_", "i64", "l.and", vec![base, vec![sym("imm-i"), 7]], st)
+        } else {
+            {
+                let bits = xa_air_rt_emit1("ao_", "i64", "l.or", vec![base, idx], st);
+                xa_air_rt_emit1("aa_", "i64", "l.and", vec![head(head(bits)), vec![sym("imm-i"), 7]], tail(bits))
+            }
+        };
+        xa_air_rt_s_guarded(cons(vec!["l.ne", head(head(low)), vec![sym("imm-i"), 0]], bchecks), tail(low))
+    }
+}
+
+/// `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+/// index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+/// immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+pub fn xa_air_rt_s_atomic_addr(ptr: Val, idx: Val, st: Val) -> Val {
+    if (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(idx), 8) == 0)) {
+        cons(cons(ptr, idx), st)
+    } else {
+        let r = xa_air_rt_emit1("pa_", "ptr", "l.ptr.add", vec![ptr, idx], st);
+        cons(cons(head(head(r)), vec![sym("imm-i"), 0]), tail(r))
+    }
+}
+
+/// Issues a checked 64-bit acquire atomic load from a byte slice.
+pub fn xa_air_rt_s_atomic_load(extra: Val, vals: Val, st: Val) -> Val {
+    let idx = head(nth(3, vals));
+    let st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st);
+    let ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1);
+    xa_air_rt_emit1_attrs("la_", "i64", "l.load.acq", vec![vec![sym("imm-type"), "i64"], head(head(ad)), tail(head(ad))], vec![vec!["ord", "acq"]], tail(ad))
+}
+
+/// Issues a checked 64-bit release atomic store to a mutable byte slice.
+pub fn xa_air_rt_s_atomic_store(extra: Val, vals: Val, st: Val) -> Val {
+    let idx = head(nth(3, vals));
+    let val = head(nth(4, vals));
+    let st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st);
+    let ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1);
+    xa_air_rt_emit0_attrs("l.store.rel", vec![vec![sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), val], vec![vec!["ord", "rel"]], tail(ad))
+}
+
+/// Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
+pub fn xa_air_rt_s_atomic_cas(extra: Val, vals: Val, st: Val) -> Val {
+    let idx = head(nth(3, vals));
+    let exp = head(nth(4, vals));
+    let des = head(nth(5, vals));
+    let st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st);
+    let ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1);
+    xa_air_rt_emit1_attrs("ac_", "i64", "l.cas", vec![vec![sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), exp, des], vec![vec!["ord", "sc"]], tail(ad))
+}
+
+/// Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
+pub fn xa_air_rt_s_atomic_xadd(extra: Val, vals: Val, st: Val) -> Val {
+    let idx = head(nth(3, vals));
+    let delta = head(nth(4, vals));
+    let st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st);
+    let ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1);
+    xa_air_rt_emit1_attrs("ax_", "i64", "l.xadd", vec![vec![sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), delta], vec![vec!["ord", "sc"]], tail(ad))
+}
+
 /// Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
 pub fn xa_air_rt_s_call_leaf(callee: Val, vals: Val, st: Val) -> Val {
     let ops = xa_air_rt_collect_ops(vals, None);
     xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons(vec![sym("imm-sym"), head(callee)], ops), vec![vec!["nogc", true], vec!["eff", (if al_truthy(&(tail(callee))) { 227 } else { 99 })]], st)
+}
+
+/// Emits a volatile load after rejecting wasm32 targets.
+// local
+fn xa_air_rt_emit_load_vol(mty: Val, vals: Val, st: Val) -> Val {
+    let _chk = if al_truthy(&(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))) {
+        panic!("{}", "Alien-S: MMIO is not supported on wasm32")
+    } else {
+        true
+    };
+    xa_air_rt_emit1("lv_", mty, "l.load.vol", vec![vec![sym("imm-type"), mty], head(nth(0, vals)), head(nth(1, vals))], st)
 }
 
 /// Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
@@ -1735,6 +1967,8 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_emit1("fm_", extra, "l.fma", vec![head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("fmsub")) {
         xa_air_rt_emit1("fms_", extra, "l.fmsub", vec![head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    } else if (kind == sym("f16")) {
+        xa_air_rt_emit1("hf_", tail(extra), head(extra), vec![head(nth(0, vals))], st)
     } else if (kind == sym("s-byte-at")) {
         xa_air_rt_s_byte_at(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     } else if (kind == sym("s-load-u64")) {
@@ -1743,6 +1977,12 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_s_load_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     } else if (kind == sym("s-mmio-load")) {
         xa_air_rt_s_mmio_load(extra, vals, st)
+    } else if (kind == sym("s-atomic-load")) {
+        xa_air_rt_s_atomic_load(extra, vals, st)
+    } else if (kind == sym("s-atomic-cas")) {
+        xa_air_rt_s_atomic_cas(extra, vals, st)
+    } else if (kind == sym("s-atomic-xadd")) {
+        xa_air_rt_s_atomic_xadd(extra, vals, st)
     } else if (kind == sym("s-call-leaf")) {
         xa_air_rt_s_call_leaf(extra, vals, st)
     } else if (kind == sym("load")) {
@@ -1750,7 +1990,9 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
     } else if (kind == sym("load-acq")) {
         xa_air_rt_emit1_attrs("la_", extra, "l.load.acq", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], vec![vec!["ord", "acq"]], st)
     } else if (kind == sym("load-vol")) {
-        xa_air_rt_emit1("lv_", extra, "l.load.vol", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
+        xa_air_rt_emit_load_vol(extra, vals, st)
+    } else if (kind == sym("isa-expr")) {
+        xa_air_rt_emit1_attrs("is_", "i64", "l.isa", xa_air_rt_collect_ops(vals, None), extra, st)
     } else if (kind == sym("xadd")) {
         xa_air_rt_emit1_attrs("xa_", extra, "l.xadd", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], vec![vec!["ord", "sc"]], st)
     } else if (kind == sym("xchg")) {
@@ -1856,6 +2098,12 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_s_put_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
     } else if (kind == sym("s-mmio-put")) {
         xa_air_rt_s_mmio_put(extra, vals, st)
+    } else if (kind == sym("s-atomic-store")) {
+        xa_air_rt_s_atomic_store(extra, vals, st)
+    } else if (kind == sym("s-atomic-cas-void")) {
+        tail(xa_air_rt_s_atomic_cas(extra, vals, st))
+    } else if (kind == sym("s-atomic-xadd-void")) {
+        tail(xa_air_rt_s_atomic_xadd(extra, vals, st))
     } else if (kind == sym("store")) {
         xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("store-rel")) {
@@ -1891,6 +2139,8 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_emit0("l.memset", xa_air_rt_collect_ops(vals, None), st)
     } else if (kind == sym("icache-flush")) {
         xa_air_rt_emit0("l.icache.flush", xa_air_rt_collect_ops(vals, None), st)
+    } else if (kind == sym("isa-void")) {
+        xa_air_rt_emit0_attrs("l.isa", xa_air_rt_collect_ops(vals, None), extra, st)
     } else if (kind == sym("let-mv")) {
         let bs = nth(0, extra);
         let aop = nth(1, extra);
@@ -2508,6 +2758,7 @@ fn xa_air_rt_step_expr_alu(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         (hd == "f32->f64") ||
         (hd == "f64->f32") ||
         (hd == "popcnt") ||
+        (hd == "popcnt-swar") ||
         (hd == "clz") ||
         (hd == "ctz") ||
         (hd == "bswap32") ||
@@ -2586,6 +2837,10 @@ fn xa_air_rt_step_expr_alu(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_eval_args(sym("fmsub"), "f64", vec![nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     } else if (hd == "f32-fmsub") {
         xa_air_rt_eval_args(sym("fmsub"), "f32", vec![nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
+    } else if (hd == "f16-widen") {
+        xa_air_rt_eval_args(sym("f16"), cons("l.f16.widen", "f32"), vec![nth(1, form)], None, kstk, st)
+    } else if (hd == "f16-narrow") {
+        xa_air_rt_eval_args(sym("f16"), cons("l.f16.narrow", "i64"), vec![nth(1, form)], None, kstk, st)
     } else {
         xa_air_rt_step_expr_mem(hd, form, kstk, st)
     }
@@ -2624,6 +2879,12 @@ fn xa_air_rt_step_expr_mem(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_eval_args(sym("s-load-w"), vec![nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), None, kstk, st)
     } else if (hd == "xa-s-mmio-load") {
         xa_air_rt_eval_args(sym("s-mmio-load"), nth(1, form), tail(tail(form)), None, kstk, st)
+    } else if (hd == "xa-s-atomic-load") {
+        xa_air_rt_eval_args(sym("s-atomic-load"), nth(1, form), tail(tail(form)), None, kstk, st)
+    } else if (hd == "xa-s-atomic-cas") {
+        xa_air_rt_eval_args(sym("s-atomic-cas"), nth(1, form), tail(tail(form)), None, kstk, st)
+    } else if (hd == "xa-s-atomic-xadd") {
+        xa_air_rt_eval_args(sym("s-atomic-xadd"), nth(1, form), tail(tail(form)), None, kstk, st)
     } else if ((hd == "xa-s-call-leaf") || (hd == "xa-s-call-leaf-sync")) {
         xa_air_rt_eval_args(sym("s-call-leaf"), cons(xa_air_rt_lbl_str(nth(1, form)), (hd == "xa-s-call-leaf-sync")), tail(tail(form)), None, kstk, st)
     } else if (hd == "load") {
@@ -2640,6 +2901,13 @@ fn xa_air_rt_step_expr_mem(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
     } else if (hd == "load-vol") {
         let mty = xa_air_rt_parse_ty(nth(1, form));
         xa_air_rt_eval_args(sym("load-vol"), mty, vec![nth(2, form), nth(3, form)], None, kstk, st)
+    } else if (hd == "isa") {
+        let kind = nth(1, form);
+        let has_sr = (kind == "a64-mrs");
+        let sr = (if al_truthy(&(has_sr)) { nth(2, form) } else { None });
+        let aforms = (if al_truthy(&(has_sr)) { tail(tail(tail(form))) } else { tail(tail(form)) });
+        let attrs = xa_air_rt_isa_attrs(kind, sr, st);
+        xa_air_rt_eval_args(sym("isa-expr"), attrs, aforms, None, kstk, st)
     } else if (hd == "xadd") {
         let mty = xa_air_rt_parse_ty(nth(1, form));
         xa_air_rt_eval_args(sym("xadd"), mty, vec![nth(2, form), nth(3, form), nth(4, form)], None, kstk, st)
@@ -2775,6 +3043,10 @@ pub fn xa_air_rt_step_stmt(form: Val, kstk: Val, st: Val) -> Val {
                 xa_air_rt_eval_args(sym("let-mv-call"), vec![bs, xa_air_rt_lbl_str(nth(1, expr))], tail(tail(expr)), true, kstk1, st)
             } else if (ehd == "call-clo") {
                 xa_air_rt_eval_args(sym("let-mv-clo"), vec![bs], tail(expr), true, kstk1, st)
+            } else if (ehd == "isa") {
+                let kind = nth(1, expr);
+                let attrs = xa_air_rt_isa_attrs(kind, None, st);
+                xa_air_rt_eval_args(sym("let-mv"), vec![bs, "l.isa", None, attrs], tail(tail(expr)), true, kstk1, st)
             } else {
                 panic!("{}", concat("xa-air-rt: unsupported let-mv expr ", (if stringp(ehd) { ehd } else { format_sexp(expr) })));
             }
@@ -2916,6 +3188,12 @@ fn xa_air_rt_step_stmt_ctl(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_eval_args(sym("s-put-w"), vec![nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), true, kstk, st)
     } else if (hd == "xa-s-mmio-put") {
         xa_air_rt_eval_args(sym("s-mmio-put"), nth(1, form), tail(tail(form)), true, kstk, st)
+    } else if (hd == "xa-s-atomic-store") {
+        xa_air_rt_eval_args(sym("s-atomic-store"), nth(1, form), tail(tail(form)), true, kstk, st)
+    } else if (hd == "xa-s-atomic-cas") {
+        xa_air_rt_eval_args(sym("s-atomic-cas-void"), nth(1, form), tail(tail(form)), true, kstk, st)
+    } else if (hd == "xa-s-atomic-xadd") {
+        xa_air_rt_eval_args(sym("s-atomic-xadd-void"), nth(1, form), tail(tail(form)), true, kstk, st)
     } else {
         xa_air_rt_step_stmt_mem(hd, form, kstk, st)
     }
@@ -2947,6 +3225,13 @@ fn xa_air_rt_step_stmt_mem(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0_attrs("l.fence", None, vec![vec!["ord", ord]], st))
     } else if (hd == "spin-hint") {
         xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0("l.spin-hint", None, st))
+    } else if (hd == "isa-void") {
+        let kind = nth(1, form);
+        let has_sr = (kind == "a64-msr");
+        let sr = (if al_truthy(&(has_sr)) { nth(2, form) } else { None });
+        let aforms = (if al_truthy(&(has_sr)) { tail(tail(tail(form))) } else { tail(tail(form)) });
+        let attrs = xa_air_rt_isa_attrs(kind, sr, st);
+        xa_air_rt_eval_args(sym("isa-void"), attrs, aforms, true, kstk, st)
     } else if (hd == "storex") {
         let mty = xa_air_rt_parse_ty(nth(1, form));
         let sc = nth(4, form);

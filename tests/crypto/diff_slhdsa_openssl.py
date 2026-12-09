@@ -1,258 +1,306 @@
-#!/usr/bin/env python3
-"""Alien-First exception: Python is used strictly to call host OpenSSL 3.5+ as an external oracle.
-Live cross-sign / cross-verify interoperability of Alien FIPS 205 SLH-DSA against host OpenSSL 3.5.9.
+#!/usr/bin/python3
+"""Live OpenSSL 3.5.9 differential oracle for FIPS 205 SLH-DSA (all 12 parameter sets).
 
-Compiles tests/crypto/pqc_slhdsa_hpke_test.aln once at -O2 (`--strict-types --caps none`) and tests
-SLH-DSA-SHAKE-128f, SLH-DSA-SHAKE-128s and SLH-DSA-SHA2-128f:
-  1. Keygen parity: OpenSSL generates keypair -> Alien recomputes PK from SK seeds bit-for-bit.
-  2. OpenSSL signs (deterministic & hedged, empty & non-empty context) -> Alien verifies; deterministic
-     signatures are compared bit-for-bit against Alien's own deterministic signature!
-  3. Alien generates keypair & signs -> OpenSSL verifies via `openssl pkeyutl -verify`.
-  4. Tampered signature, tampered message, and wrong context string are rejected by BOTH sides.
-
-Usage: tests/crypto/diff_slhdsa_openssl.py [--seed N]
+Follows the narrow scripting exception of docs/ALIEN-SLHDSA-DESIGN.md Section 5.1:
+Python drives only the compiled pure-Alien oracle binary and the host OpenSSL 3.5.9 CLI,
+with zero Python cryptography dependencies.
 """
 
 import argparse
-import os
+import hashlib
+import json
+import pathlib
 import random
 import shutil
 import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TEST_SRC = "tests/crypto/pqc_slhdsa_hpke_test.aln"
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-# FIPS 205 / RFC 9909 AlgorithmIdentifier OID bytes (06 09 ...)
-ALG_OIDS = {
-    "SLH-DSA-SHA2-128f": bytes.fromhex("0609608648016503040315"),
-    "SLH-DSA-SHAKE-128s": bytes.fromhex("060960864801650304031a"),
-    "SLH-DSA-SHAKE-128f": bytes.fromhex("060960864801650304031b"),
-}
+# (name, n, sig_bytes, oid_tail, fast_default)
+ALL_SETS = (
+    ("SLH-DSA-SHA2-128s",  16,  7856, 20, True),
+    ("SLH-DSA-SHA2-128f",  16, 17088, 21, True),
+    ("SLH-DSA-SHA2-192s",  24, 16224, 22, False),
+    ("SLH-DSA-SHA2-192f",  24, 35664, 23, True),
+    ("SLH-DSA-SHA2-256s",  32, 29792, 24, False),
+    ("SLH-DSA-SHA2-256f",  32, 49856, 25, True),
+    ("SLH-DSA-SHAKE-128s", 16,  7856, 26, False),
+    ("SLH-DSA-SHAKE-128f", 16, 17088, 27, True),
+    ("SLH-DSA-SHAKE-192s", 24, 16224, 28, False),
+    ("SLH-DSA-SHAKE-192f", 24, 35664, 29, True),
+    ("SLH-DSA-SHAKE-256s", 32, 29792, 30, False),
+    ("SLH-DSA-SHAKE-256f", 32, 49856, 31, True),
+)
 
-SIG_LENS = {
-    "SLH-DSA-SHA2-128f": 17088,
-    "SLH-DSA-SHAKE-128s": 7856,
-    "SLH-DSA-SHAKE-128f": 17088,
-}
+ORACLE_SRC = r"""
+(import crypto :as c)
+(import crypto_slhdsa :as slh)
+(import crypto_slhdsa_hash :as h)
+(import crypto_slhdsa_internal :as core)
+(import result :as res)
+
+(def- parse-p ((name str)) -> slh/ParamSet
+  (match (slh/slhdsa-param-from-name name)
+    ((res/Ok p) p)
+    ((res/Err e) (error e))))
+
+(def- parse-ph ((name str)) -> slh/PreHash
+  (cond
+    ((equal name "SHA2-256") (slh/PhSha256))
+    ((equal name "SHA2-384") (slh/PhSha384))
+    ((equal name "SHA2-512") (slh/PhSha512))
+    ((equal name "SHA3-256") (slh/PhSha3_256))
+    ((equal name "SHA3-512") (slh/PhSha3_512))
+    (t (error "unknown ph"))))
+
+(def- unhex ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok b) b)
+    ((res/Err e) (error e))))
+
+(def oracle-keygen ((name str) (seed-hex str)) -> str
+  (let ((p (parse-p name)) (seed (unhex seed-hex)))
+    (match (slh/slhdsa-keygen-from-seed p seed)
+      ((res/Err e) (cat "ERR:" e))
+      ((res/Ok kp)
+       (cat (c/hex-encode (slh/slhdsa-export-pk (slh/slhdsa-keypair-vk kp)))
+            ":"
+            (c/hex-encode (slh/slhdsa-export-sk (slh/slhdsa-keypair-sk kp))))))))
+
+(def oracle-sign-det ((name str) (sk-hex str) (msg-hex str) (ctx-hex str)) -> str
+  (let ((p (parse-p name)) (sk (unhex sk-hex))
+        (msg (unhex msg-hex)) (ctx (unhex ctx-hex)))
+    (match (slh/slhdsa-expand-sk-unchecked p sk)
+      ((res/Err e) (cat "ERR:" e))
+      ((res/Ok esk)
+       (match (slh/slhdsa-sign-expanded-deterministic esk msg ctx)
+         ((res/Err e) (cat "ERR:" e))
+         ((res/Ok sig) (c/hex-encode sig)))))))
+
+(def oracle-sign-rnd ((name str) (sk-hex str) (msg-hex str) (ctx-hex str) (rnd-hex str)) -> str
+  (let ((p (parse-p name)) (sk (unhex sk-hex))
+        (msg (unhex msg-hex)) (ctx (unhex ctx-hex))
+        (rnd (unhex rnd-hex)))
+    (match (slh/slhdsa-expand-sk-unchecked p sk)
+      ((res/Err e) (cat "ERR:" e))
+      ((res/Ok esk)
+       (match (slh/slhdsa-sign-expanded esk msg ctx rnd)
+         ((res/Err e) (cat "ERR:" e))
+         ((res/Ok sig) (c/hex-encode sig)))))))
+
+(def oracle-verify ((name str) (pk-hex str) (msg-hex str) (ctx-hex str) (sig-hex str)) -> i64
+  (let ((p (parse-p name)) (pk (unhex pk-hex))
+        (msg (unhex msg-hex)) (ctx (unhex ctx-hex))
+        (sig (unhex sig-hex)))
+    (if (slh/slhdsa-verify p pk msg ctx sig) 1 0)))
+
+(def oracle-hash-sign-det ((name str) (ph-name str) (sk-hex str) (msg-hex str) (ctx-hex str)) -> str
+  (let ((p (parse-p name)) (ph (parse-ph ph-name)) (sk (unhex sk-hex))
+        (msg (unhex msg-hex)) (ctx (unhex ctx-hex)))
+    (match (slh/slhdsa-expand-sk-unchecked p sk)
+      ((res/Err e) (cat "ERR:" e))
+      ((res/Ok esk)
+       (match (slh/slhdsa-hash-sign-expanded-deterministic esk ph msg ctx)
+         ((res/Err e) (cat "ERR:" e))
+         ((res/Ok sig) (c/hex-encode sig)))))))
+
+(def oracle-hash-verify ((name str) (ph-name str) (pk-hex str) (msg-hex str) (ctx-hex str) (sig-hex str)) -> i64
+  (let ((p (parse-p name)) (ph (parse-ph ph-name)) (pk (unhex pk-hex))
+        (msg (unhex msg-hex)) (ctx (unhex ctx-hex))
+        (sig (unhex sig-hex)))
+    (if (slh/slhdsa-hash-verify p ph pk msg ctx sig) 1 0)))
+
+(def oracle-internal-sign-det ((name str) (sk-hex str) (mp-hex str)) -> str
+  (let* ((p (parse-p name)) (sk (unhex sk-hex)) (mp (unhex mp-hex))
+         (n (slh/slhdsa-n p)) (pk-seed (sub sk (fx* 2 n) (fx* 3 n))))
+    (match (core/slh-sign-internal p sk mp pk-seed)
+      ((res/Err e) (cat "ERR:" e))
+      ((res/Ok sig) (c/hex-encode sig)))))
+
+(def main () -> str "SLHDSA_ORACLE_READY")
+"""
 
 
-def der_seq(body):
-    assert len(body) < 128
-    return bytes([0x30, len(body)]) + body
+def run(*argv, reject=False):
+    result = subprocess.run(argv, cwd=ROOT, capture_output=True, timeout=300)
+    if reject:
+        if result.returncode == 0:
+            raise RuntimeError(f"expected OpenSSL rejection but succeeded: {argv}")
+    elif result.returncode:
+        raise RuntimeError(f"{argv[0]} returned {result.returncode}: {result.stderr.decode(errors='replace')}")
+    return result.stdout
 
 
-def spki_der(alg, pk_bytes):
-    """Wrap raw 32-byte SLH-DSA public key in SubjectPublicKeyInfo DER."""
-    alg_id = der_seq(ALG_OIDS[alg])
-    bit_str = bytes([0x03, len(pk_bytes) + 1, 0x00]) + pk_bytes
-    return der_seq(alg_id + bit_str)
+def rpc(binary, entry, *args):
+    encoded = "(" + " ".join(json.dumps(x.hex() if isinstance(x, (bytes, bytearray)) else x) for x in args) + ")"
+    out = run(str(binary), "--call", entry, "--args", encoded)
+    return json.loads(out)
 
 
-def hex_or_dash(b):
-    return b.hex() if len(b) > 0 else "-"
+def tlv(tag, data):
+    size = len(data)
+    if size < 128:
+        length = bytes([size])
+    else:
+        digits = size.to_bytes((size.bit_length() + 7) // 8, "big")
+        length = bytes([128 + len(digits)]) + digits
+    return bytes([tag]) + length + data
 
 
-def parse_openssl_key_text(text):
-    """Extract raw priv (64B) and pub (32B) hex bytes from `openssl pkey -text -noout`."""
-    section = None
-    priv_hex = []
-    pub_hex = []
-    for line in text.splitlines():
-        s = line.strip()
-        if s == "priv:":
-            section = "priv"
-        elif s == "pub:":
-            section = "pub"
-        elif section and ":" in s:
-            cleaned = s.replace(":", "").strip()
-            if section == "priv":
-                priv_hex.append(cleaned)
-            else:
-                pub_hex.append(cleaned)
-    return bytes.fromhex("".join(priv_hex)), bytes.fromhex("".join(pub_hex))
+def spki_der(oid_tail, pk):
+    oid = bytes.fromhex("6086480165030403") + bytes([oid_tail])
+    alg = tlv(0x30, tlv(6, oid))
+    return tlv(0x30, alg + tlv(3, b"\0" + pk))
 
 
-def flip_byte(b, idx, bit=0):
-    arr = bytearray(b)
-    arr[idx] ^= 1 << bit
-    return bytes(arr)
+def check(cond, label):
+    if not cond:
+        raise RuntimeError(label)
 
 
-def alien_rpc(bin_path, req):
-    """Invoke pure Alien `rpc` entry point and strip Lisp string quotes."""
-    arg = '("' + req + '")'
-    r = subprocess.run([bin_path, "--call", "rpc", "--args", arg], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("alien rpc failed: " + r.stdout + r.stderr)
-    out = r.stdout.strip()
-    if len(out) >= 2 and out[0] == '"' and out[-1] == '"':
-        out = out[1:-1]
-    return out
+def test_param_set(ossl, binary, work, name, n, sig_len, oid_tail, rng):
+    checks = 0
+    priv_pem = work / f"{name}.pem"
+    pub_der = work / f"{name}.pub.der"
+    msg_file = work / f"{name}.msg"
+    sig_file = work / f"{name}.sig"
 
+    seed = rng.randbytes(3 * n)
+    run(ossl, "genpkey", "-algorithm", name, "-pkeyopt", f"hexseed:{seed.hex()}", "-out", str(priv_pem))
+    ossl_spki = run(ossl, "pkey", "-in", str(priv_pem), "-pubout", "-outform", "DER")
 
-def run_suite(bin_path, openssl, tmp, alg, rng, checks):
-    def check(label, ok, detail=""):
-        checks[0] += 1
-        if not ok:
-            checks[1].append(label + (": " + detail if detail else ""))
-            print("[FAIL] " + label + (": " + detail[:200] if detail else ""))
-        else:
-            print("[PASS] " + label)
+    pk_hex, sk_hex = rpc(binary, "oracle-keygen", name, seed).split(":")
+    pk, sk = bytes.fromhex(pk_hex), bytes.fromhex(sk_hex)
+    check(len(pk) == 2 * n and len(sk) == 4 * n, f"{name}: key sizes")
+    check(ossl_spki == spki_der(oid_tail, pk), f"{name}: PK SPKI mismatch vs OpenSSL 3.5.9")
+    pub_der.write_bytes(ossl_spki)
+    checks += 2
 
-    priv_pem = os.path.join(tmp, alg + "_ossl_priv.pem")
-    pub_pem = os.path.join(tmp, alg + "_ossl_pub.pem")
-    subprocess.run([openssl, "genpkey", "-algorithm", alg, "-out", priv_pem], check=True, capture_output=True)
-    subprocess.run([openssl, "pkey", "-in", priv_pem, "-pubout", "-out", pub_pem], check=True, capture_output=True)
-    txt = subprocess.check_output([openssl, "pkey", "-in", priv_pem, "-text", "-noout"], text=True)
-    sk_ossl, pk_ossl = parse_openssl_key_text(txt)
-    check(f"{alg}: OpenSSL key sizes", len(sk_ossl) == 64 and len(pk_ossl) == 32)
+    # Test empty context and non-empty context (plus 255-byte context on 128f sets)
+    ctxs = [b"", rng.randbytes(17)]
+    if name in ("SLH-DSA-SHA2-128f", "SLH-DSA-SHAKE-128f"):
+        ctxs.append(bytes([i & 0xFF for i in range(255)]))
 
-    # 1. Alien keygen from OpenSSL's (SK.seed, SK.prf, PK.seed) must match PK.root bit-for-bit!
-    kg_out = alien_rpc(
-        bin_path,
-        f"keygen {alg} {sk_ossl[0:16].hex()} {sk_ossl[16:32].hex()} {sk_ossl[32:48].hex()}",
-    )
-    pk_aln_hex, sk_aln_hex = kg_out.split()
-    check(f"{alg}: keygen PK bit-exact match with OpenSSL", pk_aln_hex == pk_ossl.hex())
-    check(f"{alg}: keygen SK bit-exact match with OpenSSL", sk_aln_hex == sk_ossl.hex())
+    for idx, ctx in enumerate(ctxs):
+        msg = rng.randbytes((1, 37, 257)[idx % 3])
+        msg_file.write_bytes(msg)
+        ctx_opts = ("-pkeyopt", f"hexcontext-string:{ctx.hex()}") if ctx else ()
 
-    # 2. OpenSSL signs -> Alien verifies (+ bit-exact deterministic signature equality!)
-    cases = [
-        ("empty-ctx", b"Alien FIPS 205 interoperability payload", b"", True),
-        ("with-ctx", b"Signed package manifest v2026", b"alien-pkg-v1", True),
-        ("hedged-ctx", b"Hedged randomized signature payload", b"hedged-ctx", False),
-    ]
-    # Keep 128s fast: run 2 cases (deterministic with context + hedged without context)
-    if alg == "SLH-DSA-SHAKE-128s":
-        cases = [cases[1], cases[2]]
+        # 1. Deterministic sign parity
+        ossl_sig_det = run(ossl, "pkeyutl", "-sign", "-inkey", str(priv_pem),
+                           "-in", str(msg_file), "-pkeyopt", "deterministic:1", *ctx_opts)
+        alien_sig_det = bytes.fromhex(rpc(binary, "oracle-sign-det", name, sk, msg, ctx))
+        check(len(alien_sig_det) == sig_len, f"{name}: sig length")
+        check(alien_sig_det == ossl_sig_det, f"{name}: deterministic sig mismatch (ctx_len={len(ctx)})")
+        sig_file.write_bytes(alien_sig_det)
+        run(ossl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(pub_der),
+            "-in", str(msg_file), "-sigfile", str(sig_file), *ctx_opts)
+        check(rpc(binary, "oracle-verify", name, pk, msg, ctx, ossl_sig_det) == 1,
+              f"{name}: Alien rejected OpenSSL deterministic sig")
+        checks += 4
 
-    for tag, msg, ctx_bytes, deterministic in cases:
-        msg_path = os.path.join(tmp, f"{alg}_{tag}.msg")
-        sig_path = os.path.join(tmp, f"{alg}_{tag}.sig")
-        with open(msg_path, "wb") as f:
-            f.write(msg)
-        cmd = [openssl, "pkeyutl", "-sign", "-inkey", priv_pem, "-rawin", "-in", msg_path, "-out", sig_path]
-        if ctx_bytes:
-            cmd += ["-pkeyopt", "context-string:" + ctx_bytes.decode("ascii")]
-        if deterministic:
-            cmd += ["-pkeyopt", "deterministic:1"]
-        subprocess.run(cmd, check=True, capture_output=True)
-        ossl_sig = open(sig_path, "rb").read()
-        check(f"{alg} [{tag}]: OpenSSL sig length", len(ossl_sig) == SIG_LENS[alg])
+        # 2. Hedged sign parity (test-entropy) + entropy-effect control test on first ctx
+        if idx == 0:
+            rnd1 = rng.randbytes(n)
+            rnd2 = bytes([rnd1[0] ^ 0xFF]) + rnd1[1:]
+            ossl_sig_r1 = run(ossl, "pkeyutl", "-sign", "-inkey", str(priv_pem),
+                              "-in", str(msg_file), "-pkeyopt", f"hextest-entropy:{rnd1.hex()}", *ctx_opts)
+            ossl_sig_r2 = run(ossl, "pkeyutl", "-sign", "-inkey", str(priv_pem),
+                              "-in", str(msg_file), "-pkeyopt", f"hextest-entropy:{rnd2.hex()}", *ctx_opts)
+            check(ossl_sig_r1[:n] != ossl_sig_r2[:n], f"{name}: control failed (test-entropy ignored by OpenSSL)")
+            alien_sig_r1 = bytes.fromhex(rpc(binary, "oracle-sign-rnd", name, sk, msg, ctx, rnd1))
+            check(alien_sig_r1 == ossl_sig_r1, f"{name}: hedged test-entropy sig mismatch")
+            check(rpc(binary, "oracle-verify", name, pk, msg, ctx, ossl_sig_r1) == 1,
+                  f"{name}: Alien rejected OpenSSL hedged sig")
+            # Live OpenSSL DRBG signature verified by Alien
+            ossl_sig_drbg = run(ossl, "pkeyutl", "-sign", "-inkey", str(priv_pem),
+                                "-in", str(msg_file), *ctx_opts)
+            check(rpc(binary, "oracle-verify", name, pk, msg, ctx, ossl_sig_drbg) == 1,
+                  f"{name}: Alien rejected OpenSSL DRBG sig")
+            checks += 4
 
-        # Alien verifies OpenSSL signature
-        v = alien_rpc(
-            bin_path,
-            f"verify {alg} {hex_or_dash(msg)} {ossl_sig.hex()} {hex_or_dash(ctx_bytes)} {pk_ossl.hex()}",
-        )
-        check(f"{alg} [{tag}]: OpenSSL sign -> Alien verify", v == "OK", f"got {v}")
+            # 3. Pre-framed HashSLH-DSA (SHA2-512, 256-bit strength valid for all 12 sets) via message-encoding=0
+            oid_sha512 = bytes.fromhex("0609608648016503040203")
+            ph_digest = hashlib.sha512(msg).digest()
+            m_prime = b"\x01" + bytes([len(ctx)]) + ctx + oid_sha512 + ph_digest
+            mp_file = work / f"{name}.mprime"
+            mp_file.write_bytes(m_prime)
+            ossl_sig_ph = run(ossl, "pkeyutl", "-sign", "-inkey", str(priv_pem),
+                              "-in", str(mp_file), "-pkeyopt", "deterministic:1",
+                              "-pkeyopt", "message-encoding:0")
+            alien_sig_ph = bytes.fromhex(rpc(binary, "oracle-hash-sign-det", name, "SHA2-512", sk, msg, ctx))
+            check(alien_sig_ph == ossl_sig_ph, f"{name}: HashSLH-DSA SHA2-512 sig mismatch vs OpenSSL raw M'")
+            check(alien_sig_ph != alien_sig_det, f"{name}: HashSLH-DSA negative control (matched Pure sig!)")
+            check(rpc(binary, "oracle-hash-verify", name, "SHA2-512", pk, msg, ctx, ossl_sig_ph) == 1,
+                  f"{name}: Alien rejected OpenSSL pre-framed HashSLH-DSA sig")
+            checks += 3
 
-        # Negative checks on Alien verify
-        v_bad_sig = alien_rpc(
-            bin_path,
-            f"verify {alg} {hex_or_dash(msg)} {flip_byte(ossl_sig, 0, 0).hex()} {hex_or_dash(ctx_bytes)} {pk_ossl.hex()}",
-        )
-        v_bad_msg = alien_rpc(
-            bin_path,
-            f"verify {alg} {hex_or_dash(msg + b'X')} {ossl_sig.hex()} {hex_or_dash(ctx_bytes)} {pk_ossl.hex()}",
-        )
-        v_bad_ctx = alien_rpc(
-            bin_path,
-            f"verify {alg} {hex_or_dash(msg)} {ossl_sig.hex()} {hex_or_dash(ctx_bytes + b'!') } {pk_ossl.hex()}",
-        )
-        check(
-            f"{alg} [{tag}]: Alien rejects tampered sig/msg/ctx",
-            v_bad_sig == "FAIL" and v_bad_msg == "FAIL" and v_bad_ctx == "FAIL",
-        )
+            # 4. Hostile mutations: flip R, SIG_FORS, SIG_HT, msg, ctx, PK.root
+            for label, bad_sig in (
+                ("flip R", bytes([alien_sig_det[0] ^ 1]) + alien_sig_det[1:]),
+                ("flip SIG_FORS", alien_sig_det[:n] + bytes([alien_sig_det[n] ^ 1]) + alien_sig_det[n + 1:]),
+                ("flip SIG_HT", alien_sig_det[:-1] + bytes([alien_sig_det[-1] ^ 1])),
+                ("truncated", alien_sig_det[:-1]),
+            ):
+                sig_file.write_bytes(bad_sig)
+                run(ossl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(pub_der),
+                    "-in", str(msg_file), "-sigfile", str(sig_file), *ctx_opts, reject=True)
+                check(rpc(binary, "oracle-verify", name, pk, msg, ctx, bad_sig) == 0,
+                      f"{name}: Alien accepted {label}")
+                checks += 2
+            bad_pk = pk[:-1] + bytes([pk[-1] ^ 1])
+            check(rpc(binary, "oracle-verify", name, bad_pk, msg, ctx, alien_sig_det) == 0,
+                  f"{name}: Alien accepted flipped PK.root")
+            check(rpc(binary, "oracle-verify", name, pk, msg + b"\x00", ctx, alien_sig_det) == 0,
+                  f"{name}: Alien accepted modified msg")
+            check(rpc(binary, "oracle-verify", name, pk, msg, ctx + b"x", alien_sig_det) == 0,
+                  f"{name}: Alien accepted modified ctx")
+            checks += 3
 
-        # Bit-exact deterministic signature parity with OpenSSL!
-        if deterministic:
-            aln_sig_hex = alien_rpc(
-                bin_path,
-                f"sign {alg} {hex_or_dash(msg)} {hex_or_dash(ctx_bytes)} {sk_ossl.hex()} -",
-            )
-            check(f"{alg} [{tag}]: deterministic sig bit-exact match with OpenSSL", aln_sig_hex == ossl_sig.hex())
-
-    # 3. Alien generates fresh keypair & signs (hedged with fresh addrnd) -> OpenSSL verifies!
-    sk_seed = rng.randbytes(16)
-    sk_prf = rng.randbytes(16)
-    pk_seed = rng.randbytes(16)
-    addrnd = rng.randbytes(16)
-    kg2 = alien_rpc(bin_path, f"keygen {alg} {sk_seed.hex()} {sk_prf.hex()} {pk_seed.hex()}")
-    pk2_hex, sk2_hex = kg2.split()
-    pk2 = bytes.fromhex(pk2_hex)
-    msg2 = b"Alien-authored SLH-DSA signature verified by OpenSSL 3.5.9"
-    ctx2 = b"alien-cross-verify"
-    aln_sig2_hex = alien_rpc(
-        bin_path,
-        f"sign {alg} {msg2.hex()} {ctx2.hex()} {sk2_hex} {addrnd.hex()}",
-    )
-    aln_sig2 = bytes.fromhex(aln_sig2_hex)
-
-    pub2_der = os.path.join(tmp, f"{alg}_aln_pub.der")
-    msg2_path = os.path.join(tmp, f"{alg}_aln.msg")
-    sig2_path = os.path.join(tmp, f"{alg}_aln.sig")
-    bad_sig2_path = os.path.join(tmp, f"{alg}_aln_bad.sig")
-    bad_msg2_path = os.path.join(tmp, f"{alg}_aln_bad.msg")
-    open(pub2_der, "wb").write(spki_der(alg, pk2))
-    open(msg2_path, "wb").write(msg2)
-    open(sig2_path, "wb").write(aln_sig2)
-    open(bad_sig2_path, "wb").write(flip_byte(aln_sig2, len(aln_sig2) - 1, 7))
-    open(bad_msg2_path, "wb").write(msg2 + b"!")
-
-    def ossl_verify(mpath, spath, cstr):
-        cmd = [
-            openssl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", pub2_der,
-            "-rawin", "-in", mpath, "-sigfile", spath,
-        ]
-        if cstr:
-            cmd += ["-pkeyopt", "context-string:" + cstr]
-        return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
-
-    check(f"{alg}: Alien sign -> OpenSSL verify", ossl_verify(msg2_path, sig2_path, "alien-cross-verify"))
-    check(f"{alg}: OpenSSL rejects tampered Alien sig", not ossl_verify(msg2_path, bad_sig2_path, "alien-cross-verify"))
-    check(f"{alg}: OpenSSL rejects tampered msg", not ossl_verify(bad_msg2_path, sig2_path, "alien-cross-verify"))
-    check(f"{alg}: OpenSSL rejects wrong ctx", not ossl_verify(msg2_path, sig2_path, "wrong-ctx"))
+    return checks
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--seed", type=int, default=202604)
+    ap.add_argument("--full", action="store_true", help="Test all 12 FIPS 205 parameter sets including slow s-variants")
+    ap.add_argument("--seed", type=int, default=2052026)
     args = ap.parse_args()
 
-    openssl = shutil.which("openssl", path="/usr/bin:/bin:/usr/local/bin") or shutil.which("openssl")
-    if not openssl:
+    ossl = shutil.which("openssl")
+    if not ossl:
         print("[SKIP] diff_slhdsa_openssl: openssl not found")
         return 0
-    ver = subprocess.check_output([openssl, "version"], text=True).strip()
-    algs = subprocess.check_output([openssl, "list", "-signature-algorithms"], text=True)
-    if "SLH-DSA-SHAKE-128f" not in algs:
-        print(f"[SKIP] diff_slhdsa_openssl: {ver} lacks SLH-DSA support")
+    ver = run(ossl, "version").decode(errors="replace").strip()
+    if "OpenSSL 3.5" not in ver and "OpenSSL 3.6" not in ver and "OpenSSL 4." not in ver:
+        print(f"[SKIP] diff_slhdsa_openssl: OpenSSL >= 3.5 required (found {ver})")
         return 0
-    print(f"Using {ver}")
 
-    alien = os.path.join(ROOT, "build", "alien")
-    with tempfile.TemporaryDirectory(prefix="alien_slhdsa_") as tmp:
-        bin_path = os.path.join(tmp, "slhdsa_rpc")
-        r = subprocess.run(
-            [alien, "-O2", "--strict-types", "--caps", "none", "--lib-dir", "lib", "--file", TEST_SRC, "--bin", bin_path],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
-            print(r.stdout + r.stderr)
-            return 1
+    alien = ROOT / "build" / "alien"
+    if not alien.exists():
+        print("[FAIL] build/alien not found", file=sys.stderr)
+        return 1
 
-        rng = random.Random(args.seed)
-        checks = [0, []]
-        for alg in ("SLH-DSA-SHAKE-128f", "SLH-DSA-SHA2-128f", "SLH-DSA-SHAKE-128s"):
-            run_suite(bin_path, openssl, tmp, alg, rng, checks)
+    sets = ALL_SETS if args.full else tuple(s for s in ALL_SETS if s[4])
+    rng = random.Random(args.seed)
 
-        print(f"\nSummary: {checks[0] - len(checks[1])}/{checks[0]} passed, {len(checks[1])} failed")
-        return 0 if not checks[1] else 1
+    with tempfile.TemporaryDirectory(prefix="slhdsa-diff-") as td:
+        work = pathlib.Path(td)
+        src = work / "oracle.aln"
+        binary = work / "oracle"
+        src.write_text(ORACLE_SRC)
+        run(str(alien), "--strict-types", "-O2", "--lib-dir", "lib", "--file", str(src), "--bin", str(binary))
+        check(rpc(binary, "main") == "SLHDSA_ORACLE_READY", "oracle binary sanity check failed")
+
+        total = 0
+        for name, n, sig_len, oid_tail, _ in sets:
+            c = test_param_set(ossl, binary, work, name, n, sig_len, oid_tail, rng)
+            total += c
+            print(f"[PASS] {name}: {c} OpenSSL 3.5.9 bit-exact differential checks", flush=True)
+
+        print(f"ALL_SLHDSA_OPENSSL_DIFF_OK ({len(sets)} sets, {total} checks vs {ver})", flush=True)
+    return 0
 
 
 if __name__ == "__main__":

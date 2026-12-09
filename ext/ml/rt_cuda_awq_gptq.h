@@ -11078,8 +11078,8 @@ static int rt_awq_repack_awq(RtState *st, char **a, char *errcode, char *errbuf,
         !((qz->dtype == DT_I32 || qz->dtype == DT_U32) && (uint64_t)qz->numel >= qz_need) ||
         (uint64_t)sc->numel < sc_need ||
         !rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(so, DT_F32, out_sc_need) || !rt_l3_fits(zo, DT_U8, out_sc_need) ||
-        ((uint64_t)so->numel % uG) != 0) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: buffer dtype/size mismatch");
+        ((uint64_t)so->numel % uG) != 0 || (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: buffer dtype/size/alignment mismatch");
         return -1;
     }
     uint64_t ntot64 = (uint64_t)so->numel / (uint64_t)uG;
@@ -11144,8 +11144,8 @@ static int rt_awq_repack_gptq(RtState *st, char **a, char *errcode, char *errbuf
         (gidx && !rt_l3_fits(gidx, DT_I32, uK)) ||
         (pout && !rt_l3_fits(pout, DT_I32, uK)) ||
         !rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(so, DT_F32, out_sc_need) || !rt_l3_fits(zo, DT_U8, out_sc_need) ||
-        ((uint64_t)so->numel % uG) != 0) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: buffer dtype/size mismatch");
+        ((uint64_t)so->numel % uG) != 0 || (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: buffer dtype/size/alignment mismatch");
         return -1;
     }
     uint64_t ntot64 = (uint64_t)so->numel / (uint64_t)uG;
@@ -11258,8 +11258,9 @@ static int rt_awq_load_safetensors(RtState *st, bool is_gptq, char **a, int narg
         }
     }
     if (rt_l3_overlap(pk, so) || rt_l3_overlap(pk, zo) || rt_l3_overlap(so, zo) ||
-        (pout && (rt_l3_overlap(pout, pk) || rt_l3_overlap(pout, so) || rt_l3_overlap(pout, zo)))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: overlapping destination slots");
+        (pout && (rt_l3_overlap(pout, pk) || rt_l3_overlap(pout, so) || rt_l3_overlap(pout, zo))) ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: overlapping or misaligned destination slots");
         return -1;
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
@@ -11468,10 +11469,14 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
         (perm && !rt_l3_fits(perm, DT_I32, k)) ||
         (res && !rt_l3_fits(res, DT_BF16, mn)) ||
         (uint64_t)out->numel < mn ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) ||
+        (!in_f32 && !perm && (((uint64_t)x->dev_ptr & (m > 1u ? 15ULL : 7ULL)) != 0ULL)) ||
+        (!in_f32 && m > 1u && !out_f32 && (((uint64_t)out->dev_ptr & 3ULL) != 0ULL)) ||
+        (!in_f32 && m > 1u && res && (((uint64_t)res->dev_ptr & 3ULL) != 0ULL)) ||
         (!in_f32 && (!xgsum || !rt_l3_fits(xgsum, DT_F32, mg))) ||
         (splits > 1u && (!ws || !sem || !rt_l3_fits(ws, DT_F32, ws_need) ||
                          !(rt_l3_fits(sem, DT_U32, sem_need) || rt_l3_fits(sem, DT_I32, sem_need))))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: slot dtype/size mismatch");
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: slot dtype/size/alignment mismatch");
         return -1;
     }
     const RtSlot *ro[] = {x, pk, sc, zr, perm, ws, sem, xgsum};
@@ -11586,9 +11591,10 @@ static int rt_awq_w4_dequant(RtState *st, char **a, char *errcode, char *errbuf,
         zr->dtype != DT_U8 || (uint64_t)zr->numel != ng ||
         (perm && !rt_l3_fits(perm, DT_I32, k)) ||
         (uint64_t)out->numel < nk ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) || (((uint64_t)out->dev_ptr & 15ULL) != 0ULL) ||
         rt_l3_overlap(out, pk) || rt_l3_overlap(out, sc) || rt_l3_overlap(out, zr) ||
         (perm && rt_l3_overlap(out, perm))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_DEQUANT: buffer shape/dtype/aliasing error");
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_DEQUANT: buffer shape/dtype/alignment/aliasing error");
         return -1;
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
@@ -11661,6 +11667,478 @@ static int rt_awq_qknorm_rope_kv_fp8(RtState *st, char **a, char *errcode, char 
     return rt_awq_launch3(st, RT_AWQ_FN_QKNORM_ROPE_FP8, gx, 1u, 1u, 128u, params, errcode, errbuf, errsz);
 }
 
+/* IEEE-754 half / bf16 -> f32 conversion for symmetric GPTQ scale transpose. */
+static float rt_awq_f16_to_f32_host(uint16_t h) {
+    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t e = (h >> 10) & 0x1fu;
+    uint32_t m = h & 0x03ffu;
+    uint32_t bits = 0;
+    if (e == 0u) {
+        if (m == 0u) {
+            bits = s;
+        } else {
+            e = 127u - 14u;
+            while ((m & 0x0400u) == 0u) { m <<= 1; e--; }
+            m &= 0x03ffu;
+            bits = s | (e << 23) | (m << 13);
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7f800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static float rt_awq_bf16_to_f32_host(uint16_t b) {
+    uint32_t bits = ((uint32_t)b) << 16;
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+/* Parses a symmetric GPTQ token "PREFIX" or "PREFIX@r0:nr:c0:nc" (percent-decoded prefix). */
+static bool rt_awq_parse_sym_tok(const char *tok, char *pfx, size_t pfx_sz, bool *sliced,
+                                 uint64_t *r0, uint64_t *nr, uint64_t *c0, uint64_t *nc) {
+    *sliced = false;
+    *r0 = *nr = *c0 = *nc = 0;
+    const char *at = strrchr(tok, '@');
+    size_t plen = at ? (size_t)(at - tok) : strlen(tok);
+    if (plen == 0 || plen >= pfx_sz) return false;
+    char raw[512];
+    if (plen >= sizeof(raw)) return false;
+    memcpy(raw, tok, plen);
+    raw[plen] = '\0';
+    size_t dlen = 0;
+    if (!rt_st_pct_decode(raw, pfx, pfx_sz, &dlen)) return false;
+    if (!at) return true;
+    const char *p = at + 1;
+    uint64_t vals[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 4; ++i) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t v = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (v > (UINT64_MAX - 9u) / 10u) return false;
+            v = v * 10u + (uint64_t)(*p - '0');
+            ++p;
+        }
+        if ((i < 3 && *p != ':') || (i == 3 && *p != '\0')) return false;
+        if (i < 3) ++p;
+        vals[i] = v;
+    }
+    *sliced = true;
+    *r0 = vals[0]; *nr = vals[1]; *c0 = vals[2]; *nc = vals[3];
+    return true;
+}
+
+/* Checked u64 multiplication; returns false on overflow. */
+static bool rt_awq_u64_mul(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0u && b > UINT64_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+/* Checked u64 addition; returns false on overflow. */
+static bool rt_awq_u64_add(uint64_t a, uint64_t b, uint64_t *out) {
+    if (b > UINT64_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
+/* Validates symmetric GPTQ qzeros == 0x77777777 (z = 7 + 1 = 8) and identity g_idx on [r0..r0+nr, c0..c0+nc). */
+static bool rt_awq_symgptq_check_sym(const RtStFile *f, int iz, int igi,
+                                     uint64_t r0, uint64_t nr, uint64_t c0, uint64_t nc,
+                                     char *errcode, char *errbuf, size_t errsz) {
+    const RtStTensor *tz = &f->tensors[iz];
+    const RtStShard *shz = &f->shards[tz->shard];
+    if (!rt_st_check_size(shz, errcode, errbuf, errsz)) return false;
+    uint64_t g0 = c0 >> 7, ng = nc >> 7, zcol0 = r0 >> 3, nzcol = nr >> 3;
+    uint64_t zrow_bytes = 0, nz_bytes = 0, zcol0_bytes = 0, zbase = 0;
+    if (!rt_awq_u64_mul(tz->shape[1], 4u, &zrow_bytes) ||
+        !rt_awq_u64_mul(nzcol, 4u, &nz_bytes) ||
+        !rt_awq_u64_mul(zcol0, 4u, &zcol0_bytes) ||
+        !rt_awq_u64_add(shz->data_off, tz->begin, &zbase) ||
+        nz_bytes > (uint64_t)SIZE_MAX) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: qzeros size overflow");
+        return false;
+    }
+    uint32_t *zrow = (uint32_t *)malloc((size_t)nz_bytes);
+    if (!zrow) { RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: qzeros host scratch OOM"); return false; }
+    bool ok = true;
+    for (uint64_t g = 0; ok && g < ng; ++g) {
+        uint64_t gg = 0, row_off = 0, off1 = 0, off = 0;
+        if (!rt_awq_u64_add(g0, g, &gg) || !rt_awq_u64_mul(gg, zrow_bytes, &row_off) ||
+            !rt_awq_u64_add(zbase, row_off, &off1) || !rt_awq_u64_add(off1, zcol0_bytes, &off) ||
+            off > shz->map_len || nz_bytes > shz->map_len - off ||
+            !rt_st_guarded_copy(zrow, shz->map + off, (size_t)nz_bytes)) {
+            RT_AWQ_ERR("ERR_IO", "SYMGPTQ: qzeros read failed");
+            ok = false;
+            break;
+        }
+        for (uint64_t j = 0; j < nzcol; ++j) {
+            if (zrow[j] != 0x77777777u) {
+                RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-symmetric qzeros 0x%08x (expected 0x77777777)", zrow[j]);
+                ok = false;
+                break;
+            }
+        }
+    }
+    free(zrow);
+    if (!ok || igi < 0) return ok;
+    const RtStTensor *tg = &f->tensors[igi];
+    const RtStShard *shg = &f->shards[tg->shard];
+    if (!rt_st_check_size(shg, errcode, errbuf, errsz)) return false;
+    uint64_t c_end = 0, nc_bytes = 0, c0_bytes = 0, gbase = 0, goff = 0;
+    if (tg->rank != 1 || rt_st_dtypes[tg->dtype].rt != DT_I32 ||
+        !rt_awq_u64_add(c0, nc, &c_end) || c_end > tg->shape[0] ||
+        !rt_awq_u64_mul(nc, 4u, &nc_bytes) || !rt_awq_u64_mul(c0, 4u, &c0_bytes) ||
+        !rt_awq_u64_add(shg->data_off, tg->begin, &gbase) || !rt_awq_u64_add(gbase, c0_bytes, &goff) ||
+        nc_bytes > (uint64_t)SIZE_MAX) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: invalid g_idx tensor");
+        return false;
+    }
+    int32_t *gi = (int32_t *)malloc((size_t)nc_bytes);
+    if (!gi) { RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: g_idx host scratch OOM"); return false; }
+    if (goff > shg->map_len || nc_bytes > shg->map_len - goff ||
+        !rt_st_guarded_copy(gi, shg->map + goff, (size_t)nc_bytes)) {
+        free(gi);
+        RT_AWQ_ERR("ERR_IO", "SYMGPTQ: g_idx read failed");
+        return false;
+    }
+    for (uint64_t k = 0; k < nc; ++k) {
+        if (gi[k] != (int32_t)((c0 + k) >> 7)) {
+            free(gi);
+            RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: desc_act / non-identity g_idx not supported");
+            return false;
+        }
+    }
+    free(gi);
+    return true;
+}
+
+/* Reads GPTQ scales [c0/128..+G, r0..+nr] and transposes to W4T [nr, G] f32 in dst_f32. */
+static bool rt_awq_symgptq_scales_host(const RtStFile *f, int isc,
+                                       uint64_t r0, uint64_t nr, uint64_t c0, uint64_t nc,
+                                       float *dst_f32, char *errcode, char *errbuf, size_t errsz) {
+    const RtStTensor *ts = &f->tensors[isc];
+    const RtStShard *shs = &f->shards[ts->shard];
+    if (!rt_st_check_size(shs, errcode, errbuf, errsz)) return false;
+    int rts = rt_st_dtypes[ts->dtype].rt;
+    uint64_t es = (uint64_t)rt_st_dtypes[ts->dtype].size;
+    uint64_t g0 = c0 >> 7, ng = nc >> 7;
+    uint64_t srow_bytes = 0, nr_bytes = 0, r0_bytes = 0, sbase = 0;
+    if (!rt_awq_u64_mul(ts->shape[1], es, &srow_bytes) ||
+        !rt_awq_u64_mul(nr, es, &nr_bytes) ||
+        !rt_awq_u64_mul(r0, es, &r0_bytes) ||
+        !rt_awq_u64_add(shs->data_off, ts->begin, &sbase) ||
+        nr_bytes > (uint64_t)SIZE_MAX) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: scales size overflow");
+        return false;
+    }
+    uint8_t *rowbuf = (uint8_t *)malloc((size_t)nr_bytes);
+    if (!rowbuf) { RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: scale row OOM"); return false; }
+    for (uint64_t g = 0; g < ng; ++g) {
+        uint64_t gg = 0, row_off = 0, off1 = 0, off = 0;
+        if (!rt_awq_u64_add(g0, g, &gg) || !rt_awq_u64_mul(gg, srow_bytes, &row_off) ||
+            !rt_awq_u64_add(sbase, row_off, &off1) || !rt_awq_u64_add(off1, r0_bytes, &off) ||
+            off > shs->map_len || nr_bytes > shs->map_len - off ||
+            !rt_st_guarded_copy(rowbuf, shs->map + off, (size_t)nr_bytes)) {
+            free(rowbuf);
+            RT_AWQ_ERR("ERR_IO", "SYMGPTQ: scales read failed");
+            return false;
+        }
+        for (uint64_t n = 0; n < nr; ++n) {
+            float v = 0.0f;
+            if (rts == DT_F16) {
+                uint16_t h = 0; memcpy(&h, rowbuf + n * 2u, 2u);
+                v = rt_awq_f16_to_f32_host(h);
+            } else if (rts == DT_BF16) {
+                uint16_t b = 0; memcpy(&b, rowbuf + n * 2u, 2u);
+                v = rt_awq_bf16_to_f32_host(b);
+            } else {
+                memcpy(&v, rowbuf + n * 4u, 4u);
+            }
+            if (!isfinite(v)) {
+                free(rowbuf);
+                RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-finite scale");
+                return false;
+            }
+            dst_f32[n * ng + g] = v;
+        }
+    }
+    free(rowbuf);
+    return true;
+}
+
+/* Uploads qweight slice [c0/8..+nc/8, r0..+nr] and repacks into W4T L3 packed at (dst_pk, row_off). */
+static bool rt_awq_symgptq_repack_slice(RtState *st, RtStState *s, const RtStFile *f, int iw,
+                                        uint64_t r0, uint64_t nr, uint64_t c0, uint64_t nc,
+                                        CUdeviceptr dst_pk, uint32_t row_off,
+                                        char *errcode, char *errbuf, size_t errsz) {
+    const RtStTensor *tw = &f->tensors[iw];
+    const RtStShard *shw = &f->shards[tw->shard];
+    uint64_t rows = nc >> 3, src_row_b = 0, copy_b = 0, need_b = 0, r0_b = 0;
+    uint64_t wbase = 0, c0_off = 0, off = 0;
+    if (nr > (uint64_t)UINT32_MAX || nc > (uint64_t)UINT32_MAX ||
+        !rt_awq_u64_mul(tw->shape[1], 4u, &src_row_b) ||
+        !rt_awq_u64_mul(nr, 4u, &copy_b) ||
+        !rt_awq_u64_mul(r0, 4u, &r0_b) ||
+        !rt_awq_u64_mul(rows, copy_b, &need_b) ||
+        !rt_awq_u64_add(shw->data_off, tw->begin, &wbase) ||
+        !rt_awq_u64_mul(c0 >> 3, src_row_b, &c0_off) ||
+        !rt_awq_u64_add(wbase, c0_off, &off) ||
+        need_b > (uint64_t)SIZE_MAX) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: qweight slice size overflow");
+        return false;
+    }
+    if (!rt_awq_ensure_buf(st, &g_awq_scratch.qw_buf, &g_awq_scratch.qw_alloc, (size_t)need_b)) {
+        RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: scratch GPU buffer OOM");
+        return false;
+    }
+    bool uok = (r0 == 0 && nr == tw->shape[1])
+                   ? rt_st_upload(st, s, shw, off, need_b, g_awq_scratch.qw_buf, NULL, errcode, errbuf, errsz)
+                   : rt_st_upload_strided_rows(st, s, shw, off, rows, src_row_b, r0_b, copy_b, copy_b,
+                                               g_awq_scratch.qw_buf, errcode, errbuf, errsz);
+    if (!uok) return false;
+    CUdeviceptr perm_dev = 0;
+    uint32_t uN = (uint32_t)nr, uK = (uint32_t)nc, uG = uK >> 7;
+    void *p1[] = {&g_awq_scratch.qw_buf, &perm_dev, &dst_pk, &uN, &uK, &row_off};
+    uint64_t warps = (uint64_t)(uN >> 3) * (uint64_t)uG;
+    uint64_t gx64 = (warps + 7u) / 8u;
+    if (gx64 == 0u || gx64 > (uint64_t)UINT32_MAX) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: repack grid overflow");
+        return false;
+    }
+    return rt_awq_launch3(st, RT_AWQ_FN_REPACK_GPTQ_QW, (unsigned)gx64, 1u, 1u, 256u, p1, errcode, errbuf, errsz) > 0;
+}
+
+/* Resolves & validates PREFIX.{qweight,qzeros,scales,g_idx?} for symmetric GPTQ W4. */
+static bool rt_awq_symgptq_lookup(const RtStFile *f, const char *pfx, uint64_t exp_n, uint64_t exp_k,
+                                  int *iw, int *iz, int *isc, int *igi,
+                                  uint64_t *out_n, uint64_t *out_k, char *errcode, char *errbuf, size_t errsz) {
+    char tname[560];
+    snprintf(tname, sizeof(tname), "%s.qweight", pfx); *iw = rt_st_lookup(f, tname);
+    snprintf(tname, sizeof(tname), "%s.qzeros", pfx);  *iz = rt_st_lookup(f, tname);
+    snprintf(tname, sizeof(tname), "%s.scales", pfx);  *isc = rt_st_lookup(f, tname);
+    snprintf(tname, sizeof(tname), "%s.g_idx", pfx);   *igi = rt_st_lookup(f, tname);
+    if (*iw < 0 || *iz < 0 || *isc < 0) {
+        RT_AWQ_ERR("ERR_NOT_FOUND", "SYMGPTQ: missing qweight/qzeros/scales for %.200s", pfx);
+        return false;
+    }
+    const RtStTensor *tw = &f->tensors[*iw], *tz = &f->tensors[*iz], *ts = &f->tensors[*isc];
+    int rtw = rt_st_dtypes[tw->dtype].rt, rtz = rt_st_dtypes[tz->dtype].rt, rts = rt_st_dtypes[ts->dtype].rt;
+    if (tw->rank != 2 || tz->rank != 2 || ts->rank != 2 ||
+        (rtw != DT_I32 && rtw != DT_U32) || (rtz != DT_I32 && rtz != DT_U32) ||
+        rts < 0 || rt_awq_scale_dt_code((RtDtype)rts) < 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: bad rank/dtype for %.200s", pfx);
+        return false;
+    }
+    uint64_t kf = 0, nf = tw->shape[1];
+    if (!rt_awq_u64_mul(tw->shape[0], 8u, &kf)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: K dimension overflow for %.200s", pfx);
+        return false;
+    }
+    uint64_t gf = kf >> 7;
+    if (kf < 128u || (kf & 127u) || nf < 8u || (nf & 7u) ||
+        tz->shape[0] != gf || tz->shape[1] != (nf >> 3) || ts->shape[0] != gf || ts->shape[1] != nf ||
+        (exp_n && nf != exp_n) || (exp_k && kf != exp_k)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: bad shape for %.200s", pfx);
+        return false;
+    }
+    *out_n = nf;
+    *out_k = kf;
+    return true;
+}
+
+/* AWQ_LOAD_SYMGPTQ_W4 fid packed scales tok1 [tok2 ...]:
+ * Repacks 1..8 sliced symmetric GPTQ projections ("PREFIX[@r0:nr:c0:nc]") into W4T L3 packed + [N_tot, K/128] f32. */
+static int rt_awq_load_symgptq_w4(RtState *st, char **a, int nargs, char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.is_capturing) { RT_AWQ_ERR("ERR_CAPTURE", "AWQ_LOAD_SYMGPTQ_W4 outside capture"); return -1; }
+    if (!rt_st_cuda_ok(st) || !rt_w4t_supported(st)) {
+        RT_AWQ_ERR("ERR_UNSUPPORTED", "AWQ_LOAD_SYMGPTQ_W4 requires sm_80+ CUDA");
+        return -1;
+    }
+    RtStState *s = rt_st_state(st);
+    RtStFile *f = s ? rt_st_file(s, a[0]) : NULL;
+    RtSlot *pk = NULL, *sc = NULL;
+    int np = nargs - 3;
+    if (!f || np < 1 || np > 8 || !rt_l3_slot(st, a[1], false, &pk) || !rt_l3_slot(st, a[2], false, &sc) ||
+        rt_l3_overlap(pk, sc)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4 expects fid packed scales tok1 [..tok8]");
+        return -1;
+    }
+    if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
+    int iw[8], iz[8], isc[8], igi[8];
+    uint64_t r0[8], nr[8], c0[8], nc[8], K = 0, tot_n = 0;
+    for (int i = 0; i < np; ++i) {
+        char pfx[512];
+        bool sliced = false;
+        uint64_t nf = 0, kf = 0;
+        if (!rt_awq_parse_sym_tok(a[3 + i], pfx, sizeof(pfx), &sliced, &r0[i], &nr[i], &c0[i], &nc[i])) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: invalid projection token");
+            return -1;
+        }
+        if (!rt_awq_symgptq_lookup(f, pfx, 0, 0, &iw[i], &iz[i], &isc[i], &igi[i], &nf, &kf, errcode, errbuf, errsz))
+            return -1;
+        if (!sliced) { r0[i] = 0; nr[i] = nf; c0[i] = 0; nc[i] = kf; }
+        if (nr[i] < 8u || (nr[i] & 7u) || (r0[i] & 7u) || nc[i] < 128u || (nc[i] & 127u) || (c0[i] & 127u) ||
+            r0[i] > nf || nr[i] > nf - r0[i] || c0[i] > kf || nc[i] > kf - c0[i]) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: invalid window for %.200s", pfx);
+            return -1;
+        }
+        if (i == 0) K = nc[i];
+        else if (nc[i] != K) { RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: K mismatch"); return -1; }
+        if (!rt_awq_u64_add(tot_n, nr[i], &tot_n)) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: total N overflow");
+            return -1;
+        }
+    }
+    uint64_t G = K >> 7, sc_need = 0, sc_bytes = 0;
+    if (K > (uint64_t)UINT32_MAX || tot_n > (uint64_t)UINT32_MAX || (tot_n & 15u) != 0u ||
+        !rt_awq_u64_mul(tot_n, G, &sc_need) || !rt_awq_u64_mul(sc_need, 4u, &sc_bytes) ||
+        sc_bytes > (uint64_t)SIZE_MAX) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: shape/size overflow");
+        return -1;
+    }
+    uint64_t pk_need = rt_w4t_packed_words((uint32_t)tot_n, (uint32_t)K);
+    if (!rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(sc, DT_F32, sc_need) ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: destination buffer shape/alignment mismatch");
+        return -1;
+    }
+    float *h_sc = (float *)malloc((size_t)sc_bytes);
+    if (!h_sc) { RT_AWQ_ERR("ERR_OOM", "AWQ_LOAD_SYMGPTQ_W4: host scale buffer OOM"); return -1; }
+    uint32_t row_off = 0;
+    bool ok = true;
+    for (int i = 0; ok && i < np; ++i) {
+        ok = rt_awq_symgptq_check_sym(f, iz[i], igi[i], r0[i], nr[i], c0[i], nc[i], errcode, errbuf, errsz) &&
+             rt_awq_symgptq_scales_host(f, isc[i], r0[i], nr[i], c0[i], nc[i], h_sc + (uint64_t)row_off * G,
+                                        errcode, errbuf, errsz) &&
+             rt_awq_symgptq_repack_slice(st, s, f, iw[i], r0[i], nr[i], c0[i], nc[i], pk->dev_ptr, row_off,
+                                         errcode, errbuf, errsz);
+        row_off += (uint32_t)nr[i];
+    }
+    if (ok && st->cu.cuMemcpyHtoDAsync_v2(sc->dev_ptr, h_sc, (size_t)sc_bytes, st->cu.stream) != CUDA_SUCCESS) {
+        RT_AWQ_ERR("ERR_CUDA", "AWQ_LOAD_SYMGPTQ_W4: scale upload failed");
+        ok = false;
+    }
+    CUresult sr = rt_cuda_sync(st);
+    free(h_sc);
+    if (ok && sr != CUDA_SUCCESS) {
+        st->poisoned = true;
+        RT_AWQ_ERR("ERR_CUDA", "AWQ_LOAD_SYMGPTQ_W4: sync failed");
+        return -1;
+    }
+    if (ok) s->tensors_loaded += (uint64_t)np * 3u;
+    return ok ? 1 : -1;
+}
+
+/* AWQ_LOAD_SYMGPTQ_MOE_W4 fid layer E e0 I i0 I_full D gu_p gu_s dn_p dn_s:
+ * Repacks E symmetric GPTQ experts e0..e0+E-1 of one Qwen3-MoE layer into Q3 W4T layout. */
+static int rt_awq_load_symgptq_moe_w4(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.is_capturing) { RT_AWQ_ERR("ERR_CAPTURE", "AWQ_LOAD_SYMGPTQ_MOE_W4 outside capture"); return -1; }
+    if (!rt_st_cuda_ok(st) || !rt_w4t_supported(st)) {
+        RT_AWQ_ERR("ERR_UNSUPPORTED", "AWQ_LOAD_SYMGPTQ_MOE_W4 requires sm_80+ CUDA");
+        return -1;
+    }
+    RtStState *s = rt_st_state(st);
+    RtStFile *f = s ? rt_st_file(s, a[0]) : NULL;
+    int layer = 0, E = 0, e0 = 0, I = 0, i0 = 0, If = 0, D = 0;
+    RtSlot *pgu = NULL, *sgu = NULL, *pdn = NULL, *sdn = NULL;
+    if (!f || !rt_parse_int(a[1], &layer) || !rt_parse_int(a[2], &E) || !rt_parse_int(a[3], &e0) ||
+        !rt_parse_int(a[4], &I) || !rt_parse_int(a[5], &i0) || !rt_parse_int(a[6], &If) || !rt_parse_int(a[7], &D) ||
+        layer < 0 || E < 1 || E > 256 || e0 < 0 || e0 > 4096 ||
+        I < 128 || (I & 127) || i0 < 0 || (i0 & 127) || If < 128 || (If & 127) ||
+        (uint64_t)i0 + (uint64_t)I > (uint64_t)If ||
+        D < 128 || (D & 127) ||
+        !rt_l3_slot(st, a[8], false, &pgu) || !rt_l3_slot(st, a[9], false, &sgu) ||
+        !rt_l3_slot(st, a[10], false, &pdn) || !rt_l3_slot(st, a[11], false, &sdn)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4 expects fid layer E e0 I i0 If D pgu sgu pdn sdn");
+        return -1;
+    }
+    uint32_t uI = (uint32_t)I, uD = (uint32_t)D, uIf = (uint32_t)If, ui0 = (uint32_t)i0;
+    uint64_t u2I = 0, guw = 0, dnw = 0, gus = 0, dns = 0;
+    uint64_t uE = (uint64_t)(uint32_t)E;
+    uint64_t tot_guw = 0, tot_dnw = 0, tot_gus = 0, tot_dns = 0, gus_b = 0, dns_b = 0;
+    if (!rt_awq_u64_mul(2u, (uint64_t)uI, &u2I) || u2I > (uint64_t)UINT32_MAX ||
+        !rt_awq_u64_mul(u2I, (uint64_t)(uD >> 7), &gus) ||
+        !rt_awq_u64_mul((uint64_t)uD, (uint64_t)(uI >> 7), &dns)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: geometry overflow");
+        return -1;
+    }
+    guw = rt_w4t_packed_words((uint32_t)u2I, uD);
+    dnw = rt_w4t_packed_words(uD, uI);
+    if (!rt_awq_u64_mul(uE, guw, &tot_guw) || !rt_awq_u64_mul(uE, dnw, &tot_dnw) ||
+        !rt_awq_u64_mul(uE, gus, &tot_gus) || !rt_awq_u64_mul(uE, dns, &tot_dns) ||
+        !rt_awq_u64_mul(tot_gus, 4u, &gus_b) || !rt_awq_u64_mul(tot_dns, 4u, &dns_b) ||
+        gus_b > (uint64_t)SIZE_MAX || dns_b > (uint64_t)SIZE_MAX) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: total buffer size overflow");
+        return -1;
+    }
+    if (!rt_l3_fits(pgu, DT_U32, tot_guw) || !rt_l3_fits(sgu, DT_F32, tot_gus) ||
+        !rt_l3_fits(pdn, DT_U32, tot_dnw) || !rt_l3_fits(sdn, DT_F32, tot_dns) ||
+        (((uint64_t)pgu->dev_ptr & 15ULL) != 0ULL) || (((uint64_t)pdn->dev_ptr & 15ULL) != 0ULL) ||
+        rt_l3_overlap(pgu, sgu) || rt_l3_overlap(pgu, pdn) || rt_l3_overlap(pgu, sdn) ||
+        rt_l3_overlap(sgu, pdn) || rt_l3_overlap(sgu, sdn) || rt_l3_overlap(pdn, sdn)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: destination buffer shape/alignment mismatch");
+        return -1;
+    }
+    if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
+    float *h_gus = (float *)malloc((size_t)gus_b);
+    float *h_dns = (float *)malloc((size_t)dns_b);
+    if (!h_gus || !h_dns) {
+        free(h_gus); free(h_dns);
+        RT_AWQ_ERR("ERR_OOM", "AWQ_LOAD_SYMGPTQ_MOE_W4: host scale buffer OOM");
+        return -1;
+    }
+    bool ok = true;
+    for (uint64_t e = 0; ok && e < uE; ++e) {
+        char pfx[192];
+        int iw, iz, isc, igi;
+        uint64_t nf, kf;
+        int ge = e0 + (int)e;
+        CUdeviceptr d_pgu = pgu->dev_ptr + e * guw * 4u;
+        CUdeviceptr d_pdn = pdn->dev_ptr + e * dnw * 4u;
+        float *e_gus = h_gus + e * gus;
+        float *e_dns = h_dns + e * dns;
+        static const char *const gu_names[2] = {"gate_proj", "up_proj"};
+        for (int k = 0; ok && k < 2; ++k) {
+            snprintf(pfx, sizeof(pfx), "model.layers.%d.mlp.experts.%d.%s", layer, ge, gu_names[k]);
+            ok = rt_awq_symgptq_lookup(f, pfx, uIf, uD, &iw, &iz, &isc, &igi, &nf, &kf, errcode, errbuf, errsz) &&
+                 rt_awq_symgptq_check_sym(f, iz, igi, ui0, uI, 0, uD, errcode, errbuf, errsz) &&
+                 rt_awq_symgptq_scales_host(f, isc, ui0, uI, 0, uD, e_gus + (uint64_t)k * uI * (uD >> 7),
+                                            errcode, errbuf, errsz) &&
+                 rt_awq_symgptq_repack_slice(st, s, f, iw, ui0, uI, 0, uD, d_pgu, (uint32_t)(k * (int)uI),
+                                             errcode, errbuf, errsz);
+        }
+        if (ok) {
+            snprintf(pfx, sizeof(pfx), "model.layers.%d.mlp.experts.%d.down_proj", layer, ge);
+            ok = rt_awq_symgptq_lookup(f, pfx, uD, uIf, &iw, &iz, &isc, &igi, &nf, &kf, errcode, errbuf, errsz) &&
+                 rt_awq_symgptq_check_sym(f, iz, igi, 0, uD, ui0, uI, errcode, errbuf, errsz) &&
+                 rt_awq_symgptq_scales_host(f, isc, 0, uD, ui0, uI, e_dns, errcode, errbuf, errsz) &&
+                 rt_awq_symgptq_repack_slice(st, s, f, iw, 0, uD, ui0, uI, d_pdn, 0u, errcode, errbuf, errsz);
+        }
+    }
+    if (ok &&
+        (st->cu.cuMemcpyHtoDAsync_v2(sgu->dev_ptr, h_gus, (size_t)gus_b, st->cu.stream) != CUDA_SUCCESS ||
+         st->cu.cuMemcpyHtoDAsync_v2(sdn->dev_ptr, h_dns, (size_t)dns_b, st->cu.stream) != CUDA_SUCCESS)) {
+        RT_AWQ_ERR("ERR_CUDA", "AWQ_LOAD_SYMGPTQ_MOE_W4: scale upload failed");
+        ok = false;
+    }
+    CUresult sr = rt_cuda_sync(st);
+    free(h_gus);
+    free(h_dns);
+    if (ok && sr != CUDA_SUCCESS) {
+        st->poisoned = true;
+        RT_AWQ_ERR("ERR_CUDA", "AWQ_LOAD_SYMGPTQ_MOE_W4: sync failed");
+        return -1;
+    }
+    if (ok) s->tensors_loaded += uE * 9u;
+    return ok ? 1 : -1;
+}
+
 /* Returns 1 handled OK, -1 handled error, 0 not an AWQ_ verb. */
 static int rt_cuda_awq_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
@@ -11698,6 +12176,13 @@ static int rt_cuda_awq_try_dispatch(RtState *st, const char *verb, char **toks, 
     }
     if (strcmp(verb, "AWQ_LOAD_SAFETENSORS_GPTQ") == 0) {
         return rt_awq_load_safetensors(st, true, a, nargs, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "AWQ_LOAD_SYMGPTQ_W4") == 0) {
+        return rt_awq_load_symgptq_w4(st, a, nargs, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "AWQ_LOAD_SYMGPTQ_MOE_W4") == 0) {
+        if (nargs != 12) { RT_AWQ_ERR("ERR_PARSE", "AWQ_LOAD_SYMGPTQ_MOE_W4 expects 12 args"); return -1; }
+        return rt_awq_load_symgptq_moe_w4(st, a, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "AWQ_W4_GEMM") == 0) {
         if (nargs != 14) { RT_AWQ_ERR("ERR_PARSE", "AWQ_W4_GEMM expects 14 args"); return -1; }

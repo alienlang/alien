@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 43 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -731,7 +731,7 @@ xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag() ->
         [lbl, "r6_tco"],
         ['stp-pre', 29, 30, 31, -2],
         ['mov-rr', 29, 31],
-        [bl, "rt_str_range_to_sym"],
+        [bl, "rt_b_cons"],
         ['str-x', 31, 28, 224],
         ['ldur-x', 19, 29, -16],
         ['mov-rr', 31, 29],
@@ -754,7 +754,8 @@ xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag() ->
         TcoOut
     ].
 
-%% Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+%% Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+%% caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 % local
 xa_be_a64_r6_codegen_selftest_tco_esc_out(FrTco) ->
     TcoEscIr = [
@@ -762,13 +763,24 @@ xa_be_a64_r6_codegen_selftest_tco_esc_out(FrTco) ->
         ['stp-pre', 29, 30, 31, -2],
         ['mov-rr', 29, 31],
         ['add-i', 0, 29, 16],
-        [bl, "rt_str_range_to_sym"],
+        [bl, "rt_b_cons"],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    TcoRaiseIr = [
+        [lbl, "r6_tco_raise"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        [bl, "rt_b_vec_ref"],
+        ['str-x', 31, 28, 224],
+        ['ldur-x', 19, 29, -16],
         ['mov-rr', 31, 29],
         ['ldp-post', 29, 30, 31, 2],
         [ret]
     ],
     TcoEscOut = xa_be_a64_peep_sibling_tco(TcoEscIr, FrTco, nil, nil),
-    TcoEscOut.
+    xa_append_fast(TcoEscOut, xa_be_a64_peep_sibling_tco(TcoRaiseIr, FrTco, nil, nil)).
 
 %% Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
 %% Evaluates bindings `cc-ok-ir` through `ok-adv` in order and returns the list (ok-kt ok-tag ok-rng ok-rng2 ok-rng-bad ok-madd ok-sink ok-mv ok-tco ok-cc ok-adv) consumed by later checks.
@@ -904,11 +916,19 @@ xa_be_a64_r6_codegen_selftest_cold_call_shrink_wrap(KtOut, TagOut, RngOut, Rng2O
     OkMv = ((xa_be_a64_ir_count_op_loop(MvFwdOut, 'str-x', 0) =:= 1) andalso
         (xa_be_a64_ir_count_op_loop(MvBwdOut, 'str-x', 0) =:= 1) andalso
         (xa_be_a64_ir_count_op_loop(MvKeepOut, 'str-x', 0) =:= 1)),
-    OkTco = case al_truthy(xa_be_a64_ir_has_exact_op_p(TcoOut, [b, "rt_str_range_to_sym"])) of
+    OkTco = case al_truthy(xa_be_a64_ir_has_exact_op_p(TcoOut, [b, "rt_b_cons"])) of
         true ->
             case (not al_truthy(xa_be_a64_ir_has_op_p(TcoOut, bl))) of
                 true ->
-                    xa_be_a64_ir_has_exact_op_p(TcoEscOut, [bl, "rt_str_range_to_sym"]);
+                    case al_truthy(xa_be_a64_ir_has_exact_op_p(TcoEscOut, [bl, "rt_b_cons"])) of
+                        true ->
+                            case al_truthy(xa_be_a64_ir_has_exact_op_p(TcoEscOut, [bl, "rt_b_vec_ref"])) of
+                                true ->
+                                    (not al_truthy(xa_be_a64_ir_has_exact_op_p(TcoEscOut, [b, "rt_b_vec_ref"])));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
                 false -> nil
             end;
         false -> nil
@@ -3516,6 +3536,218 @@ xa_be_a64_mmio_selftest() ->
         (xa_be_a64_inst_word(['dsb-sy'], 0, nil) == 3573759903)) of
         true -> true;
         false -> error("a64 selftest: MMIO volatile load/store and hardware I/O fence regression")
+    end.
+
+%% AIR-L fixture of one function `nm` whose cold block holds the call instruction text `call` (defining `r`), with
+%% `x` and `y` live across it; `blk-attr` is the cold block's attribute text (`cold`, or `handler` for the negative).
+xa_be_a64_w13a_fn_src(Nm, Call, BlkAttr) ->
+    ("(func " ++ (Nm ++ (" ((x val) (y val) (n i64)) -> (val) (attrs (effects read write alloc move hp trap div)) " ++ ("(block entry ((x val) (y val) (n i64)) (= (c b1) (l.eq n (i 0))) (br c slow fast)) " ++ ("(block slow () (attrs " ++ (BlkAttr ++ (") " ++ (Call ++ (" (jump j r)) " ++ ("(block fast () (jump j y)) " ++ "(block j ((p val)) (= (lp i64) (l.val.bits p)) (= (s i64) (l.add lp n)) (= (q val) (l.fix.word s)) (ret x)))")))))))))).
+
+%% Parsed AIR-L function of xa-be-a64-w13a-fn-src.
+xa_be_a64_w13a_fn(Nm, Call, BlkAttr) ->
+    al_cdr(xa_air_parse_func(al_car(xa_std_parse_lisp(xa_be_a64_w13a_fn_src(Nm, Call, BlkAttr))))).
+
+%% MIR flags of the first instruction named `op` across the MIR blocks `blks` from block `i`, or -1.
+xa_be_a64_w13a_op_flags(Blks, I, Op) ->
+    case (I >= al_len(Blks)) of
+        true -> -1;
+        false ->
+            R = xa_be_a64_w13a_op_flags_insts(al_at(al_at(Blks, I), 4), 0, Op),
+            case (R >= 0) of
+                true -> R;
+                false -> xa_be_a64_w13a_op_flags(Blks, al_wrap((I + 1)), Op)
+            end
+    end.
+
+%% MIR flags of the first instruction named `op` in minsts from `j`, or -1.
+xa_be_a64_w13a_op_flags_insts(Ms, J, Op) ->
+    case (J >= al_len(Ms)) of
+        true -> -1;
+        false -> case (al_at(al_at(Ms, J), 0) =:= Op) of
+            true -> al_at(al_at(Ms, J), 4);
+            false -> xa_be_a64_w13a_op_flags_insts(Ms, al_wrap((J + 1)), Op)
+        end
+    end.
+
+%% MIR flags of the call `op` of fixture function `f` built with NHR callee map `nhr-m`.
+xa_be_a64_w13a_call_flags(F, Op, NhrM) ->
+    Mir = xa_be_a64_build_mir_with_scan_nhr(F, xa_air_ra_target_a64(), #{}, NhrM),
+    xa_be_a64_w13a_op_flags(al_at(al_nth(0, Mir), 3), 0, Op).
+
+%% True when the call `op` of `f` is (`want-p`) or is not a MIR cold safepoint (flag 256).
+xa_be_a64_w13a_csp_is_p(F, Op, NhrM, WantP) ->
+    Fl = xa_be_a64_w13a_call_flags(F, Op, NhrM),
+    case (Fl >= 0) of
+        true ->
+            case al_truthy(WantP) of
+                true -> ((Fl band 259) =:= 259);
+                false -> ((Fl band 256) =:= 0)
+            end;
+        false -> nil
+    end.
+
+%% MIR conversion checks: a safepoint `call.rt` / `call` in a cold block becomes a cold safepoint; a `nogc` runtime
+%% call, a `call.clo`, an NHR-demoted call, a hot-block call and any call of a function with a handler block stay
+%% ordinary. Returns nil or the first failing label.
+xa_be_a64_w13a_mir_checks() ->
+    Rt = xa_be_a64_w13a_fn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold"),
+    Ng = xa_be_a64_w13a_fn("f_ng", "(= (r val) (call.rt (sym rt_b_ge) x y))", "cold"),
+    Cl = xa_be_a64_w13a_fn("f_cl", "(= (r val) (call.clo y x))", "cold"),
+    Us = xa_be_a64_w13a_fn("f_us", "(= (r val) (call (sym g) x y))", "cold"),
+    Hd = xa_be_a64_w13a_fn("f_hd", "(= (r val) (call.rt (sym rt_add2) x y))", "handler"),
+    Ht = xa_be_a64_w13a_fn("f_ht", "(= (r val) (call.rt (sym rt_add2) x y))", "loop-header"),
+    case (not al_truthy(xa_be_a64_w13a_csp_is_p(Rt, "call.rt", nil, true))) of
+        true -> "cold call.rt is not a cold safepoint";
+        false -> case (not al_truthy(xa_be_a64_w13a_csp_is_p(Us, "call", nil, true))) of
+            true -> "cold call is not a cold safepoint";
+            false -> case (not al_truthy(xa_be_a64_w13a_csp_is_p(Ng, "call.rt", nil, nil))) of
+                true -> "nogc call.rt became a cold safepoint";
+                false -> case (not al_truthy(xa_be_a64_w13a_csp_is_p(Cl, "call.clo", nil, nil))) of
+                    true -> "call.clo became a cold safepoint";
+                    false -> case (not al_truthy(xa_be_a64_w13a_csp_is_p(Us, "call", al_put(#{}, "g", true), nil))) of
+                        true -> "NHR-demoted call became a cold safepoint";
+                        false -> case al_truthy(xa_be_a64_cold_csp_ok_p(Hd)) of
+                            true -> "handler function admitted cold safepoints";
+                            false -> case (not al_truthy(xa_be_a64_w13a_csp_is_p(Ht, "call.rt", nil, nil))) of
+                                true -> "hot-block call became a cold safepoint";
+                                false -> case (not (al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_a64())) andalso
+                                    al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_x64())) andalso
+                                    (not al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_x64_nhr()))))) of
+                                    true -> "loop-exit cold-call target predicate";
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Instruction list of the compiled fixture function `f` (checked; `fast-p` selects the O(N) allocator), or nil on a
+%% compile error.
+xa_be_a64_w13a_compile(F, FastP) ->
+    R = xa_be_a64_compile_fn_with_tgt(F, #{}, #{}, xa_cmod_new(), FastP, true, xa_air_ra_target_a64()),
+    case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> al_nth(0, al_cdr(R))
+    end.
+
+%% Emission and evidence checks on the compiled `f_rt` fixture: the cold block saves every value live across the call,
+%% reloads it after the result capture and scrubs its GC slot, and the `csp-v1` evidence records the frame, every call
+%% and the site. Returns nil or the first failing label.
+xa_be_a64_w13a_emit_checks() ->
+    FRt = xa_be_a64_w13a_fn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold"),
+    Ir = xa_be_a64_w13a_compile(FRt, nil),
+    IrFast = xa_be_a64_w13a_compile(FRt, true),
+    V = case (Ir =:= nil orelse Ir =:= []) of
+        true -> al_vec([]);
+        false -> xa_air_list_to_vec(Ir)
+    end,
+    Ev = case (Ir =:= nil orelse Ir =:= []) of
+        true -> "";
+        false -> xa_be_a64_csp_ev_text(V)
+    end,
+    Pr = xa_std_parse_lisp(Ev),
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> "f_rt fixture failed to compile";
+        false -> case (IrFast =:= nil orelse IrFast =:= []) of
+            true -> "f_rt fixture failed to compile (and pass the post-RA check) with the O(N) allocator";
+            false -> case (string_find(Ev, "(site ", 0) < 0) of
+                true -> ("no site record in the evidence: " ++ Ev);
+                false -> case (string_find(Ev, "(call \"rt_add2\") 1)", 0) < 0) of
+                    true -> ("rt_add2 call record missing: " ++ Ev);
+                    false -> case (not ((is_list(Pr) andalso Pr =/= []) andalso (xa_list_len(al_car(Pr)) >= 7))) of
+                        true -> ("evidence does not parse: " ++ Ev);
+                        false -> case (string_find(xa_be_a64_mir_dump_ev(nil, Ir), " (ev 1 (csp-v1 ", 0) < 0) of
+                            true -> "dump evidence element shape";
+                            false -> case (not (xa_be_a64_mir_dump_root() =:= "xa-air-a64-mir-dump-v2")) of
+                                true -> "dump root is not -v2";
+                                false -> case (string_find(
+                                    xa_be_a64_mir_dump_head("a64-alien-s", nil, nil),
+                                    "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil",
+                                    0
+                                ) < 0) of
+                                    true -> "Typed Alien-S dump head";
+                                    false -> case al_truthy(xa_be_a64_csp_mode_ok_p(xa_cmod_new(), true, nil)) of
+                                        true -> "fast-RA / sandbox compile admitted cold safepoints";
+                                        false -> case al_truthy(xa_be_a64_csp_mode_ok_p(
+                                            xa_cmod_new(),
+                                            nil,
+                                            xa_sb_put("__acr_b_self", ["rt_acr_self", "rt_acr_clo_self", 0], #{})
+                                        )) of
+                                            true -> "ACR compile admitted cold safepoints";
+                                            false -> case (not al_truthy(xa_be_a64_csp_mode_ok_p(xa_cmod_new(), nil, nil))) of
+                                                true -> "stock compile refused cold safepoints";
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Evidence fixture: a counted frame (N = 3), a saved x1 around `bl rt_add2` with reload and scrub, and a noreturn trap.
+xa_be_a64_w13a_ev_fixture() ->
+    [
+        [lbl, "f"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 32],
+        [movz, 16, 3, 0],
+        ['stp-off', 19, 16, 29, -2],
+        [movz, 16, 7, 0],
+        ['stp-off', 16, 16, 29, -4],
+        [cbz, 0, 9],
+        ['stur-x', 1, 29, -32],
+        ['mov-rr', 0, 19],
+        [bl, "rt_add2"],
+        ['mov-rr', 2, 0],
+        ['ldur-x', 1, 29, -32],
+        [movz, 16, 7, 0],
+        ['stur-x', 16, 29, -32],
+        ['mov-rr', 0, 1],
+        ['ldur-x', 19, 29, -16],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret],
+        [lbl, 9],
+        [bl, "rt_err_type"],
+        [brk, 0]
+    ].
+
+%% Producer checks on the hand fixture: frame `(N . PEND)`, call origins and the recognized `val` site.
+xa_be_a64_w13a_ev_checks() ->
+    V = xa_air_list_to_vec(xa_be_a64_w13a_ev_fixture()),
+    Ev = xa_be_a64_csp_ev_text(V),
+    Want = ("(csp-v1 3 7 (imap) (def) (use) (calls (11 (call \"rt_add2\") 1) (22 (rt trap) 0))" ++ " (site 11 (plan (\"x1\" val -32))))"),
+    case (Ev =:= Want) of
+        true -> nil;
+        false -> ("fixture evidence " ++ Ev ++ " != " ++ Want)
+    end.
+
+%% W13-A selftest: MIR conversion, emission, producer evidence and the AArch64 RA cold-safepoint group; t on success,
+%% else an error naming the first failing check.
+xa_be_a64_w13a_csp_selftest() ->
+    E1 = xa_be_a64_w13a_mir_checks(),
+    case (not (E1 =:= nil orelse E1 =:= [])) of
+        true -> error(("w13a csp selftest (MIR): " ++ E1));
+        false ->
+            E2 = xa_be_a64_w13a_emit_checks(),
+            case (not (E2 =:= nil orelse E2 =:= [])) of
+                true -> error(("w13a csp selftest (emit): " ++ E2));
+                false ->
+                    E3 = xa_be_a64_w13a_ev_checks(),
+                    case (not (E3 =:= nil orelse E3 =:= [])) of
+                        true -> error(("w13a csp selftest (evidence): " ++ E3));
+                        false -> true
+                    end
+            end
     end.
 
 %% Alien semantics helpers

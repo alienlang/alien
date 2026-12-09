@@ -545,12 +545,12 @@ def xa_scan_pre_metas(forms, mod00):
     mod0 = (xa_scan_pre_mark_gen(mod) if al_truthy(strict_p) else mod)
     return xa_scan_pre_metas_loop(forms, xa_nt_scan_seed(forms, mod0), None, 0, strict_p)
 
-# Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
+# Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..11 (`mt-opts`, `acr-preempt`, fp-contract key).
 def xa_cflags_drop_strict(cf):
     mt = xa_nth_safe(9, cf)
     acr = xa_nth_safe(10, cf)
-    if (not (acr is None)):
-        return [
+    return xa_cflags_keep11(
+        ([
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -562,9 +562,7 @@ def xa_cflags_drop_strict(cf):
             None,
             mt,
             acr
-        ]
-    elif (not (mt is None)):
-        return [
+        ] if (not (acr is None)) else ([
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -575,9 +573,7 @@ def xa_cflags_drop_strict(cf):
             xa_nth_safe(7, cf),
             None,
             mt
-        ]
-    else:
-        return [
+        ] if (not (mt is None)) else [
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -586,7 +582,9 @@ def xa_cflags_drop_strict(cf):
             xa_nth_safe(5, cf),
             xa_nth_safe(6, cf),
             xa_nth_safe(7, cf)
-        ]
+        ])),
+        cf
+    )
 
 # Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
 def xa_scan_top_loop_if(forms, mod, ifm):
@@ -1009,7 +1007,7 @@ def xa_scan_record_ffi_raw_fntype(fname, rawptypes, rawrtype, hasret, mod):
     __th_3 = [ft, __th_2]
     return xa_cmod_set_typtbl(mod, __th_3)
 
-# Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
+# Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`) and slot 11.
 def xa_scan_record_declared_retcnt(fname, hasret, rawret, mod):
     cf = xa_cmod_cflags(mod)
     declared = xa_nth_safe(5, cf)
@@ -1060,9 +1058,9 @@ def xa_scan_record_declared_retcnt(fname, hasret, rawret, mod):
             updated,
             xa_nth_safe(6, cf)
         ])))
-        return xa_cmod_set_cflags(mod, ncf)
+        return xa_cmod_set_cflags(mod, xa_cflags_keep11(ncf, cf))
 
-# Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
+# Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`) and slot 11.
 def xa_scan_record_pending_contract(fname, spec, mod):
     cf = xa_cmod_cflags(mod)
     pend = xa_nth_safe(7, cf)
@@ -1074,37 +1072,40 @@ def xa_scan_record_pending_contract(fname, spec, mod):
         updated = xa_sb_put(fname, spec, pend)
         return xa_cmod_set_cflags(
             mod,
-            ([
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated,
-                strict,
-                mt
-            ] if (not (mt is None)) else ([
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated,
-                strict
-            ] if (not (strict is None)) else [
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated
-            ]))
+            xa_cflags_keep11(
+                ([
+                    xa_nth_safe(0, cf),
+                    xa_nth_safe(1, cf),
+                    xa_nth_safe(2, cf),
+                    xa_nth_safe(3, cf),
+                    xa_nth_safe(4, cf),
+                    xa_nth_safe(5, cf),
+                    xa_nth_safe(6, cf),
+                    updated,
+                    strict,
+                    mt
+                ] if (not (mt is None)) else ([
+                    xa_nth_safe(0, cf),
+                    xa_nth_safe(1, cf),
+                    xa_nth_safe(2, cf),
+                    xa_nth_safe(3, cf),
+                    xa_nth_safe(4, cf),
+                    xa_nth_safe(5, cf),
+                    xa_nth_safe(6, cf),
+                    updated,
+                    strict
+                ] if (not (strict is None)) else [
+                    xa_nth_safe(0, cf),
+                    xa_nth_safe(1, cf),
+                    xa_nth_safe(2, cf),
+                    xa_nth_safe(3, cf),
+                    xa_nth_safe(4, cf),
+                    xa_nth_safe(5, cf),
+                    xa_nth_safe(6, cf),
+                    updated
+                ])),
+                cf
+            )
         )
 
 # Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
@@ -1165,7 +1166,7 @@ def xa_wrap_pending_contracts_loop(names, pend, counts, declarations, state, fun
             nfrec = [nth(0, frec), nth(1, frec), params, wbody]
             return xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, state, xa_sb_put(fname, nfrec, funs))
 
-# Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`).
+# Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`) and slot 11.
 def xa_scan_finish_pending_contracts(mod):
     cf = xa_cmod_cflags(mod)
     pend = xa_nth_safe(7, cf)
@@ -1187,28 +1188,31 @@ def xa_scan_finish_pending_contracts(mod):
         mod1 = xa_cmod_with_v(mod, map_put(v, 0, nfuns))
         return xa_cmod_set_cflags(
             mod1,
-            (
-                [
-                    xa_nth_safe(0, cf),
-                    xa_nth_safe(1, cf),
-                    xa_nth_safe(2, cf),
-                    xa_nth_safe(3, cf),
-                    xa_nth_safe(4, cf),
-                    declarations,
-                    xa_nth_safe(6, cf),
-                    None,
-                    strict
-                ]
-                if (not (strict is None))
-                else [
-                    xa_nth_safe(0, cf),
-                    xa_nth_safe(1, cf),
-                    xa_nth_safe(2, cf),
-                    xa_nth_safe(3, cf),
-                    xa_nth_safe(4, cf),
-                    declarations,
-                    xa_nth_safe(6, cf)
-                ]
+            xa_cflags_keep11(
+                (
+                    [
+                        xa_nth_safe(0, cf),
+                        xa_nth_safe(1, cf),
+                        xa_nth_safe(2, cf),
+                        xa_nth_safe(3, cf),
+                        xa_nth_safe(4, cf),
+                        declarations,
+                        xa_nth_safe(6, cf),
+                        None,
+                        strict
+                    ]
+                    if (not (strict is None))
+                    else [
+                        xa_nth_safe(0, cf),
+                        xa_nth_safe(1, cf),
+                        xa_nth_safe(2, cf),
+                        xa_nth_safe(3, cf),
+                        xa_nth_safe(4, cf),
+                        declarations,
+                        xa_nth_safe(6, cf)
+                    ]
+                ),
+                cf
             )
         )
 
@@ -1965,7 +1969,8 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "sys-lstat") or
                 al_equal(nm, "sys-readlink") or
                 al_equal(nm, "sys-getcwd") or
-                al_equal(nm, "sys-random-bytes")):
+                al_equal(nm, "sys-random-bytes") or
+                al_equal(nm, "secret-slot-random")):
                 return "fs-ro"
             elif (al_equal(nm, "sys-mkdir") or al_equal(nm, "sys-rename") or al_equal(nm, "sys-unlink")):
                 return "fs-rw"
@@ -2626,6 +2631,13 @@ def xa_static_fix_expr_p(expr, pfix, funs):
                         "bytes-scan-atom",
                         "bytes-find-byte",
                         "bytes-crc32c",
+                        "bytes-find-html-special",
+                        "crc32c-str",
+                        "crc32c-u8-vec",
+                        "crc32-ieee-str",
+                        "crc32-ieee-u8-vec",
+                        "adler32-update",
+                        "adler32-combine",
                         "slice-len",
                         "slice-ref",
                         "f64-vec-len",

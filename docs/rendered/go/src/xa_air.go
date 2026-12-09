@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 269 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -105,6 +105,16 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
 func alStr(x any) string {
 	switch v := x.(type) {
 	case string:
@@ -144,6 +154,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alDel(m any, k any) map[any]any {
 	mp, ok := m.(map[any]any)
 	if !ok { panic("map-del: expected map") }
@@ -1562,6 +1573,10 @@ func xaAirFactValidP(f any) any {
 			return (numberp(k) && (f64p(k) == nil) && (k >= 0) && (k <= 1048576))
 		} else if (alEqual(hd, "len-class") && alEqual(n, 2)) {
 			return (stringp(nth(1, f)) && (alLen(nth(1, f)) > 0))
+		} else if (alEqual(hd, "len-lin") && (n >= 2) && (n <= 6)) {
+			return xaAirFactLenLinOkP(nth(1, f), alTail(alTail(f)))
+		} else if (alEqual(hd, "shape") && alEqual(n, 2)) {
+			return (stringp(nth(1, f)) && (alLen(nth(1, f)) > 0))
 		} else {
 			return nil
 		}
@@ -1570,14 +1585,102 @@ func xaAirFactValidP(f any) any {
 	}
 }
 
+// True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+func xaAirFactLenLinTermOkP(tm any) any {
+	return alAnd(
+		pairp(tm),
+		func() any {
+			return alAnd(
+				xaAirProperListP(tm),
+				func() any {
+					return alAnd(
+						(xaListLen(tm) == 2),
+						func() any {
+							return func() any {
+								c := nth(0, tm)
+								p := nth(1, tm)
+								return (numberp(c) && (f64p(c) == nil) && (c >= 1) && (c <= 65536) && stringp(p) && (alLen(p) > 0))
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+// 0..4 well-formed peer terms.
+func xaAirFactLenLinOkP(k any, terms any) any {
+	return alAnd(
+		numberp(k),
+		func() any {
+			return alAnd(
+				(f64p(k) == nil),
+				func() any {
+					return alAnd(
+						(k < 1099511627776),
+						func() any {
+							return alAnd(
+								(k > -1099511627776),
+								func() any {
+									return alAnd(
+										(pairp(terms) || (k >= 0)),
+										func() any {
+											return alAnd((xaListLen(terms) <= 4), func() any { return xaAirFactLenLinTermsOkP(terms) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+func xaAirFactLenLinTermsOkP(terms any) any {
+	if (terms == nil) {
+		return true
+	} else if (!pairp(terms)) {
+		return nil
+	} else if alTruthy(xaAirFactLenLinTermOkP(alHead(terms))) {
+		return xaAirFactLenLinTermsOkP(alTail(terms))
+	} else {
+		return nil
+	}
+}
+
+// True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+// such facts must be dropped or renamed whenever their carrier is copied out of that function.
+func xaAirFactPeerP(f any) any {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				xaAirFactValidP(f),
+				func() any {
+					return (alEqual(alHead(f), "len-of") || (alEqual(alHead(f), "len-lin") && pairp(alTail(alTail(f)))))
+				},
+			)
+		},
+	)
+}
+
 // Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 func xaAirFactDynP(f any) any {
 	if (!alTruthy(xaAirFactValidP(f))) {
 		return nil
 	} else if stringp(f) {
 		return (alEqual(f, "fix") || alEqual(f, "nonzero"))
-	} else if (alEqual(alHead(f), "len-is") || alEqual(alHead(f), "len-class")) {
+	} else if (alEqual(alHead(f), "len-is") ||
+		alEqual(alHead(f), "len-class") ||
+		alEqual(alHead(f), "len-lin")) {
 		return nil
+	} else if alEqual(alHead(f), "shape") {
+		return true
 	} else {
 		return true
 	}
@@ -1820,6 +1923,10 @@ func xaAirOpInfoLFl(op any) any {
 		return []any{"l", "op", 3, 3, 0, 0}
 	} else if alEqual(op, "l.fmsub") {
 		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "l.f16.widen") {
+		return []any{"l", "op", 1, 1, 0, 0}
+	} else if alEqual(op, "l.f16.narrow") {
+		return []any{"l", "op", 1, 1, 0, 0}
 	} else if alEqual(op, "l.fcmp") {
 		return []any{"l", "op", 2, 3, 0, 0}
 	} else if alEqual(op, "l.fmin") {
@@ -1848,6 +1955,8 @@ func xaAirOpInfoLFl(op any) any {
 		return []any{"l", "op", 1, 1, 0, 1024}
 	} else if alEqual(op, "l.icache.flush") {
 		return []any{"l", "op", 2, 2, 128, 1024}
+	} else if alEqual(op, "l.isa") {
+		return []any{"l", "op", 0, 4, 131, 1552}
 	} else if alEqual(op, "l.le") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "l.lt") {
@@ -2010,8 +2119,9 @@ func xaAirOpInfoL(op any) any {
 
 // Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 // double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-// `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
-// `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+// `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
+// lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+// `v.sdot` accumulates signed i16/i8 dot products in i32 lanes; FP16 conversions have separate width and lane rules.
 func xaAirOpInfoV(op any) any {
 	if alEqual(op, "v.load") {
 		return []any{"l", "op", 3, 3, 1, 16}
@@ -2039,6 +2149,12 @@ func xaAirOpInfoV(op any) any {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.fma") {
 		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "v.sdot") {
+		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "v.f16.widen") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.f16.narrow") {
+		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.broadcast") {
 		return []any{"l", "op", 1, 2, 0, 0}
 	} else if alEqual(op, "v.cmpeq") {
@@ -2660,6 +2776,109 @@ func xaAirVVecTypeP(ty any) any {
 		pairp(alTail(alTail(ty))))
 }
 
+// Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks.
+func xaAirVTypingW13OpP(opstr any) bool {
+	return (alEqual(opstr, "v.sdot") ||
+		alEqual(opstr, "v.f16.widen") ||
+		alEqual(opstr, "v.f16.narrow") ||
+		alEqual(opstr, "l.f16.widen") ||
+		alEqual(opstr, "l.f16.narrow"))
+}
+
+// True when `ty` is exactly the vector type `(vec EL N)`.
+func xaAirVVecShapeP(ty any, el string, n int64) bool {
+	return (alTruthy(xaAirVVecTypeP(ty)) && alEqual(alStr(nth(1, ty)), el) && alEqual(nth(2, ty), n))
+}
+
+// Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+// the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+func xaAirVCheckInstTypingW13(inst any, valtbl any, fnName any, blkName any, errs any) any {
+	opstr := alStr(xaAirInstOp(inst))
+	args := xaAirInstArgs(inst)
+	dsts := xaAirInstDsts(inst)
+	src := xaAirInstSrc(inst)
+	d0ty := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstType(alHead(dsts)) }; return nil }()
+	nargs := xaListLen(args)
+	t0 := func() any { if (nargs >= 1) { return xaAirVOpType(nth(0, args), valtbl) }; return nil }()
+	t1 := func() any { if (nargs >= 2) { return xaAirVOpType(nth(1, args), valtbl) }; return nil }()
+	t2 := func() any { if (nargs >= 3) { return xaAirVOpType(nth(2, args), valtbl) }; return nil }()
+	ok := func() any {
+		if alEqual(opstr, "v.sdot") {
+			return alAnd(
+				(nargs == 3),
+				func() any {
+					return alAnd(
+						xaAirVVecShapeP(d0ty, "i32", 4),
+						func() any {
+							return alAnd(
+								xaAirVVecShapeP(t0, "i32", 4),
+								func() any {
+									return alOr(
+										alAnd(xaAirVVecShapeP(t1, "i16", 8), func() any { return xaAirVVecShapeP(t2, "i16", 8) }),
+										func() any {
+											return alAnd(xaAirVVecShapeP(t1, "i8", 16), func() any { return xaAirVVecShapeP(t2, "i8", 16) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		} else if alEqual(opstr, "v.f16.widen") {
+			h := nth(1, args)
+			return alAnd(
+				(nargs == 2),
+				func() any {
+					return alAnd(
+						xaAirVVecShapeP(d0ty, "f32", 4),
+						func() any {
+							return alAnd(
+								xaAirVVecShapeP(t0, "i16", 8),
+								func() any {
+									return (alEq(xaAirVOpTag(h), alSym("imm-i")) &&
+										(alEqual(xaAirVOpArg1(h), 0) || alEqual(xaAirVOpArg1(h), 1)))
+								},
+							)
+						},
+					)
+				},
+			)
+		} else if alEqual(opstr, "v.f16.narrow") {
+			return alAnd(
+				(nargs == 2),
+				func() any {
+					return alAnd(
+						xaAirVVecShapeP(d0ty, "i16", 8),
+						func() any {
+							return alAnd(xaAirVVecShapeP(t0, "f32", 4), func() any { return xaAirVVecShapeP(t1, "f32", 4) })
+						},
+					)
+				},
+			)
+		} else if alEqual(opstr, "l.f16.widen") {
+			return alAnd(
+				(nargs == 1),
+				func() any {
+					return alAnd(xaAirVTypeIsP(d0ty, "f32"), func() any { return xaAirVTypeIsP(t0, "i64") })
+				},
+			)
+		} else {
+			return alAnd(
+				(nargs == 1),
+				func() any {
+					return alAnd(xaAirVTypeIsP(d0ty, "i64"), func() any { return xaAirVTypeIsP(t0, "f32") })
+				},
+			)
+		}
+	}()
+	if alTruthy(ok) {
+		return errs
+	} else {
+		return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " has invalid operand or result types"))
+	}
+}
+
 // Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
 func xaAirVExtractPartBytesOkP(vty any) any {
 	ety := alStr(nth(1, vty))
@@ -2919,6 +3138,240 @@ func xaAirVCallOpP(opstr any) any {
 		alEqual(opstr, "call.u") ||
 		alEqual(opstr, "tailcall") ||
 		alEqual(opstr, "tailcall.u"))
+}
+
+// Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+// packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+func xaAirVEffDep(opstr any, args any, fnMap any) any {
+	clo := alEqual(opstr, "h.clo.new")
+	cn := func() any { if (alTruthy(clo) || alTruthy(xaAirVCallOpP(opstr))) { return xaAirVCalleeName(args) }; return nil }()
+	if (stringp(cn) &&
+		(!(alTruthy(clo) && alTruthy(xaAirVDynThunkP(cn)))) &&
+		(!(func() any { if alTruthy(clo) { return xaAirVCloLocal(cn, fnMap) }; return xaSbGetVal(cn, fnMap) }() == nil))) {
+		return cn
+	} else {
+		return nil
+	}
+}
+
+// True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+// backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+// map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+func xaAirVCloBuiltinNameP(name any) any {
+	return alOr(stringEqAt(name, 0, "__xa_b_"), func() any { return stringEqAt(name, 0, "__acr_b_") })
+}
+
+// Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+// closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+func xaAirVCloLocal(name any, fnMap any) any {
+	if (stringp(name) && (!alTruthy(xaAirVCloBuiltinNameP(name)))) {
+		return xaSbGetVal(name, fnMap)
+	} else {
+		return nil
+	}
+}
+
+// Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+// function nor a builtin closure, or nil.
+func xaAirVCloExt(name any, fnMap any) any {
+	if (stringp(name) && (!alTruthy(xaAirVCloBuiltinNameP(name))) && (xaSbGetVal(name, fnMap) == nil)) {
+		return xaSbGetVal(name, xaSbGetVal(alSym("xa-verify-extern-sigs"), fnMap))
+	} else {
+		return nil
+	}
+}
+
+// True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+// and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+func xaAirVDynThunkP(nm any) any {
+	return (stringp(nm) && (alLen(nm) > 10) && alEqual(alSub(nm, 0, 10), "__xat_dyn_"))
+}
+
+// True for a capability mask, a fixnum in 0..1023.
+func xaAirVCapMaskP(m any) any {
+	return (numberp(m) && (m >= 0) && (m <= 1023))
+}
+
+// Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+// copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+func xaAirVCloDeclMask(opstr any, args any, fnMap any) any {
+	dep := func() any { if alEqual(opstr, "h.clo.new") { return xaAirVEffDep(opstr, args, fnMap) }; return nil }()
+	d := func() any { if (dep == nil) { return nil }; return xaAirFnCaps(xaSbGetVal(dep, fnMap)) }()
+	if alTruthy(xaAirVCapMaskP(d)) {
+		return d
+	} else {
+		return 0
+	}
+}
+
+// Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+// masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+// Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+func xaAirVAttrAllowed(opstr any, args any, fnCaps any, fnMap any) any {
+	if (alEqual(opstr, "h.clo.new") &&
+		alTruthy(xaAirVCapMaskP(fnCaps)) &&
+		(!(xaSbGetVal(alSym("xa-verify-eff-caps"), fnMap) == nil))) {
+		return (fnCaps | xaAirVCloDeclMask(opstr, args, fnMap))
+	} else {
+		return fnCaps
+	}
+}
+
+// Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+func xaAirVCapMinus(req any, allowed any) any {
+	return alWrap((req - (req & func() any { if ((allowed & 4) == 0) { return allowed }; return (allowed | 2) }())))
+}
+
+// The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+// (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+func xaAirVAttachEffCaps(funcs any, fnMap any, privP any) any {
+	if alTruthy(privP) {
+		return fnMap
+	} else {
+		return alPut(fnMap, alSym("xa-verify-eff-caps"), xaAirVEffCapsMap(funcs, fnMap))
+	}
+}
+
+// Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+func xaAirVReqMask(req any, acc any) any {
+	if (req == nil) {
+		return acc
+	} else if pairp(req) {
+		return xaAirVReqMask(alTail(req), (acc | xaAirVCapAtomMask(alHead(req))))
+	} else {
+		return (acc | xaAirVCapAtomMask(req))
+	}
+}
+
+// Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+// rejects, charges all 10 bits.
+func xaAirVCapAtomMask(r any) any {
+	if numberp(r) {
+		return r
+	} else if pairp(r) {
+		return 1023
+	} else {
+		b := xaAirCapBit(alStr(r))
+		if (b == 0) {
+			return 1023
+		} else {
+			return b
+		}
+	}
+}
+
+// Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+func xaAirVAttrsReqMask(attrs any, acc any) any {
+	if (attrs == nil) {
+		return acc
+	} else {
+		a := alHead(attrs)
+		return xaAirVAttrsReqMask(
+			alTail(attrs),
+			func() any {
+				if (!pairp(a)) {
+					return acc
+				} else if (alEqual(alStr(alHead(a)), "cap") && pairp(alTail(a))) {
+					return xaAirVReqMask(nth(1, a), acc)
+				} else if alEqual(alStr(alHead(a)), "caps") {
+					return xaAirVReqMask(alTail(a), acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+// name repeats).
+func xaAirVEffSeed(ss any, em any) any {
+	if (ss == nil) {
+		return em
+	} else {
+		s := alHead(ss)
+		return xaAirVEffSeed(
+			alTail(ss),
+			alPut(em, alHead(s), (func() any { if alHas(em, alHead(s)) { return alGet(em, alHead(s)) }; return 0 }() | nth(1, s))),
+		)
+	}
+}
+
+// Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+// sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+func xaAirVEffFp(ss any, em any) any {
+	r := xaAirVEffSweep(ss, em, nil)
+	if alTruthy(alTail(r)) {
+		return xaAirVEffFp(ss, alHead(r))
+	} else {
+		return alHead(r)
+	}
+}
+
+// One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+func xaAirVEffSweep(ss any, em any, chg any) any {
+	if (ss == nil) {
+		return alCons(em, chg)
+	} else {
+		s := alHead(ss)
+		old := alGet(em, alHead(s))
+		new_2 := xaAirVEffDepsOr(alTail(alTail(s)), em, old)
+		if (new_2 == old) {
+			return xaAirVEffSweep(alTail(ss), em, chg)
+		} else {
+			return xaAirVEffSweep(alTail(ss), alPut(em, alHead(s), new_2), true)
+		}
+	}
+}
+
+// `acc` OR'ed with the masks in `em` of the names `deps`.
+func xaAirVEffDepsOr(deps any, em any, acc any) any {
+	if (deps == nil) {
+		return acc
+	} else {
+		return xaAirVEffDepsOr(
+			alTail(deps),
+			em,
+			(acc | func() any { if alHas(em, alHead(deps)) { return alGet(em, alHead(deps)) }; return 1023 }()),
+		)
+	}
+}
+
+// `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+// caps alone (every bit when not a mask) for a body with a direct call out of the module.
+func xaAirVEffSumms(funcs any, fnMap any, acc any) any {
+	if (funcs == nil) {
+		return acc
+	} else {
+		f := alHead(funcs)
+		d := xaAirFnCaps(f)
+		bs := xaAirFnBlocks(f)
+		s := func() any { if numberp(d) { return xaAirVEffBlks(bs, 0, xaAirVNblks(bs), fnMap, alCons((d & 256), nil)) }; return alSym("unk") }()
+		return xaAirVEffSumms(
+			alTail(funcs),
+			fnMap,
+			alCons(alCons(xaAirFnName(f), func() any { if alEq(s, alSym("unk")) { return []any{func() any { if numberp(d) { return d }; return 1023 }()} }; return s }()), acc),
+		)
+	}
+}
+
+// Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+// (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+func xaAirVEffCapsMap(funcs any, fnMap any) any {
+	ss := xaAirVEffSumms(funcs, fnMap, nil)
+	return xaAirVEffFp(ss, xaAirVEffSeed(ss, map[any]any{}))
+}
+
+// Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+// xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+func xaAirVFnEffCaps(name any, f any, fnMap any) any {
+	em := xaSbGetVal(alSym("xa-verify-eff-caps"), fnMap)
+	m := func() any { if ((!(em == nil)) && alHas(em, name)) { return alGet(em, name) }; return nil }()
+	if numberp(m) {
+		return m
+	} else {
+		return xaAirFnCaps(f)
+	}
 }
 
 // Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
@@ -4030,5 +4483,205 @@ func xaAirFfiNogcP(nm any) any {
 		alEqual(nm, "rt_ffi_write_zigzag_array") ||
 		alEqual(nm, "rt_ffi_write_bytes") ||
 		alEqual(nm, "rt_ffi_write_i64_dec"))
+}
+
+// Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+func xaAirIsaInfo(kind any) any {
+	if (alEqual(kind, "x64-in8") ||
+		alEqual(kind, "x64-in16") ||
+		alEqual(kind, "x64-in32") ||
+		alEqual(kind, "x64-rdmsr")) {
+		return []any{"x64", 1, 1, nil}
+	} else if (alEqual(kind, "x64-out8") ||
+		alEqual(kind, "x64-out16") ||
+		alEqual(kind, "x64-out32") ||
+		alEqual(kind, "x64-wrmsr")) {
+		return []any{"x64", 2, 0, nil}
+	} else if alEqual(kind, "x64-cpuid") {
+		return []any{"x64", 2, 4, nil}
+	} else if alEqual(kind, "x64-rdtsc") {
+		return []any{"x64", 0, 1, nil}
+	} else if (alEqual(kind, "x64-rdrand") || alEqual(kind, "x64-rdseed")) {
+		return []any{"x64", 0, 2, nil}
+	} else if alEqual(kind, "x64-hlt") {
+		return []any{"x64", 0, 0, nil}
+	} else if alEqual(kind, "a64-mrs") {
+		return []any{"a64", 0, 1, "r"}
+	} else if alEqual(kind, "a64-msr") {
+		return []any{"a64", 1, 0, "w"}
+	} else if (alEqual(kind, "a64-rndr") || alEqual(kind, "a64-rndrrs")) {
+		return []any{"a64", 0, 2, nil}
+	} else if (alEqual(kind, "a64-hvc0") || alEqual(kind, "a64-smc0")) {
+		return []any{"a64", 4, 4, nil}
+	} else if (alEqual(kind, "a64-wfi") ||
+		alEqual(kind, "a64-dsb-sy") ||
+		alEqual(kind, "a64-dsb-ish") ||
+		alEqual(kind, "a64-dsb-ishst") ||
+		alEqual(kind, "a64-isb")) {
+		return []any{"a64", 0, 0, nil}
+	} else if (alEqual(kind, "a64-dc-cvac") ||
+		alEqual(kind, "a64-dc-civac") ||
+		alEqual(kind, "a64-dc-ivac") ||
+		alEqual(kind, "a64-ic-ivau")) {
+		return []any{"a64", 1, 0, nil}
+	} else {
+		return nil
+	}
+}
+
+// Tail-recursively compares two strings of equal length ASCII case-insensitively.
+// local
+func xaAirAsciiEqCiLoop(a any, b any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ca := alAt(a, i)
+		cb := alAt(b, i)
+		ua := func() any { if ((ca >= 97) && (ca <= 122)) { return alWrap((ca - 32)) }; return ca }()
+		ub := func() any { if ((cb >= 97) && (cb <= 122)) { return alWrap((cb - 32)) }; return cb }()
+		if (ua == ub) {
+			return xaAirAsciiEqCiLoop(a, b, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when string `a` equals ASCII uppercase string `b` case-insensitively.
+// local
+func xaAirAsciiEqCi(a any, b any) any {
+	return alAnd(
+		stringp(a),
+		func() any {
+			return alAnd((alLen(a) == alLen(b)), func() any { return xaAirAsciiEqCiLoop(a, b, 0, alLen(b)) })
+		},
+	)
+}
+
+// Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+func xaAirA64SysregInfo(name any) any {
+	if alTruthy(xaAirAsciiEqCi(name, "CNTVCT_EL0")) {
+		return []any{24322, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "CNTFRQ_EL0")) {
+		return []any{24320, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "CNTV_CTL_EL0")) {
+		return []any{24345, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "CNTV_CVAL_EL0")) {
+		return []any{24346, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "CNTV_TVAL_EL0")) {
+		return []any{24344, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "MPIDR_EL1")) {
+		return []any{16389, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ID_AA64ISAR0_EL1")) {
+		return []any{16432, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "RNDR")) {
+		return []any{22816, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "RNDRRS")) {
+		return []any{22817, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_PMR_EL1")) {
+		return []any{16944, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_IAR0_EL1")) {
+		return []any{17984, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_EOIR0_EL1")) {
+		return []any{17985, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_HPPIR0_EL1")) {
+		return []any{17986, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_BPR0_EL1")) {
+		return []any{17987, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_DIR_EL1")) {
+		return []any{18009, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_RPR_EL1")) {
+		return []any{18011, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_SGI1R_EL1")) {
+		return []any{18013, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_ASGI1R_EL1")) {
+		return []any{18014, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_SGI0R_EL1")) {
+		return []any{18015, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_IAR1_EL1")) {
+		return []any{18016, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_EOIR1_EL1")) {
+		return []any{18017, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_HPPIR1_EL1")) {
+		return []any{18018, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_BPR1_EL1")) {
+		return []any{18019, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_CTLR_EL1")) {
+		return []any{18020, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_SRE_EL1")) {
+		return []any{18021, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_IGRPEN0_EL1")) {
+		return []any{18022, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_IGRPEN1_EL1")) {
+		return []any{18023, "rw"}
+	} else {
+		return nil
+	}
+}
+
+// Checks that every operand in `args` has type `i64` for `l.isa`.
+// local
+func xaAirVCheckIsaArgs(args any, valtbl any, fnName any, blkName any, src any, errs any) any {
+	if (args == nil) {
+		return errs
+	} else {
+		ty := xaAirVOpType(alHead(args), valtbl)
+		e1 := func() any { if ((!(ty == nil)) && alTruthy(xaAirVTypeIsP(ty, "i64"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.isa operands must have type i64") }()
+		return xaAirVCheckIsaArgs(alTail(args), valtbl, fnName, blkName, src, e1)
+	}
+}
+
+// Checks that every destination in `dsts` has type `i64` for `l.isa`.
+// local
+func xaAirVCheckIsaDsts(dsts any, fnName any, blkName any, src any, errs any) any {
+	if (dsts == nil) {
+		return errs
+	} else {
+		ty := xaAirVDstType(alHead(dsts))
+		e1 := func() any { if alTruthy(xaAirVTypeIsP(ty, "i64")) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.isa destinations must have type i64") }()
+		return xaAirVCheckIsaDsts(alTail(dsts), fnName, blkName, src, e1)
+	}
+}
+
+// Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+func xaAirVCheckIsaInst(inst any, valtbl any, fnName any, blkName any, errs any) any {
+	attrs := xaAirInstAttrs(inst)
+	args := xaAirInstArgs(inst)
+	dsts := xaAirInstDsts(inst)
+	src := xaAirInstSrc(inst)
+	ka := xaAirVGetAttr(attrs, "isa")
+	kind := func() any { if ((!(ka == nil)) && stringp(alTail(ka))) { return alTail(ka) }; return nil }()
+	info := func() any { if (kind == nil) { return nil }; return xaAirIsaInfo(kind) }()
+	if (info == nil) {
+		return xaAirVPushErr(errs, fnName, blkName, src, "l.isa requires valid (attr isa ...) kind")
+	} else {
+		nargs := nth(1, info)
+		ndsts := nth(2, info)
+		sdir := nth(3, info)
+		e1 := func() any { if (xaListLen(args) == nargs) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat("l.isa wrong arg count for ", kind)) }()
+		e2 := func() any { if (xaListLen(dsts) == ndsts) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, alCat("l.isa wrong dst count for ", kind)) }()
+		e3 := xaAirVCheckIsaArgs(args, valtbl, fnName, blkName, src, e2)
+		e4 := xaAirVCheckIsaDsts(dsts, fnName, blkName, src, e3)
+		sa := xaAirVGetAttr(attrs, "sysreg")
+		if (sdir == nil) {
+			if (sa == nil) {
+				return e4
+			} else {
+				return xaAirVPushErr(e4, fnName, blkName, src, alCat("l.isa unexpected sysreg attr for ", kind))
+			}
+		} else {
+			sname := func() any { if ((!(sa == nil)) && stringp(alTail(sa))) { return alTail(sa) }; return nil }()
+			sinfo := func() any { if (sname == nil) { return nil }; return xaAirA64SysregInfo(sname) }()
+			if (sinfo == nil) {
+				return xaAirVPushErr(e4, fnName, blkName, src, "l.isa unknown or disallowed AArch64 sysreg")
+			} else if (alEqual(sdir, "r") && alEqual(nth(1, sinfo), "wo")) {
+				return xaAirVPushErr(e4, fnName, blkName, src, alCat("l.isa cannot read write-only sysreg ", sname))
+			} else if (alEqual(sdir, "w") && alEqual(nth(1, sinfo), "ro")) {
+				return xaAirVPushErr(e4, fnName, blkName, src, alCat("l.isa cannot write read-only sysreg ", sname))
+			} else {
+				return e4
+			}
+		}
+	}
 }
 

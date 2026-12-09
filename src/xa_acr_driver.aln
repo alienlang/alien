@@ -694,10 +694,9 @@
     (let ((nm (car (car roots))))
       (xa-acr-reactor-asm-leaves (cdr roots) (xa-sb-put nm nm m)))))
 
-;; Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+;; Add the optional reactor syscall labels to the assembly leaf map.
 (def- xa-acr-optional-asm-leaves (m)
-  (xa-acr-reactor-asm-leaves (xa-acr-reactor-asm-roots t)
-    (xa-sb-put "rt_acr_sys_epoll_wait" "rt_acr_sys_epoll_wait" m)))
+  (xa-acr-reactor-asm-leaves (xa-acr-reactor-asm-roots t) m))
 
 ;; Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
 (def- xa-acr-prune-asm-leaves (ir lbl-op leaves visited keep acc)
@@ -1378,7 +1377,6 @@
 ;; Prepare forms as xa-acr-front does, then run the fused fast path (fast-p) or the canonical front half on them.
 (def- xa-acr-st-front-run (forms o2-p fast-p) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
-         (_bchk (xa-borp-acr-reject cmod0))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (lm (xa-air-build-fn-lbl-map cmod0 top-fn)))
     (if fast-p
@@ -1931,6 +1929,62 @@
             (list 12 7 8) (list 5 "ne" ".Lhdr") (list 21)
             (list 0 ".Lacr_p_1") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_1")))))
 
+;; Run the prefixed x86-64 verifier on IR with jump-table map jm and unit prefix pfx, asserting an acr-cfg reject.
+(def- xa-acr-st-expect-cfg-pfx-msg (label ir jm pfx needle) !try
+  (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg-norm-pfx label ir jm nil pfx)))))
+    (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) "acr-cfg:")
+             (fx>= (string-find (at r 1) needle 0) 0))
+      t
+      (error (cat "acr-pass-selftest FAILED (expected acr-cfg reject containing \"" needle "\" for "
+               label "): " (format-sexp r))))))
+
+;; Verify exact unit-prefix anchoring in xa-acr-extract-jtbls-pfx and xa-acr-verify-post-ra-cfg-norm-pfx: accept the
+;; unit's own prefixed switch tables and reject unprefixed, foreign-unit, collision-prefix and unclaimed targets, and
+;; treat whole-program-style unprefixed xjta_/xjtd_ labels inside an XAO unit as entry roots.
+(def- xa-acr-st-jtbl-pfx-cases () !try
+  (let* ((pfx "o16070c67_")
+         (data (list '(47 "o16070c67_xjta_b_1") '(0 "o16070c67_xjtbl_1")
+                     '(47 "xjta_b_2") '(0 "xjtbl_2")
+                     '(47 "o99999999_xjta_b_3") '(0 "o99999999_xjtbl_3")
+                     '(47 "o16070c67_3_xjta_b_4") '(0 "o16070c67_3_xjtbl_4")))
+         (ext (xa-acr-extract-jtbls-pfx data nil nil (map) (cat pfx "xjtbl_")))
+         (ok-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                      '(0 "o16070c67_xjta_b_1") '(7 "o16070c67_xfn:m/b") '(0 "o16070c67_xjta_b_2") '(21)))
+         (ok-jm (xa-sb-put "o16070c67_xjtbl_7" (list "o16070c67_xjta_b_1" "o16070c67_xjta_b_2") (map)))
+         (t03-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(7 "o16070c67_xfn:m/b")))
+         (t03-jm (xa-sb-put "xjtbl_7" (list "o16070c67_xjta_b_1") (map)))
+         (t04-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o99999999_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(7 "o16070c67_xfn:m/b")))
+         (t04-jm (xa-sb-put "o99999999_xjtbl_7" (list "o16070c67_xjta_b_1") (map)))
+         (t06-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(21) '(0 "o16070c67_xjta_b_2") '(7 "o16070c67_xfn:m/b")))
+         (t06-jm (xa-sb-put "o16070c67_xjtbl_7" (list "o16070c67_xjta_b_1") (map)))
+         (t23-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_3_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_3_xjta_b_1") '(7 "o16070c67_xfn:m/b") '(0 "o16070c67_3_xjta_b_2") '(21)))
+         (t23-jm (xa-sb-put "o16070c67_3_xjtbl_7" (list "o16070c67_3_xjta_b_1" "o16070c67_3_xjta_b_2") (map)))
+         (t24-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(21) '(0 "o16070c67_xjtd_b_9") '(7 "o16070c67_xfn:m/b")))
+         (t31-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(21) '(0 "xjta_b_5") '(7 "o16070c67_xfn:m/b")))
+         (t31d-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                        '(0 "o16070c67_xjta_b_1") '(21) '(0 "xjtd_b_9") '(7 "o16070c67_xfn:m/b"))))
+    (xa-acr-st-assert (equal (xa-sb-get-val "o16070c67_xjtbl_1" ext) (list "o16070c67_xjta_b_1"))
+      "extract-jtbls-pfx dropped own prefixed table")
+    (xa-acr-st-assert (not (xa-sb-has-p "xjtbl_2" ext)) "extract-jtbls-pfx accepted unprefixed table")
+    (xa-acr-st-assert (not (xa-sb-has-p "o99999999_xjtbl_3" ext)) "extract-jtbls-pfx accepted foreign-unit table")
+    (xa-acr-st-assert (not (xa-sb-has-p "o16070c67_3_xjtbl_4" ext)) "extract-jtbls-pfx accepted collision-prefix table")
+    (xa-acr-st-assert (eq (car (xa-acr-verify-post-ra-cfg-norm-pfx "pfx_ok" ok-ir ok-jm nil pfx)) t)
+      "prefixed jump-table verifier rejected valid XAO switch arm tail-call")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_wp_reject" ok-ir ok-jm "" "unpolled external tail-jump")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_unprefixed_tbl" t03-ir t03-jm pfx "unclaimed jump-table target")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_foreign_tbl" t04-ir t04-jm pfx "unclaimed jump-table target")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_orphan_arm" t06-ir t06-jm pfx "unclaimed jump-table target")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_collide_unit" t23-ir t23-jm pfx "unpolled external tail-jump")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_unclaimed_default" t24-ir t06-jm pfx "unclaimed jump-table target")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_unprefixed_arm" t31-ir t06-jm pfx "unpolled external tail-jump")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_unprefixed_default" t31d-ir t06-jm pfx "unpolled external tail-jump")))
+
 ;; Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 (def xa-acr-selftest-pass () (!jit !io !try)
   (xa-acr-st-audit-cases)
@@ -1940,6 +1994,7 @@
     (xa-acr-st-cfg-cases)
     (xa-acr-st-jtbl-move-cases)
     (xa-acr-st-jt-restore-cases)
+    (xa-acr-st-jtbl-pfx-cases)
     (xa-acr-st-inline-poll-cases)
     ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
     ;; malformed hook stub there with the canonical message.

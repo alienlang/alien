@@ -393,11 +393,19 @@
 
 ;; Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 (def xa-air-rt-nogc-ext-p (fnm)
-  (or (equal fnm "rt_sha256_blocks_shani") (equal fnm "rt_crc32c_hw")
+  (or (equal fnm "rt_sha256_blocks_shani") (equal fnm "rt_sha1_blocks_shani") (equal fnm "rt_crc32c_hw")
       (equal fnm "rt_aead_hw_probe") (equal fnm "rt_aead_aes128_ecb_hw")
       (equal fnm "rt_aead_aes128_gcm_hw") (equal fnm "rt_aead_aes256_gcm_hw") (equal fnm "rt_aead_chacha20_avx2")
-      (equal fnm "rt_sha512_hw_probe") (equal fnm "rt_sha512_blocks_hw")
+      (equal fnm "rt_aead_chacha20_avx512") (equal fnm "rt_aead_aes256_gcm_siv_hw")
+      (equal fnm "rt_sha512_hw_probe") (equal fnm "rt_sha512_blocks_hw") (equal fnm "rt_sha512_blocks_avx512")
       (equal fnm "rt_pqc_hw_probe") (equal fnm "rt_keccak4x_hw") (equal fnm "rt_keccak1x_hw") (equal fnm "rt_pqmul_avx2") (equal fnm "rt_ntt_avx2")
+      (equal fnm "rt_ecc_hw_probe") (equal fnm "rt_fe25519_mul_hw") (equal fnm "rt_fe25519_sq_hw")
+      (equal fnm "rt_p256_mont_mul_hw") (equal fnm "rt_p256_mont_sq_hw")
+      (equal fnm "rt_fe25519_add_hw") (equal fnm "rt_fe25519_sub_hw") (equal fnm "rt_p256_add_hw") (equal fnm "rt_p256_sub_hw")
+      (equal fnm "rt_p256_dbl_hw") (equal fnm "rt_p256_madd_hw") (equal fnm "rt_fe25519_ed_dbl_hw")
+      (equal fnm "rt_fe25519_ed_add_hw") (equal fnm "rt_ecc_lookup_hw")
+      (equal fnm "rt_modexp_hw_probe") (equal fnm "rt_mont_mul_hw")
+      (equal fnm "rt_mont_sqr_hw") (equal fnm "rt_mont_gather_hw") (equal fnm "rt_mont_rmodn_hw")
       (equal fnm "rt_ffi_bmi2_probe") (equal fnm "rt_ffi_leb128_dec_bmi2")
       (equal fnm "rt_ffi_leb128_enc_bmi2")))
 
@@ -413,19 +421,42 @@
          (m (xa-sb-put "rt_jit_invoke_tramp" (list "val") m))
          (m (xa-sb-put "rt_sb_longjmp" nil m))
          (m (xa-sb-put "rt_sha256_blocks_shani" nil m))
+         (m (xa-sb-put "rt_sha1_blocks_shani" nil m))
          (m (xa-sb-put "rt_crc32c_hw" (list "i64") m))
          (m (xa-sb-put "rt_aead_hw_probe" (list "i64") m))
          (m (xa-sb-put "rt_aead_aes128_ecb_hw" (list "i64") m))
          (m (xa-sb-put "rt_aead_aes128_gcm_hw" (list "i64") m))
          (m (xa-sb-put "rt_aead_aes256_gcm_hw" (list "i64") m))
          (m (xa-sb-put "rt_aead_chacha20_avx2" (list "i64") m))
+         (m (xa-sb-put "rt_aead_chacha20_avx512" (list "i64") m))
+         (m (xa-sb-put "rt_aead_aes256_gcm_siv_hw" (list "i64") m))
          (m (xa-sb-put "rt_sha512_hw_probe" (list "i64") m))
          (m (xa-sb-put "rt_sha512_blocks_hw" (list "i64") m))
+         (m (xa-sb-put "rt_sha512_blocks_avx512" (list "i64") m))
          (m (xa-sb-put "rt_pqc_hw_probe" (list "i64") m))
          (m (xa-sb-put "rt_keccak4x_hw" (list "i64") m))
          (m (xa-sb-put "rt_keccak1x_hw" (list "i64") m))
          (m (xa-sb-put "rt_pqmul_avx2" (list "i64") m))
          (m (xa-sb-put "rt_ntt_avx2" (list "i64") m))
+         (m (xa-sb-put "rt_ecc_hw_probe" (list "i64") m))
+         (m (xa-sb-put "rt_fe25519_mul_hw" (list "i64") m))
+         (m (xa-sb-put "rt_fe25519_sq_hw" (list "i64") m))
+         (m (xa-sb-put "rt_p256_mont_mul_hw" (list "i64") m))
+         (m (xa-sb-put "rt_p256_mont_sq_hw" (list "i64") m))
+         (m (xa-sb-put "rt_fe25519_add_hw" (list "i64") m))
+         (m (xa-sb-put "rt_fe25519_sub_hw" (list "i64") m))
+         (m (xa-sb-put "rt_p256_add_hw" (list "i64") m))
+         (m (xa-sb-put "rt_p256_sub_hw" (list "i64") m))
+         (m (xa-sb-put "rt_p256_dbl_hw" (list "i64") m))
+         (m (xa-sb-put "rt_p256_madd_hw" (list "i64") m))
+         (m (xa-sb-put "rt_fe25519_ed_dbl_hw" (list "i64") m))
+         (m (xa-sb-put "rt_fe25519_ed_add_hw" (list "i64") m))
+         (m (xa-sb-put "rt_ecc_lookup_hw" (list "i64") m))
+         (m (xa-sb-put "rt_modexp_hw_probe" (list "i64") m))
+         (m (xa-sb-put "rt_mont_mul_hw" (list "i64") m))
+         (m (xa-sb-put "rt_mont_sqr_hw" (list "i64") m))
+         (m (xa-sb-put "rt_mont_gather_hw" (list "i64") m))
+         (m (xa-sb-put "rt_mont_rmodn_hw" (list "i64") m))
          (m (xa-sb-put "rt_ffi_bmi2_probe" (list "i64") m))
          (m (xa-sb-put "rt_ffi_leb128_dec_bmi2" (list "val") m))
          (m (xa-sb-put "rt_ffi_leb128_enc_bmi2" (list "val") m))
@@ -965,6 +996,21 @@
         (cons (list vn ty) dsts-rev)
         (cons (list nm ty (list 'var vn)) vars-rev)))))
 
+;; Emits branchless 64-bit SWAR Hamming weight using pure integer ALU ops (ISR-safe, zero CPUID/FP/SIMD).
+(def xa-air-rt-emit-popcnt-swar (op st)
+  (let* ((s1 (xa-air-rt-emit1 "ps_" "i64" "l.shr" (list op (list 'imm-i 1)) st))
+         (m1 (xa-air-rt-emit1 "ps_" "i64" "l.and" (list (car (car s1)) (list 'imm-i 6148914691236517205)) (cdr s1)))
+         (x1 (xa-air-rt-emit1 "ps_" "i64" "l.sub" (list op (car (car m1))) (cdr m1)))
+         (a2 (xa-air-rt-emit1 "ps_" "i64" "l.and" (list (car (car x1)) (list 'imm-i 3689348814741910323)) (cdr x1)))
+         (s2 (xa-air-rt-emit1 "ps_" "i64" "l.shr" (list (car (car x1)) (list 'imm-i 2)) (cdr a2)))
+         (b2 (xa-air-rt-emit1 "ps_" "i64" "l.and" (list (car (car s2)) (list 'imm-i 3689348814741910323)) (cdr s2)))
+         (x2 (xa-air-rt-emit1 "ps_" "i64" "l.add" (list (car (car a2)) (car (car b2))) (cdr b2)))
+         (s3 (xa-air-rt-emit1 "ps_" "i64" "l.shr" (list (car (car x2)) (list 'imm-i 4)) (cdr x2)))
+         (a3 (xa-air-rt-emit1 "ps_" "i64" "l.add" (list (car (car x2)) (car (car s3))) (cdr s3)))
+         (x3 (xa-air-rt-emit1 "ps_" "i64" "l.and" (list (car (car a3)) (list 'imm-i 1085102592571150095)) (cdr a3)))
+         (p4 (xa-air-rt-emit1 "ps_" "i64" "l.mul" (list (car (car x3)) (list 'imm-i 72340172838076673)) (cdr x3))))
+    (xa-air-rt-emit1 "ps_" "i64" "l.shr" (list (car (car p4)) (list 'imm-i 56)) (cdr p4))))
+
 ;; Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not).
 (def xa-air-rt-apply-unop (hd pair-op st)
   (let ((op (car pair-op)))
@@ -981,6 +1027,7 @@
       ((equal hd "f32->f64") (xa-air-rt-emit1 "cf_" "f64" "l.cvt.f64.f32" (list op) st))
       ((equal hd "f64->f32") (xa-air-rt-emit1 "cf_" "f32" "l.cvt.f32.f64" (list op) st))
       ((equal hd "popcnt") (xa-air-rt-emit1 "pc_" "i64" "l.popcnt" (list op) st))
+      ((equal hd "popcnt-swar") (xa-air-rt-emit-popcnt-swar op st))
       ((equal hd "clz") (xa-air-rt-emit1 "lz_" "i64" "l.clz" (list op) st))
       ((equal hd "ctz") (xa-air-rt-emit1 "tz_" "i64" "l.ctz" (list op) st))
       ((equal hd "bswap32") (xa-air-rt-emit1 "bs_" "i32" "l.bswap" (list op) st))
@@ -1138,22 +1185,43 @@
 
 ;; Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 ;; Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
-;; offset only needs to test `base & mask`.
+;; offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
 (def xa-air-rt-s-mmio-checked (w mode len base idx val st)
-  (let* ((mask (cond ((= w 4) 3) ((= w 8) 7) (t (error "xa-air-rt: invalid MMIO width"))))
+  (let* ((mask (cond ((= w 1) 0) ((= w 2) 1) ((= w 4) 3) ((= w 8) 7)
+                     (t (error "xa-air-rt: invalid MMIO width"))))
          (native-p (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
                        (error "Alien-S: MMIO is not supported on wasm32") t))
-         (idx-al (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) w) 0)))
-         (low (if idx-al
-                (xa-air-rt-emit1 "ma_" "i64" "l.and" (list base (list 'imm-i mask)) st)
-                (let ((bits (xa-air-rt-emit1 "mo_" "i64" "l.or" (list base idx) st)))
-                  (xa-air-rt-emit1 "ma_" "i64" "l.and" (list (car (car bits)) (list 'imm-i mask)) (cdr bits)))))
-         (checks (cons (list "l.ne" (car (car low)) (list 'imm-i 0))
-                       (xa-air-rt-s-idx-specs mode len idx w)))
-         (checks (if (and val (= w 4) (not (xa-air-rt-s-imm-fits-p val 4294967295)))
-                   (xa-append-fast checks (list (list "l.ugt" val (list 'imm-i 4294967295))))
-                   checks)))
-    (xa-air-rt-s-guarded checks (cdr low))))
+         (vmax (cond ((= w 1) 255) ((= w 2) 65535) ((= w 4) 4294967295) (t -1)))
+         (bchecks (xa-air-rt-s-idx-specs mode len idx w))
+         (vchecks (if (and val (>= vmax 0) (not (xa-air-rt-s-imm-fits-p val vmax)))
+                    (xa-append-fast bchecks (list (list "l.ugt" val (list 'imm-i vmax))))
+                    bchecks)))
+    (if (= mask 0)
+      (if (null vchecks) st (xa-air-rt-s-guarded vchecks st))
+      (let* ((idx-al (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) w) 0)))
+             (low (if idx-al
+                    (xa-air-rt-emit1 "ma_" "i64" "l.and" (list base (list 'imm-i mask)) st)
+                    (let ((bits (xa-air-rt-emit1 "mo_" "i64" "l.or" (list base idx) st)))
+                      (xa-air-rt-emit1 "ma_" "i64" "l.and" (list (car (car bits)) (list 'imm-i mask)) (cdr bits))))))
+        (xa-air-rt-s-guarded (cons (list "l.ne" (car (car low)) (list 'imm-i 0)) vchecks) (cdr low))))))
+
+;; Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list.
+(def- xa-air-rt-isa-attrs (kind sysreg st)
+  (let* ((info (xa-air-isa-info kind))
+         (_ok (if (null info) (error (cat "xa-air-rt: unknown ISA intrinsic " kind)) t))
+         (arch (nth 0 info))
+         (chain (xa-air-rt-target-chain (xa-air-rt-st-target st)))
+         (_tgt (cond
+                 ((equal arch "x64")
+                  (if (xa-air-rt-in-list-p "x86-64" chain) t
+                    (error (cat "Alien-S: x86-64 ISA intrinsic " kind " is not supported on this target"))))
+                 ((equal arch "a64")
+                  (if (xa-air-rt-in-list-p "aarch64" chain) t
+                    (error (cat "Alien-S: AArch64 ISA intrinsic " kind " is not supported on this target"))))
+                 (t (error (cat "Alien-S: unsupported ISA arch for " kind))))))
+    (if (null sysreg)
+      (list (list "isa" kind))
+      (list (list "isa" kind) (list "sysreg" sysreg)))))
 
 ;; Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
 (def xa-air-rt-s-mmio-load (extra vals st)
@@ -1178,12 +1246,76 @@
                 (cons (car (car tr)) (cdr tr))))))
     (xa-air-rt-emit0 "l.store.vol" (list (list 'imm-type ty) ptr idx (car v)) (cdr v))))
 
+;; Checks 8-byte alignment (unless already proven) and bounds for a 64-bit atomic slice operation.
+(def xa-air-rt-s-atomic-checked (extra len base idx st)
+  (let* ((al-p (car extra))
+         (mode (xa-air-rt-kw-str (cdr extra)))
+         (_chk (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
+                 (error "Alien-S: atomic slice ops are not supported on wasm32") t))
+         (bchecks (xa-air-rt-s-idx-specs mode len idx 8)))
+    (if al-p
+      (if (null bchecks) st (xa-air-rt-s-guarded bchecks st))
+      (let* ((idx-al (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) 8) 0)))
+             (low (if idx-al
+                    (xa-air-rt-emit1 "aa_" "i64" "l.and" (list base (list 'imm-i 7)) st)
+                    (let ((bits (xa-air-rt-emit1 "ao_" "i64" "l.or" (list base idx) st)))
+                      (xa-air-rt-emit1 "aa_" "i64" "l.and" (list (car (car bits)) (list 'imm-i 7)) (cdr bits))))))
+        (xa-air-rt-s-guarded (cons (list "l.ne" (car (car low)) (list 'imm-i 0)) bchecks) (cdr low))))))
+
+;; `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+;; index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+;; immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+(def xa-air-rt-s-atomic-addr (ptr idx st)
+  (if (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) 8) 0))
+    (cons (cons ptr idx) st)
+    (let ((r (xa-air-rt-emit1 "pa_" "ptr" "l.ptr.add" (list ptr idx) st)))
+      (cons (cons (car (car r)) (list 'imm-i 0)) (cdr r)))))
+
+;; Issues a checked 64-bit acquire atomic load from a byte slice.
+(def xa-air-rt-s-atomic-load (extra vals st)
+  (let* ((idx (car (nth 3 vals)))
+         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st))
+         (ad (xa-air-rt-s-atomic-addr (car (nth 0 vals)) idx st1)))
+    (xa-air-rt-emit1-attrs "la_" "i64" "l.load.acq"
+      (list (list 'imm-type "i64") (car (car ad)) (cdr (car ad))) (list (list "ord" "acq")) (cdr ad))))
+
+;; Issues a checked 64-bit release atomic store to a mutable byte slice.
+(def xa-air-rt-s-atomic-store (extra vals st)
+  (let* ((idx (car (nth 3 vals))) (val (car (nth 4 vals)))
+         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st))
+         (ad (xa-air-rt-s-atomic-addr (car (nth 0 vals)) idx st1)))
+    (xa-air-rt-emit0-attrs "l.store.rel"
+      (list (list 'imm-type "i64") (car (car ad)) (cdr (car ad)) val) (list (list "ord" "rel")) (cdr ad))))
+
+;; Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
+(def xa-air-rt-s-atomic-cas (extra vals st)
+  (let* ((idx (car (nth 3 vals)))
+         (exp (car (nth 4 vals))) (des (car (nth 5 vals)))
+         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st))
+         (ad (xa-air-rt-s-atomic-addr (car (nth 0 vals)) idx st1)))
+    (xa-air-rt-emit1-attrs "ac_" "i64" "l.cas"
+      (list (list 'imm-type "i64") (car (car ad)) (cdr (car ad)) exp des) (list (list "ord" "sc")) (cdr ad))))
+
+;; Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
+(def xa-air-rt-s-atomic-xadd (extra vals st)
+  (let* ((idx (car (nth 3 vals))) (delta (car (nth 4 vals)))
+         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st))
+         (ad (xa-air-rt-s-atomic-addr (car (nth 0 vals)) idx st1)))
+    (xa-air-rt-emit1-attrs "ax_" "i64" "l.xadd"
+      (list (list 'imm-type "i64") (car (car ad)) (cdr (car ad)) delta) (list (list "ord" "sc")) (cdr ad))))
+
 ;; Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
 (def xa-air-rt-s-call-leaf (callee vals st)
   (let ((ops (xa-air-rt-collect-ops vals nil)))
     (xa-air-rt-emit1-attrs "sl_" "i64" "call.rt"
       (cons (list 'imm-sym (car callee)) ops)
       (list (list "nogc" t) (list "eff" (if (cdr callee) 227 99))) st)))
+
+;; Emits a volatile load after rejecting wasm32 targets.
+(def- xa-air-rt-emit-load-vol (mty vals st)
+  (let ((_chk (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
+                (error "Alien-S: MMIO is not supported on wasm32") t)))
+    (xa-air-rt-emit1 "lv_" mty "l.load.vol" (list (list 'imm-type mty) (car (nth 0 vals)) (car (nth 1 vals))) st)))
 
 ;; Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 (def xa-air-rt-finish-expr-call (kind extra vals st)
@@ -1221,6 +1353,8 @@
     ((equal kind 'fmsub)
      (xa-air-rt-emit1 "fms_" extra "l.fmsub"
        (list (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
+    ((equal kind 'f16)
+     (xa-air-rt-emit1 "hf_" (cdr extra) (car extra) (list (car (nth 0 vals))) st))
     ((equal kind 's-byte-at)
      (xa-air-rt-s-byte-at extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((equal kind 's-load-u64)
@@ -1230,6 +1364,12 @@
        (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((equal kind 's-mmio-load)
      (xa-air-rt-s-mmio-load extra vals st))
+    ((equal kind 's-atomic-load)
+     (xa-air-rt-s-atomic-load extra vals st))
+    ((equal kind 's-atomic-cas)
+     (xa-air-rt-s-atomic-cas extra vals st))
+    ((equal kind 's-atomic-xadd)
+     (xa-air-rt-s-atomic-xadd extra vals st))
     ((equal kind 's-call-leaf)
      (xa-air-rt-s-call-leaf extra vals st))
     ((equal kind 'load)
@@ -1239,9 +1379,8 @@
      (xa-air-rt-emit1-attrs "la_" extra "l.load.acq"
        (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals)))
        (list (list "ord" "acq")) st))
-    ((equal kind 'load-vol)
-     (xa-air-rt-emit1 "lv_" extra "l.load.vol"
-       (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals))) st))
+    ((equal kind 'load-vol) (xa-air-rt-emit-load-vol extra vals st))
+    ((equal kind 'isa-expr) (xa-air-rt-emit1-attrs "is_" "i64" "l.isa" (xa-air-rt-collect-ops vals nil) extra st))
     ((equal kind 'xadd)
      (xa-air-rt-emit1-attrs "xa_" extra "l.xadd"
        (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)))
@@ -1342,6 +1481,12 @@
        (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((equal kind 's-mmio-put)
      (xa-air-rt-s-mmio-put extra vals st))
+    ((equal kind 's-atomic-store)
+     (xa-air-rt-s-atomic-store extra vals st))
+    ((equal kind 's-atomic-cas-void)
+     (cdr (xa-air-rt-s-atomic-cas extra vals st)))
+    ((equal kind 's-atomic-xadd-void)
+     (cdr (xa-air-rt-s-atomic-xadd extra vals st)))
     ((equal kind 'store)
      (xa-air-rt-emit0 "l.store"
        (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)))
@@ -1384,6 +1529,8 @@
      (xa-air-rt-emit0 "l.memset" (xa-air-rt-collect-ops vals nil) st))
     ((equal kind 'icache-flush)
      (xa-air-rt-emit0 "l.icache.flush" (xa-air-rt-collect-ops vals nil) st))
+    ((equal kind 'isa-void)
+     (xa-air-rt-emit0-attrs "l.isa" (xa-air-rt-collect-ops vals nil) extra st))
     ((equal kind 'let-mv)
      (let* ((bs (nth 0 extra))
             (aop (nth 1 extra))
@@ -1968,7 +2115,7 @@
          (equal hd "i64->ptr") (equal hd "fix-word") (equal hd "neg") (equal hd "not")
          (equal hd "fsqrt") (equal hd "i64->f64") (equal hd "f64->i64")
          (equal hd "f32->f64") (equal hd "f64->f32")
-         (equal hd "popcnt") (equal hd "clz") (equal hd "ctz")
+         (equal hd "popcnt") (equal hd "popcnt-swar") (equal hd "clz") (equal hd "ctz")
          (equal hd "bswap32") (equal hd "bswap64"))
      (xa-air-rt-eval-args 'unop hd (list (nth 1 form)) nil kstk st))
     ((equal hd "f64->bits")
@@ -2042,6 +2189,10 @@
      (xa-air-rt-eval-args 'fmsub "f64" (list (nth 1 form) (nth 2 form) (nth 3 form)) nil kstk st))
     ((equal hd "f32-fmsub")
      (xa-air-rt-eval-args 'fmsub "f32" (list (nth 1 form) (nth 2 form) (nth 3 form)) nil kstk st))
+    ((equal hd "f16-widen")
+     (xa-air-rt-eval-args 'f16 (cons "l.f16.widen" "f32") (list (nth 1 form)) nil kstk st))
+    ((equal hd "f16-narrow")
+     (xa-air-rt-eval-args 'f16 (cons "l.f16.narrow" "i64") (list (nth 1 form)) nil kstk st))
     (t (xa-air-rt-step-expr-mem hd form kstk st))))
 
 ;; Lowers the if-expression, slice, load, atomic, call and syscall expression ops of xa-air-rt-step-expr.
@@ -2075,6 +2226,12 @@
        (cdr (cdr (cdr (cdr form)))) nil kstk st))
     ((equal hd "xa-s-mmio-load")
      (xa-air-rt-eval-args 's-mmio-load (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-atomic-load")
+     (xa-air-rt-eval-args 's-atomic-load (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-atomic-cas")
+     (xa-air-rt-eval-args 's-atomic-cas (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-atomic-xadd")
+     (xa-air-rt-eval-args 's-atomic-xadd (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync"))
      (xa-air-rt-eval-args 's-call-leaf
        (cons (xa-air-rt-lbl-str (nth 1 form)) (equal hd "xa-s-call-leaf-sync")) (cdr (cdr form)) nil kstk st))
@@ -2090,6 +2247,13 @@
     ((equal hd "load-vol")
      (let ((mty (xa-air-rt-parse-ty (nth 1 form))))
        (xa-air-rt-eval-args 'load-vol mty (list (nth 2 form) (nth 3 form)) nil kstk st)))
+    ((equal hd "isa")
+     (let* ((kind (nth 1 form))
+            (has-sr (equal kind "a64-mrs"))
+            (sr (if has-sr (nth 2 form) nil))
+            (aforms (if has-sr (cdr (cdr (cdr form))) (cdr (cdr form))))
+            (attrs (xa-air-rt-isa-attrs kind sr st)))
+       (xa-air-rt-eval-args 'isa-expr attrs aforms nil kstk st)))
     ((equal hd "xadd")
      (let ((mty (xa-air-rt-parse-ty (nth 1 form))))
        (xa-air-rt-eval-args 'xadd mty (list (nth 2 form) (nth 3 form) (nth 4 form)) nil kstk st)))
@@ -2223,6 +2387,11 @@
              ((equal ehd "call-clo")
               (xa-air-rt-eval-args 'let-mv-clo (list bs)
                 (cdr expr) t kstk1 st))
+             ((equal ehd "isa")
+              (let* ((kind (nth 1 expr))
+                     (attrs (xa-air-rt-isa-attrs kind nil st)))
+                (xa-air-rt-eval-args 'let-mv (list bs "l.isa" nil attrs)
+                  (cdr (cdr expr)) t kstk1 st)))
              (t (error (cat "xa-air-rt: unsupported let-mv expr " (if (stringp ehd) ehd (format-sexp expr))))))))
         ((equal hd "set!")
          (let ((nm (xa-air-ident-str (nth 1 form))))
@@ -2332,6 +2501,12 @@
        (cdr (cdr (cdr (cdr form)))) t kstk st))
     ((equal hd "xa-s-mmio-put")
      (xa-air-rt-eval-args 's-mmio-put (nth 1 form) (cdr (cdr form)) t kstk st))
+    ((equal hd "xa-s-atomic-store")
+     (xa-air-rt-eval-args 's-atomic-store (nth 1 form) (cdr (cdr form)) t kstk st))
+    ((equal hd "xa-s-atomic-cas")
+     (xa-air-rt-eval-args 's-atomic-cas-void (nth 1 form) (cdr (cdr form)) t kstk st))
+    ((equal hd "xa-s-atomic-xadd")
+     (xa-air-rt-eval-args 's-atomic-xadd-void (nth 1 form) (cdr (cdr form)) t kstk st))
     (t (xa-air-rt-step-stmt-mem hd form kstk st))))
 
 ;; Lowers the store, atomic, fence, memory, syscall, trap, impl and SIMD statements of xa-air-rt-step-stmt;
@@ -2360,6 +2535,13 @@
          (xa-air-rt-emit0-attrs "l.fence" nil (list (list "ord" ord)) st))))
     ((equal hd "spin-hint")
      (xa-air-rt-apply-k-unit kstk (xa-air-rt-emit0 "l.spin-hint" nil st)))
+    ((equal hd "isa-void")
+     (let* ((kind (nth 1 form))
+            (has-sr (equal kind "a64-msr"))
+            (sr (if has-sr (nth 2 form) nil))
+            (aforms (if has-sr (cdr (cdr (cdr form))) (cdr (cdr form))))
+            (attrs (xa-air-rt-isa-attrs kind sr st)))
+       (xa-air-rt-eval-args 'isa-void attrs aforms t kstk st)))
     ((equal hd "storex")
      (let ((mty (xa-air-rt-parse-ty (nth 1 form)))
            (sc (nth 4 form))

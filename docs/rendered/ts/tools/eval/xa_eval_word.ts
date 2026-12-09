@@ -1,10 +1,22 @@
-// [Alien pure view (ts) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 11 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
 
 xaeDefBBytesAt(xaeBBytesU16At, "bytes-u16-at", 2n, bytesU16At);
 
@@ -72,6 +84,97 @@ export function xaeBBytesXxh(args: unknown, name: unknown, mode: unknown): unkno
   }
 }
 
+/** Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin. */
+export function xaeBCrc32IeeeStr(args: unknown, genv: unknown): unknown {
+  xaeArity4(args, "crc32-ieee-str");
+  return crc32IeeeStr(head(args), head(tail(args)), nth(2n, args), nth(3n, args));
+}
+
+/** Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin. */
+export function xaeBCrc32IeeeU8Vec(args: unknown, genv: unknown): unknown {
+  xaeArity4(args, "crc32-ieee-u8-vec");
+  return crc32IeeeU8Vec(head(args), head(tail(args)), nth(2n, args), nth(3n, args));
+}
+
+/** RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin. */
+export function xaeBAdler32Update(args: unknown, genv: unknown): unknown {
+  xaeArity4(args, "adler32-update");
+  return adler32Update(head(args), head(tail(args)), nth(2n, args), nth(3n, args));
+}
+
+/** RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length. */
+export function xaeBAdler32Combine(args: unknown, genv: unknown): unknown {
+  xaeArity3(args, "adler32-combine");
+  return adler32Combine(head(args), head(tail(args)), nth(2n, args));
+}
+
+/** Little-endian unsigned word read on a u8-vec (width 2, 4, or 7) with compiled check order. */
+// local
+function xaeU8WordAt(args: unknown, name: unknown, width: bigint, op: unknown): unknown {
+  xaeArity2(args, name);
+  const v = xaeExpectU8vec(head(args), name);
+  const off = xaeExpectCidx(head(tail(args)), name);
+  const n = al_len(v);
+  if (((off < 0n) || (off > n) || (width > (n - off)))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return op(v, off);
+  }
+}
+
+/** Little-endian word write on a u8-vec (width 2, 4, or 7), validating bounds and fixnum val before calling native. */
+// local
+function xaeU8SetWord(args: unknown, name: unknown, width: bigint, op: unknown): unknown {
+  xaeArity3(args, name);
+  const v = xaeExpectU8vec(head(args), name);
+  const off = xaeExpectCidx(head(tail(args)), name);
+  const n = al_len(v);
+  if (((off < 0n) || (off > n) || (width > (n - off)))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    const val = xaeExpectIdx(nth(2n, args), name);
+    return op(v, off, val);
+  }
+}
+
+/** Overlap-safe memmove copy between u8-vecs with compiled check order and persistent evaluator semantics. */
+export function xaeBU8VecCopy(args: unknown, genv: unknown): unknown {
+  xaeArityExact(args, 5n, "u8-vec-copy");
+  const d = xaeExpectU8vec(head(args), "u8-vec-copy");
+  const s = xaeExpectU8vec(nth(2n, args), "u8-vec-copy");
+  const doff = xaeExpectCidx(nth(1n, args), "u8-vec-copy");
+  const soff = xaeExpectCidx(nth(3n, args), "u8-vec-copy");
+  const cnt = xaeExpectCidx(nth(4n, args), "u8-vec-copy");
+  const dl = al_len(d);
+  const sl = al_len(s);
+  if (((doff < 0n) ||
+    (soff < 0n) ||
+    (cnt < 0n) ||
+    (doff > dl) ||
+    (soff > sl) ||
+    (cnt > (dl - doff)) ||
+    (cnt > (sl - soff)))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return u8VecCopy(d, doff, s, soff, cnt);
+  }
+}
+
+/** Bulk byte fill on a u8-vec validating receiver, bounds, and fixnum byte before calling native. */
+export function xaeBU8VecFill(args: unknown, genv: unknown): unknown {
+  xaeArity4(args, "u8-vec-fill");
+  const d = xaeExpectU8vec(head(args), "u8-vec-fill");
+  const off = xaeExpectCidx(nth(1n, args), "u8-vec-fill");
+  const cnt = xaeExpectCidx(nth(2n, args), "u8-vec-fill");
+  const dl = al_len(d);
+  if (((off < 0n) || (cnt < 0n) || (off > dl) || (cnt > (dl - off)))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    const b = xaeExpectIdx(nth(3n, args), "u8-vec-fill");
+    return u8VecFill(d, off, cnt, b);
+  }
+}
+
 /** Registers the word builtins in the global binding map built by xae-make-env-ex. */
 export function xaeWordRegBuiltins(m: XaeSymMap): XaeSymMap {
   return xaeRegBuiltins(
@@ -102,7 +205,19 @@ export function xaeWordRegBuiltins(m: XaeSymMap): XaeSymMap {
       sym("bits->f64"),
       sym("i64-popcnt"),
       sym("i64-ctz"),
-      sym("i64-clz")
+      sym("i64-clz"),
+      sym("crc32-ieee-str"),
+      sym("crc32-ieee-u8-vec"),
+      sym("adler32-update"),
+      sym("adler32-combine"),
+      sym("u8-vec-u16-at"),
+      sym("u8-vec-u32-at"),
+      sym("u8-vec-u56-at"),
+      sym("u8-vec-set-u16"),
+      sym("u8-vec-set-u32"),
+      sym("u8-vec-set-u56"),
+      sym("u8-vec-copy"),
+      sym("u8-vec-fill")
     ]
   );
 }
@@ -213,6 +328,54 @@ export function xaeDispatchWord(bname: unknown, argVals: unknown, genv: unknown)
     case sym("i64-clz"):
     {
       return xaeBI64Clz(argVals, genv);
+    }
+    case sym("crc32-ieee-str"):
+    {
+      return xaeBCrc32IeeeStr(argVals, genv);
+    }
+    case sym("crc32-ieee-u8-vec"):
+    {
+      return xaeBCrc32IeeeU8Vec(argVals, genv);
+    }
+    case sym("adler32-update"):
+    {
+      return xaeBAdler32Update(argVals, genv);
+    }
+    case sym("adler32-combine"):
+    {
+      return xaeBAdler32Combine(argVals, genv);
+    }
+    case sym("u8-vec-u16-at"):
+    {
+      return xaeU8WordAt(argVals, "u8-vec-u16-at", 2n, u8VecU16At);
+    }
+    case sym("u8-vec-u32-at"):
+    {
+      return xaeU8WordAt(argVals, "u8-vec-u32-at", 4n, u8VecU32At);
+    }
+    case sym("u8-vec-u56-at"):
+    {
+      return xaeU8WordAt(argVals, "u8-vec-u56-at", 7n, u8VecU56At);
+    }
+    case sym("u8-vec-set-u16"):
+    {
+      return xaeU8SetWord(argVals, "u8-vec-set-u16", 2n, u8VecSetU16);
+    }
+    case sym("u8-vec-set-u32"):
+    {
+      return xaeU8SetWord(argVals, "u8-vec-set-u32", 4n, u8VecSetU32);
+    }
+    case sym("u8-vec-set-u56"):
+    {
+      return xaeU8SetWord(argVals, "u8-vec-set-u56", 7n, u8VecSetU56);
+    }
+    case sym("u8-vec-copy"):
+    {
+      return xaeBU8VecCopy(argVals, genv);
+    }
+    case sym("u8-vec-fill"):
+    {
+      return xaeBU8VecFill(argVals, genv);
     }
     default:
     {

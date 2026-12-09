@@ -1109,9 +1109,9 @@
     nil))
 
 ;; Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-;; argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-;; A parameter whose representation is unknown stops the mapping (no guesses past it).
-(def xa-air-ra-param-prefs (params vregs target gidx fidx m)
+;; argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+;; entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+(def xa-air-ra-param-prefs (params vregs target lay gidx fidx m)
   (if (null params)
     m
     (let* ((vid (car params))
@@ -1122,10 +1122,10 @@
                (fp-p (or (eq rk 'fp) (eq rk 'simd)))
                (args (xa-air-ra-tgt-args target))
                (reg (cond
-                      (fp-p (if (fx< fidx 8) (nth fidx (xa-air-ra-tgt-fp target)) nil))
+                      (fp-p (if (xa-air-int-fp-arg-reg-p lay fidx) (nth fidx (xa-air-ra-tgt-fp target)) nil))
                       ((fx< gidx (xa-list-len args)) (nth gidx args))
                       (t nil))))
-          (xa-air-ra-param-prefs (cdr params) vregs target (if fp-p gidx (fx+ gidx 1)) (if fp-p (fx+ fidx 1) fidx)
+          (xa-air-ra-param-prefs (cdr params) vregs target lay (if fp-p gidx (fx+ gidx 1)) (if fp-p (fx+ fidx 1) fidx)
             (if (null reg) m (put m vid reg))))))))
 
 ;; Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
@@ -1144,7 +1144,7 @@
   (let* ((blks (vec-ref mfn 3))
          (params (if (fx> (vec-len blks) 0) (vec-ref (vec-ref blks 0) 3) nil))
          (pref-m (if (null params) nil
-                   (xa-air-ra-param-prefs params (vec-ref mfn 2) target 0 0 (map)))))
+                   (xa-air-ra-param-prefs params (vec-ref mfn 2) target (xa-air-int-fn-layout mfn target) 0 0 (map)))))
     (if (or (null pref-m) (fx= (map-len pref-m) 0)) ivs (xa-air-ra-add-prefs ivs pref-m (map-len pref-m) nil))))
 
 ;; Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
@@ -2144,43 +2144,43 @@
 ;; Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 ;; raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 ;; never stay in registers across a cold safepoint).
-(def xa-air-ra-save-assign (ents gc-base raw-base kv kr acc)
+(def xa-air-ra-save-assign (ents counted-p gc-base raw-base kv kr acc)
   (if (null ents)
     (list (reverse acc) kv kr)
     (let* ((ent (car ents))
            (loc (nth 1 ent))
            (rk (nth 2 ent)))
       (cond
-        ((eq rk 'val)
-         (xa-air-ra-save-assign (cdr ents) gc-base raw-base (fx+ kv 1) kr
+        ((and (eq rk 'val) counted-p)
+         (xa-air-ra-save-assign (cdr ents) counted-p gc-base raw-base (fx+ kv 1) kr
            (cons (list loc (list 'gc-slot (fx+ gc-base kv)) rk) acc)))
         ((eq rk 'simd) (error (cat "air-ra: SIMD register live across a cold safepoint: " loc)))
         (t
-         (xa-air-ra-save-assign (cdr ents) gc-base raw-base kv (fx+ kr 1)
+         (xa-air-ra-save-assign (cdr ents) counted-p gc-base raw-base kv (fx+ kr 1)
            (cons (list loc (list 'raw-slot (fx+ raw-base kr)) rk) acc)))))))
 
 ;; Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 ;; `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-(def xa-air-ra-save-plan-loop (poss grp gc-base raw-base kg kr acc)
+(def xa-air-ra-save-plan-loop (poss grp counted-p gc-base raw-base kg kr acc)
   (if (null poss)
     (list (reverse acc) kg kr)
     (let ((ents (get grp (car poss))))
       (if (null ents)
-        (xa-air-ra-save-plan-loop (cdr poss) grp gc-base raw-base kg kr acc)
-        (let ((r (xa-air-ra-save-assign (reverse ents) gc-base raw-base 0 0 nil)))
-          (xa-air-ra-save-plan-loop (cdr poss) grp gc-base raw-base
+        (xa-air-ra-save-plan-loop (cdr poss) grp counted-p gc-base raw-base kg kr acc)
+        (let ((r (xa-air-ra-save-assign (reverse ents) counted-p gc-base raw-base 0 0 nil)))
+          (xa-air-ra-save-plan-loop (cdr poss) grp counted-p gc-base raw-base
             (xa-air-ra-max2 kg (nth 1 r)) (xa-air-ra-max2 kr (nth 2 r))
             (cons (cons (car poss) (nth 0 r)) acc)))))))
 
 ;; Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 ;; first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-(def xa-air-ra-build-save-plan (csps ivs loc-map target gc-base raw-base)
+(def xa-air-ra-build-save-plan (csps ivs loc-map target counted-p gc-base raw-base)
   (if (null csps)
     (list nil 0 0)
     (let ((grp (xa-air-ra-save-group ivs csps nil (xa-air-list-to-vec csps) loc-map target (map))))
       (if (fx= (map-len grp) 0)
         (list nil 0 0)
-        (xa-air-ra-save-plan-loop csps grp gc-base raw-base 0 0 nil)))))
+        (xa-air-ra-save-plan-loop csps grp counted-p gc-base raw-base 0 0 nil)))))
 
 ;; Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
 (def xa-air-ra-filter-mask-used (regs idx-m mask acc)
@@ -2209,7 +2209,6 @@
          (has-catch (not (null (vec-ref mfn 5))))
          (has-sp (or (not (null (vec-ref mfn 4)))
                      (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
-                     (not (null (xa-air-ra-ivinfo-csps ivinfo)))
                      has-catch
                      (fx> gc-next 0)))
          (used-m (if (or has-catch (numberp used-mask)) nil (xa-air-ra-collect-used-regs-map vregs 0 nv loc-map (map))))
@@ -2232,7 +2231,7 @@
          (k-roots (xa-list-len saved-root-names))
          (counted-p (not (null has-sp)))
          (k-shift (if counted-p k-roots 0))
-         (splan (xa-air-ra-build-save-plan (xa-air-ra-ivinfo-csps ivinfo) ivs loc-map target (fx+ k-shift gc-next) raw-next))
+         (splan (xa-air-ra-build-save-plan (xa-air-ra-ivinfo-csps ivinfo) ivs loc-map target counted-p (fx+ k-shift gc-next) raw-next))
          (_splan-ok (if (and (not counted-p) (fx> (nth 1 splan) 0))
                       (error "air-ra: cold-safepoint GC save slots need a counted frame")
                       nil))
@@ -2565,9 +2564,7 @@
            (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
            (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
            (clob-map (xa-air-ra-clob-map-with-soft (xa-air-ra-ivinfo-clob-map ivinfo) (xa-air-ra-ivinfo-soft ivinfo)))
-           (allow-gc-p (or (not (null (vec-ref mfn 4)))
-                           (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
-                           (not (null (xa-air-ra-ivinfo-csps ivinfo)))))
+           (allow-gc-p (xa-air-ra-allow-gc-spill-p mfn nil (xa-air-ra-ivinfo-safepoints ivinfo)))
            (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
            (st (xa-air-ra-ls-loop sorted-ivs
                  (xa-air-ra-lx-context target clob-map allow-gc-p allow-raw-root-p t nil sorted-ivs)
@@ -2588,10 +2585,7 @@
                (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
                (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
                (clob-map (xa-air-ra-clob-map-with-soft (xa-air-ra-ivinfo-clob-map ivinfo) (xa-air-ra-ivinfo-soft ivinfo)))
-               (allow-gc-p (or (not (null (vec-ref mfn 4)))
-                               (not (null (vec-ref mfn 5)))
-                               (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
-                               (not (null (xa-air-ra-ivinfo-csps ivinfo)))))
+               (allow-gc-p (xa-air-ra-allow-gc-spill-p mfn t (xa-air-ra-ivinfo-safepoints ivinfo)))
                (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
                (st (xa-air-ra-ls-loop sorted-ivs
                      (xa-air-ra-lx-loop-cx

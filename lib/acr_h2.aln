@@ -228,16 +228,9 @@
 
   ;; Per-stream client receive assembly state (clen is -1 when no content-length was received).
   (struct H2CliStream
-    (reply-to (pid H2ClientReply))
-    (method str)
-    (status i64)
-    (headers (map str str))
-    (body-chunks (list str))
-    (recv-bytes i64)
-    (clen i64)
-    (recv-win i64)
-    (recv-consumed i64)
-    (headers-done bool))
+    (reply-to (pid H2ClientReply)) (method str) (status i64) (headers (map str str))
+    (body-chunks (list str)) (recv-bytes i64) (clen i64) (recv-win i64)
+    (recv-consumed i64) (headers-done bool) (interim i64))
 
   ;; A client request with an assigned stream ID waiting for a peer MAX_CONCURRENT_STREAMS slot.
   (struct H2CliQueued
@@ -1473,7 +1466,7 @@
         cs
         (let* ((item (car q))
                (sid (h2cliqueued-sid item))
-               (st (make-h2clistream (h2cliqueued-reply-to item) (h2cliqueued-method item) 0 (map) nil 0 -1 65535 0 nil)))
+               (st (make-h2clistream (h2cliqueued-reply-to item) (h2cliqueued-method item) 0 (map) nil 0 -1 65535 0 nil 0)))
           (send (h2clistate-writer cs)
             (H2WSendReq sid (h2cliqueued-method item) (h2cliqueued-path item) (h2clistate-scheme cs)
               (h2clistate-authority cs) (h2cliqueued-headers item) (h2cliqueued-body item)))
@@ -1498,12 +1491,12 @@
   (def- cli-idle-p ((cs H2CliState) (sid i64)) -> bool
     (or (fx= (fxand sid 1) 0) (fx> sid (h2clistate-last-sent cs))))
 
-  ;; Return t when a response body must match content-length (not HEAD, 204, or 304).
-  (def- cli-clen-enforced ((st H2CliStream)) -> bool
-    (and (fx>= (h2clistream-clen st) 0)
-         (not (equal (h2clistream-method st) "HEAD"))
-         (not (fx= (h2clistream-status st) 204))
-         (not (fx= (h2clistream-status st) 304))))
+  ;; HEAD, 204 and 304 cannot carry content, regardless of their advertised length.
+  (def- cli-bodyless-p ((st H2CliStream)) -> bool
+    (or (equal (h2clistream-method st) "HEAD") (fx= (h2clistream-status st) 204) (fx= (h2clistream-status st) 304)))
+
+  ;; Only responses that can carry content must match a declared length.
+  (def- cli-clen-enforced ((st H2CliStream)) -> bool (and (not (cli-bodyless-p st)) (fx>= (h2clistream-clen st) 0)))
 
   ;; Finish stream sid with H2Ok after verifying the received body against content-length.
   ;; Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
@@ -1525,13 +1518,16 @@
         ((not (equal (h2parsedheaders-err ph) ""))
          (cli-stream-error cs sid 1 (cat "malformed response headers: " (h2parsedheaders-err ph))))
         ((fx< status 200)
-         (if (or es (fx= status 101))
-           (cli-stream-error cs sid 1 "invalid interim response")
-           cs))
+         (cond
+           ((or es (fx= status 101)) (cli-stream-error cs sid 1 "invalid interim response"))
+           ((fx>= (h2clistream-interim st) 8) (cli-stream-error cs sid 11 "too many interim responses"))
+           (t (h2clistate-with-streams cs
+                (put (h2clistate-streams cs) sid (h2clistream-with-interim st (fx+ (h2clistream-interim st) 1)))))))
         (t
          (let ((st1 (make-h2clistream (h2clistream-reply-to st) (h2clistream-method st) status
                       (h2parsedheaders-headers ph) (h2clistream-body-chunks st) (h2clistream-recv-bytes st)
-                      (h2parsedheaders-clen ph) (h2clistream-recv-win st) (h2clistream-recv-consumed st) t)))
+                      (h2parsedheaders-clen ph) (h2clistream-recv-win st) (h2clistream-recv-consumed st) t
+                      (h2clistream-interim st))))
            (if es
              (cli-complete cs sid st1 (map))
              (h2clistate-with-streams cs (put (h2clistate-streams cs) sid st1))))))))
@@ -1577,8 +1573,7 @@
              (cli-finish-headers (cli-clear-cont cs) cont-sid (bytes-concat (reverse chunks1))
                (h2clistate-cont-es cs))))))))
 
-  ;; Handle a DATA frame: connection flow control, idle/order checks, stream window, max-body and
-  ;; content-length enforcement, and completion on END_STREAM.
+  ;; Handle DATA: enforce flow control, frame order, body rules and length, and complete on END_STREAM.
   (def- cli-on-data ((cs H2CliState) (frame H2Frame)) -> (? H2CliState) !actors
     (let* ((sid (h2frame-stream-id frame))
            (flags (h2frame-flags frame))
@@ -1611,10 +1606,11 @@
                     (upd-s (and (not es) (fx>= scons1 16384)))
                     (st1 (make-h2clistream (h2clistream-reply-to st) (h2clistream-method st) (h2clistream-status st)
                            (h2clistream-headers st) chunks1 nbytes (h2clistream-clen st)
-                           (if upd-s (fx+ swin1 scons1) swin1) (if upd-s 0 scons1) t)))
+                           (if upd-s (fx+ swin1 scons1) swin1) (if upd-s 0 scons1) t (h2clistream-interim st))))
                (cond
                  ((not (h2clistream-headers-done st)) (cli-stream-error cs1 sid 1 "DATA before response HEADERS"))
                  ((fx> flen (h2clistream-recv-win st)) (cli-stream-error cs1 sid 3 "stream flow control error"))
+                 ((and (fx> (len data) 0) (cli-bodyless-p st)) (cli-stream-error cs1 sid 1 "DATA on bodyless response"))
                  ((fx> nbytes (h2clistate-max-body cs1)) (cli-stream-error cs1 sid 8 "response body exceeds max-body"))
                  ((and (cli-clen-enforced st) (fx> nbytes (h2clistream-clen st)))
                   (cli-stream-error cs1 sid 1 "content-length mismatch"))

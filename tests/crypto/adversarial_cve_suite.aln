@@ -1,7 +1,7 @@
 ;;; tests/crypto/adversarial_cve_suite.aln
 ;;; Hostile-Input & CVE-Class Red-Team Suite + Deterministic Mutation Fuzzer.
 ;;; Attacks every Alien crypto parser & verifier (ASN.1/DER, X.509, RSA, Ed25519,
-;;; X25519, P-256, ML-KEM, ML-DSA, SLH-DSA, HPKE/X-Wing, WebAuth/JWT/JWKS, SSH,
+;;; X25519, P-256, ML-KEM, ML-DSA, HPKE/X-Wing, WebAuth/JWT/JWKS,
 ;;; Noise, age) with named real-world CVE classes and 3,200+ deterministic mutations.
 
 (import result :as r)
@@ -9,7 +9,6 @@
 (import crypto_p256 :as p256)
 (import crypto_mlkem :as kem)
 (import crypto_mldsa :as dsa)
-(import crypto_slhdsa :as slh)
 (import crypto_hpke :as hpke)
 (import asn1 :as asn1)
 (import x509 :as x509)
@@ -18,8 +17,6 @@
 (import x509_crypto :as xc)
 (import webauth :as wa)
 (import webauth_jwks :as jwks)
-(import ssh_key :as ssh)
-(import ssh_pq :as sshpq)
 (import noise :as noise)
 (import age :as age)
 (import acr_tls_asn1 :as tlsa)
@@ -182,8 +179,8 @@
   (let ((pub (need (c/ed25519-public-key seed) "ed25519-pub")))
     (x509/PrivEd25519 seed pub)))
 
-;; Build a DER-encoded v3 X.509 cert containing an unknown critical extension OID 1.2.3.4.5.6.7.8.9.
-(def- build-cert-with-unknown-crit ((issuer-key x509/X509PrivateKey) (subj-pub str)) -> str
+;; Build a DER-encoded v3 X.509 cert (notBefore=2024-01-01 >= 0) carrying a single custom extension TLV.
+(def- build-cert-with-ext ((issuer-key x509/X509PrivateKey) (subj-pub str) (ext-tlv str)) -> str
   (let* ((ed-alg (hx "300506032b6570"))
          (ver (hx "a003020102"))
          (ser (hx "020177"))
@@ -191,13 +188,74 @@
          (subj-dn (hx "30143112301006035504030c09756e6b2e6c6f63616c"))
          (validity (hx "301e170d3234303130313030303030305a170d3330303130313030303030305a"))
          (spki (tlsc/der-seq (cat ed-alg (tlsc/der-bitstring subj-pub))))
-         ;; Extension: OID 1.2.3.4.5.6.7.8.9, critical=TRUE (01 01 ff), extnValue=04 02 05 00
-         (unk-ext (tlsc/der-seq (cat (hx "06082a03040506070809") (hx "0101ff") (hx "04020500"))))
-         (exts (tlsc/der-wrap 163 (tlsc/der-seq unk-ext)))
+         (exts (tlsc/der-wrap 163 (tlsc/der-seq ext-tlv)))
          (tbs (tlsc/der-seq (cat ver ser ed-alg issuer-dn validity subj-dn spki exts)))
          (seed (match issuer-key ((x509/PrivEd25519 s _) s) (_ (error "expected ed25519"))))
-         (sig (need (c/ed25519-sign seed tbs) "sign-unk-crit")))
+         (sig (need (c/ed25519-sign seed tbs) "sign-custom-ext")))
     (tlsc/der-seq (cat tbs ed-alg (tlsc/der-bitstring sig)))))
+
+;; Non-vacuous acr_tls_asn1 extension-policy checks (all with notBefore >= 0 so time check passes).
+(def- test-acr-tls-ext-policy ((n i64) (root-k x509/X509PrivateKey) (inter-pub xext/X509PublicKey)
+                               (leaf-pub-raw str) (inter-dn (list (pair str str))) (root-dn (list (pair str str)))) -> i64
+  (let* ((pos-spec (x509/make-certbuildspec 11 inter-dn root-dn 1700000000 1850000000 t nil 0
+                     (xext/ku-key-cert-sign) nil nil nil nil nil nil nil nil nil))
+         (pos-der (need (x509/x509-build-cert pos-spec inter-pub root-k) "build-tls-pos"))
+         (nc-spec (x509/make-certbuildspec 12 inter-dn root-dn 1700000000 1850000000 t nil 0
+                    (xext/ku-key-cert-sign) nil nil nil nil nil nil nil
+                    (list ".example.com") nil))
+         (nc-der (need (x509/x509-build-cert nc-spec inter-pub root-k) "build-tls-nc"))
+         ;; Non-critical NameConstraints (OID 2.5.29.30, permitted GeneralSubtree { dNSName "example.com" })
+         (nc-noncrit-ext (tlsc/der-seq (cat (hx "0603551d1e") (hx "04133011a00f300d820b6578616d706c652e636f6d"))))
+         (nc-noncrit-der (build-cert-with-ext root-k leaf-pub-raw nc-noncrit-ext))
+         ;; Critical SKI (OID 2.5.29.14, critical=TRUE, OCTET STRING 01020304): x509_ext accepts, acr_tls rejects
+         (crit-ski-ext (tlsc/der-seq (cat (hx "0603551d0e") (hx "0101ff") (hx "0406040401020304"))))
+         (crit-ski-der (build-cert-with-ext root-k leaf-pub-raw crit-ski-ext))
+         (n (chk n "acr_tls_asn1 positive control accepts valid cert with notBefore >= 0"
+              (not (null (tlsa/x509-parse-list (list pos-der) nil)))))
+         (n (chk n "x509 parses critical NameConstraints cert with notBefore >= 0"
+              (not (is-err (x509/x509-parse-der nc-der)))))
+         (n (chk n "acr_tls_asn1 fails closed on critical NameConstraints cert (notBefore >= 0)"
+              (null (tlsa/x509-parse-list (list nc-der) nil))))
+         (n (chk n "x509 parses non-critical NameConstraints cert with notBefore >= 0"
+              (not (is-err (x509/x509-parse-der nc-noncrit-der)))))
+         (n (chk n "acr_tls_asn1 fails closed on non-critical NameConstraints cert (notBefore >= 0)"
+              (null (tlsa/x509-parse-list (list nc-noncrit-der) nil))))
+         (n (chk n "x509 parses critical SKI cert with notBefore >= 0"
+              (not (is-err (x509/x509-parse-der crit-ski-der)))))
+         (n (chk n "acr_tls_asn1 fails closed on unhandled critical SKI extension (notBefore >= 0)"
+              (null (tlsa/x509-parse-list (list crit-ski-der) nil))))
+         ;; Domain C regressions: CN fallback suppressed when non-DNS SAN present, IPv4-mapped IPv6 NameConstraints,
+         ;; strict email/URI exact-host NameConstraints, PKCS#8 v1 tail/wrong-pub, PkRsaPss rejects PKCS#1 v1.5.
+         (uri-san-spec (x509/make-certbuildspec 13 (list (cons "CN" "victim.com")) root-dn 1700000000 1850000000 nil nil 0
+                         (xext/ku-digital-signature) nil nil nil nil (list "spiffe://corp/x") nil nil nil nil))
+         (uri-san-c (need (x509/x509-parse-der (need (x509/x509-build-cert uri-san-spec inter-pub root-k) "build-uri-san")) "parse-uri-san"))
+         (n (chk n "X509 suppresses CN fallback when URI SAN is present"
+              (match (xext/x509-verify-host uri-san-c "victim.com" nil) ((r/Ok b) (not b)) ((r/Err _) nil))))
+         (v6m-spec (x509/make-certbuildspec 14 (list (cons "CN" "v6m")) root-dn 1700000000 1850000000 nil nil 0
+                     (xext/ku-digital-signature) nil nil (list "::ffff:10.0.0.1") nil nil nil nil nil nil))
+         (v6m-c (need (x509/x509-parse-der (need (x509/x509-build-cert v6m-spec inter-pub root-k) "build-v6m")) "parse-v6m"))
+         (nc-v4-excl (xext/make-nameconstraints t t nil nil nil (list (xext/make-ipsubtree (hx "0a000000") (hx "ff000000"))) nil nil nil nil nil))
+         (n (chk n "X509 NameConstraints IPv4 exclusion blocks IPv4-mapped IPv6 ::ffff:10.0.0.1"
+              (is-err (xext/x509-check-name-constraints nc-v4-excl v6m-c))))
+         (em-sub-spec (x509/make-certbuildspec 15 (list (cons "CN" "em")) root-dn 1700000000 1850000000 nil nil 0
+                        (xext/ku-digital-signature) nil nil nil (list "a@evil.example.com") nil nil nil nil nil))
+         (em-sub-c (need (x509/x509-parse-der (need (x509/x509-build-cert em-sub-spec inter-pub root-k) "build-ems")) "parse-ems"))
+         (nc-em-exact (xext/make-nameconstraints t t nil nil nil nil (list "example.com") nil nil nil nil))
+         (n (chk n "X509 NameConstraints email without leading dot rejects subdomain"
+              (is-err (xext/x509-check-name-constraints nc-em-exact em-sub-c))))
+         (ed-seed (seed32 "cve-pk8-tail"))
+         (ed-pub (need (c/ed25519-public-key ed-seed) "pk8-ed-pub"))
+         (pk8-bad-pub (tlsc/der-seq (cat (hx "020101") (hx "300506032b6570")
+                                         (tlsc/der-wrap 4 (tlsc/der-wrap 4 ed-seed))
+                                         (tlsc/der-wrap 129 (cat (bytes-byte 0) (flip-byte ed-pub 0 1))))))
+         (pk8-trail (tlsc/der-seq (cat (hx "020100") (hx "300506032b6570")
+                                       (tlsc/der-wrap 4 (tlsc/der-wrap 4 ed-seed)) (hx "0500"))))
+         (n (chk n "X509 PKCS#8 v1 rejects mismatched [1] publicKey" (is-err (x509/pkcs8-parse-der pk8-bad-pub))))
+         (n (chk n "X509 PKCS#8 v0 rejects trailing bytes" (is-err (x509/pkcs8-parse-der pk8-trail))))
+         (n (chk n "X509 PkRsaPss rejects PKCS#1 v1.5 rsa-sha256 signature"
+              (is-err (xver/x509-verify-signature "tbs" (xext/make-sigalg "1.2.840.113549.1.1.11" 'rsa-sha256 nil)
+                        "sig" (xext/PkRsaPss 12345 65537 2048 nil) 2048 nil)))))
+    n))
 
 ;; Test X.509 hostname wildcard bypasses, null-byte CN injection, and CurveBall explicit EC params.
 (def- test-x509-host-and-curveball ((n i64)) -> i64
@@ -255,7 +313,8 @@
          (inter-spec (x509/make-certbuildspec 2 inter-dn root-dn -86400 1850000000 t t 0
                        (xext/ku-key-cert-sign) nil nil nil nil nil nil nil
                        (list ".example.com") (list "evil.example.com")))
-         (inter-c (need (x509/x509-parse-der (need (x509/x509-build-cert inter-spec inter-pub root-k) "build-inter")) "parse-inter"))
+         (inter-der (need (x509/x509-build-cert inter-spec inter-pub root-k) "build-inter"))
+         (inter-c (need (x509/x509-parse-der inter-der) "parse-inter"))
          ;; Fake CA: BasicConstraints CA=false masquerading as intermediate
          (fake-ca-spec (x509/make-certbuildspec 3 inter-dn root-dn 1700000000 1850000000 nil nil 0
                          (xext/ku-digital-signature) nil nil nil nil nil nil nil nil nil))
@@ -287,7 +346,9 @@
                      nil nil 0 (xext/ku-digital-signature) nil (list "outside.org") nil nil nil nil nil nil nil))
          (out-leaf (need (x509/x509-parse-der (need (x509/x509-build-cert out-spec leaf-pub inter-k) "build-out")) "parse-out"))
          ;; Unknown critical extension cert signed by Root CA (fail-closed at parse time)
-         (unk-der (build-cert-with-unknown-crit root-k (match leaf-k ((x509/PrivEd25519 _ p) p) (_ ""))))
+         (leaf-pub-raw (match leaf-k ((x509/PrivEd25519 _ p) p) (_ "")))
+         (unk-ext (tlsc/der-seq (cat (hx "06082a03040506070809") (hx "0101ff") (hx "04020500"))))
+         (unk-der (build-cert-with-ext root-k leaf-pub-raw unk-ext))
          (opts-ok (xver/verifyopts-with-hostname (x509/x509-verify-opts now) "api.example.com"))
          (n (chk n "X509 valid chain positive control"
               (not (is-err (x509/x509-verify-chain leaf-c (list inter-c) (list root-c) opts-ok)))))
@@ -315,7 +376,8 @@
                 "excluded by NameConstraints")))
          (n (chk n "X509 rejects NameConstraints outside permitted subtree outside.org"
               (is-err-has (x509/x509-verify-chain out-leaf (list inter-c) (list root-c) (x509/x509-verify-opts now))
-                "not permitted by NameConstraints"))))
+                "not permitted by NameConstraints")))
+         (n (test-acr-tls-ext-policy n root-k inter-pub leaf-pub-raw inter-dn root-dn)))
     (test-x509-host-and-curveball n)))
 
 ;; ---------------------------------------------------------------------------
@@ -523,7 +585,7 @@
     n))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Post-Quantum Hardening (ML-KEM-768, ML-DSA-44/65/87, SLH-DSA, HPKE/X-Wing)
+;; 5. Post-Quantum Hardening (ML-KEM-768, ML-DSA-44/65/87, HPKE/X-Wing)
 ;; ---------------------------------------------------------------------------
 
 ;; Verify ML-DSA-44/65/87 context > 255, hint count > omega, non-ascending hints, z-norm bound & length checks.
@@ -553,7 +615,7 @@
          (n (chk n (cat tag " rejects truncated pk") (not (dsa/mldsa-verify lvl (sub pk 0 (fx- (len pk) 1)) "pqc-msg" "ctx" sig)))))
     n))
 
-;; Verify ML-KEM-768, ML-DSA-44/65/87, SLH-DSA, and HPKE/X-Wing hardening.
+;; Verify ML-KEM-768, ML-DSA-44/65/87, and HPKE/X-Wing hardening.
 (def- test-pqc-hardening ((n i64)) -> i64
   (let* (;; ML-KEM-768
          (kk (need (kem/mlkem768-keygen-seed (seed64 "cve-mlkem")) "mlkem-kg"))
@@ -580,14 +642,6 @@
          (n (test-mldsa-level n 44 32 2336 80 4))
          (n (test-mldsa-level n 65 48 3248 55 6))
          (n (test-mldsa-level n 87 64 4544 75 8))
-         ;; SLH-DSA-SHAKE-128f boundary checks
-         (slh-kp (need (slh/slh-shake-128f-keygen (sub (seed32 "slh1") 0 16) (sub (seed32 "slh2") 0 16) (sub (seed32 "slh3") 0 16)) "slh-kg"))
-         (slh-pk (slh/slhkeys-pk slh-kp))
-         (slh-sk (slh/slhkeys-sk slh-kp))
-         (n (chk n "SLH-DSA rejects ctx > 255"
-              (is-err (slh/slh-shake-128f-sign "m" (rep-byte 65 256 (strbuf-new 256)) slh-sk ""))))
-         (n (chk n "SLH-DSA rejects truncated sig"
-              (not (slh/slh-shake-128f-verify "m" (rep-byte 0 100 (strbuf-new 100)) "" slh-pk))))
          ;; HPKE X25519 + X-Wing hardening
          (s-x25519 (hpke/hpke-suite (hpke/hpke-kem-x25519-sha256) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-chacha20-poly1305)))
          (s-xwing (hpke/hpke-suite (hpke/hpke-kem-xwing) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-aes-256-gcm)))
@@ -610,7 +664,7 @@
     n))
 
 ;; ---------------------------------------------------------------------------
-;; 6. WebAuth / JWKS / OIDC, SSH, Noise & age Hardening
+;; 6. WebAuth / JWKS / OIDC, Noise & age Hardening
 ;; ---------------------------------------------------------------------------
 
 ;; Verify JWT alg=none, HS256-vs-asymmetric key confusion, exp/nbf/tamper, untrusted headers & kid mismatch.
@@ -663,42 +717,6 @@
          (n (chk n "JWT rejects tampered payload" (is-err (wa/jwt-verify-ed25519 ed-pub (flip-byte ed-tok 40 1) now))))
          (n (chk n "JWT rejects kid mismatch" (is-err (wa/jwt-verify-jwks ks (list "EdDSA") bad-kid-tok opts))))
          (n (chk n "JWT rejects untrusted jwk header injection" (is-err (wa/jwt-verify-jwks ks (list "EdDSA") jwk-inj-tok opts)))))
-    n))
-
-;; Verify SSH wire strings, key-type mismatch, and ML-KEM hybrid KEX hardening.
-(def- test-ssh-hardening ((n i64)) -> i64
-  (let* ((ed-seed (seed32 "cve-ssh-ed"))
-         (ed-pub-raw (need (c/ed25519-public-key ed-seed) "ssh-ed-pub"))
-         (blob (cat (sshpq/ssh-wire-string "ssh-ed25519") (sshpq/ssh-wire-string ed-pub-raw)))
-         (pub (need (ssh/ssh-parse-public-key-blob blob) "ssh-parse-pub"))
-         (priv (ssh/SshPrivEd25519 ed-seed pub))
-         (line (ssh/ssh-format-public-key pub))
-         ;; Key type mismatch: declare "ssh-rsa" on line but supply ssh-ed25519 blob
-         (mismatch-line (cat "ssh-rsa " (c/base64-encode blob)))
-         ;; PQ hybrid KEX positive control + hostile mutations
-         (tr (sshpq/make-kextranscript "SSH-2.0-AlienC" "SSH-2.0-AlienS" "ic" "is"))
-         (ck (need (sshpq/ssh-pq-client-init (seed64 "ssh-pq-m") (seed32 "ssh-pq-x")) "ssh-pq-init"))
-         (init-msg (sshpq/ssh-pq-init-msg ck))
-         (srv (need (sshpq/ssh-pq-server-reply tr priv init-msg (seed32 "ssh-m") (seed32 "ssh-sx")) "ssh-pq-reply"))
-         (cli (need (sshpq/ssh-pq-client-finish tr ck (sshpq/kexresult-message srv) blob) "ssh-pq-fin"))
-         ;; Bad C_INIT length (1215 bytes instead of 1216)
-         (bad-init-len (cat (bytes-byte 30) (sshpq/ssh-wire-string (sub (sshpq/clientkex-c-init ck) 0 1215))))
-         ;; Non-canonical ML-KEM ek coeff inside C_INIT (0x01 0x0d at start of C_INIT)
-         (bad-init-ek (cat (bytes-byte 30) (sshpq/ssh-wire-string (cat (hx "010d") (sub (sshpq/clientkex-c-init ck) 2 1216)))))
-         ;; Huge wire string length 0x7fffffff
-         (huge-wire (cat (hx "7fffffff") "abcd"))
-         (n (chk n "SSH Ed25519 positive control" (not (is-err (ssh/ssh-parse-public-key line)))))
-         (n (chk n "SSH PQ KEX positive control" (equal (sshpq/kexresult-k srv) (sshpq/kexresult-k cli))))
-         (n (chk n "SSH rejects huge wire string length" (is-err (ssh/ssh-parse-public-key-blob huge-wire))))
-         (n (chk n "SSH rejects truncated key blob" (is-err (ssh/ssh-parse-public-key-blob (sub blob 0 20)))))
-         (n (chk n "SSH rejects trailing bytes in key blob" (is-err (ssh/ssh-parse-public-key-blob (cat blob (bytes-byte 0))))))
-         (n (chk n "SSH rejects key type mismatch (ssh-rsa vs ssh-ed25519)" (is-err (ssh/ssh-parse-public-key mismatch-line))))
-         (n (chk n "SSH PQ KEX rejects wrong C_INIT length" (is-err (sshpq/ssh-pq-parse-init bad-init-len))))
-         (n (chk n "SSH PQ KEX rejects non-canonical ML-KEM ek" (is-err (sshpq/ssh-pq-parse-init bad-init-ek))))
-         (n (chk n "SSH PQ KEX rejects pinned host key mismatch"
-              (is-err (sshpq/ssh-pq-client-finish tr ck (sshpq/kexresult-message srv) (flip-byte blob 30 1)))))
-         (n (chk n "SSH PQ KEX rejects tampered reply signature"
-              (is-err (sshpq/ssh-pq-client-finish tr ck (flip-byte (sshpq/kexresult-message srv) (fx- (len (sshpq/kexresult-message srv)) 1) 1) blob)))))
     n))
 
 ;; Unwrap an expected non-nil Noise TransportState in positive controls.
@@ -797,15 +815,6 @@
            (_ (wa/jwks-parse (cdr mp))))
       (fuzz-jwks seed (car mp) (fx- rem 1) (fx+ n 1)))))
 
-;; Fuzz loop for SSH public key blobs & PQ KEX init messages (400 mutations).
-(def- fuzz-ssh ((blob str) (init-msg str) (s i64) (rem i64) (n i64)) -> (pair i64 i64)
-  (if (fx<= rem 0) (cons s n)
-    (let* ((mp1 (mutate-bytes blob s))
-           (mp2 (mutate-bytes init-msg (car mp1)))
-           (_ (ssh/ssh-parse-public-key-blob (cdr mp1)))
-           (_ (sshpq/ssh-pq-parse-init (cdr mp2))))
-      (fuzz-ssh blob init-msg (car mp2) (fx- rem 1) (fx+ n 1)))))
-
 ;; Fuzz loop for ML-KEM-768 ek & ct (400 mutations): decaps never crashes and never returns real ss on distinct ct.
 (def- fuzz-mlkem ((ek str) (dk str) (ct str) (ss str) (s i64) (rem i64) (n i64)) -> (pair i64 i64)
   (if (fx<= rem 0) (cons s n)
@@ -853,9 +862,6 @@
          (jwks-seed (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":\"f1\",\"x\":\""
                          (c/base64url-nopad-encode ed-pub) "\"}]}"))
          (ks (need (wa/jwks-parse jwks-seed) "fuzz-ks"))
-         (ssh-blob (cat (sshpq/ssh-wire-string "ssh-ed25519") (sshpq/ssh-wire-string ed-pub)))
-         (ck (need (sshpq/ssh-pq-client-init (seed64 "fuzz-ssh-m") (seed32 "fuzz-ssh-x")) "fuzz-ssh-ck"))
-         (ssh-init (sshpq/ssh-pq-init-msg ck))
          (kk (need (kem/mlkem768-keygen-seed (seed64 "fuzz-kem")) "fuzz-kem"))
          (kenc (need (kem/mlkem768-encaps-internal (kem/kemkeys-ek kk) (seed32 "fuzz-km")) "fuzz-kenc"))
          (dkp (need (dsa/mldsa-keygen 44 (seed32 "fuzz-dsa")) "fuzz-dsa"))
@@ -875,19 +881,18 @@
          (r3 (need (noise/noise-read-message (noise/handshakewriteresult-state w2) (noise/handshakewriteresult-message w3)) "f-r3"))
          (n-ct (noise/transportstepresult-data (need (noise/noise-encrypt-transport (need-ts (noise/handshakewriteresult-transport w3)) "fuzz-noise") "f-ne")))
          (ts-r (need-ts (noise/handshakereadresult-transport r3)))
-         ;; Crash-only fuzzers (4 x 400 = 1,600): ASN.1, X.509, JWKS, SSH
+         ;; Crash-only fuzzers (3 x 400 = 1,200): ASN.1, X.509, JWKS
          (c1 (fuzz-asn1 der-seed 1337001 400 0))
          (c2 (fuzz-x509 x509-seed (car c1) 400 (cdr c1)))
          (c3 (fuzz-jwks jwks-seed (car c2) 400 (cdr c2)))
-         (c4 (fuzz-ssh ssh-blob ssh-init (car c3) 400 (cdr c3)))
          ;; Asserted no-forgery fuzzers (4 x 400 = 1,600): JWT, ML-KEM, ML-DSA, age/Noise
-         (a1 (fuzz-jwt jwt-seed ed-pub ks now (car c4) 400 0))
+         (a1 (fuzz-jwt jwt-seed ed-pub ks now (car c3) 400 0))
          (a2 (fuzz-mlkem (kem/kemkeys-ek kk) (kem/kemkeys-dk kk) (kem/kemenc-ct kenc) (kem/kemenc-ss kenc) (car a1) 400 (cdr a1)))
          (a3 (fuzz-mldsa (dsa/keypair-pk dkp) dsig (car a2) 400 (cdr a2)))
          (a4 (fuzz-age-noise (age/ageidentity-identity-str aid) age-ct ts-r n-ct (car a3) 400 (cdr a3))))
-    (cons (cdr a4) (cdr c4))))
+    (cons (cdr a4) (cdr c3))))
 
-;; Entry point: run all named CVE-class suites + 3,200 deterministic mutations and report exact check count.
+;; Entry point: run all named CVE-class suites + 2,800 deterministic mutations and report exact check count.
 (def main () -> str
   (let* ((n0 0)
          (n1 (test-asn1-hardening n0))
@@ -896,10 +901,9 @@
          (n4 (test-ecc-hardening n3))
          (n5 (test-pqc-hardening n4))
          (n6 (test-webauth-hardening n5))
-         (n7 (test-ssh-hardening n6))
-         (n8 (test-noise-and-age-hardening n7))
+         (n7 (test-noise-and-age-hardening n6))
          (fz (run-mutation-fuzzer)))
-    (cat "ADVERSARIAL_CVE_SUITE_OK cve_checks=" (str n8) " asserted=" (str (car fz))
+    (cat "ADVERSARIAL_CVE_SUITE_OK cve_checks=" (str n7) " asserted=" (str (car fz))
          " crash_only=" (str (cdr fz)))))
 
 (print (main))

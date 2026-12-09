@@ -1,0 +1,755 @@
+;;; tests/ml/m13_cr15_seq_vec8_wire_test.aln -- CR15-W4 auto-lowering of 128-bit vec8 sequence ops in ml-plan-compile!
+;;;
+;;; Gate 1 (pure + ptxas, runs on CPU-only hosts):
+;;;   * ml.plan_recsys_wire, ml.cuda_split_row_vec8 and ml.cuda_ln_warp pass --caps none with 0 !dyn;
+;;;   * pure DAG pattern matchers (ln-pk-match, ams-match, bar-match, colsum-match, dwdb-groups) accept
+;;;     direct 16-bit and widened-f32 forms (including commuted operands) and fail closed on f32,
+;;;     unaligned cols % 8 != 0, cols > 1024, non-zero reduction axis, and multi-consumer intermediates;
+;;;   * ptxas -v 0-stack / 0-spill / 0-warnings across sm_80/86/90/100 with 0 bra.uni.
+;;; Gate 2 (live CUDA; [SKIP] without CUDA daemon unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * end-to-end ml-plan-compile! + ml-plan-run! on all 5 ops (ams, bar silu/relu/none, colsum,
+;;;     ln_dwdb paired dw+db, ln_fwd) with 0 CAST ops in the compiled plans;
+;;;   * FP64-reference parity across aligned ([65536, 384], [4096, 768]) and odd/unaligned shapes
+;;;     ([131, 37], [1, 1], [17, 384]) in bf16, f16 and f32;
+;;;   * live [65536, 384] bf16 PLAN_RUN CUDA-Graph device timings for all 5 ops and 0 handle leaks.
+;;; Gate 3 (ALIEN_CR15_SANITIZE=1):
+;;;   * compute-sanitizer memcheck (0 errors) and racecheck (0 hazards) over all 5 auto-lowered plans.
+;;;
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr15_seq_vec8_wire_test.aln --run main
+
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.exec_rt :as xr)
+(import ml.cuda_fuse_lower :as fz)
+(import ml.plan_recsys_wire :as prw)
+(import ml.cuda_split_row_vec8 :as v8)
+(import ml.cuda_ln_warp :as lw)
+(import ml.math_pure :as mp)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the test with a descriptive label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr15_seq_vec8_wire_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "m13_cr15_seq_vec8_wire_test " label ": " (format-sexp r)))))
+
+;; Absolute value.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two f64.
+(def- fmax ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
+
+;; Non-negative f64 formatted to 2 decimal places.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
+    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+;; Counts non-overlapping occurrences of needle in hay from pos.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Graph builders for the 5 sequence ops (standard ml.ops DAGs)
+;; ---------------------------------------------------------------------------
+
+;; Standard ml.ops ams graph: silu(a + b) * c.
+(def- mk-ams ((a ten/Tensor) (b ten/Tensor) (c ten/Tensor)) -> ten/Tensor
+  (ops/t-mul (ops/t-silu (ops/t-add a b)) c))
+
+;; Standard ml.ops bar graph: act(x + bias) + res (act in silu / relu / none).
+(def- mk-bar ((x ten/Tensor) (bias ten/Tensor) (res ten/Tensor) (act sym)) -> ten/Tensor
+  (let* ((xb (ops/t-add x bias))
+         (a (cond ((eq act 'silu) (ops/t-silu xb)) ((eq act 'relu) (ops/t-relu xb)) (t xb))))
+    (ops/t-add a res)))
+
+;; Standard ml.ops colsum graph: sum(cast(f32, x), axis=0) for 16-bit x, or sum(x, axis=0) for f32.
+(def- mk-colsum ((x ten/Tensor)) -> ten/Tensor
+  (ops/t-sum (if (eq (ten/tensor-dtype x) 'f32) x (ops/t-cast x 'f32)) 0 nil))
+
+;; Standard ml.ops LayerNorm dw/db graphs: returns (dw db) both f32 [cols].
+(def- mk-ln-dwdb ((dy ten/Tensor) (x ten/Tensor) (mu ten/Tensor) (rstd ten/Tensor)) -> (list ten/Tensor)
+  (let* ((dy32 (if (eq (ten/tensor-dtype dy) 'f32) dy (ops/t-cast dy 'f32)))
+         (x32 (if (eq (ten/tensor-dtype x) 'f32) x (ops/t-cast x 'f32)))
+         (xhat (ops/t-mul (ops/t-sub x32 mu) rstd))
+         (dw (ops/t-sum (ops/t-mul dy32 xhat) 0 nil))
+         (db (ops/t-sum dy32 0 nil)))
+    (list dw db)))
+
+;; Standard ml.ops LayerNorm forward graph: ops/t-layernorm x w b 1e-5.
+(def- mk-ln-fwd ((x ten/Tensor) (w ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+  (ops/t-layernorm x w b 1.0e-5))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: --caps none, 0 !dyn, pure matcher checks, ptxas -v
+;; ---------------------------------------------------------------------------
+
+;; Counts dynamic-effect tags on non-comment lines of paths.
+(def- count-dyn ((paths (list str)) (acc i64)) -> i64 (!fs-ro !try)
+  (if (null paths) acc (count-dyn (cdr paths) (fx+ acc (dyn-lines (s/split-lines (read-file (car paths))) 0)))))
+
+;; Dynamic-effect tag count across source lines.
+(def- dyn-lines ((ls (list str)) (acc i64)) -> i64
+  (cond ((null ls) acc)
+        ((s/starts-with (s/trim (car ls)) ";") (dyn-lines (cdr ls) acc))
+        (t (dyn-lines (cdr ls) (fx+ acc (count-sub (car ls) (cat "!" "dyn") 0 0))))))
+
+;; Source of the --caps none probe over the CR15-W4 pure modules.
+(def- caps-probe-src () -> str
+  (cat "(import ml.plan_recsys_wire :as prw)\n(import ml.cuda_split_row_vec8 :as v8)\n(import ml.cuda_ln_warp :as lw)\n"
+       "(import ml.tensor :as ten)\n(import ml.ops :as ops)\n"
+       "(def main () -> str\n"
+       "  (let* ((a (v8/pk-ew-ptx-module 'ams 'none 'bf16 65536 384))\n"
+       "         (b (v8/pk-sr-s1-module 'dwdb 'bf16))\n"
+       "         (c (lw/ln-pk-module 'bf16 384))\n"
+       "         (x (ten/tensor-symbolic \"x\" 'bf16 '(64 384)))\n"
+       "         (m (prw/colsum-match (ops/t-sum x 0 nil) (cons (map) (map)) (map))))\n"
+       "    (if (and (fx> (len a) 1000) (fx> (len b) 1000) (fx> (len c) 1000) (not (null m)))\n"
+       "      \"CR15_CAPS_NONE_OK\" (error \"probe\"))))\n"))
+
+;; Compiles and runs the --caps none probe and verifies 0 !dyn.
+(def- gate1-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((srcs (list "lib/ml/plan_recsys_wire.aln" "lib/ml/cuda_split_row_vec8.aln" "lib/ml/cuda_ln_warp.aln")))
+    (check "0 !dyn" (fx= 0 (count-dyn srcs 0)))
+    (if (not (sh/exec-p "build/alien"))
+      (print "[SKIP] Gate 1a: --caps none probe: build/alien not found")
+      (let* ((src (sh/path-join dir "caps_probe.aln"))
+             (_w (check "write caps probe" (sh/write-atomic src (caps-probe-src) 384)))
+             (r (sh/exec-cmd (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" src "--run" "main") "")))
+        (check (cat "--caps none probe: " (at r 1) (at r 2))
+               (and (fx= 0 (at r 0)) (s/contains (at r 1) "CR15_CAPS_NONE_OK")))
+        (print "[PASS] Gate 1a: pure CR15-W4 modules pass --caps none with 0 !dyn")))
+    t))
+
+;; Pure unit tests of all 5 sequence-op matchers (positive + fail-closed negative cases).
+(def- gate1-matchers! () -> bool (!io !try)
+  (let* ((x (ten/tensor-symbolic "x" 'bf16 '(65536 384)))
+         (b (ten/tensor-symbolic "b" 'bf16 '(65536 384)))
+         (c (ten/tensor-symbolic "c" 'bf16 '(65536 384)))
+         (w (ten/tensor-symbolic "w" 'bf16 '(384)))
+         (bi (ten/tensor-symbolic "bi" 'bf16 '(384)))
+         (mu (ten/tensor-symbolic "mu" 'f32 '(65536 1)))
+         (rs (ten/tensor-symbolic "rs" 'f32 '(65536 1)))
+         (y-ams (mk-ams x b c))
+         (y-ams-c (ops/t-mul c (ops/t-silu (ops/t-add x b))))
+         (y-bar-s (mk-bar x bi c 'silu))
+         (y-bar-r (mk-bar x bi c 'relu))
+         (y-bar-n (mk-bar x bi c 'none))
+         (y-cs (mk-colsum x))
+         (dwdb (mk-ln-dwdb x b mu rs))
+         (y-ln (mk-ln-fwd x w bi))
+         ;; Negative / fail-closed graphs
+         (xf32 (ten/tensor-symbolic "xf" 'f32 '(64 384)))
+         (bf32 (ten/tensor-symbolic "bf" 'f32 '(384)))
+         (xodd (ten/tensor-symbolic "xo" 'bf16 '(131 37)))
+         (bodd (ten/tensor-symbolic "bo" 'bf16 '(37)))
+         (xbig (ten/tensor-symbolic "xbig" 'bf16 '(16 1032)))
+         (wbig (ten/tensor-symbolic "wbig" 'bf16 '(1032)))
+         (bbig (ten/tensor-symbolic "bbig" 'bf16 '(1032)))
+         (ab-mc (ops/t-add x b))
+         (y-ams-mc (ops/t-mul (ops/t-silu ab-mc) c))
+         (xb-mc (ops/t-add x bi))
+         (y-bar-mc (ops/t-add (ops/t-silu xb-mc) c))
+         (x3d (ten/tensor-symbolic "x3d" 'bf16 '(16 16 8)))
+         (dy3d (ten/tensor-symbolic "dy3d" 'bf16 '(16 16 8)))
+         (mu2d (ten/tensor-symbolic "mu2d" 'f32 '(16 1)))
+         (rs2d (ten/tensor-symbolic "rs2d" 'f32 '(16 1)))
+         (dwdb3d (mk-ln-dwdb dy3d x3d mu2d rs2d))
+         (sas4 (mk-sym-list "sa" 'bf16 '(64 384) 0 4 nil))
+         (sb4 (ten/tensor-symbolic "sb4" 'bf16 '(64 384)))
+         (smu4 (ten/tensor-symbolic "smu4" 'f32 '(64 1)))
+         (srs4 (ten/tensor-symbolic "srs4" 'f32 '(64 1)))
+         (sdw4 (sum-dw sas4 sb4 smu4 srs4 nil nil))
+         (y-f32-ams (mk-ams xf32 xf32 xf32))
+         (y-odd-bar (mk-bar xodd bodd xodd 'silu))
+         (y-odd-cs (mk-colsum xodd))
+         (y-odd-ln (mk-ln-fwd xodd bodd bodd))
+         (y-big-ln (mk-ln-fwd xbig wbig bbig))
+         (y-ax1-cs (ops/t-sum (ops/t-cast x 'f32) 1 nil)))
+    (check "ams match" (not (null (prw/ams-match y-ams (fz/fz-use-counts (list y-ams)) (map)))))
+    (check "ams commuted match" (not (null (prw/ams-match y-ams-c (fz/fz-use-counts (list y-ams-c)) (map)))))
+    (check "bar silu match" (not (null (prw/bar-match y-bar-s (fz/fz-use-counts (list y-bar-s)) (map)))))
+    (check "bar relu match" (not (null (prw/bar-match y-bar-r (fz/fz-use-counts (list y-bar-r)) (map)))))
+    (check "bar none match" (not (null (prw/bar-match y-bar-n (fz/fz-use-counts (list y-bar-n)) (map)))))
+    (check "colsum match" (not (null (prw/colsum-match y-cs (fz/fz-use-counts (list y-cs)) (map)))))
+    (check "dwdb paired match"
+           (let ((gs (prw/dwdb-groups dwdb (fz/fz-use-counts dwdb) (map))))
+             (and (fx= (length gs) 1) (not (null (prw/dwdbmatch-db (car gs)))))))
+    (check "dwdb intermediate paired match"
+           (fx= 4 (length (prw/dwdb-groups sdw4 (fz/fz-use-counts sdw4) (map)))))
+    (check "ln_fwd match" (not (null (prw/ln-pk-match y-ln (fz/fz-use-counts (list y-ln)) (map)))))
+    (check "f32 ams refused" (null (prw/ams-match y-f32-ams (fz/fz-use-counts (list y-f32-ams)) (map))))
+    (check "odd bar refused" (null (prw/bar-match y-odd-bar (fz/fz-use-counts (list y-odd-bar)) (map))))
+    (check "odd colsum refused" (null (prw/colsum-match y-odd-cs (fz/fz-use-counts (list y-odd-cs)) (map))))
+    (check "odd ln_fwd refused" (null (prw/ln-pk-match y-odd-ln (fz/fz-use-counts (list y-odd-ln)) (map))))
+    (check "cols>1024 ln_fwd refused" (null (prw/ln-pk-match y-big-ln (fz/fz-use-counts (list y-big-ln)) (map))))
+    (check "multi-consumer ams refused" (null (prw/ams-match y-ams-mc (fz/fz-use-counts (list y-ams-mc ab-mc)) (map))))
+    (check "multi-consumer bar refused" (null (prw/bar-match y-bar-mc (fz/fz-use-counts (list y-bar-mc xb-mc)) (map))))
+    (check "rank-mismatch 3D dwdb refused"
+           (and (null (prw/dwdb-match-one (car dwdb3d) (fz/fz-use-counts dwdb3d) (map)))
+                (null (prw/dwdb-groups dwdb3d (fz/fz-use-counts dwdb3d) (map)))))
+    (check "axis=1 colsum refused" (null (prw/colsum-match y-ax1-cs (fz/fz-use-counts (list y-ax1-cs)) (map))))
+    (check "nil ctx disables match" (null (prw/ams-match y-ams nil (map))))
+    (print "[PASS] Gate 1b: all 5 pure sequence-op matchers accept valid DAGs and fail closed on invalid shapes/dtypes")
+    t))
+
+;; Finds ptxas in PATH or standard CUDA directories.
+(def- find-ptxas () -> (? str) (!fs-ro !exec)
+  (let ((p (sh/which "ptxas")))
+    (cond ((not (null p)) p)
+          ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+          ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+          (t nil))))
+
+;; Certifies one PTX module on arch: 0 stack, 0 spills, 0 warnings.
+(def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (what str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
+         (txt (cat (at r 1) (at r 2))))
+    (cond
+      ((and (or (equal arch "sm_100") (equal arch "sm_120")) (not (fx= 0 (at r 0))) (s/contains txt "not defined"))
+       (print (cat "[SKIP] ptxas " arch " " what ": target not supported")))
+      (t (check (cat "ptxas " what " " arch ": " txt) (fx= 0 (at r 0)))
+         (check (cat "ptxas warning " what " " arch ": " txt) (not (s/contains txt "arning")))
+         (check (cat "ptxas spill " what " " arch ": " txt)
+                (fx= 1 (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))))
+    t))
+
+;; Verifies PTX predicate-clobber, scalar-fallback and grid-wrap invariants for all 5 vec8 kernel families.
+(def- check-guards-and-fallbacks! () -> bool
+  (let ((ams (v8/pk-ew-ptx-module 'ams 'none 'bf16 65536 384))
+        (bar (v8/pk-ew-ptx-module 'bar 'silu 'bf16 65536 384))
+        (cs1 (v8/pk-sr-s1-module 'colsum 'bf16))
+        (cs2 (v8/pk-sr-s2-module 'colsum))
+        (ds1 (v8/pk-sr-s1-module 'dwdb 'bf16))
+        (ds2 (v8/pk-sr-s2-module 'dwdb))
+        (ln (lw/ln-pk-module 'bf16 1024)))
+    ;; Stage 2 OOB column guard uses %p10 (never %p8, which pk-s2-acc q=7 clobbers).
+    (check "colsum_s2 uses %p10 OOB guard" (and (s/contains cs2 "setp.ge.u32 %p10, %r5, %r100")
+                                                (s/contains cs2 "or.pred %p9, %p9, %p10")
+                                                (not (s/contains cs2 "or.pred %p9, %p9, %p8"))))
+    (check "dwdb_s2 uses %p10 OOB guard" (and (s/contains ds2 "setp.ge.u32 %p10, %r5, %r100")
+                                              (s/contains ds2 "or.pred %p9, %p9, %p10")
+                                              (not (s/contains ds2 "or.pred %p9, %p9, %p8"))))
+    ;; All 5 vec8 kernels trap on odd 1-byte pointers and route 2-byte-aligned DLPack slices via %p29 fallback.
+    (check "ams 2B guard + %p29 scalar fallback + grid wrap guard"
+           (and (s/contains ams "and.b64 %rd79, %rd1, 1;") (s/contains ams "@%p29 bra L_scalar;")
+                (s/contains ams "setp.gt.u64 %p31, %rd67, 536870911;") (s/contains ams "setp.lt.u64 %p31, %rd67, 8;")))
+    (check "bar 2B guard + %p29 scalar fallback + grid wrap guard"
+           (and (s/contains bar "and.b64 %rd79, %rd1, 1;") (s/contains bar "@%p29 bra L_scalar;")
+                (s/contains bar "setp.gt.u64 %p31, %rd67, 536870911;")))
+    (check "colsum_s1 2B guard + %p29 scalar fallback"
+           (and (s/contains cs1 "and.b64 %rd79, %rd1, 1;") (s/contains cs1 "@%p29 bra L_sr_scalar;")))
+    (check "dwdb_s1 2B guard + %p29 scalar fallback"
+           (and (s/contains ds1 "and.b64 %rd79, %rd1, 1;") (s/contains ds1 "@%p29 bra L_sr_scalar;")))
+    (check "ln_fwd 2B guard + %p29 scalar fallback"
+           (and (s/contains ln "and.b64 %rd79, %rd1, 1;") (s/contains ln "@%p29 bra L_ln_scalar;")))
+    t))
+
+;; Certifies the 14 core bf16/f16 PTX modules across sm_80/86/89/90/100/120 and verifies 0 bra.uni.
+(def- gate1-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ms (list (cons "ams_bf16" (v8/pk-ew-ptx-module 'ams 'none 'bf16 65536 384))
+                  (cons "ams_f16" (v8/pk-ew-ptx-module 'ams 'none 'f16 131 37))
+                  (cons "bar_silu_bf16" (v8/pk-ew-ptx-module 'bar 'silu 'bf16 65536 384))
+                  (cons "bar_relu_f16" (v8/pk-ew-ptx-module 'bar 'relu 'f16 16 384))
+                  (cons "colsum_s1_bf16" (v8/pk-sr-s1-module 'colsum 'bf16))
+                  (cons "colsum_s1_f16" (v8/pk-sr-s1-module 'colsum 'f16))
+                  (cons "colsum_s2" (v8/pk-sr-s2-module 'colsum))
+                  (cons "dwdb_s1_bf16" (v8/pk-sr-s1-module 'dwdb 'bf16))
+                  (cons "dwdb_s1_f16" (v8/pk-sr-s1-module 'dwdb 'f16))
+                  (cons "dwdb_s2" (v8/pk-sr-s2-module 'dwdb))
+                  (cons "ln_bf16_384" (lw/ln-pk-module 'bf16 384))
+                  (cons "ln_f16_768" (lw/ln-pk-module 'f16 768))
+                  (cons "ln_bf16_1024" (lw/ln-pk-module 'bf16 1024))
+                  (cons "ln_f16_1024" (lw/ln-pk-module 'f16 1024))))
+        (ptxas (find-ptxas)))
+    (check-no-bra-uni! ms)
+    (check-guards-and-fallbacks!)
+    (if (null ptxas)
+      (print "[SKIP] Gate 1c: ptxas not found")
+      (progn (cert-ptx-loop! ptxas dir ms)
+             (print "[PASS] Gate 1c: ptxas -v 0-stack / 0-spill / 0-warnings on sm_80/86/89/90/100/120, 0 bra.uni")))
+    t))
+
+;; Checks every (label . ptx) pair has zero bra.uni.
+(def- check-no-bra-uni! ((ms (list any))) -> bool
+  (if (null ms) t
+    (progn (check (cat "no bra.uni in " (car (car ms))) (not (s/contains (cdr (car ms)) "bra.uni")))
+           (check-no-bra-uni! (cdr ms)))))
+
+;; Runs ptxas across sm_80/86/89/90/100/120 for each module.
+(def- cert-ptx-loop! ((ptxas str) (dir str) (ms (list any))) -> bool (!io !fs !exec !try)
+  (if (null ms) t
+    (let ((p (sh/path-join dir (cat (car (car ms)) ".ptx"))))
+      (check "write ptx" (sh/write-atomic p (cdr (car ms)) 384))
+      (ptxas-arch! ptxas p dir "sm_80" (car (car ms)))
+      (ptxas-arch! ptxas p dir "sm_86" (car (car ms)))
+      (ptxas-arch! ptxas p dir "sm_89" (car (car ms)))
+      (ptxas-arch! ptxas p dir "sm_90" (car (car ms)))
+      (ptxas-arch! ptxas p dir "sm_100" (car (car ms)))
+      (ptxas-arch! ptxas p dir "sm_120" (car (car ms)))
+      (cert-ptx-loop! ptxas dir (cdr ms)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Live CUDA end-to-end ml-plan-compile! parity & timings
+;; ---------------------------------------------------------------------------
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
+
+;; Deterministic test vector with exact dyadic values (representable in bf16/f16/f32).
+(def- hdata ((seed i64) (n i64) (span i64)) -> f32-vec
+  (hdata-fill! (f32-vec-make n 0.0) 0 n seed span))
+
+;; Tail loop filling hdata.
+(def- hdata-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (span i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i (f64* 0.015625 (f64 (fx- (fxmod (fxshr x 7) (fx+ 1 (fx* 2 span))) span))))))
+      (hdata-fill! v1 (fx+ i 1) n (lcg x) span))))
+
+;; Uploads f32-vec to device as dt and wraps in a realized Tensor of shape shp.
+(def- up-ten! ((sess rt/RtSession) (dt sym) (shp (list i64)) (v f32-vec)) -> ten/Tensor (!io !fs !net !try)
+  (let ((h (ok (cat "upload " (str dt))
+               (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
+                     ((eq dt 'f16) (rt/rt-upload-f16 sess v))
+                     (t (rt/rt-upload-f32 sess v))))))
+    (ten/tensor-from-rt-handle h dt shp)))
+
+;; Downloads a realized Tensor widened to f32-vec.
+(def- down-ten! ((sess rt/RtSession) (tn ten/Tensor)) -> f32-vec (!io !fs-ro !net !try)
+  (let ((dt (ten/tensor-dtype tn)) (h (ten/tensor-rt-handle tn)))
+    (ok (cat "download " (str dt))
+        (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+              ((eq dt 'f16) (rt/rt-download-f16 sess h))
+              (t (rt/rt-download-f32 sess h))))))
+
+;; Frees a list of realized Tensors.
+(def- free-tens! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts) t
+    (let ((_f (rt/rt-free sess (ten/tensor-rt-handle (car ts)))))
+      (free-tens! sess (cdr ts)))))
+
+;; Active daemon handles.
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles"))))
+    (if (null v) -1 v)))
+
+;; Resolves the alien-ml-rt daemon binary path via ALIEN_ML_RT_BIN or rt/rt-build-daemon.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (and (not (equal env "")) (sh/exec-p env))
+      env
+      (let ((r (rt/rt-build-daemon "." nil))) (if (eq (car r) 'ok) (cdr r) "")))))
+
+;; FP64 SiLU reference.
+(def- silu-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (let ((e (mp/exp x))) (f64/ (f64* x e) (f64+ 1.0 e)))
+    (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x))))))
+
+;; FP64 activation reference.
+(def- act-f64 ((act sym) (x f64)) -> f64
+  (cond ((eq act 'silu) (silu-f64 x)) ((eq act 'relu) (if (f64> x 0.0) x 0.0)) (t x)))
+
+;; Output error tolerance for dt (strict single-rounding for fused 128-bit, 3-op rounding for unfused fallback).
+(def- dt-tol ((dt sym) (fused bool)) -> f64
+  (cond ((eq dt 'bf16) (if fused 0.01 0.03)) ((eq dt 'f16) (if fused 0.002 0.006)) (t 1.0e-4)))
+
+;; Checks max scaled error against FP64 ams reference over [0, lim).
+(def- check-ams-err ((dt sym) (a f32-vec) (b f32-vec) (c f32-vec) (o f32-vec) (i i64) (lim i64) (m f64)) -> f64
+  (if (fx>= i lim) m
+    (let* ((ref (f64* (silu-f64 (f64+ (at a i) (at b i))) (at c i)))
+           (den (fmax (fabs ref) 1.0))
+           (err (f64/ (fabs (f64- (at o i) ref)) den)))
+      (check-ams-err dt a b c o (fx+ i 1) lim (fmax m err)))))
+
+;; Checks max scaled error against FP64 bar reference over [0, lim).
+(def- check-bar-err ((dt sym) (act sym) (x f32-vec) (bi f32-vec) (res f32-vec) (o f32-vec) (cols i64)
+                     (i i64) (lim i64) (m f64)) -> f64
+  (if (fx>= i lim) m
+    (let* ((ref (f64+ (act-f64 act (f64+ (at x i) (at bi (fxmod i cols)))) (at res i)))
+           (den (fmax (fabs ref) (fmax (fabs (at res i)) 1.0)))
+           (err (f64/ (fabs (f64- (at o i) ref)) den)))
+      (check-bar-err dt act x bi res o cols (fx+ i 1) lim (fmax m err)))))
+
+;; Sum of x[i..e).
+(def- vsum ((x f32-vec) (i i64) (e i64) (acc f64)) -> f64
+  (if (fx>= i e) acc (vsum x (fx+ i 1) e (f64+ acc (at x i)))))
+
+;; Sum of (x[i..e) - mu)^2.
+(def- vsq ((x f32-vec) (i i64) (e i64) (mu f64) (acc f64)) -> f64
+  (if (fx>= i e) acc (let ((d (f64- (at x i) mu))) (vsq x (fx+ i 1) e mu (f64+ acc (f64* d d))))))
+
+;; Checks max relative error of LayerNorm forward on first nr rows.
+(def- check-ln-err ((x f32-vec) (w f32-vec) (b f32-vec) (y f32-vec) (cols i64) (r i64) (nr i64) (m f64)) -> f64
+  (if (fx>= r nr) m
+    (let* ((base (fx* r cols))
+           (mu (f64/ (vsum x base (fx+ base cols) 0.0) (f64 cols)))
+           (var (f64/ (vsq x base (fx+ base cols) mu 0.0) (f64 cols)))
+           (rstd (f64/ 1.0 (f64sqrt (f64+ var 1.0e-5))))
+           (rm (check-ln-row x w b y base cols mu rstd 0 m)))
+      (check-ln-err x w b y cols (fx+ r 1) nr rm))))
+
+;; Per-column check for one LayerNorm row.
+(def- check-ln-row ((x f32-vec) (w f32-vec) (b f32-vec) (y f32-vec) (base i64) (cols i64) (mu f64) (rstd f64)
+                    (c i64) (m f64)) -> f64
+  (if (fx>= c cols) m
+    (let* ((ref (f64+ (f64* (f64* (f64- (at x (fx+ base c)) mu) rstd) (at w c)) (at b c)))
+           (den (fmax (fabs ref) 1.0))
+           (err (f64/ (fabs (f64- (at y (fx+ base c)) ref)) den)))
+      (check-ln-row x w b y base cols mu rstd (fx+ c 1) (fmax m err)))))
+
+;; Checks column sum for column c against FP64 sum over rows.
+(def- check-colsum-col ((x f32-vec) (o f32-vec) (rows i64) (cols i64) (c i64) (r i64) (s f64) (a f64)) -> f64
+  (if (fx>= r rows)
+    (f64/ (fabs (f64- (at o c) s)) (fmax a 1.0))
+    (let ((v (at x (fx+ (fx* r cols) c))))
+      (check-colsum-col x o rows cols c (fx+ r 1) (f64+ s v) (f64+ a (fabs v))))))
+
+;; Max normalized error across sampled columns of colsum.
+(def- check-colsum-err ((x f32-vec) (o f32-vec) (rows i64) (cols i64) (c i64) (step i64) (m f64)) -> f64
+  (if (fx>= c cols) m
+    (check-colsum-err x o rows cols (fx+ c step) step (fmax m (check-colsum-col x o rows cols c 0 0.0 0.0)))))
+
+;; Checks dw and db for column c against FP64 reference over rows.
+(def- check-dwdb-col ((dy f32-vec) (x f32-vec) (mu f32-vec) (rs f32-vec) (dw f32-vec) (db f32-vec)
+                      (rows i64) (cols i64) (c i64) (r i64) (sw f64) (aw f64) (sb f64) (ab f64)) -> f64
+  (if (fx>= r rows)
+    (fmax (f64/ (fabs (f64- (at dw c) sw)) (fmax aw 1.0))
+          (f64/ (fabs (f64- (at db c) sb)) (fmax ab 1.0)))
+    (let* ((idx (fx+ (fx* r cols) c))
+           (g (at dy idx))
+           (term (f64* g (f64* (f64- (at x idx) (at mu r)) (at rs r)))))
+      (check-dwdb-col dy x mu rs dw db rows cols c (fx+ r 1)
+                      (f64+ sw term) (f64+ aw (fabs term)) (f64+ sb g) (f64+ ab (fabs g))))))
+
+;; Max normalized error across sampled columns of dwdb.
+(def- check-dwdb-err ((dy f32-vec) (x f32-vec) (mu f32-vec) (rs f32-vec) (dw f32-vec) (db f32-vec)
+                      (rows i64) (cols i64) (c i64) (step i64) (m f64)) -> f64
+  (if (fx>= c cols) m
+    (check-dwdb-err dy x mu rs dw db rows cols (fx+ c step) step
+                    (fmax m (check-dwdb-col dy x mu rs dw db rows cols c 0 0.0 0.0 0.0 0.0)))))
+
+;; Runs all 5 ops through ml-plan-compile! + ml-plan-run! on (dt, rows, cols) and checks FP64 parity
+;; (and 0 CAST ops when aligned 16-bit).
+(def- test-shape! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64) (expect-zero-cast bool)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols))
+         (va (hdata 11 n 128)) (vb (hdata 23 n 128)) (vc (hdata 37 n 64))
+         (vw (hdata 41 cols 64)) (vbi (hdata 53 cols 64))
+         (vmu (hdata 61 rows 32)) (vrs (hdata 73 rows 32))
+         (ta (up-ten! sess dt (list rows cols) va)) (tb (up-ten! sess dt (list rows cols) vb))
+         (tc (up-ten! sess dt (list rows cols) vc)) (tw (up-ten! sess dt (list cols) vw))
+         (tbi (up-ten! sess dt (list cols) vbi))
+         (tmu (up-ten! sess 'f32 (list rows 1) vmu)) (trs (up-ten! sess 'f32 (list rows 1) vrs))
+         (sa (ten/tensor-symbolic "a" dt (list rows cols))) (sb (ten/tensor-symbolic "b" dt (list rows cols)))
+         (sc (ten/tensor-symbolic "c" dt (list rows cols))) (sw (ten/tensor-symbolic "w" dt (list cols)))
+         (sbi (ten/tensor-symbolic "bi" dt (list cols)))
+         (smu (ten/tensor-symbolic "mu" 'f32 (list rows 1))) (srs (ten/tensor-symbolic "rs" 'f32 (list rows 1)))
+         (p-ams (ok "compile ams" (xr/ml-plan-compile! sess (list sa sb sc) (list (mk-ams sa sb sc)))))
+         (p-bar (ok "compile bar" (xr/ml-plan-compile! sess (list sa sbi sc) (list (mk-bar sa sbi sc 'silu)))))
+         (p-cs (ok "compile colsum" (xr/ml-plan-compile! sess (list sa) (list (mk-colsum sa)))))
+         (p-dw (ok "compile dwdb" (xr/ml-plan-compile! sess (list sa sb smu srs) (mk-ln-dwdb sa sb smu srs))))
+         (p-ln (ok "compile ln_fwd" (xr/ml-plan-compile! sess (list sa sw sbi) (list (mk-ln-fwd sa sw sbi)))))
+         (_z (if expect-zero-cast
+               (progn
+                 (check "ams 0 casts" (fx= 0 (xr/rtplan-n-casts p-ams)))
+                 (check "bar 0 casts" (fx= 0 (xr/rtplan-n-casts p-bar)))
+                 (check "colsum 0 casts" (fx= 0 (xr/rtplan-n-casts p-cs)))
+                 (check "dwdb 0 casts" (fx= 0 (xr/rtplan-n-casts p-dw)))
+                 (check "ln_fwd 0 casts" (fx= 0 (xr/rtplan-n-casts p-ln))))
+               t))
+         (o-ams (car (ok "run ams" (xr/ml-plan-run! sess p-ams (list ta tb tc) nil))))
+         (o-bar (car (ok "run bar" (xr/ml-plan-run! sess p-bar (list ta tbi tc) nil))))
+         (o-cs (car (ok "run colsum" (xr/ml-plan-run! sess p-cs (list ta) nil))))
+         (o-dw-list (ok "run dwdb" (xr/ml-plan-run! sess p-dw (list ta tb tmu trs) nil)))
+         (o-ln (car (ok "run ln_fwd" (xr/ml-plan-run! sess p-ln (list ta tw tbi) nil))))
+         (d-ams (down-ten! sess o-ams)) (d-bar (down-ten! sess o-bar))
+         (d-cs (down-ten! sess o-cs)) (d-dw (down-ten! sess (car o-dw-list))) (d-db (down-ten! sess (cadr o-dw-list)))
+         (d-ln (down-ten! sess o-ln))
+         (tol (dt-tol dt expect-zero-cast))
+         (lim (if (fx< n 4096) n 4096))
+         (nr (if (fx< rows 16) rows 16))
+         (cstep (if (fx> cols 32) (fx/ cols 16) 1))
+         (e-ams (check-ams-err dt va vb vc d-ams 0 lim 0.0))
+         (e-bar (check-bar-err dt 'silu va vbi vc d-bar cols 0 lim 0.0))
+         (e-cs (check-colsum-err va d-cs rows cols 0 cstep 0.0))
+         (e-dw (check-dwdb-err va vb vmu vrs d-dw d-db rows cols 0 cstep 0.0))
+         (e-ln (check-ln-err va vw vbi d-ln cols 0 nr 0.0)))
+    (xr/ml-plan-free! sess p-ams) (xr/ml-plan-free! sess p-bar) (xr/ml-plan-free! sess p-cs)
+    (xr/ml-plan-free! sess p-dw) (xr/ml-plan-free! sess p-ln)
+    (free-tens! sess (list ta tb tc tw tbi tmu trs o-ams o-bar o-cs (car o-dw-list) (cadr o-dw-list) o-ln))
+    (check (cat "ams parity " (str dt) " [" (str rows) "," (str cols) "] err=" (str e-ams)) (f64< e-ams tol))
+    (check (cat "bar parity " (str dt) " [" (str rows) "," (str cols) "] err=" (str e-bar)) (f64< e-bar tol))
+    (check (cat "colsum parity " (str dt) " [" (str rows) "," (str cols) "] err=" (str e-cs)) (f64< e-cs 1.0e-4))
+    (check (cat "dwdb parity " (str dt) " [" (str rows) "," (str cols) "] err=" (str e-dw)) (f64< e-dw 1.0e-4))
+    (check (cat "ln_fwd parity " (str dt) " [" (str rows) "," (str cols) "] err=" (str e-ln)) (f64< e-ln tol))
+    t))
+
+;; Builds a list of k symbolic tensors with distinct names (so content-hashing keeps k launches).
+(def- mk-sym-list ((pfx str) (dt sym) (shp (list i64)) (i i64) (k i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (fx>= i k) (reverse acc)
+    (mk-sym-list pfx dt shp (fx+ i 1) k (cons (ten/tensor-symbolic (cat pfx (str i)) dt shp) acc))))
+
+;; Repeats tensor tn k times in a list.
+(def- rep-ten ((tn ten/Tensor) (k i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (fx<= k 0) acc (rep-ten tn (fx- k 1) (cons tn acc))))
+
+;; Chains k ams ops so only 1 output leaves the CUDA Graph (zero per-iter cudaMalloc of intermediates).
+(def- chain-ams ((x ten/Tensor) (sb ten/Tensor) (sc ten/Tensor) (k i64)) -> ten/Tensor
+  (if (fx<= k 0) x (chain-ams (mk-ams x sb sc) sb sc (fx- k 1))))
+
+;; Chains k bar ops with 1 output.
+(def- chain-bar ((x ten/Tensor) (sbi ten/Tensor) (sc ten/Tensor) (k i64)) -> ten/Tensor
+  (if (fx<= k 0) x (chain-bar (mk-bar x sbi sc 'silu) sbi sc (fx- k 1))))
+
+;; Chains k ln_fwd ops with 1 output.
+(def- chain-ln ((x ten/Tensor) (sw ten/Tensor) (sbi ten/Tensor) (k i64)) -> ten/Tensor
+  (if (fx<= k 0) x (chain-ln (mk-ln-fwd x sw sbi) sw sbi (fx- k 1))))
+
+;; Sums k colsum outputs into 1 tiny [cols] output (distinct symbolic inputs prevent CSE).
+(def- sum-cs ((as (list ten/Tensor)) (acc any)) -> ten/Tensor
+  (if (null as) acc
+    (let ((y (mk-colsum (car as))))
+      (sum-cs (cdr as) (if (null acc) y (ops/t-add acc y))))))
+
+;; Sums k dwdb pairs into 2 tiny [cols] outputs (dw-sum, db-sum).
+(def- sum-dw ((as (list ten/Tensor)) (sb ten/Tensor) (smu ten/Tensor) (srs ten/Tensor) (adw any) (adb any))
+  -> (list ten/Tensor)
+  (if (null as) (list adw adb)
+    (let* ((pair (mk-ln-dwdb (car as) sb smu srs))
+           (ndw (if (null adw) (car pair) (ops/t-add adw (car pair))))
+           (ndb (if (null adb) (cadr pair) (ops/t-add adb (cadr pair)))))
+      (sum-dw (cdr as) sb smu srs ndw ndb))))
+
+;; Benchmarks one K-op compiled RtPlan via daemon PLAN_RUN (with ALIEN_ML_PLAN_CGRAPH=1), returning fastest us / K.
+(def- plan-bench-us! ((sess rt/RtSession) (plan xr/RtPlan) (ins (list ten/Tensor)) (k i64)
+                      (warmup i64) (rounds i64) (best f64)) -> f64 (!io !net !try)
+  (cond
+    ((fx> warmup 0)
+     (let ((outs (ok "bench warmup" (xr/ml-plan-run! sess plan ins nil))))
+       (free-tens! sess outs)
+       (plan-bench-us! sess plan ins k (fx- warmup 1) rounds best)))
+    ((fx<= rounds 0) best)
+    (t (let* ((t0 (sys-time-ns))
+              (outs (ok "bench run" (xr/ml-plan-run! sess plan ins nil)))
+              (_s (ok "sync" (rt/rt-sync sess)))
+              (t1 (sys-time-ns))
+              (_f (free-tens! sess outs))
+              (us (f64/ (f64 (fx- t1 t0)) (f64* 1000.0 (f64 k)))))
+         (plan-bench-us! sess plan ins k 0 (fx- rounds 1) (if (f64< us best) us best))))))
+
+;; Measures live [65536, 384] bf16 CUDA-Graph per-op device times through ml-plan-compile! for all 5 ops.
+(def- bench-65536! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rows 65536) (cols 384) (n (fx* rows cols)) (k 8)
+         (ta (ten/tensor-from-rt-handle (ok "fill" (rt/rt-fill sess "bf16" n 0.25)) 'bf16 (list rows cols)))
+         (tb (ten/tensor-from-rt-handle (ok "fill" (rt/rt-fill sess "bf16" n -0.125)) 'bf16 (list rows cols)))
+         (tc (ten/tensor-from-rt-handle (ok "fill" (rt/rt-fill sess "bf16" n 0.5)) 'bf16 (list rows cols)))
+         (tw (ten/tensor-from-rt-handle (ok "fill" (rt/rt-fill sess "bf16" cols 1.0)) 'bf16 (list cols)))
+         (tbi (ten/tensor-from-rt-handle (ok "fill" (rt/rt-fill sess "bf16" cols 0.1)) 'bf16 (list cols)))
+         (tmu (ten/tensor-from-rt-handle (ok "fill" (rt/rt-fill sess "f32" rows 0.0)) 'f32 (list rows 1)))
+         (trs (ten/tensor-from-rt-handle (ok "fill" (rt/rt-fill sess "f32" rows 1.0)) 'f32 (list rows 1)))
+         (sa (ten/tensor-symbolic "a" 'bf16 (list rows cols)))
+         (sas (mk-sym-list "a" 'bf16 (list rows cols) 0 k nil))
+         (sb (ten/tensor-symbolic "b" 'bf16 (list rows cols)))
+         (sc (ten/tensor-symbolic "c" 'bf16 (list rows cols)))
+         (sw (ten/tensor-symbolic "w" 'bf16 (list cols)))
+         (sbi (ten/tensor-symbolic "bi" 'bf16 (list cols)))
+         (smu (ten/tensor-symbolic "mu" 'f32 (list rows 1)))
+         (srs (ten/tensor-symbolic "rs" 'f32 (list rows 1)))
+         (tas (rep-ten ta k nil))
+         (p-cs (ok "compile cs" (xr/ml-plan-compile! sess sas (list (sum-cs sas nil)))))
+         (p-dw (ok "compile dw" (xr/ml-plan-compile! sess (append sas (list sb smu srs)) (sum-dw sas sb smu srs nil nil))))
+         (p-ln (ok "compile ln" (xr/ml-plan-compile! sess (list sa sw sbi) (list (chain-ln sa sw sbi k)))))
+         (p-bar (ok "compile bar" (xr/ml-plan-compile! sess (list sa sbi sc) (list (chain-bar sa sbi sc k)))))
+         (p-ams (ok "compile ams" (xr/ml-plan-compile! sess (list sa sb sc) (list (chain-ams sa sb sc k)))))
+         (_zc (check "bench dwdb 0 casts" (fx= 0 (xr/rtplan-n-casts p-dw))))
+         (u-cs (plan-bench-us! sess p-cs tas k 3 10 1.0e9))
+         (u-dw (plan-bench-us! sess p-dw (append tas (list tb tmu trs)) k 3 10 1.0e9))
+         (u-ln (plan-bench-us! sess p-ln (list ta tw tbi) k 3 10 1.0e9))
+         (u-bar (plan-bench-us! sess p-bar (list ta tbi tc) k 3 10 1.0e9))
+         (u-ams (plan-bench-us! sess p-ams (list ta tb tc) k 3 10 1.0e9)))
+    (xr/ml-plan-free! sess p-ams) (xr/ml-plan-free! sess p-bar) (xr/ml-plan-free! sess p-cs)
+    (xr/ml-plan-free! sess p-dw) (xr/ml-plan-free! sess p-ln)
+    (free-tens! sess (list ta tb tc tw tbi tmu trs))
+    (print (cat "  CR15_PLAN colsum  [65536,384] bf16: " (f2 u-cs) " us (" (f2 (f64/ 50331.648 u-cs)) " GB/s)"))
+    (print (cat "  CR15_PLAN ln_dwdb [65536,384] bf16: " (f2 u-dw) " us (" (f2 (f64/ 100663.296 u-dw)) " GB/s)"))
+    (print (cat "  CR15_PLAN ln_fwd  [65536,384] bf16: " (f2 u-ln) " us (" (f2 (f64/ 100663.296 u-ln)) " GB/s)"))
+    (print (cat "  CR15_PLAN bar     [65536,384] bf16: " (f2 u-bar) " us (" (f2 (f64/ 150994.944 u-bar)) " GB/s)"))
+    (print (cat "  CR15_PLAN ams     [65536,384] bf16: " (f2 u-ams) " us (" (f2 (f64/ 201326.592 u-ams)) " GB/s)"))
+    t))
+
+;; Deterministic exact small dyadic vector (multiples of 0.5 in [-1.5, 1.5]) so f32 sums match f64 bit-for-bit.
+(def- hdata-exact ((seed i64) (n i64)) -> f32-vec
+  (hdata-exact-fill! (f32-vec-make n 0.0) 0 n seed))
+
+;; Tail loop filling hdata-exact.
+(def- hdata-exact-fill! ((v !f32-vec) (i i64) (n i64) (x i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i (f64* 0.5 (f64 (fx- (fxmod (fxshr x 7) 7) 3))))))
+      (hdata-exact-fill! v1 (fx+ i 1) n (lcg x)))))
+
+;; Max absolute error of [16, 16, 8] dw / db with right-aligned [16, 1] mu / rstd broadcast along dims 0 and 2.
+(def- check-dwdb-3d-cell ((dy f32-vec) (x f32-vec) (mu f32-vec) (rs f32-vec) (dw f32-vec) (db f32-vec)
+                          (j i64) (k i64) (i i64) (sw f64) (sb f64)) -> f64
+  (if (fx>= i 16)
+    (let ((out-idx (fx+ (fx* j 8) k)))
+      (fmax (fabs (f64- (at dw out-idx) sw)) (fabs (f64- (at db out-idx) sb))))
+    (let* ((idx (fx+ (fx* (fx+ (fx* i 16) j) 8) k))
+           (g (at dy idx))
+           (term (f64* g (f64* (f64- (at x idx) (at mu j)) (at rs j)))))
+      (check-dwdb-3d-cell dy x mu rs dw db j k (fx+ i 1) (f64+ sw term) (f64+ sb g)))))
+
+;; Loops over all [16, 8] output cells of the 3D dwdb rank-mismatch regression test.
+(def- check-dwdb-3d-err ((dy f32-vec) (x f32-vec) (mu f32-vec) (rs f32-vec) (dw f32-vec) (db f32-vec)
+                         (c i64) (m f64)) -> f64
+  (if (fx>= c 128) m
+    (check-dwdb-3d-err dy x mu rs dw db (fx+ c 1)
+                       (fmax m (check-dwdb-3d-cell dy x mu rs dw db (fx/ c 8) (fxmod c 8) 0 0.0 0.0)))))
+
+;; Live GPU regression (HIGH-1): x=[16, 16, 8] BF16 with mu/rstd=[16, 1] F32 must refuse dwdb rewrite and match FP64
+;; with 0.0 exact error.
+(def- test-dwdb-rank-mismatch! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((vdy (hdata-exact 101 2048)) (vx (hdata-exact 211 2048))
+         (vmu (hdata-exact 307 16)) (vrs (hdata-exact 401 16))
+         (tdy (up-ten! sess 'bf16 '(16 16 8) vdy)) (tx (up-ten! sess 'bf16 '(16 16 8) vx))
+         (tmu (up-ten! sess 'f32 '(16 1) vmu)) (trs (up-ten! sess 'f32 '(16 1) vrs))
+         (sdy (ten/tensor-symbolic "dy3" 'bf16 '(16 16 8))) (sx (ten/tensor-symbolic "x3" 'bf16 '(16 16 8)))
+         (smu (ten/tensor-symbolic "mu3" 'f32 '(16 1))) (srs (ten/tensor-symbolic "rs3" 'f32 '(16 1)))
+         (outs (mk-ln-dwdb sdy sx smu srs))
+         (fz (fz/fz-use-counts outs))
+         (_refused (check "3d rank-mismatch dwdb refused"
+                          (and (null (prw/dwdb-match-one (car outs) fz (map)))
+                               (null (prw/dwdb-groups outs fz (map))))))
+         (plan (ok "compile 3d dwdb" (xr/ml-plan-compile! sess (list sdy sx smu srs) outs)))
+         (res (ok "run 3d dwdb" (xr/ml-plan-run! sess plan (list tdy tx tmu trs) nil)))
+         (ddw (down-ten! sess (car res))) (ddb (down-ten! sess (cadr res)))
+         (err (check-dwdb-3d-err vdy vx vmu vrs ddw ddb 0 0.0)))
+    (xr/ml-plan-free! sess plan)
+    (free-tens! sess (list tdy tx tmu trs (car res) (cadr res)))
+    (check (cat "3d rank-mismatch dwdb exact 0.0 err, got " (str err)) (f64= err 0.0))
+    t))
+
+;; Direct multi-trip grid-stride bar check (grid=1, block=256 on [256, 40] bf16 -> 3 loop trips, non-zero %r34=1).
+(def- test-bar-multitrip! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rows 256) (cols 40) (n (fx* rows cols))
+         (vx (hdata 17 n 64)) (vbi (hdata 29 cols 64)) (vres (hdata 43 n 64))
+         (tx (up-ten! sess 'bf16 (list rows cols) vx))
+         (tbi (up-ten! sess 'bf16 (list cols) vbi))
+         (tres (up-ten! sess 'bf16 (list rows cols) vres))
+         (hout (ok "alloc bar out" (rt/rt-fill sess "bf16" n 0.0)))
+         (tout (ten/tensor-from-rt-handle hout 'bf16 (list rows cols)))
+         (src (v8/pk-ew-ptx-module 'bar 'silu 'bf16 rows cols))
+         (name (v8/pk-ew-name 'bar 'silu 'bf16))
+         (ra (ok "blob" (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len src))))))
+         (sp (s/index-of ra " ")) (bid (sub ra 0 sp)) (path (sub ra (fx+ sp 1) (len ra)))
+         (_w (write-file path src))
+         (kid (ok "kload bar" (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " 256 1 1 0 0 " bid) "bar-mt")))
+         (cmd (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 256 1 1 0 6 r:bf16:" (str (ten/tensor-rt-handle tx))
+                   " r:bf16:" (str (ten/tensor-rt-handle tres)) " r:bf16:" (str (ten/tensor-rt-handle tbi))
+                   " w:bf16:" (str hout) " s:u32:" (str rows) " s:u32:" (str cols)))
+         (_l (ok "launch bar mt" (rt/rt-rpc sess cmd)))
+         (_s (ok "sync bar mt" (rt/rt-sync sess)))
+         (dout (down-ten! sess tout))
+         (err (check-bar-err 'bf16 'silu vx vbi vres dout cols 0 n 0.0)))
+    (free-tens! sess (list tx tbi tres tout))
+    (check (cat "bar multi-trip parity err=" (str err)) (f64< err (dt-tol 'bf16 t)))
+    t))
+
+;; Writes a tiny daemon launcher wrapper with ALIEN_ML_PLAN_CGRAPH=1 and zero-copy CG pointer patching.
+(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cr15")))
+    (check "write cg launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexport ALIEN_ML_PLAN_CG_PATCH=1\nexec '"
+                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Runs live CUDA Gate 2 (or [SKIP] on CPU-only hosts unless ALIEN_ML_REQUIRE_CUDA=1).
+(def- gate2-cuda! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((req (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1"))
+         (launch (if (equal bin "") "" (cg-launcher! dir bin)))
+         (rs (if (equal launch "") (cons 'err "no CUDA daemon") (rt/rt-start launch "cuda"))))
+    (cond
+      ((and (eq (car rs) 'err) (not req))
+       (print (cat "[SKIP] Gate 2: live CUDA (" (str (cdr rs)) ")"))
+       t)
+      ((eq (car rs) 'err)
+       (error (cat "m13_cr15_seq_vec8_wire_test: ALIEN_ML_REQUIRE_CUDA=1 but " (str (cdr rs)))))
+      (t
+       (let* ((sess (cdr rs))
+              (h0 (live-handles sess)))
+         (test-shape! sess 'bf16 17 384 t)
+         (test-shape! sess 'f16 17 384 t)
+         (test-shape! sess 'bf16 131 37 nil)
+         (test-shape! sess 'f16 131 37 nil)
+         (test-shape! sess 'f32 17 384 nil)
+         (test-shape! sess 'bf16 1 1 nil)
+         (test-shape! sess 'bf16 17 40 t)
+         (test-shape! sess 'bf16 4096 128 t)
+         (test-shape! sess 'bf16 4096 768 t)
+         (test-shape! sess 'bf16 65536 384 t)
+         (test-shape! sess 'f16 65536 384 t)
+         (test-dwdb-rank-mismatch! sess)
+         (test-bar-multitrip! sess)
+         (bench-65536! sess)
+         (let ((h1 (live-handles sess)))
+           (rt/rt-stop sess)
+           (check (cat "handle leak: before=" (str h0) " after=" (str h1)) (fx= h0 h1)))
+         (print "[PASS] Gate 2: ml-plan-compile! auto-lowers all 5 vec8 sequence ops with FP64 parity & 0 leaks")
+         t)))))
+
+;; Runs small, odd, Stage-1 L_fast ([8192, 768]) and multi-trip bar ([256, 40]) plans under one compute-sanitizer tool.
+(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join dir (cat tool ".log")))
+         (path (sh/path-join dir (cat "cuda-" tool)))
+         (_w (check (cat "write " tool " launcher")
+                    (sh/write-atomic path (cat "#!/bin/sh\nexec '" cs "' --tool " tool " --log-file '" log "' '"
+                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
+         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
+         (_t1 (test-shape! sess 'bf16 17 384 t))
+         (_t2 (test-shape! sess 'f16 17 384 t))
+         (_t3 (test-shape! sess 'bf16 131 37 nil))
+         (_t4 (test-shape! sess 'bf16 8192 768 t))
+         (_t5 (test-shape! sess 'bf16 256 40 t))
+         (_t6 (test-bar-multitrip! sess))
+         (_s (rt/rt-stop sess))
+         (txt (read-file log)))
+    (check (cat "compute-sanitizer " tool ": " txt)
+           (if (equal tool "racecheck")
+             (s/contains txt "RACECHECK SUMMARY: 0 hazards")
+             (s/contains txt "ERROR SUMMARY: 0 errors")))
+    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean over all 5 auto-lowered plans"))
+    t))
+
+;; Optional Gate 3: compute-sanitizer memcheck + racecheck when ALIEN_CR15_SANITIZE=1.
+(def- gate3-sanitize! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((on (equal (sh/getenv-or "ALIEN_CR15_SANITIZE" "0") "1"))
+         (p0 (sh/which "compute-sanitizer"))
+         (cs (cond ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                   ((not (null p0)) p0)
+                   (t ""))))
+    (cond
+      ((not on) (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR15_SANITIZE=1)") t)
+      ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found") t)
+      ((equal bin "") (print "[SKIP] Gate 3: CUDA daemon not available") t)
+      (t (sanitize-tool! dir bin cs "memcheck")
+         (sanitize-tool! dir bin cs "racecheck")
+         t))))
+
+;; Entry point.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr15-w4"))
+         (_d (check "mktemp-dir" (not (null dir))))
+         (vis (sh/getenv-or "CUDA_VISIBLE_DEVICES" "unset"))
+         (bin (if (equal vis "") "" (resolve-daemon!))))
+    (gate1-caps! dir)
+    (gate1-matchers!)
+    (gate1-ptxas! dir)
+    (gate2-cuda! dir bin)
+    (gate3-sanitize! dir bin)
+    (sh/rm-rf dir)
+    (print "M13_CR15_SEQ_VEC8_WIRE_PASS")
+    0))

@@ -22,9 +22,10 @@
      `bm-pairs-k1` / `bm-acc-term` coefficient formulas, written over the extracted `fqmul`, `barrett-reduce` and
      `montgomery-reduce`, satisfy their algebraic specifications modulo `q`.
 
-  Scope: the vector loops (`ntt-at`, `invntt-at`, `basemul-acc-at`, byte codecs, samplers) index with `put` and
-  cannot be extracted, and `zeta` (a 128-way case table) exceeds the Lean elaborator recursion limit; their
-  shapes are modelled by hand in `MlKemProofs`. No claim is made about compiled machine code or timing.
+  5. Layered round trip. A coefficient model follows the portable `i64-vec-ntt` schedule for modes 2 and 3,
+     using the production twiddle table represented in `MlKemProofs` and composing the extracted primitives.
+     The proof covers the bounded integer arithmetic for all 256 lanes. The builtin implementation, including
+     vector mutation, offset and count handling, SIMD paths, and machine-code timing, is outside its scope.
 -/
 
 import MlKemNttExtracted
@@ -32,6 +33,7 @@ import MlKemProofs
 
 namespace MlKemNttExtractedProof
 
+open AlienPrelude
 open MlKemNttExtracted
 open MlKemProofs (Q fxWrap fxAdd fxSub fxMul fxShr fxShl fxAnd fxXor toU fromU fxMontRed montRed fxFqmul
   fxBarrettRed barrettRed fxCompressD fxDecompressD compressD decompressD distQ roundQDivPow
@@ -402,6 +404,269 @@ theorem aval_barrett_spec (a : Int) (hlo : -32768 < a) (hhi : a < 32768) :
   rw [extracted_barrett_exact a hlo hhi] at h
   exact ⟨rfl, h⟩
 
+/-! ## Layered NTT using the extracted arithmetic -/
+
+private abbrev Poly := Nat → Int
+private def Bounded (b : Int) (f : Poly) : Prop := ∀ i < 256, -b < f i ∧ f i < b
+private def Agrees (f g : Poly) : Prop := ∀ i < 256, f i = g i
+
+private abbrev fqmul := crypto_mlkem_ntt_fqmul_typed
+private abbrev barrett := crypto_mlkem_ntt_barrett_reduce_typed
+
+private def forwardLayer (len : Nat) (f : Poly) (i : Nat) : Int :=
+  let z := MlKemProofs.zetaAt (128 / len + i / (2 * len))
+  if i % (2 * len) < len then aFxAddInt (f i) (fqmul z (f (i + len)))
+  else aFxSubInt (f (i - len)) (fqmul z (f i))
+
+private def inverseLayer (len : Nat) (reduceSum : Bool) (f : Poly) (i : Nat) : Int :=
+  let z := MlKemProofs.zetaAt (256 / len - 1 - i / (2 * len))
+  if i % (2 * len) < len then
+    let s := aFxAddInt (f i) (f (i + len))
+    if reduceSum then barrett s else s
+  else fqmul z (aFxSubInt (f i) (f (i - len)))
+
+private def inverseFinal (f : Poly) (i : Nat) : Int :=
+  if i < 128 then fqmul 1441 (aFxAddInt (f i) (f (i + 128)))
+  else fqmul 1397 (aFxSubInt (f i) (f (i - 128)))
+
+private def forwardLayers (f : Poly) : Poly :=
+  forwardLayer 2 (forwardLayer 4 (forwardLayer 8
+    (forwardLayer 16 (forwardLayer 32 (forwardLayer 64 (forwardLayer 128 f))))))
+
+private def inversePass1 (f : Poly) : Poly :=
+  inverseLayer 8 true (inverseLayer 4 false (inverseLayer 2 false f))
+
+private def inversePass2 (f : Poly) : Poly := inverseLayer 32 true (inverseLayer 16 false f)
+
+private def inverseLayers (f : Poly) : Poly := inverseLayer 64 false (inversePass2 (inversePass1 f))
+
+/-- Coefficient model of portable `i64-vec-ntt` mode 2. The seven layers use extracted fixnum
+    addition, subtraction and Montgomery multiplication, followed by extracted Barrett reduction. -/
+def layeredForward (f : Nat → Int) (i : Nat) : Int := barrett (forwardLayers f i)
+
+/-- Coefficient model of portable mode 3, with Barrett on sums at lengths 8 and 32 and
+    the length-128 butterfly fused with Montgomery scaling (1441 and 1397). -/
+def layeredInverse (f : Nat → Int) : Nat → Int := inverseFinal (inverseLayers f)
+
+private theorem mul_bounded (a b m n : Int) (hm : 0 ≤ m) (hn : 0 ≤ n)
+    (ha : -m ≤ a ∧ a ≤ m) (hb : -n ≤ b ∧ b ≤ n) :
+    -(m * n) ≤ a * b ∧ a * b ≤ m * n := by
+  have ha' : a.natAbs ≤ m.toNat := by omega
+  have hb' : b.natAbs ≤ n.toNat := by omega
+  have h : (a * b).natAbs ≤ m.toNat * n.toNat := Int.natAbs_mul a b ▸ Nat.mul_le_mul ha' hb'
+  have hc : ((a * b).natAbs : Int) ≤ m * n := by
+    have hn' : (m.toNat : Int) * (n.toNat : Int) = m * n := by
+      rw [Int.toNat_of_nonneg hm, Int.toNat_of_nonneg hn]
+    rw [← hn']
+    exact_mod_cast h
+  omega
+
+private theorem layerIndices (len i : Nat) (hpos : 2 ≤ len) (hi : i < 256)
+    (hcover : (128 / len) * (2 * len) = 256) :
+    (i % (2 * len) < len → i + len < 256) ∧ i - len < 256 ∧
+    128 / len + i / (2 * len) < 128 := by
+  have hb : i / (2 * len) < 128 / len :=
+    Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm (2 * len), hcover]; exact hi)
+  have he := Nat.mul_le_mul_right (2 * len) (show i / (2 * len) + 1 ≤ 128 / len by omega)
+  rw [Nat.add_mul, Nat.one_mul, hcover] at he
+  have hd := Nat.div_add_mod i (2 * len)
+  rw [Nat.mul_comm (2 * len)] at hd
+  have hn : 128 / len ≤ 64 := Nat.div_le_div_left hpos (by decide)
+  omega
+
+private theorem fqmul_layer_exact (z x : Int)
+    (hz : -1664 ≤ z ∧ z ≤ 1664) (hx : -(8 * Q) < x ∧ x < 8 * Q) :
+    fqmul z x = montRed (z * x) ∧ -Q < montRed (z * x) ∧ montRed (z * x) < Q := by
+  have hp := mul_bounded z x 1664 (8 * Q) (by decide) (by decide) hz (by omega)
+  have lo : -(Q * 32768) < z * x := by unfold Q at *; omega
+  have hi : z * x < Q * 32768 := by unfold Q at *; omega
+  exact ⟨extracted_fqmul_exact _ _ lo hi, MlKemProofs.montRed_bounds _ lo hi⟩
+
+private theorem forwardLayer_eq (len : Nat) (f g : Poly) (hfg : Agrees f g) (hg : Bounded (7 * Q) g)
+    (hpos : 2 ≤ len) (hcover : (128 / len) * (2 * len) = 256) :
+    Agrees (forwardLayer len f) (MlKemProofs.nttLayer len g) := by
+  intro i hi
+  have hidx := layerIndices len i hpos hi hcover
+  let z := MlKemProofs.zetaAt (128 / len + i / (2 * len))
+  have hz : -1664 ≤ z ∧ z ≤ 1664 := MlKemProofs.alienZetas_bounds_all _ hidx.2.2
+  have hi' := hg i hi
+  by_cases hlo : i % (2 * len) < len
+  · have hj := hidx.1 hlo
+    have hj' := hg (i + len) hj
+    obtain ⟨hmul, hm⟩ := fqmul_layer_exact z (g (i + len)) hz (by unfold Q at *; omega)
+    simp only [forwardLayer, MlKemProofs.nttLayer, hlo, ↓reduceIte, hfg i hi, hfg _ hj]
+    change aFxAddInt (g i) (fqmul z (g (i + len))) = g i + montRed (z * g (i + len))
+    rw [hmul, addInt_eq, MlKemProofs.fxAdd_eq _ _ (by unfold Q at *; omega) (by unfold Q at *; omega)]
+  · have hj := hidx.2.1
+    have hj' := hg (i - len) hj
+    obtain ⟨hmul, hm⟩ := fqmul_layer_exact z (g i) hz (by unfold Q at *; omega)
+    simp only [forwardLayer, MlKemProofs.nttLayer, hlo, ↓reduceIte, hfg i hi, hfg _ hj]
+    change aFxSubInt (g (i - len)) (fqmul z (g i)) = g (i - len) - montRed (z * g i)
+    rw [hmul, subInt_eq, MlKemProofs.fxSub_eq _ _ (by unfold Q at *; omega) (by unfold Q at *; omega)]
+
+private theorem bounded_weaken {b c : Int} {f : Poly} (hb : Bounded b f) (hbc : b ≤ c) :
+    Bounded c f := by
+  intro i hi
+  have h := hb i hi
+  omega
+
+private theorem forwardLayer_bound (s : Nat) (hs : s < 7) (f : Poly) (b : Int)
+    (hb : Bounded b f) (hc : b ≤ 7 * Q) :
+    Bounded (b + 2300) (MlKemProofs.nttLayer (2 ^ (s + 1)) f) :=
+  fun i hi => MlKemProofs.nttLayer_bound s hs f b hc hb i hi
+
+/-- All seven forward layers and the final Barrett pass agree coefficient for coefficient
+    with the unbounded-integer schedule. The layer proof discharges the fixnum bounds. -/
+theorem layeredForward_exact (f : Nat → Int) (hf : ∀ i < 256, -Q < f i ∧ f i < Q)
+    (i : Nat) (hi : i < 256) : layeredForward f i = MlKemProofs.nttPoly f i := by
+  have b0 : Bounded Q f := hf
+  have b1 := forwardLayer_bound 6 (by decide) _ _ b0 (by decide)
+  have b2 := forwardLayer_bound 5 (by decide) _ _ b1 (by decide)
+  have b3 := forwardLayer_bound 4 (by decide) _ _ b2 (by decide)
+  have b4 := forwardLayer_bound 3 (by decide) _ _ b3 (by decide)
+  have b5 := forwardLayer_bound 2 (by decide) _ _ b4 (by decide)
+  have b6 := forwardLayer_bound 1 (by decide) _ _ b5 (by decide)
+  have e0 : Agrees f f := fun _ _ => rfl
+  have e1 := forwardLayer_eq 128 _ _ e0 (bounded_weaken b0 (by decide)) (by decide) (by decide)
+  have e2 := forwardLayer_eq 64 _ _ e1 (bounded_weaken b1 (by decide)) (by decide) (by decide)
+  have e3 := forwardLayer_eq 32 _ _ e2 (bounded_weaken b2 (by decide)) (by decide) (by decide)
+  have e4 := forwardLayer_eq 16 _ _ e3 (bounded_weaken b3 (by decide)) (by decide) (by decide)
+  have e5 := forwardLayer_eq 8 _ _ e4 (bounded_weaken b4 (by decide)) (by decide) (by decide)
+  have e6 := forwardLayer_eq 4 _ _ e5 (bounded_weaken b5 (by decide)) (by decide) (by decide)
+  have e7 := forwardLayer_eq 2 _ _ e6 (bounded_weaken b6 (by decide)) (by decide) (by decide)
+  obtain ⟨hbLo, hbHi, _⟩ := MlKemProofs.nttPoly_bounds f hf i hi
+  have he : forwardLayers f i = MlKemProofs.nttLayers f i := e7 i hi
+  change barrett (forwardLayers f i) = barrettRed (MlKemProofs.nttLayers f i)
+  calc
+    _ = barrett (MlKemProofs.nttLayers f i) := congrArg barrett he
+    _ = _ := extracted_barrett_exact (MlKemProofs.nttLayers f i)
+      (by unfold Q at hbLo; omega) (by unfold Q at hbHi; omega)
+
+private theorem inverseLayer_eq (len : Nat) (red : Bool) (f g : Poly) (hfg : Agrees f g)
+    (hg : Bounded (4 * Q) g) (hpos : 2 ≤ len)
+    (hcover : (128 / len) * (2 * len) = 256) (hmax : 256 / len ≤ 128) :
+    Agrees (inverseLayer len red f)
+      (if red then MlKemProofs.invnttLayer len g else MlKemProofs.invnttLayerUnred len g) := by
+  intro i hi
+  have hidx := layerIndices len i hpos hi hcover
+  let z := MlKemProofs.zetaAt (256 / len - 1 - i / (2 * len))
+  have hbase : 256 / len - 1 < 128 := by omega
+  have hk : 256 / len - 1 - i / (2 * len) < 128 := Nat.lt_of_le_of_lt (Nat.sub_le _ _) hbase
+  have hz : -1664 ≤ z ∧ z ≤ 1664 := MlKemProofs.alienZetas_bounds_all _ hk
+  have hi' := hg i hi
+  by_cases hlo : i % (2 * len) < len
+  · have hj := hidx.1 hlo
+    have hj' := hg (i + len) hj
+    have hs : aFxAddInt (g i) (g (i + len)) = g i + g (i + len) := by
+      rw [addInt_eq, MlKemProofs.fxAdd_eq _ _ (by unfold Q at *; omega) (by unfold Q at *; omega)]
+    have hr := extracted_barrett_exact (g i + g (i + len)) (by unfold Q at *; omega) (by unfold Q at *; omega)
+    cases red <;>
+      simp only [inverseLayer, MlKemProofs.invnttLayer, MlKemProofs.invnttLayerUnred, hlo, ↓reduceIte,
+        hfg i hi, hfg _ hj, hs, hr, Bool.false_eq_true]
+  · have hj := hidx.2.1
+    have hj' := hg (i - len) hj
+    have hd : aFxSubInt (g i) (g (i - len)) = g i - g (i - len) := by
+      rw [subInt_eq, MlKemProofs.fxSub_eq _ _ (by unfold Q at *; omega) (by unfold Q at *; omega)]
+    have hm := (fqmul_layer_exact z (g i - g (i - len)) hz (by omega)).1
+    cases red <;>
+      simp only [inverseLayer, MlKemProofs.invnttLayer, MlKemProofs.invnttLayerUnred, hlo, ↓reduceIte,
+        hfg i hi, hfg _ hj, hd, hm, z, Bool.false_eq_true]
+
+private theorem inverseFinal_eq (f g : Poly) (hfg : Agrees f g) (hg : Bounded (2 * Q) g) :
+    Agrees (inverseFinal f) (MlKemProofs.invnttLayer128Fused g) := by
+  intro i hi
+  have hi' := hg i hi
+  by_cases hlo : i < 128
+  · have hj : i + 128 < 256 := by omega
+    have hj' := hg (i + 128) hj
+    simp only [inverseFinal, MlKemProofs.invnttLayer128Fused, hlo, ↓reduceIte, hfg i hi, hfg _ hj,
+      MlKemProofs.F_INVNTT]
+    rw [addInt_eq, MlKemProofs.fxAdd_eq _ _ (by unfold Q at *; omega) (by unfold Q at *; omega)]
+    exact (fqmul_layer_exact 1441 _ (by decide) (by omega)).1
+  · have hj : i - 128 < 256 := by omega
+    have hj' := hg (i - 128) hj
+    simp only [inverseFinal, MlKemProofs.invnttLayer128Fused, hlo, ↓reduceIte, hfg i hi, hfg _ hj,
+      MlKemProofs.F_INVNTT_Z1]
+    rw [subInt_eq, MlKemProofs.fxSub_eq _ _ (by unfold Q at *; omega) (by unfold Q at *; omega)]
+    exact (fqmul_layer_exact 1397 _ (by decide) (by omega)).1
+
+set_option maxHeartbeats 900000 in
+set_option maxRecDepth 2048 in
+private theorem inverse_eq (f g : Poly) (e0 : Agrees f g) (hg : Bounded Q g) :
+    Agrees (layeredInverse f) (MlKemProofs.invnttFused g) := by
+  have b j hj := MlKemProofs.invnttFused_bounds g hg j hj
+  have b2 : Bounded (2 * Q) (MlKemProofs.invnttLayerUnred 2 g) := by
+    intro j hj
+    obtain ⟨lo, hi, _⟩ := b j hj
+    exact ⟨lo, hi⟩
+  have b4 : Bounded (4 * Q) (MlKemProofs.invnttLayerUnred 4 (MlKemProofs.invnttLayerUnred 2 g)) := by
+    intro j hj
+    obtain ⟨_, _, lo, hi, _⟩ := b j hj
+    exact ⟨lo, hi⟩
+  have bp1 : Bounded Q (MlKemProofs.invnttPass1 g) := by
+    intro j hj
+    obtain ⟨_, _, _, _, lo, hi, _⟩ := b j hj
+    exact ⟨lo, hi⟩
+  have b16 : Bounded (2 * Q) (MlKemProofs.invnttLayerUnred 16 (MlKemProofs.invnttPass1 g)) := by
+    intro j hj
+    obtain ⟨_, _, _, _, _, _, lo, hi, _⟩ := b j hj
+    exact ⟨lo, hi⟩
+  have bp2 : Bounded Q (MlKemProofs.invnttPass2 (MlKemProofs.invnttPass1 g)) := by
+    intro j hj
+    obtain ⟨_, _, _, _, _, _, _, _, lo, hi, _⟩ := b j hj
+    exact ⟨lo, hi⟩
+  have b64 : Bounded (2 * Q) (MlKemProofs.invnttLayerUnred 64 (MlKemProofs.invnttPass2 (MlKemProofs.invnttPass1 g))) := by
+    intro j hj
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, lo, hi, _⟩ := b j hj
+    exact ⟨lo, hi⟩
+  have e1 : Agrees (inverseLayer 2 false f) (MlKemProofs.invnttLayerUnred 2 g) :=
+    inverseLayer_eq 2 false f g e0 (bounded_weaken hg (by decide)) (by decide) (by decide) (by decide)
+  have e2 : Agrees (inverseLayer 4 false (inverseLayer 2 false f))
+      (MlKemProofs.invnttLayerUnred 4 (MlKemProofs.invnttLayerUnred 2 g)) :=
+    inverseLayer_eq 4 false _ _ e1 (bounded_weaken b2 (by decide)) (by decide) (by decide) (by decide)
+  have e3 : Agrees (inversePass1 f) (MlKemProofs.invnttPass1 g) :=
+    inverseLayer_eq 8 true _ _ e2 b4 (by decide) (by decide) (by decide)
+  have e4 : Agrees (inverseLayer 16 false (inversePass1 f))
+      (MlKemProofs.invnttLayerUnred 16 (MlKemProofs.invnttPass1 g)) :=
+    inverseLayer_eq 16 false _ _ e3 (bounded_weaken bp1 (by decide)) (by decide) (by decide) (by decide)
+  have e5 : Agrees (inversePass2 (inversePass1 f)) (MlKemProofs.invnttPass2 (MlKemProofs.invnttPass1 g)) :=
+    inverseLayer_eq 32 true _ _ e4 (bounded_weaken b16 (by decide)) (by decide) (by decide) (by decide)
+  have e6 : Agrees (inverseLayers f)
+      (MlKemProofs.invnttLayerUnred 64 (MlKemProofs.invnttPass2 (MlKemProofs.invnttPass1 g))) :=
+    inverseLayer_eq 64 false _ _ e5 (bounded_weaken bp2 (by decide)) (by decide) (by decide) (by decide)
+  exact inverseFinal_eq (inverseLayers f) _ e6 b64
+
+/-- The extracted arithmetic agrees with the exact fused integer inverse across all seven
+    layers, including both signed differences and both fused scale constants. -/
+theorem layeredInverse_exact (f : Nat → Int) (hf : ∀ i < 256, -Q < f i ∧ f i < Q)
+    (i : Nat) (hi : i < 256) : layeredInverse f i = MlKemProofs.invnttFused f i :=
+  inverse_eq f f (fun _ _ => rfl) hf i hi
+
+/-- The portable coefficient model returns the input times `2^16` modulo `q`; one extracted
+    Montgomery reduction removes that factor. The inverse output lies in `(-q, q)`. -/
+theorem layered_roundtrip (f : Nat → Int) (hf : ∀ i < 256, -Q < f i ∧ f i < Q) (i : Nat) (hi : i < 256) :
+    let g := layeredInverse (layeredForward f) i
+    g % Q = (65536 * f i) % Q ∧ crypto_mlkem_ntt_montgomery_reduce_typed g % Q = f i % Q ∧ -Q < g ∧ g < Q := by
+  have he := layeredForward_exact f hf
+  have href : Bounded Q (MlKemProofs.nttPoly f) := by
+    intro j hj
+    have hb := (MlKemProofs.nttPoly_bounds f hf j hj).2.2
+    unfold Q
+    omega
+  intro g
+  have h := MlKemProofs.invnttFused_ntt_invertible f i hi
+  have hs : g = MlKemProofs.invnttFused (MlKemProofs.nttPoly f) i :=
+    inverse_eq _ _ he href i hi
+  have hb₀ := MlKemProofs.invnttFused_bounds _ href i hi
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hlo, hhi⟩ := hb₀
+  have hlo' : -(Q * 32768) < MlKemProofs.invnttFused (MlKemProofs.nttPoly f) i := by unfold Q at *; omega
+  have hhi' : MlKemProofs.invnttFused (MlKemProofs.nttPoly f) i < Q * 32768 := by unfold Q at *; omega
+  rw [hs, extracted_montgomery_exact _ hlo' hhi']
+  exact ⟨h.1, h.2, hlo, hhi⟩
+
+#print axioms layeredForward_exact
+#print axioms layeredInverse_exact
+#print axioms layered_roundtrip
 #print axioms wrap_eq
 #print axioms fix_iff
 #print axioms in61_iff

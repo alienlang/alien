@@ -785,6 +785,15 @@ def xa_acr_links_link_api():
                     ],
                     [
                         sym("let"),
+                        [[sym("lf"), sym("i64"), [sym("call"), "rt_acr_tbl_alive_lf", sym("dst_local")]]],
+                        [
+                            sym("if"),
+                            [sym(">="), sym("lf"), 0],
+                            [sym("ret"), [sym("if"), [sym("!="), sym("lf"), 0], [sym("true")], [None]]]
+                        ]
+                    ],
+                    [
+                        sym("let"),
                         [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
                         [sym("if"), [sym("=="), sym("target"), 0], [sym("ret"), [None]]],
                         [

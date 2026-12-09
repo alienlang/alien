@@ -1,5 +1,5 @@
 ;;; tests/acr/t_m4_tls_hardening.aln -- M4 TLS 1.3 single-owner state, one-shot split, record budgets, trust & PQ
-;;; Verifies (docs/ALIEN-CRYPTO-DESIGN.md M4 named negative tests):
+;;; Verifies (TLS 1.3 single-owner & fail-closed named negative tests):
 ;;;   1. A stale write, KeyUpdate or close_notify state is rejected without sealing, and the live state keeps
 ;;;      working (no (key, nonce) reuse reaches the peer).
 ;;;   2. A stale read state with a complete record buffered is rejected without redelivering plaintext.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 75 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -72,16 +72,64 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"]
     } else if (name == "bytes-aes256-gcm-open") {
         vec![4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"]
+    } else if (name == "bytes-aes128-gcm-seal-iv") {
+        vec![4, "rt_b_bytes_aes128_gcm_seal_iv", "rt_clo_bytes_aes128_gcm_seal_iv"]
+    } else if (name == "bytes-aes128-gcm-open-iv") {
+        vec![4, "rt_b_bytes_aes128_gcm_open_iv", "rt_clo_bytes_aes128_gcm_open_iv"]
+    } else if (name == "bytes-aes256-gcm-seal-iv") {
+        vec![4, "rt_b_bytes_aes256_gcm_seal_iv", "rt_clo_bytes_aes256_gcm_seal_iv"]
+    } else if (name == "bytes-aes256-gcm-open-iv") {
+        vec![4, "rt_b_bytes_aes256_gcm_open_iv", "rt_clo_bytes_aes256_gcm_open_iv"]
     } else if (name == "bytes-chacha20-poly1305-seal") {
         vec![4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
     } else if (name == "bytes-chacha20-poly1305-open") {
         vec![4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"]
+    } else if (name == "bytes-aes256-gcm-siv-seal") {
+        vec![4, "rt_b_bytes_aes256_gcm_siv_seal", "rt_clo_bytes_aes256_gcm_siv_seal"]
+    } else if (name == "bytes-aes256-gcm-siv-open") {
+        vec![4, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"]
+    } else if (name == "secret-slot-from-bytes") {
+        vec![1, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"]
+    } else if (name == "secret-slot-random") {
+        vec![1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"]
+    } else if (name == "secret-slot-len") {
+        vec![1, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"]
+    } else if (name == "secret-slot-wipe!") {
+        vec![1, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"]
+    } else if (name == "secret-slot-aead-seal") {
+        vec![5, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"]
+    } else if (name == "secret-slot-aead-open") {
+        vec![5, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"]
+    } else if (name == "secret-slot-hmac-into") {
+        vec![3, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"]
+    } else if (name == "secret-slot-hkdf-expand") {
+        vec![4, "rt_b_secret_slot_hkdf_expand", "rt_clo_secret_slot_hkdf_expand"]
+    } else if (name == "secret-slot-hkdf-iv12") {
+        vec![3, "rt_b_secret_slot_hkdf_iv12", "rt_clo_secret_slot_hkdf_iv12"]
+    } else if (name == "secret-slot-aes128-ecb") {
+        vec![2, "rt_b_secret_slot_aes128_ecb", "rt_clo_secret_slot_aes128_ecb"]
+    } else if (name == "secret-slot-ct-eq") {
+        vec![2, "rt_b_secret_slot_ct_eq", "rt_clo_secret_slot_ct_eq"]
     } else if (name == "bytes-keccak-f1600") {
         vec![1, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"]
     } else if (name == "bytes-sha512") {
         vec![1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"]
     } else if (name == "bytes-sha384") {
         vec![1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"]
+    } else if (name == "bytes-sha1") {
+        vec![1, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"]
+    } else if (name == "bytes-hmac-sha1") {
+        vec![2, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"]
+    } else if (name == "bytes-hmac-sha256-init") {
+        vec![1, "rt_b_bytes_hmac_sha256_init", "rt_clo_bytes_hmac_sha256_init"]
+    } else if (name == "bytes-hmac-sha256-mac") {
+        vec![2, "rt_b_bytes_hmac_sha256_mac", "rt_clo_bytes_hmac_sha256_mac"]
+    } else if (name == "bytes-blake2b") {
+        vec![3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
+    } else if (name == "bytes-blake2b-param") {
+        vec![5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"]
+    } else if (name == "bytes-modexp-ct") {
+        vec![3, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"]
     } else if (name == "bytes-keccak-absorb") {
         vec![3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     } else if (name == "bytes-keccak-sponge") {
@@ -94,12 +142,24 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
     } else if (name == "bits->f64") {
         vec![1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"]
+    } else if (name == "f16-bits->f32") {
+        vec![1, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"]
+    } else if (name == "f32->f16-bits") {
+        vec![1, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"]
     } else if (name == "i64-popcnt") {
         vec![1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
     } else if (name == "i64-ctz") {
         vec![1, "rt_b_i64_ctz", "rt_clo_i64_ctz"]
     } else if (name == "i64-clz") {
         vec![1, "rt_b_i64_clz", "rt_clo_i64_clz"]
+    } else if (name == "crc32-ieee-str") {
+        vec![4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"]
+    } else if (name == "crc32-ieee-u8-vec") {
+        vec![4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"]
+    } else if (name == "adler32-update") {
+        vec![4, "rt_b_adler32_update", "rt_clo_adler32_update"]
+    } else if (name == "adler32-combine") {
+        vec![3, "rt_b_adler32_combine", "rt_clo_adler32_combine"]
     } else {
         None
     }
@@ -126,7 +186,10 @@ pub fn xa_word_pure2_p(hn: Val) -> Val {
         "bytes-u56-at",
         "bytes-u16be-at",
         "bytes-u32be-at",
-        "fxmulhi"
+        "fxmulhi",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at"
     )
 }
 
@@ -153,8 +216,14 @@ pub fn xa_word_aead4_p(hn: Val) -> Val {
         "bytes-aes128-gcm-open",
         "bytes-aes256-gcm-seal",
         "bytes-aes256-gcm-open",
+        "bytes-aes128-gcm-seal-iv",
+        "bytes-aes128-gcm-open-iv",
+        "bytes-aes256-gcm-seal-iv",
+        "bytes-aes256-gcm-open-iv",
         "bytes-chacha20-poly1305-seal",
-        "bytes-chacha20-poly1305-open"
+        "bytes-chacha20-poly1305-open",
+        "bytes-aes256-gcm-siv-seal",
+        "bytes-aes256-gcm-siv-open"
     )
 }
 
@@ -182,6 +251,44 @@ pub fn xa_word_sha512_p(hn: Val) -> Val {
     xa_str_in(hn, "bytes-sha512", "bytes-sha384")
 }
 
+/// The RFC 7693 BLAKE2b builtins `(bytes-blake2b data out-len key)` and `(bytes-blake2b-param data out-len key salt personal)`.
+pub fn xa_word_blake2b_p(hn: Val, argc: Val) -> Val {
+    if (hn == "bytes-blake2b") {
+        (argc == 3)
+    } else if (hn == "bytes-blake2b-param") {
+        (argc == 5)
+    } else {
+        None
+    }
+}
+
+/// The FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 builtins `(bytes-sha1 data)` and `(bytes-hmac-sha1 key msg)`.
+pub fn xa_word_sha1_p(hn: Val, argc: Val) -> Val {
+    if (hn == "bytes-sha1") {
+        (argc == 1)
+    } else if (hn == "bytes-hmac-sha1") {
+        (argc == 2)
+    } else {
+        None
+    }
+}
+
+/// The keyed HMAC-SHA256 midstate builtins `(bytes-hmac-sha256-init key)` and `(bytes-hmac-sha256-mac state64 msg)`.
+pub fn xa_word_hmac_keyed_p(hn: Val, argc: Val) -> Val {
+    if (hn == "bytes-hmac-sha256-init") {
+        (argc == 1)
+    } else if (hn == "bytes-hmac-sha256-mac") {
+        (argc == 2)
+    } else {
+        None
+    }
+}
+
+/// The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
+pub fn xa_word_modexp_p(hn: Val, argc: Val) -> Val {
+    ((hn == "bytes-modexp-ct") && (argc == 3))
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 /// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 /// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -204,18 +311,55 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
             1
         }
     } else if ((argc == 4) &&
-        al_truthy(&(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
+        al_truthy(&(xa_str_in(
+            hn,
+            "bytes-aes128-gcm-seal",
+            "bytes-aes256-gcm-seal",
+            "bytes-aes128-gcm-seal-iv",
+            "bytes-aes256-gcm-seal-iv",
+            "bytes-chacha20-poly1305-seal",
+            "bytes-aes256-gcm-siv-seal"
+        )))) {
+        "str"
+    } else if ((argc == 1) &&
+        al_truthy(&(xa_str_in(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")))) {
+        1
+    } else if ((argc == 5) && (hn == "secret-slot-aead-seal")) {
+        "str"
+    } else if ((argc == 3) && (hn == "secret-slot-hmac-into")) {
+        1
+    } else if ((argc == 4) && (hn == "secret-slot-hkdf-expand")) {
+        1
+    } else if ((argc == 3) && (hn == "secret-slot-hkdf-iv12")) {
+        "str"
+    } else if ((argc == 2) && (hn == "secret-slot-aes128-ecb")) {
         "str"
     } else if ((argc == 1) && (hn == "f64->bits")) {
         "int"
-    } else if ((argc == 1) && (hn == "bits->f64")) {
+    } else if ((argc == 1) && al_truthy(&(xa_str_in(hn, "bits->f64", "f16-bits->f32")))) {
+        "f64"
+    } else if ((argc == 1) && (hn == "f32->f16-bits")) {
+        1
+    } else if ((argc == 3) && al_truthy(&(xa_str_in(hn, "f64-fma", "f32-fma")))) {
         "f64"
     } else if al_truthy(&(xa_word_keccak_p(hn, argc))) {
         "str"
     } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
         "str"
-    } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul")))) {
+    } else if al_truthy(&(xa_word_blake2b_p(hn, argc))) {
+        "str"
+    } else if al_truthy(&(xa_word_sha1_p(hn, argc))) {
+        "str"
+    } else if al_truthy(&(xa_word_hmac_keyed_p(hn, argc))) {
+        "str"
+    } else if al_truthy(&(xa_word_modexp_p(hn, argc))) {
+        "str"
+    } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
         "i64-vec"
+    } else if (((argc == 4) &&
+            al_truthy(&(xa_str_in(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update")))) ||
+        ((argc == 3) && (hn == "adler32-combine"))) {
+        1
     } else {
         0
     }
@@ -252,7 +396,38 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         }
     } else if ((argc == 4) && al_truthy(&(xa_word_aead4_p(hn)))) {
         "str"
-    } else if ((argc == 1) && (hn == "bits->f64")) {
+    } else if ((argc == 1) && (hn == "secret-slot-from-bytes")) {
+        "str"
+    } else if ((argc == 1) &&
+        al_truthy(&(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!")))) {
+        1
+    } else if ((argc == 5) && al_truthy(&(xa_str_in(hn, "secret-slot-aead-seal", "secret-slot-aead-open")))) {
+        if (idx < 2) {
+            1
+        } else {
+            "str"
+        }
+    } else if ((argc == 3) && al_truthy(&(xa_str_in(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12")))) {
+        if (idx < 2) {
+            1
+        } else {
+            "str"
+        }
+    } else if ((argc == 4) && (hn == "secret-slot-hkdf-expand")) {
+        if (idx == 2) {
+            "str"
+        } else {
+            1
+        }
+    } else if ((argc == 2) && (hn == "secret-slot-aes128-ecb")) {
+        if (idx == 0) {
+            1
+        } else {
+            "str"
+        }
+    } else if ((argc == 2) && (hn == "secret-slot-ct-eq")) {
+        1
+    } else if ((argc == 1) && al_truthy(&(xa_str_in(hn, "bits->f64", "f16-bits->f32")))) {
         "int"
     } else if al_truthy(&(xa_word_keccak_p(hn, argc))) {
         if (idx == 0) {
@@ -261,6 +436,18 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
             1
         }
     } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
+        "str"
+    } else if al_truthy(&(xa_word_blake2b_p(hn, argc))) {
+        if (idx == 1) {
+            1
+        } else {
+            "str"
+        }
+    } else if al_truthy(&(xa_word_sha1_p(hn, argc))) {
+        "str"
+    } else if al_truthy(&(xa_word_hmac_keyed_p(hn, argc))) {
+        "str"
+    } else if al_truthy(&(xa_word_modexp_p(hn, argc))) {
         "str"
     } else if ((argc == 4) && (hn == "i64-vec-ntt")) {
         if (idx == 0) {
@@ -274,6 +461,34 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             1
         }
+    } else if ((argc == 4) && (hn == "i64-vec-ecc")) {
+        if (idx == 0) {
+            "i64-vec"
+        } else if (idx == 1) {
+            "str"
+        } else {
+            1
+        }
+    } else if ((argc == 4) && (hn == "crc32-ieee-str")) {
+        if (idx == 1) {
+            "str"
+        } else {
+            1
+        }
+    } else if ((argc == 4) && (hn == "crc32-ieee-u8-vec")) {
+        if (idx == 1) {
+            "u8-vec"
+        } else {
+            1
+        }
+    } else if ((argc == 4) && (hn == "adler32-update")) {
+        if (idx == 1) {
+            0
+        } else {
+            1
+        }
+    } else if ((argc == 3) && (hn == "adler32-combine")) {
+        1
     } else {
         0
     }
@@ -324,7 +539,13 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_aes128_ecb_block",
         "rt_b_bytes_aes128_gcm_seal",
         "rt_b_bytes_aes256_gcm_seal",
+        "rt_b_bytes_aes128_gcm_seal_iv",
+        "rt_b_bytes_aes256_gcm_seal_iv",
         "rt_b_bytes_chacha20_poly1305_seal",
+        "rt_b_bytes_aes256_gcm_siv_seal",
+        "rt_b_secret_slot_aead_seal",
+        "rt_b_secret_slot_aes128_ecb",
+        "rt_b_secret_slot_hkdf_iv12",
         "rt_b_strbuf_to_str",
         "rt_fbip_strbuf_to_str",
         "rt_b_bytes_keccak_f1600",
@@ -332,13 +553,47 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_keccak_sponge",
         "rt_b_bytes_sha512",
         "rt_b_bytes_sha384",
+        "rt_b_bytes_sha1",
+        "rt_b_bytes_hmac_sha1",
+        "rt_b_bytes_hmac_sha256_init",
+        "rt_b_bytes_hmac_sha256_mac",
+        "rt_b_bytes_blake2b",
+        "rt_b_bytes_blake2b_param",
+        "rt_b_bytes_modexp_ct",
         "rt_b_bytes_keccak_f1600_4x",
         "rt_b_bytes_keccak_xof4x"
     ))) {
         "string"
     } else if (al_truthy(&(xa_word_rt_bitop_p(rtn))) ||
-        al_truthy(&(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")))) {
+        al_truthy(&(xa_str_in(
+            rtn,
+            "rt_b_bytes_xxh32",
+            "rt_b_bytes_xxh64_low",
+            "rt_b_crc32_ieee_str",
+            "rt_b_crc32_ieee_u8_vec",
+            "rt_b_adler32_update",
+            "rt_b_adler32_combine",
+            "rt_b_secret_slot_from_bytes",
+            "rt_b_secret_slot_random",
+            "rt_b_secret_slot_len",
+            "rt_b_secret_slot_hmac_into",
+            "rt_b_secret_slot_hkdf_expand"
+        )))) {
         "fix"
+    } else if al_truthy(&(xa_str_in(
+        rtn,
+        "rt_b_u8_vec_set_u16",
+        "rt_fbip_u8_vec_set_u16",
+        "rt_b_u8_vec_set_u32",
+        "rt_fbip_u8_vec_set_u32",
+        "rt_b_u8_vec_set_u56",
+        "rt_fbip_u8_vec_set_u56",
+        "rt_b_u8_vec_copy",
+        "rt_fbip_u8_vec_copy",
+        "rt_b_u8_vec_fill",
+        "rt_fbip_u8_vec_fill"
+    ))) {
+        "u8-vec"
     } else if al_truthy(&(xa_word_strbuf_rt_p(rtn))) {
         "strbuf"
     } else {
@@ -363,10 +618,10 @@ pub fn xa_word_strbuf_rt_p(rtn: Val) -> Val {
 }
 
 /// AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-/// fresh boxed vector, a string builder), else nil.
+/// fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 pub fn xa_word_rt_kind_fact(rtn: Val) -> Val {
     let k = xa_word_rt_kind(rtn);
-    if ((k == "vec") || (k == "strbuf")) {
+    if ((k == "vec") || (k == "strbuf") || (k == "u8-vec")) {
         vec!["kind", k]
     } else {
         None
@@ -382,7 +637,10 @@ pub fn xa_word_rt_fix_p(rtn: Val) -> Val {
         "rt_b_bytes_u56_at",
         "rt_b_bytes_u16be_at",
         "rt_b_bytes_u32be_at",
-        "rt_b_fxmulhi"
+        "rt_b_fxmulhi",
+        "rt_b_u8_vec_u16_at",
+        "rt_b_u8_vec_u32_at",
+        "rt_b_u8_vec_u56_at"
     )
 }
 
@@ -409,7 +667,16 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
                     "rt_aead_aes128_ecb_hw",
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
-                    "rt_aead_chacha20_avx2"
+                    "rt_aead_chacha20_avx2",
+                    "rt_aead_chacha20_avx512",
+                    "rt_aead_aes256_gcm_siv_hw",
+                    "rt_media_hw_probe",
+                    "rt_crc32_ieee_hw",
+                    "rt_adler32_hw",
+                    "rt_b_crc32_ieee_str",
+                    "rt_b_crc32_ieee_u8_vec",
+                    "rt_b_adler32_update",
+                    "rt_b_adler32_combine"
                 )
             }
         )
@@ -430,7 +697,16 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
                 al_or(
                     xa_word_rt_f64_p(rtn),
                     || al_or(
-                        xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                        xa_str_in(
+                            rtn,
+                            "rt_b_f64_vec_make",
+                            "rt_b_vec_make",
+                            "rt_b_bytes_aes128_ecb_block",
+                            "rt_b_bytes_hmac_sha1",
+                            "rt_b_bytes_hmac_sha256_mac",
+                            "rt_b_secret_slot_aes128_ecb",
+                            "rt_b_secret_slot_ct_eq"
+                        ),
                         || ((rtn == "rt_keccak4x_hw") || (rtn == "rt_keccak1x_hw"))
                     )
                 )
@@ -463,19 +739,28 @@ pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
                     "rt_aead_chacha20_avx2",
+                    "rt_aead_chacha20_avx512",
+                    "rt_aead_aes256_gcm_siv_hw",
                     "rt_b_bytes_keccak_f1600",
                     "rt_b_bytes_sha512",
                     "rt_b_bytes_sha384",
+                    "rt_b_bytes_sha1",
+                    "rt_b_bytes_hmac_sha256_init",
                     "rt_sha512_hw_probe",
                     "rt_b_bytes_keccak_f1600_4x",
-                    "rt_pqc_hw_probe"
+                    "rt_pqc_hw_probe",
+                    "rt_media_hw_probe",
+                    "rt_b_secret_slot_from_bytes",
+                    "rt_b_secret_slot_random",
+                    "rt_b_secret_slot_len",
+                    "rt_b_secret_slot_wipe"
                 )
             }
         )
     )
 }
 
-/// The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+/// The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 /// forms, each returning an i64-vec or raising.
 pub fn xa_word_ntt_rt_p(rtn: Val) -> Val {
     xa_str_in(
@@ -483,17 +768,48 @@ pub fn xa_word_ntt_rt_p(rtn: Val) -> Val {
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
         "rt_b_i64_vec_pqmul",
-        "rt_fbip_i64_vec_pqmul"
+        "rt_fbip_i64_vec_pqmul",
+        "rt_b_i64_vec_ecc",
+        "rt_fbip_i64_vec_ecc"
     )
 }
 
-/// Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
+/// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
+/// SecretSlot HMAC/IV12, Adler-32 combine, the IEEE CRC-32 HW leaf, and u8-vec LE word stores.
 pub fn xa_word_rt_arity3_p(rtn: Val) -> Val {
-    (rtn == "rt_b_bytes_keccak_absorb")
+    xa_str_in(
+        rtn,
+        "rt_b_bytes_keccak_absorb",
+        "rt_b_bytes_blake2b",
+        "rt_b_bytes_modexp_ct",
+        "rt_b_adler32_combine",
+        "rt_crc32_ieee_hw",
+        "rt_b_secret_slot_hmac_into",
+        "rt_b_secret_slot_hkdf_iv12",
+        "rt_b_u8_vec_set_u16",
+        "rt_fbip_u8_vec_set_u16",
+        "rt_b_u8_vec_set_u32",
+        "rt_fbip_u8_vec_set_u32",
+        "rt_b_u8_vec_set_u56",
+        "rt_fbip_u8_vec_set_u56"
+    )
+}
+
+/// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
+/// and u8-vec-copy.
+pub fn xa_word_rt_arity5_p(rtn: Val) -> Val {
+    xa_str_in(
+        rtn,
+        "rt_b_bytes_blake2b_param",
+        "rt_b_secret_slot_aead_seal",
+        "rt_b_secret_slot_aead_open",
+        "rt_b_u8_vec_copy",
+        "rt_fbip_u8_vec_copy"
+    )
 }
 
 /// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-/// Keccak sponge, the NTT and the SHA-512 hardware compressor.
+/// Keccak sponge, the NTT, the SHA-512 hardware compressor, IEEE CRC-32 / Adler-32 checksums, and u8-vec-fill.
 pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
     xa_str_in(
         rtn,
@@ -504,16 +820,32 @@ pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
         "rt_b_bytes_aes128_gcm_open",
         "rt_b_bytes_aes256_gcm_seal",
         "rt_b_bytes_aes256_gcm_open",
+        "rt_b_bytes_aes128_gcm_seal_iv",
+        "rt_b_bytes_aes128_gcm_open_iv",
+        "rt_b_bytes_aes256_gcm_seal_iv",
+        "rt_b_bytes_aes256_gcm_open_iv",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_bytes_chacha20_poly1305_open",
+        "rt_b_bytes_aes256_gcm_siv_seal",
+        "rt_b_bytes_aes256_gcm_siv_open",
+        "rt_b_secret_slot_hkdf_expand",
         "rt_b_bytes_keccak_sponge",
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
         "rt_sha512_blocks_hw",
+        "rt_sha512_blocks_avx512",
         "rt_b_bytes_keccak_xof4x",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",
-        "rt_fbip_i64_vec_pqmul"
+        "rt_fbip_i64_vec_pqmul",
+        "rt_b_i64_vec_ecc",
+        "rt_fbip_i64_vec_ecc",
+        "rt_b_crc32_ieee_str",
+        "rt_b_crc32_ieee_u8_vec",
+        "rt_b_adler32_update",
+        "rt_adler32_hw",
+        "rt_b_u8_vec_fill",
+        "rt_fbip_u8_vec_fill"
     )
 }
 
@@ -535,7 +867,31 @@ pub fn xa_word_abi_selftest() -> Val {
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_popcnt", 1))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_ctz", 1))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_clz", 1))) &&
-        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1)))) {
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", 5))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_sha1", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", 2))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_init", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", 2))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_modexp_ct", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", 4))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", 4))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_adler32_update", 4))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_adler32_combine", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_u16_at", 2))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_u32_at", 2))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_u56_at", 2))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_set_u16", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_set_u16", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_set_u32", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_set_u32", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_set_u56", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_set_u56", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_copy", 5))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_copy", 5))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_fill", 4))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_fill", 4)))) {
         true
     } else {
         panic!("{}", "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");
@@ -568,6 +924,32 @@ pub fn xa_word_pushf_rt_width(rtn: Val) -> Val {
     }
 }
 
+/// Byte width of an inline u8-vec little-endian word load (`rt_b_u8_vec_u{16,32,56}_at`), or 0.
+pub fn xa_word_u8load_width(rtn: Val) -> Val {
+    if (rtn == "rt_b_u8_vec_u16_at") {
+        2
+    } else if (rtn == "rt_b_u8_vec_u32_at") {
+        4
+    } else if (rtn == "rt_b_u8_vec_u56_at") {
+        7
+    } else {
+        0
+    }
+}
+
+/// Byte width of an affine inline u8-vec little-endian word store (`rt_fbip_u8_vec_set_u{16,32,56}`), or 0.
+pub fn xa_word_u8set_width(rtn: Val) -> Val {
+    if (rtn == "rt_fbip_u8_vec_set_u16") {
+        2
+    } else if (rtn == "rt_fbip_u8_vec_set_u32") {
+        4
+    } else if (rtn == "rt_fbip_u8_vec_set_u56") {
+        7
+    } else {
+        0
+    }
+}
+
 /// Load kind of a string word read routine for xa-air-h2l-emit-str-word, or nil for any other label. The 64-bit
 /// loads (`i64s` signed, `u64` unsigned) return a BigInt for a word outside the fixnum range.
 pub fn xa_word_load_rt_kind(rtn: Val) -> Val {
@@ -591,17 +973,17 @@ pub fn xa_word_load_rt_kind(rtn: Val) -> Val {
 }
 
 /// Selects the word builtin `call.rt` sites lowered inline by xa-air-h2l-word-emit: a word load on a proven string,
-/// an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`, each with two tagged
-/// `val` arguments.
+/// a u8-vec LE word load, an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`,
+/// each with two tagged `val` arguments.
 pub fn xa_air_h2l_word_p(cname: Val, args: Val, orig_args: Val, ak1: Val, kmap: Val, valtbl: Val, dst: Val) -> Val {
     if (xa_list_len(args) == 3) {
         if (xa_air_v_op_type(nth(1, args), valtbl) == "val") {
             if (xa_air_v_op_type(nth(2, args), valtbl) == "val") {
-                (if (!xa_word_load_rt_kind(cname).is_none()) { xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "string") } else { (if (cname == "rt_b_fxmulhi") { (!dst.is_none()) } else { (if (xa_word_push_rt_width(cname) > 0) { if al_truthy(&(string_eq_at(cname, 0, "rt_fbip_"))) {
+                (if (!xa_word_load_rt_kind(cname).is_none()) { xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "string") } else { (if (xa_word_u8load_width(cname) > 0) { ((!dst.is_none()) && al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) } else { (if (cname == "rt_b_fxmulhi") { (!dst.is_none()) } else { (if (xa_word_push_rt_width(cname) > 0) { if al_truthy(&(string_eq_at(cname, 0, "rt_fbip_"))) {
                     ((!dst.is_none()) && al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")))
                 } else {
                     None
-                } } else { (if (xa_word_pushf_rt_width(cname) > 0) { xa_air_h2l_word_pushf_p(cname, args, valtbl, dst) } else { None }) }) }) })
+                } } else { (if (xa_word_pushf_rt_width(cname) > 0) { xa_air_h2l_word_pushf_p(cname, args, valtbl, dst) } else { None }) }) }) }) })
             } else {
                 None
             }
@@ -653,9 +1035,14 @@ pub fn xa_air_h2l_word_emit(cname: Val, args: Val, orig_args: Val, ak1: Val, ak2
         )
     };
     let lk = xa_word_load_rt_kind(cname);
+    let u8w = xa_word_u8load_width(cname);
     if (!lk.is_none()) {
         let ck = xa_air_h2l_const_nonneg_idx(a2, None, c2, 268435450);
         xa_air_h2l_emit_str_word(a1, a2, None, true, kf2, ck, lk, cname, dst, st)
+    } else if (u8w > 0) {
+        let ck = xa_air_h2l_const_nonneg_idx(a2, None, c2, 268435450);
+        let kv = xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "u8-vec");
+        xa_air_h2l_word_emit_u8load(a1, a2, kv, kf2, ck, u8w, cname, dst, st)
     } else if (cname == "rt_b_fxmulhi") {
         let c1 = xa_air_h2l_const_fixnum(a1, valtbl, blocks);
         xa_air_h2l_word_emit_mulhi(a1, a2, if (!c1.is_none()) {
@@ -1620,5 +2007,480 @@ pub fn xa_air_h2l_word_emit_bitop(cname: Val, x_op: Val, kf: Val, dst: Val, st: 
         let st4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr));
         xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st4)
     }
+}
+
+/// Emit exact little-endian load of `width` (2, 4, or 7) bytes from u8-vec `v-op` at raw index `ui-op` or constant
+/// `const-k`; width 7 composes i32 + i16 + i8 so byte `off + 7` is never read. Returns `(i64-var . state)`.
+pub fn xa_air_h2l_word_u8load_raw(v_op: Val, ui_op: Val, const_k: Val, width: Val, st: Val) -> Val {
+    let has_ck = (!const_k.is_none());
+    if (width == 2) {
+        let lr = if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_fresh(
+                "i16",
+                "l.load",
+                vec![vec![sym("imm-type"), "i16"], v_op, vec![sym("imm-i"), (11 + const_k)]],
+                st
+            )
+        } else {
+            xa_air_h2l_emit_fresh(
+                "i16",
+                "l.loadx",
+                vec![vec![sym("imm-type"), "i16"], v_op, ui_op, vec![sym("imm-i"), 1], vec![sym("imm-i"), 11]],
+                st
+            )
+        };
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.zext",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(lr)]],
+            tail(lr)
+        )
+    } else if (width == 4) {
+        let lr = if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_fresh(
+                "i32",
+                "l.load",
+                vec![vec![sym("imm-type"), "i32"], v_op, vec![sym("imm-i"), (11 + const_k)]],
+                st
+            )
+        } else {
+            xa_air_h2l_emit_fresh(
+                "i32",
+                "l.loadx",
+                vec![vec![sym("imm-type"), "i32"], v_op, ui_op, vec![sym("imm-i"), 1], vec![sym("imm-i"), 11]],
+                st
+            )
+        };
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.zext",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(lr)]],
+            tail(lr)
+        )
+    } else {
+        let l0 = if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_fresh(
+                "i32",
+                "l.load",
+                vec![vec![sym("imm-type"), "i32"], v_op, vec![sym("imm-i"), (11 + const_k)]],
+                st
+            )
+        } else {
+            xa_air_h2l_emit_fresh(
+                "i32",
+                "l.loadx",
+                vec![vec![sym("imm-type"), "i32"], v_op, ui_op, vec![sym("imm-i"), 1], vec![sym("imm-i"), 11]],
+                st
+            )
+        };
+        let z0 = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.zext",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(l0)]],
+            tail(l0)
+        );
+        let l1 = if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_fresh(
+                "i16",
+                "l.load",
+                vec![vec![sym("imm-type"), "i16"], v_op, vec![sym("imm-i"), (15 + const_k)]],
+                tail(z0)
+            )
+        } else {
+            xa_air_h2l_emit_fresh(
+                "i16",
+                "l.loadx",
+                vec![vec![sym("imm-type"), "i16"], v_op, ui_op, vec![sym("imm-i"), 1], vec![sym("imm-i"), 15]],
+                tail(z0)
+            )
+        };
+        let z1 = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.zext",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(l1)]],
+            tail(l1)
+        );
+        let s1 = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.shl",
+            vec![vec![sym("var"), head(z1)], vec![sym("imm-i"), 32]],
+            tail(z1)
+        );
+        let o1 = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.or",
+            vec![vec![sym("var"), head(z0)], vec![sym("var"), head(s1)]],
+            tail(s1)
+        );
+        let l2 = if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_fresh(
+                "i8",
+                "l.load",
+                vec![vec![sym("imm-type"), "i8"], v_op, vec![sym("imm-i"), (17 + const_k)]],
+                tail(o1)
+            )
+        } else {
+            xa_air_h2l_emit_fresh(
+                "i8",
+                "l.loadx",
+                vec![vec![sym("imm-type"), "i8"], v_op, ui_op, vec![sym("imm-i"), 1], vec![sym("imm-i"), 17]],
+                tail(o1)
+            )
+        };
+        let z2 = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.zext",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(l2)]],
+            tail(l2)
+        );
+        let s2 = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.shl",
+            vec![vec![sym("var"), head(z2)], vec![sym("imm-i"), 48]],
+            tail(z2)
+        );
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.or",
+            vec![vec![sym("var"), head(o1)], vec![sym("var"), head(s2)]],
+            tail(s2)
+        )
+    }
+}
+
+/// Checked inline u8-vec little-endian word read (`u8-vec-u{16,32,56}-at`) into fixnum `dst`: bad offsets hit the
+/// shared `bounds` trap and wrong receivers delegate cold to `rtn`, keeping zero calls and zero joins on the hot path.
+pub fn xa_air_h2l_word_emit_u8load(v_op: Val, idx_op: Val, known_v: Val, known_fix: Val, const_k: Val, width: Val, rtn: Val, dst: Val, st: Val) -> Val {
+    let src = xa_air_h2l_st_src(st);
+    let has_ck = (!const_k.is_none());
+    let brg = (if al_truthy(&(known_v)) { cons(None, st) } else { xa_air_h2l_fresh_blk(st) });
+    let brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(brg));
+    let tblk = head(brt);
+    let st1 = if al_truthy(&(known_v)) {
+        tail(brt)
+    } else {
+        xa_air_h2l_emit_subtag_guard(v_op, 248, head(brg), src, tail(brt))
+    };
+    let st2 = if (al_truthy(&(has_ck)) || al_truthy(&(known_fix))) {
+        st1
+    } else {
+        xa_air_h2l_emit_fix_guard(idx_op, tblk, src, st1)
+    };
+    let uir = xa_air_h2l_word_raw_idx(idx_op, None, const_k, st2);
+    let lr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], v_op, vec![sym("imm-i"), 3]],
+        tail(uir)
+    );
+    let cr = if al_truthy(&(has_ck)) {
+        {
+            let c1 = xa_air_h2l_emit_fresh(
+                "b1",
+                "l.ult",
+                vec![vec![sym("imm-i"), (const_k + (width - 1))], vec![sym("var"), head(lr)]],
+                tail(lr)
+            );
+            let brl = xa_air_h2l_fresh_blk(tail(c1));
+            cons(
+                head(brl),
+                cons(
+                    None,
+                    xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c1), head(brl), None, tblk, None, src), tail(brl))
+                )
+            )
+        }
+    } else {
+        xa_air_h2l_word_bounds_tr(head(uir), head(lr), width, None, tblk, src, tail(lr))
+    };
+    let st5 = xa_air_h2l_finish_local_trap_blk("bounds", tblk, src, tail(tail(cr)));
+    let st6 = if al_truthy(&(known_v)) {
+        st5
+    } else {
+        xa_air_h2l_close_trap_call(
+            rtn,
+            v_op,
+            idx_op,
+            src,
+            xa_air_h2l_open_blk(head(brg), None, vec!["cold"], st5)
+        )
+    };
+    let st7 = xa_air_h2l_open_blk(head(cr), None, None, st6);
+    let zr = xa_air_h2l_word_u8load_raw(v_op, head(uir), const_k, width, st7);
+    let shr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shl",
+        vec![vec![sym("var"), head(zr)], vec![sym("imm-i"), 3]],
+        tail(zr)
+    );
+    xa_air_h2l_emit_dst(
+        dst,
+        "val",
+        "l.fix.word",
+        vec![vec![sym("var"), head(shr)]],
+        vec![vec!["tag0", true]],
+        tail(shr)
+    )
+}
+
+/// Emit exact little-endian store of the low `width` (2, 4, or 7) bytes of `raw-op` into u8-vec `v-op` at raw index
+/// `ui-op` or constant `const-k`; width 7 uses exact 4+2+1 stores so byte `off + 7` is never touched.
+pub fn xa_air_h2l_word_u8set_store(v_op: Val, ui_op: Val, const_k: Val, raw_op: Val, width: Val, st: Val) -> Val {
+    let has_ck = (!const_k.is_none());
+    if (width == 2) {
+        let t16 = xa_air_h2l_emit_fresh("i16", "l.trunc", vec![vec![sym("imm-type"), "i16"], raw_op], st);
+        if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.store",
+                vec![
+                    vec![sym("imm-type"), "i16"],
+                    v_op,
+                    vec![sym("imm-i"), (11 + const_k)],
+                    vec![sym("var"), head(t16)]
+                ],
+                None,
+                None,
+                tail(t16)
+            )
+        } else {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.storex",
+                vec![
+                    vec![sym("imm-type"), "i16"],
+                    v_op,
+                    ui_op,
+                    vec![sym("imm-i"), 1],
+                    vec![sym("imm-i"), 11],
+                    vec![sym("var"), head(t16)]
+                ],
+                None,
+                None,
+                tail(t16)
+            )
+        }
+    } else if (width == 4) {
+        let t32 = xa_air_h2l_emit_fresh("i32", "l.trunc", vec![vec![sym("imm-type"), "i32"], raw_op], st);
+        if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.store",
+                vec![
+                    vec![sym("imm-type"), "i32"],
+                    v_op,
+                    vec![sym("imm-i"), (11 + const_k)],
+                    vec![sym("var"), head(t32)]
+                ],
+                None,
+                None,
+                tail(t32)
+            )
+        } else {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.storex",
+                vec![
+                    vec![sym("imm-type"), "i32"],
+                    v_op,
+                    ui_op,
+                    vec![sym("imm-i"), 1],
+                    vec![sym("imm-i"), 11],
+                    vec![sym("var"), head(t32)]
+                ],
+                None,
+                None,
+                tail(t32)
+            )
+        }
+    } else {
+        let t32 = xa_air_h2l_emit_fresh("i32", "l.trunc", vec![vec![sym("imm-type"), "i32"], raw_op], st);
+        let s1 = if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.store",
+                vec![
+                    vec![sym("imm-type"), "i32"],
+                    v_op,
+                    vec![sym("imm-i"), (11 + const_k)],
+                    vec![sym("var"), head(t32)]
+                ],
+                None,
+                None,
+                tail(t32)
+            )
+        } else {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.storex",
+                vec![
+                    vec![sym("imm-type"), "i32"],
+                    v_op,
+                    ui_op,
+                    vec![sym("imm-i"), 1],
+                    vec![sym("imm-i"), 11],
+                    vec![sym("var"), head(t32)]
+                ],
+                None,
+                None,
+                tail(t32)
+            )
+        };
+        let r32 = xa_air_h2l_emit_fresh("i64", "l.shr", vec![raw_op, vec![sym("imm-i"), 32]], s1);
+        let t16 = xa_air_h2l_emit_fresh(
+            "i16",
+            "l.trunc",
+            vec![vec![sym("imm-type"), "i16"], vec![sym("var"), head(r32)]],
+            tail(r32)
+        );
+        let s2 = if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.store",
+                vec![
+                    vec![sym("imm-type"), "i16"],
+                    v_op,
+                    vec![sym("imm-i"), (15 + const_k)],
+                    vec![sym("var"), head(t16)]
+                ],
+                None,
+                None,
+                tail(t16)
+            )
+        } else {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.storex",
+                vec![
+                    vec![sym("imm-type"), "i16"],
+                    v_op,
+                    ui_op,
+                    vec![sym("imm-i"), 1],
+                    vec![sym("imm-i"), 15],
+                    vec![sym("var"), head(t16)]
+                ],
+                None,
+                None,
+                tail(t16)
+            )
+        };
+        let r48 = xa_air_h2l_emit_fresh("i64", "l.shr", vec![raw_op, vec![sym("imm-i"), 48]], s2);
+        let t8 = xa_air_h2l_emit_fresh(
+            "i8",
+            "l.trunc",
+            vec![vec![sym("imm-type"), "i8"], vec![sym("var"), head(r48)]],
+            tail(r48)
+        );
+        if al_truthy(&(has_ck)) {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.store",
+                vec![
+                    vec![sym("imm-type"), "i8"],
+                    v_op,
+                    vec![sym("imm-i"), (17 + const_k)],
+                    vec![sym("var"), head(t8)]
+                ],
+                None,
+                None,
+                tail(t8)
+            )
+        } else {
+            xa_air_h2l_emit_facts(
+                None,
+                "l.storex",
+                vec![
+                    vec![sym("imm-type"), "i8"],
+                    v_op,
+                    ui_op,
+                    vec![sym("imm-i"), 1],
+                    vec![sym("imm-i"), 17],
+                    vec![sym("var"), head(t8)]
+                ],
+                None,
+                None,
+                tail(t8)
+            )
+        }
+    }
+}
+
+/// Inline affine FBIP u8-vec word store (`rt_fbip_u8_vec_set_u{16,32,56}`), structured for `xa-air-opt-pwf` writable-flag
+/// threading: checks sandbox != 2, subtag 248 (when unproven), `rt_w1d_vec_writable`, overflow-safe bounds, and fixnum
+/// value BEFORE any byte store; non-writable, sandboxed, or invalid calls delegate cold to the runtime entry.
+pub fn xa_air_h2l_word_emit_u8set(width: Val, args: Val, known_v: Val, known_i: Val, known_x: Val, const_k: Val, dst: Val, st: Val) -> Val {
+    let v = nth(1, args);
+    let idx = nth(2, args);
+    let x = nth(3, args);
+    let has_ck = (!const_k.is_none());
+    let src = xa_air_h2l_st_src(st);
+    let slow = xa_air_h2l_fresh_blk(st);
+    let fail = head(slow);
+    let join = xa_air_h2l_fresh_blk(tail(slow));
+    let sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
+        tail(join)
+    );
+    let s0 = xa_air_h2l_word_guard("l.ne", vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]], fail, src, tail(sbm));
+    let s1 = (if al_truthy(&(known_v)) { s0 } else { xa_air_h2l_emit_subtag_guard(v, 248, fail, src, s0) });
+    let s3 = xa_air_h2l_word_owner_guard(v, fail, src, s1);
+    let s4 = if (al_truthy(&(has_ck)) || al_truthy(&(known_i))) {
+        s3
+    } else {
+        xa_air_h2l_emit_fix_guard(idx, fail, src, s3)
+    };
+    let lenr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], v, vec![sym("imm-i"), 3]],
+        s4
+    );
+    let br = if al_truthy(&(has_ck)) {
+        cons(
+            None,
+            xa_air_h2l_word_guard("l.ult", vec![vec![sym("imm-i"), (const_k + (width - 1))], vec![sym("var"), head(lenr)]], fail, src, tail(lenr))
+        )
+    } else {
+        {
+            let iw = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![idx], tail(lenr));
+            let ui = xa_air_h2l_emit_fresh(
+                "i64",
+                "l.sar",
+                vec![vec![sym("var"), head(iw)], vec![sym("imm-i"), 3]],
+                tail(iw)
+            );
+            let sb1 = xa_air_h2l_word_guard("l.ult", vec![vec![sym("var"), head(ui)], vec![sym("var"), head(lenr)]], fail, src, tail(ui));
+            let lst = xa_air_h2l_emit_fresh(
+                "i64",
+                "l.add",
+                vec![vec![sym("var"), head(ui)], vec![sym("imm-i"), (width - 1)]],
+                sb1
+            );
+            cons(
+                vec![sym("var"), head(ui)],
+                xa_air_h2l_word_guard("l.ult", vec![vec![sym("var"), head(lst)], vec![sym("var"), head(lenr)]], fail, src, tail(lst))
+            )
+        }
+    };
+    let s6 = if al_truthy(&(known_x)) {
+        tail(br)
+    } else {
+        xa_air_h2l_emit_fix_guard(x, fail, src, tail(br))
+    };
+    let xw = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![x], s6);
+    let raw = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.sar",
+        vec![vec![sym("var"), head(xw)], vec![sym("imm-i"), 3]],
+        tail(xw)
+    );
+    let s7 = xa_air_h2l_word_u8set_store(v, head(br), const_k, vec![sym("var"), head(raw)], width, tail(raw));
+    let s8 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![xa_air_v_op_arg1(v)], src), s7);
+    let s9 = xa_air_h2l_open_blk(fail, None, vec!["cold"], s8);
+    let ret = xa_air_h2l_emit_fresh("val", "call.rt", args, s9);
+    let s10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(ret)], src), tail(ret));
+    xa_air_h2l_open_blk(head(join), vec![vec![dst, "val", None]], None, s10)
 }
 

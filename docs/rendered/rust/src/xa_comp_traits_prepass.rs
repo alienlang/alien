@@ -608,12 +608,12 @@ pub fn xa_scan_pre_metas(forms: Val, mod00: Val) -> Val {
     xa_scan_pre_metas_loop(forms, xa_nt_scan_seed(forms, mod0), None, 0, strict_p)
 }
 
-/// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
+/// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..11 (`mt-opts`, `acr-preempt`, fp-contract key).
 pub fn xa_cflags_drop_strict(cf: Val) -> Val {
     let mt = xa_nth_safe(9, cf);
     let acr = xa_nth_safe(10, cf);
-    if (!acr.is_none()) {
-        vec![
+    xa_cflags_keep11(
+        (if (!acr.is_none()) { vec![
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -625,9 +625,7 @@ pub fn xa_cflags_drop_strict(cf: Val) -> Val {
             None,
             mt,
             acr
-        ]
-    } else if (!mt.is_none()) {
-        vec![
+        ] } else { (if (!mt.is_none()) { vec![
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -638,9 +636,7 @@ pub fn xa_cflags_drop_strict(cf: Val) -> Val {
             xa_nth_safe(7, cf),
             None,
             mt
-        ]
-    } else {
-        vec![
+        ] } else { vec![
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -649,8 +645,9 @@ pub fn xa_cflags_drop_strict(cf: Val) -> Val {
             xa_nth_safe(5, cf),
             xa_nth_safe(6, cf),
             xa_nth_safe(7, cf)
-        ]
-    }
+        ] }) }),
+        cf
+    )
 }
 
 /// Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
@@ -1141,7 +1138,7 @@ pub fn xa_scan_record_ffi_raw_fntype(fname: Val, rawptypes: Val, rawrtype: Val, 
     xa_cmod_set_typtbl(mod_, __th_3)
 }
 
-/// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
+/// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`) and slot 11.
 pub fn xa_scan_record_declared_retcnt(fname: Val, hasret: Val, rawret: Val, mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     let declared = xa_nth_safe(5, cf);
@@ -1192,11 +1189,11 @@ pub fn xa_scan_record_declared_retcnt(fname: Val, hasret: Val, rawret: Val, mod_
             updated,
             xa_nth_safe(6, cf)
         ] }) }) });
-        xa_cmod_set_cflags(mod_, ncf)
+        xa_cmod_set_cflags(mod_, xa_cflags_keep11(ncf, cf))
     }
 }
 
-/// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
+/// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`) and slot 11.
 pub fn xa_scan_record_pending_contract(fname: Val, spec: Val, mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     let pend = xa_nth_safe(7, cf);
@@ -1208,37 +1205,40 @@ pub fn xa_scan_record_pending_contract(fname: Val, spec: Val, mod_: Val) -> Val 
         let updated = xa_sb_put(fname, spec, pend);
         xa_cmod_set_cflags(
             mod_,
-            (if (!mt.is_none()) { vec![
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated,
-                strict,
-                mt
-            ] } else { (if (!strict.is_none()) { vec![
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated,
-                strict
-            ] } else { vec![
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated
-            ] }) })
+            xa_cflags_keep11(
+                (if (!mt.is_none()) { vec![
+                    xa_nth_safe(0, cf),
+                    xa_nth_safe(1, cf),
+                    xa_nth_safe(2, cf),
+                    xa_nth_safe(3, cf),
+                    xa_nth_safe(4, cf),
+                    xa_nth_safe(5, cf),
+                    xa_nth_safe(6, cf),
+                    updated,
+                    strict,
+                    mt
+                ] } else { (if (!strict.is_none()) { vec![
+                    xa_nth_safe(0, cf),
+                    xa_nth_safe(1, cf),
+                    xa_nth_safe(2, cf),
+                    xa_nth_safe(3, cf),
+                    xa_nth_safe(4, cf),
+                    xa_nth_safe(5, cf),
+                    xa_nth_safe(6, cf),
+                    updated,
+                    strict
+                ] } else { vec![
+                    xa_nth_safe(0, cf),
+                    xa_nth_safe(1, cf),
+                    xa_nth_safe(2, cf),
+                    xa_nth_safe(3, cf),
+                    xa_nth_safe(4, cf),
+                    xa_nth_safe(5, cf),
+                    xa_nth_safe(6, cf),
+                    updated
+                ] }) }),
+                cf
+            )
         )
     }
 }
@@ -1306,7 +1306,7 @@ pub fn xa_wrap_pending_contracts_loop(names: Val, pend: Val, counts: Val, declar
     }
 }
 
-/// Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`).
+/// Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`) and slot 11.
 pub fn xa_scan_finish_pending_contracts(mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     let pend = xa_nth_safe(7, cf);
@@ -1328,29 +1328,32 @@ pub fn xa_scan_finish_pending_contracts(mod_: Val) -> Val {
         let mod1 = xa_cmod_with_v(mod_, map_put(v, 0, nfuns));
         xa_cmod_set_cflags(
             mod1,
-            if (!strict.is_none()) {
-                vec![
-                    xa_nth_safe(0, cf),
-                    xa_nth_safe(1, cf),
-                    xa_nth_safe(2, cf),
-                    xa_nth_safe(3, cf),
-                    xa_nth_safe(4, cf),
-                    declarations,
-                    xa_nth_safe(6, cf),
-                    None,
-                    strict
-                ]
-            } else {
-                vec![
-                    xa_nth_safe(0, cf),
-                    xa_nth_safe(1, cf),
-                    xa_nth_safe(2, cf),
-                    xa_nth_safe(3, cf),
-                    xa_nth_safe(4, cf),
-                    declarations,
-                    xa_nth_safe(6, cf)
-                ]
-            }
+            xa_cflags_keep11(
+                if (!strict.is_none()) {
+                    vec![
+                        xa_nth_safe(0, cf),
+                        xa_nth_safe(1, cf),
+                        xa_nth_safe(2, cf),
+                        xa_nth_safe(3, cf),
+                        xa_nth_safe(4, cf),
+                        declarations,
+                        xa_nth_safe(6, cf),
+                        None,
+                        strict
+                    ]
+                } else {
+                    vec![
+                        xa_nth_safe(0, cf),
+                        xa_nth_safe(1, cf),
+                        xa_nth_safe(2, cf),
+                        xa_nth_safe(3, cf),
+                        xa_nth_safe(4, cf),
+                        declarations,
+                        xa_nth_safe(6, cf)
+                    ]
+                },
+                cf
+            )
         )
     }
 }
@@ -2208,7 +2211,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "sys-lstat") ||
                     (nm == "sys-readlink") ||
                     (nm == "sys-getcwd") ||
-                    (nm == "sys-random-bytes")) {
+                    (nm == "sys-random-bytes") ||
+                    (nm == "secret-slot-random")) {
                     "fs-ro"
                 } else if ((nm == "sys-mkdir") || (nm == "sys-rename") || (nm == "sys-unlink")) {
                     "fs-rw"
@@ -2959,6 +2963,13 @@ pub fn xa_static_fix_expr_p(expr: Val, pfix: Val, funs: Val) -> Val {
                         "bytes-scan-atom",
                         "bytes-find-byte",
                         "bytes-crc32c",
+                        "bytes-find-html-special",
+                        "crc32c-str",
+                        "crc32c-u8-vec",
+                        "crc32-ieee-str",
+                        "crc32-ieee-u8-vec",
+                        "adler32-update",
+                        "adler32-combine",
                         "slice-len",
                         "slice-ref",
                         "f64-vec-len",

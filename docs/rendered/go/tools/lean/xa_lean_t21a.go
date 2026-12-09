@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 57 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -1042,5 +1043,138 @@ func xalT21aEmitNtAval(srec any, smap any, dmap any) string {
 	aDef := alCat("@[simp] def ", aLname, " (v : AVal) : AVal := ", accBody, "\n")
 	uDef := alCat("@[simp] def ", uLname, " ", vParam, " (nv : AVal) : AVal := ", uBody, "\n")
 	return alCat(mkDef, pDef, aDef, uDef, "\n")
+}
+
+// True when `k` is the kind of a non-generic newtype `(struct N nil)` declared in `smap`.
+// local
+func xalT21aNtMonoKindP(k any, smap any) bool {
+	return (alTruthy(xalT21aNtKindP(k, smap)) && pairp(alTail(alTail(k))) && (nth(2, k) == nil))
+}
+
+// Peels a newtype chain (`A` over `UserId` over `i64`) down to its erased base: `(cons base-kind field-read-text)`,
+// reading one field per link (`((x).val).val`); nil for a non-newtype kind or a chain deeper than `depth`.
+// local
+func xalT21aNtPeel(k any, s any, smap any, dmap any, depth int64) any {
+	if (depth <= 0) {
+		return nil
+	} else if (!(alTruthy(xalT21aNtMonoKindP(k, smap)))) {
+		return nil
+	} else {
+		sr := alGet(smap, alHead(alTail(k)))
+		fk := func() any { if pairp(alAt(sr, 2)) { return xalTypeKind(alHead(alAt(sr, 2)), smap, dmap) }; return nil }()
+		s1 := alCat("(", s, ").", xalLeanIdent(alHead(alAt(sr, 1))))
+		if (fk == nil) {
+			return nil
+		} else if alTruthy(xalT21aNtMonoKindP(fk, smap)) {
+			return xalT21aNtPeel(fk, s1, smap, dmap, alWrap((depth - 1)))
+		} else {
+			return alCons(fk, s1)
+		}
+	}
+}
+
+// Erased base kind of the non-generic newtype kind `k` (`'int` for `UserId` over `i64`, also through a chain), or nil.
+func xalT21aNtBaseKind(k any, smap any, dmap any) any {
+	r := xalT21aNtPeel(k, "x", smap, dmap, 16)
+	if (r == nil) {
+		return nil
+	} else {
+		return alHead(r)
+	}
+}
+
+// True when `op` compares two values of the one newtype kind `k` faithfully: comparing the peeled erased bases is
+// equality of the values, which `=` models for an `i64` base and `equal` for an `i64` or `str` base (a `bool` base
+// is excluded: an erased `bool` accepts any truthy value, which Lean `Bool` cannot represent).
+func xalT21aNtCmpKindP(op any, k any, tenv any) bool {
+	bk := xalT21aNtBaseKind(k, xalTenvSmap(tenv), xalTenvDmap(tenv))
+	if (bk == nil) {
+		return nil
+	} else if alEq(op, alSym("=")) {
+		return alEq(bk, alSym("int"))
+	} else if alEq(op, alSym("equal")) {
+		return (alEq(bk, alSym("int")) || alEq(bk, alSym("str")))
+	} else {
+		return nil
+	}
+}
+
+// True when the inner kind of a typed `(? N)` is an unrefined non-generic newtype over a symbol-named `i64`, `str`
+// or `sym` base, so `Option N` models it exactly (a refined base keeps failing closed).
+func xalT21aNtOptInnerP(ik any, smap any) bool {
+	return (alTruthy(xalT21aNtKindP(ik, smap)) &&
+		pairp(alTail(alTail(ik))) &&
+		(nth(2, ik) == nil) &&
+		alTruthy(func() any {
+			info := alAt(alGet(smap, alHead(alTail(ik))), 7)
+			return alAnd(
+				pairp(info),
+				func() any {
+					return alAnd(
+						symbolp(alHead(info)),
+						func() any {
+							return alAnd(
+								(!(alHead(info) == nil)),
+								func() any {
+									return func() any {
+										sk := xalScalarKind(alHead(info))
+										return (alEq(sk, alSym("int")) || alEq(sk, alSym("str")) || alEq(sk, alSym("sym")))
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
+}
+
+// Newtype name symbol whose `<n>-p` predicate is `hd`, or nil.
+func xalT21aPredNt(hd any, smap any) any {
+	s := func() any { if (symbolp(hd) && (!(hd == nil))) { return alStr(hd) }; return "" }()
+	n := alLen(s)
+	if ((n < 3) || (smap == nil) || (!(alEqual(alSub(s, alWrap((n - 2)), n), "-p")))) {
+		return nil
+	} else {
+		nm := alSym(alSub(s, 0, alWrap((n - 2))))
+		if (alHas(smap, nm) &&
+			alTruthy(xalT21aNtSrecP(alGet(smap, nm))) &&
+			alEqual(alStr(xalStructOpSymPred(nm)), s)) {
+			return nm
+		} else {
+			return nil
+		}
+	}
+}
+
+// Typed `(<n>-p e)` with `e` statically of newtype kind `N` (never `(? N)` or a union): the erased representation
+// test always holds for a guarded `N`, so the result is `true`, applied to the translated operand so Lean still
+// elaborates every obligation inside `e` (a callee's `requires`); any other operand fails closed (nil).
+func xalT21aTypedPred(nm any, args any, vt any, tsigs any, tenv any) any {
+	if (!(pairp(args) && (alTail(args) == nil))) {
+		return nil
+	} else {
+		r := xalTypedExpr(alHead(args), vt, tsigs, tenv, nil, nil)
+		if ((!(r == nil)) &&
+			alTruthy(xalT21aNtKindP(alHead(r), xalTenvSmap(tenv))) &&
+			pairp(alTail(alTail(alHead(r)))) &&
+			(nth(2, alHead(r)) == nil) &&
+			alEqual(alStr(alHead(alTail(alHead(r)))), alStr(nm))) {
+			return alCons(alSym("bool"), alCat("((fun (_ : ", xalKindLeanType(alHead(r)), ") => true) ", alTail(r), ")"))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Operand text of a comparison: a newtype-kind operand is read down to its erased base through every chain link
+// (`((a).val).val`), so Lean compares base values that `omega` and `simp` see directly; other kinds are unchanged.
+func xalT21aNtCmpTerm(k any, s any, tenv any) string {
+	r := xalT21aNtPeel(k, s, xalTenvSmap(tenv), xalTenvDmap(tenv), 16)
+	if (r == nil) {
+		return s
+	} else {
+		return alTail(r)
+	}
 }
 

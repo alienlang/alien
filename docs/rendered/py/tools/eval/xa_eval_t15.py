@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 230 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -366,7 +366,7 @@ def xae_t15_validate_record(texpr, smap, tpset, effset, intarg, isb, depth: int)
         rec = xae_t15_parse_record(texpr)
         fields = al_at(rec, 1)
         rvar = al_at(rec, 2)
-        if ((not (rvar is None)) and (not (rvar in tpset))):
+        if ((not (rvar is None)) and (not al_truthy(xae_lr_tp_p(tpset, rvar)))):
             return xae_raise(("Type error: row variable " + rvar + " is not declared in the header"))
         else:
             return xae_t15_validate_rec_fields(fields, smap, tpset, effset, depth)
@@ -1493,7 +1493,7 @@ def xae_t15_parse_pat_pos(p, tpset, tname: str, smap, seen):
         if al_truthy(xae_t15_record_head_p(ctor)):
             return xae_raise("Impl error: a structural record type cannot be an impl target; wrap it in a struct")
         else:
-            kind, arity = xae_t15_par_ctor(ctor, smap)
+            kind, arity = xae_impl_par_ctor(ctor, smap)
             if al_equal(kind, ""):
                 return xae_raise(("Impl error: invalid target type " + xae_format_sexp(p) + " for trait " + tname))
             elif (not al_num_eq(xae_proper_list_len_loop(tail(p), 0), arity)):
@@ -1503,14 +1503,6 @@ def xae_t15_parse_pat_pos(p, tpset, tname: str, smap, seen):
                 return ([sym("ctor"), ctor, vars], seen2, True)
     else:
         return xae_raise(("Impl error: invalid target type " + xae_format_sexp(p) + " for trait " + tname))
-
-# Supported constructor heads for parameterized impls (`list`, `vec`, `pvec`, `pair`, `?`, generic struct/ADT).
-# local
-def xae_t15_par_ctor(ctor: str, smap):
-    if (al_equal(ctor, "pvec") or al_equal(ctor, "?")):
-        return (ctor, 1)
-    else:
-        return xae_impl_par_ctor(ctor, smap)
 
 # Validates constructor pattern arguments are distinct impl type variables.
 # local

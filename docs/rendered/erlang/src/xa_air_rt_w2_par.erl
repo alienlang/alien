@@ -1699,7 +1699,7 @@ xa_air_rt_w2p_actor_part_02() ->
                                     [
                                         'if',
                                         ['or', ['!=', ['and', hdr, 4], 0], ['==', ['and', hdr, 248], 144]],
-                                        ['if', ['==', [call, "rt_w2p_sbin_register_tc", dst_tc, ['-', obj, 16]], 0], [ret, -1]]
+                                        ['if', ['==', [call, "rt_w2p_sbin_register_tc", dst_tc, ['-', obj, 16]], 0], [ret, -3]]
                                     ]
                                 ]
                             ],
@@ -1762,7 +1762,7 @@ xa_air_rt_w2p_actor_part_02() ->
                                             [
                                                 'if',
                                                 ['==', [call, "rt_w1s_fut_weak_reg_tc", dst_tc, dst, pend2, 0], 0],
-                                                [ret, -1],
+                                                [ret, -3],
                                                 [xadd, i64, ['i64->ptr', ['+', pend2, 56]], 0, 1]
                                             ]
                                         ]
@@ -1829,7 +1829,7 @@ xa_air_rt_w2p_actor_part_03() ->
                         [tot_map, i64, [shl, cap_sz, 1]],
                         [m, i64, [sys, mmap, 0, tot_map, 3, 34, -1, 0]]
                     ],
-                    ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, [nil], -1, 0, 0]],
+                    ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, [nil], -3, 0, 0]],
                     [
                         'let*',
                         [[memo_base, i64, ['+', m, cap_sz]], [bump_slot, i64, ['ptr->i64', [alloca, 8]]]],
@@ -1837,7 +1837,11 @@ xa_air_rt_w2p_actor_part_03() ->
                         [
                             'let',
                             [[ncw, i64, [call, "rt_w2p_cap_copy_one", cw, ns, hp, os, ob, n_used, memo_base, bump_slot, dst_tc]]],
-                            ['if', ['==', ncw, -1], [progn, ['sys-void', munmap, m, tot_map], [ret, [nil], -1, 0, 0]]],
+                            [
+                                'if',
+                                ['or', ['==', ncw, -1], ['==', ncw, -3]],
+                                [progn, ['sys-void', munmap, m, tot_map], [ret, [nil], ncw, 0, 0]]
+                            ],
                             [
                                 'let',
                                 [[scan, i64, m]],
@@ -1890,7 +1894,11 @@ xa_air_rt_w2p_actor_part_03() ->
                                                         [ov, i64, [load, i64, ['i64->ptr', p], 0]],
                                                         [nv, i64, [call, "rt_w2p_cap_copy_one", ov, ns, hp, os, ob, n_used, memo_base, bump_slot, dst_tc]]
                                                     ],
-                                                    ['if', ['==', nv, -1], [progn, ['sys-void', munmap, m, tot_map], [ret, [nil], -1, 0, 0]]],
+                                                    [
+                                                        'if',
+                                                        ['or', ['==', nv, -1], ['==', nv, -3]],
+                                                        [progn, ['sys-void', munmap, m, tot_map], [ret, [nil], nv, 0, 0]]
+                                                    ],
                                                     [store, i64, ['i64->ptr', p], 0, nv]
                                                 ],
                                                 ['set!', p, ['+', p, 8]]
@@ -2305,7 +2313,12 @@ xa_air_rt_w2p_spawn_apple_piece() ->
                             ],
                             ['sys-void', munmap, tc, 131072],
                             ['call-void', "rt_w2p_msg_free", amsg],
-                            ['call-void', "rt_fatal_str", [data, "rt_d_w2p_msg_msg_err"]],
+                            [
+                                'if',
+                                ['==', cap_b, -3],
+                                ['call-void', "rt_gc_oom"],
+                                ['call-void', "rt_fatal_str", [data, "rt_d_w2p_msg_msg_err"]]
+                            ],
                             [ret, [nil]]
                         ]
                     ],
@@ -2498,7 +2511,12 @@ xa_air_rt_w2p_spawn_portable_piece() ->
                                 ['sys-void', munmap, tc, 131072],
                                 ['sys-void', munmap, stk, 2097152],
                                 ['call-void', "rt_w2p_msg_free", amsg],
-                                ['call-void', "rt_fatal_str", [data, "rt_d_w2p_msg_msg_err"]],
+                                [
+                                    'if',
+                                    ['==', cap_b, -3],
+                                    ['call-void', "rt_gc_oom"],
+                                    ['call-void', "rt_fatal_str", [data, "rt_d_w2p_msg_msg_err"]]
+                                ],
                                 [ret, [nil]]
                             ]
                         ],

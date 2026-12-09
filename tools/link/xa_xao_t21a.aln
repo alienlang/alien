@@ -244,6 +244,34 @@
       (error (at pinfo 2))
       t)))
 
+;; True when a producer in `pids` publishes Wave-T21 records without the `t21` marker (its producer check would trap).
+(def- xal-t21a-pids-pending-p ((pids xal-IntList) (pmap xal-IdxVecMap)) -> bool
+  (if (null pids)
+    nil
+    (let ((pinfo (get pmap (car pids))))
+      (if (and pinfo (at pinfo 2)) t (xal-t21a-pids-pending-p (cdr pids) pmap)))))
+
+;; True when some unit's isolated interface names a sibling newtype without the `t21` marker it gains only from its
+;; own phase-2 re-derivation.
+(def xal-t21a-any-pending-p ((ictx vec)) -> bool
+  (let ((pmap (at (xal-t21a-info-of ictx) 1)))
+    (xal-t21a-pids-pending-p (map-keys pmap) pmap)))
+
+;; Marks every pending producer of `pmap` as carrying the marker (status `(vec t needs nil)`).
+(def- xal-t21a-relax-pmap ((ks xal-IntList) (pmap xal-IdxVecMap)) -> xal-IdxVecMap
+  (if (null ks)
+    pmap
+    (let ((pinfo (get pmap (car ks))))
+      (xal-t21a-relax-pmap (cdr ks)
+        (if (and pinfo (at pinfo 2)) (put pmap (car ks) (vec t (at pinfo 1) nil)) pmap)))))
+
+;; Phase-2-only interface context in which pending producers' groups count as marked: every unit of the build comes
+;; from the same compiler, and the strict context is still used for the final interfaces and every object compile.
+(def xal-t21a-relax-pending ((ictx vec)) -> vec
+  (let ((info (xal-t21a-info-of ictx)))
+    (vec (at ictx 0) (at ictx 1) (at ictx 2) (at ictx 3) (vec-get-or ictx 4 nil) (vec-get-or ictx 5 nil)
+         (vec (at info 0) (xal-t21a-relax-pmap (map-keys (at info 1)) (at info 1))))))
+
 ;; True when producer `pidx` carries `(__xa_xif_feat "t21")`.
 (def- xal-t21a-prod-has-marker-p ((pidx i64) (ictx vec)) -> bool
   (let ((pinfo (get (at (xal-t21a-info-of ictx) 1) pidx)))

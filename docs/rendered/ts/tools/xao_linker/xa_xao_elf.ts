@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 165 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 166 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3412,6 +3412,14 @@ export function xalCheckObjUniqRels(rbin: string, pos: bigint, n: bigint, oi: bi
   }
 }
 
+/**
+ * Full XIF1 `abi-entry` link check (worker alias owners and the shape of every relocation against one), owned by the
+ * W13-C shard xa-xao-abi-entry-verify-links; returns the first diagnostic or nil.
+ */
+export function xalVerifyAbiRels(iobjs: readonly XalIdxobjpair[], isA64: boolean): unknown {
+  return xaXaoAbiEntryVerifyLinks(iobjs, isA64);
+}
+
 /** Verify !unique contract consistency for every object's external relocations. */
 export function xalVerifyUniqLinksLoop(iobjs: readonly XalIdxobjpair[], allUexp: XalOwnermaskmap): unknown {
   if ((iobjs === null)) {
@@ -3592,7 +3600,10 @@ export function xalLinkXaoObjectsWithThreshStaged(objs: XalVeclist, outElf: stri
             xalCheckDupSyms(iobjs),
             () => al_or(
               xalVerifyUniqLinks(iobjs),
-              () => al_or(xalVerifyBorrowLinks(iobjs), () => xalVerifyCapLinks(iobjs))
+              () => al_or(
+                xalVerifyAbiRels(iobjs, isA64),
+                () => al_or(xalVerifyBorrowLinks(iobjs), () => xalVerifyCapLinks(iobjs))
+              )
             )
           )
         ),

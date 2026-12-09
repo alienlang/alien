@@ -1889,12 +1889,16 @@ xal_st_native_prim_srcs(Ops, Call, Params, Acc) ->
 
 %% Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
 %% position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
-%% binding that reuses a primitive's name is still an ordinary variable.
+%% binding that reuses a primitive's name is still an ordinary variable. A constrained generic returning a native byte
+%% scan's i64 as its type variable fails in the T9C audit itself, with the trait error.
 % !caps: !io
 xal_st_native_prim_reject() ->
     Ops = [
         "bytes-find-non-ascii",
+        "bytes-find-html-special",
         "u8-vec-copy-str",
+        "u8-vec-copy-str-2d",
+        "u8-vec-blit-2d",
         "strbuf-push-backref!",
         "bytes-f64-at",
         "bytes-f32-at",
@@ -1930,16 +1934,48 @@ xal_st_native_prim_reject() ->
     Needle = "No Lean model for native primitive ",
     CallRej = xal_st_all_rejected_with_p(Calls, Needle),
     ValRej = xal_st_all_rejected_with_p((Values ++ Alias), Needle),
+    Sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a ",
+    T9cRej = case al_truthy(xal_st_all_rejected_with_p(
+        [
+            (Sh ++ "(bytes-find-byte s 0 60))"),
+            (Sh ++ "(bytes-find-html-special s 0))"),
+            (Sh ++ "(crc32-ieee-str 0 s 0 0))"),
+            (Sh ++ "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))"),
+            (Sh ++ "(adler32-update 1 s 0 0))"),
+            (Sh ++ "(adler32-combine 1 1 0))"),
+            (Sh ++ "(u8-vec-u16-at (u8-vec-make 8 0) 0))"),
+            (Sh ++ "(u8-vec-u32-at (u8-vec-make 8 0) 0))"),
+            (Sh ++ "(u8-vec-u56-at (u8-vec-make 8 0) 0))")
+        ],
+        "Trait error: return in constrained generic bad expected a, got i64"
+    )) of
+        true ->
+            xal_st_all_rejected_with_p(
+                [
+                    (Sh ++ "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))"),
+                    (Sh ++ "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))"),
+                    (Sh ++ "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))"),
+                    (Sh ++ "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))"),
+                    (Sh ++ "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))")
+                ],
+                "Trait error: return in constrained generic bad expected a, got u8-vec"
+            );
+        false -> nil
+    end,
     Pass = case al_truthy(CallRej) of
         true ->
-            case al_truthy(ValRej) of true -> GoodOk; false -> nil end;
+            case al_truthy(ValRej) of
+                true ->
+                    case al_truthy(GoodOk) of true -> T9cRej; false -> nil end;
+                false -> nil
+            end;
         false -> nil
     end,
     xal_st_report(
         "native-primitive-fail-closed",
         Pass,
         case al_truthy(Pass) of
-            true -> "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted";
+            true -> ("15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted; " ++ "i64 byte-scan results returned as a type variable fail the T9C audit");
             false ->
                 ("calls=" ++ case al_truthy(CallRej) of
             true -> "t";
@@ -1948,6 +1984,9 @@ xal_st_native_prim_reject() ->
             true -> "t";
             false -> "nil"
         end ++ " good=" ++ case al_truthy(GoodOk) of
+            true -> "t";
+            false -> "nil"
+        end ++ " t9c=" ++ case al_truthy(T9cRej) of
             true -> "t";
             false -> "nil"
         end)

@@ -1,12 +1,12 @@
-% [Alien pure view (erlang) | 163 fns, 3 structs | 70 effectful]
+% [Alien pure view (erlang) | 170 fns, 3 structs | 72 effectful]
 % effects: spawn=3
 -module(acr_tls).
--export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
+-export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_write_deadline/3, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_dir_slots/1, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
 
 %% Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
 %% single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
 %% scope, and anchored wall-clock second + monotonic nanosecond base).
--record(tlsconnmeta, {update_owed, cipher, alpn, peer_cert, rbuf, roff, epoch, lane, resumed, res_secret, ticket, ticket_scope, ticket_epoch, ticket_base_ns}).
+-record(tlsconnmeta, {update_owed, cipher, alpn, peer_cert, rbuf, roff, epoch, lane, resumed, res_secret, ticket, ticket_scope, ticket_epoch, ticket_base_ns, c_key_slot, s_key_slot, c_sec_slot, s_sec_slot}).
 
 %% Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
 %% both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
@@ -599,7 +599,7 @@ acr_tls_self_signed_cert() ->
     Cert = der_seq((Tbs ++ SigAlg ++ der_bitstring(Sig))),
     al_cons(Cert, Seed).
 
-make_tlsconnmeta(UpdateOwed, Cipher, Alpn, PeerCert, Rbuf, Roff, Epoch, Lane, Resumed, ResSecret, Ticket, TicketScope, TicketEpoch, TicketBaseNs) -> #tlsconnmeta{update_owed = UpdateOwed, cipher = Cipher, alpn = Alpn, peer_cert = PeerCert, rbuf = Rbuf, roff = Roff, epoch = Epoch, lane = Lane, resumed = Resumed, res_secret = ResSecret, ticket = Ticket, ticket_scope = TicketScope, ticket_epoch = TicketEpoch, ticket_base_ns = TicketBaseNs}.
+make_tlsconnmeta(UpdateOwed, Cipher, Alpn, PeerCert, Rbuf, Roff, Epoch, Lane, Resumed, ResSecret, Ticket, TicketScope, TicketEpoch, TicketBaseNs, CKeySlot, SKeySlot, CSecSlot, SSecSlot) -> #tlsconnmeta{update_owed = UpdateOwed, cipher = Cipher, alpn = Alpn, peer_cert = PeerCert, rbuf = Rbuf, roff = Roff, epoch = Epoch, lane = Lane, resumed = Resumed, res_secret = ResSecret, ticket = Ticket, ticket_scope = TicketScope, ticket_epoch = TicketEpoch, ticket_base_ns = TicketBaseNs, c_key_slot = CKeySlot, s_key_slot = SKeySlot, c_sec_slot = CSecSlot, s_sec_slot = SSecSlot}.
 tlsconnmeta_p(X) -> is_record(X, tlsconnmeta).
 tlsconnmeta_update_owed(#tlsconnmeta{update_owed = Val}) -> Val.
 tlsconnmeta_with_update_owed(Rec, Val) -> Rec#tlsconnmeta{update_owed = Val}.
@@ -629,6 +629,14 @@ tlsconnmeta_ticket_epoch(#tlsconnmeta{ticket_epoch = Val}) -> Val.
 tlsconnmeta_with_ticket_epoch(Rec, Val) -> Rec#tlsconnmeta{ticket_epoch = Val}.
 tlsconnmeta_ticket_base_ns(#tlsconnmeta{ticket_base_ns = Val}) -> Val.
 tlsconnmeta_with_ticket_base_ns(Rec, Val) -> Rec#tlsconnmeta{ticket_base_ns = Val}.
+tlsconnmeta_c_key_slot(#tlsconnmeta{c_key_slot = Val}) -> Val.
+tlsconnmeta_with_c_key_slot(Rec, Val) -> Rec#tlsconnmeta{c_key_slot = Val}.
+tlsconnmeta_s_key_slot(#tlsconnmeta{s_key_slot = Val}) -> Val.
+tlsconnmeta_with_s_key_slot(Rec, Val) -> Rec#tlsconnmeta{s_key_slot = Val}.
+tlsconnmeta_c_sec_slot(#tlsconnmeta{c_sec_slot = Val}) -> Val.
+tlsconnmeta_with_c_sec_slot(Rec, Val) -> Rec#tlsconnmeta{c_sec_slot = Val}.
+tlsconnmeta_s_sec_slot(#tlsconnmeta{s_sec_slot = Val}) -> Val.
+tlsconnmeta_with_s_sec_slot(Rec, Val) -> Rec#tlsconnmeta{s_sec_slot = Val}.
 
 make_tlsconnection(Fd, Client, CKey, CIv, SKey, SIv, CSeq, SSeq, CSecret, SSecret, Meta) -> #tlsconnection{fd = Fd, client = Client, c_key = CKey, c_iv = CIv, s_key = SKey, s_iv = SIv, c_seq = CSeq, s_seq = SSeq, c_secret = CSecret, s_secret = SSecret, meta = Meta}.
 tlsconnection_p(X) -> is_record(X, tlsconnection).
@@ -681,6 +689,32 @@ tlsservercfg_cert_request_msg(#tlsservercfg{cert_request_msg = Val}) -> Val.
 tlsservercfg_with_cert_request_msg(Rec, Val) -> Rec#tlsservercfg{cert_request_msg = Val}.
 tlsservercfg_ee_cache(#tlsservercfg{ee_cache = Val}) -> Val.
 tlsservercfg_with_ee_cache(Rec, Val) -> Rec#tlsservercfg{ee_cache = Val}.
+
+%% Seal one bounded TLSInnerPlaintext using a non-moving SecretSlot (zero GC-heap key copy).
+% local
+% -spec tls_seal_slot(integer(), integer(), string(), word64(), integer(), string()) -> string() | nil.
+tls_seal_slot(Cipher, Slot, Iv, Seq, Ct, Body) ->
+    case ((not al_truthy(tls_seq_ok(Seq))) orelse (al_len(Body) > 16384)) of
+        true -> nil;
+        false ->
+            Inner = (Body ++ bytes_byte(Ct)),
+            Aad = tls_header(23, al_wrap((al_len(Inner) + 16))),
+            (Aad ++ tls_slot_seal(Cipher, Slot, tls_nonce(Iv, Seq), Aad, Inner))
+    end.
+
+%% Authenticate and decode one encrypted record using a non-moving SecretSlot (zero GC-heap key copy).
+% local
+% -spec tls_decrypt_record_slot(tlsrecord(), integer(), integer(), string(), word64()) -> {integer(), string()} | nil.
+tls_decrypt_record_slot(Rec, Cipher, Slot, Iv, Seq) ->
+    case ((not (al_at(Rec, 0) =:= 23)) orelse (not al_truthy(tls_seq_ok(Seq)))) of
+        true -> nil;
+        false ->
+            Inner = tls_slot_open(Cipher, Slot, tls_nonce(Iv, Seq), al_at(Rec, 1), al_at(Rec, 2)),
+            case ((Inner =:= nil orelse Inner =:= []) orelse (al_len(Inner) > 16624)) of
+                true -> nil;
+                false -> tls_strip_inner(Inner, al_wrap((al_len(Inner) - 1)))
+            end
+    end.
 
 %% Seal one bounded TLSInnerPlaintext under (key, iv XOR seq), authenticating the exact outer header; nil once seq
 %% is exhausted or body exceeds 16 KiB. Sealing is pure: the owner of seq writes the record at most once.
@@ -1978,22 +2012,46 @@ tls_client_process_hs(Fd, Hk, Tr, Cfg, Deadline, Cipher, Resumed, Peer, TicketAl
         Resumed
     ).
 
-%% Install application traffic keys and secrets only after the expected Finished is verified.
+%% Install application traffic keys and secrets in non-moving SecretSlots only after expected Finished is verified.
+%% Live traffic keys (c-key, s-key) are cleared to "" on TLSConnection so zero GC copies of active AEAD keys persist.
 % local
 % -spec tls_app_connection(integer(), #{atom() => string()}, boolean(), integer(), string(), string(), boolean(), string()) -> tlsconnection().
 tls_app_connection(Fd, Ak, Client, Cipher, Alpn, Peer, Resumed, ResSecret) ->
+    Cks = tls_slot_from_key(maps:get('c-key', Ak, nil)),
+    Sks = tls_slot_from_key(maps:get('s-key', Ak, nil)),
+    Css = secret_slot_from_bytes(maps:get('c-ap', Ak, nil)),
+    Sss = secret_slot_from_bytes(maps:get('s-ap', Ak, nil)),
     make_tlsconnection(
         Fd,
         Client,
-        maps:get('c-key', Ak, nil),
+        "",
         maps:get('c-iv', Ak, nil),
-        maps:get('s-key', Ak, nil),
+        "",
         maps:get('s-iv', Ak, nil),
         tls_seq_zero(),
         tls_seq_zero(),
         maps:get('c-ap', Ak, nil),
         maps:get('s-ap', Ak, nil),
-        make_tlsconnmeta(nil, Cipher, Alpn, Peer, "", 0, 0, 0, Resumed, ResSecret, "", "", 0, 0)
+        make_tlsconnmeta(
+            nil,
+            Cipher,
+            Alpn,
+            Peer,
+            "",
+            0,
+            0,
+            0,
+            Resumed,
+            ResSecret,
+            "",
+            "",
+            0,
+            0,
+            Cks,
+            Sks,
+            Css,
+            Sss
+        )
     ).
 
 %% Send the client's second flight, then install application keys derived from the transcript through
@@ -2145,12 +2203,12 @@ acr_tls_server_cfg_opts(CertDer, Key, Opts) ->
         (al_truthy(TkOn) andalso ((Tlife =< 0) orelse (Tlife > 604800)))) of
         true -> nil;
         false ->
-            Tkey = case (not al_truthy(TkOn)) of
+            Tkey = case ((not al_truthy(TkOn)) orelse (not (Roots =:= nil orelse Roots =:= []))) of
                 true -> "";
                 false -> case (not (TkRaw =:= "")) of
                     true -> hmac_sha256(
                         tls_psk_ticket_key_32(TkRaw),
-                        ("alien-tls13-server-scope-v1" ++ bytes_u32_be(Tlife) ++ CertDer)
+                        ("alien-tls13-server-scope-v2" ++ bytes_u32_be(Tlife) ++ CertDer)
                     );
                     false -> sys_random_bytes(32)
                 end
@@ -2595,17 +2653,14 @@ tls_server_emit_ticket(Conn, Cfg, Rms, Cipher, Alpn, Peer) ->
             Stkt = make_tlsserverticket(Cipher, x509_now_seconds(), Life, AgeAdd, Psk, Alpn, Peer),
             Blob = tls_psk_seal_server_ticket(Tkey, Nonce12, Stkt),
             Nst = tls_psk_build_nst(Life, AgeAdd, Tnonce, Blob),
-            Seq = tls_write_hs(
-                tlsconnection_fd(Conn),
-                tlsconnection_s_key(Conn),
-                tlsconnection_s_iv(Conn),
-                tlsconnection_s_seq(Conn),
-                Nst,
-                0
-            ),
-            case (Seq =:= nil orelse Seq =:= []) of
-                true -> tls_abort(tlsconnection_fd(Conn));
-                false -> tls_update_seq(Conn, nil, Seq)
+            Rec = tls_seal_tx(Conn, 22, Nst),
+            Ok = case (Rec =:= nil orelse Rec =:= []) of
+                true -> nil;
+                false -> acr_tcp_write(tlsconnection_fd(Conn), Rec, 10000)
+            end,
+            case (Ok =:= nil orelse Ok =:= []) of
+                true -> tls_abort_conn_bang(Conn);
+                false -> tls_update_seq(Conn, nil, tls_seq_next(tlsconnection_s_seq(Conn)))
             end
     end.
 
@@ -2717,20 +2772,77 @@ tls_update_seq(C, ClientDir, Seq) ->
 
 %% RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor under the suite hash,
 %% restart its sequence at zero, and record whether this side now owes the peer a KeyUpdate.
+%% When live SecretSlots are installed, derives next secret/key/IV SecretSlot -> SecretSlot and wipes old slots.
 % local
 % -spec tls_rotate(tlsconnection(), boolean(), boolean()) -> tlsconnection().
 tls_rotate(C, ClientDir, Owed) ->
-    Nx = tls_next_traffic(
-        case al_truthy(ClientDir) of
-            true -> tlsconnection_c_secret(C);
-            false -> tlsconnection_s_secret(C)
-        end,
-        case al_truthy(ClientDir) of
-            true -> tlsconnection_c_key(C);
-            false -> tlsconnection_s_key(C)
-        end
-    ),
-    tls_set_dir(C, ClientDir, al_at(Nx, 0), al_at(Nx, 1), al_at(Nx, 2), tls_seq_zero(), Owed).
+    M = tlsconnection_meta(C),
+    Ks = case al_truthy(ClientDir) of
+        true -> tlsconnmeta_c_key_slot(M);
+        false -> tlsconnmeta_s_key_slot(M)
+    end,
+    Ss = case al_truthy(ClientDir) of
+        true -> tlsconnmeta_c_sec_slot(M);
+        false -> tlsconnmeta_s_sec_slot(M)
+    end,
+    case (Ss > 0) of
+        true ->
+            Nx = tls_slot_next_traffic(tlsconnmeta_cipher(M), Ss, Ks),
+            M1 = tlsconnmeta_with_update_owed(M, Owed),
+            M2 = case al_truthy(ClientDir) of
+                true -> tlsconnmeta_with_c_sec_slot(tlsconnmeta_with_c_key_slot(M1, al_at(Nx, 1)), al_at(Nx, 0));
+                false -> tlsconnmeta_with_s_sec_slot(tlsconnmeta_with_s_key_slot(M1, al_at(Nx, 1)), al_at(Nx, 0))
+            end,
+            make_tlsconnection(
+                tlsconnection_fd(C),
+                tlsconnection_client(C),
+                case al_truthy(ClientDir) of
+                    true -> "";
+                    false -> tlsconnection_c_key(C)
+                end,
+                case al_truthy(ClientDir) of
+                    true -> al_at(Nx, 2);
+                    false -> tlsconnection_c_iv(C)
+                end,
+                case al_truthy(ClientDir) of
+                    true -> tlsconnection_s_key(C);
+                    false -> ""
+                end,
+                case al_truthy(ClientDir) of
+                    true -> tlsconnection_s_iv(C);
+                    false -> al_at(Nx, 2)
+                end,
+                case al_truthy(ClientDir) of
+                    true -> tls_seq_zero();
+                    false -> tlsconnection_c_seq(C)
+                end,
+                case al_truthy(ClientDir) of
+                    true -> tlsconnection_s_seq(C);
+                    false -> tls_seq_zero()
+                end,
+                case al_truthy(ClientDir) of
+                    true -> "";
+                    false -> tlsconnection_c_secret(C)
+                end,
+                case al_truthy(ClientDir) of
+                    true -> tlsconnection_s_secret(C);
+                    false -> ""
+                end,
+                M2
+            );
+        false ->
+            Nx_1 = tls_next_traffic(
+                case al_truthy(ClientDir) of
+                    true -> tlsconnection_c_secret(C);
+                    false -> tlsconnection_s_secret(C)
+                end,
+                case al_truthy(ClientDir) of
+                    true -> tlsconnection_c_key(C);
+                    false -> tlsconnection_s_key(C)
+                end
+            ),
+            tls_set_dir(C, ClientDir, al_at(Nx_1, 0), al_at(Nx_1, 1), al_at(Nx_1, 2), tls_seq_zero(), Owed)
+    end.
 
 %% This endpoint's write sequence (the client direction for a client).
 % local
@@ -2761,9 +2873,27 @@ tls_claim(C, Dir, Retire) ->
         (not al_truthy(acr_tcp_owner_cas(tlsconnection_fd(C), Lane, E, Next)))) of
         true -> nil;
         false -> case ((not al_truthy(Retire)) andalso (Next =:= -1)) of
-            true -> tls_abort(tlsconnection_fd(C));
+            true -> tls_abort_conn_bang(C);
             false -> tlsconnection_with_meta(C, tlsconnmeta_with_epoch(M, Next))
         end
+    end.
+
+%% Effective key-length tag for record budget checks (16 AES-128, 33 AES-256, 32 ChaCha20).
+% local
+% -spec tls_dir_klen(tlsconnection(), boolean()) -> integer().
+tls_dir_klen(C, ClientDir) ->
+    M = tlsconnection_meta(C),
+    Sl = case al_truthy(ClientDir) of
+        true -> tlsconnmeta_c_key_slot(M);
+        false -> tlsconnmeta_s_key_slot(M)
+    end,
+    case (Sl > 0) of
+        true -> tls_slot_klen_tag(tlsconnmeta_cipher(M));
+        false ->
+            al_len(case al_truthy(ClientDir) of
+    true -> tlsconnection_c_key(C);
+    false -> tlsconnection_s_key(C)
+end)
     end.
 
 %% Seal one record of content type ct under this endpoint's current transmit key and sequence (nil when exhausted).
@@ -2771,35 +2901,40 @@ tls_claim(C, Dir, Retire) ->
 % -spec tls_seal_tx(tlsconnection(), integer(), string()) -> string() | nil.
 tls_seal_tx(C, Ct, Body) ->
     Client = tlsconnection_client(C),
-    Key = case al_truthy(Client) of
-        true -> tlsconnection_c_key(C);
-        false -> tlsconnection_s_key(C)
+    M = tlsconnection_meta(C),
+    Sl = case al_truthy(Client) of
+        true -> tlsconnmeta_c_key_slot(M);
+        false -> tlsconnmeta_s_key_slot(M)
     end,
     Seq = tls_write_seq(C),
-    case (tls_seq_count(Seq) >= tls_record_limit(al_len(Key), nil)) of
+    Iv = case al_truthy(Client) of
+        true -> tlsconnection_c_iv(C);
+        false -> tlsconnection_s_iv(C)
+    end,
+    case (tls_seq_count(Seq) >= tls_record_limit(tls_dir_klen(C, Client), nil)) of
         true -> nil;
         false ->
-            tls_seal(
-                Key,
-                case al_truthy(Client) of
-                    true -> tlsconnection_c_iv(C);
-                    false -> tlsconnection_s_iv(C)
-                end,
-                Seq,
-                Ct,
-                Body
-            )
+            case (Sl > 0) of
+                true -> tls_seal_slot(tlsconnmeta_cipher(M), Sl, Iv, Seq, Ct, Body);
+                false ->
+                    tls_seal(
+                        case al_truthy(Client) of
+                            true -> tlsconnection_c_key(C);
+                            false -> tlsconnection_s_key(C)
+                        end,
+                        Iv,
+                        Seq,
+                        Ct,
+                        Body
+                    )
+            end
     end.
 
 %% True once the next transmit record must be a KeyUpdate to keep the key within its RFC 8446 5.5 record budget.
 % local
 % -spec tls_tx_at_limit(tlsconnection()) -> boolean().
 tls_tx_at_limit(C) ->
-    Key = case al_truthy(tlsconnection_client(C)) of
-        true -> tlsconnection_c_key(C);
-        false -> tlsconnection_s_key(C)
-    end,
-    (tls_seq_count(tls_write_seq(C)) >= al_wrap((tls_record_limit(al_len(Key), nil) - 1))).
+    (tls_seq_count(tls_write_seq(C)) >= al_wrap((tls_record_limit(tls_dir_klen(C, tlsconnection_client(C)), nil) - 1))).
 
 %% Seal a KeyUpdate under the current transmit key, then switch this side's sending keys (RFC 8446 4.6.3),
 %% returning (next state . sealed record); sending it settles any owed update.
@@ -2821,18 +2956,33 @@ tls_seal_ku(C, Request) ->
         false -> al_cons(tls_rotate(C, tlsconnection_client(C), nil), Rec)
     end.
 
-%% Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-%% nil means the offset is no longer available to TLS and this batch must never be retried.
+%% Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+%% 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+%% offset is no longer available to TLS and this batch must never be retried.
 % local
 % !caps: !io
-% -spec tls_flush(tlsconnection(), list(string())) -> boolean().
-tls_flush(C, Acc) ->
+% -spec tls_flush(tlsconnection(), list(string()), integer()) -> boolean().
+tls_flush(C, Acc, Deadline) ->
     case (Acc =:= nil orelse Acc =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             begin
-                Pending = bytes_concat(lists:reverse(Acc)),
-                (acr_tcp_write_opt(tlsconnection_fd(C), Pending, 10000) =:= al_len(Pending))
+                Left = tls_ms_left(Deadline),
+                case (not (Left =:= 0)) of
+                    true ->
+                        begin
+                            Pending = bytes_concat(lists:reverse(Acc)),
+                            (acr_tcp_write_opt(
+    tlsconnection_fd(C),
+    Pending,
+    case (Left < 0) of
+        true -> 10000;
+        false -> Left
+    end
+) =:= al_len(Pending))
+                        end;
+                    false -> nil
+                end
             end
     end.
 
@@ -2871,17 +3021,21 @@ tls_seal_batch(C, Data, Off, Acc, N) ->
     end.
 
 %% Seal and write batches until data is sent. The transmit lane is already claimed, so only this call can seal
-%% these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
+%% these sequence numbers; a failed write is terminal (wiping all slots on c and any rotated successor before closing).
 % local
 % !caps: !io
-% -spec tls_write_loop(tlsconnection(), string(), integer()) -> tlsconnection() | nil.
-tls_write_loop(C, Data, Off) ->
+% -spec tls_write_loop(tlsconnection(), string(), integer(), integer()) -> tlsconnection() | nil.
+tls_write_loop(C, Data, Off, Deadline) ->
     B = tls_seal_batch(C, Data, Off, nil, 0),
-    case ((B =:= nil orelse B =:= []) orelse (not al_truthy(tls_flush(C, al_at(B, 2))))) of
-        true -> tls_abort(tlsconnection_fd(C));
-        false -> case (al_at(B, 1) >= al_len(Data)) of
-            true -> al_at(B, 0);
-            false -> tls_write_loop(al_at(B, 0), Data, al_at(B, 1))
+    case (B =:= nil orelse B =:= []) of
+        true -> tls_abort_conn_bang(C);
+        false -> case (not al_truthy(tls_flush(C, al_at(B, 2), Deadline))) of
+            true -> tls_wipe_conn_slots_bang(al_at(B, 0)),
+            tls_abort_conn_bang(C);
+            false -> case (al_at(B, 1) >= al_len(Data)) of
+                true -> al_at(B, 0);
+                false -> tls_write_loop(al_at(B, 0), Data, al_at(B, 1), Deadline)
+            end
         end
     end.
 
@@ -2894,7 +3048,22 @@ acr_tls_write(Conn, Data) ->
     C = tls_claim(Conn, 1, nil),
     case (C =:= nil orelse C =:= []) of
         true -> nil;
-        false -> tls_write_loop(C, Data, 0)
+        false -> tls_write_loop(C, Data, 0, -1)
+    end.
+
+%% Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+%% deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+%% nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+% !caps: !io
+% -spec acr_tls_write_deadline(tlsconnection(), string(), integer()) -> tlsconnection() | nil.
+acr_tls_write_deadline(Conn, Data, DeadlineNs) ->
+    C = tls_claim(Conn, 1, nil),
+    case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false -> case ((DeadlineNs =< 0) orelse (tls_ms_left(DeadlineNs) =:= 0)) of
+            true -> tls_abort_conn_bang(C);
+            false -> tls_write_loop(C, Data, 0, DeadlineNs)
+        end
     end.
 
 %% Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
@@ -2907,9 +3076,13 @@ acr_tls_key_update(Conn, RequestPeer) ->
         true -> nil;
         false ->
             Ku = tls_seal_ku(C, RequestPeer),
-            case ((not (Ku =:= nil orelse Ku =:= [])) andalso al_truthy(tls_flush(C, [al_cdr(Ku)]))) of
-                true -> al_car(Ku);
-                false -> tls_abort(tlsconnection_fd(Conn))
+            case (Ku =:= nil orelse Ku =:= []) of
+                true -> tls_abort_conn_bang(C);
+                false -> case al_truthy(tls_flush(C, [al_cdr(Ku)], -1)) of
+                    true -> al_car(Ku);
+                    false -> tls_wipe_conn_slots_bang(al_car(Ku)),
+                    tls_abort_conn_bang(C)
+                end
             end
     end.
 
@@ -2921,6 +3094,7 @@ acr_tls_handoff(Conn) ->
 
 %% Consume the original state and create write-only and read-only owners for the WSS actor pair.
 %% One CAS retires the original epoch and enables both lanes without losing buffered input or sequences.
+%% Each lane receives strictly its own direction's SecretSlots (zeroing the peer lane's slots) so wipes never race.
 % !caps: !io
 % -spec acr_tls_handoff_duplex(tlsconnection()) -> {tlsconnection(), tlsconnection()} | nil.
 acr_tls_handoff_duplex(Conn) ->
@@ -2928,9 +3102,18 @@ acr_tls_handoff_duplex(Conn) ->
     case ((tlsconnmeta_lane(M) =:= 0) andalso
         al_truthy(acr_tcp_owner_cas(tlsconnection_fd(Conn), 0, tlsconnmeta_epoch(M), -2))) of
         true ->
-            al_cons(tlsconnection_with_meta(Conn, tlsconnmeta_with_epoch(tlsconnmeta_with_lane(M, 1), -2)), tlsconnection_with_meta(
+            Cli = tlsconnection_client(Conn),
+            MTx0 = case al_truthy(Cli) of
+                true -> tlsconnmeta_with_s_sec_slot(tlsconnmeta_with_s_key_slot(M, 0), 0);
+                false -> tlsconnmeta_with_c_sec_slot(tlsconnmeta_with_c_key_slot(M, 0), 0)
+            end,
+            MRx0 = case al_truthy(Cli) of
+                true -> tlsconnmeta_with_c_sec_slot(tlsconnmeta_with_c_key_slot(M, 0), 0);
+                false -> tlsconnmeta_with_s_sec_slot(tlsconnmeta_with_s_key_slot(M, 0), 0)
+            end,
+            al_cons(tlsconnection_with_meta(Conn, tlsconnmeta_with_epoch(tlsconnmeta_with_lane(MTx0, 1), -2)), tlsconnection_with_meta(
     Conn,
-    tlsconnmeta_with_update_owed(tlsconnmeta_with_epoch(tlsconnmeta_with_lane(M, 2), 0), nil)
+    tlsconnmeta_with_update_owed(tlsconnmeta_with_epoch(tlsconnmeta_with_lane(MRx0, 2), 0), nil)
 ));
         false -> nil
     end.
@@ -2967,7 +3150,7 @@ tls_limit_self_check() ->
         tls_seq_zero(),
         Sec,
         Sec,
-        make_tlsconnmeta(nil, 4865, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0)
+        make_tlsconnmeta(nil, 4865, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0, 0, 0, 0, 0)
     ),
     B = tls_seal_batch(Conn, "hi", 0, nil, 0),
     Recs = case (B =:= nil orelse B =:= []) of
@@ -2997,7 +3180,7 @@ tls_limit_self_check() ->
         tls_seq_zero(),
         Sec,
         Sec,
-        make_tlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0)
+        make_tlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0, 0, 0, 0, 0)
     ),
     case (not (B =:= nil orelse B =:= [])) of
         true ->
@@ -3137,35 +3320,40 @@ tls_ph_apply(C, Msgs, Aligned, NowNs) ->
 % -spec tls_read_loop(tlsconnection(), integer(), list(string()), integer(), integer(), integer(), fun(() -> boolean())) -> {tlsconnection(), R} | nil.
 tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget, Notify) ->
     Client = tlsconnection_client(Conn),
+    M = tlsconnection_meta(Conn),
     Seq = case al_truthy(Client) of
         true -> tlsconnection_s_seq(Conn);
         false -> tlsconnection_c_seq(Conn)
+    end,
+    Rslot = case al_truthy(Client) of
+        true -> tlsconnmeta_s_key_slot(M);
+        false -> tlsconnmeta_c_key_slot(M)
     end,
     Rkey = case al_truthy(Client) of
         true -> tlsconnection_s_key(Conn);
         false -> tlsconnection_c_key(Conn)
     end,
-    case ((Budget =< 0) orelse (not al_truthy(tls_rx_budget_ok(Seq, Rkey)))) of
+    Rklen = tls_dir_klen(Conn, (not al_truthy(Client))),
+    case ((Budget =< 0) orelse
+        (not (al_truthy(tls_seq_ok(Seq)) andalso (tls_seq_count(Seq) < tls_record_limit(Rklen, true))))) of
         true -> nil;
         false ->
-            M = tlsconnection_meta(Conn),
             Rr = tls_buf_record(tlsconnection_fd(Conn), tlsconnmeta_rbuf(M), tlsconnmeta_roff(M), Deadline),
             Rec = case (Rr =:= nil orelse Rr =:= []) of
                 true -> nil;
                 false -> al_at(Rr, 0)
             end,
+            Riv = case al_truthy(Client) of
+                true -> tlsconnection_s_iv(Conn);
+                false -> tlsconnection_c_iv(Conn)
+            end,
             Dec = case (Rec =:= nil orelse Rec =:= []) of
                 true -> nil;
                 false ->
-                    tls_decrypt_record(
-                        Rec,
-                        Rkey,
-                        case al_truthy(Client) of
-                            true -> tlsconnection_s_iv(Conn);
-                            false -> tlsconnection_c_iv(Conn)
-                        end,
-                        Seq
-                    )
+                    case (Rslot > 0) of
+                        true -> tls_decrypt_record_slot(Rec, tlsconnmeta_cipher(M), Rslot, Riv, Seq);
+                        false -> tls_decrypt_record(Rec, Rkey, Riv, Seq)
+                    end
             end,
             case (Dec =:= nil orelse Dec =:= []) of
                 true -> nil;
@@ -3206,9 +3394,11 @@ tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget, Notify) ->
                                             false -> C2
                                         end,
                                         case (al_truthy(Signal) andalso (not al_truthy(Notify()))) of
-                                            true -> nil;
+                                            true ->
+                                                tls_wipe_conn_slots_bang(Ready),
+                                                nil;
                                             false ->
-                                                tls_read_loop(
+                                                Res = tls_read_loop(
                                                     Ready,
                                                     Deadline,
                                                     al_at(Sp, 1),
@@ -3216,7 +3406,13 @@ tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget, Notify) ->
                                                     al_at(Sp, 3),
                                                     al_wrap((Budget - 1)),
                                                     Notify
-                                                )
+                                                ),
+                                                case (Res =:= nil orelse Res =:= []) of
+                                                    true ->
+                                                        tls_wipe_conn_slots_bang(Ready),
+                                                        nil;
+                                                    false -> Res
+                                                end
                                         end
                                 end
                         end;
@@ -3227,7 +3423,11 @@ tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget, Notify) ->
                                     (al_len(Body) =:= 2) andalso
                                     (al_at(Body, 0) =:= 1) andalso
                                     (al_at(Body, 1) =:= 0))) of
-                                true -> al_cons(Next, case (Ct =:= 23) of
+                                true -> case ((not (Ct =:= 23)) andalso (tlsconnmeta_lane(tlsconnection_meta(Next)) =:= 2)) of
+                                    true -> tls_wipe_conn_slots_bang(Next);
+                                    false -> nil
+                                end,
+                                al_cons(Next, case (Ct =:= 23) of
     true -> Body;
     false -> eof
 end);
@@ -3364,7 +3564,7 @@ tls_post_hs_self_check() ->
         make_word64(0, 7),
         Sec,
         Sec,
-        make_tlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0)
+        make_tlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0, 0, 0, 0, 0)
     ),
     Ku = (bytes_byte(24) ++ bytes_u24_be(1) ++ bytes_byte(1)),
     Nst = (bytes_byte(4) ++ bytes_u24_be(15) ++ bytes_u32_be(3600) ++ bytes_u32_be(0) ++ bytes_byte(1) ++ "a" ++ bytes_u16_be(1) ++ "b" ++ bytes_u16_be(0)),
@@ -3391,7 +3591,7 @@ tls_post_hs_self_check() ->
             tls_seq_zero(),
             Sec,
             Sec,
-            make_tlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, Sec, "", "", 0, 0)
+            make_tlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, Sec, "", "", 0, 0, 0, 0, 0, 0)
         ),
         Sec,
         1796577727,
@@ -3436,7 +3636,7 @@ tls_post_hs_self_check() ->
         false -> nil
     end.
 
-%% Spend the RX state before opening records. Failed claimed reads close; rejected claims leave the socket alone.
+%% Spend the RX state before opening records. Failed claimed reads wipe slots & close; rejected claims leave socket alone.
 % local
 % !caps: (!io !e)
 % -spec tls_read_owned(tlsconnection(), integer(), fun(() -> boolean())) -> {tlsconnection(), R} | nil.
@@ -3447,7 +3647,7 @@ tls_read_owned(Conn, TimeoutMs, Notify) ->
         false ->
             Result = tls_read_loop(C, tls_deadline(TimeoutMs), nil, 0, -1, 32, Notify),
             case (Result =:= nil orelse Result =:= []) of
-                true -> tls_abort(tlsconnection_fd(C));
+                true -> tls_abort_conn_bang(C);
                 false -> Result
             end
     end.
@@ -3477,22 +3677,59 @@ acr_tls_read_duplex(Conn, TimeoutMs, Notify) ->
 % -spec tls_send_close(tlsconnection()) -> boolean().
 tls_send_close(C) ->
     Rec = tls_seal_tx(C, 21, bytes_u16_be(256)),
-    case (not (Rec =:= nil orelse Rec =:= [])) of true -> tls_flush(C, [Rec]); false -> nil end.
+    case (not (Rec =:= nil orelse Rec =:= [])) of true -> tls_flush(C, [Rec], -1); false -> nil end.
 
-%% Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
-%% on failure close immediately because the last write's offset may be unknown.
+%% Wipe all live SecretSlots on conn (idempotent no-op for already-wiped or 0 slots).
+% local
+% -spec tls_wipe_conn_slots_bang(tlsconnection()) -> boolean().
+tls_wipe_conn_slots_bang(C) ->
+    M = tlsconnection_meta(C),
+    tls_slot_wipe_all_bang(
+        tlsconnmeta_c_key_slot(M),
+        tlsconnmeta_s_key_slot(M),
+        tlsconnmeta_c_sec_slot(M),
+        tlsconnmeta_s_sec_slot(M)
+    ).
+
+%% Wipe all live SecretSlots on conn and abort the underlying socket, returning nil.
+% local
+% !caps: !io
+% -spec tls_abort_conn_bang(tlsconnection()) -> A | nil.
+tls_abort_conn_bang(C) ->
+    tls_wipe_conn_slots_bang(C),
+    tls_abort(tlsconnection_fd(C)).
+
+%% Export cipher and live SecretSlot handles #(cipher c-key-slot s-key-slot c-sec-slot s-sec-slot) for acr_grpc_tls.
+% -spec acr_tls_dir_slots(tlsconnection()) -> {integer(), integer(), integer(), integer(), integer()}.
+acr_tls_dir_slots(Conn) ->
+    M = tlsconnection_meta(Conn),
+    al_vec([
+        tlsconnmeta_cipher(M),
+        tlsconnmeta_c_key_slot(M),
+        tlsconnmeta_s_key_slot(M),
+        tlsconnmeta_c_sec_slot(M),
+        tlsconnmeta_s_sec_slot(M)
+    ]).
+
+%% Consume TLS state, send close_notify, and deterministically wipe all live SecretSlots.
 % !caps: !io
 % -spec acr_tls_close_notify(tlsconnection()) -> boolean().
 acr_tls_close_notify(Conn) ->
     C = tls_claim(Conn, 1, true),
-    case ((C =:= nil orelse C =:= []) orelse al_truthy(tls_send_close(C))) of
-        true -> (not (C =:= nil orelse C =:= []));
+    case (C =:= nil orelse C =:= []) of
+        true -> nil;
         false ->
-            tls_abort(tlsconnection_fd(C)),
-            nil
+            Ok = tls_send_close(C),
+            tls_wipe_conn_slots_bang(C),
+            case al_truthy(Ok) of
+                true -> true;
+                false ->
+                    tls_abort(tlsconnection_fd(C)),
+                    nil
+            end
     end.
 
-%% Consume the live state, send close_notify when possible and release the socket once.
+%% Consume the live state, send close_notify when possible, wipe all live SecretSlots, and release the socket once.
 % !caps: !io
 % -spec acr_tls_close(tlsconnection()) -> boolean().
 acr_tls_close(Conn) ->
@@ -3501,13 +3738,14 @@ acr_tls_close(Conn) ->
         true -> nil;
         false ->
             tls_send_close(C),
+            tls_wipe_conn_slots_bang(C),
             acr_tcp_close(tlsconnection_fd(C))
     end.
 
-%% Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
-%% fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+%% Deterministically wipe all SecretSlots and return a scrubbed handle with empty strings and retired fd/epoch.
 % -spec acr_tls_scrub(tlsconnection()) -> tlsconnection().
 acr_tls_scrub(Conn) ->
+    _W = tls_wipe_conn_slots_bang(Conn),
     M = tlsconnection_meta(Conn),
     make_tlsconnection(
         -1,
@@ -3533,6 +3771,10 @@ acr_tls_scrub(Conn) ->
             "",
             "",
             "",
+            0,
+            0,
+            0,
+            0,
             0,
             0
         )

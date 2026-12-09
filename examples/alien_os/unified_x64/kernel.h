@@ -45,6 +45,10 @@ extern i64 upt_tomb(void *pt, i64 pn, i64 va);
 extern i64 elf_hdr_check(const void *img, i64 n);
 extern i64 elf_phdr_check(const void *img, i64 n, i64 i);
 extern i64 vq_reset(void *q, i64 qn);
+extern i64 vq_desc(void *q, i64 qn, i64 i, i64 addr, i64 ln, i64 fnx);
+extern i64 vq_publish(void *q, i64 qn, i64 head);
+extern i64 vq_take(void *q, i64 qn);
+extern i64 vdev_reset(void *mmio, i64 mn);
 extern i64 vdev_init(void *mmio, i64 mn, i64 dev, i64 qpa, i64 nq);
 extern i64 vdev_isr(void *mmio, i64 mn);
 extern i64 vdev_notify(void *mmio, i64 mn, i64 q);
@@ -52,15 +56,57 @@ extern i64 blk_submit(void *q, i64 qn, i64 qpa, i64 sector, i64 data_op, i64 n);
 extern i64 blk_done(void *q, i64 qn);
 extern i64 net_post(void *q, i64 qn, i64 addr, i64 len, i64 rx);
 extern i64 net_done(void *q, i64 qn);
+extern i64 vgpu_submit_cmd(void *q, i64 qn, i64 cmd_pa, i64 cmd_len, i64 resp_pa, i64 resp_len);
+extern i64 vgpu_poll_resp(void *q, i64 qn);
+extern i64 vgpu_rect_safe(i64 xy, i64 wh, i64 lim);
+extern i64 vinp_post_event(void *q, i64 qn, i64 evt_pa);
+extern i64 vinp_poll_event(void *q, i64 qn);
+extern i64 cap32_mint(void *tbl, i64 tn, const void *objs, i64 on, i64 slot_oid, i64 rights_flags);
+extern i64 cap32_check_consume(void *tbl, i64 tn, const void *objs, i64 on, i64 handle, i64 req);
+extern i64 cap32_revoke_slot(void *tbl, i64 tn, i64 slot);
 extern i64 ioapic_route(void *io, i64 ion, i64 pin, i64 lo, i64 dest);
 extern i64 ioapic_mask(void *io, i64 ion, i64 pin, i64 masked);
+
+/* ---- Capstone Typed Alien-S leaves (capstone_leaves.aln) ---- */
+extern i64 cap_sha256(const void *msg, i64 mlen, void *out, i64 out_len, void *scratch, i64 scratch_len);
+extern i64 cap_crc32c(const void *buf, i64 buf_len, i64 blen);
+extern i64 cap_ed25519_verify(const void *pksig, i64 pksig_len, const void *msg, i64 mlen, void *scratch, i64 scratch_len);
+extern i64 cap_aosc_valid(const void *buf, i64 buf_len);
+extern i64 cap_aosc_check(const void *buf, i64 buf_len);
+extern i64 cap_aosslot1_frame_check(const void *hdr, i64 hdr_len, i64 slot_cap);
+extern i64 cap_aosb1_leaf(const void *chunk, i64 clen, void *out, i64 out_len, void *scratch, i64 scratch_len);
+extern i64 cap_aosb1_node(const void *children, i64 clen, void *out, i64 out_len, void *scratch, i64 scratch_len);
+extern i64 cap_ba_release_admit(const void *args, i64 args_len);
+extern i64 cap_egress_allowed(const void *args, i64 args_len);
+extern i64 cap_ui_commit_allowed(const void *args, i64 args_len);
+extern i64 cap_ui_consent_admit(const void *args, i64 args_len);
+extern i64 cap_ui_activation_ok(const void *args, i64 args_len);
+extern i64 capstone_consent_mint_admit(const void *args, i64 args_len);
+extern i64 ipc_ring_push32(void *ring, i64 ring_len, const void *desc_in, i64 desc_len);
+extern i64 ipc_take32(void *ring, i64 ring_len, void *out, i64 out_len);
+extern i64 ipc_retire32(void *ring, i64 ring_len, i64 src_dom_id, i64 src_dom_gen);
+extern i64 os_net_zone_v4(i64 a, i64 b, i64 c, i64 d);
+extern i64 os_net_zone_ok(i64 zone, i64 cap_zones, i64 untrusted, i64 lo_dev);
+extern i64 os_net_prov_ok(i64 dom_hwm, i64 dom_fhwm, i64 dom_sinks, i64 req_sink);
+extern i64 os_net_dial_allowed_core(const void *args, i64 args_len);
+extern i64 os_net_tx_chunk_ok(const void *args, i64 args_len);
+extern i64 os_net_rx_chunk_ok(const void *args, i64 args_len);
+extern i64 capstone_export_admit(void *tbl, i64 tbl_len, const void *objs, i64 objs_len, const void *args, i64 args_len);
+
+/* ---- Privileged D4a x86-64 ISA leaves (kernel_emit.aln xa-uk-isa-src) ---- */
+extern i64 uk_in8(i64 port);
+extern i64 uk_out8(i64 port, i64 val);
+extern i64 uk_out16(i64 port, i64 val);
+extern i64 uk_rdtsc(void);
+extern i64 uk_rdmsr(i64 msr);
+extern i64 uk_wrmsr(i64 msr, i64 val);
 
 #define LAPIC ((void *)(uintptr_t)G_LAPIC)
 #define LAPIC_LEN 4096
 #define PG 4096ull
 #define NX_BIT (1ull << 63)
 #define OBJS_LEN 1024       /* 64 x 16-byte ObjEntry */
-#define CAPS_DOM 512        /* 16 x 32-byte CapSlot per domain */
+#define CAPS_DOM 1024       /* 32 x 32-byte CapSlot per domain */
 #define OBJ_DOM(d) (16 + (d))
 #define IPC_RING_LEN 208    /* 16-byte header + 8 x 24-byte descriptors */
 #define OBJ_CONSOLE 0
@@ -71,15 +117,17 @@ extern i64 ioapic_mask(void *io, i64 ion, i64 pin, i64 masked);
 #define OBJ_IRQ_NET 5
 #define OBJ_DMA 6
 #define OBJ_SHARED 7
+#define OBJ_NETBROKER 8
+#define OBJ_KIND_NETBROKER 9
 
 /* GS_BASE points here: gs:0 self, gs:8 CPU index, gs:16 SYSCALL stack top, gs:24 user RSP scratch. */
 struct percpu {
     struct percpu *self;
     u64 cpu, kstack, uscratch;
     u64 apic, cr3;
-    volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd, prot_gen;
+    volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd, prot_gen, cr3_gen;
     volatile u64 cr0, cr4, efer, xcr0, lstar, star, fmask;
-    u64 tick_cycles, ticks, shoot_ipis, faults, kicks, syscalls, sysret_fast, sysret_slow;
+    u64 tick_cycles, ticks, shoot_ipis, faults, kicks, syscalls, sysret_fast, sysret_slow, dirty_faults;
 } __attribute__((aligned(64)));
 
 enum dom_end { END_NONE, END_EXIT, END_FAULT, END_KILLED, END_GUARD };
@@ -89,6 +137,17 @@ struct dom {
     u32 cpu_mask, move_slots, move_pending, caps_granted;
     u64 fvec, ferr, fcr2, frip, pages;
     u8 ring[IPC_RING_LEN];
+    /* Capstone certified-mode metadata (untouched in legacy !capstone_mode). */
+    u32 dom_id, role_kind, untrusted, ipc_closed, ipc_in_flight, ring_reserved, svc_ready, quarantined;
+    u64 dom_gen, ready_ver, active_syscalls;
+    u32 dom_hwm, dom_fhwm, dom_sinks_ceil;
+    int inp_wait;
+    u8 inp_restarted;
+    u64 inp_deadline_ns;
+    u8 ring32[528];
+    u64 move_pa[16];
+    u8 move_slot_state[16];
+    u64 move_slot_owner_gen[16];
 };
 
 /* ---- kernel.c ---- */
@@ -96,13 +155,19 @@ extern struct percpu percpu[MAX_CPUS];
 extern u8 st[ST_LEN];
 extern u8 mbox[MBOX_LEN];
 extern volatile u32 sched_lock, print_lock;
-extern u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits;
+extern volatile u64 flag_leaks;
+extern u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
+extern u64 g_max_vcpu_tsc_skew_us;
 extern u64 kernel_pml4[512], kernel_pdpt[512];
 void *memset(void *dst, int byte, size_t len);
 void *memcpy(void *dst, const void *src, size_t len);
 void spin_lock(volatile u32 *l);
 void spin_unlock(volatile u32 *l);
+u64 spin_lock_irqsave(volatile u32 *l);
+void spin_unlock_irqrestore(volatile u32 *l, u64 rf);
 u64 rdtsc(void);
+void check_entry_flags(void);
+u64 umip_cpuid_bit(void);
 unsigned cpu_id(void);
 void invlpg(u64 va);
 u64 g64(const u8 *p, u64 off);
@@ -138,6 +203,9 @@ void cmd_prot(void);
 extern struct dom doms[ST_ND];
 extern u8 objs[OBJS_LEN];
 extern u8 caps_all[ST_ND * CAPS_DOM];
+extern volatile u32 frame_lock;
+extern u8 frame_owner[G_POOL_FRAMES];
+extern u8 dma_owner[G_DMA_USER_FRAMES];
 void dom_boot(void);
 i64 dom_spawn(const u8 *img, u64 len, int parent, u32 capmask, u32 aff, const u64 arg[3], int peer);
 const char *spawn_reason(i64 rc);
@@ -153,21 +221,82 @@ int dom_map_shared(unsigned d, u64 phys);
 void dom_irq_wake(int owner, unsigned which);
 u64 frame_alloc(u8 owner);
 void frame_free(u64 pa);
+void frame_free_locked(u64 pa);
+u64 dma_alloc(unsigned d);
+void dma_free(u64 pa);
+void dma_free_locked(u64 pa);
+int dom_as_create(unsigned d);
+i64 dom_map_fresh(unsigned d, u64 va, i64 flags);
+i64 dom_elf_plan(const u8 *img, u64 n, u64 *nload);
+i64 dom_elf_map(unsigned d, const u8 *img, u64 n);
+int dom_copy_from_user(unsigned d, void *dst, u64 va, u64 len);
+int dom_copy_to_user(unsigned d, u64 va, const void *src, u64 len);
 extern const u8 img_bench[], img_bench_end[];
 
 /* ---- kdev.c ---- */
-extern volatile u64 irq_count[2], irq_spurious;
+extern volatile u64 irq_count[4], irq_spurious;
 void dev_boot(void);
 void dev_irq(unsigned which);
 int dev_blk_ok(void);
 int dev_net_ok(void);
+int dev_gpu_ok(void);
+int dev_inp_ok(void);
+void cmd_gpuinput(void);
 i64 blk_kernel_read(u64 sector, u64 bytes);
+i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms);
 i64 dev_io(unsigned d, u64 obj, u64 op, u64 arg, u64 phys);
 i64 irq_register(unsigned which, unsigned d);
 i64 irq_ack(unsigned which, unsigned d);
 i64 irq_take(unsigned which, unsigned d);
 void dev_release(unsigned d);
 void cmd_irqs(void);
+i64 capstone_blk_reset_sync(u64 timeout_ms);
+i64 capstone_blk_init(u64 caller_dom_gen);
+i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys);
+i64 capstone_blk_irq_gate(unsigned which, unsigned d, u64 caller_dom_gen, int is_ack);
+i64 capstone_net_irq_gate(unsigned d, u64 caller_dom_gen, int is_ack);
+void capstone_net_clear_owner(unsigned d);
+void capstone_net_mask_pin(int masked);
+i64 capstone_net_reset_sync(u64 timeout_ms);
+int capstone_net_reinit_queues(void);
+void capstone_blk_close_locked(u64 dying_dom_gen);
+void capstone_blk_quarantine_latch_locked(void);
+int capstone_dma_quarantined(void);
+int capstone_blk_saw_needs_reset(void);
+int capstone_blk_saw_cfg_irq(void);
+void capstone_blk_clear_owner(unsigned d);
+int capstone_gpu_boot_init(void);
+void capstone_inp_boot_init(void);
+i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 rh, u64 buf_va, u64 timeout_ms);
+i64 capstone_gpu_emergency_takeover(u64 timeout_ms);
+int capstone_display_quarantined(void);
+int capstone_inp_try_pop(void *out32);
+int capstone_inp_arm_wait(unsigned d, void *out32);
+void capstone_inp_clear_waiter(unsigned d);
+#ifdef CAPSTONE_W1_TESTS
+void capstone_inp_test_inject_overflow(void);
+#endif
+
+/* ---- kcapstone.c ---- */
+_Noreturn void capstone_boot_stage1(void);
+void capstone_timer_tick(void);
+void capstone_cut1_fault(u64 *f, unsigned c, u64 vec);
+int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f);
+int capstone_reaper_step(void);
+void capstone_inp_wake_slot(unsigned slot);
+
+/* ---- knetbroker.c ---- */
+void netbroker_boot_init(void);
+int netbroker_step(void);
+void netbroker_timer_tick(u64 now_ns);
+void netbroker_on_irq(void);
+int netbroker_nic_is_live_locked(u64 caller_dom_gen);
+void netbroker_nic_set_owner_locked(u64 new_dom_gen);
+void netbroker_nic_close_locked(u64 dying_dom_gen);
+void netbroker_nic_cut2_post(unsigned slot, u64 dying_dom_gen, int quiesced);
+void netbroker_handle_send_from_user(unsigned d, u64 *f, u64 cap, u64 msg, u64 va);
+void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 rtok, int t_idx);
+i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg);
 
 /* ---- kshell.c ---- */
 _Noreturn void shell_loop(void);

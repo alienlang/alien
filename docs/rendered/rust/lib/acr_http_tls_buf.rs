@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 7 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 8 fns, 0 structs | 6 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -19,7 +19,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_tls_buf {
-    // export: tls-read-chunk, tls-tail, tls-gather-delim
+    // export: tls-read-chunk, tls-read-chunk-dl, tls-tail, tls-gather-delim
 
     use acr_tls as tls;
 
@@ -50,40 +50,50 @@ pub mod acr_http_tls_buf {
         }
     }
 
-    /// Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-    /// inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-    /// stream, so it must keep the reader going rather than close the request like an authenticated
-    /// close_notify would.
+    /// Skip legal empty application records under one deadline. TLS reports every terminal failure as nil,
+    /// so classify expiry by the clock and never read again from a state whose read returned nil.
     // local
     // !caps: !io
-    fn tls_read_chunk_loop(conn: tls::Tlsconnection, deadline_ns: i64, rem_empty: i64) -> P {
-        let result = {
-            let rd = tls::acr_tls_read(conn, tls_chunk_ms_left(deadline_ns));
-            if rd.is_none() {
-                None
-            } else if al_eq(tail(rd), sym("eof")) {
-                cons(head(rd), "")
-            } else if (!stringp(tail(rd))) {
-                None
-            } else if (tail(rd).len() == 0) {
-                if (rem_empty <= 0) {
-                    None
-                } else {
-                    tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)))
-                }
-            } else {
-                cons(head(rd), tail(rd))
-            }
-        };
-        debug_assert!(al_truthy(&(pair(tls::tlsconnection, str))));
-        result
+    fn tls_read_chunk_loop(conn: tls::Tlsconnection, deadline_ns: i64, rem_empty: i64, poll: bool) -> (Symbol, tls::Tlsconnection, String) {
+        let ms = tls_chunk_ms_left(deadline_ns);
+        let rd = (if ((ms == 0) && (!al_truthy(&(poll)))) { None } else { tls::acr_tls_read(conn, ms) });
+        if rd.is_none() {
+            vec![(if (tls_chunk_ms_left(deadline_ns) == 0) { sym("timeout") } else { sym("err") }), conn, ""]
+        } else if al_eq(tail(rd), sym("eof")) {
+            vec![sym("ok"), head(rd), ""]
+        } else if (!stringp(tail(rd))) {
+            vec![sym("err"), head(rd), ""]
+        } else if (tail(rd).len() > 0) {
+            vec![sym("ok"), head(rd), tail(rd)]
+        } else if (rem_empty > 0) {
+            tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)), poll)
+        } else {
+            let _ = tls::acr_tls_close(head(rd));
+            vec![sym("err"), head(rd), ""]
+        }
     }
 
-    /// Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-    /// means authenticated close_notify EOF (never an empty record).
+    /// Read one TLS chunk under an absolute deadline; negative deadlines are already expired, not infinite.
+    // !caps: !io
+    pub fn tls_read_chunk_dl(conn: tls::Tlsconnection, deadline_ns: i64) -> (Symbol, tls::Tlsconnection, String) {
+        if (deadline_ns < 0) {
+            vec![sym("timeout"), conn, ""]
+        } else {
+            tls_read_chunk_loop(conn, deadline_ns, 16, None)
+        }
+    }
+
+    /// Legacy chunk result collapsing timeout and error to nil; zero timeout permits a nonblocking read.
     // !caps: !io
     pub fn tls_read_chunk(conn: tls::Tlsconnection, timeout_ms: i64) -> P {
-        let result = tls_read_chunk_loop(conn, tls_chunk_deadline(timeout_ms), 16);
+        let result = {
+            let r = tls_read_chunk_loop(conn, tls_chunk_deadline(timeout_ms), 16, (timeout_ms == 0));
+            if al_eq(al_at(r, 0), sym("ok")) {
+                cons(al_at(r, 1), al_at(r, 2))
+            } else {
+                None
+            }
+        };
         debug_assert!(al_truthy(&(pair(tls::tlsconnection, str))));
         result
     }

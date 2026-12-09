@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 152 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 162 fns, 0 structs | 13 effectful]
 -module(alien_mod).
--export([xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_movdqu_xrip/8, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps_map/3, xa_xao_map_to_pairs/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_gen_std_refs/1, xa_xao_seed_gen_refs/2, xa_xao_gen_ref_externs/3, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_mv_bnd_names/2, xa_xao_mk_eta_params/3, xa_xao_effpoly_param_mask/3, xa_xao_fn_cap_mask/2, xa_xao_eff_fn_arity/4, xa_xao_eta_wrap_fn/4, xa_xao_eta_wrap_call_args/6, xa_xao_eta_wrap_apply_args/7, xa_xao_callee_eff_mask/5, xa_xao_eta_eval/6, xa_xao_eta_cond_start/7, xa_xao_eta_case_start/9, xa_xao_eta_cont/5, xa_xao_eta_expr_list/6, xa_xao_eta_funs_loop/5, xa_xao_eta_wrap_effpoly_mod/1, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_dbase_pin_ok_p/1, xa_xao_t21_vec_head_p/1, xa_xao_t21_lenvec_head_p/1, xa_xao_t21_rec_head_p/1, xa_xao_t21_direct_vlin_len/1, xa_xao_t21_rec_fields_push/2, xa_xao_t21_dyn_push/2, xa_xao_t21_desc_str_p/1, xa_xao_t21_types_chk/2, xa_xao_t21_where_types/2, xa_xao_t21_def_types/2, xa_xao_t21_tmethods_types/2, xa_xao_t21_binds_types/2, xa_xao_t21_data_types/3, xa_xao_t21_defs_links_types/3, xa_xao_t21_meta_types/1, xa_xao_t21_meta_needs_p/1, xa_xao_t21_stub_needs_p/1, xa_xao_t21_unit_ok_p/1, xa_xao_t21_chk_marker/4, xa_xao_chk_meta_item_p/3, xa_xao_chk_ifitems_grp/5, xa_xao_chk_ifitems/1, xa_xao_drop_unit_items/2, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/3, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/7, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3]).
+-export([xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_movdqu_xrip/8, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps_map/3, xa_xao_map_to_pairs/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_gen_std_refs/1, xa_xao_seed_gen_refs/2, xa_xao_gen_ref_externs/3, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_mv_bnd_names/2, xa_xao_mk_eta_params/3, xa_xao_effpoly_param_mask/3, xa_xao_fn_cap_mask/2, xa_xao_eff_fn_arity/4, xa_xao_eta_wrap_fn/4, xa_xao_eta_wrap_call_args/6, xa_xao_eta_wrap_apply_args/7, xa_xao_callee_eff_mask/5, xa_xao_eta_eval/6, xa_xao_eta_cond_start/7, xa_xao_eta_case_start/9, xa_xao_eta_cont/5, xa_xao_eta_expr_list/6, xa_xao_eta_funs_loop/5, xa_xao_eta_wrap_effpoly_mod/1, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_dbase_pin_ok_p/1, xa_xao_t21_vec_head_p/1, xa_xao_t21_lenvec_head_p/1, xa_xao_t21_rec_head_p/1, xa_xao_t21_direct_vlin_len/1, xa_xao_t21_rec_fields_push/2, xa_xao_t21_dyn_push/2, xa_xao_t21_desc_str_p/1, xa_xao_t21_types_chk/2, xa_xao_t21_where_types/2, xa_xao_t21_def_types/2, xa_xao_t21_tmethods_types/2, xa_xao_t21_binds_types/2, xa_xao_t21_data_types/3, xa_xao_t21_defs_links_types/3, xa_xao_t21_meta_types/1, xa_xao_t21_meta_needs_p/1, xa_xao_t21_stub_needs_p/1, xa_xao_t21_unit_ok_p/1, xa_xao_t21_chk_marker/4, xa_xao_chk_meta_item_p/3, xa_xao_chk_ifitems_grp/5, xa_xao_chk_ifitems/1, xa_xao_drop_unit_items/2, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/3, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/7, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3, xa_cli_fp_contract/0, xa_cli_fp_contract_loop/2, xa_xao_fp_contract_key/1, xa_xao_cmod_fp_contract_mode/2, xa_xao_cmod_fp_contract/1, xa_xao_cflags_put11/4, xa_cmod_fp_contract_key/1, xa_xao_abi_desc_emit/4, xa_xao_abi_entry_stale_rebuild/1]).
 
 %% Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 xa_xao_text_rel5(Opc, Lbl, Pos, Rem, Tbl, Chs, Defs, Rels) ->
@@ -706,7 +706,29 @@ xa_pk_bytes_loop(Val, Cnt, Acc) ->
         end
     end.
 
-%% Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
+%% Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order.
+% local
+xa_pvec_chunk_bytes_loop(Pvec, Plen, Rvec, Rlen, Pi, Ri, Acc) ->
+    case (Pi >= Plen) of
+        true -> Acc;
+        false ->
+            HasRel = ((Ri < Rlen) andalso (Pi =:= al_at(Rvec, Ri))),
+            V = case al_truthy(HasRel) of
+                true -> al_at(Rvec, al_wrap((Ri + 1)));
+                false -> al_at(Pvec, Pi)
+            end,
+            Nri = case al_truthy(HasRel) of
+                true -> al_wrap((Ri + 2));
+                false -> Ri
+            end,
+            Acc1 = case (V < 0) of
+                true -> xa_zero_bytes_loop((0 - V), Acc);
+                false -> xa_pk_bytes_loop(V, (V bsr 56), Acc)
+            end,
+            xa_pvec_chunk_bytes_loop(Pvec, Plen, Rvec, Rlen, al_wrap((Pi + 1)), Nri, Acc1)
+    end.
+
+%% Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
 xa_chunks_to_bytes_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
@@ -718,12 +740,20 @@ xa_chunks_to_bytes_loop(Xs, Acc) ->
             Ch = al_car(Xs),
             case is_list(Ch) of
                 true -> xa_chunks_to_bytes_loop(al_cdr(Xs), al_cons(Ch, Acc));
-                false -> case (Ch < 0) of
-                    true -> xa_chunks_to_bytes_loop(al_cdr(Xs), xa_zero_bytes_loop((0 - Ch), Acc));
-                    false -> Cnt = (Ch bsr 56),
-                    case (Cnt =:= 4) of
-                        true -> xa_chunks_to_bytes_loop(al_cdr(Xs), al_cons(bytes_u32((Ch band 4294967295)), Acc));
-                        false -> xa_chunks_to_bytes_loop(al_cdr(Xs), xa_pk_bytes_loop(Ch, Cnt, Acc))
+                false -> case (is_tuple(Ch) andalso element(1, Ch) =:= al_vec) of
+                    true -> Pvec = al_at(Ch, 0),
+                    Rvec = al_at(Ch, 1),
+                    xa_chunks_to_bytes_loop(
+                        al_cdr(Xs),
+                        xa_pvec_chunk_bytes_loop(Pvec, al_len(Pvec), Rvec, al_len(Rvec), 0, 0, Acc)
+                    );
+                    false -> case (Ch < 0) of
+                        true -> xa_chunks_to_bytes_loop(al_cdr(Xs), xa_zero_bytes_loop((0 - Ch), Acc));
+                        false -> Cnt = (Ch bsr 56),
+                        case (Cnt =:= 4) of
+                            true -> xa_chunks_to_bytes_loop(al_cdr(Xs), al_cons(bytes_u32((Ch band 4294967295)), Acc));
+                            false -> xa_chunks_to_bytes_loop(al_cdr(Xs), xa_pk_bytes_loop(Ch, Cnt, Acc))
+                        end
                     end
                 end
             end
@@ -2896,7 +2926,7 @@ xa_xao_unpack_extforms(Extforms) ->
                     true -> _Ok1 = xa_xao_chk_extalist(al_car(Extforms)),
                     RawItems = al_car(al_cdr(Extforms)),
                     _Ok2 = xa_xao_chk_ifitems(RawItems),
-                    Items = xa_nte_items(RawItems),
+                    Items = xa_xao_abi_entry_stale_rebuild(xa_nte_items(RawItems)),
                     _T18 = xa_tref_chk_items_t18(Items, nil, nil),
                     al_cons(al_car(Extforms), Items);
                     false -> error("Malformed XAO extforms: unexpected trailing forms")
@@ -3014,9 +3044,13 @@ xa_xao_a64_ext_sigs_loop(Extlist, LocalSet, MvRetMap, Acc) ->
                 true -> al_cdr(Raw);
                 false -> 0
             end,
-            Cmask0 = case (is_list(Rest) andalso Rest =/= []) of
+            Crest = case (is_list(Rest) andalso Rest =/= []) of
                 true -> al_cdr(Rest);
                 false -> 0
+            end,
+            Cmask0 = case (is_list(Crest) andalso Crest =/= []) of
+                true -> al_car(Crest);
+                false -> Crest
             end,
             Cmask = case is_number(Cmask0) of
                 true -> Cmask0;
@@ -3114,9 +3148,13 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
         true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
         false -> Mod0a
     end,
-    Mod0 = xa_cmod_upd(Mod0b, ':objpfx', Objid),
+    Mod0 = xa_be_a64_cmod_with_lse(
+        xa_xao_cmod_fp_contract(xa_cmod_upd(Mod0b, ':objpfx', Objid)),
+        xa_be_a64_cli_lse_p()
+    ),
     Mod0e = xa_xao_seed_externs(Extalist, Mod0),
     Mod1a = xa_xif_scan_unit(Mforms, Objid, xa_tgx_ext_items(Ifitems), Ifm, Privmap, Mod0e),
+    _Ffi = xa_ffi_validate_mod(Mod1a),
     GenRefs = xa_xao_gen_std_refs(xa_cmod_xcmfuns(Mod1a)),
     Mod1 = xa_rstl_lower_cmod(xa_xao_seed_gen_refs(GenRefs, Mod1a)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, nil)),
@@ -3144,12 +3182,17 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
     FnLblMap0 = xa_xao_a64_overlay_map(maps:keys(FnLblMapLoc), FnLblMapLoc, FnLblMapExt),
     DataMap = xa_be_a64_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
+    VerifyIr = xa_cli_verify_ir_p(),
+    _Verify = case al_truthy(VerifyIr) of
+        true -> xa_air_m4b_require_verified(xa_air_verify_mod_ext_opts(Lmod, nil, ExtSigs));
+        false -> true
+    end,
     Lfuncs = xa_air_mod_funcs(Lmod),
     FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Lfuncs, FnLblMap0, Objid, 0),
     LamDacc = xa_air_emit_lam_clos_loop(Lfuncs, FnLblMap, TopFn, xa_cmod_xcmfuns(Mod1ty), xa_cmod_xcmdata(Mod1ty)),
     Cmod0b = xa_be_a64_cmod_set_data(Mod1ty, LamDacc),
     FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
-    URes = xa_be_a64_compile_mod_loop_opts(al_car(FSp), FnLblMap, DataMap, Cmod0b, nil, nil, nil),
+    URes = xa_be_a64_compile_mod_loop_opts(al_car(FSp), FnLblMap, DataMap, Cmod0b, nil, VerifyIr, nil),
     UPl = case al_truthy(xa_air_err_p(URes)) of
         true -> error(al_cdr(URes));
         false -> al_cdr(URes)
@@ -3158,7 +3201,7 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
     Cmod0c1 = xa_be_a64_cmod_reset_code(al_nth(1, UPl)),
     TRes = case al_null(al_cdr(FSp)) of
         true -> xa_air_ok([nil, Cmod0c1]);
-        false -> xa_be_a64_compile_mod_loop_opts(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, nil, nil)
+        false -> xa_be_a64_compile_mod_loop_opts(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, VerifyIr, nil)
     end,
     TPl = case al_truthy(xa_air_err_p(TRes)) of
         true -> error(al_cdr(TRes));
@@ -3211,10 +3254,15 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
         false -> xa_be_a64_enc_data_xao(Ca)
     end,
     Expnames = xa_export_names_for(Mod5),
-    case al_truthy(Xao7P) of
-        true -> xa_xao7_format(Objid, Initlbl, nil, Tres, Gres, Mres, Cres, Expnames, Mod5, true, UserTextEnd);
-        false -> xa_xao_format_a64(Objid, Initlbl, Tres, Gres, Mres, Cres, Expnames, Mod5, UserTextEnd)
-    end.
+    xa_xao_abi_desc_emit(
+        Mod5,
+        Lmod,
+        Xao7P,
+        case al_truthy(Xao7P) of
+            true -> xa_xao7_format(Objid, Initlbl, nil, Tres, Gres, Mres, Cres, Expnames, Mod5, true, UserTextEnd);
+            false -> xa_xao_format_a64(Objid, Initlbl, Tres, Gres, Mres, Cres, Expnames, Mod5, UserTextEnd)
+        end
+    ).
 
 %% Compile one AArch64 module into `XAO1` text format.
 % !caps: (!jit !io !try)
@@ -3227,11 +3275,12 @@ xa_compile_xao7_a64_core(Forms0, Objid, Extalist, Forcehooks, Ifitems) ->
     xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, true, nil).
 
 %% Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
+% !caps: (!io !try)
 xa_compile_rt_xao_a64_fmt(Xao7P) ->
     RtPr = xa_air_rt_full_mod_and_lbl_map("aarch64"),
     RtMod = al_car(RtPr),
     RtFnLblMap = al_cdr(RtPr),
-    Cmod0 = xa_cmod_upd(xa_cmod_new(), ':objpfx', "_rt_"),
+    Cmod0 = xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), ':objpfx', "_rt_"), xa_be_a64_cli_lse_p()),
     RtRes = xa_be_a64_compile_mod_par_opts(RtMod, RtFnLblMap, Cmod0, nil, true, nil, nil),
     RtPl = case al_truthy(xa_air_err_p(RtRes)) of
         true -> error(al_cdr(RtRes));
@@ -3272,10 +3321,12 @@ xa_compile_rt_xao_a64_fmt(Xao7P) ->
     end.
 
 %% Compile the AArch64 runtime into `XAO1` text format.
+% !caps: (!io !try)
 xa_compile_rt_xao_a64() ->
     xa_compile_rt_xao_a64_fmt(nil).
 
 %% Compile the AArch64 runtime into `XAO7` binary format.
+% !caps: (!io !try)
 xa_compile_rt_xao7_a64() ->
     xa_compile_rt_xao_a64_fmt(true).
 
@@ -3300,6 +3351,94 @@ xa_compile_xao_a64(Forms, Objid, Extforms) ->
 xa_compile_xao7_a64(Forms, Objid, Extforms) ->
     U = xa_xao_unpack_extforms(Extforms),
     xa_compile_xao7_a64_core(Forms, Objid, al_car(U), nil, al_cdr(U)).
+
+%% `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
+%% Stage-0, where sys-argv is unavailable).
+% !caps: (!io !try)
+xa_cli_fp_contract() ->
+    R = al_try(fun() -> sys_argv() end),
+    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
+        true -> xa_cli_fp_contract_loop(xa_obj_cli_after_dd(al_cdr(al_at(R, 1))), nil);
+        false -> nil
+    end.
+
+%% Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+xa_cli_fp_contract_loop(Av, V) ->
+    case (Av =:= nil orelse Av =:= []) of
+        true -> V;
+        false -> case (al_car(Av) =:= "--fp-contract=fast") of
+            true -> xa_cli_fp_contract_loop(al_cdr(Av), "fast");
+            false -> case (al_car(Av) =:= "--fp-contract=off") of
+                true -> xa_cli_fp_contract_loop(al_cdr(Av), "off");
+                false -> xa_cli_fp_contract_loop(al_cdr(Av), V)
+            end
+        end
+    end.
+
+%% Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
+%% and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
+%% build-mode suffix, which keys the XAO cache).
+xa_xao_fp_contract_key(Mode) ->
+    case (Mode =:= "fast") of
+        true -> "fp-contract=fast";
+        false -> ""
+    end.
+
+%% Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
+% !caps: (!io !try)
+xa_xao_cmod_fp_contract_mode(Cmod, Mode) ->
+    Eff = case is_list(Mode) of
+        true -> Mode;
+        false -> xa_cli_fp_contract()
+    end,
+    K = xa_xao_fp_contract_key(Eff),
+    case (K =:= "") of
+        true -> Cmod;
+        false -> xa_cmod_set_cflags(Cmod, xa_xao_cflags_put11(xa_cmod_cflags(Cmod), 0, K, nil))
+    end.
+
+%% XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+%% xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+% !caps: (!io !try)
+xa_xao_cmod_fp_contract(Cmod) ->
+    xa_xao_cmod_fp_contract_mode(Cmod, nil).
+
+%% Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
+xa_xao_cflags_put11(Cf, I, K, Acc) ->
+    case (I =:= 11) of
+        true -> lists:reverse(al_cons(K, Acc));
+        false ->
+            xa_xao_cflags_put11(
+                case (is_list(Cf) andalso Cf =/= []) of
+                    true -> al_cdr(Cf);
+                    false -> nil
+                end,
+                al_wrap((I + 1)),
+                K,
+                al_cons(case (is_list(Cf) andalso Cf =/= []) of
+                    true -> al_car(Cf);
+                    false -> nil
+                end, Acc)
+            )
+    end.
+
+%% Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off).
+xa_cmod_fp_contract_key(Cmod) ->
+    K = xa_nth_safe(11, xa_cmod_cflags(Cmod)),
+    case is_list(K) of
+        true -> K;
+        false -> ""
+    end.
+
+%% Formatted XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) extended with the `(abi-desc ...)` records of the
+%% finalized guard-eliding workers of `lmod`, through B's xa-air-dual-abi-desc; returns `obj` itself while none exist.
+xa_xao_abi_desc_emit(Cmod, Lmod, Xao7P, Obj) ->
+    xa_air_dual_abi_desc(Cmod, Lmod, Xao7P, Obj).
+
+%% Interface items an XAO unit compiles against, after C's stale-record check (src/xa_comp_mod_iface.aln) drops every
+%% XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
+xa_xao_abi_entry_stale_rebuild(Items) ->
+    xa_xif_abi_entry_stale_items(Items).
 
 %% Alien semantics helpers
 
@@ -3373,6 +3512,11 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

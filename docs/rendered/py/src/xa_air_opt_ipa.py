@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -97,7 +97,8 @@ def xa_air_ipa_origin_name(fn):
     else:
         return xa_air_fn_name(fn)
 
-# Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+# Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+# for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 def xa_air_ipa_strip_clone_attrs(attrs, acc):
     if (attrs is None):
         return reverse(acc)
@@ -110,12 +111,43 @@ def xa_air_ipa_strip_clone_attrs(attrs, acc):
                     True
                     if al_equal(a, "ffi-export")
                     else (
-                        (
-                            lambda k:
-                                (al_equal(k, "entry") or (al_equal(k, "ffi-export") or al_equal(k, "ipa-owner")))
-                        )(str(head(a)))
-                        if pairp(a)
-                        else None
+                        True
+                        if al_equal(a, "raw-mv")
+                        else (
+                            True
+                            if al_equal(a, "raw-f64-v2")
+                            else (
+                                True
+                                if al_equal(a, "closed-world")
+                                else al_or(
+                                    (
+                                        (
+                                            lambda s:
+                                                (al_equal(s, "raw-mv") or (al_equal(s, "raw-f64-v2") or al_equal(s, "closed-world")))
+                                        )(symbol_to_string(a))
+                                        if symbolp(a)
+                                        else None
+                                    ),
+                                    lambda: (
+                                        (
+                                            lambda k:
+                                                (
+                                                    al_equal(k, "entry") or
+                                                    (
+                                                        al_equal(k, "ffi-export") or
+                                                        (
+                                                            al_equal(k, "ipa-owner") or
+                                                            (al_equal(k, "raw-mv") or (al_equal(k, "raw-f64-v2") or al_equal(k, "closed-world")))
+                                                        )
+                                                    )
+                                                )
+                                        )(str(head(a)))
+                                        if pairp(a)
+                                        else None
+                                    )
+                                )
+                            )
+                        )
                     )
                 )
             )
@@ -123,6 +155,18 @@ def xa_air_ipa_strip_clone_attrs(attrs, acc):
         return xa_air_ipa_strip_clone_attrs(tail(attrs), acc)
     else:
         return xa_air_ipa_strip_clone_attrs(tail(attrs), cons(head(attrs), acc))
+
+# Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+# flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+# sites keep their `(attr abi ...)` clause.
+def xa_air_ipa_twin_attrs(attrs):
+    a0 = xa_air_ipa_strip_clone_attrs(attrs, None)
+    a1 = (cons("closed-world", a0) if al_truthy(xa_air_v_has_attr_p(attrs, "closed-world")) else a0)
+    a2 = (cons("raw-mv", a1) if al_truthy(xa_air_v_has_attr_p(attrs, "raw-mv")) else a1)
+    if al_truthy(xa_air_v_has_attr_p(attrs, "raw-f64-v2")):
+        return cons("raw-f64-v2", a2)
+    else:
+        return a2
 
 # Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
 # strips `entry`/`ffi-export`, copies `loop-opt`/`no-loop-vec`/`acr-preempt` from `caller-attrs`, and attaches `ipa-owner`.
@@ -773,11 +817,12 @@ def xa_air_ipa_get_lam_tgt(lname, lfn, nc: int, caller_attrs, st):
                 return cons(enm, st2)
 
 # Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-# Returns `(spec-name . st2)` or nil.
+# Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+# integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 def xa_air_ipa_get_hof_spec(hof, idx: int, lname, lfn, nc: int, an, caller_attrs, st):
     hname = xa_air_fn_name(hof)
     hcache = nth(2, st)
-    hkey = (hname + ("x01" + (str(idx) + ("x01" + (lname + ("x01" + str(nc)))))))
+    hkey = (str(idx) + (":" + (str(nc) + (":" + (str(al_len(hname)) + (":" + (hname + lname)))))))
     hit = hcache.get(hkey)
     if (not (hit is None)):
         return cons(hit, st)
@@ -1035,545 +1080,6 @@ def xa_air_ipa_spec_hof(funcs, data_kinds):
         fm2 = xa_air_sroa_fn_map(r1, {})
         st2 = [fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None]
         return head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
-
-# Finds the instruction index defining SSA variable `nm` in `insts`, or -1.
-def xa_air_ipa_find_def_idx(insts, i: int, n: int, nm):
-    if (i >= n):
-        return -1
-    elif al_equal(xa_air_sroa_dst1(al_vec_ref(insts, i)), nm):
-        return i
-    else:
-        return xa_air_ipa_find_def_idx(insts, al_wrap((i + 1)), n, nm)
-
-# Resolves `opnd` to a constant symbol name if defined in `fn` by `(h.const (sym S))`, else nil.
-def xa_air_ipa_const_sym_of(opnd, fn):
-    if (not al_eq(xa_air_v_op_tag(opnd), sym("var"))):
-        return None
-    else:
-        ve = xa_air_fn_valtbl(fn).get(xa_air_v_op_arg1(opnd))
-        if ((ve is None) or (not al_equal(nth(5, ve), "h.const"))):
-            return None
-        else:
-            ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(xa_air_fn_blocks(fn), nth(3, ve))), nth(4, ve))
-            args = xa_air_inst_args(ins)
-            if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
-                return str(xa_air_v_op_arg1(head(args)))
-            else:
-                return None
-
-# Scans instructions between `alloc-idx+1` and `tag-idx-1` for stores into raw-i64-struct `pnm`.
-# Returns `(sym-name slots-map del-map store-cnt)` or nil on mismatch.
-def xa_air_ipa_scan_raw_stores(insts, i: int, end: int, pnm, nf: int, fn, sym_nm, slots, dels, scnt: int):
-    if (i >= end):
-        if ((not (sym_nm is None)) and al_num_eq(al_len(slots), nf) and al_num_eq(scnt, al_wrap((nf + 1)))):
-            return [sym_nm, slots, dels, scnt]
-        else:
-            return None
-    else:
-        ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
-        args = xa_air_inst_args(ins)
-        p_used = xa_air_ipa_ops_ref_p(args, map_put({}, pnm, True))
-        if (not al_truthy(p_used)):
-            return xa_air_ipa_scan_raw_stores(insts, al_wrap((i + 1)), end, pnm, nf, fn, sym_nm, slots, dels, scnt)
-        elif (not (al_equal(op, "l.store") and
-            al_num_eq(xa_list_len(args), 4) and
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
-            al_equal(xa_air_v_op_arg1(nth(1, args)), pnm))):
-            return None
-        else:
-            sty = xa_air_sroa_imm_type(nth(0, args))
-            off = xa_air_sroa_imm_int(nth(2, args))
-            val_op = nth(3, args)
-            if (al_equal(sty, "val") and (not (off is None)) and al_num_eq(off, 8) and (sym_nm is None)):
-                sn = xa_air_ipa_const_sym_of(val_op, fn)
-                if (sn is None):
-                    return None
-                else:
-                    return xa_air_ipa_scan_raw_stores(insts, al_wrap((i + 1)), end, pnm, nf, fn, sn, slots, map_put(dels, i, True), al_wrap((scnt + 1)))
-            elif (al_equal(sty, "i64") and
-                (not (off is None)) and
-                (off >= 16) and
-                al_num_eq((al_wrap((off - 16)) % 8), 0)):
-                slot = al_wrap((al_wrap((off - 16)) // 8))
-                if ((slot < 0) or (slot >= nf) or (slot in slots)):
-                    return None
-                else:
-                    return xa_air_ipa_scan_raw_stores(insts, al_wrap((i + 1)), end, pnm, nf, fn, sym_nm, map_put(slots, slot, val_op), map_put(dels, i, True), al_wrap((scnt + 1)))
-            else:
-                return None
-
-# Collects ordered slot operands `0..nf-1` from `slots-map`.
-def xa_air_ipa_slots_list(slots, k: int, nf: int, acc):
-    if (k >= nf):
-        return reverse(acc)
-    else:
-        return xa_air_ipa_slots_list(slots, al_wrap((k + 1)), nf, cons(slots.get(k), acc))
-
-# Recognizes a fresh `raw-i64-struct` allocation ending at `tag-idx` in `insts`, returning `(shape ftys fops dels)` or nil.
-def xa_air_ipa_match_raw_ret(insts, tag_idx: int, tag_ins, fn, use_cnt):
-    targs = xa_air_inst_args(tag_ins)
-    if (not (al_num_eq(xa_list_len(targs), 2) and
-        al_eq(xa_air_v_op_tag(head(targs)), sym("var")) and
-        al_equal(xa_air_sroa_imm_int(nth(1, targs)), 5))):
-        return None
-    else:
-        pnm = xa_air_v_op_arg1(head(targs))
-        aidx = xa_air_ipa_find_def_idx(insts, 0, tag_idx, pnm)
-        if (aidx < 0):
-            return None
-        else:
-            ains = al_vec_ref(insts, aidx)
-            aop = str(xa_air_inst_op(ains))
-            aargs = xa_air_inst_args(ains)
-            sz = (
-                xa_air_sroa_imm_int(nth(0, aargs))
-                if (al_equal(aop, "l.alloc") and al_num_eq(xa_list_len(aargs), 2))
-                else None
-            )
-            hdr = (xa_air_sroa_imm_int(nth(1, aargs)) if (not (sz is None)) else None)
-            nf = (
-                al_wrap((al_wrap((sz - 16)) // 8))
-                if ((not (sz is None)) and (sz >= 24) and al_num_eq((al_wrap((sz - 16)) % 8), 0))
-                else -1
-            )
-            if ((nf < 1) or
-                (nf > 4) or
-                (hdr is None) or
-                (not al_num_eq((hdr & 255), 152)) or
-                (not al_num_eq(xa_air_ipa_get_cnt(use_cnt, pnm), al_wrap((nf + 2))))):
-                return None
-            else:
-                sr = xa_air_ipa_scan_raw_stores(insts, al_wrap((aidx + 1)), tag_idx, pnm, nf, fn, None, {}, map_put(map_put({}, aidx, True), tag_idx, True), 0)
-                if (sr is None):
-                    return None
-                else:
-                    return [
-                        [sym("raw-i64"), sz, hdr, nth(0, sr), nf],
-                        xa_air_ipa_repeat(nf, "i64", None),
-                        xa_air_ipa_slots_list(nth(1, sr), 0, nf, None),
-                        nth(2, sr)
-                    ]
-
-# Recognizes a single `ret` block's fresh aggregate return `(shape ftys fops dels)` or nil.
-def xa_air_ipa_match_ret_blk(blk, fn, use_cnt):
-    term = xa_air_blk_term(blk)
-    targs = xa_air_term_args(term)
-    if (not (pairp(targs) and (tail(targs) is None) and al_eq(xa_air_v_op_tag(head(targs)), sym("var")))):
-        return None
-    else:
-        rv = xa_air_v_op_arg1(head(targs))
-        insts = xa_air_blk_insts(blk)
-        ni = al_len(insts)
-        didx = (
-            xa_air_ipa_find_def_idx(insts, 0, ni, rv)
-            if al_num_eq(xa_air_ipa_get_cnt(use_cnt, rv), 1)
-            else -1
-        )
-        if (didx < 0):
-            return None
-        else:
-            ins = al_vec_ref(insts, didx)
-            op = str(xa_air_inst_op(ins))
-            args = xa_air_inst_args(ins)
-            na = xa_list_len(args)
-            if (al_equal(op, "h.cons") and al_num_eq(na, 2)):
-                return [[sym("cons")], ["val", "val"], args, map_put({}, didx, True)]
-            elif (al_equal(op, "h.vec.new") and (na >= 1) and (na <= 5)):
-                sym0 = (xa_air_ipa_const_sym_of(head(args), fn) if (na >= 2) else None)
-                if (not (sym0 is None)):
-                    return [
-                        [sym("vec"), na, sym0],
-                        xa_air_ipa_repeat(al_wrap((na - 1)), "val", None),
-                        tail(args),
-                        map_put({}, didx, True)
-                    ]
-                elif (na <= 4):
-                    return [[sym("vec"), na, None], xa_air_ipa_repeat(na, "val", None), args, map_put({}, didx, True)]
-                else:
-                    return None
-            elif al_equal(op, "l.tag"):
-                return xa_air_ipa_match_raw_ret(insts, didx, ins, fn, use_cnt)
-            else:
-                return None
-
-# Walks all blocks of `fn` verifying every `ret` returns the same fresh aggregate shape; returns `(shape ftys rmap)` or nil.
-def xa_air_ipa_ret_scan_blks(blocks, b: int, nb: int, fn, use_cnt, shape, ftys, rmap):
-    if (b >= nb):
-        if ((shape is None) or al_num_eq(al_len(rmap), 0)):
-            return None
-        else:
-            return [shape, ftys, rmap]
-    else:
-        blk = al_vec_ref(blocks, b)
-        term = xa_air_blk_term(blk)
-        op = ("" if (term is None) else str(xa_air_term_op(term)))
-        if (al_equal(op, "jump") or al_equal(op, "br") or al_equal(op, "switch") or al_equal(op, "trap")):
-            return xa_air_ipa_ret_scan_blks(blocks, al_wrap((b + 1)), nb, fn, use_cnt, shape, ftys, rmap)
-        elif al_equal(op, "ret"):
-            m = xa_air_ipa_match_ret_blk(blk, fn, use_cnt)
-            if ((m is None) or ((not (shape is None)) and (not al_equal(shape, nth(0, m))))):
-                return None
-            else:
-                return xa_air_ipa_ret_scan_blks(blocks, al_wrap((b + 1)), nb, fn, use_cnt, nth(0, m), nth(1, m), map_put(rmap, b, cons(nth(2, m), nth(3, m))))
-        else:
-            return None
-
-# True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
-# its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
-# needs to pass, so the whole-function use count is only taken for a function that can still match.
-def xa_air_ipa_ret_shape_p(blocks, b: int, nb: int):
-    if (b >= nb):
-        return True
-    else:
-        blk = al_vec_ref(blocks, b)
-        term = xa_air_blk_term(blk)
-        op = ("" if (term is None) else str(xa_air_term_op(term)))
-        if (al_equal(op, "jump") or al_equal(op, "br") or al_equal(op, "switch") or al_equal(op, "trap")):
-            return xa_air_ipa_ret_shape_p(blocks, al_wrap((b + 1)), nb)
-        elif (not al_equal(op, "ret")):
-            return None
-        else:
-            targs = xa_air_term_args(term)
-            insts = xa_air_blk_insts(blk)
-            di = (
-                xa_air_ipa_find_def_idx(insts, 0, al_len(insts), xa_air_v_op_arg1(head(targs)))
-                if (pairp(targs) and (tail(targs) is None) and al_eq(xa_air_v_op_tag(head(targs)), sym("var")))
-                else -1
-            )
-            dop = ("" if (di < 0) else str(xa_air_inst_op(al_vec_ref(insts, di))))
-            if (al_equal(dop, "h.cons") or al_equal(dop, "h.vec.new") or al_equal(dop, "l.tag")):
-                return xa_air_ipa_ret_shape_p(blocks, al_wrap((b + 1)), nb)
-            else:
-                return None
-
-# Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
-def xa_air_ipa_ret_analyze(fn):
-    if ((not al_equal(xa_air_fn_rets(fn), ["val"])) or
-        (not al_truthy(xa_air_ipa_ret_shape_p(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn))))) or
-        (not al_truthy(xa_air_ipa_callee_ok_p(fn, 600)))):
-        return None
-    else:
-        blocks = xa_air_fn_blocks(fn)
-        nb = al_len(blocks)
-        use_cnt = xa_air_opt_count_uses_blks(blocks, 0, nb, {})
-        return xa_air_ipa_ret_scan_blks(blocks, 0, nb, fn, use_cnt, None, None, {})
-
-# Drops instruction indices in `dels` from `insts`.
-def xa_air_ipa_drop_inst_idxs(insts, i: int, n: int, dels, acc):
-    if (i >= n):
-        return xa_air_list_to_vec(reverse(acc))
-    else:
-        return xa_air_ipa_drop_inst_idxs(insts, al_wrap((i + 1)), n, dels, (acc if (i in dels) else cons(al_vec_ref(insts, i), acc)))
-
-# Rewrites blocks of `fn` into its unboxed multi-return clone body.
-def xa_air_ipa_ret_clone_blks(blocks, b: int, nb: int, rmap, acc):
-    if (b >= nb):
-        return xa_air_list_to_vec(reverse(acc))
-    else:
-        blk = al_vec_ref(blocks, b)
-        ri = rmap.get(b)
-        if (ri is None):
-            return xa_air_ipa_ret_clone_blks(blocks, al_wrap((b + 1)), nb, rmap, cons(blk, acc))
-        else:
-            insts = xa_air_blk_insts(blk)
-            ninsts = xa_air_ipa_drop_inst_idxs(insts, 0, al_len(insts), tail(ri), None)
-            t0 = xa_air_blk_term(blk)
-            nterm = xa_air_mk_term("ret", head(ri), xa_air_term_src(t0), None)
-            return xa_air_ipa_ret_clone_blks(blocks, al_wrap((b + 1)), nb, rmap, cons(
-                xa_air_mk_blk(
-                    xa_air_blk_id(blk),
-                    xa_air_blk_name(blk),
-                    xa_air_blk_params(blk),
-                    ninsts,
-                    nterm,
-                    xa_air_blk_attrs(blk)
-                ),
-                acc
-            ))
-
-# Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`.
-def xa_air_ipa_ret_clone(fn, new_name, ftys, rmap, caller_attrs):
-    blocks = xa_air_fn_blocks(fn)
-    nblks = xa_air_ipa_ret_clone_blks(blocks, 0, al_len(blocks), rmap, None)
-    nattrs = xa_air_ipa_clone_attrs(xa_air_fn_attrs(fn), caller_attrs, xa_air_ipa_origin_name(fn))
-    return xa_air_opt_rebuild_fn(
-        xa_air_mk_fn(
-            new_name,
-            xa_air_fn_params(fn),
-            ftys,
-            xa_air_fn_effects(fn),
-            xa_air_fn_caps(fn),
-            nblks,
-            {},
-            None,
-            {},
-            nattrs
-        ),
-        nblks
-    )
-
-# True when `nm` immediately escapes in `insts` (passed to any call or compared by `h.eq`).
-def xa_air_ipa_var_escapes_insts_p(insts, i: int, n: int, vset):
-    if (i >= n):
-        return None
-    else:
-        ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
-        if ((al_equal(op, "call") or
-                al_equal(op, "call.u") or
-                al_equal(op, "call.rt") or
-                al_equal(op, "call.clo") or
-                al_equal(op, "h.mv.call") or
-                al_equal(op, "h.eq")) and
-            al_truthy(xa_air_ipa_ops_ref_p(xa_air_inst_args(ins), vset))):
-            return True
-        else:
-            return xa_air_ipa_var_escapes_insts_p(insts, al_wrap((i + 1)), n, vset)
-
-# True when `nm` immediately escapes in non-cold `blocks` (direct `ret`, `tailcall*`, call arg, or `h.eq`).
-def xa_air_ipa_var_escapes_p(blocks, b: int, nb: int, vset):
-    if (b >= nb):
-        return None
-    else:
-        blk = al_vec_ref(blocks, b)
-        cold_p = xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")
-        insts = xa_air_blk_insts(blk)
-        term = xa_air_blk_term(blk)
-        top = ("" if (term is None) else str(xa_air_term_op(term)))
-        if ((not al_truthy(cold_p)) and
-            (al_truthy(xa_air_ipa_var_escapes_insts_p(insts, 0, al_len(insts), vset)) or
-                ((al_equal(top, "ret") or
-                        al_equal(top, "tailcall") or
-                        al_equal(top, "tailcall.u") or
-                        al_equal(top, "tailcall.clo")) and
-                    al_truthy(xa_air_ipa_ops_ref_p(xa_air_term_args(term), vset))))):
-            return True
-        else:
-            return xa_air_ipa_var_escapes_p(blocks, al_wrap((b + 1)), nb, vset)
-
-# Allocates fresh SSA destination specs `(name ty)` for each field type in `ftys`.
-def xa_air_ipa_fresh_dsts(ftys, used, cnt: int, dsts, vars):
-    if (ftys is None):
-        return [reverse(dsts), reverse(vars), used, cnt]
-    else:
-        fr = xa_air_opt_fresh_var("ipa_f", cnt, used)
-        nm = head(fr)
-        ncnt = tail(fr)
-        return xa_air_ipa_fresh_dsts(tail(ftys), map_put(used, nm, True), ncnt, cons([nm, head(ftys)], dsts), cons([sym("var"), nm], vars))
-
-# Emits raw-i64-struct field stores `off = 16 + 8*k` onto reversed `acc`.
-def xa_air_ipa_emit_raw_stores(fvars, pvar, k: int, src, acc):
-    if (fvars is None):
-        return acc
-    else:
-        return xa_air_ipa_emit_raw_stores(tail(fvars), pvar, al_wrap((k + 1)), src, cons(
-            xa_air_mk_inst(
-                None,
-                "l.store",
-                [[sym("imm-type"), "i64"], pvar, [sym("imm-i"), al_wrap((16 + al_wrap((k * 8))))], head(fvars)],
-                None,
-                src,
-                None
-            ),
-            acc
-        ))
-
-# Emits local reconstruction of `r-dst` from unboxed field vars `fvars` according to `shape`, onto reversed `acc`.
-def xa_air_ipa_emit_recon(shape, r_dst, fvars, src, used, cnt: int, acc):
-    kind = head(shape)
-    if al_eq(kind, sym("cons")):
-        return [cons(xa_air_mk_inst([r_dst], "h.cons", fvars, None, src, None), acc), used, cnt]
-    elif al_eq(kind, sym("vec")):
-        sym0 = nth(2, shape)
-        if (sym0 is None):
-            return [cons(xa_air_mk_inst([r_dst], "h.vec.new", fvars, None, src, None), acc), used, cnt]
-        else:
-            fr = xa_air_opt_fresh_var("ipa_s", cnt, used)
-            snm = head(fr)
-            ncnt = tail(fr)
-            u1 = map_put(used, snm, True)
-            cins = xa_air_mk_inst([[snm, "val"]], "h.const", [[sym("imm-sym"), sym0]], None, src, None)
-            vins = xa_air_mk_inst([r_dst], "h.vec.new", cons([sym("var"), snm], fvars), None, src, None)
-            return [cons(vins, cons(cins, acc)), u1, ncnt]
-    elif al_eq(kind, sym("raw-i64")):
-        sz = nth(1, shape)
-        hdr = nth(2, shape)
-        sym0 = nth(3, shape)
-        f1 = xa_air_opt_fresh_var("ipa_s", cnt, used)
-        snm = head(f1)
-        u1 = map_put(used, snm, True)
-        f2 = xa_air_opt_fresh_var("ipa_p", tail(f1), u1)
-        pnm = head(f2)
-        u2 = map_put(u1, pnm, True)
-        pvar = [sym("var"), pnm]
-        cins = xa_air_mk_inst([[snm, "val"]], "h.const", [[sym("imm-sym"), sym0]], None, src, None)
-        ains = xa_air_mk_inst(
-            [[pnm, "ptr"]],
-            "l.alloc",
-            [[sym("imm-i"), sz], [sym("imm-i"), hdr]],
-            None,
-            src,
-            None
-        )
-        s0 = xa_air_mk_inst(
-            None,
-            "l.store",
-            [[sym("imm-type"), "val"], pvar, [sym("imm-i"), 8], [sym("var"), snm]],
-            None,
-            src,
-            None
-        )
-        acc1 = xa_air_ipa_emit_raw_stores(fvars, pvar, 0, src, cons(s0, cons(ains, cons(cins, acc))))
-        tins = xa_air_mk_inst([r_dst], "l.tag", [pvar, [sym("imm-i"), 5]], None, src, None)
-        return [cons(tins, acc1), u2, tail(f2)]
-    else:
-        return [acc, used, cnt]
-
-# Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`.
-def xa_air_ipa_get_ret_spec(hname, hfn, info, caller_attrs, st):
-    rcache = nth(2, st)
-    hit = rcache.get(hname)
-    if (not (hit is None)):
-        return cons(hit, st)
-    elif (nth(3, st) >= 24):
-        return None
-    else:
-        fr = xa_air_ipa_fresh_name("ret", nth(4, st), nth(0, st))
-        snm = head(fr)
-        nid = tail(fr)
-        sfn = xa_air_ipa_ret_clone(hfn, snm, nth(1, info), nth(2, info), caller_attrs)
-        st2 = [
-            map_put(nth(0, st), snm, sfn),
-            nth(1, st),
-            map_put(rcache, hname, snm),
-            al_wrap((nth(3, st) + 1)),
-            nid,
-            cons(sfn, nth(5, st))
-        ]
-        return cons(snm, st2)
-
-# Rewrites eligible fresh-aggregate return calls in one caller block.
-def xa_air_ipa_ret_caller_insts(insts, i: int, n: int, caller, caller_caps, cblocks, cnb, st, used, cnt: int, acc, chg):
-    if (i >= n):
-        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), st, used, cnt, chg]
-    else:
-        ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
-        args = xa_air_inst_args(ins)
-        dsts = xa_air_inst_dsts(ins)
-        vt = xa_air_fn_valtbl(caller)
-        hname = (
-            str(xa_air_v_op_arg1(head(args)))
-            if (al_equal(op, "call") and
-                pairp(args) and
-                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
-                pairp(dsts) and
-                (tail(dsts) is None) and
-                al_equal(str(xa_air_v_dst_type(head(dsts))), "val") and
-                al_truthy(xa_air_ipa_call_ok_p(ins, vt)))
-            else None
-        )
-        info = (
-            None
-            if ((hname is None) or al_equal(hname, xa_air_fn_name(caller)))
-            else (nth(1, st)).get(hname)
-        )
-        hfn = (None if (info is None) else (nth(0, st)).get(hname))
-        if ((hfn is None) or
-            (not al_truthy(xa_air_cap_allowed_p((lambda c: (c if numberp(c) else 0))(xa_air_fn_caps(hfn)), caller_caps))) or
-            (not al_truthy(xa_air_opt_h_inline_args_match_p(tail(args), xa_air_fn_params(hfn), vt))) or
-            al_truthy(xa_air_ipa_var_escapes_p(cblocks, 0, cnb, map_put({}, xa_air_v_dst_name(head(dsts)), True)))):
-            return xa_air_ipa_ret_caller_insts(insts, al_wrap((i + 1)), n, caller, caller_caps, cblocks, cnb, st, used, cnt, cons(ins, acc), chg)
-        else:
-            sr = xa_air_ipa_get_ret_spec(hname, hfn, info, xa_air_fn_attrs(caller), st)
-            if (sr is None):
-                return xa_air_ipa_ret_caller_insts(insts, al_wrap((i + 1)), n, caller, caller_caps, cblocks, cnb, st, used, cnt, cons(ins, acc), chg)
-            else:
-                snm = head(sr)
-                st2 = tail(sr)
-                ftys = nth(1, info)
-                fd = xa_air_ipa_fresh_dsts(ftys, used, cnt, None, None)
-                cattrs = ([["mv-exact", True]] if (xa_list_len(ftys) >= 2) else None)
-                cins = xa_air_mk_inst(
-                    nth(0, fd),
-                    "call",
-                    cons([sym("imm-sym"), snm], tail(args)),
-                    None,
-                    xa_air_inst_src(ins),
-                    cattrs
-                )
-                rc = xa_air_ipa_emit_recon(nth(0, info), head(dsts), nth(1, fd), xa_air_inst_src(ins), nth(2, fd), nth(3, fd), cons(cins, acc))
-                return xa_air_ipa_ret_caller_insts(insts, al_wrap((i + 1)), n, caller, caller_caps, cblocks, cnb, st2, nth(1, rc), nth(2, rc), nth(0, rc), True)
-
-# Rewrites all blocks of `caller` for return-value SROA.
-def xa_air_ipa_ret_caller_blks(blocks, b: int, nb: int, caller, caller_caps, st, used, cnt: int, acc, chg):
-    if (b >= nb):
-        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else blocks), st, chg]
-    else:
-        blk = al_vec_ref(blocks, b)
-        insts = xa_air_blk_insts(blk)
-        ir = xa_air_ipa_ret_caller_insts(insts, 0, al_len(insts), caller, caller_caps, blocks, nb, st, used, cnt, None, None)
-        nblk = (
-            xa_air_mk_blk(
-                xa_air_blk_id(blk),
-                xa_air_blk_name(blk),
-                xa_air_blk_params(blk),
-                nth(0, ir),
-                xa_air_blk_term(blk),
-                xa_air_blk_attrs(blk)
-            )
-            if al_truthy(nth(4, ir))
-            else blk
-        )
-        return xa_air_ipa_ret_caller_blks(blocks, al_wrap((b + 1)), nb, caller, caller_caps, nth(1, ir), nth(2, ir), nth(3, ir), cons(nblk, acc), (chg if al_truthy(chg) else nth(4, ir)))
-
-# Applies return-value SROA call-site rewriting to one `-O2` (`loop-opt`) caller.
-def xa_air_ipa_ret_caller(fn, st):
-    if (not al_truthy(xa_air_ipa_loop_opt_p(fn))):
-        return cons(fn, st)
-    else:
-        blocks = xa_air_fn_blocks(fn)
-        nb = al_len(blocks)
-        ccaps = (lambda c: (c if numberp(c) else 0))(xa_air_fn_caps(fn))
-        used = (lambda v: (v if mapp(v) else {}))(xa_air_fn_valtbl(fn))
-        r = xa_air_ipa_ret_caller_blks(blocks, 0, nb, fn, ccaps, st, used, 0, None, None)
-        if al_truthy(nth(2, r)):
-            return cons(xa_air_opt_rebuild_fn(fn, nth(0, r)), nth(1, r))
-        else:
-            return cons(fn, nth(1, r))
-
-# Builds the map of single-shape fresh-aggregate returners across `funcs`.
-def xa_air_ipa_build_ret_info(fs, acc):
-    if (fs is None):
-        return acc
-    else:
-        fn = head(fs)
-        an = xa_air_ipa_ret_analyze(fn)
-        return xa_air_ipa_build_ret_info(tail(fs), (acc if (an is None) else map_put(acc, xa_air_fn_name(fn), an)))
-
-# Iterates Pass B across all module functions, appending cloned unboxed return helpers.
-def xa_air_ipa_ret_sroa_loop(fs, orig, st, acc, chg):
-    if (fs is None):
-        if (not al_truthy(chg)):
-            return orig
-        else:
-            return xa_append_fast(reverse(acc), reverse(nth(5, st)))
-    else:
-        fn = head(fs)
-        r = xa_air_ipa_ret_caller(fn, st)
-        nfn = head(r)
-        return xa_air_ipa_ret_sroa_loop(tail(fs), orig, tail(r), cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
-
-# Pass B entry point: specializes fresh-aggregate returners for `-O2` (`loop-opt`) callers.
-def xa_air_ipa_ret_sroa(funcs, data_kinds):
-    rinfo = xa_air_ipa_build_ret_info(funcs, {})
-    if al_num_eq(al_len(rinfo), 0):
-        return funcs
-    else:
-        fm = xa_air_sroa_fn_map(funcs, {})
-        st = [fm, rinfo, {}, 0, 0, None]
-        return xa_air_ipa_ret_sroa_loop(funcs, funcs, st, None, None)
 
 # The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 # same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
@@ -2400,17 +1906,105 @@ def xa_air_sroa_bx_has_box_p(blocks, b, nb):
     else:
         return xa_air_sroa_bx_has_box_p(blocks, al_wrap((b + 1)), nb)
 
-# f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil). Returns `fn` itself when
-# it has no box, has a catch or arena region or a handler block, or nothing changes.
-def xa_air_sroa_bx_fn(fn, dk):
+# Raw `f64` operand an instruction triple from `i` boxes with H-to-L's own inline sequence (`l.alloc (i 16) (i 4312)`,
+# the payload stored at offset 8, `l.tag` 5, as a raw-struct field read emits it) when the pointer has no other use,
+# or nil.
+def xa_air_sroa_bx_raw_box_op(insts, i: int, n: int, uses):
+    if (al_wrap((i + 2)) >= n):
+        return None
+    else:
+        a = al_vec_ref(insts, i)
+        s = al_vec_ref(insts, al_wrap((i + 1)))
+        t2 = al_vec_ref(insts, al_wrap((i + 2)))
+        aa = xa_air_inst_args(a)
+        sa = xa_air_inst_args(s)
+        ta = xa_air_inst_args(t2)
+        p = xa_air_sroa_dst1(a)
+        if ((not (p is None)) and
+            al_equal(str(xa_air_inst_op(a)), "l.alloc") and
+            al_equal(xa_air_sroa_imm_int(nth(0, aa)), 16) and
+            al_equal(xa_air_sroa_imm_int(nth(1, aa)), 4312) and
+            al_num_eq(xa_air_ipa_get_cnt(uses, p), 2) and
+            al_equal(str(xa_air_inst_op(s)), "l.store") and
+            al_num_eq(xa_list_len(sa), 4) and
+            al_equal(xa_air_sroa_imm_type(nth(0, sa)), "f64") and
+            al_equal(xa_air_sroa_vname(nth(1, sa)), p) and
+            al_equal(xa_air_sroa_imm_int(nth(2, sa)), 8) and
+            al_equal(str(xa_air_inst_op(t2)), "l.tag") and
+            (not (xa_air_sroa_dst1(t2) is None)) and
+            al_num_eq(xa_list_len(ta), 2) and
+            al_equal(xa_air_sroa_vname(nth(0, ta)), p) and
+            al_equal(xa_air_sroa_imm_int(nth(1, ta)), 5)):
+            return nth(3, sa)
+        else:
+            return None
+
+# Instructions of one block from `i` with every inline raw box triple folded into one `h.f64.box`. Returns
+# `(insts-rev . changed)`.
+def xa_air_sroa_bx_canon_insts(insts, i: int, n: int, uses, acc, chg):
+    if (i >= n):
+        return cons(acc, chg)
+    else:
+        x = xa_air_sroa_bx_raw_box_op(insts, i, n, uses)
+        if (x is None):
+            return xa_air_sroa_bx_canon_insts(insts, al_wrap((i + 1)), n, uses, cons(al_vec_ref(insts, i), acc), chg)
+        else:
+            t2 = al_vec_ref(insts, al_wrap((i + 2)))
+            return xa_air_sroa_bx_canon_insts(insts, al_wrap((i + 3)), n, uses, cons(
+                xa_air_mk_inst(xa_air_inst_dsts(t2), "h.f64.box", [x], [["kind", "f64"]], xa_air_inst_src(t2), None),
+                acc
+            ), True)
+
+# Blocks from `b` with their inline raw `f64` boxes folded (`xa-air-sroa-bx-canon-insts`), or nil when none folds.
+def xa_air_sroa_bx_canon_blks(blocks, b: int, nb: int, uses, acc, chg):
+    if (b >= nb):
+        if al_truthy(chg):
+            return xa_air_list_to_vec(reverse(acc))
+        else:
+            return None
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        r = xa_air_sroa_bx_canon_insts(insts, 0, al_len(insts), uses, None, None)
+        return xa_air_sroa_bx_canon_blks(blocks, al_wrap((b + 1)), nb, uses, cons(
+            (
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_list_to_vec(reverse(head(r))),
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+                if al_truthy(tail(r))
+                else blk
+            ),
+            acc
+        ), (chg if al_truthy(chg) else tail(r)))
+
+# `fn` with the inline raw `f64` boxes of its field reads written as `h.f64.box`, so forwarding can drop them.
+def xa_air_sroa_bx_canon(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    r = xa_air_sroa_bx_canon_blks(blocks, 0, nb, xa_air_opt_count_uses_blks(blocks, 0, nb, {}), None, None)
+    if (r is None):
+        return fn
+    else:
+        return xa_air_opt_rebuild_fn(fn, r)
+
+# f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil), after folding its inline
+# raw `f64` boxes into `h.f64.box` (`xa-air-sroa-bx-canon`). Returns `fn0` itself when it has no box, has a catch or
+# arena region or a handler block, or nothing changes.
+def xa_air_sroa_bx_fn(fn0, dk):
+    fn = xa_air_sroa_bx_canon(fn0)
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
     if (not al_truthy(xa_air_sroa_bx_has_box_p(blocks, 0, nb))):
-        return fn
+        return fn0
     else:
         sc = xa_air_sroa_bx_scan(blocks, 0, nb, dk, [{}, {}, {}, {}, None, {}], {})
         if (al_num_eq(al_len(nth(0, sc)), 0) or al_truthy(nth(4, sc))):
-            return fn
+            return fn0
         else:
             return xa_air_sroa_bx_apply(fn, blocks, nb, sc)
 
@@ -2429,8 +2023,8 @@ def xa_air_ipa_st_src_b():
     return ("  (func mk_pt_loop ((a i64) (b i64)) -> (val)\n" + lo + "    (block entry ((a i64) (b i64))\n      (jump lp a b (i 2)))\n" + "    (block lp ((x i64) (y i64) (k i64))\n      (attrs loop-header)\n" + "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n" + "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y (i 2)))\n" + "      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp x1 y1 k1))\n" + "    (block dn ()\n      (= (s val) (h.const (sym __struct_pt)))\n" + "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n" + "      (l.store (type i64) p (i 16) x)\n      (l.store (type i64) p (i 24) y)\n" + "      (= (r val) (l.tag p (i 5)))\n      (ret r)))\n" + "  (func mk_pair_loop ((a val) (b val)) -> (val)\n" + lo + "    (block entry ((a val) (b val))\n      (jump lp a b (i 1)))\n" + "    (block lp ((x val) (y val) (k i64))\n      (attrs loop-header)\n" + "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n" + "    (block bd ()\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp y x k1))\n" + "    (block dn ()\n      (= (c val) (h.cons x y))\n      (ret c)))\n" + "  (func mk_mixed ((f b1) (a val) (b val)) -> (val)\n" + lo + "    (block entry ((f b1) (a val) (b val))\n      (br f t1 t2))\n" + "    (block t1 ()\n      (= (c val) (h.cons a b))\n      (ret c))\n" + "    (block t2 ()\n      (= (v val) (h.vec.new a b))\n      (ret v)))\n" + "  (func use_pt ((a i64) (b i64)) -> (val)\n" + lo + "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n" + "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (y i64) (l.load (type i64) r (i 19)))\n" + "      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv)))\n" + "  (func use_pair ((a val) (b val)) -> (val)\n" + lo + "    (block entry ((a val) (b val))\n      (= (r val) (call (sym mk_pair_loop) a b))\n" + "      (= (x val) (h.car r))\n      (ret x)))\n" + "  (func use_pt_esc ((a i64) (b i64)) -> (val)\n" + lo + "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n      (ret r)))\n" + "  (func use_pt_noattr ((a i64) (b i64)) -> (val)\n" + nolo + "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n" + "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (xv val) (l.fix.word x))\n      (ret xv)))\n" + "  (func use_mixed ((f b1) (a val) (b val)) -> (val)\n" + lo + "    (block entry ((f b1) (a val) (b val))\n      (= (r val) (call (sym mk_mixed) f a b))\n      (ret r))))\n")
 
 # Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
-# mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier.
-# Returns nil on success or a list of failing check names.
+# mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier, then the return-slot
+# fixtures (`xa-air-ipa-ret-selftest`). Returns nil on success or a list of failing check names.
 def xa_air_ipa_selftest():
     pr = xa_air_parse_str(("(air-module st_ipa\n" + (xa_air_ipa_st_src_a() + xa_air_ipa_st_src_b())))
     if al_truthy(xa_air_err_p(pr)):
@@ -2548,7 +2142,7 @@ def xa_air_ipa_selftest():
                     "ipa-drop-bmask"
                 )
             ],
-            None
+            xa_air_ipa_ret_selftest()
         )
 
 # Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,

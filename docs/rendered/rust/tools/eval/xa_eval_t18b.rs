@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 227 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1944,18 +1944,25 @@ fn xae_t18b_obj_safe_reason(tname: String, smap: Val, seen: Val) -> Val {
     } else if seen.contains_key(tname) {
         None
     } else {
-        let tps = xae_t15_trec_tps(trec);
-        let ntps = xae_proper_list_len_loop(tps, 0);
-        if (!(ntps == 1)) {
-            concat("it has ", ntps.to_string(), " type parameters (dyn needs exactly one)")
+        let own = xae_t18b_own_safe_reason(trec, smap);
+        if (!own.is_none()) {
+            own
         } else {
-            let merr = xae_t18b_methods_obj_safe_reason(al_at(trec, 2), head(tps), smap);
-            if (!merr.is_none()) {
-                merr
-            } else {
-                xae_t18b_supers_obj_safe_reason(al_at(trec, 3), smap, map_put(seen, tname, true))
-            }
+            xae_t18b_supers_obj_safe_reason(al_at(trec, 3), smap, map_put(seen, tname, true))
         }
+    }
+}
+
+/// Rules O1 to O3 for one trait record alone (one type parameter, every method dispatching on Self and mentioning it
+/// nowhere else), or nil when it passes them.
+// local
+fn xae_t18b_own_safe_reason(trec: Val, smap: Val) -> Val {
+    let tps = xae_t15_trec_tps(trec);
+    let ntps = xae_proper_list_len_loop(tps, 0);
+    if (!(ntps == 1)) {
+        concat("it has ", ntps.to_string(), " type parameters (dyn needs exactly one)")
+    } else {
+        xae_t18b_methods_obj_safe_reason(al_at(trec, 2), head(tps), smap)
     }
 }
 
@@ -1994,17 +2001,22 @@ fn xae_t18b_methods_obj_safe_reason(ms: Val, tp: String, smap: Val) -> Val {
     }
 }
 
-/// Checks rule O4 across every direct supertrait of a trait, returning the first failure reason or nil.
+/// Checks rule O4 as the compiler does (`xa-trdyn-chk-supers`): every transitive supertrait, breadth-first with first-visit
+/// de-duplication, must take no effect parameters and pass O1 to O3 itself; the reason names the first one that fails.
 // local
 fn xae_t18b_supers_obj_safe_reason(sups: Val, smap: Val, seen: Val) -> Val {
     if (!pairp(sups)) {
         None
     } else {
         let s = head(sups);
-        if (!(xae_t18b_obj_safe_reason(s, smap, seen)).is_none()) {
+        let trec = xae_lookup_trait(s, smap);
+        if seen.contains_key(s) {
+            xae_t18b_supers_obj_safe_reason(tail(sups), smap, seen)
+        } else if (pairp(xae_t18b_trait_eps(s, smap)) ||
+            (al_truthy(&(trec)) && (!(xae_t18b_own_safe_reason(trec, smap)).is_none()))) {
             concat("supertrait ", s, " is not object safe")
         } else {
-            xae_t18b_supers_obj_safe_reason(tail(sups), smap, seen)
+            xae_t18b_supers_obj_safe_reason(append(tail(sups), (if trec.is_none() { None } else { al_at(trec, 3) })), smap, map_put(seen, s, true))
         }
     }
 }
@@ -2013,7 +2025,7 @@ fn xae_t18b_supers_obj_safe_reason(sups: Val, smap: Val, seen: Val) -> Val {
 pub fn xae_t18b_chk_object_safe(tname: String, smap: Val) -> bool {
     let trec = xae_lookup_trait(tname, smap);
     if trec.is_none() {
-        xae_raise(concat("Type error: unknown trait ", tname, " in dyn type"))
+        xae_raise(concat("Type error: unknown trait ", tname, " in a dyn type"))
     } else {
         let reason = xae_t18b_obj_safe_reason(tname, smap, HashMap::new());
         if reason.is_none() {
@@ -2282,9 +2294,11 @@ fn xae_t18b_validate_abind_tys(abinds: Val, smap: Val, tpset: Val, effset: Val) 
     }
 }
 
-/// Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types`.
+/// Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types` (a T21A.6 impl-key marker may follow).
 pub fn xae_t18b_validate_pack_dyn_expr(args: Val, smap: Val, tpset: Val, effset: Val) -> bool {
-    if (!(pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none())) {
+    if (!(pairp(args) &&
+        pairp(tail(args)) &&
+        (tail(tail(args)).is_none() || (!(xae_t21n_pack_okey(args) == ""))))) {
         xae_raise("Type error: pack-dyn expects (pack-dyn dyn-spec expr)")
     } else {
         xae_t18b_validate_dyn_type(vec![head(args)], smap, tpset, effset);
@@ -2306,11 +2320,34 @@ pub fn xae_t18b_norm_dyn(typ: Val, smap: Val) -> String {
     }
 }
 
-/// Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag `|__struct_ dyn:<tname>|`.
+/// Tag text after `__struct_ dyn:` of a dyn over trait `tname`, the compiler's nominal (`xa-trdyn-nom-name`): a plain
+/// name (non-empty, not `|`-led, no `|(`) as is, any other length-prefixed as `|<len>:<tname>`, so a printed dyn value
+/// is identical in both engines.
+pub fn xae_t18b_dyn_nom(tname: String) -> String {
+    if ((tname.len() > 0) && (!(al_at(tname, 0) == 124)) && (string_find(tname, "|(", 0) < 0)) {
+        tname
+    } else {
+        concat("|", tname.len().to_string(), ":", tname)
+    }
+}
+
+/// Trait name of the tag text after `__struct_ dyn:` (`xae-t18b-dyn-nom` inverted).
+pub fn xae_t18b_dyn_unnom(s: String) -> String {
+    let c = (if ((s.len() > 2) && (al_at(s, 0) == 124)) { string_find(s, ":", 1) } else { -1 });
+    let n = (if (c > 1) { xae_parse_uint_loop(s, 1, c, 0) } else { -1 });
+    if ((n >= 0) && (al_wrap((c + al_wrap((1 + n)))) <= s.len())) {
+        (&s[al_wrap((c + 1))..al_wrap((c + al_wrap((1 + n))))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        s
+    }
+}
+
+/// Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag
+/// `|__struct_ dyn:<nom>|`, `<nom>` the `xae-t18b-dyn-nom` spelling of `tname`.
 pub fn xae_t18b_dyn_ok_p(pt: String, v: Val, smap: Val) -> bool {
     let tname = (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     let slots = xae_t18b_dyn_slots(tname, smap);
-    let tag = string_to_symbol(concat("__struct_ dyn:", tname));
+    let tag = string_to_symbol(concat("__struct_ dyn:", xae_t18b_dyn_nom(tname)));
     if al_truthy(&(xae_plain_vec_p(v))) {
         ((v.len() == al_wrap((xae_proper_list_len_loop(slots, 0) + 2))) && al_eq(al_at(v, 0), tag))
     } else {
@@ -2339,7 +2376,7 @@ pub fn xae_t18b_dyn_val_p(v: Val) -> bool {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_t18b_disp_dyn(dval: Val, tr: String, m: String, arg_vals: Val, smap: Val, genv: Val, d: i64) -> Val {
     let tags = string_downcase((al_at(dval, 0)).to_string());
-    let dyn_tr = (&tags[14..tags.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    let dyn_tr = xae_t18b_dyn_unnom((&tags[14..tags.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
     let sidx = xae_t18b_dyn_method_slot(dyn_tr, tr, m, smap);
     if (sidx < 0) {
         xae_raise(concat("Type error: type (dyn ", dyn_tr, ") does not implement trait ", tr, " (calling trait method ", m, ")"))
@@ -2370,9 +2407,16 @@ fn xae_t18b_zero_list(k: i64, acc: Val) -> Val {
     }
 }
 
-/// Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`.
+/// Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
+/// a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
+/// whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
+/// generic impl method. Such a slot runs only the run-time element check of its check marker (xae-t21n-pack-slot-chk,
+/// the positions bound to bare template variables): the static pass emits the specialization list only after checking
+/// every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed binding or over
+/// an erased element (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's
+/// base type (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
 // local
-fn xae_t18b_build_thunks(slots: Val, tname: String, self_val: Val, smap: Val, genv: Val, acc: Val) -> Val {
+fn xae_t18b_build_thunks(slots: Val, tname: String, self_val: Val, smap: Val, genv: Val, okey: String, ospecs: Val, acc: Val) -> Val {
     if (!pairp(slots)) {
         reverse(acc)
     } else {
@@ -2380,18 +2424,28 @@ fn xae_t18b_build_thunks(slots: Val, tname: String, self_val: Val, smap: Val, ge
         let otr = al_at(sl, 0);
         let mnm = al_at(sl, 1);
         let ar = al_at(sl, 2);
-        let rkey = xae_trait_resolve_val(otr, self_val, smap);
+        let rkey = (if (okey == "") { xae_trait_resolve_val(otr, self_val, smap) } else { okey });
+        let sfn = if (rkey.is_none() || (!pairp(ospecs))) {
+            None
+        } else {
+            xae_t21n_pack_slot_fn(ospecs, otr, rkey, mnm)
+        };
         if rkey.is_none() {
             xae_raise(concat("Type error: type ", xae_trait_val_tyname(self_val, smap), " does not implement trait ", otr))
         } else {
-            let _pc = xae_trait_par_chk(otr, rkey, self_val, smap);
-            let fn_ = xae_genv_bindings(genv).get(xae_impl_fn_sym(otr, rkey, mnm));
+            let _pc = if sfn.is_none() {
+                xae_trait_par_chk(otr, rkey, self_val, smap)
+            } else {
+                xae_t21n_pack_slot_chk(ospecs, otr, rkey, self_val, smap)
+            };
+            let callee = (if sfn.is_none() { xae_impl_fn_sym(otr, rkey, mnm) } else { sfn });
+            let fn_ = xae_genv_bindings(genv).get(callee);
             if (!al_truthy(&(functionp(fn_)))) {
                 xae_raise(concat("Type error: impl of trait ", otr, " for type ", rkey, " defines no method ", mnm))
             } else {
                 let extras = xae_t18b_thunk_arg_syms(al_wrap((ar - 1)), 1, None);
                 let params = cons(sym("_d"), extras);
-                let body = vec![cons(xae_impl_fn_sym(otr, rkey, mnm), cons(vec![sym("__xae_b_vec-ref"), sym("_d"), 1], extras))];
+                let body = vec![cons(callee, cons(vec![sym("__xae_b_vec-ref"), sym("_d"), 1], extras))];
                 let ptypes = cons(concat("dyn:", tname), xae_t18b_zero_list(al_wrap((ar - 1)), None));
                 let clo = xae_make_clo_t(
                     params,
@@ -2405,7 +2459,7 @@ fn xae_t18b_build_thunks(slots: Val, tname: String, self_val: Val, smap: Val, ge
                     ptypes,
                     None
                 );
-                xae_t18b_build_thunks(tail(slots), tname, self_val, smap, genv, cons(clo, acc))
+                xae_t18b_build_thunks(tail(slots), tname, self_val, smap, genv, okey, ospecs, cons(clo, acc))
             }
         }
     }
@@ -2413,8 +2467,8 @@ fn xae_t18b_build_thunks(slots: Val, tname: String, self_val: Val, smap: Val, ge
 
 /// Runtime check on concrete impl effects and associated types at `pack-dyn` (catches top-level mismatches pre-call).
 // local
-fn xae_t18b_rt_chk_pack(tname: String, spec: Val, eargs: Val, abinds: Val, self_val: Val, smap: Val) -> bool {
-    let rkey = xae_trait_resolve_val(tname, self_val, smap);
+fn xae_t18b_rt_chk_pack(tname: String, spec: Val, eargs: Val, abinds: Val, self_val: Val, smap: Val, okey: String) -> bool {
+    let rkey = (if (okey == "") { xae_trait_resolve_val(tname, self_val, smap) } else { okey });
     let eps = xae_t18b_trait_eps(tname, smap);
     let vars = xae_t18b_trait_vars(tname, smap);
     let padded = xae_t18b_pad_effs(eargs, xae_proper_list_len_loop(eps, 0));
@@ -2467,10 +2521,13 @@ fn xae_t18b_rt_chk_pack_assocs(abinds: Val, amap: Val, tname: String, rkey: Stri
     }
 }
 
-/// Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`.
+/// Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`; the T21A.6 pass may
+/// append an unforgeable impl-key marker for a newtype operand (`xae-t21n-pack-okey`).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_t18b_eval_pack_dyn_d(args: Val, lenv: Val, genv: Val, d: i64) -> Val {
-    if (!(pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none())) {
+    if (!(pairp(args) &&
+        pairp(tail(args)) &&
+        (tail(tail(args)).is_none() || (!(xae_t21n_pack_okey(args) == ""))))) {
         xae_raise("Type error: pack-dyn expects (pack-dyn dyn-spec expr)")
     } else {
         let smap = xae_genv_structs(genv);
@@ -2488,9 +2545,10 @@ pub fn xae_t18b_eval_pack_dyn_d(args: Val, lenv: Val, genv: Val, d: i64) -> Val 
             let (self_val, ng1) = xae_eval_nt_d(head(tail(args)), lenv, genv, d);
             let smap1 = xae_genv_structs(ng1);
             let slots = xae_t18b_dyn_slots(tname, smap1);
-            let thunks = xae_t18b_build_thunks(slots, tname, self_val, smap1, ng1, None);
-            let _rc = xae_t18b_rt_chk_pack(tname, spec, eargs, abinds, self_val, smap1);
-            let tag = string_to_symbol(concat("__struct_ dyn:", tname));
+            let okey = xae_t21n_pack_okey(args);
+            let thunks = xae_t18b_build_thunks(slots, tname, self_val, smap1, ng1, okey, xae_t21n_pack_ospecs(args), None);
+            let _rc = xae_t18b_rt_chk_pack(tname, spec, eargs, abinds, self_val, smap1, okey);
+            let tag = string_to_symbol(concat("__struct_ dyn:", xae_t18b_dyn_nom(tname)));
             (apply(vec, cons(tag, cons(self_val, thunks))), ng1)
         }
     }
@@ -2762,7 +2820,7 @@ fn xae_t18b_audit_impl_defs(dfs: Val, effset: Val, smap: Val) -> bool {
             pairp(tail(tail(tail(d))))) {
             let dargs = tail(d);
             let params = head(tail(dargs));
-            let tpset = al_map_get_or(smap, sym("__all_tparams"), HashMap::new());
+            let tpset = xae_implicit_tpset(smap);
             let after = tail(tail(dargs));
             let has_ret = xae_return_arrow_p(after);
             let rpair = if al_truthy(&(has_ret)) {
@@ -3033,8 +3091,18 @@ pub fn xae_t18b_infer_ty(e: Val, env: Val, tpset: Val, ctx: Val) -> Val {
 fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> Val {
     let smap = al_at(ctx, 0);
     if (h == "quote") {
-        if (pairp(args) && symbolp(head(args)) && (!head(args).is_none())) {
+        if (!pairp(args)) {
+            None
+        } else if al_eq(head(args), true) {
+            sym("bool")
+        } else if (symbolp(head(args)) && (!head(args).is_none())) {
             sym("sym")
+        } else if f64p(head(args)) {
+            sym("f64")
+        } else if stringp(head(args)) {
+            sym("str")
+        } else if (numberp(head(args)) && al_truthy(&(xae_fix61p(head(args))))) {
+            sym("i64")
         } else {
             None
         }
@@ -3099,12 +3167,100 @@ fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> 
         xae_t18b_infer_acc((al_at(ctx, 3)).get(h), args, env, tpset, ctx)
     } else if (al_at(ctx, 1)).contains_key(h) {
         xae_t18b_infer_fn_call((al_at(ctx, 1)).get(h), args, env, tpset, ctx)
-    } else if ((h == "cat") || (h == "str") || (h == "sub") || (h == "format-sexp")) {
-        sym("str")
-    } else if ((h == "len") || (h == "fx+") || (h == "fx-") || (h == "fx*")) {
+    } else {
+        xae_t18b_infer_bi(h, args, env, tpset, ctx)
+    }
+}
+
+/// Result type of an unshadowed builtin call, the table of the compiler's `xa-tr-builtin-ty` (trait Pass B), so a
+/// `pack-dyn` operand such as `(+ n 1)` or `(< a b)` (one a macro template often splices in) resolves the same
+/// receiver in both engines; nil for any other builtin.
+// local
+fn xae_t18b_infer_bi(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> Val {
+    if (xae_str_index(h, vec!["len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"], 0) >= 0) {
         sym("i64")
-    } else if ((h == "f64+") || (h == "f64-") || (h == "f64*")) {
+    } else if (xae_str_index(h, vec!["cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"], 0) >= 0) {
+        sym("str")
+    } else if (h == "sym") {
+        sym("sym")
+    } else if (xae_str_index(
+        h,
+        vec![
+            "null",
+            "pairp",
+            "vecp",
+            "mapp",
+            "numberp",
+            "stringp",
+            "symbolp",
+            "f64p",
+            "not",
+            "equal",
+            "eq",
+            "<",
+            ">",
+            "<=",
+            ">=",
+            "=",
+            "fx<",
+            "fx>",
+            "fx<=",
+            "fx>=",
+            "fx=",
+            "f64<",
+            "f64>",
+            "f64="
+        ],
+        0
+    ) >= 0) {
+        sym("bool")
+    } else if (xae_str_index(h, vec!["f64+", "f64-", "f64*", "f64/", "float"], 0) >= 0) {
         sym("f64")
+    } else if (h == "list") {
+        xae_t18b_uniform_list_ty(xae_t18b_infer_list(args, env, tpset, ctx, None), None)
+    } else if (xae_str_index(h, vec!["+", "-", "*"], 0) >= 0) {
+        let tys = xae_t18b_infer_list(args, env, tpset, ctx, None);
+        if al_truthy(&(xae_t18b_all_named_p(tys, "i64"))) {
+            sym("i64")
+        } else if al_truthy(&(xae_t18b_all_named_p(tys, "f64"))) {
+            sym("f64")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every inferred type of `tys` is the named type `want` (case-insensitive), as `xa-tr-all-ty-p`.
+// local
+fn xae_t18b_all_named_p(tys: Val, want: String) -> bool {
+    if tys.is_none() {
+        true
+    } else if (symbolp(head(tys)) &&
+        (!head(tys).is_none()) &&
+        (string_downcase(head(tys).to_string()) == want)) {
+        xae_t18b_all_named_p(tail(tys), want)
+    } else {
+        None
+    }
+}
+
+/// `(list T)` when every element type of `tys` is known and they all agree, else nil, as `xa-tr-uniform-ty`.
+// local
+fn xae_t18b_uniform_list_ty(tys: Val, first: Val) -> Val {
+    if tys.is_none() {
+        if first.is_none() {
+            None
+        } else {
+            vec![sym("list"), first]
+        }
+    } else if head(tys).is_none() {
+        None
+    } else if first.is_none() {
+        xae_t18b_uniform_list_ty(tail(tys), head(tys))
+    } else if (string_downcase(xae_format_sexp(head(tys))) == string_downcase(xae_format_sexp(first))) {
+        xae_t18b_uniform_list_ty(tail(tys), first)
     } else {
         None
     }
@@ -3452,6 +3608,11 @@ fn xae_t18b_audit_pack_dyn(args: Val, env: Val, tpset: Val, effset: Val, cns: Va
         let tname = al_at(sp, 0);
         let eargs = al_at(sp, 1);
         let abinds = al_at(sp, 2);
+        let _kt = if (xae_lookup_trait(tname, smap)).is_none() {
+            xae_raise(concat("Type error: unknown trait ", tname, " in a dyn type"))
+        } else {
+            true
+        };
         let _vd = xae_t18b_validate_dyn_type(vec![spec], smap, tpset, effset);
         let _ea = xae_t18b_audit_expr(head(tail(args)), env, tpset, effset, cns, wcons, ctx);
         let cty0 = xae_t18b_infer_ty(head(tail(args)), env, tpset, ctx);
@@ -3741,7 +3902,8 @@ fn xae_t18b_audit_ifmatch(h: String, args: Val, env: Val, tpset: Val, effset: Va
     }
 }
 
-/// Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
+/// Walks one expression checking `(pack-dyn ...)`, forged `|__struct_ dyn:...|` tags (quoted or quasiquoted data
+/// included, as the compiler's `xa-trdyn-chk-forge`), opacity, `:where` calls, nested `(dyn ...)` and quasiquote holes.
 // local
 fn xae_t18b_audit_expr(e: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcons: Val, ctx: Val) -> bool {
     if vecp(e) {
@@ -3760,7 +3922,13 @@ fn xae_t18b_audit_expr(e: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcon
         } else {
             let h = string_downcase(hd.to_string());
             if ((h == "quote") || (h == "quasiquote")) {
-                true
+                if al_truthy(&(xae_t18b_has_forged_dyn_p(args))) {
+                    xae_raise("Type error: dyn values are built only by pack-dyn")
+                } else if (h == "quasiquote") {
+                    xae_t18b_audit_exprs(xae_t12_qq_code(e), env, tpset, effset, cns, wcons, ctx)
+                } else {
+                    true
+                }
             } else if (h == "__xa_vec_lit") {
                 if al_truthy(&(xae_t18b_has_forged_dyn_p(args))) {
                     xae_raise("Type error: dyn values are built only by pack-dyn")

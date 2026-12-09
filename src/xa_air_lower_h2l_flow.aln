@@ -394,6 +394,7 @@
                        (xa-air-h2l-ffi-f64-dot-p cname args (nth 0 (car dsts)) valtbl)))
               t)
              ((not (null ca)) nil)
+             ((xa-air-h2l-fma-inline-p cname args orig-args kmap) t)
              ((and (not (null (xa-air-h2l-f64-bin-lop cname))) (fx= (xa-list-len args) 3)
                    (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
                    (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
@@ -496,9 +497,11 @@
            (dsts (xa-air-inst-dsts ins))
            (orig-args (xa-air-inst-args ins))
            (args (xa-air-h2l-subst-ops orig-args subst))
-           (ckind (if (and (equal op "h.check") (xa-air-h2l-check-known-p (xa-air-v-op-arg1 (nth 0 args)) (nth 1 args) kmap))
-                    'skip
-                    (xa-air-h2l-is-f64-consumer-op-p op args dsts (xa-air-inst-attrs ins) valtbl)))
+           (ckind (cond
+                    ((and (equal op "h.check") (xa-air-h2l-check-known-p (xa-air-v-op-arg1 (nth 0 args)) (nth 1 args) kmap)) 'skip)
+                    ((and (equal op "call.rt") (pairp dsts) (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "cap"))
+                          (xa-air-h2l-fma-inline-p (xa-air-v-callee-name args) args orig-args kmap)) 'fma)
+                    (t (xa-air-h2l-is-f64-consumer-op-p op args dsts (xa-air-inst-attrs ins) valtbl))))
            (nmb
              (cond
                ((eq ckind 'skip) must-box)
@@ -518,6 +521,7 @@
                 (let ((si (xa-air-h2l-f64v-sc-idx ckind)))
                   (xa-air-h2l-mark-f64-arg (nth si args) (nth si orig-args) b nil nil nil def-blk kmap pbox
                     (xa-air-h2l-mark-vars-stk (xa-air-h2l-f64v-sc-rest ckind orig-args) subst must-box))))
+               ((eq ckind 'fma) (xa-air-h2l-mark-fma-args (cdr args) (cdr orig-args) b def-blk kmap pbox must-box))
                ((eq ckind 'bin)
                 (let ((mb1 (xa-air-h2l-mark-f64-arg (nth 1 args) (nth 1 orig-args) b
                              (nth 2 args) (nth 2 orig-args) t def-blk kmap pbox must-box)))
@@ -2199,7 +2203,7 @@
 ;; Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
 ;; in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
 (def xa-air-h2l-bce-inst (op ins subst valtbl blocks ml acc)
-  (let* ((ml1 (xa-air-h2l-bce-add-fact op ins subst valtbl blocks ml))
+  (let* ((ml1 (xa-air-wproof-lin-add-off op ins subst valtbl blocks (xa-air-h2l-bce-add-fact op ins subst valtbl blocks ml)))
          (vr (xa-air-h2l-bce-var-read op ins subst valtbl blocks)))
     (if (and (not (null vr)) (xa-air-h2l-bce-inb-p (car vr) (cdr vr) ml1))
       (cons ml1 (vec-set acc 1 (xa-sb-put (car (car (xa-air-inst-dsts ins))) t (vec-ref acc 1))))
@@ -2295,11 +2299,11 @@
         (if ok acc (xa-sb-put (if is-lin (cat "L|" (nth 2 o)) (nth 1 o)) t acc))))))
 
 ;; True when `n` is an exact integer within the H2L linear arithmetic budget.
-(def- xa-air-lin-ok-p (n)
+(def xa-air-lin-ok-p (n)
   (and (numberp n) (not (f64p n)) (>= n -268435454) (<= n 268435454)))
 
 ;; Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms.
-(def- xa-air-lin-add-term (root sc ts acc)
+(def xa-air-lin-add-term (root sc ts acc)
   (cond
     ((= sc 0) (xa-rev-prepend acc ts))
     ((null ts) (if (fx>= (xa-list-len acc) 16) 'bad (cons (cons root sc) (reverse acc))))
@@ -2326,7 +2330,7 @@
       (t nil))))
 
 ;; Tail-recursively resolve worklist `stk` of `(scale operand depth)` into `(c0 . terms)` over exact promoting arithmetic.
-(def- xa-air-lin-eval-stk (stk c0 ts steps subst valtbl blocks lenof)
+(def xa-air-lin-eval-stk (stk c0 ts steps subst valtbl blocks lenof)
   (if (null stk)
     (cons c0 ts)
     (let* ((it (car stk)) (rem (cdr stk)) (sc (nth 0 it)) (op (nth 1 it)) (dp (nth 2 it)))
@@ -2370,14 +2374,14 @@
                           nil))))))))))))))
 
 ;; Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms.
-(def- xa-air-lin-sub-ts (bts ts)
+(def xa-air-lin-sub-ts (bts ts)
   (if (or (null bts) (eq ts 'bad))
     ts
     (let ((nc (- 0 (cdr (car bts)))))
       (if (xa-air-lin-ok-p nc) (xa-air-lin-sub-ts (cdr bts) (xa-air-lin-add-term (car (car bts)) nc ts nil)) 'bad))))
 
 ;; Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
-(def- xa-air-lin-sub (ea eb cshift)
+(def xa-air-lin-sub (ea eb cshift)
   (let* ((c0 (- (- (car ea) (car eb)) cshift))
          (ts (if (xa-air-lin-ok-p c0) (xa-air-lin-sub-ts (cdr eb) (cdr ea)) 'bad)))
     (if (eq ts 'bad) nil (cons c0 ts))))
@@ -2403,14 +2407,14 @@
     ml
     (let* ((it (car neg)) (q (car it)) (dq (cdr it))
            (ml1 (if (and (>= dq cp) (not (equal p q)))
-                  (let* ((ml0 (xa-air-lin-put-ge p q ml)) (mq (xa-air-h2l-bce-minlen q ml0))
+                  (let* ((ml0 (xa-air-wproof-lin-put-off p q (if (= cp 1) c 0) (xa-air-lin-put-ge p q ml))) (mq (xa-air-h2l-bce-minlen q ml0))
                          (mp (if (null mq) nil (+ mq (fx/ c cp)))))
                     (if (and (not (null mp)) (xa-air-lin-ok-p mp)) (xa-air-h2l-vs-raise p mp ml0) ml0))
                   ml)))
       (xa-air-lin-rec-neg p cp c (cdr neg) ml1))))
 
 ;; Record bounds from exact inequality `c0 + sum(ci * len(ri)) >= 0`: single positive term and non-negative offset only.
-(def- xa-air-lin-record-ge (diff ml)
+(def xa-air-lin-record-ge (diff ml)
   (if (null diff)
     ml
     (let* ((c (- 0 (car diff))) (sp (xa-air-lin-split (cdr diff) nil nil)) (pos (car sp)))
@@ -2510,7 +2514,7 @@
 ;; Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
 ;; (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
 ;; length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
-;; one equal-length class. `cls` accumulates `(ID . first-param)`.
+;; one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
 (def xa-air-h2l-bce-param-facts (ps cls ml)
   (if (null ps)
     ml
@@ -2532,6 +2536,8 @@
         ((and (equal hd "len-is") (fx= n 2) (numberp (nth 1 f)) (fx>= (nth 1 f) 0))
          (xa-air-h2l-bce-param-fact-list (cdr fs) pn cls
            (xa-air-h2l-vs-set-exact pn "gen" (nth 1 f) (xa-air-h2l-vs-raise pn (nth 1 f) ml))))
+        ((and (equal hd "cert") (fx= n 2))
+         (xa-air-h2l-bce-param-fact-list (cdr fs) pn cls (xa-air-wproof-seed-cert pn (nth 1 f) ml)))
         ((and (equal hd "len-class") (fx= n 2))
          (let* ((id (str (nth 1 f)))
                 (hit (xa-sb-get-val id cls)))
@@ -2882,7 +2888,7 @@
 ;; Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
 ;; (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
 (def xa-air-h2l-fn-with-data (fn0 data-map)
-  (let* ((fn (xa-air-sbf-fn fn0))
+  (let* ((fn (xa-air-sbf-fn (xa-air-wproof-gate fn0 data-map)))
          (fparams (xa-air-fn-params fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
@@ -2927,12 +2933,13 @@
          (st1 (xa-air-h2l-blks-loop blocks 0 nb valtbl fp seed st0))
          (tt (xa-air-h2l-st-traptype st1))
          (st2 (if (pairp tt) (xa-air-h2l-emit-shared-trap-blks tt st1) st1))
-         (raw-blks (reverse (xa-air-h2l-st-fblks st2)))
+         (raw-blks (xa-air-wproof-strip-raw (reverse (xa-air-h2l-st-fblks st2))))
          (bi (xa-air-l-build-blks-loop raw-blks 0 nil nil nil (map) nil 0 (map))))
-    (xa-air-mk-fn (xa-air-fn-name fn) fparams (xa-air-fn-rets fn)
-      (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-      (xa-air-list-to-vec (nth 0 bi))
-      (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-fn-attrs fn))))
+    (xa-air-h2l-contract-fn
+      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-wproof-strip-ps fparams) (xa-air-fn-rets fn)
+        (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+        (xa-air-list-to-vec (nth 0 bi))
+        (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-fn-attrs fn)))))
 
 ;; Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.
 (def xa-air-h2l-fn (fn)
@@ -2947,8 +2954,8 @@
 ;; Legalize an entire AIR-H module into AIR-L and recompute exact interprocedural effect summaries on the
 ;; lowered functions.
 (def xa-air-h2l-mod (hmod)
-  (let* ((data-map (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map)))
-         (fns1 (xa-air-h2l-fns-loop (xa-air-mod-funcs hmod) data-map nil))
+  (let* ((wcr (xa-air-wproof-certify-fns (xa-air-mod-funcs hmod) (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map))))
+         (fns1 (xa-air-h2l-fns-loop (car wcr) (cdr wcr) nil))
          (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "privileged"))
          (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
     (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) fns (xa-air-mod-attrs hmod)))))

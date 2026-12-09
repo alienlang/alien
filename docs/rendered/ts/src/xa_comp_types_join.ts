@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -485,21 +485,26 @@ export function xaGtypAdtTagOtherSafeP(m: unknown): unknown {
 
 /**
  * Scans a closed union's members for the single instance of ADT `dstr`, returning it when every other member
- * is safe per `xa-gtyp-adt-tag-other-safe-p`, else nil.
+ * is safe per `xa-gtyp-adt-tag-other-safe-p`, else nil. A newtype member is judged by its erased base, so one over
+ * `dstr` itself (which passes the discriminant test) keeps the union whole.
  */
-export function xaGtypAdtTagMemberLoop(ms: unknown, dstr: unknown, subst: unknown, hit: unknown): unknown {
+export function xaGtypAdtTagMemberLoop(ms: unknown, dstr: unknown, subst: unknown, hit: unknown, st0: unknown): unknown {
   if ((ms === null)) {
     return hit;
   } else {
     const m = xaGtypDeref(head(ms), subst);
-    if (al_truthy(xaGtypAdtOfTagP(m, dstr))) {
+    const nt = xaMtyNtMemberP(m, st0);
+    const rm = (al_truthy(nt) ? xaMtyNtRtMember(m, st0) : m);
+    if ((al_truthy(nt) && al_truthy(xaGtypAdtOfTagP(rm, dstr)))) {
+      return null;
+    } else if (al_truthy(xaGtypAdtOfTagP(m, dstr))) {
       if ((hit === null)) {
-        return xaGtypAdtTagMemberLoop(tail(ms), dstr, subst, m);
+        return xaGtypAdtTagMemberLoop(tail(ms), dstr, subst, m, st0);
       } else {
         return null;
       }
-    } else if (al_truthy(xaGtypAdtTagOtherSafeP(m))) {
-      return xaGtypAdtTagMemberLoop(tail(ms), dstr, subst, hit);
+    } else if (al_truthy((al_truthy(nt) ? xaGtypAdtTagOtherSafeP(xaMtyNtBaseStr(rm)) : xaGtypAdtTagOtherSafeP(m)))) {
+      return xaGtypAdtTagMemberLoop(tail(ms), dstr, subst, hit, st0);
     } else {
       return null;
     }
@@ -518,7 +523,7 @@ export function xaGtypAdtTagMember(vt: unknown, tagk: unknown, st0: unknown, sub
   if ((!stringp(dstr))) {
     return null;
   } else if (al_truthy(xaGtypOrP(inner))) {
-    return xaGtypAdtTagMemberLoop(nth(1n, inner), dstr, subst, null);
+    return xaGtypAdtTagMemberLoop(nth(1n, inner), dstr, subst, null, st0);
   } else if ((al_truthy(isopt) && al_truthy(xaGtypAdtOfTagP(inner, dstr)))) {
     return inner;
   } else {
@@ -652,8 +657,8 @@ export function xaGtypBuiltinHeadP(hs: unknown, env: unknown, state: unknown): u
 }
 
 /**
- * Maps a canonical union member type to the runtime kind name predicate narrowing reasons about, or `nil`
- * when the member's runtime kind is not statically known (rigid type parameters, unification variables).
+ * Maps a canonical union member type to the runtime kind name predicate narrowing reasons about (a record is a
+ * `map`), or `nil` when the member's runtime kind is not statically known (rigid type parameters, unification variables).
  */
 export function xaGtypMemberKind(m: unknown): unknown {
   if (stringp(m)) {
@@ -670,6 +675,8 @@ export function xaGtypMemberKind(m: unknown): unknown {
     return "fn";
   } else if (al_equal(head(m), "vn")) {
     return nth(1n, m);
+  } else if (al_truthy(xaGtrecTermP(m))) {
+    return "map";
   } else if ((al_equal(head(m), "g") || al_equal(head(m), "m") || al_equal(head(m), "h"))) {
     const c = nth(1n, m);
     if (al_truthy(xaStrIn(c, "list", "vec", "pvec", "map", "pair", "future", "pid", "tuple"))) {
@@ -679,6 +686,24 @@ export function xaGtypMemberKind(m: unknown): unknown {
     }
   } else {
     return null;
+  }
+}
+
+/**
+ * `xa-gtyp-member-kind` as the runtime tests see a member: a newtype member (`xa-mty-nt-member-p`) has the kind of
+ * its erased base (resolved through `st0`, a record base a `map` and a tuple a `tuple` by `xa-mty-nt-base-str`; `nil`
+ * when the base is not known), since every test of the base passes the newtype's values as it passes the base's own.
+ */
+export function xaGtypMemberKindSt(m: unknown, st0: unknown): unknown {
+  if (al_truthy(xaMtyNtMemberP(m, st0))) {
+    const s = xaMtyNtBaseStr(xaMtyNtRtMember(m, st0));
+    if ((s === null)) {
+      return null;
+    } else {
+      return xaGtypMemberKind(s);
+    }
+  } else {
+    return xaGtypMemberKind(m);
   }
 }
 
@@ -751,13 +776,13 @@ export function xaGtypPredKindMayP(bn: unknown, k: unknown): unknown {
   }
 }
 
-/** Keeps every union member whose runtime kind can satisfy `bn` (the true-branch partition). */
-export function xaGtypOrFilterMay(bn: unknown, ms: unknown, acc: unknown): unknown {
+/** Keeps every union member whose runtime kind (`xa-gtyp-member-kind-st`) can satisfy `bn` (the true-branch partition). */
+export function xaGtypOrFilterMay(bn: unknown, ms: unknown, st0: unknown, acc: unknown): unknown {
   if ((ms === null)) {
     return reverse(acc);
   } else {
-    return xaGtypOrFilterMay(bn, tail(ms), (
-      al_truthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(head(ms))))
+    return xaGtypOrFilterMay(bn, tail(ms), st0, (
+      al_truthy(xaGtypPredKindMayP(bn, xaGtypMemberKindSt(head(ms), st0)))
         ? cons(xaGtypOrRefineMem(bn, head(ms), true), acc)
         : acc
     ));
@@ -768,12 +793,12 @@ export function xaGtypOrFilterMay(bn: unknown, ms: unknown, acc: unknown): unkno
  * Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition), refining a kept
  * `num` member to the half a failed numeric predicate leaves.
  */
-export function xaGtypOrFilterKeep(bn: unknown, ms: unknown, acc: unknown): unknown {
+export function xaGtypOrFilterKeep(bn: unknown, ms: unknown, st0: unknown, acc: unknown): unknown {
   if ((ms === null)) {
     return reverse(acc);
   } else {
-    return xaGtypOrFilterKeep(bn, tail(ms), (
-      al_truthy(xaGtypPredKindMustP(bn, xaGtypMemberKind(head(ms))))
+    return xaGtypOrFilterKeep(bn, tail(ms), st0, (
+      al_truthy(xaGtypPredKindMustP(bn, xaGtypMemberKindSt(head(ms), st0)))
         ? acc
         : cons(xaGtypOrRefineMem(bn, head(ms), null), acc)
     ));
@@ -784,9 +809,9 @@ export function xaGtypOrFilterKeep(bn: unknown, ms: unknown, acc: unknown): unkn
  * Narrows a closed-union local through a 1-arg builtin predicate, returning `(t . narrowed)` or `nil` when
  * the branch learns nothing; `isopt` re-adds `"nil"` on the false branch because no such predicate holds for `nil`.
  */
-export function xaGtypNarrowOrPred(bn: unknown, ms: unknown, isopt: unknown, truth: unknown): unknown {
+export function xaGtypNarrowOrPred(bn: unknown, ms: unknown, isopt: unknown, truth: unknown, st0: unknown): unknown {
   if (al_truthy(truth)) {
-    const sel = xaGtypOrFilterMay(bn, ms, null);
+    const sel = xaGtypOrFilterMay(bn, ms, st0, null);
     if ((sel === null)) {
       return null;
     } else if (((tail(sel) === null) && pairp(head(sel)) && al_equal(head(head(sel)), "tp"))) {
@@ -796,7 +821,7 @@ export function xaGtypNarrowOrPred(bn: unknown, ms: unknown, isopt: unknown, tru
       return cons(true, xaGtypMkOr(sel));
     }
   } else {
-    const sel = xaGtypOrFilterKeep(bn, ms, null);
+    const sel = xaGtypOrFilterKeep(bn, ms, st0, null);
     if (al_equal(sel, ms)) {
       return null;
     } else if (((sel === null) && (isopt === null))) {
@@ -816,16 +841,16 @@ export function xaGtypSpMemberMustP(base: unknown, m: unknown): unknown {
 }
 
 /**
- * Tests whether a union member could be the struct/ADT named `base`: an exact match, an unknown runtime
- * kind, or (for a BOXED struct only) an anonymous vector-shaped member. A boxed struct is a tagged
- * vector, so a `(vec ...)` / `(tuple ...)` member can carry the same length and tag slot and must survive
- * the true-branch partition; an unboxed raw all-`i64` / all-`f64` struct is told apart precisely at
- * runtime and keeps the sharper narrowing.
+ * Tests whether a union member could be the struct/ADT named `base`: an exact match (a newtype over `base`
+ * included, read through its erased base), an unknown runtime kind, or (for a BOXED struct only) an anonymous
+ * vector-shaped member. A boxed struct is a tagged vector, so a `(vec ...)` / `(tuple ...)` member can carry the same
+ * length and tag slot and must survive the true-branch partition; an unboxed raw all-`i64` / all-`f64` struct is told
+ * apart precisely at runtime and keeps the sharper narrowing.
  */
-export function xaGtypSpMemberMayP(base: unknown, m: unknown, boxed: unknown): unknown {
-  const k = xaGtypMemberKind(m);
+export function xaGtypSpMemberMayP(base: unknown, m: unknown, boxed: unknown, st0: unknown): unknown {
+  const k = xaGtypMemberKindSt(m, st0);
   return al_or(
-    xaGtypSpMemberMustP(base, m),
+    xaGtypSpMemberMustP(base, xaMtyNtRtMember(m, st0)),
     () => (
       al_bool((k === null)) ||
       (al_bool((!(boxed === null))) && (al_equal(k, "vec") || al_equal(k, "tuple")))
@@ -850,11 +875,11 @@ export function xaGtypStructBoxedP(base: unknown, st0: unknown): unknown {
 }
 
 /** True-branch partition of a union under a `<Struct>-p` / `<Data>-p` predicate. */
-export function xaGtypOrFilterSpMay(base: unknown, ms: unknown, boxed: unknown, acc: unknown): unknown {
+export function xaGtypOrFilterSpMay(base: unknown, ms: unknown, boxed: unknown, st0: unknown, acc: unknown): unknown {
   if ((ms === null)) {
     return reverse(acc);
   } else {
-    return xaGtypOrFilterSpMay(base, tail(ms), boxed, (al_truthy(xaGtypSpMemberMayP(base, head(ms), boxed)) ? cons(head(ms), acc) : acc));
+    return xaGtypOrFilterSpMay(base, tail(ms), boxed, st0, (al_truthy(xaGtypSpMemberMayP(base, head(ms), boxed, st0)) ? cons(head(ms), acc) : acc));
   }
 }
 
@@ -871,9 +896,9 @@ export function xaGtypOrFilterSpKeep(base: unknown, ms: unknown, acc: unknown): 
  * Narrows a closed-union local through a compiler-generated struct/ADT predicate; `boxed` says whether
  * the struct is a tagged vector, which decides if anonymous vector-shaped members survive the true branch.
  */
-export function xaGtypNarrowOrSp(base: unknown, ms: unknown, isopt: unknown, truth: unknown, boxed: unknown): unknown {
+export function xaGtypNarrowOrSp(base: unknown, ms: unknown, isopt: unknown, truth: unknown, boxed: unknown, st0: unknown): unknown {
   if (al_truthy(truth)) {
-    const sel = xaGtypOrFilterSpMay(base, ms, boxed, null);
+    const sel = xaGtypOrFilterSpMay(base, ms, boxed, st0, null);
     if ((sel === null)) {
       return null;
     } else {
@@ -892,17 +917,24 @@ export function xaGtypNarrowOrSp(base: unknown, ms: unknown, isopt: unknown, tru
 }
 
 /**
- * Narrows a local's generic type under a genuine `<Struct>-p` / `<Data>-p` test, covering nullable, closed-union, and
- * rigid `("tp" a)` / `("tp" a "vec")` locals; `strict` requires an admissible source-level positive narrowing,
- * `boxed` marks a tagged-vector layout (which does not narrow rigid params under `--strict-types` because `<base>-p`
- * is a tag-and-length check), and structs with effect claims (or pids/closures/generics for rigid params) are never
- * narrowed into.
+ * Narrows a local's generic type under a genuine `<Struct>-p` / `<Data>-p` test, covering nullable, closed-union (a
+ * fold's two-sided union included, member by member), and rigid `("tp" a)` / `("tp" a "vec")` locals; `strict`
+ * requires an admissible source-level positive narrowing, `boxed` marks a tagged-vector layout (which does not narrow
+ * rigid params under `--strict-types` because `<base>-p` is a tag-and-length check), and structs with effect claims
+ * (or pids/closures/generics for rigid params) are never narrowed into.
  */
 export function xaGtypNarrowStructType(base: unknown, cur: unknown, truth: unknown, strict: unknown, boxed: unknown, subst: unknown, st0: unknown): unknown {
   const isopt = (pairp(cur) && al_equal(head(cur), "?"));
   const inner = (al_truthy(isopt) ? nth(1n, cur) : cur);
   if (al_truthy(xaGtypOrP(inner))) {
-    return xaGtypNarrowOrSp(base, nth(1n, inner), isopt, truth, boxed);
+    return xaGtypNarrowOrSp(base, nth(1n, inner), isopt, truth, boxed, st0);
+  } else if ((pairp(inner) && al_equal(head(inner), "u"))) {
+    const ms = xaGtypUMembers([inner], null);
+    if (al_truthy(xaGtypUUnkMemberP(ms))) {
+      return null;
+    } else {
+      return xaGtypNarrowOrSp(base, ms, isopt, truth, boxed, st0);
+    }
   } else if (al_truthy(truth)) {
     if (al_truthy(xaGtypSpMemberMustP(base, inner))) {
       return cons(true, inner);
@@ -990,17 +1022,84 @@ export function xaGtypNarrowPredBnP(bn: unknown): unknown {
 }
 
 /**
+ * Members of the two-sided union `("u" a b)` a fold builds (`map-fold`, `pfold`), nested two-sided and closed unions
+ * flattened in order.
+ */
+export function xaGtypUMembers(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(stk)) && al_equal(head(head(stk)), "u"))) {
+    return xaGtypUMembers(cons(nth(1n, head(stk)), cons(nth(2n, head(stk)), tail(stk))), acc);
+  } else if (al_truthy(xaGtypOrP(head(stk)))) {
+    return xaGtypUMembers(xaRevPrepend(reverse(nth(1n, head(stk))), tail(stk)), acc);
+  } else {
+    return xaGtypUMembers(tail(stk), cons(head(stk), acc));
+  }
+}
+
+/** True when a member list holds an unknown member (`any`), which would absorb a narrowed union into `any`. */
+export function xaGtypUUnkMemberP(ms: unknown): unknown {
+  if ((ms === null)) {
+    return null;
+  } else if ((head(ms) === null)) {
+    return true;
+  } else {
+    return xaGtypUUnkMemberP(tail(ms));
+  }
+}
+
+/**
+ * Narrows a fold's two-sided union `u` through 1-arg builtin predicate `bn` member by member, as a closed union narrows
+ * (`xa-gtyp-narrow-or-pred`): a held `functionp` keeps `(fn (Port) i64)` rather than the bare `fn` that accepts every
+ * argument, and a held test no member can pass leaves the branch dead (bottom). A union with an unknown member stays
+ * as it is, so every use still checks it member by member.
+ */
+export function xaGtypNarrowUPred(bn: unknown, u: unknown, isopt: unknown, truth: unknown, st0: unknown): unknown {
+  const ms = xaGtypUMembers([u], null);
+  if (al_truthy(xaGtypUUnkMemberP(ms))) {
+    return null;
+  } else if ((al_truthy(truth) && (xaGtypOrFilterMay(bn, ms, st0, null) === null))) {
+    return cons(true, "__err__");
+  } else {
+    return xaGtypNarrowOrPred(bn, ms, isopt, truth, st0);
+  }
+}
+
+/**
+ * Narrows a nominal newtype local `inner` (`"nt:<n>:<rk>"` or a generic newtype term) through 1-arg builtin predicate
+ * `bn` by the runtime kind of its erased base (`xa-gtyp-member-kind-st`), as a closed union narrows a newtype member: a
+ * held test keeps the newtype, its identity and the obligations its base owes, unless no base value can pass the test,
+ * which leaves the branch dead (bottom); a failed test on `(? N)` leaves `nil` only when every base value passes it.
+ */
+export function xaGtypNarrowNtPred(bn: unknown, inner: unknown, isopt: unknown, truth: unknown, st0: unknown): unknown {
+  const k = xaGtypMemberKindSt(inner, st0);
+  if (al_truthy(truth)) {
+    return cons(true, (al_truthy(xaGtypPredKindMayP(bn, k)) ? inner : "__err__"));
+  } else if ((al_truthy(isopt) && al_truthy(xaGtypPredKindMustP(bn, k)))) {
+    return cons(true, "nil");
+  } else {
+    return null;
+  }
+}
+
+/**
  * Narrows a local variable's type `cur` when a 1-arg builtin predicate `bn` holds (`truth=t`) or fails (`truth=nil` on `(? T)`
  * or a closed union), refining rigid `("tp" a)` to `("tp" a kind)` under non-`pid` positive predicates (through a nullable
- * `(? ("tp" a))` too) while keeping `pidp` closed against `(pid M)` erasure. A non-predicate builtin narrows nothing.
+ * `(? ("tp" a))` too) while keeping `pidp` closed against `(pid M)` erasure. A fold's two-sided union is filtered
+ * member by member and a newtype is read through its erased base (`xa-gtyp-narrow-u-pred`, `xa-gtyp-narrow-nt-pred`),
+ * never traded for the predicate's bare kind. A non-predicate builtin narrows nothing.
  */
-export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown): unknown {
+export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown, st0: unknown): unknown {
   const isopt = (pairp(cur) && al_equal(head(cur), "?"));
   const inner = (al_truthy(isopt) ? nth(1n, cur) : cur);
   if ((xaGtypNarrowPredBnP(bn) === null)) {
     return null;
   } else if (al_truthy(xaGtypOrP(inner))) {
-    return xaGtypNarrowOrPred(bn, nth(1n, inner), isopt, truth);
+    return xaGtypNarrowOrPred(bn, nth(1n, inner), isopt, truth, st0);
+  } else if ((pairp(inner) && al_equal(head(inner), "u"))) {
+    return xaGtypNarrowUPred(bn, inner, isopt, truth, st0);
+  } else if (al_truthy(xaMtyNtMemberP(inner, st0))) {
+    return xaGtypNarrowNtPred(bn, inner, isopt, truth, st0);
   } else if ((pairp(inner) && al_equal(head(inner), "tp"))) {
     const rk = (al_truthy(truth) ? xaGtypTpPredKind(bn) : null);
     if ((!(rk === null))) {
@@ -1529,7 +1628,7 @@ export function xaGtypNarrowEnvLoop(stk: unknown, env: unknown, state: unknown, 
               );
               const biRes = (
                 (al_truthy(xaGtypUnshadowedBiP(rhn, env, state)) || al_truthy(isStdPvecp))
-                  ? xaGtypNarrowPredNum(bn, cur, truth)
+                  ? xaGtypNarrowPredNum(bn, cur, truth, al_vec_ref(state, 3n))
                   : null
               );
               if ((!(biRes === null))) {
@@ -1737,7 +1836,9 @@ export function xaGtypNthFrontLoop(i: unknown, xs: unknown, acc: unknown): unkno
  * `(? ...)`, `(list ...)`, `(vec ...)`, `(pvec ...)`, `(or ...)`, `(values ...)`), the call is retried from the
  * original substitution first with the failing argument moved to the front (handling e.g. `(two-s (Sink (? i64)) (Sink i64))`)
  * and then with all non-covariant arguments partitioned first. Under `--strict-types` a successful fit then goes through
- * `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol.
+ * `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol. Message
+ * 18 (`xa-nt-gchk-refined-args`) runs on the original substitution and again on the one the left-to-right fit reaches,
+ * so an `any` argument also meets the refined newtype a later argument binds its parameter's variable to.
  */
 export function xaGtypChkArgPairs(hn: unknown, args: unknown, exps: unknown, state: unknown, dyn: unknown): unknown {
   const r = (
@@ -1745,6 +1846,7 @@ export function xaGtypChkArgPairs(hn: unknown, args: unknown, exps: unknown, sta
       ? xaGtypArgPairsFit(args, exps, dyn, 0n)
       : null
   );
+  const _nt = xaNtGchkRefinedArgs(args, exps, state, tail(r));
   if ((head(r) < 0n)) {
     return xaGtypStrictPidFix(hn, args, exps, state, tail(r));
   } else {
@@ -1771,7 +1873,8 @@ export function xaGtypChkArgPairs(hn: unknown, args: unknown, exps: unknown, sta
 
 /**
  * Raising left-to-right pass of `xa-gtyp-chk-arg-pairs`: raises capability errors on function sub-effect
- * mismatches, type errors on argument mismatches, and C4/C5/C6/C7 diagnostics on length transaction failure.
+ * mismatches, type errors on argument mismatches (message 18 first, on the substitution the earlier arguments
+ * reached), and C4/C5/C6/C7 diagnostics on length transaction failure.
  */
 export function xaGtypChkArgPairsRaise(hn: unknown, args: unknown, exps: unknown, state: unknown, dyn: unknown): unknown {
   return xaGtypChkArgPairsRaiseLoop(hn, args, exps, state, xaVluTxOpen(dyn));
@@ -1805,6 +1908,7 @@ export function xaGtypChkArgPairsRaiseLoop(hn: unknown, args: unknown, exps: unk
           (!(al_truthy(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk))))))) {
           throw new Error(("Capability error in " + (al_vec_ref(state, 0n) + (": function effect " + (xaGtypFmtEff(xaGtypFnEff(da)) + (" exceeds expected " + xaGtypFmtEff(xaGtypFnEff(dk))))))));
         } else {
+          const _nt = xaNtGchkRefined(ta, tk, state, dyn);
           const _w = xaGtrecRaiseWhy(state, ta, tk, head(dyn));
           throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to " + (hn + (" expected " + (xaGtypFmtEval(tk, head(dyn), null) + (", got " + (xaGtypFmtEval(ta, head(dyn), null) + xaVecnArgLenNote(da, dk, head(dyn)))))))))));
         }
@@ -2818,7 +2922,7 @@ export function xaGtypEvalVecref(hn: unknown, args_orig: unknown, arg_vals: unkn
     if ((numberp(idx) && (idx >= 1n))) {
       const tm = xaSbGetVal((" ?typmeta:" + al_sub(rk, 7n, al_len(rk))), st0);
       if (((!(tm === null)) && (nth(3n, tm) === null) && (idx <= xaListLen(nth(2n, tm))))) {
-        return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), null, st0, null), dyn1);
+        return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), xaGtypTmOwnTmap(tm), st0, null), dyn1);
       } else {
         return cons(xaGtypNormBase(xaTypStField(rk, idx, st0)), dyn1);
       }
@@ -4102,7 +4206,8 @@ export function xaGtypTupleGetorSlot(hn: unknown, tdef: unknown, tk: unknown, st
 
 /**
  * Polymorphic type inference and checking for embedded stdlib container helpers (`pvec-*`, `*-get-or`,
- * `list-head-or`, `try-parse-lisp`) when not shadowed by user code.
+ * `list-head-or`, `try-parse-lisp`) when not shadowed by user code. An element read as `any` from a container owing a
+ * negative effect obligation (a refined type parameter a generic re-check marks) is refused (`xa-gtyp-vecref-neg-chk`).
  */
 export function xaGtypEvalStdPoly(hn: unknown, argc: unknown, args_orig: unknown, arg_vals: unknown, state: unknown, dyn: unknown): unknown {
   if ((al_equal(hn, "pvec-empty") && al_equal(argc, 0n))) {
@@ -4137,7 +4242,13 @@ export function xaGtypEvalStdPoly(hn: unknown, argc: unknown, args_orig: unknown
     const dyn1 = cons(head(dyn), (gid + 1n));
     const dyn2 = xaGtypChkArgPairs(hn, arg_vals, [pexp, "i64"], state, dyn1);
     const rt = xaGtypResolveEval(uv, head(dyn2), null);
-    return cons(xaGtypOwnUvOrNil(rt, gid), dyn2);
+    return xaGtypVecrefNegChk(
+      hn,
+      xaGtypDeref(nth(0n, arg_vals), head(dyn)),
+      null,
+      state,
+      cons(xaGtypOwnUvOrNil(rt, gid), dyn2)
+    );
   } else if ((al_equal(hn, "pvec-set") && al_equal(argc, 3n))) {
     const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn));
     if (al_equal(xaGtypTpRefKind(t0), "pvec")) {
@@ -4166,7 +4277,7 @@ export function xaGtypEvalStdPoly(hn: unknown, argc: unknown, args_orig: unknown
         }
       } else {
         const _k = xaGtypNegKeptChk(hn, [nth(2n, arg_vals)], null, state, head(dyn));
-        return cons(null, dyn);
+        return xaGtypVecrefNegChk(hn, tm, null, state, cons(null, dyn));
       }
     } else if ((pairp(tm) &&
       (al_equal(head(tm), "m") || al_equal(head(tm), "g")) &&
@@ -4185,12 +4296,20 @@ export function xaGtypEvalStdPoly(hn: unknown, argc: unknown, args_orig: unknown
       const mexp = ["g", "map", [uk, uv]];
       const dyn1 = cons(head(dyn), (gid + 2n));
       const dyn1a = xaGtypChkArgPairs(hn, [nth(0n, arg_vals), nth(1n, arg_vals)], [mexp, uk], state, dyn1);
-      if (al_truthy(xaGtypGetorElemAnyP(tm, uv, head(dyn), head(dyn1a)))) {
-        const _k = xaGtypNegKeptChk(hn, [nth(2n, arg_vals)], null, state, head(dyn1a));
-        return cons(null, dyn1a);
-      } else {
-        return xaGtypChkGetorDef(hn, nth(2n, arg_vals), uv, (gid + 1n), state, dyn1a);
-      }
+      return xaGtypVecrefNegChk(
+        hn,
+        tm,
+        null,
+        state,
+        (
+          al_truthy(xaGtypGetorElemAnyP(tm, uv, head(dyn), head(dyn1a)))
+            ? (() => {
+              const _k = xaGtypNegKeptChk(hn, [nth(2n, arg_vals)], null, state, head(dyn1a));
+              return cons(null, dyn1a);
+            })()
+            : xaGtypChkGetorDef(hn, nth(2n, arg_vals), uv, (gid + 1n), state, dyn1a)
+        )
+      );
     }
   } else if ((al_equal(hn, "vec-get-or") && al_equal(argc, 3n))) {
     const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn));
@@ -4217,12 +4336,20 @@ export function xaGtypEvalStdPoly(hn: unknown, argc: unknown, args_orig: unknown
       const vexp = ["g", "vec", [uv]];
       const dyn1 = cons(head(dyn), (gid + 1n));
       const dyn1a = xaGtypChkArgPairs(hn, [nth(0n, arg_vals), nth(1n, arg_vals)], [vexp, "i64"], state, dyn1);
-      if (al_truthy(xaGtypGetorElemAnyP(t0, uv, head(dyn), head(dyn1a)))) {
-        const _k = xaGtypNegKeptChk(hn, [nth(2n, arg_vals)], null, state, head(dyn1a));
-        return cons(null, dyn1a);
-      } else {
-        return xaGtypChkGetorDef(hn, nth(2n, arg_vals), uv, gid, state, dyn1a);
-      }
+      return xaGtypVecrefNegChk(
+        hn,
+        t0,
+        null,
+        state,
+        (
+          al_truthy(xaGtypGetorElemAnyP(t0, uv, head(dyn), head(dyn1a)))
+            ? (() => {
+              const _k = xaGtypNegKeptChk(hn, [nth(2n, arg_vals)], null, state, head(dyn1a));
+              return cons(null, dyn1a);
+            })()
+            : xaGtypChkGetorDef(hn, nth(2n, arg_vals), uv, gid, state, dyn1a)
+        )
+      );
     }
   } else if ((al_equal(hn, "pvec-get-or") && al_equal(argc, 3n))) {
     const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn));
@@ -4231,12 +4358,20 @@ export function xaGtypEvalStdPoly(hn: unknown, argc: unknown, args_orig: unknown
     const pexp = ["g", "pvec", [uv]];
     const dyn1 = cons(head(dyn), (gid + 1n));
     const dyn1a = xaGtypChkArgPairs(hn, [nth(0n, arg_vals), nth(1n, arg_vals)], [pexp, "i64"], state, dyn1);
-    if (al_truthy(xaGtypGetorElemAnyP(t0, uv, head(dyn), head(dyn1a)))) {
-      const _k = xaGtypNegKeptChk(hn, [nth(2n, arg_vals)], null, state, head(dyn1a));
-      return cons(null, dyn1a);
-    } else {
-      return xaGtypChkGetorDef(hn, nth(2n, arg_vals), uv, gid, state, dyn1a);
-    }
+    return xaGtypVecrefNegChk(
+      hn,
+      t0,
+      null,
+      state,
+      (
+        al_truthy(xaGtypGetorElemAnyP(t0, uv, head(dyn), head(dyn1a)))
+          ? (() => {
+            const _k = xaGtypNegKeptChk(hn, [nth(2n, arg_vals)], null, state, head(dyn1a));
+            return cons(null, dyn1a);
+          })()
+          : xaGtypChkGetorDef(hn, nth(2n, arg_vals), uv, gid, state, dyn1a)
+      )
+    );
   } else if ((al_equal(hn, "list-head-or") && al_equal(argc, 2n))) {
     const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn));
     if ((pairp(t0) &&
@@ -4250,12 +4385,20 @@ export function xaGtypEvalStdPoly(hn: unknown, argc: unknown, args_orig: unknown
       const lexp = ["g", "list", [uv]];
       const dyn1 = cons(head(dyn), (gid + 1n));
       const dyn1a = xaGtypChkArgPairs(hn, [nth(0n, arg_vals)], [lexp], state, dyn1);
-      if (al_truthy(xaGtypGetorElemAnyP(t0, uv, head(dyn), head(dyn1a)))) {
-        const _k = xaGtypNegKeptChk(hn, [nth(1n, arg_vals)], null, state, head(dyn1a));
-        return cons(null, dyn1a);
-      } else {
-        return xaGtypChkGetorDef(hn, nth(1n, arg_vals), uv, gid, state, dyn1a);
-      }
+      return xaGtypVecrefNegChk(
+        hn,
+        t0,
+        null,
+        state,
+        (
+          al_truthy(xaGtypGetorElemAnyP(t0, uv, head(dyn), head(dyn1a)))
+            ? (() => {
+              const _k = xaGtypNegKeptChk(hn, [nth(1n, arg_vals)], null, state, head(dyn1a));
+              return cons(null, dyn1a);
+            })()
+            : xaGtypChkGetorDef(hn, nth(1n, arg_vals), uv, gid, state, dyn1a)
+        )
+      );
     }
   } else if ((al_equal(hn, "try-parse-lisp") && al_equal(argc, 1n))) {
     const dyn1 = xaGtypChkArgPairs(hn, arg_vals, ["str"], state, dyn);
