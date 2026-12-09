@@ -3608,6 +3608,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{120}
     ),
     xrt_cmd_job(
+      "wasm32-rt-diet",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/wasm32_rt_diet_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "wasm32-serial-par-r6",
       "",
       xrt_aln_script(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", nullptr),
