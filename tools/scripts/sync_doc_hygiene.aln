@@ -1,8 +1,8 @@
 ;;; tools/scripts/sync_doc_hygiene.aln -- Pure-Alien doc discovery and hygiene guards for sync-doc-links
 ;;;
 ;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
-;;; repository, enforces docs/README.md index coverage, rejects prose em dashes
-;;; outside empty table cells, enforces the repo-wide No-Table Policy ([README-TABLE]
+;;; repository, enforces docs/README.md index coverage, rejects prose em dashes,
+;;; enforces the repo-wide No-Table Policy ([README-TABLE]
 ;;; on README.md allowing only delimited 2-column README-ICON-TABLE HTML blocks, and
 ;;; [NO-TABLE] across all other non-rendered docs), verifies paired
 ;;; <!-- BENCH:<NAME>:START/END --> markers, catches unmatched ](target) garbled
@@ -96,15 +96,6 @@
           (sdh-skip-htab txt (fx+ i 1) n)
           i))))
 
-  ;; Scans backward over ASCII spaces and tabs in txt[0..i], returning index of first non-ws byte or -1.
-  (def- sdh-rskip-htab ((txt str) (i i64)) -> i64
-    (if (fx< i 0)
-      -1
-      (let ((b (byte txt i)))
-        (if (or (fx= b 32) (fx= b 9))
-          (sdh-rskip-htab txt (fx- i 1))
-          i))))
-
   ;; Extracts the first whitespace-delimited info-string language token in lowercase.
   (def- sdh-fence-lang-loop ((info str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
@@ -176,32 +167,6 @@
               end
               (sdh-find-closing-backticks line end n run-len)))))))
 
-  ;; Counts ASCII pipe bytes ('|') across line[i..n), stopping early once at least two pipes are seen.
-  (def- sdh-has-two-pipes-p ((line str) (i i64) (n i64) (cnt i64)) -> bool
-    (cond
-      ((fx>= cnt 2) t)
-      ((fx>= i n) nil)
-      (t
-       (let ((hit (bytes-find-byte line i 124)))
-         (if (fx< hit 0)
-           nil
-           (sdh-has-two-pipes-p line (fx+ hit 1) n (fx+ cnt 1)))))))
-
-  ;; Checks whether a U+2014 em dash at pos occupies an empty Markdown table cell bounded by table pipes.
-  (def- sdh-empty-table-mdash-p ((line str) (pos i64) (n i64)) -> bool
-    (let* ((li (sdh-rskip-htab line (fx- pos 1)))
-           (ri (sdh-skip-htab line (fx+ pos 3) n))
-           (left-pipe (and (fx>= li 0) (fx= (byte line li) 124)))
-           (left-start (fx< li 0))
-           (right-pipe (and (fx< ri n) (fx= (byte line ri) 124)))
-           (right-end (or (fx>= ri n)
-                          (and (fx= (byte line ri) 13) (fx= (fx+ ri 1) n)))))
-      (cond
-        ((and left-pipe right-pipe) t)
-        ((and left-pipe right-end) (sdh-has-two-pipes-p line 0 n 0))
-        ((and left-start right-pipe) (sdh-has-two-pipes-p line 0 n 0))
-        (t nil))))
-
   ;; Matches case-insensitive &mdash;, &#0*8212;, or &#x0*2014; starting at '&' offset i, returning end offset or -1.
   (def- sdh-mdash-entity-end ((line str) (i i64) (n i64)) -> i64
     (let ((semi (bytes-find-byte line (fx+ i 1) 59)))
@@ -225,7 +190,7 @@
                      -1)))))
             (t -1))))))
 
-  ;; Scans line[i..n) for any prose U+2014 em dash or HTML em-dash entity outside inline code spans and empty table cells.
+  ;; Scans line[i..n) for any U+2014 em dash or HTML em-dash entity outside inline code spans.
   (def- sdh-line-prose-mdash-loop ((line str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
@@ -242,9 +207,7 @@
                 (fx<= (fx+ i 3) n)
                 (fx= (byte line (fx+ i 1)) 128)
                 (fx= (byte line (fx+ i 2)) 148))
-           (if (sdh-empty-table-mdash-p line i n)
-             (sdh-line-prose-mdash-loop line (fx+ i 3) n)
-             t))
+           t)
           ((and (fx= b 38) (fx>= (sdh-mdash-entity-end line i n) 0))
            t)
           (t (sdh-line-prose-mdash-loop line (fx+ i 1) n))))))
@@ -318,17 +281,25 @@
              (sdh-skip-html-tag-loop line (fx+ i 1) n 0)
              (sdh-skip-html-tag-loop line (fx+ i 1) n q)))
           ((or (fx= b 34) (fx= b 39)) (sdh-skip-html-tag-loop line (fx+ i 1) n b))
+          ((or (fx= b 60) (fx= b 96)) -1)
           ((fx= b 62) (fx+ i 1))
           (t (sdh-skip-html-tag-loop line (fx+ i 1) n 0))))))
 
-  ;; Attempts to skip an HTML tag at line[i], returning index after '>' or -1 when not an HTML tag.
+  ;; Attempts to skip an HTML tag at line[i] (honoring quoted attributes), returning index after '>' or -1 when not an HTML tag.
   (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
-    (if (and (fx< (fx+ i 1) n)
-             (let ((c1 (byte line (fx+ i 1))))
-               (or (fx= c1 47)
-                   (and (fx>= c1 65) (fx<= c1 90))
-                   (and (fx>= c1 97) (fx<= c1 122)))))
-      (sdh-skip-html-tag-loop line (fx+ i 2) n 0)
+    (if (fx< (fx+ i 1) n)
+      (let ((c1 (byte line (fx+ i 1))))
+        (cond
+          ((or (and (fx>= c1 65) (fx<= c1 90))
+               (and (fx>= c1 97) (fx<= c1 122)))
+           (sdh-skip-html-tag-loop line (fx+ i 2) n 0))
+          ((and (fx= c1 47)
+                (fx< (fx+ i 2) n)
+                (let ((c2 (byte line (fx+ i 2))))
+                  (or (and (fx>= c2 65) (fx<= c2 90))
+                      (and (fx>= c2 97) (fx<= c2 122)))))
+           (sdh-skip-html-tag-loop line (fx+ i 3) n 0))
+          (t -1)))
       -1))
 
   ;; Finds the next unescaped byte target in line[i..n), or -1 if absent.
@@ -454,7 +425,7 @@
          (vec 0 0 errs-rev))
         (t (sdh-garbled-links-loop doc-rel ln vis-line 0 n gl-bt gl-br errs-rev)))))
 
-  ;; Returns t when line contains a prose em dash (U+2014 or HTML entity) outside inline code spans and empty table cells.
+  ;; Returns t when line contains a prose em dash (U+2014 or HTML entity) outside inline code spans.
   (def- sdh-line-has-prose-mdash-p ((line str)) -> bool
     (if (and (fx< (bytes-find-byte line 0 226) 0)
              (fx< (bytes-find-byte line 0 38) 0))
@@ -625,15 +596,15 @@
         (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/Users/'") e2)
         e2)))
 
-  ;; Identifies the intentional Repository Layout Migration bullet rows in AGENTS.md (allowing leading whitespace).
+  ;; Identifies the 4 canonical Repository Layout Migration bullet rows in AGENTS.md by exact trimmed match.
   (def- sdh-agents-migration-row-p ((doc-rel str) (line str)) -> bool
     (if (not (equal doc-rel "AGENTS.md"))
       nil
-      (let ((tr (s/trim-left line)))
-        (or (s/starts-with tr "- `scripts/` ->")
-            (s/starts-with tr "- `bootstrap/` ->")
-            (s/starts-with tr "- `src_rendered/` ->")
-            (s/starts-with tr "- `verify/acr/` ->")))))
+      (let ((tr (s/trim line)))
+        (or (equal tr "- `scripts/` -> `tools/scripts/`")
+            (equal tr "- `bootstrap/` -> `tools/bootstrap/`")
+            (equal tr "- `src_rendered/` -> `docs/rendered/`")
+            (equal tr "- `verify/acr/` -> `bench/verify/acr/`")))))
 
   ;; Scans line[pos..) for a bare "verify/acr/" occurrence not directly preceded by "bench/".
   (def- sdh-has-bare-verify-acr-loop ((line str) (pos i64)) -> bool
@@ -776,22 +747,66 @@
            (sdh-ci-match-at line pos tag 0 tlen)
            (sdh-html-tag-bound-p line (fx+ pos tlen) n))))
 
-  ;; Scans line[i..n) outside inline code spans for an opening HTML <table> tag (case-insensitive, bounded by HTML whitespace/>/'/').
-  (def- sdh-has-html-table-loop ((line str) (i i64) (n i64)) -> bool
+  ;; Advances past an HTML tag name in line[i..n) until a tag-name boundary (HTML whitespace, '/', '>', or EOL).
+  (def- sdh-itbl-skip-tag-name ((line str) (i i64) (n i64)) -> i64
+    (if (sdh-html-tag-bound-p line i n)
+      i
+      (sdh-itbl-skip-tag-name line (fx+ i 1) n)))
+
+  ;; Returns t when lowercased tag name opens a CommonMark Type-6 raw HTML block.
+  (def- sdh-html-type6-tag-p ((tag str)) -> bool
+    (or (equal tag "div") (equal tag "p") (equal tag "blockquote")
+        (equal tag "details") (equal tag "summary") (equal tag "section")
+        (equal tag "article") (equal tag "header") (equal tag "footer")
+        (equal tag "main") (equal tag "nav") (equal tag "ul")
+        (equal tag "ol") (equal tag "li") (equal tag "dl")
+        (equal tag "dd") (equal tag "dt") (equal tag "figure")
+        (equal tag "figcaption") (equal tag "hr") (equal tag "center")
+        (equal tag "aside") (equal tag "form") (equal tag "address")
+        (equal tag "fieldset") (equal tag "legend") (equal tag "dialog")
+        (equal tag "menu") (equal tag "search") (equal tag "iframe")
+        (equal tag "h1") (equal tag "h2") (equal tag "h3")
+        (equal tag "h4") (equal tag "h5") (equal tag "h6")
+        (equal tag "table") (equal tag "thead") (equal tag "tbody")
+        (equal tag "tfoot") (equal tag "tr") (equal tag "td")
+        (equal tag "th") (equal tag "caption") (equal tag "colgroup")
+        (equal tag "col")))
+
+  ;; Returns t when line starts with 0..3 ASCII spaces followed by a CommonMark Type-6 opening/closing HTML block tag.
+  (def- sdh-html-type6-open-p ((line str)) -> bool
+    (let* ((n (len line))
+           (i (sdh-skip-byte-run line 0 n 32)))
+      (if (or (fx> i 3) (fx>= i n) (not (fx= (byte line i) 60)))
+        nil
+        (let* ((tstart (if (and (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 47))
+                         (fx+ i 2)
+                         (fx+ i 1)))
+               (tend (sdh-itbl-skip-tag-name line tstart n)))
+          (and (fx> tend tstart)
+               (fx<= (fx- tend tstart) 12)
+               (sdh-html-tag-bound-p line tend n)
+               (sdh-html-type6-tag-p (sdh-ascii-lower (sub line tstart tend))))))))
+
+  ;; Scans line[i..n) for an opening HTML <table> tag, skipping quoted non-table HTML tags and (outside Type-6 blocks) inline code spans.
+  (def- sdh-has-html-table-loop ((line str) (i i64) (n i64) (in-html-blk bool)) -> bool
     (if (fx>= i n)
       nil
       (let ((b (byte line i)))
         (cond
-          ((and (fx= b 92) (fx< (fx+ i 1) n)
+          ((and (not in-html-blk)
+                (fx= b 92) (fx< (fx+ i 1) n)
                 (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
-           (sdh-has-html-table-loop line (fx+ i 2) n))
-          ((fx= b 96)
+           (sdh-has-html-table-loop line (fx+ i 2) n in-html-blk))
+          ((and (not in-html-blk) (fx= b 96))
            (let* ((end-run (sdh-skip-byte-run line i n 96))
                   (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
-             (sdh-has-html-table-loop line (if (fx>= close-bt 0) close-bt end-run) n)))
-          ((and (fx= b 60) (sdh-html-tag-at-p line i n "<table"))
-           t)
-          (t (sdh-has-html-table-loop line (fx+ i 1) n))))))
+             (sdh-has-html-table-loop line (if (fx>= close-bt 0) close-bt end-run) n in-html-blk)))
+          ((fx= b 60)
+           (if (sdh-html-tag-at-p line i n "<table")
+             t
+             (let ((te (sdh-skip-html-tag line i n)))
+               (sdh-has-html-table-loop line (if (fx>= te 0) te (fx+ i 1)) n in-html-blk))))
+          (t (sdh-has-html-table-loop line (fx+ i 1) n in-html-blk))))))
 
   ;; Returns t when line is a Markdown pipe-table delimiter row (including inside blockquotes).
   (def- sdh-line-is-pipe-table-sep-p ((line str)) -> bool
@@ -800,10 +815,10 @@
            (sdh-md-table-sep-loop line (sdh-skip-quote-prefix line 0 n) n nil nil))))
 
   ;; Returns t when line is a Markdown pipe-table delimiter row (incl. inside blockquotes) or an HTML <table> tag.
-  (def- sdh-line-is-md-table-sep-p ((line str)) -> bool
+  (def- sdh-line-is-md-table-sep-p ((line str) (in-html-blk bool)) -> bool
     (or (sdh-line-is-pipe-table-sep-p line)
         (and (fx>= (bytes-find-byte line 0 60) 0)
-             (sdh-has-html-table-loop line 0 (len line)))))
+             (sdh-has-html-table-loop line 0 (len line) in-html-blk))))
 
   ;; Returns t when line starts a Markdown backtick or tilde code fence (excluding single-line backtick spans).
   (def- sdh-is-fence-line-p ((line str)) -> bool
@@ -830,12 +845,6 @@
   (def- sdh-ascii-alpha-p ((b i64)) -> bool
     (or (and (fx>= b 65) (fx<= b 90))
         (and (fx>= b 97) (fx<= b 122))))
-
-  ;; Advances past an HTML tag name in line[i..n) until a tag-name boundary (HTML whitespace, '/', '>', or EOL).
-  (def- sdh-itbl-skip-tag-name ((line str) (i i64) (n i64)) -> i64
-    (if (sdh-html-tag-bound-p line i n)
-      i
-      (sdh-itbl-skip-tag-name line (fx+ i 1) n)))
 
   ;; Advances past an HTML attribute name token in line[i..n) until HTML whitespace, '=', '>', '/', quotes, or EOL.
   (def- sdh-itbl-attr-end ((line str) (i i64) (n i64)) -> i64
@@ -1014,7 +1023,7 @@
 
   ;; Enforces README.md table rules and a single narrow 2-column README-ICON-TABLE block, returning #(next-icon-tbl errs-rev).
   (def- sdh-check-readme-table-line ((doc-rel str) (ln i64) (line str) (vis-line str) (in-comm bool)
-                                     (icon-tbl (? (vec any))) (errs-rev (list str))) -> (vec any)
+                                     (in-html-blk bool) (icon-tbl (? (vec any))) (errs-rev (list str))) -> (vec any)
     (let* ((is-start (and (not in-comm) (sdh-itbl-marker-match-p line "<!-- README-ICON-TABLE:START -->")))
            (is-end (and (not in-comm) (sdh-itbl-marker-match-p line "<!-- README-ICON-TABLE:END -->"))))
       (cond
@@ -1041,7 +1050,7 @@
                       errs-rev))
            (sdh-check-itbl-end doc-rel ln icon-tbl errs-rev)))
         ((or (null icon-tbl) (not (at icon-tbl 0)))
-         (if (sdh-line-is-md-table-sep-p vis-line)
+         (if (sdh-line-is-md-table-sep-p vis-line in-html-blk)
            (vec icon-tbl
                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
                            ": Markdown table separator in README.md (use nested bullets per AGENTS.md)")
@@ -1233,7 +1242,7 @@
           (t (sdh-skip-paren-target line (fx+ i 1) n depth))))))
 
   ;; Advances past an HTML comment ("<!-- ... -->") or tag ("<tag ...>") at i (when not preceded by an ident byte), or -1.
-  (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
+  (def- sdh-skip-sprint-html-tag ((line str) (i i64) (n i64)) -> i64
     (cond
       ((and (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
        (let ((cl (string-find line "-->" (fx+ i 2))))
@@ -1347,7 +1356,7 @@
                     (and (fx<= (fx+ i 8) n) (sdh-ci-match-at line i "https://" 0 8))))
            (sdh-line-sprint-label-loop line (sdh-skip-url-end line i n) n))
           ((fx= b 60)
-           (let ((cl (sdh-skip-html-tag line i n)))
+           (let ((cl (sdh-skip-sprint-html-tag line i n)))
              (sdh-line-sprint-label-loop line (if (fx>= cl 0) cl (fx+ i 1)) n)))
           (t
            (let ((lbl (sdh-timeless-label-at line i n)))
@@ -1384,7 +1393,7 @@
         ((fx>= c2 0) (fx+ c2 4))
         (t -1))))
 
-  ;; Scans line[i..n) outside inline code spans to strip HTML comments across line boundaries, returning #(visible-text next-in-comment).
+  ;; Scans line[i..n) outside inline code spans and quoted HTML tags to strip HTML comments across line boundaries, returning #(visible-text next-in-comment).
   (def- sdh-strip-html-comments-loop ((line str) (i i64) (n i64) (in-comm bool) (acc (list str))) -> (vec any)
     (cond
       ((fx>= i n) (vec (bytes-concat (reverse acc)) in-comm))
@@ -1413,6 +1422,11 @@
                  (vec (bytes-concat (reverse acc)) t))
                 (t
                  (sdh-strip-html-comments-loop line (fx+ i 4) n nil (cons "<!--" acc))))))
+           ((fx= b 60)
+            (let ((te (sdh-skip-html-tag line i n)))
+              (if (fx>= te 0)
+                (sdh-strip-html-comments-loop line te n nil (cons (sub line i te) acc))
+                (sdh-strip-html-comments-loop line (fx+ i 1) n nil (cons "<" acc)))))
            (t
             (let ((next-lt (bytes-find-byte line (fx+ i 1) 60))
                   (next-bt (bytes-find-byte line (fx+ i 1) 96))
@@ -1429,7 +1443,7 @@
       (sdh-strip-html-comments-loop line 0 (len line) in-comm nil)))
 
   ;; Runs prose em-dash, README table/timeless, BENCH marker pairing, OSS IP, and pre-migration path guards over one Markdown file's lines.
-  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool) bench-open
+  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool) (in-html-blk bool) bench-open
                                  (bench-seen (map str i64)) (gl-bt i64) (gl-br i64) (icon-tbl (? (vec any)))
                                  (ip-toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
@@ -1453,14 +1467,20 @@
              (cr (if (not in-fence) (sdh-strip-html-comments line in-comm) (vec line in-comm)))
              (vis-line (at cr 0))
              (next-comm (at cr 1))
+             (line-html-blk (cond
+                              ((or in-fence in-itbl) nil)
+                              ((sdh-blank-line-p line 0 (len line)) nil)
+                              (in-html-blk t)
+                              ((and (not in-comm) (sdh-html-type6-open-p line)) t)
+                              (t nil)))
              (e1 (if (and (not in-fence) (sdh-line-has-prose-mdash-p line))
-                   (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) outside empty table cell")
+                   (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) disallowed")
                          errs-rev)
                    errs-rev))
              (rt (cond
                    ((and (not in-fence) (equal doc-rel "README.md"))
-                    (sdh-check-readme-table-line doc-rel ln line vis-line in-comm icon-tbl e1))
-                   ((and (not in-fence) (sdh-line-is-md-table-sep-p vis-line))
+                    (sdh-check-readme-table-line doc-rel ln line vis-line in-comm line-html-blk icon-tbl e1))
+                   ((and (not in-fence) (sdh-line-is-md-table-sep-p vis-line line-html-blk))
                     (vec icon-tbl
                          (cons (cat "[NO-TABLE] " doc-rel ":" (str ln)
                                     ": table disallowed under No-Table Policy (use nested bullets or selectable HTML <blockquote>/<details> boxes per AGENTS.md)")
@@ -1492,11 +1512,11 @@
              (e4 (if (or (not in-fence) in-shell)
                    (sdh-check-stale-paths doc-rel ln line e3)
                    e3)))
-        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm next-bench next-seen next-gl-bt next-gl-br next-icon-tbl ip-toks e4))))
+        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm line-html-blk next-bench next-seen next-gl-bt next-gl-br next-icon-tbl ip-toks e4))))
 
   ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
   (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
-    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil (map) 0 0 nil (append (sdh-md-ip-tokens) extra-toks) nil))
+    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil nil (map) 0 0 nil (append (sdh-md-ip-tokens) extra-toks) nil))
 
   ;; Pure entry point auditing one Markdown document for prose em dashes, garbled links, generic internal tokens, and stale paths.
   (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)
