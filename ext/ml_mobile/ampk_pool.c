@@ -53,12 +53,14 @@ int pthread_join(pthread_t, void **);
 #define INT_MAX 2147483647
 #define O_RDONLY 0
 #define O_CLOEXEC 02000000
+#define EINTR 4
 #define CPU_SETSIZE 1024
 typedef struct { uint64_t bits[16]; } cpu_set_t;
 static inline void CPU_ZERO(cpu_set_t *s) { AMPK_MEMSET(s, 0, sizeof(*s)); }
 static inline void CPU_SET(int c, cpu_set_t *s) { s->bits[(unsigned)c >> 6] |= 1ull << ((unsigned)c & 63u); }
 static inline int CPU_ISSET(int c, const cpu_set_t *s) { return (int)((s->bits[(unsigned)c >> 6] >> ((unsigned)c & 63u)) & 1ull); }
 typedef long ssize_t;
+extern int ampk_audit_errno(void);
 long syscall(long, ...);
 int open(const char *, int, ...);
 ssize_t read(int, void *, size_t);
@@ -171,7 +173,7 @@ static uint64_t read_cpu_max_freq(uint32_t cpu) {
 #if !defined(AMPK_AUDIT_POSIX_SHIM)
              && errno == EINTR
 #else
-             && 0
+             && ampk_audit_errno() == EINTR
 #endif
     );
     close(fd);
@@ -197,8 +199,9 @@ static int detect_big_cores(uint32_t need_cores, cpu_set_t *out_mask) {
     uint64_t freqs[256];
     uint32_t n_avail = 0u;
     uint64_t fmax = 0u, fmin = UINT64_MAX;
-    for (uint32_t c = 0u; c < limit && n_avail < 256u; c++) {
+    for (uint32_t c = 0u; c < limit; c++) {
         if (!CPU_ISSET((int)c, &allowed)) continue;
+        if (n_avail >= 256u) return 0; /* >256 allowed CPUs: never truncate mask, leave unpinned */
         uint64_t f = read_cpu_max_freq(c);
         if (f == 0u) return 0; /* incomplete cpufreq visibility: leave unpinned */
         cpus[n_avail] = c;

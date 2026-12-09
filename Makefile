@@ -997,9 +997,9 @@ MLM_ISA :=
 MLM_ISA_DOTPROD :=
 MLM_ISA_I8MM :=
 ifeq ($(HOST_ARCH),aarch64)
-MLM_ISA := -march=armv8-a
-MLM_ISA_DOTPROD := -march=armv8.2-a+dotprod
-MLM_ISA_I8MM := -march=armv8.2-a+dotprod+i8mm
+MLM_ISA := -march=armv8-a -mno-outline-atomics
+MLM_ISA_DOTPROD := -march=armv8.2-a+dotprod -mno-outline-atomics
+MLM_ISA_I8MM := -march=armv8.2-a+dotprod+i8mm -mno-outline-atomics
 endif
 ifeq ($(HOST_ARCH),arm64)
 MLM_ISA := -mcpu=generic -march=armv8-a
