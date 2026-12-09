@@ -322,6 +322,7 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
     }
+    if (eg->ev_m_gen != 0) g_ev_m_gen = eg->ev_m_gen;
     if (sink != 16u || dest_ip != eg->dest_ip || dest_port != eg->dest_port || proto != eg->proto) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
