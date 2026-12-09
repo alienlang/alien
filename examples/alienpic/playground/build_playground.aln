@@ -23,6 +23,16 @@
 (def- gz-bytes ((path str)) -> i64 !exec
   (len (run-cmd (list "gzip" "-9nc" path))))
 
+;; Copy and minify a list of JS files from src-dir into dst-dir atomically.
+(def- copy-min-js-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs-ro !fs !try)
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (raw (wb/minify-glue-js (read-file (cat src-dir "/" nm))))
+           (dst (cat dst-dir "/" nm)))
+      (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
+      (copy-min-js-files src-dir dst-dir (cdr names)))))
+
 ;; Copy a list of files from src-dir into dst-dir atomically.
 (def- copy-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs-ro !fs !try)
   (if (null names)
@@ -76,11 +86,11 @@
          (out-packs (cat out-dir "/packs"))
          (alien-bin (let ((b (cat root "/build/alien"))) (if (sh/file-p b) b "alien")))
          (alien-run (let ((b (cat root "/build/alien-run"))) (if (sh/file-p b) b "alien-run")))
-         (play-web (list "index.html" "playground.css" "playground_packs.mjs"
-                         "playground_wh_worker.mjs" "playground_ml_worker.mjs" "playground_llm_worker.mjs"
-                         "playground_wh_client.mjs" "playground_engine.mjs"
-                         "playground_editor.mjs"
-                         "playground_os_host.mjs" "playground_os_ui.mjs"))
+         (play-js (list "playground_packs.mjs"
+                        "playground_wh_worker.mjs" "playground_ml_worker.mjs" "playground_llm_worker.mjs"
+                        "playground_wh_client.mjs" "playground_engine.mjs"
+                        "playground_editor.mjs"
+                        "playground_os_host.mjs" "playground_os_ui.mjs"))
          (brand-svgs (list "alien-lockup-dark.svg" "alien-lockup-light.svg"
                            "alien-web-icon.svg" "alien-web-icon-dark.svg"
                            "alien-db-icon.svg" "alien-db-icon-dark.svg"
@@ -105,37 +115,37 @@
     (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
                    (cat web-core "/build_wasm.aln") "--dev" "--out-dir" out-dir))
     ;; 2. Build browser AMBC v1 compiler (alien_touch_compiler.wasm)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
                    "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/touch_compiler_wasm.aln")
                    "--out-obj" (cat out-dir "/alien_touch_compiler.wasm")))
     ;; 3. Build browser AlienWeb + AlienDB backend (alienpic_backend.wasm)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
                    "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/backend_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_backend.wasm")))
     ;; 4. Build browser AlienDW Warehouse engine (alienpic_warehouse.wasm)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
                    "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/warehouse_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_warehouse.wasm")))
     ;; 5. Build browser Alien-ML RecSys engine (alienpic_ml.wasm)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
                    "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/ml_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_ml.wasm")))
     ;; 6. Build browser Alien-ML KV-cached Mini-GPT engine (alienpic_llm.wasm)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
                    "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/llm_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_llm.wasm")))
     ;; 6b. Build stateful AlienOS microkernel binary (alien_os.wasm from examples/alien_os/os_wasm_live.aln)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--lib" "--no-macro-cache" "-O2"
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--lib" "--no-macro-cache" "-O1"
                    "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
@@ -146,9 +156,9 @@
                    ((bc/BcErr code msg) (error (cat "alienpic_live compile failed (" (str code) "): " msg)))
                    ((bc/BcOk bytes) bytes))))
       (need (sh/write-atomic (cat out-dir "/alienpic_live.ambc") ambc 420) "write ambc failed"))
-    ;; 8. Copy source templates, consolidated alien_touch_web.mjs (+ standalone dev client), IDE web UI, brand SVGs, starter photos, and content-hashed packs
+    ;; 8. Copy source templates, consolidated slim alien_touch_web.mjs (+ dev client), minified IDE web UI, brand SVGs, starter photos, and content-hashed packs
     (copy-files play-dir out-dir (list "alienpic_live.aln" "backend_default.aln" "model_default.aln"))
-    (let* ((core-js (wb/bundle-core-js-sources
+    (let* ((core-js (wb/bundle-core-js-slim
                       (read-file (cat web-core "/am_web_protocol.mjs"))
                       (read-file (cat web-core "/am_web_codec.mjs"))
                       (read-file (cat web-core "/am_web_measure.mjs"))
@@ -156,11 +166,14 @@
                       (read-file (cat web-core "/am_web_gestures.mjs"))
                       (read-file (cat web-core "/am_web_reconciler.mjs"))
                       (read-file (cat web-core "/am_web_host.mjs"))))
-           (app-js (wb/rewrite-core-imports (read-file (cat play-dir "/web/playground_app.mjs")))))
+           (app-js (wb/rewrite-core-imports (read-file (cat play-dir "/web/playground_app.mjs"))))
+           (pg-css (wb/minify-css (read-file (cat play-dir "/web/playground.css")))))
       (need (sh/write-atomic (cat out-dir "/alien_touch_web.mjs") core-js 420) "write alien_touch_web.mjs failed")
-      (need (sh/write-atomic (cat out-dir "/playground_app.mjs") app-js 420) "write playground_app.mjs failed"))
+      (need (sh/write-atomic (cat out-dir "/playground_app.mjs") app-js 420) "write playground_app.mjs failed")
+      (need (sh/write-atomic (cat out-dir "/playground.css") pg-css 420) "write playground.css failed"))
     (copy-files web-core out-dir (list "am_web_dev_client.mjs"))
-    (copy-files (cat play-dir "/web") out-dir play-web)
+    (copy-files (cat play-dir "/web") out-dir (list "index.html"))
+    (copy-min-js-files (cat play-dir "/web") out-dir play-js)
     (copy-files brand-src out-brand brand-svgs)
     (copy-files pic-assets out-assets photos)
     (stage-all-packs packs-src out-packs)

@@ -9,6 +9,7 @@
 
 (import result :as res)
 (import str :as s)
+(import crypto_safe :as cs)
 (import os_sys :as sys)
 (import os_boot_access :as ba)
 (import os_boot_codec :as bc)
@@ -1394,20 +1395,91 @@
                                       " B, variant=" variant ", svn=" (str svn) ")"))
                           0))))))))))))))
 
-;; Handle --verify-fs-region DISK.img.
-(def- cmd-verify-fs ((disk-path str)) -> i64 (!io !fs-ro)
+;; Decode one ASCII hex nibble (0..15) or -1 on invalid character.
+(def- hex-nib ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))
+    ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))
+    (t -1)))
+
+;; Tail-recursive helper decoding 64 hex chars into 32 bytes.
+(def- parse-hex32-loop ((h str) (i i64) (acc (list str))) -> (res/Result str str)
+  (if (fx= i 64)
+    (res/Ok (bytes-concat (reverse acc)))
+    (let ((hi (hex-nib (byte h i)))
+          (lo (hex-nib (byte h (fx+ i 1)))))
+      (if (or (fx< hi 0) (fx< lo 0))
+        (res/Err "aosk-key invalid hex")
+        (parse-hex32-loop h (fx+ i 2) (cons (bytes-byte (fx+ (fx* hi 16) lo)) acc))))))
+
+;; Decode a 64-char hex string into 32 raw bytes, or Err on invalid length/hex.
+(def- parse-hex32 ((h str)) -> (res/Result str str)
+  (if (not (fx= (len h) 64))
+    (res/Err "aosk-key must be 64 hex chars (32 bytes)")
+    (parse-hex32-loop h 0 nil)))
+
+;; Verify one 4096-byte AOSKBLK1 sector using unmodified lib/crypto_safe.aln AES-256-GCM-SIV.
+(def- verify-aosk-sector ((k cs/GcmSiv256Key) (sec str)) -> (res/Result str str)
+  (cond
+    ((or (fx< (len sec) 4096) (not (equal (sub sec 0 8) "AOSKBLK1")))
+     (res/Err "not an AOSKBLK1 sector"))
+    ((or (not (equal (sub sec 40 44) "AAD1"))
+         (not (equal (sub sec 44 48) (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))))
+     (res/Err "invalid AAD1 marker or reserved bytes at 0x28..0x2F"))
+    (t
+     (let* ((flags (sub sec 10 12))
+            (plen (sub sec 12 16))
+            (fgen (sub sec 16 24))
+            (bgen (sub sec 24 32))
+            (bseq (sub sec 32 36))
+            (wctr (sub sec 36 40))
+            (store-id (cat "AOSKREGION3" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+            (nonce (cat (sub fgen 0 6) (sub bseq 0 3) (sub wctr 0 3)))
+            (aad (cat "AOSKBLK1" store-id fgen bgen bseq wctr plen flags "AAD1"))
+            (ct-tag (cat (sub sec 64 4096) (sub sec 48 64))))
+       (cs/aes256-gcm-siv-open k nonce aad ct-tag)))))
+
+;; Iteratively decrypt and authenticate every AOSKBLK1 4096-byte sector in Region 3.
+(def- verify-aosk-region3-loop ((k cs/GcmSiv256Key) (r3 str) (off i64) (total i64) (verified i64)) -> (res/Result i64 str)
+  (if (fx> (fx+ off 4096) total)
+    (if (fx= verified 0)
+      (res/Err "no AOSKBLK1 encrypted sectors found in Region 3")
+      (res/Ok verified))
+    (let ((sec (sub r3 off (fx+ off 4096))))
+      (if (equal (sub sec 0 8) "AOSKBLK1")
+        (let ((vr (verify-aosk-sector k sec)))
+          (if (res/err-p vr)
+            (res/Err (cat "sector " (str (fx/ off 4096)) ": " (res/err-err vr)))
+            (verify-aosk-region3-loop k r3 (fx+ off 4096) total (fx+ verified 1))))
+        (verify-aosk-region3-loop k r3 (fx+ off 4096) total verified)))))
+
+;; Handle --verify-fs-region DISK.img [--aosk-key HEX32].
+(def- cmd-verify-fs ((disk-path str) (aosk-hex str)) -> i64 (!io !fs-ro)
   (if (or (equal disk-path "") (null (sys-stat disk-path)))
     (progn (print-err (cat "[FAIL] disk image not found: " disk-path)) 1)
     (let ((img (read-file disk-path)))
       (if (fx< (len img) (cap-disk-bytes))
         (progn (print-err (cat "[FAIL] disk image truncated: " (str (len img)) " bytes")) 1)
-        (let ((r (verify-region3-bytes (sub img (cap-fs-off) (cap-disk-bytes)))))
-          (if (res/err-p r)
-            (progn (print-err (cat "[FAIL] " (res/err-err r))) 1)
-            (progn
-              (print "[PASS] Region 3 AlienFS volume verified:")
-              (print-lines (res/ok-val r))
-              0)))))))
+        (let ((r3 (sub img (cap-fs-off) (cap-disk-bytes))))
+          (if (not (equal aosk-hex ""))
+            (let ((kr (parse-hex32 aosk-hex)))
+              (if (res/err-p kr)
+                (progn (print-err (cat "[FAIL] " (res/err-err kr))) 1)
+                (let ((gk (cs/gcm-siv256-key (res/ok-val kr))))
+                  (if (res/err-p gk)
+                    (progn (print-err (cat "[FAIL] " (res/err-err gk))) 1)
+                    (let ((vr (verify-aosk-region3-loop (res/ok-val gk) r3 0 (len r3) 0)))
+                      (if (res/err-p vr)
+                        (progn (print-err (cat "[FAIL] AOSKBLK1 verify: " (res/err-err vr))) 1)
+                        (progn (print (cat "[PASS] Region 3 AOSKBLK1 verified (" (str (res/ok-val vr)) " sectors)")) 0)))))))
+            (let ((r (verify-region3-bytes r3)))
+              (if (res/err-p r)
+                (progn (print-err (cat "[FAIL] " (res/err-err r))) 1)
+                (progn
+                  (print "[PASS] Region 3 AlienFS volume verified:")
+                  (print-lines (res/ok-val r))
+                  0)))))))))
 
 ;; CLI entrypoint supporting --self-test, --emit-policy-header, --pack-disk, and --verify-fs-region.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
@@ -1423,8 +1495,9 @@
       ((not (null (member "--pack-disk" args)))
        (cmd-pack-disk args))
       ((not (null (member "--verify-fs-region" args)))
-       (cmd-verify-fs (flag-val args "--verify-fs-region" "")))
+       (cmd-verify-fs (flag-val args "--verify-fs-region" "")
+                      (flag-val args "--aosk-key" "")))
       (t
        (progn
-         (print-err "Usage: os_capstone_pack.aln [--self-test | --emit-policy-header OUT.h | --pack-disk OUT.img ... | --verify-fs-region DISK.img]")
+         (print-err "Usage: os_capstone_pack.aln [--self-test | --emit-policy-header OUT.h | --pack-disk OUT.img ... | --verify-fs-region DISK.img [--aosk-key HEX32]]")
          1)))))

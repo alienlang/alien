@@ -31,11 +31,12 @@
     enc-sdiv enc-udiv enc-csel enc-cset
     ;; Branches & return
     enc-b enc-bcond enc-cbz enc-cbnz enc-ret
-    ;; Loads, stores, pairs & acquire/release header atomics
+    ;; Loads, stores, pairs, acquire/release header atomics & FPCR/FPSR system registers
     enc-ldr-imm enc-str-imm enc-ldr-reg enc-str-reg
     enc-ldrsh-imm enc-strh-imm enc-ldrsh-reg enc-strh-reg
     enc-ldp-off enc-stp-off enc-stp-pre enc-ldp-post
     enc-ldar-w enc-stlr-w
+    enc-mrs-fpcr enc-msr-fpcr enc-mrs-fpsr enc-msr-fpsr
     ;; FP / SIMD loads & stores
     enc-ldr-fp-imm enc-str-fp-imm enc-ldr-fp-reg enc-str-fp-reg
     enc-stp-d-off enc-ldp-d-off
@@ -593,6 +594,18 @@
   ;; `stlr wt, [xn]` (32-bit release store, slab header atomic words ONLY).
   (def enc-stlr-w ((wt i64) (xn i64)) -> i64
     (u32 (b3 2292186112 (fxshl (gpr-sp xn) 5) (gpr-zr wt))))
+
+  ;; `mrs xt, fpcr` (`0xD53B4400`, section 5.7/6.5 permitted FP control register read).
+  (def enc-mrs-fpcr ((xt i64)) -> i64 (u32 (b2 3577431040 (gpr-gp xt))))
+
+  ;; `msr fpcr, xt` (`0xD51B4400`, section 5.7/6.5 permitted FP control register write).
+  (def enc-msr-fpcr ((xt i64)) -> i64 (u32 (b2 3575333888 (gpr-gp xt))))
+
+  ;; `mrs xt, fpsr` (`0xD53B4420`, section 5.7/6.5 permitted FP status register read).
+  (def enc-mrs-fpsr ((xt i64)) -> i64 (u32 (b2 3577431072 (gpr-gp xt))))
+
+  ;; `msr fpsr, xt` (`0xD51B4420`, section 5.7/6.5 permitted FP status register write).
+  (def enc-msr-fpsr ((xt i64)) -> i64 (u32 (b2 3575333920 (gpr-gp xt))))
 
   ;; ---- FP / SIMD Loads & Stores ----
 
