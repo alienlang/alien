@@ -1177,7 +1177,8 @@
                                                   (cat "r:" d ":" g) (cat "r:" d ":" x0) (cat "w:" d ":" (car edy))
                                                   (cat "w:f32:" (car ebp)) (cat "s:i32:" (str m)) (cat "s:i32:" (str n))
                                                   (cat "s:i32:" (str tr))) " ")))
-           (edb (emit (cdr ek) (cat "ALLOC " (str gdt) " " (str n) " UNINIT")))
+           (db-uninit (if (or (eq gdt 'f32) (fx= (fxand n 1) 0)) " UNINIT" ""))
+           (edb (emit (cdr ek) (cat "ALLOC " (str gdt) " " (str n) db-uninit)))
            (fg (dcn/dcn-cross-bwd-dbias-final-grid gdt n))
            (ef (emit (cdr edb) (string-join (list "KERNEL_LAUNCH" (str (at kids 2)) (str (car fg)) "1 1 128 1 1 0 4"
                                                   (cat "r:f32:" (car ebp)) (cat "w:" (str gdt) ":" (car edb))
