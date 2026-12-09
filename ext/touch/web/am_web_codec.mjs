@@ -12,7 +12,8 @@ const R = { 3: [16, 4096], 4: [100, 900], 5: [0, Q4MAX], 6: [0, Q4MAX], 8: [0, 2
 export const propValid = (p, id, v) => propIsI32(p, id) && isI32(v) && (!R[id] || (v >= R[id][0] && v <= R[id][1]));
 export const isKindId = (s) => typeof s === "string" && /^[a-z0-9._-]{1,64}$/.test(s);
 const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-export const utf8 = (s) => TE.encode(s), utf8Len = (s) => TE.encode(s).length;
+export const utf8 = (s) => TE.encode(s), utf8Len = (s) => utf8(s).length;
+export function capUtf8(s, n = 65535) { const b = utf8(s); if (b.length <= n) return s; while (n && (s = utf8Decode(b.subarray(0, n))) === null) n--; return s || ""; }
 export function utf8Decode(b) { try { return TD.decode(b); } catch { return null; } }
 export function trsInvert(w, h, tx, ty, rot, sc, px, py) {
 const r = (rot / 16) * Math.PI / 180, s = sc / 256, c = Math.cos(r), n = Math.sin(r), dx = px - w / 2 - tx / 16, dy = py - h / 2 - ty / 16;

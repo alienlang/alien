@@ -78,14 +78,28 @@
        "    (vec (v-text 2 (default-style) (State-label s))\n"
        "         (v-button 3 (default-style) \"Inc\" 1))))\n"))
 
-;; Check end-to-end aot-wasm32-compile-src determinism, Wasm magic, and fail-closed error handling.
+;; Build a dead private function containing a large literal string (> 64 KiB if repeated across dead helpers)
+;; to verify pre-compile reachability skips pooling unreachable literals.
+(def- repeat-str ((s str) (n i64) (acc str)) -> str
+  (if (<= n 0) acc (repeat-str s (- n 1) (cat acc s))))
+
+(def- dead-huge-str-fns ((i i64) (chunk str) (acc str)) -> str
+  (if (<= i 0) acc
+    (dead-huge-str-fns (- i 1) chunk
+      (cat acc "(def- dead-fn-" (str i) " () -> str \"" chunk (str i) "\")\n"))))
+
+;; Check end-to-end aot-wasm32-compile-src determinism, Wasm magic, fail-closed errors, and dead-fn rodata pruning.
 (def- test-aot-emit () -> bool
   (let* ((src (sample-touch-app))
          (r1 (wa/aot-wasm32-compile-src src))
          (r2 (wa/aot-wasm32-compile-src src))
          (bad (wa/aot-wasm32-compile-src "(def init ("))
          (bs1 (wa/wasm-aot-ok-bytes r1))
-         (bs2 (wa/wasm-aot-ok-bytes r2)))
+         (bs2 (wa/wasm-aot-ok-bytes r2))
+         ;; 20 unreachable private functions each holding a 4000B distinct string = 80 KB > 64 KiB rodata limit!
+         (chunk (repeat-str "0123456789abcdef" 250 ""))
+         (dead-src (cat (dead-huge-str-fns 20 chunk "") src))
+         (r-dead (wa/aot-wasm32-compile-src dead-src)))
     (and (assert-true (wa/wasm-aot-ok? r1) "compile sample app ok")
          (assert-true (not (wa/wasm-aot-err? r1)) "sample app not err")
          (assert-true (fx> (len bs1) 64) "emitted wasm non-trivial")
@@ -93,6 +107,8 @@
                            (fx= (byte bs1 2) 115) (fx= (byte bs1 3) 109))
                       "emitted wasm magic")
          (assert-true (equal bs1 bs2) "deterministic byte-exact Wasm32 emission")
+         (assert-true (wa/wasm-aot-ok? r-dead) "unreachable dead fns do not overflow 64 KiB Wasm rodata")
+         (assert-true (equal (wa/wasm-aot-ok-bytes r-dead) bs1) "dead fns emit byte-identical Wasm")
          (assert-true (wa/wasm-aot-err? bad) "malformed source fails closed")
          (assert-true (fx> (len (wa/wasm-aot-err-msg bad)) 0) "error message non-empty"))))
 

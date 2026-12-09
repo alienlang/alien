@@ -305,6 +305,7 @@ public final class AlienViewReconciler {
     private final List<AlienReconcilerSupport.ParsedOp> pass2FrameOps = new ArrayList<AlienReconcilerSupport.ParsedOp>(32);
     private final List<AlienReconcilerSupport.ParsedOp> pass2ScrollOps = new ArrayList<AlienReconcilerSupport.ParsedOp>(8);
     private final List<AlienReconcilerSupport.ParsedOp> pass2LazyRowFrameOps = new ArrayList<AlienReconcilerSupport.ParsedOp>(32);
+    private final List<AlienReconcilerSupport.ParsedOp> pass2DeferredDestroys = new ArrayList<AlienReconcilerSupport.ParsedOp>(8);
 
     private void clearOpPoolAux(int count) {
         int n = Math.min(count, opPoolPopulated);
@@ -950,6 +951,14 @@ public final class AlienViewReconciler {
                             mut.checked = ck;
                         }
                     }
+                    if (propId == AmProtocol.PROP_NAV_TRANSITION
+                            && (isWave3 || profile == AmProtocol.PROFILE_UI_V1)) {
+                        if (stagedNodes == null) {
+                            stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
+                        }
+                        ShadowNode mut = AlienReconcilerSupport.requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_I32");
+                        mut.navTransition = val;
+                    }
                     if (isWave3 && (propId == AmProtocol.PROP_IMAGE_FIT
                             || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4
                             || propId == AmProtocol.PROP_REFRESHING
@@ -1092,6 +1101,14 @@ public final class AlienViewReconciler {
                             ShadowNode mut = AlienReconcilerSupport.requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_UNSET_PROP");
                             mut.checked = false;
                         }
+                    }
+                    if (propId == AmProtocol.PROP_NAV_TRANSITION
+                            && (isWave3 || profile == AmProtocol.PROFILE_UI_V1)) {
+                        if (stagedNodes == null) {
+                            stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
+                        }
+                        ShadowNode mut = AlienReconcilerSupport.requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_UNSET_PROP");
+                        mut.navTransition = 0;
                     }
                     if (isWave3 && (propId == AmProtocol.PROP_IMAGE_FIT
                             || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4
@@ -1470,6 +1487,13 @@ public final class AlienViewReconciler {
         }
     }
 
+    private boolean isCommittedPresentRoot(long nodeId) {
+        for (int i = 0, n = committedPresentStack.size(); i < n; i++) {
+            if (committedPresentStack.get(i).rootNodeId == nodeId) return true;
+        }
+        return false;
+    }
+
     private void applyOps(ValidatedPatch patch, AlienViewBackend backend) {
         if (patch.header.isFullReset()) {
             backend.clearAll();
@@ -1479,6 +1503,7 @@ public final class AlienViewReconciler {
         pass2FrameOps.clear();
         pass2ScrollOps.clear();
         pass2LazyRowFrameOps.clear();
+        pass2DeferredDestroys.clear();
         AlienReconcilerSupport.ParsedOp deferredPresent = null;
 
         try {
@@ -1501,7 +1526,12 @@ public final class AlienViewReconciler {
                         backend.removeChild(op.a, op.b);
                         break;
                     case AmProtocol.OP_DESTROY:
-                        backend.destroyView(op.a);
+                        if (!patch.header.isFullReset() && isCommittedPresentRoot(op.a)
+                                && patch.getFinalNode(op.a) == null) {
+                            pass2DeferredDestroys.add(op);
+                        } else {
+                            backend.destroyView(op.a);
+                        }
                         break;
                     case AmProtocol.OP_MOVE_CHILD:
                         backend.moveChild(op.a, op.b, op.i0);
@@ -1648,10 +1678,15 @@ public final class AlienViewReconciler {
                     backend.presentStackEntries(entries);
                 }
             }
+            /* Step 6b: Destroy popped presentation roots only AFTER Step 6 has detached/dismissed them. */
+            for (int i = 0, n = pass2DeferredDestroys.size(); i < n; i++) {
+                backend.destroyView(pass2DeferredDestroys.get(i).a);
+            }
         } finally {
             pass2FrameOps.clear();
             pass2ScrollOps.clear();
             pass2LazyRowFrameOps.clear();
+            pass2DeferredDestroys.clear();
         }
     }
 
