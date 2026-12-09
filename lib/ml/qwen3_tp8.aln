@@ -656,7 +656,10 @@
            (al (pa/pa-bm-alloc (pa/pa-bm-new (q8engine-nblocks e)) (pa/pa-blocks-needed sl 16)))
            (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "qwen3_tp8: " (str (cdr al))))))
            (out (l3/l3-alloc! sess "f32" v))
-           (_e (ok! "epoch push" (rt/rt-epoch-push sess)))
+           (ep (rt/rt-epoch-push sess))
+           (_e (if (eq (car ep) 'ok)
+                 nil
+                 (progn (rt/rt-free sess out) (error (cat "qwen3_tp8: epoch push: " (str (cdr ep)))))))
            (r (xa-try (lambda ()
                         (let* ((ids (upload-i32! sess prompt))
                                (slots (upload-i32! sess (prefill-slots (list blocks) sl nil)))
