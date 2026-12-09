@@ -94,9 +94,13 @@
   (check "fast-p overflow rejected" (not (d/dcn-tc-dyn-index-ok-p 100000 100000)))
   (check "smem bytes == 65536" (fx= (d/dcn-tc-dyn-smem-bytes) 65536))
   (check "block == 128" (fx= (d/dcn-tc-dyn-block) 128))
-  (check "general-grid-y > 65535 rejected" (not (d/dcn-tc-dyn-cfg-ok-p (d/make-dcntcdyncfg 1048577 7 1 'bf16 nil t 'f32))))
-  (check "general-grid-y == 65535 ok" (d/dcn-tc-dyn-cfg-ok-p (d/make-dcntcdyncfg 1048560 7 1 'bf16 nil t 'f32)))
+  (check "general-grid-y > 65535 capped" (fx= (d/dcn-tc-dyn-general-grid-y 1048577) 65535))
+  (check "general-grid-y == 65535 ok" (fx= (d/dcn-tc-dyn-general-grid-y 1048560) 65535))
+  (check "general-grid-y >= 1" (fx= (d/dcn-tc-dyn-general-grid-y 0) 1))
+  (check "odd large B ok via row stride" (d/dcn-tc-dyn-cfg-ok-p (d/make-dcntcdyncfg 1048577 7 1 'bf16 nil t 'f32)))
   (check "bad dt fails closed" (raises-p (lambda () (d/dcn-tc-dyn-fwd-name 'f32 t 'f32))))
+  (check "bad vecw name fails closed" (raises-p (lambda () (d/dcn-tc-dyn-bwd-prep-name 'bf16 nil 4))))
+  (check "bad vecw ptx fails closed" (raises-p (lambda () (d/dcn-tc-dyn-bwd-prep-ptx 'bf16 nil 0))))
   (check "bad cfg fails closed" (raises-p (lambda () (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 0 64 1 'bf16 nil t 'f32)))))
   (let* ((c-inf (d/make-dcntcdyncfg 2048 4096 16 'bf16 nil t 'f32))
          (c-tr (d/make-dcntcdyncfg 2048 4096 16 'f16 t nil 'f16))
@@ -155,56 +159,588 @@
       (format-kmap (cdr ks) (fx+ idx 1)
                    (cons (cat (str idx) " " (d/dcntcdynkspec-name k) " " (str (d/dcntcdynkspec-block k))) acc)))))
 
-;; Verifies one PTX file with ptxas -v on one arch (0 stack, 0 spills, 0 warnings).
-(def- ptxas-check-one ((ptxas str) (arch str) (ptx-path str) (cubin-path str)) -> bool (!fs !exec !io !try)
-  (let* ((res (sh/exec-cmd (list ptxas "-v" (cat "-arch=" arch) ptx-path "-o" cubin-path) ""))
-         (rc (at res 0)) (out (cat (at res 1) "\n" (at res 2))))
-    (check (cat "ptxas " arch " " ptx-path " rc=0: " out) (fx= rc 0))
-    (check (cat "ptxas " arch " " ptx-path " 0 warnings: " out) (not (s/contains out "warning")))
-    (check (cat "ptxas " arch " " ptx-path " 0 stack/spills: " out)
-           (s/contains out "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+;; Returns the first index of needle in s, or (len s) when absent.
+(def- idx-or-end ((s str) (needle str)) -> i64
+  (let ((i (string-find s needle 0))) (if (fx< i 0) (len s) i)))
+
+;; Counts non-overlapping occurrences of needle in s starting from pos.
+(def- count-substr ((s str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find s needle pos)))
+    (if (fx< i 0) acc (count-substr s needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Masks an integer to unsigned 32-bit range [0, 2^32 - 1].
+(def- u32 ((x i64)) -> i64 (fxand x 4294967295))
+
+;; Parses a PTX integer immediate (decimal, negative decimal, or 0x hex) or looks up a register/special/smem.
+(def- ptx-val ((tok str) (regs (map str i64)) (params (map str i64))) -> i64
+  (let ((t0 (s/trim tok)))
+    (cond
+      ((s/starts-with t0 "%")
+       (cond
+         ((has regs t0) (get regs t0))
+         ((has params t0) (get params t0))
+         (t 0)))
+      ((equal t0 "smem") (if (has params "smem") (get params "smem") 65536))
+      ((s/starts-with t0 "0x") (ptx-parse-hex (sub t0 2 (len t0)) 0 0))
+      ((s/starts-with t0 "0f") 0)
+      (t (let ((p (s/parse-int-strict t0))) (if (null p) 0 p))))))
+
+;; Parses a lowercase or uppercase hexadecimal string into a non-negative fixnum.
+(def- ptx-parse-hex ((h str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len h)) acc
+    (let* ((b (byte h i))
+           (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                    (t 0))))
+      (ptx-parse-hex h (fx+ i 1) (fx+ (fx* acc 16) d)))))
+
+;; Evaluates a PTX bracketed address operand "[%r1+1024]" or "[p_m]".
+(def- ptx-eval-addr ((tok str) (regs (map str i64)) (params (map str i64))) -> i64
+  (let* ((t0 (s/trim tok))
+         (inner (s/trim (sub t0 1 (fx- (len t0) 1))))
+         (pi (s/index-of inner "+")))
+    (if (fx< pi 0)
+      (ptx-val inner regs params)
+      (fx+ (ptx-val (sub inner 0 pi) regs params)
+           (ptx-val (sub inner (fx+ pi 1) (len inner)) regs params)))))
+
+;; Extracts the first bracketed "[...]" operand from an instruction string.
+(def- ptx-extract-bracket ((s str)) -> str
+  (let ((lb (s/index-of s "[")) (rb (s/index-of s "]")))
+    (if (and (fx>= lb 0) (fx> rb lb)) (sub s lb (fx+ rb 1)) "")))
+
+;; Extracts the parameter name inside "[p_foo]" from an instruction string.
+(def- ptx-param-name ((s str)) -> str
+  (let ((lb (s/index-of s "[")) (rb (s/index-of s "]")))
+    (if (and (fx>= lb 0) (fx> rb lb)) (s/trim (sub s (fx+ lb 1) rb)) "")))
+
+;; Parsed PTX kernel entry: instruction map (pc -> insn), instruction count, label->pc map, and verified pragma count.
+(struct PtxProg (insns (map i64 str)) (n-insns i64) (labels (map str i64)) (pragmas i64))
+
+;; Parses raw PTX entry lines into PtxProg while verifying every .pragma "nounroll" immediately follows a label.
+(def- ptx-parse-go ((lines (list str)) (prev str) (acc (map i64 str)) (labs (map str i64)) (pc i64) (np i64)) -> PtxProg
+  (if (null lines)
+    (make-ptxprog acc pc labs np)
+    (let* ((raw (s/trim (car lines)))
+           (ci (s/index-of raw "//"))
+           (ln (s/trim (if (fx>= ci 0) (sub raw 0 ci) raw))))
+      (cond
+        ((or (equal ln "") (s/starts-with ln ".visible") (s/starts-with ln ".param")
+             (s/starts-with ln ".maxntid") (s/starts-with ln ".minnctapersm")
+             (equal ln "{") (equal ln "}") (s/starts-with ln ".reg"))
+         (ptx-parse-go (cdr lines) (if (equal ln "") prev ln) acc labs pc np))
+        ((s/starts-with ln ".pragma")
+         (check (cat "pragma must immediately follow loop header label, got prev=" prev) (s/ends-with prev ":"))
+         (ptx-parse-go (cdr lines) ln acc labs pc (fx+ np 1)))
+        ((s/ends-with ln ":")
+         (let ((lbl (sub ln 0 (fx- (len ln) 1))))
+           (ptx-parse-go (cdr lines) ln acc (put labs lbl pc) pc np)))
+        (t
+         (let ((clean (if (s/ends-with ln ";") (sub ln 0 (fx- (len ln) 1)) ln)))
+           (ptx-parse-go (cdr lines) ln (put acc pc clean) labs (fx+ pc 1) np)))))))
+
+;; Parses one kernel entry line list into PtxProg.
+(def- ptx-parse-entry ((entry (list str))) -> PtxProg
+  (ptx-parse-go entry "" (map) (map) 0 0))
+
+;; Execution state of the single-thread semantic PTX micro-evaluator.
+(struct PtxSt (regs (map str i64)) (preds (map str bool)) (stores (list i64)) (reds (list i64))
+        (cpa-cur (list i64)) (cpa-grps (list (list i64))) (smem-w (map i64 bool))
+        (smem-ok (map i64 bool)) (smem-bar (map i64 bool)) (mmas i64))
+
+;; Initial empty PtxSt.
+(def- ptx-empty-st () -> PtxSt
+  (make-ptxst (map) (map) nil nil nil nil (map) (map) (map) 0))
+
+;; Marks every stage in stgs as true in map m.
+(def- mark-stages ((stgs (list i64)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null stgs) m (mark-stages (cdr stgs) (put m (car stgs) t))))
+
+;; Drains oldest committed cp.async groups until at most keep groups remain.
+(def- drain-cpa-groups ((grps (list (list i64))) (keep i64) (sw (map i64 bool)) (sok (map i64 bool)))
+  -> (pair (list (list i64)) (pair (map i64 bool) (map i64 bool)))
+  (if (fx<= (length grps) keep)
+    (cons grps (cons sw sok))
+    (let ((g (car grps)))
+      (drain-cpa-groups (cdr grps) keep (mark-stages g sw) (mark-stages g sok)))))
+
+;; Evaluates a setp comparison (eq/ne/lt/le/gt/ge) on two integer values.
+(def- ptx-cmp ((cc str) (a i64) (b i64)) -> bool
+  (cond ((equal cc "eq") (fx= a b)) ((equal cc "ne") (not (fx= a b)))
+        ((equal cc "lt") (fx< a b)) ((equal cc "le") (fx<= a b))
+        ((equal cc "gt") (fx> a b)) ((equal cc "ge") (fx>= a b))
+        (t nil)))
+
+;; Natural access alignment in bytes for a global load/store opcode.
+(def- ptx-mem-align ((op str)) -> i64
+  (cond ((s/contains op ".v4.") 16)
+        ((or (s/contains op ".b32") (s/contains op ".f32") (s/contains op ".u32")) 4)
+        ((s/contains op ".b16") 2)
+        (t 1)))
+
+;; Appends x to a list if not already present (used for tiny 1-2 element stage lists).
+(def- list-add-uniq ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x))
+        ((fx= (car xs) x) xs)
+        (t (cons (car xs) (list-add-uniq x (cdr xs))))))
+
+;; Executes one non-branch, non-terminating PTX integer/pred/memory/sync instruction.
+;; Returns (cons 'cont new-st) or (cons fault-sym new-st).
+(def- ptx-exec-ins ((op str) (rest str) (st PtxSt) (params (map str i64))) -> (pair sym PtxSt)
+  (let ((regs (ptxst-regs st)) (preds (ptxst-preds st)))
+    (cond
+      ((s/starts-with op "ld.param.")
+       (let* ((ops (s/split-str rest ", ")) (d (s/trim (car ops))) (pn (ptx-param-name (cadr ops)))
+              (v (if (has params pn) (get params pn) 0)))
+         (cons 'cont (make-ptxst (put regs d (if (s/ends-with op ".u32") (u32 v) v)) preds
+                                 (ptxst-stores st) (ptxst-reds st) (ptxst-cpa-cur st) (ptxst-cpa-grps st)
+                                 (ptxst-smem-w st) (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st)))))
+      ((or (equal op "cvta.to.global.u64") (s/starts-with op "mov.") (s/starts-with op "cvt."))
+       (let* ((ops (s/split-str rest ", ")) (d (s/trim (car ops)))
+              (s (if (null (cdr ops)) "0" (s/trim (cadr ops))))
+              (v (ptx-val s regs params))
+              (v2 (if (or (s/ends-with op ".u32") (s/ends-with op ".b32")) (u32 v) v)))
+         (cons 'cont (make-ptxst (if (s/starts-with d "%r") (put regs d v2) (if (s/starts-with d "%rd") (put regs d v2) regs))
+                                 preds (ptxst-stores st) (ptxst-reds st) (ptxst-cpa-cur st) (ptxst-cpa-grps st)
+                                 (ptxst-smem-w st) (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st)))))
+      ((s/starts-with op "setp.")
+       (let* ((parts (s/split-str op ".")) (cc (cadr parts)) (ty (car (cdr (cdr parts))))
+              (ops (s/split-str rest ", ")) (d (s/trim (car ops)))
+              (a0 (ptx-val (cadr ops) regs params)) (b0 (ptx-val (car (cdr (cdr ops))) regs params))
+              (a (if (or (equal ty "u32") (equal ty "b32")) (u32 a0) a0))
+              (b (if (or (equal ty "u32") (equal ty "b32")) (u32 b0) b0)))
+         (cons 'cont (make-ptxst regs (put preds d (ptx-cmp cc a b))
+                                 (ptxst-stores st) (ptxst-reds st) (ptxst-cpa-cur st) (ptxst-cpa-grps st)
+                                 (ptxst-smem-w st) (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st)))))
+      ((or (equal op "or.pred") (equal op "and.pred"))
+       (let* ((ops (s/split-str rest ", ")) (d (s/trim (car ops)))
+              (a (if (has preds (s/trim (cadr ops))) (get preds (s/trim (cadr ops))) nil))
+              (b (if (has preds (s/trim (car (cdr (cdr ops))))) (get preds (s/trim (car (cdr (cdr ops))))) nil))
+              (r (if (equal op "or.pred") (or a b) (and a b))))
+         (cons 'cont (make-ptxst regs (put preds d r)
+                                 (ptxst-stores st) (ptxst-reds st) (ptxst-cpa-cur st) (ptxst-cpa-grps st)
+                                 (ptxst-smem-w st) (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st)))))
+      ((or (equal op "selp.u32") (equal op "selp.b32") (equal op "selp.b64"))
+       (let* ((ops (s/split-str rest ", ")) (d (s/trim (car ops)))
+              (a (ptx-val (cadr ops) regs params)) (b (ptx-val (car (cdr (cdr ops))) regs params))
+              (pn (s/trim (car (cdr (cdr (cdr ops))))))
+              (pv (if (has preds pn) (get preds pn) nil))
+              (v (if pv a b)))
+         (cons 'cont (make-ptxst (put regs d (if (s/ends-with op "32") (u32 v) v)) preds
+                                 (ptxst-stores st) (ptxst-reds st) (ptxst-cpa-cur st) (ptxst-cpa-grps st)
+                                 (ptxst-smem-w st) (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st)))))
+      ((s/starts-with op "mma.sync")
+       (cons 'cont (make-ptxst regs preds (ptxst-stores st) (ptxst-reds st) (ptxst-cpa-cur st) (ptxst-cpa-grps st)
+                               (ptxst-smem-w st) (ptxst-smem-ok st) (ptxst-smem-bar st) (fx+ (ptxst-mmas st) 1))))
+      ((s/starts-with op "cp.async.cg.")
+       (let* ((smem0 (if (has params "smem") (get params "smem") 65536))
+              (daddr (ptx-eval-addr (ptx-extract-bracket rest) regs params))
+              (stg (fx/ (fx- daddr smem0) 8192)))
+         (cons 'cont (make-ptxst regs preds (ptxst-stores st) (ptxst-reds st)
+                                 (list-add-uniq stg (ptxst-cpa-cur st)) (ptxst-cpa-grps st)
+                                 (ptxst-smem-w st) (put (ptxst-smem-ok st) stg nil)
+                                 (put (ptxst-smem-bar st) stg nil) (ptxst-mmas st)))))
+      ((equal op "cp.async.commit_group")
+       (cons 'cont (make-ptxst regs preds (ptxst-stores st) (ptxst-reds st)
+                               nil (append (ptxst-cpa-grps st) (list (ptxst-cpa-cur st)))
+                               (ptxst-smem-w st) (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st))))
+      ((equal op "cp.async.wait_group")
+       (let* ((keep (ptx-val rest regs params))
+              (dr (drain-cpa-groups (ptxst-cpa-grps st) keep (ptxst-smem-w st) (ptxst-smem-ok st))))
+         (cons 'cont (make-ptxst regs preds (ptxst-stores st) (ptxst-reds st) (ptxst-cpa-cur st)
+                                 (car dr) (car (cdr dr)) (cdr (cdr dr)) (ptxst-smem-bar st) (ptxst-mmas st)))))
+      ((equal op "bar.sync")
+       (cons 'cont (make-ptxst regs preds (ptxst-stores st) (ptxst-reds st) (ptxst-cpa-cur st) (ptxst-cpa-grps st)
+                               (ptxst-smem-w st) (ptxst-smem-ok st) (ptxst-smem-ok st) (ptxst-mmas st))))
+      ((s/starts-with op "ldmatrix.")
+       (let* ((smem0 (if (has params "smem") (get params "smem") 65536))
+              (addr (ptx-eval-addr (ptx-extract-bracket rest) regs params))
+              (stg (fx/ (fx- addr smem0) 8192)))
+         (cond
+           ((not (and (has (ptxst-smem-w st) stg) (get (ptxst-smem-w st) stg))) (cons 'smem-uninit st))
+           ((not (and (has (ptxst-smem-bar st) stg) (get (ptxst-smem-bar st) stg))) (cons 'smem-race st))
+           (t (cons 'cont st)))))
+      ((or (s/starts-with op "st.global.") (s/starts-with op "ld.global.") (s/starts-with op "red.global."))
+       (let* ((addr (ptx-eval-addr (ptx-extract-bracket rest) regs params))
+              (al (ptx-mem-align op)))
+         (cond
+           ((not (fx= (fxmod addr al) 0)) (cons 'misaligned st))
+           ((s/starts-with op "st.global.")
+            (cons 'cont (make-ptxst regs preds (cons addr (ptxst-stores st)) (ptxst-reds st)
+                                    (ptxst-cpa-cur st) (ptxst-cpa-grps st) (ptxst-smem-w st)
+                                    (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st))))
+           ((s/starts-with op "red.global.")
+            (cons 'cont (make-ptxst regs preds (ptxst-stores st) (cons addr (ptxst-reds st))
+                                    (ptxst-cpa-cur st) (ptxst-cpa-grps st) (ptxst-smem-w st)
+                                    (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st))))
+           (t (cons 'cont st)))))
+      (t (ptx-exec-alu op rest st params)))))
+
+;; Executes 32-bit and 64-bit integer ALU instructions (with exact 32-bit wrap and div-by-zero detection).
+(def- ptx-exec-alu ((op str) (rest str) (st PtxSt) (params (map str i64))) -> (pair sym PtxSt)
+  (let* ((regs (ptxst-regs st)) (ops (s/split-str rest ", ")))
+    (if (or (null ops) (null (cdr ops)) (null (cdr (cdr ops))))
+      (cons 'cont st)
+      (let* ((d (s/trim (car ops)))
+             (a (ptx-val (cadr ops) regs params))
+             (b (ptx-val (car (cdr (cdr ops))) regs params))
+             (is32 (s/ends-with op "32"))
+             (ua (if is32 (u32 a) a)) (ub (if is32 (u32 b) b)))
+        (cond
+          ((or (equal op "div.u32") (equal op "rem.u32"))
+           (if (fx= ub 0)
+             (cons 'div0 st)
+             (let ((v (if (equal op "div.u32") (fx/ ua ub) (fxmod ua ub))))
+               (cons 'cont (make-ptxst (put regs d (u32 v)) (ptxst-preds st) (ptxst-stores st) (ptxst-reds st)
+                                       (ptxst-cpa-cur st) (ptxst-cpa-grps st) (ptxst-smem-w st)
+                                       (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st))))))
+          ((or (equal op "add.u32") (equal op "add.u64") (equal op "sub.u32") (equal op "mul.lo.u32")
+               (equal op "mul.wide.u32") (equal op "shl.b32") (equal op "shr.u32") (equal op "shl.b64")
+               (equal op "and.b32") (equal op "and.b64") (equal op "or.b32") (equal op "or.b64")
+               (equal op "xor.b32") (equal op "min.u32"))
+           (let ((v (cond ((equal op "add.u32") (u32 (fx+ ua ub)))
+                          ((equal op "add.u64") (fx+ ua ub))
+                          ((equal op "sub.u32") (u32 (fx- ua ub)))
+                          ((equal op "mul.lo.u32") (u32 (fx* ua ub)))
+                          ((equal op "mul.wide.u32") (fx* (u32 a) (u32 b)))
+                          ((equal op "shl.b32") (u32 (fxshl ua ub)))
+                          ((equal op "shr.u32") (fxshr ua ub))
+                          ((equal op "shl.b64") (fxshl ua ub))
+                          ((equal op "and.b32") (u32 (fxand ua ub)))
+                          ((equal op "and.b64") (fxand ua ub))
+                          ((equal op "or.b32") (u32 (fxor ua ub)))
+                          ((equal op "or.b64") (fxor ua ub))
+                          ((equal op "xor.b32") (u32 (fxxor ua ub)))
+                          (t (if (fx< ua ub) ua ub)))))
+             (cons 'cont (make-ptxst (put regs d v) (ptxst-preds st) (ptxst-stores st) (ptxst-reds st)
+                                     (ptxst-cpa-cur st) (ptxst-cpa-grps st) (ptxst-smem-w st)
+                                     (ptxst-smem-ok st) (ptxst-smem-bar st) (ptxst-mmas st)))))
+          (t (cons 'cont st)))))))
+
+;; Main step loop for the semantic PTX micro-evaluator (mode: 'dispatch | 'mainloop | 'full).
+(def- ptx-run-go ((prog PtxProg) (pc i64) (st PtxSt) (params (map str i64)) (mode sym) (steps i64))
+  -> (pair sym PtxSt)
+  (let ((insns (ptxprog-insns prog)) (n-insns (ptxprog-n-insns prog)) (labs (ptxprog-labels prog)))
+    (cond
+      ((fx<= steps 0) (cons 'timeout st))
+      ((fx>= pc n-insns) (cons 'ok st))
+      ((and (eq mode 'mainloop) (has labs "L_kdone") (fx= pc (get labs "L_kdone"))) (cons 'ok st))
+      (t
+       (let* ((ln (get insns pc))
+              (has-p (s/starts-with ln "@"))
+              (sp0 (if has-p (s/index-of ln " ") -1))
+              (ptok (if has-p (sub ln 1 sp0) ""))
+              (neg (and has-p (s/starts-with ptok "!")))
+              (pn (if neg (sub ptok 1 (len ptok)) ptok))
+              (pv (if (not has-p) t (let ((v (if (has (ptxst-preds st) pn) (get (ptxst-preds st) pn) nil)))
+                                      (if neg (not v) v))))
+              (body (if has-p (s/trim (sub ln (fx+ sp0 1) (len ln))) ln)))
+         (if (not pv)
+           (ptx-run-go prog (fx+ pc 1) st params mode (fx- steps 1))
+           (let* ((sp1 (s/index-of body " "))
+                  (op (if (fx< sp1 0) body (sub body 0 sp1)))
+                  (rest (if (fx< sp1 0) "" (s/trim (sub body (fx+ sp1 1) (len body))))))
+             (cond
+               ((equal op "trap") (cons 'trap st))
+               ((equal op "ret") (cons 'ok st))
+               ((equal op "bra")
+                (cond
+                  ((and (eq mode 'dispatch) (or (equal rest "L_tc_scalar") (equal rest "L_bp_scalar")))
+                   (cons 'scalar st))
+                  ((has labs rest) (ptx-run-go prog (get labs rest) st params mode (fx- steps 1)))
+                  (t (cons 'bad-label st))))
+               ((and (eq mode 'dispatch)
+                     (or (s/starts-with op "cp.async.cg.") (s/starts-with op "ld.global.v4.")
+                         (s/starts-with op "ld.global.b32")))
+                (cons 'vec st))
+               (t
+                (let ((r (ptx-exec-ins op rest st params)))
+                  (if (eq (car r) 'cont)
+                    (ptx-run-go prog (fx+ pc 1) (cdr r) params mode (fx- steps 1))
+                    r)))))))))))
+
+;; Runs a parsed PTX program with launch params and mode ('dispatch, 'mainloop, or 'full).
+(def- ptx-run ((prog PtxProg) (params (map str i64)) (mode sym)) -> (pair sym PtxSt)
+  (ptx-run-go prog 0 (ptx-empty-st) params mode 200000))
+
+;; Builds a default valid launch param map for a GEMM kernel (fast or general).
+(def- gemm-params ((m i64) (n i64) (k i64) (fast bool)) -> (map str i64)
+  (let* ((gx (if fast (d/dcn-tc-dyn-grid-x m n) (d/dcn-tc-dyn-general-grid-x n)))
+         (gy (if fast 1 (d/dcn-tc-dyn-general-grid-y m)))
+         (bx (if fast 128 256))
+         (mk (fx* m k)) (nk (fx* n k)) (mn (fx* m n))
+         (p0 (put (put (put (put (put (map) "p_m" m) "p_n" n) "p_k" k) "smem" 65536) "%dynamic_smem_size" 65536))
+         (p1 (put (put (put (put (put p0 "%ntid.x" bx) "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1) "%tid.x" 0))
+         (p2 (put (put (put (put (put p1 "%ctaid.x" 0) "%ctaid.y" 0) "%ctaid.z" 0) "p_a" 4294967296) "p_a_len" mk))
+         (p3 (put (put (put (put p2 "p_b" 8589934592) "p_b_len" nk) "p_bias" 12884901888) "p_bias_len" n))
+         (p4 (put (put (put (put p3 "p_x0" 17179869184) "p_x0_len" mn) "p_res" 21474836480) "p_res_len" mn))
+         (p5 (put (put (put (put p4 "p_res2" 25769803776) "p_res2_len" mn) "p_out" 30064771072) "p_out_len" mn)))
+    (put (put p5 "p_yb" 34359738368) "p_yb_len" mn)))
+
+;; Builds a default valid launch param map for a bwd-prep kernel of width vecw.
+(def- prep-params ((m i64) (n i64) (vecw i64)) -> (map str i64)
+  (let* ((gx (fx/ (fx+ (fx/ (fx+ n (fx- vecw 1)) vecw) 255) 256))
+         (gy (d/dcn-tc-dyn-bwd-prep-grid-y m))
+         (mn (fx* m n))
+         (p0 (put (put (put (put (map) "p_m" m) "p_n" n) "%ntid.x" 256) "%tid.x" 0))
+         (p1 (put (put (put (put (put p0 "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1) "%ctaid.x" 0) "%ctaid.y" 0))
+         (p2 (put (put (put (put p1 "p_dout" 4294967296) "p_dout_len" mn) "p_x0" 8589934592) "p_x0_len" mn))
+         (p3 (put (put (put (put p2 "p_yb" 12884901888) "p_yb_len" mn) "p_dy" 17179869184) "p_dy_len" mn))
+         (p4 (put (put (put (put p3 "p_dx0" 21474836480) "p_dx0_len" mn) "p_db" 25769803776) "p_db_len" n)))
+    (put p4 "%ctaid.z" 0)))
+
+;; Sets huge fake slice lengths on a param map to isolate dimension/grid guards from length guards.
+(def- with-huge-lens ((p (map str i64)) (lens (list str))) -> (map str i64)
+  (if (null lens) p (with-huge-lens (put p (car lens) 1125899906842624) (cdr lens))))
+
+;; Verifies that trap; precedes every global/shared/barrier/MMA operation in PTX text.
+(def- check-trap-first ((name str) (ptx str)) -> bool
+  (let ((tpos (string-find ptx "trap;" 0)))
+    (check (cat name ": has trap;") (fx>= tpos 0))
+    (check (cat name ": trap before ld.global") (fx< tpos (idx-or-end ptx "ld.global")))
+    (check (cat name ": trap before st.global") (fx< tpos (idx-or-end ptx "st.global")))
+    (check (cat name ": trap before red.global") (fx< tpos (idx-or-end ptx "red.global")))
+    (check (cat name ": trap before cp.async") (fx< tpos (idx-or-end ptx "cp.async")))
+    (check (cat name ": trap before ldmatrix") (fx< tpos (idx-or-end ptx "ldmatrix")))
+    (check (cat name ": trap before mma.sync") (fx< tpos (idx-or-end ptx "mma.sync")))
+    (check (cat name ": trap before bar.sync") (fx< tpos (idx-or-end ptx "bar.sync")))))
+
+;; Verifies every slice length param in pnames triggers a fail-closed trap when shortened by 1 element.
+(def- check-short-slices ((name str) (prog PtxProg) (base (map str i64)) (lens (list str))) -> bool
+  (if (null lens) t
+    (let* ((k (car lens))
+           (r (car (ptx-run prog (put base k (fx- (get base k) 1)) 'dispatch))))
+      (check (cat name ": short " k " traps (got " (str r) ")") (eq r 'trap))
+      (check-short-slices name prog base (cdr lens)))))
+
+;; Verifies 4-stage L_ktail SMEM init, barrier ordering, and exact MMA tile counts over K values.
+(def- check-fast-ktail-ks ((name str) (prog PtxProg) (m i64) (n i64) (ks (list i64))) -> bool
+  (if (null ks) t
+    (let* ((k (car ks))
+           (r (ptx-run prog (gemm-params m n k t) 'mainloop))
+           (exp-mmas (fx* (fx/ (fx+ k 31) 32) 64)))
+      (check (cat name ": mainloop K=" (str k) " safe (got " (str (car r)) ")") (eq (car r) 'ok))
+      (check (cat name ": mainloop K=" (str k) " exact MMAs (" (str (ptxst-mmas (cdr r))) " == " (str exp-mmas) ")")
+             (fx= (ptxst-mmas (cdr r)) exp-mmas))
+      (check-fast-ktail-ks name prog m n (cdr ks)))))
+
+;; Verifies Gate 1d structural + semantic invariants for one fast 4-stage 128x128x32 TC kernel variant.
+(def- audit-fast-kernel ((name str) (entry (list str)) (lens (list str)) (f32-bias bool) (is-train bool)) -> i64
+  (let* ((ptx (d/dcn-tc-dyn-ptx-module (list entry) t))
+         (prog (ptx-parse-entry entry))
+         (base (gemm-params 16 16 16 t))
+         (big (with-huge-lens base lens)))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check-trap-first name ptx)
+    (check (cat name ": 2 header-placed pragmas") (fx= (ptxprog-pragmas prog) 2))
+    (check (cat name ": 4-stage wait_group 2") (s/contains ptx "cp.async.wait_group 2;"))
+    (check (cat name ": L2::256B prefetch") (s/contains ptx "L2::256B"))
+    (check (cat name ": 4-stage L_skb_0..3")
+           (and (s/contains ptx "L_skb_0:") (s/contains ptx "L_skb_1:")
+                (s/contains ptx "L_skb_2:") (s/contains ptx "L_skb_3:")))
+    (if is-train (check (cat name ": .cs yb store") (s/contains ptx "st.global.cs.v4.b32")) t)
+    ;; Semantic dispatch checks (vector vs scalar fallback)
+    (check (cat name ": aligned -> vec") (eq (car (ptx-run prog base 'dispatch)) 'vec))
+    (check (cat name ": p_a+2B -> scalar") (eq (car (ptx-run prog (put base "p_a" 4294967298) 'dispatch)) 'scalar))
+    (check (cat name ": p_out+2B -> scalar") (eq (car (ptx-run prog (put base "p_out" 30064771074) 'dispatch)) 'scalar))
+    (check (cat name ": odd K -> scalar") (eq (car (ptx-run prog (gemm-params 16 16 13 t) 'dispatch)) 'scalar))
+    (if f32-bias
+      (progn
+        (check (cat name ": f32 p_bias+4B -> scalar")
+               (eq (car (ptx-run prog (put base "p_bias" 12884901892) 'dispatch)) 'scalar))
+        (check (cat name ": f32 p_bias+2B -> trap")
+               (eq (car (ptx-run prog (put base "p_bias" 12884901890) 'dispatch)) 'trap)))
+      t)
+    ;; Semantic fail-closed trap checks
+    (check (cat name ": sub-element p_a+1B -> trap") (eq (car (ptx-run prog (put base "p_a" 4294967297) 'dispatch)) 'trap))
+    (check (cat name ": ntid.x=64 -> trap") (eq (car (ptx-run prog (put base "%ntid.x" 64) 'dispatch)) 'trap))
+    (check (cat name ": dyn_smem=65535 -> trap") (eq (car (ptx-run prog (put base "%dynamic_smem_size" 65535) 'dispatch)) 'trap))
+    (check (cat name ": grid.z=2 -> trap") (eq (car (ptx-run prog (put base "%nctaid.z" 2) 'dispatch)) 'trap))
+    (check (cat name ": grid.x=2 -> trap") (eq (car (ptx-run prog (put base "%nctaid.x" 2) 'dispatch)) 'trap))
+    (check (cat name ": M=2^30 -> trap") (eq (car (ptx-run prog (put big "p_m" 1073741824) 'dispatch)) 'trap))
+    (check (cat name ": N=0xFFFFFFF8 -> trap")
+           (eq (car (ptx-run prog (put (put big "p_n" 4294967288) "%nctaid.x" 33554432) 'dispatch)) 'trap))
+    (check-short-slices name prog base lens)
+    ;; Semantic 128-row scalar fallback coverage (kills M5) + 4-stage L_ktail SMEM safety (kills M1/M2/M3/M14)
+    (let* ((sc-r (ptx-run prog (put (gemm-params 128 1 1 t) "p_a" 4294967298) 'full))
+           (exp-st (if is-train 256 128)))
+      (check (cat name ": L_tc_scalar 128 rows ok") (eq (car sc-r) 'ok))
+      (check (cat name ": L_tc_scalar exact store count") (fx= (length (ptxst-stores (cdr sc-r))) exp-st)))
+    (check-fast-ktail-ks name prog 17 24 (list 8 32 40 64 72 96 104 128 136))
+    (check-fast-ktail-ks name prog 128 128 (list 224 232))
+    (ptxprog-pragmas prog)))
+
+;; Verifies Gate 1d structural + semantic invariants for one general 16x16 fallback kernel variant.
+(def- audit-general-kernel ((name str) (entry (list str)) (lens (list str)) (f32-bias bool) (is-train bool)) -> i64
+  (let* ((ptx (d/dcn-tc-dyn-ptx-module (list entry) nil))
+         (prog (ptx-parse-entry entry))
+         (base (gemm-params 17 19 7 nil))
+         (big (with-huge-lens base lens)))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check-trap-first name ptx)
+    (check (cat name ": 1 header-placed pragma") (fx= (ptxprog-pragmas prog) 1))
+    (check (cat name ": zero vector accesses") (and (not (s/contains ptx ".v4.")) (not (s/contains ptx "cp.async"))))
+    ;; Semantic fail-closed trap checks (kills M6/M9/M10/M12)
+    (check (cat name ": ntid.x=128 -> trap") (eq (car (ptx-run prog (put base "%ntid.x" 128) 'dispatch)) 'trap))
+    (check (cat name ": grid.z=2 -> trap") (eq (car (ptx-run prog (put base "%nctaid.z" 2) 'dispatch)) 'trap))
+    (check (cat name ": undersized grid.x -> trap") (eq (car (ptx-run prog (put base "%nctaid.x" 1) 'dispatch)) 'trap))
+    (check (cat name ": M=2^30 -> trap") (eq (car (ptx-run prog (put big "p_m" 1073741824) 'dispatch)) 'trap))
+    (check (cat name ": sub-element p_a+1B -> trap") (eq (car (ptx-run prog (put base "p_a" 4294967297) 'dispatch)) 'trap))
+    (if f32-bias
+      (check (cat name ": f32 p_bias+2B -> trap")
+             (eq (car (ptx-run prog (put base "p_bias" 12884901890) 'dispatch)) 'trap))
+      t)
+    (check-short-slices name prog base lens)
+    ;; Semantic row-tile stride check for capped grid.y=1 over M=33 rows (kills M8)
+    (let* ((st-r (ptx-run prog (put (gemm-params 33 1 1 nil) "%nctaid.y" 1) 'full))
+           (exp-st (if is-train 6 3)))
+      (check (cat name ": L_gen_row stride ok") (eq (car st-r) 'ok))
+      (check (cat name ": L_gen_row exact 3-row stride count") (fx= (length (ptxst-stores (cdr st-r))) exp-st)))
+    (ptxprog-pragmas prog)))
+
+;; Verifies Gate 1d structural + semantic invariants for one backward prep kernel variant.
+(def- audit-prep-kernel ((name str) (entry (list str)) (vecw i64)) -> i64
+  (let* ((ptx (d/dcn-tc-dyn-ptx-module (list entry) nil))
+         (prog (ptx-parse-entry entry))
+         (lens (list "p_dout_len" "p_x0_len" "p_yb_len" "p_dy_len" "p_dx0_len" "p_db_len"))
+         (base (prep-params 5 24 vecw))
+         (big (with-huge-lens base lens)))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check-trap-first name ptx)
+    (check (cat name ": header-placed pragmas") (fx= (ptxprog-pragmas prog) (if (fx> vecw 1) 2 1)))
+    ;; Semantic fail-closed trap checks (kills M6/M9/M11)
+    (check (cat name ": ntid.x=128 -> trap") (eq (car (ptx-run prog (put base "%ntid.x" 128) 'dispatch)) 'trap))
+    (check (cat name ": grid.z=2 -> trap") (eq (car (ptx-run prog (put base "%nctaid.z" 2) 'dispatch)) 'trap))
+    (check (cat name ": undersized grid.x -> trap")
+           (eq (car (ptx-run prog (put (prep-params 5 4100 vecw) "%nctaid.x" 1) 'dispatch)) 'trap))
+    (check (cat name ": N=2^30 -> trap") (eq (car (ptx-run prog (put big "p_n" 1073741824) 'dispatch)) 'trap))
+    (check (cat name ": M=0xFFFFFFFF gy=2 -> trap")
+           (eq (car (ptx-run prog (put (put big "p_m" 4294967295) "%nctaid.y" 2) 'dispatch)) 'trap))
+    (check (cat name ": p_dout+1B -> trap") (eq (car (ptx-run prog (put base "p_dout" 4294967297) 'dispatch)) 'trap))
+    (check (cat name ": p_db+2B -> trap") (eq (car (ptx-run prog (put base "p_db" 25769803778) 'dispatch)) 'trap))
+    (check-short-slices name prog base lens)
+    (if (fx> vecw 1)
+      (let* ((sc-r (ptx-run prog (put (prep-params 1 8 vecw) "p_dout" 4294967298) 'full)))
+        (check (cat name ": aligned -> vec") (eq (car (ptx-run prog base 'dispatch)) 'vec))
+        (check (cat name ": p_dout+2B -> scalar") (eq (car (ptx-run prog (put base "p_dout" 4294967298) 'dispatch)) 'scalar))
+        (check (cat name ": L_bp_scalar ok") (eq (car sc-r) 'ok))
+        (check (cat name ": L_bp_scalar exact vecw cols") (fx= (length (ptxst-reds (cdr sc-r))) vecw))
+        (check (cat name ": L_bp_scalar exact 2*vecw stores") (fx= (length (ptxst-stores (cdr sc-r))) (fx* 2 vecw))))
+      (check (cat name ": scalar only") (and (not (s/contains ptx ".v4.")) (not (s/contains ptx "ld.global.b32")))))
+    (ptxprog-pragmas prog)))
+
+;; Audits all 4 forward/train-forward (fast + general) variants for one (dt, tb, bdt) triple; returns (cnt . pragmas).
+(def- audit-bdt-group ((dt sym) (tb bool) (bdt sym)) -> (pair i64 i64)
+  (let* ((f-lens (list "p_a_len" "p_b_len" "p_bias_len" "p_x0_len" "p_res_len" "p_out_len"))
+         (t-lens (list "p_a_len" "p_b_len" "p_bias_len" "p_x0_len" "p_res_len" "p_out_len" "p_yb_len"))
+         (f32b (eq bdt 'f32))
+         (p1 (audit-fast-kernel (d/dcn-tc-dyn-fwd-name dt tb bdt) (d/dcn-tc-dyn-fwd-ptx dt tb bdt) f-lens f32b nil))
+         (p2 (audit-fast-kernel (d/dcn-tc-dyn-fwd-train-name dt tb bdt) (d/dcn-tc-dyn-fwd-train-ptx dt tb bdt) t-lens f32b t))
+         (p3 (audit-general-kernel (d/dcn-tc-dyn-general-fwd-name dt tb bdt nil)
+                                   (d/dcn-tc-dyn-general-fwd-ptx dt tb bdt nil) f-lens f32b nil))
+         (p4 (audit-general-kernel (d/dcn-tc-dyn-general-fwd-name dt tb bdt t)
+                                   (d/dcn-tc-dyn-general-fwd-ptx dt tb bdt t) t-lens f32b t)))
+    (cons 4 (fx+ (fx+ p1 p2) (fx+ p3 p4)))))
+
+;; Audits all 12 GEMM variants for one (dt, tb) pair; returns (cnt . pragmas).
+(def- audit-tb-group ((dt sym) (tb bool)) -> (pair i64 i64)
+  (let* ((dx-lens (list "p_a_len" "p_b_len" "p_res_len" "p_out_len"))
+         (dx2-lens (list "p_a_len" "p_b_len" "p_res_len" "p_res2_len" "p_out_len"))
+         (g1 (audit-bdt-group dt tb 'f32))
+         (g2 (audit-bdt-group dt tb dt))
+         (p1 (audit-fast-kernel (d/dcn-tc-dyn-bwd-dx-name dt tb nil) (d/dcn-tc-dyn-bwd-dx-ptx dt tb nil) dx-lens nil nil))
+         (p2 (audit-fast-kernel (d/dcn-tc-dyn-bwd-dx-name dt tb t) (d/dcn-tc-dyn-bwd-dx-ptx dt tb t) dx2-lens nil nil))
+         (p3 (audit-general-kernel (d/dcn-tc-dyn-general-bwd-dx-name dt tb nil)
+                                   (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb nil) dx-lens nil nil))
+         (p4 (audit-general-kernel (d/dcn-tc-dyn-general-bwd-dx-name dt tb t)
+                                   (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb t) dx2-lens nil nil)))
+    (cons (fx+ (fx+ (car g1) (car g2)) 4) (fx+ (fx+ (cdr g1) (cdr g2)) (fx+ (fx+ p1 p2) (fx+ p3 p4))))))
+
+;; Audits all 3 bwd-prep variants for one (dt, acc) pair; returns (cnt . pragmas).
+(def- audit-prep-dt ((dt sym) (acc bool)) -> (pair i64 i64)
+  (let ((p1 (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 1) (d/dcn-tc-dyn-bwd-prep-ptx dt acc 1) 1))
+        (p2 (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 2) (d/dcn-tc-dyn-bwd-prep-ptx dt acc 2) 2))
+        (p3 (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 8) (d/dcn-tc-dyn-bwd-prep-ptx dt acc 8) 8)))
+    (cons 3 (fx+ (fx+ p1 p2) p3))))
+
+;; Gate 1d: runs structural and semantic PTX micro-evaluator checks across all 60 CR15-W5 kernels.
+(def- test-gate1d-all-kernels () -> bool !io
+  (let* ((a1 (audit-tb-group 'bf16 t)) (a2 (audit-tb-group 'bf16 nil))
+         (a3 (audit-tb-group 'f16 t)) (a4 (audit-tb-group 'f16 nil))
+         (b1 (audit-prep-dt 'bf16 nil)) (b2 (audit-prep-dt 'bf16 t))
+         (b3 (audit-prep-dt 'f16 nil)) (b4 (audit-prep-dt 'f16 t))
+         (nk (fx+ (fx+ (fx+ (car a1) (car a2)) (fx+ (car a3) (car a4)))
+                  (fx+ (fx+ (car b1) (car b2)) (fx+ (car b3) (car b4)))))
+         (np (fx+ (fx+ (fx+ (cdr a1) (cdr a2)) (fx+ (cdr a3) (cdr a4)))
+                  (fx+ (fx+ (cdr b1) (cdr b2)) (fx+ (cdr b3) (cdr b4))))))
+    (check "audited all 60 kernel variants" (fx= nk 60))
+    (check "verified all 92 header-placed nounroll pragmas" (fx= np 92))
+    (print "[OK] gate1d_semantic_ptx (60/60 kernels: fail-closed traps, 2^30 bounds, scalar coverage, 4-stage SMEM safety, 92 header pragmas)")
     t))
 
-;; Verifies every PTX file in paths across every arch in arches.
-(def- ptxas-check-matrix ((ptxas str) (arches (list str)) (paths (list str)) (cubin str)) -> bool (!fs !exec !io !try)
+;; Collects all 24 fast TC entries, all 24 general entries, or all 12 bwd-prep entries.
+(def- all-fast-entries ((dt sym) (tb bool)) -> (list (list str))
+  (list (d/dcn-tc-dyn-fwd-ptx dt tb 'f32) (d/dcn-tc-dyn-fwd-ptx dt tb dt)
+        (d/dcn-tc-dyn-fwd-train-ptx dt tb 'f32) (d/dcn-tc-dyn-fwd-train-ptx dt tb dt)
+        (d/dcn-tc-dyn-bwd-dx-ptx dt tb nil) (d/dcn-tc-dyn-bwd-dx-ptx dt tb t)))
+
+;; Collects all 6 general GEMM entries for one (dt, tb) pair.
+(def- all-gen-entries ((dt sym) (tb bool)) -> (list (list str))
+  (list (d/dcn-tc-dyn-general-fwd-ptx dt tb 'f32 nil) (d/dcn-tc-dyn-general-fwd-ptx dt tb 'f32 t)
+        (d/dcn-tc-dyn-general-fwd-ptx dt tb dt nil) (d/dcn-tc-dyn-general-fwd-ptx dt tb dt t)
+        (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb nil) (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb t)))
+
+;; Collects all 6 bwd-prep entries for one dtype.
+(def- all-prep-entries ((dt sym)) -> (list (list str))
+  (list (d/dcn-tc-dyn-bwd-prep-ptx dt nil 1) (d/dcn-tc-dyn-bwd-prep-ptx dt nil 2)
+        (d/dcn-tc-dyn-bwd-prep-ptx dt nil 8) (d/dcn-tc-dyn-bwd-prep-ptx dt t 1)
+        (d/dcn-tc-dyn-bwd-prep-ptx dt t 2) (d/dcn-tc-dyn-bwd-prep-ptx dt t 8)))
+
+;; Verifies one multi-entry PTX module with ptxas -v on one arch (exact expected kernel count, 0 stack/spills/warnings).
+(def- ptxas-check-mod ((ptxas str) (arch str) (ptx-path str) (cubin-path str) (want i64)) -> bool (!fs !exec !io !try)
+  (let* ((res (sh/exec-cmd (list ptxas "-v" (cat "-arch=" arch) ptx-path "-o" cubin-path) ""))
+         (rc (at res 0)) (out (cat (at res 1) "\n" (at res 2)))
+         (nc (count-substr out "Compiling entry function" 0 0))
+         (nz (count-substr out "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+    (check (cat "ptxas " arch " " ptx-path " rc=0: " out) (fx= rc 0))
+    (check (cat "ptxas " arch " " ptx-path " 0 warnings: " out) (not (s/contains out "warning")))
+    (check (cat "ptxas " arch " " ptx-path " compiled " (str nc) "/" (str want)) (fx= nc want))
+    (check (cat "ptxas " arch " " ptx-path " zero-spill " (str nz) "/" (str want)) (fx= nz want))
+    t))
+
+;; Verifies all 3 multi-entry PTX modules (60 kernels total) across every arch in arches.
+(def- ptxas-check-arches ((ptxas str) (arches (list str)) (p-fast str) (p-gen str) (p-prep str) (cubin str))
+  -> bool (!fs !exec !io !try)
   (if (null arches) t
-    (progn
-      (ptxas-check-files ptxas (car arches) paths cubin)
-      (ptxas-check-matrix ptxas (cdr arches) paths cubin))))
+    (let ((a (car arches)))
+      (ptxas-check-mod ptxas a p-fast cubin 24)
+      (ptxas-check-mod ptxas a p-gen cubin 24)
+      (ptxas-check-mod ptxas a p-prep cubin 12)
+      (ptxas-check-arches ptxas (cdr arches) p-fast p-gen p-prep cubin))))
 
-;; Verifies every PTX file in paths on one arch.
-(def- ptxas-check-files ((ptxas str) (arch str) (paths (list str)) (cubin str)) -> bool (!fs !exec !io !try)
-  (if (null paths) t
-    (progn
-      (ptxas-check-one ptxas arch (car paths) cubin)
-      (ptxas-check-files ptxas arch (cdr paths) cubin))))
-
-;; Collects full paths for all .ptx files in dir.
-(def- list-ptx-files ((dir str) (names (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null names) (reverse acc))
-    ((s/ends-with (car names) ".ptx") (list-ptx-files dir (cdr names) (cons (cat dir "/" (car names)) acc)))
-    (t (list-ptx-files dir (cdr names) acc))))
-
-;; Runs ptxas -v verification across sm_80/86/90/100 (or prints [SKIP] when ptxas is absent).
+;; Runs ptxas -v verification across all 60 kernels x sm_80/86/89/90/100/120 (360 compiles).
 (def- test-ptxas-matrix ((tmp str)) -> bool (!fs !fs-ro !exec !io !try)
   (let ((ptxas (find-ptxas)))
     (if (equal ptxas "")
       (progn (print "[SKIP] ptxas_matrix: ptxas not found") t)
-      (let ((pdir (cat tmp "/ptx")))
+      (let* ((pdir (cat tmp "/ptx"))
+             (p-fast (cat pdir "/all_fast_24.ptx"))
+             (p-gen (cat pdir "/all_gen_24.ptx"))
+             (p-prep (cat pdir "/all_prep_12.ptx"))
+             (fast-es (append (append (all-fast-entries 'bf16 t) (all-fast-entries 'bf16 nil))
+                              (append (all-fast-entries 'f16 t) (all-fast-entries 'f16 nil))))
+             (gen-es (append (append (all-gen-entries 'bf16 t) (all-gen-entries 'bf16 nil))
+                             (append (all-gen-entries 'f16 t) (all-gen-entries 'f16 nil))))
+             (prep-es (append (all-prep-entries 'bf16) (all-prep-entries 'f16))))
         (sh/mkdir-p pdir)
-        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'bf16 nil t 'f32)))
-        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'bf16 t t 'f32)))
-        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'bf16 t nil 'bf16)))
-        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'f16 nil t 'f32)))
-        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'f16 t t 'f16)))
-        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'f16 t nil 'f32)))
-        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 7 13 2 'bf16 t t 'f32)))
-        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 7 14 2 'f16 t nil 'f16)))
-        (let ((files (list-ptx-files pdir (s/sort-strings (sys-readdir pdir)) nil)))
-          (ptxas-check-matrix ptxas (list "sm_80" "sm_86" "sm_90" "sm_100") files (cat tmp "/out.cubin"))
-          (print (cat "[OK] ptxas_matrix (" (str (length files)) " kernels x sm_80/86/90/100: 0 stack, 0 spills, 0 warnings)"))
-          t)))))
+        (write-file p-fast (d/dcn-tc-dyn-ptx-module fast-es t))
+        (write-file p-gen (d/dcn-tc-dyn-ptx-module gen-es nil))
+        (write-file p-prep (d/dcn-tc-dyn-ptx-module prep-es nil))
+        (ptxas-check-arches ptxas (list "sm_80" "sm_86" "sm_89" "sm_90" "sm_100" "sm_120")
+                            p-fast p-gen p-prep (cat tmp "/out.cubin"))
+        (print "[OK] ptxas_matrix (60 kernels x sm_80/86/89/90/100/120 = 360 compiles: 0 stack, 0 spills, 0 warnings)")
+        t))))
 
 ;; -----------------------------------------------------------------------------
 ;; Phase 2: Embedded C FFI Driver for Live GPU FP64 Parity, Guards, Sanitizer & Perf
@@ -666,6 +1202,11 @@
       "  if (strcmp(mode, \"--sanitize\") == 0) {"
       "    int k_bf_nk = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 128);"
       "    int k_bf_kn = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_kn_bbf16\", 128);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 17, 24, 8);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 17, 24, 32);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 17, 24, 64);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 17, 24, 96);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 17, 24, 128);"
       "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 129, 136, 264);"
       "    check_fwd_tile(st, k_bf_kn, 0, 0, 1, 129, 136, 264);"
       "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 256, 264, 520);"
@@ -753,18 +1294,21 @@
         (cons 'err (cat "build libalien_ml_rt.so failed: " (at r 2)))
         (cons 'ok tmp)))))
 
-;; Runs compute-sanitizer (memcheck + racecheck) when ALIEN_CR15_SANITIZE=1.
+;; Runs compute-sanitizer (memcheck + racecheck + initcheck) when ALIEN_CR15_SANITIZE=1.
 (def- run-sanitizer-checks ((bin str) (pdir str) (mdir str)) -> bool (!fs-ro !exec !io !try)
   (let ((cs (find-compute-sanitizer)))
     (if (equal cs "")
       (progn (print "[SKIP] compute-sanitizer: not found") t)
       (let* ((r1 (sh/exec-cmd (list cs "--tool" "memcheck" "--report-api-errors=no" "--error-exitcode=99" bin pdir mdir "--sanitize") ""))
-             (r2 (sh/exec-cmd (list cs "--tool" "racecheck" "--error-exitcode=99" bin pdir mdir "--sanitize") "")))
+             (r2 (sh/exec-cmd (list cs "--tool" "racecheck" "--error-exitcode=99" bin pdir mdir "--sanitize") ""))
+             (r3 (sh/exec-cmd (list cs "--tool" "initcheck" "--error-exitcode=99" bin pdir mdir "--sanitize") "")))
         (relay-lines "  [memcheck] " (s/split-lines (at r1 1)))
         (check (cat "compute-sanitizer memcheck 0 errors: " (at r1 2)) (fx= (at r1 0) 0))
         (relay-lines "  [racecheck] " (s/split-lines (at r2 1)))
         (check (cat "compute-sanitizer racecheck 0 hazards: " (at r2 2)) (fx= (at r2 0) 0))
-        (print "[OK] compute-sanitizer (memcheck 0 errors, racecheck 0 hazards)")
+        (relay-lines "  [initcheck] " (s/split-lines (at r3 1)))
+        (check (cat "compute-sanitizer initcheck 0 errors: " (at r3 2)) (fx= (at r3 0) 0))
+        (print "[OK] compute-sanitizer (memcheck 0 errors, racecheck 0 hazards, initcheck 0 errors)")
         t))))
 
 ;; Compiles and executes the live GPU parity, trap-guard, benchmark (+ optional sanitizer) suite.
@@ -814,9 +1358,10 @@
                   (run-trap-tests bin pdir mdir)
                   (if do-san (run-sanitizer-checks bin pdir mdir) t)))))))))))
 
-;; Entrypoint: runs pure contracts, ptxas 4-arch check, and live GPU parity/trap/bench/sanitizer.
+;; Entrypoint: runs pure contracts, Gate 1d semantic PTX audit, 60-kernel 6-arch ptxas check, and live GPU suite.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
   (test-pure-contracts)
+  (test-gate1d-all-kernels)
   (sh/with-temp-dir "cr15_dcn_tc_dyn"
     (lambda ((tmp str))
       (test-ptxas-matrix tmp)

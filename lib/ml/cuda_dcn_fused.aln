@@ -14,7 +14,7 @@
 (module ml.cuda_dcn_fused
   (import ml.gpu_fe :as fe)
   (import ml.gpu_verify :as gv)
-  (export dcn-dt-ok-p dcn-act-ok-p dcn-vec8-p dcn-odd-half-p
+  (export dcn-dt-ok-p dcn-act-ok-p dcn-vec8-p dcn-odd-half-p dcn-f32-2d-p
           dcn-cross-fwd-ast dcn-cross-fwd-grid dcn-cross-fwd-block
           dcn-bwd-splits dcn-bwd-tile-rows
           dcn-cross-bwd-ast dcn-cross-bwd-grid dcn-cross-bwd-block
@@ -53,6 +53,10 @@
   ;; True when (dt, cols) is 16-bit with an odd column count (backward splits dbias into a read-only pass).
   (def dcn-odd-half-p ((dt sym) (cols i64)) -> bool
     (and (half-dt-p dt) (fx> cols 0) (fx= (fxmod cols 2) 1)))
+
+  ;; True when f32 forward uses the 2D 8-warp bias-hoisted kernel (cols >= 128); narrower widths use the 1D flat kernel.
+  (def dcn-f32-2d-p ((cols i64)) -> bool
+    (fx>= cols 128))
 
   ;; Interns a symbol from prefix and integer suffix.
   (def- nm ((pre str) (k i64)) -> sym
@@ -198,17 +202,17 @@
              (set! wi (+ wi stride)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Forward: 4x f32/thread coalesced unrolled f32 kernel (arbitrary cols)
+  ;; Forward: 1D flat 4x f32/thread coalesced kernel (narrow cols < 128)
   ;; ---------------------------------------------------------------------------
 
-  ;; Emits one f32 element of DCN cross forward at index idx.
-  (def- fwd-f32-elem ((biased bool) (act sym) (idx any)) -> any
+  ;; Emits one f32 element of 1D flat DCN cross forward at flat index idx.
+  (def- fwd-f32-flat-elem ((biased bool) (act sym) (idx any)) -> any
     (let ((bv (if biased `(at bias (% ,idx d)) nil)))
       `(put! out ,idx ,(cross-fwd-elem biased act `(at x0 ,idx) `(at y ,idx) bv `(at x ,idx)))))
 
-  ;; Builds the 4x-unrolled f32 forward kernel (4x f32/thread coalesced, handles arbitrary cols).
-  (def- fwd-f32-ast ((biased bool) (act sym)) -> any
-    (let* ((kname (sym (cat "dcn_cross_fwd_f32" (if biased "_b_" "_nb_") (str act))))
+  ;; Builds the 1D flat 4x-unrolled f32 forward kernel (cols < 128, full warp utilization on narrow widths).
+  (def- fwd-f32-flat-ast ((biased bool) (act sym)) -> any
+    (let* ((kname (sym (cat "dcn_cross_fwd_f32_flat" (if biased "_b_" "_nb_") (str act))))
            (params (append '((x0 (slice f32 global)) (y (slice f32 global)))
                            (if biased '((bias (slice f32 global))) nil)
                            '((x (slice f32 global)) (out (slice f32 global mut)) (rows i32) (cols i32)))))
@@ -223,36 +227,100 @@
              (let* ((i0 i64 (+ base tid)) (i1 i64 (+ i0 256))
                     (i2 i64 (+ i0 512)) (i3 i64 (+ i0 768)))
                (if (< i3 n)
-                 (progn ,(fwd-f32-elem biased act 'i0) ,(fwd-f32-elem biased act 'i1)
-                        ,(fwd-f32-elem biased act 'i2) ,(fwd-f32-elem biased act 'i3))
-                 (progn (if (< i0 n) ,(fwd-f32-elem biased act 'i0))
-                        (if (< i1 n) ,(fwd-f32-elem biased act 'i1))
-                        (if (< i2 n) ,(fwd-f32-elem biased act 'i2)))))
+                 (progn ,(fwd-f32-flat-elem biased act 'i0) ,(fwd-f32-flat-elem biased act 'i1)
+                        ,(fwd-f32-flat-elem biased act 'i2) ,(fwd-f32-flat-elem biased act 'i3))
+                 (progn (if (< i0 n) ,(fwd-f32-flat-elem biased act 'i0))
+                        (if (< i1 n) ,(fwd-f32-flat-elem biased act 'i1))
+                        (if (< i2 n) ,(fwd-f32-flat-elem biased act 'i2)))))
              (set! base (+ base stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Forward: 8-warp (4x f32/thread coalesced, bias-hoisted, zero-modulo) f32 kernel (cols >= 128)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one f32 column strip k (0..3) of DCN cross forward at (+ rbase ck) using hoisted bias bk.
+  (def- fwd-f32-strip ((biased bool) (act sym) (k i64)) -> any
+    (let ((idx `(+ rbase ,(nm "c" k)))
+          (bv (if biased (nm "b" k) nil)))
+      `(put! out ,idx ,(cross-fwd-elem biased act `(at x0 ,idx) `(at y ,idx) bv `(at x ,idx)))))
+
+  ;; Emits 4 batched f32 column strips (c0..c3) of DCN cross forward at row base rbase, issuing all 12 loads before stores.
+  (def- fwd-f32-row4 ((biased bool) (act sym)) -> any
+    `(let* ((i0 i64 (+ rbase c0)) (i1 i64 (+ rbase c1)) (i2 i64 (+ rbase c2)) (i3 i64 (+ rbase c3))
+            (a0 f32 (at x0 i0)) (y0 f32 (at y i0)) (x0v f32 (at x i0))
+            (a1 f32 (at x0 i1)) (y1 f32 (at y i1)) (x1v f32 (at x i1))
+            (a2 f32 (at x0 i2)) (y2 f32 (at y i2)) (x2v f32 (at x i2))
+            (a3 f32 (at x0 i3)) (y3 f32 (at y i3)) (x3v f32 (at x i3)))
+       (put! out i0 ,(cross-fwd-elem biased act 'a0 'y0 (if biased 'b0 nil) 'x0v))
+       (put! out i1 ,(cross-fwd-elem biased act 'a1 'y1 (if biased 'b1 nil) 'x1v))
+       (put! out i2 ,(cross-fwd-elem biased act 'a2 'y2 (if biased 'b2 nil) 'x2v))
+       (put! out i3 ,(cross-fwd-elem biased act 'a3 'y3 (if biased 'b3 nil) 'x3v))))
+
+  ;; Builds the 8-warp (256 threads = 128 cols/block, 4x f32/thread coalesced, hoisted bias, zero modulo) f32 forward kernel.
+  (def- fwd-f32-2d-ast ((biased bool) (act sym)) -> any
+    (let* ((kname (sym (cat "dcn_cross_fwd_f32_2d" (if biased "_b_" "_nb_") (str act))))
+           (params (append '((x0 (slice f32 global)) (y (slice f32 global)))
+                           (if biased '((bias (slice f32 global))) nil)
+                           '((x (slice f32 global)) (out (slice f32 global mut)) (rows i32) (cols i32))))
+           (bhoist (if biased '((b0 f32 (if (< c0 d) (at bias c0) 0.0))
+                                (b1 f32 (if (< c1 d) (at bias c1) 0.0))
+                                (b2 f32 (if (< c2 d) (at bias c2) 0.0))
+                                (b3 f32 (if (< c3 d) (at bias c3) 0.0))) nil)))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         (let* ((d i64 (cast i64 cols))
+                (d8 i64 (shl d 3))
+                (tid32 i32 (tid-x))
+                (lane32 i32 (bit-and tid32 31))
+                (warp32 i32 (shr tid32 5))
+                (c0 i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 lane32)))
+                (c1 i64 (+ c0 32)) (c2 i64 (+ c0 64)) (c3 i64 (+ c0 96))
+                (tr i64 (div-ceil (cast i64 rows) (cast i64 (gdim-y))))
+                (rstart i64 (* (cast i64 (bid-y)) tr))
+                (rend i64 (min (+ rstart tr) (cast i64 rows)))
+                ,@bhoist
+                (row i64 (+ rstart (cast i64 warp32)))
+                (rbase i64 (* row d)))
+           (if (< c3 d)
+             (while (< row rend)
+               ,(fwd-f32-row4 biased act)
+               (set! row (+ row 8))
+               (set! rbase (+ rbase d8)))
+             (while (< row rend)
+               (if (< c0 d) ,(fwd-f32-strip biased act 0))
+               (if (< c1 d) ,(fwd-f32-strip biased act 1))
+               (if (< c2 d) ,(fwd-f32-strip biased act 2))
+               (set! row (+ row 8))
+               (set! rbase (+ rbase d8))))))))
 
   ;; Selects and builds the optimal DCN cross forward kernel AST for (dt, biased, act, cols).
   (def dcn-cross-fwd-ast ((dt sym) (biased bool) (act sym) (cols i64)) -> any
     (let ((_dt (assert-dt! "dcn-cross-fwd-ast" dt))
           (_act (assert-act! "dcn-cross-fwd-ast" act)))
       (cond
-        ((eq dt 'f32) (fwd-f32-ast biased act))
+        ((and (eq dt 'f32) (dcn-f32-2d-p cols)) (fwd-f32-2d-ast biased act))
+        ((eq dt 'f32) (fwd-f32-flat-ast biased act))
         ((dcn-vec8-p dt cols) (fwd-vec8-ast dt biased act))
         (t (fwd-u32-ast dt biased act)))))
 
-  ;; Returns the 1D grid dimensions (gx 1 1) for dcn-cross-fwd-ast.
+  ;; Returns the grid dimensions (gx gy 1) for dcn-cross-fwd-ast (2D row-tiled for f32 cols >= 128, 1D otherwise).
   (def dcn-cross-fwd-grid ((dt sym) (rows i64) (cols i64)) -> (list i64)
-    (let* ((_dt (assert-dt! "dcn-cross-fwd-grid" dt))
-           (n (fx* rows cols))
-           (raw (cond
-                  ((eq dt 'f32) (ceil-div n 1024))
-                  ((dcn-vec8-p dt cols) (ceil-div (fx* rows (fx/ cols 4)) 512))
-                  (t (ceil-div (fx/ (fx+ n 1) 2) 256))))
-           (gx
-             (cond
-               ((fx> raw 65535) 65535)
-               ((fx< raw 1) 1)
-               (t raw))))
-      (list gx 1 1)))
+    (let* ((_dt (assert-dt! "dcn-cross-fwd-grid" dt)))
+      (if (and (eq dt 'f32) (dcn-f32-2d-p cols))
+        (let* ((gx0 (ceil-div cols 128))
+               (gx (if (fx< gx0 1) 1 gx0))
+               (gy0 (dcn-bwd-splits rows cols))
+               (gy-rows (ceil-div rows 64))
+               (gy1 (if (fx> gy-rows gy0) gy-rows gy0))
+               (gy (cond ((fx> gy1 65535) 65535) ((fx< gy1 1) 1) (t gy1))))
+          (list gx gy 1))
+        (let* ((n (fx* rows cols))
+               (raw (cond
+                      ((eq dt 'f32) (ceil-div n 1024))
+                      ((dcn-vec8-p dt cols) (ceil-div (fx* rows (fx/ cols 4)) 512))
+                      (t (ceil-div (fx/ (fx+ n 1) 2) 256))))
+               (gx (cond ((fx> raw 65535) 65535) ((fx< raw 1) 1) (t raw))))
+          (list gx 1 1)))))
 
   ;; Returns the block dimensions (256 1 1) for dcn-cross-fwd-ast.
   (def dcn-cross-fwd-block () -> (list i64)
