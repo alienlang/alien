@@ -7,6 +7,7 @@
 (module dw.parquet_footer_fast
   (export
     dw-pq-open-footer-fast
+    dw-pq-fast-inflate-plain-page
     dw-pq-fast-decode-plain-chunk)
 
   (import result :as r)
@@ -630,9 +631,9 @@
       ((fixnump (i64-vec-ref v i)) (i64-all-fixnum-p v (fx+ i 1) n))
       (t nil)))
 
-  ;; Fast single-page V1 PLAIN non-null column chunk decoder (zero Thrift Map, zero page list, zero extra copy!).
-  ;; Returns nil if multi-page, dictionary, V2, CRC-checked, nullable with nulls, or non-PLAIN so caller falls back to full pqp/scan-chunk.
-  (def dw-pq-fast-decode-plain-chunk ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? c/DwColChunk)
+  ;; Inflate and validate a single-page V1 PLAIN non-null column chunk without copying into a typed vector.
+  ;; Returns (decompressed-bytes . value-start-offset) when exact length and NEON-C1 caps hold, else nil.
+  (def dw-pq-fast-inflate-plain-page ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? (pair str i64))
     (let* ((leaf (m/chunk-leaf ch))
            (pty (m/leaf-type leaf))
            (end (len raw-s))
@@ -669,11 +670,22 @@
                                         (fx+ d0 dl)
                                         -1)))
                                    (t -1))))
-                    (cond
-                      ((or (fx< vstart 0) (not (fx= (fx- stop vstart) data-sz)))
-                       nil)
-                      ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf vstart rows) nil))
-                      ((fx= pty 2)
-                       (let ((iv (bytes-to-i64-vec buf vstart rows)))
-                         (if (i64-all-fixnum-p iv 0 rows) (c/ChunkI64 iv nil) nil)))
-                      (t (c/ChunkF64 (bytes-to-f64-vec buf vstart rows) nil)))))))))))))
+                    (if (or (fx< vstart 0) (not (fx= (fx- stop vstart) data-sz)))
+                      nil
+                      (cons buf vstart)))))))))))
+
+  ;; Fast single-page V1 PLAIN non-null column chunk decoder (zero Thrift Map, zero page list, zero extra copy!).
+  ;; Returns nil if multi-page, dictionary, V2, CRC-checked, nullable with nulls, or non-PLAIN so caller falls back to full pqp/scan-chunk.
+  (def dw-pq-fast-decode-plain-chunk ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? c/DwColChunk)
+    (let ((ip (dw-pq-fast-inflate-plain-page ty raw-s ch rows)))
+      (if (null ip)
+        nil
+        (let ((pty (m/leaf-type (m/chunk-leaf ch)))
+              (buf (car ip))
+              (vstart (cdr ip)))
+          (cond
+            ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf vstart rows) nil))
+            ((fx= pty 2)
+             (let ((iv (bytes-to-i64-vec buf vstart rows)))
+               (if (i64-all-fixnum-p iv 0 rows) (c/ChunkI64 iv nil) nil)))
+            (t (c/ChunkF64 (bytes-to-f64-vec buf vstart rows) nil))))))))

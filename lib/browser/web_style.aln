@@ -12,7 +12,7 @@
           RuleBuckets make-rulebuckets empty-rulebuckets
           AUTO c-bg c-text c-link c-muted c-code c-bdr c-mark c-btn c-inp opaque
           imin imax clampi sg sp sp4 sflag slot-of line-h inherit root-style
-          ws? trim-l trim-r trim words-go word-end nbsp-fix class-list has-sub? len-px
+          ws? trim-l trim-r trim count-ws-toks words-go word-end nbsp-fix class-list has-sub? len-px
           skip-tag? known-tag? block-tag? inline-tag? ignored-tag? display-code default-display heading-level
           text-of-cap text-of text-len-cap join-css find-child isqrt cp-next
           utf8-len tabs-out sum-i take-i drop-i drop-s
@@ -165,29 +165,23 @@
   ;; Line height in px of a style (direct field load).
   (def line-h ((st Sty)) -> i64 (imax 1 (/ (* (sty-fs st) (sty-lh st)) 100)))
 
-  ;; True for HTML/CSS whitespace bytes collapsed in normal flow (single-compare reject for printable ASCII > 32).
-  (def ws? ((b i64)) -> bool (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12))))
-
-  ;; Index after leading whitespace from i (inlined byte check).
-  (def trim-l ((s str) (i i64) (n i64)) -> i64
+  ;; True for HTML/CSS whitespace bytes collapsed in normal flow (delegated to browser.css_parse).
+  (def ws? ((b i64)) -> bool (css/css-ws? b))
+  ;; Index after leading whitespace from i (delegated to browser.css_parse).
+  ;; Count whitespace-separated tokens in s[i, n) (used for strict CSS shorthand arity checks).
+  (def count-ws-toks ((s str) (i i64) (n i64) (in-tok bool) (acc i64)) -> i64
     (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (if (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)))
-          (trim-l s (fx+ i 1) n)
-          i))))
-  ;; Index before trailing whitespace down to lo (inlined byte check).
-  (def trim-r ((s str) (i i64) (lo i64)) -> i64
-    (if (fx<= i lo)
-      i
-      (let ((b (byte s (fx- i 1))))
-        (if (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)))
-          (trim-r s (fx- i 1) lo)
-          i))))
-  ;; s without leading and trailing whitespace (zero allocation when already trimmed).
-  (def trim ((s str)) -> str
-    (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n a)))
-      (if (and (fx= a 0) (fx= b n)) s (sub s a b))))
+      acc
+      (let ((w (ws? (byte s i))))
+        (if w
+          (count-ws-toks s (fx+ i 1) n nil acc)
+          (count-ws-toks s (fx+ i 1) n t (if in-tok acc (fx+ acc 1)))))))
+
+  (def trim-l ((s str) (i i64) (n i64)) -> i64 (css/css-trim-l s i n))
+  ;; Index before trailing whitespace down to lo (delegated to browser.css_parse).
+  (def trim-r ((s str) (i i64) (lo i64)) -> i64 (css/css-trim-r s i lo))
+  ;; s without leading and trailing whitespace (delegated to browser.css_parse).
+  (def trim ((s str)) -> str (css/css-trim s))
 
   ;; End of the non-whitespace run from i (inlined byte check; 85%+ printable bytes short-circuit in 1 compare).
   (def word-end ((s str) (i i64) (n i64)) -> i64
@@ -561,16 +555,11 @@
   (def len-px ((v str) (fs i64) (rel i64)) -> i64
     (let ((x (css/css-len-px v fs rel))) (if (= x (css/css-len-none)) -1 x)))
 
-  ;; Value in thousandths of a unitless CSS number (`1.5` -> 1500), or -1.
-  (def- milli ((v str)) -> i64
-    (let ((x (css/css-len-px (cat (trim v) "em") 1000 0))) (if (= x (css/css-len-none)) -1 x)))
+  ;; Value in thousandths of a unitless CSS number (`1.5` -> 1500), or -1 (shared with browser.css_parse).
+  (def- milli ((v str)) -> i64 (css/css-milli v))
 
-  ;; CSS opacity (number or percentage) scaled to 0..255 and clamped, or -1 when unparsable.
-  (def- opacity-q8 ((v0 str)) -> i64
-    (let* ((v (trim v0)) (n (len v)) (pct (and (> n 0) (= (byte v (- n 1)) 37))) (body (if pct (sub v 0 (- n 1)) v))
-           (neg (and (> (len body) 0) (= (byte body 0) 45)))
-           (m (milli (if neg (sub body 1 (len body)) body))))
-      (cond ((< m 0) -1) (neg 0) (t (clampi (/ (* m 255) (if pct 100000 1000)) 0 255)))))
+  ;; CSS opacity (number or percentage) scaled to 0..255 and clamped, or -1 (shared with browser.css_parse).
+  (def- opacity-q8 ((v0 str)) -> i64 (css/css-opacity-q8 v0))
 
   ;; Convert one box-side token for margin (k="m") or padding (k="p").
   (def- side-val ((k str) (tok str) (fs i64) (vw i64)) -> i64
@@ -581,14 +570,29 @@
             (t (clampi x 0 4000)))))
 
   ;; Apply a box shorthand (margin / padding) or one longhand side to the style (k "m" or "p").
+  ;; True when token `t0` parses as a valid margin (`auto` or length) or padding (non-negative length).
+  (def- side-tok-ok? ((k str) (t0 str) (fs i64) (vw i64)) -> bool
+    (let ((s (trim t0)))
+      (cond
+        ((and (equal k "m") (equal s "auto")) t)
+        (t (let ((x (css/css-len-px s fs vw)))
+             (and (not (= x (css/css-len-none))) (or (equal k "m") (>= x 0))))))))
+
   (def- apply-sides ((st Sty) (k str) (v str) (idx i64) (vw i64)) -> Sty
     (let ((fs (sty-fs st)))
-      (if (< idx 0)
-        (let ((sd (css/css-box-sides v)))
-          (sp4 st k (side-val k (at sd 0) fs vw) (side-val k (at sd 1) fs vw)
-               (side-val k (at sd 2) fs vw) (side-val k (at sd 3) fs vw)))
-        (sp st (cat k (cond ((= idx 0) "t") ((= idx 1) "r") ((= idx 2) "b") (t "l")))
-            (side-val k (trim v) fs vw)))))
+      (cond
+        ((< idx 0)
+         (let ((tc (count-ws-toks v 0 (len v) nil 0)))
+           (if (or (fx< tc 1) (fx> tc 4))
+             st
+             (let ((sd (css/css-box-sides v)))
+               (if (and (side-tok-ok? k (at sd 0) fs vw) (side-tok-ok? k (at sd 1) fs vw)
+                        (side-tok-ok? k (at sd 2) fs vw) (side-tok-ok? k (at sd 3) fs vw))
+                 (sp4 st k (side-val k (at sd 0) fs vw) (side-val k (at sd 1) fs vw)
+                      (side-val k (at sd 2) fs vw) (side-val k (at sd 3) fs vw))
+                 st)))))
+        ((not (side-tok-ok? k v fs vw)) st)
+        (t (sp st (cat k (cond ((= idx 0) "t") ((= idx 1) "r") ((= idx 2) "b") (t "l"))) (side-val k v fs vw))))))
 
   ;; Apply logical inline/block box shorthand (`margin-inline`, `margin-block`, `padding-inline`, `padding-block`).
   (def- apply-logical-sides ((st Sty) (k str) (inline? bool) (v str) (vw i64)) -> Sty
@@ -598,13 +602,8 @@
         (sp (sp st (cat k "l") v0) (cat k "r") v1)
         (sp (sp st (cat k "t") v0) (cat k "b") v1))))
 
-  ;; Side index of a `-top/-right/-bottom/-left` property suffix after prefix pre, or -1.
-  (def- side-of ((p str) (pre str)) -> i64
-    (let ((k (len pre)))
-      (if (or (<= (len p) k) (not (equal (sub p 0 k) pre)))
-        -1
-        (let ((sfx (sub p k (len p))))
-          (cond ((equal sfx "top") 0) ((equal sfx "right") 1) ((equal sfx "bottom") 2) ((equal sfx "left") 3) (t -1))))))
+  ;; Side index of a `-top/-right/-bottom/-left` property suffix after prefix pre, or -1 (shared with browser.css_parse).
+  (def- side-of ((p str) (pre str)) -> i64 (css/css-side-idx p pre))
 
   ;; Border shorthand tokens: (width . color) with width 0 for none/hidden and color -1 when absent (single token pass).
   (def- border-parts ((v str) (fs i64)) -> (pair i64 i64)
@@ -675,14 +674,29 @@
          (let* ((k (cond ((equal p "width") "w") ((equal p "max-width") "maxw") ((equal p "height") "h") (t "minh")))
                 (pct (and (> (len v) 1) (= (byte v (- (len v) 1)) 37))))
            (cond
-             ((and pct (or (equal k "w") (equal k "maxw"))) (sp (sp st (cat k "p") (clampi (len-px v 100 100) 0 100)) k -1))
+                          ((and pct (or (equal k "w") (equal k "maxw")))
+              (let ((rp (len-px v 100 100)))
+                (if (fx< rp 0)
+                  st
+                  (let ((pv (clampi rp 0 100)))
+                    (if (= pv 0) (sp (sp st (cat k "p") 0) k 0) (sp (sp st (cat k "p") pv) k -1))))))
              (pct st)
-             (t (sp (sp st (cat k "p") 0) k (len-px v fs vw))))))
+             (t (let ((px (len-px v fs vw)))
+                  (cond ((or (equal v "auto") (equal v "none")) (sp (sp st (cat k "p") 0) k -1))
+                        ((fx< px 0) st)
+                        (t (sp (sp st (cat k "p") 0) k px))))))))
         ((or (equal p "gap") (equal p "grid-gap") (equal p "column-gap") (equal p "row-gap"))
-         (let* ((sd (css/css-box-sides v)) (g0 (imax 0 (len-px (at sd 0) fs vw))) (g1 (imax 0 (len-px (at sd 1) fs vw))))
-           (cond ((equal p "row-gap") (sp st "rgap" g0))
-                 ((equal p "column-gap") (sp st "gap" g0))
-                 (t (sp (sp st "rgap" g0) "gap" g1)))))
+         (let* ((tc (count-ws-toks v 0 (len v) nil 0))
+                (max-tc (if (or (equal p "gap") (equal p "grid-gap")) 2 1)))
+           (if (or (fx< tc 1) (fx> tc max-tc))
+             st
+             (let* ((sd (css/css-box-sides v)) (r0 (len-px (at sd 0) fs vw)) (r1 (len-px (at sd 1) fs vw)))
+               (if (or (fx< r0 0) (and (fx= tc 2) (fx< r1 0)))
+                 st
+                 (let ((g0 (imax 0 r0)) (g1 (imax 0 r1)))
+                   (cond ((equal p "row-gap") (sp st "rgap" g0))
+                         ((equal p "column-gap") (sp st "gap" g0))
+                         (t (sp (sp st "rgap" g0) "gap" g1)))))))))
         ((equal p "grid-template-columns")
          (let ((gt (css/css-grid-template v))) (sp (sp st "cols" (car gt)) "cmin" (cdr gt))))
         ((or (equal p "grid-column") (equal p "grid-column-end"))
@@ -741,6 +755,8 @@
              ((equal p "margin-inline") (apply-logical-sides st "m" t v vw))
              ((equal p "margin-block") (apply-logical-sides st "m" nil v vw))
              (t (apply-layout st p v vw))))
+          ((and (= b0 114) (equal p "right"))
+           (if (equal v "auto") st (sp st "right" (clampi (len-px v fs vw) -2048 4096))))
           ((= b0 112)
            (cond
              ((equal p "padding") (apply-sides st "p" v -1 vw))
@@ -769,6 +785,7 @@
           ((= b0 108)
            (cond
              ((equal p "line-height") (apply-font st p v))
+             ((equal p "left") (if (equal v "auto") st (sp st "left" (clampi (len-px v fs vw) -2048 4096))))
              ((or (equal p "list-style") (equal p "list-style-type")) (if (has-sub? v "none") (sp st "list" 0) st))
              (t st)))
           ((= b0 111) (if (equal p "opacity") (let ((q (opacity-q8 v))) (if (< q 0) st (sp st "op" q))) st))
@@ -779,10 +796,34 @@
 
   ;; Apply a cascade-ordered declaration list: custom properties extend the inherited var map first-come, values
   ;; are var()-resolved against it (skipped when no '(' appears), and unknown properties are ignored.
+  ;; Record `!important` lock flag on dimension properties so post-cascade inline `calc()` never overrides `!important`.
+  (def- mark-imp-dim ((st Sty) (p str) (imp bool)) -> Sty
+    (cond
+      ((not imp) st)
+      ((equal p "width") (sp st "imp:w" 1))
+      ((equal p "max-width") (sp st "imp:maxw" 1))
+      ((equal p "height") (sp st "imp:h" 1))
+      ((equal p "min-height") (sp st "imp:minh" 1))
+      ((equal p "top") (sp st "imp:top" 1))
+      ((or (equal p "gap") (equal p "grid-gap")) (sp (sp st "imp:cgap" 1) "imp:rgap" 1))
+      ((equal p "column-gap") (sp st "imp:cgap" 1))
+      ((equal p "row-gap") (sp st "imp:rgap" 1))
+      ((equal p "padding") (sp (sp (sp (sp (sp st "imp:p" 1) "imp:pt" 1) "imp:pr" 1) "imp:pb" 1) "imp:pl" 1))
+      ((equal p "padding-top") (sp st "imp:pt" 1))
+      ((equal p "padding-right") (sp st "imp:pr" 1))
+      ((equal p "padding-bottom") (sp st "imp:pb" 1))
+      ((equal p "padding-left") (sp st "imp:pl" 1))
+      ((equal p "color") (sp st "imp:fg" 1))
+      ((or (equal p "background") (equal p "background-color")) (sp st "imp:bg" 1))
+      ((equal p "border-color") (sp st "imp:bc" 1))
+      (t st)))
+
   (def apply-decls ((st Sty) (ds (list css/CssDecl)) (vw i64)) -> Sty
     (if (null ds)
       st
-      (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
+      (let* ((d (car ds))
+             (p (css/cssdecl-prop d))
+             (dv (css/cssdecl-val d)))
         (if (and (>= (len p) 2) (= (byte p 0) 45) (= (byte p 1) 45))
           (apply-decls (make-sty (sty-s st) (sty-has-box st) (put (sty-vars st) p dv)
                                  (sty-href st) (sty-click st) (sty-anc st)
@@ -790,8 +831,10 @@
                                  (sty-fg st) (sty-fs st) (sty-lh st)
                                  (sty-disp st) (sty-align st) (sty-flags st) (sty-list-ty st) (sty-op st))
                        (cdr ds) vw)
-          (let ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var dv (sty-vars st)))))
-            (apply-decls (apply-decl st p rv vw) (cdr ds) vw))))))
+          (let* ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var dv (sty-vars st))))
+                 (st1 (apply-decl st p rv vw))
+                 (st2 (if (and (css/cssdecl-important d) (not (eq st1 st))) (mark-imp-dim st1 p t) st1)))
+            (apply-decls st2 (cdr ds) vw))))))
 
   ;; camelCase -> kebab-case loop.
   (def- kebab-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -1053,30 +1096,6 @@
   (def bucketize-rules ((crs (list css/CompiledRule))) -> RuleBuckets
     (bucketize-go crs nil (map) (map) (map)))
 
-  ;; True when rule a precedes rule b in cascade order (specificity, then source order).
-  (def- rule-before? ((a css/CssRule) (b css/CssRule)) -> bool
-    (let ((sa (css/cssrule-specificity a)) (sb (css/cssrule-specificity b)))
-      (if (= sa sb) (< (css/cssrule-order a) (css/cssrule-order b)) (< sa sb))))
-
-  ;; Merge two sorted CssRule lists.
-  (def- merge-rules ((a (list css/CssRule)) (b (list css/CssRule)) (acc (list css/CssRule))) -> (list css/CssRule)
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((rule-before? (car b) (car a)) (merge-rules a (cdr b) (cons (car b) acc)))
-      (t (merge-rules (cdr a) b (cons (car a) acc)))))
-
-  ;; Split xs into first k and rest.
-  (def- take-rules ((xs (list css/CssRule)) (k i64) (acc (list css/CssRule))) -> (pair (list css/CssRule) (list css/CssRule))
-    (if (or (<= k 0) (null xs)) (cons (reverse acc) xs) (take-rules (cdr xs) (- k 1) (cons (car xs) acc))))
-
-  ;; Merge sort matched rules by (specificity, order).
-  (def- sort-rules ((xs (list css/CssRule)) (n i64)) -> (list css/CssRule)
-    (if (<= n 1)
-      xs
-      (let* ((h (/ n 2)) (pr (take-rules xs h nil)))
-        (merge-rules (sort-rules (car pr) h) (sort-rules (cdr pr) (- n h)) nil))))
-
   ;; Match a bucket's RuleEntry list against (tg, anc, anc-cls, anc-tag, hdoc, nid, quirks), respecting max-work.
   (def- match-bucket ((xs (list RuleEntry)) (tg str) (anc i64) (acls (map str i64)) (atag (map str i64))
                       (hdoc h5/HtmlDoc) (nid i64) (quirks bool) (work i64) (max-work i64) (acc (list css/CssRule)))
@@ -1144,10 +1163,6 @@
                   (match-bucket (cdr xs) tg anc acls atag hdoc nid quirks (fx+ work 1) max-work
                                 (if hit (cons (css/compiledrule-rule cr) acc) acc)))))))))))
 
-  ;; True when str x is already in xs.
-  (def- str-in? ((x str) (xs (list str))) -> bool
-    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in? x (cdr xs)))))
-
   ;; Match class buckets for each distinct class in cls (in quirks mode, matches both lowercase and \x00-mixed-case buckets).
   (def- match-cls-buckets ((bcls (map str (list RuleEntry))) (cls (list str)) (seen (list str))
                            (tg str) (anc i64) (acls (map str i64)) (atag (map str i64))
@@ -1156,7 +1171,7 @@
     (if (or (null cls) (fx>= work max-work))
       (cons acc work)
       (let ((c (if quirks (fast-lo (car cls)) (car cls))))
-        (if (and (not (null seen)) (str-in? c seen))
+        (if (and (not (null seen)) (css/css-str-in-list? c seen))
           (match-cls-buckets bcls (cdr cls) seen tg anc acls atag hdoc nid quirks work max-work acc)
           (let* ((bkt (get-or bcls c nil))
                  (r1 (if (null bkt) (cons acc work)
@@ -1167,22 +1182,6 @@
                          (if (null qb) r1
                            (match-bucket qb tg anc acls atag hdoc nid quirks (cdr r1) max-work (car r1)))))))
             (match-cls-buckets bcls (cdr cls) (cons c seen) tg anc acls atag hdoc nid quirks (cdr r2) max-work (car r2)))))))
-
-  ;; Split declarations into reversed normal and !important lists.
-  (def- split-imp-rev ((ds (list css/CssDecl)) (nrev (list css/CssDecl)) (irev (list css/CssDecl)))
-      -> (pair (list css/CssDecl) (list css/CssDecl))
-    (cond
-      ((null ds) (cons nrev irev))
-      ((css/cssdecl-important (car ds)) (split-imp-rev (cdr ds) nrev (cons (car ds) irev)))
-      (t (split-imp-rev (cdr ds) (cons (car ds) nrev) irev))))
-
-  ;; Flatten sorted matched rules into (normal-decls . important-decls).
-  (def- flatten-rules ((rs (list css/CssRule)) (nrev (list css/CssDecl)) (irev (list css/CssDecl)))
-      -> (pair (list css/CssDecl) (list css/CssDecl))
-    (if (null rs)
-      (cons (reverse nrev) (reverse irev))
-      (let ((sp0 (split-imp-rev (css/cssrule-decls (car rs)) nrev irev)))
-        (flatten-rules (cdr rs) (car sp0) (cdr sp0)))))
 
   ;; Cascade declarations for an html5 element using split buckets + fast-path matching + bloom filter.
   (def- cascade-html-fast ((bk RuleBuckets) (tg str) (idv str) (cls (list str)) (anc i64)
@@ -1210,13 +1209,13 @@
       (if (null ms)
         (if (null idecls)
           nil
-          (let ((isp (split-imp-rev idecls nil nil)))
+          (let ((isp (css/css-split-imp-rev idecls nil nil)))
             (if (null (cdr isp)) (reverse (car isp)) (append (reverse (car isp)) (reverse (cdr isp))))))
-        (let* ((sorted (if (null (cdr ms)) ms (sort-rules (reverse ms) (len ms))))
-               (pr (flatten-rules sorted nil nil)))
+        (let* ((sorted (if (null (cdr ms)) ms (css/css-sort-rules (reverse ms) (len ms))))
+               (pr (css/css-flatten-rule-decls sorted nil nil)))
           (if (null idecls)
             (if (null (cdr pr)) (car pr) (append (car pr) (cdr pr)))
-            (let ((isp (split-imp-rev idecls nil nil)))
+            (let ((isp (css/css-split-imp-rev idecls nil nil)))
               (append (car pr) (append (reverse (car isp)) (append (cdr pr) (reverse (cdr isp)))))))))))
 
   ;; Add element classes to ancestor class depth map at depth d.
@@ -1254,7 +1253,11 @@
            (acls (sty-anc-cls parent))
            (atag (sty-anc-tag parent))
            (decls (cond
-                    ((not has-rules) idecls)
+                    ((not has-rules)
+                     (if (null idecls)
+                       nil
+                       (let ((isp (css/css-split-imp-rev idecls nil nil)))
+                         (if (null (cdr isp)) (reverse (car isp)) (append (reverse (car isp)) (reverse (cdr isp)))))))
                     (cls-ov? (css/css-cascade-decls-for-elem sheet tg idv cls idecls lims))
                     ((and (not (null hdoc)) (>= nid 0))
                      (cascade-html-fast buckets tg idv cls anc acls atag hdoc nid idecls lims))

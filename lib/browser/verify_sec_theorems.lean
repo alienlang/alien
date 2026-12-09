@@ -5263,4 +5263,192 @@ theorem storage_origin_composes_with_tab_slot (sameOrigin curKeys curBytes addBy
   have h2 := tab_slot_implies_in_bounds tabCount slot ht
   omega
 
+/-- ADML v1 WAL hard budget predicate matching `sec-wal-budget-ok`. -/
+def walBudgetOk (walBytes frameCnt maxWal maxFrames : Int) : Bool :=
+  decide (0 ≤ maxWal ∧ maxWal ≤ 2097152 ∧ 0 ≤ walBytes ∧ walBytes ≤ maxWal ∧
+          0 ≤ maxFrames ∧ maxFrames ≤ 4096 ∧ 0 ≤ frameCnt ∧ frameCnt ≤ maxFrames)
+
+/-- Theorem 347 (ADML WAL Oversize Denial): any WAL byte count above `maxWal`, `maxWal > 2 MiB`,
+    or negative byte limit fails closed. -/
+theorem wal_budget_oversize_denied (walBytes frameCnt maxWal maxFrames : Int)
+    (hbad : walBytes < 0 ∨ walBytes > maxWal ∨ maxWal < 0 ∨ maxWal > 2097152) :
+    walBudgetOk walBytes frameCnt maxWal maxFrames = false := by
+  unfold walBudgetOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 348 (ADML WAL Frame-Flood Denial): any frame count above `maxFrames`,
+    `maxFrames > 4096`, or negative frame limit fails closed. -/
+theorem wal_budget_frame_flood_denied (walBytes frameCnt maxWal maxFrames : Int)
+    (hbad : frameCnt < 0 ∨ frameCnt > maxFrames ∨ maxFrames < 0 ∨ maxFrames > 4096) :
+    walBudgetOk walBytes frameCnt maxWal maxFrames = false := by
+  unfold walBudgetOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 349 (ADML WAL Monotonic Crash-Truncation Safety): shrinking WAL bytes and frame count
+    (such as truncating a torn tail on crash recovery) preserves WAL budget admission. -/
+theorem wal_budget_monotone_shrink (w1 w2 f1 f2 maxWal maxFrames : Int)
+    (hw0 : 0 ≤ w1) (hwle : w1 ≤ w2)
+    (hf0 : 0 ≤ f1) (hfle : f1 ≤ f2)
+    (hok : walBudgetOk w2 f2 maxWal maxFrames = true) :
+    walBudgetOk w1 f1 maxWal maxFrames = true := by
+  unfold walBudgetOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 350 (ADML WAL Zero-Frame Empty Validity): an empty WAL (`0` bytes, `0` frames) is
+    always admitted under any valid non-negative ceiling within `(2 MiB, 4096)`. -/
+theorem wal_budget_zero_frame_empty_valid (maxWal maxFrames : Int)
+    (hw0 : 0 ≤ maxWal) (hwcap : maxWal ≤ 2097152)
+    (hf0 : 0 ≤ maxFrames) (hfcap : maxFrames ≤ 4096) :
+    walBudgetOk 0 0 maxWal maxFrames = true := by
+  unfold walBudgetOk
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Theorem 351 (ADML WAL Exact Boundary Admission & +1 Rejection): the exact hard ceiling
+    `(2097152, 4096)` is admitted, while exceeding either bytes or frames by 1 fails closed. -/
+theorem wal_budget_exact_boundary_admitted :
+    walBudgetOk 2097152 4096 2097152 4096 = true ∧
+    walBudgetOk 2097153 4096 2097152 4096 = false ∧
+    walBudgetOk 2097152 4097 2097152 4096 = false := by
+  unfold walBudgetOk
+  decide
+
+/-- CSS `var()` cycle and recursion depth predicate matching `sec-css-var-depth-ok`. -/
+def cssVarDepthOk (depth maxDepth visitedHit : Int) : Bool :=
+  decide (visitedHit = 0 ∧ 0 ≤ maxDepth ∧ maxDepth ≤ 16 ∧ 0 ≤ depth ∧ depth ≤ maxDepth)
+
+/-- Theorem 352 (CSS `var()` Self-Cycle Denial): a self-referencing variable (`visitedHit = 1`)
+    is unconditionally rejected at every recursion depth. -/
+theorem css_var_self_cycle_denied (depth maxDepth : Int) :
+    cssVarDepthOk depth maxDepth 1 = false := by
+  unfold cssVarDepthOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 353 (CSS `var()` Mutual-Cycle Denial): any non-zero `visitedHit` (including mutual
+    `--a -> --b -> --a` cycles) fails closed regardless of remaining depth budget. -/
+theorem css_var_mutual_cycle_denied (depth maxDepth visitedHit : Int)
+    (hcyc : visitedHit ≠ 0) :
+    cssVarDepthOk depth maxDepth visitedHit = false := by
+  unfold cssVarDepthOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 354 (CSS `var()` Depth Overflow Denial): recursion depth above `16`, above `maxDepth`,
+    negative depth, or `maxDepth > 16` fails closed. -/
+theorem css_var_depth_overflow_denied (depth maxDepth visitedHit : Int)
+    (hbad : depth < 0 ∨ depth > 16 ∨ depth > maxDepth ∨ maxDepth < 0 ∨ maxDepth > 16) :
+    cssVarDepthOk depth maxDepth visitedHit = false := by
+  unfold cssVarDepthOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 355 (CSS `var()` Strict Termination Measure): every admitted recursive `var()` step
+    at `depth + 1` strictly decreases the non-negative remaining budget `maxDepth - depth <= 16`. -/
+theorem css_var_depth_termination_measure (depth maxDepth : Int)
+    (hok : cssVarDepthOk (depth + 1) maxDepth 0 = true) :
+    0 ≤ maxDepth - (depth + 1) ∧ maxDepth - (depth + 1) < maxDepth - depth ∧ maxDepth ≤ 16 := by
+  unfold cssVarDepthOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 356 (CSS `var()` Monotonic Depth Limit): raising `maxDepth` within `16` or lowering
+    non-negative `depth` preserves `cssVarDepthOk` admission. -/
+theorem css_var_depth_monotone_limit (d1 d2 m1 m2 visitedHit : Int)
+    (hd0 : 0 ≤ d1) (hdle : d1 ≤ d2) (hmle : m1 ≤ m2) (hmcap : m2 ≤ 16)
+    (hok : cssVarDepthOk d2 m1 visitedHit = true) :
+    cssVarDepthOk d1 m2 visitedHit = true := by
+  unfold cssVarDepthOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Bounded JS `setTimeout` timer queue predicate matching `sec-timer-queue-ok`. -/
+def timerQueueOk (pending maxPending delayMs fuelLeft : Int) : Bool :=
+  decide (1 ≤ maxPending ∧ maxPending ≤ 32 ∧ 0 ≤ pending ∧ pending < maxPending ∧
+          0 ≤ delayMs ∧ delayMs ≤ 60000 ∧ 0 < fuelLeft)
+
+/-- Theorem 357 (Timer Queue Full at 32 Denial): a queue with `pending >= 32`,
+    `pending >= maxPending`, or `maxPending > 32` fails closed. -/
+theorem timer_queue_full_at_32_denied (pending maxPending delayMs fuelLeft : Int)
+    (hfull : pending < 0 ∨ pending ≥ 32 ∨ pending ≥ maxPending ∨ maxPending > 32) :
+    timerQueueOk pending maxPending delayMs fuelLeft = false := by
+  unfold timerQueueOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 358 (Timer Queue Zero-Fuel Denial): when JS execution fuel is exhausted
+    (`fuelLeft <= 0`), scheduling any timer fails closed. -/
+theorem timer_queue_zero_fuel_denied (pending maxPending delayMs fuelLeft : Int)
+    (hfuel : fuelLeft ≤ 0) :
+    timerQueueOk pending maxPending delayMs fuelLeft = false := by
+  unfold timerQueueOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 359 (Timer Queue Negative or Excess Delay Denial): delays below `0 ms` or above
+    `60,000 ms` fail closed. -/
+theorem timer_queue_bad_delay_denied (pending maxPending delayMs fuelLeft : Int)
+    (hdelay : delayMs < 0 ∨ delayMs > 60000) :
+    timerQueueOk pending maxPending delayMs fuelLeft = false := by
+  unfold timerQueueOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 360 (Timer Queue Bounded Total Work): every admitted timer enqueue preserves
+    `pending + 1 <= 32`, positive fuel, and bounded aggregate delay `(pending + 1) * 60000 <= 1920000`. -/
+theorem timer_queue_bounded_total_work (pending maxPending delayMs fuelLeft : Int)
+    (hok : timerQueueOk pending maxPending delayMs fuelLeft = true) :
+    pending + 1 ≤ 32 ∧ 0 ≤ delayMs ∧ delayMs ≤ 60000 ∧
+    1 ≤ fuelLeft ∧ (pending + 1) * 60000 ≤ 1920000 := by
+  unfold timerQueueOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Read-only sandboxed `fetch()` confinement predicate matching `sec-fetch-cap-ok`. -/
+def fetchCapOk (scheme zone methodIsGet corsOk : Int) : Bool :=
+  decide (scheme = 1 ∧ zone = 1 ∧ methodIsGet = 1 ∧ corsOk = 1)
+
+/-- Theorem 361 (Sandboxed `fetch()` Non-HTTPS Scheme Denial): HTTP (`2`), AML (`3`), data (`4`),
+    `file:`, `javascript:`, or unknown (`0`) schemes fail closed. -/
+theorem fetch_cap_non_https_scheme_denied (scheme zone methodIsGet corsOk : Int)
+    (hscheme : scheme ≠ 1) :
+    fetchCapOk scheme zone methodIsGet corsOk = false := by
+  unfold fetchCapOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 362 (Sandboxed `fetch()` Non-Public / SSRF / Metadata Zone Denial): any non-public
+    IP zone (`zone != 1`, including loopback, LAN, and cloud metadata) fails closed. -/
+theorem fetch_cap_non_public_zone_denied (scheme zone methodIsGet corsOk : Int)
+    (hzone : zone ≠ 1) :
+    fetchCapOk scheme zone methodIsGet corsOk = false := by
+  unfold fetchCapOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 363 (Sandboxed `fetch()` Non-GET Method Denial): POST, PUT, DELETE, PATCH, or any
+    non-GET request (`methodIsGet != 1`) fails closed. -/
+theorem fetch_cap_non_get_method_denied (scheme zone methodIsGet corsOk : Int)
+    (hmethod : methodIsGet ≠ 1) :
+    fetchCapOk scheme zone methodIsGet corsOk = false := by
+  unfold fetchCapOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 364 (Sandboxed `fetch()` CORS Fail-Closed & Exact Soundness): denied CORS (`corsOk != 1`)
+    fails closed, and admission holds iff HTTPS + public IP + GET + CORS all hold simultaneously. -/
+theorem fetch_cap_cors_denied_fail_closed (scheme zone methodIsGet corsOk : Int) :
+    (corsOk ≠ 1 → fetchCapOk scheme zone methodIsGet corsOk = false) ∧
+    (fetchCapOk scheme zone methodIsGet corsOk = true ↔
+      scheme = 1 ∧ zone = 1 ∧ methodIsGet = 1 ∧ corsOk = 1) := by
+  unfold fetchCapOk
+  constructor
+  · intro hcors
+    simp only [decide_eq_false_iff_not]
+    omega
+  · simp only [decide_eq_true_eq]
+
 end AlienBrowserSec

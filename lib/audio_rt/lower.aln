@@ -1,10 +1,10 @@
 ;;; audio_rt.lower -- DSP graph lowering to validated ADSP IR Programs (docs/ALIEN-AUDIO-DSP-DESIGN.md
 ;;; sections 4.1, 5.3, 5.4, and 9). Pure.
-;;; Validates the input audio_rt.graph Graph, schedules nodes in topological order, allocates per-node state,
-;;; delay-line, parameter, bank, and constant-table regions, lowers all nine Wave 1 core nodes (using `fma`
-;;; in the fused profile and `f32x4` SIMD lane packing for multi-of-4 SVF banks), wires frame steps and
-;;; outputs, builds the template layout, and runs full `audio_rt.sched` validation (layout, bounds, structure,
-;;; recurrence guards, work ceiling, and bank stability) before returning `Ok Program`.
+;;; Validates the input audio_rt.graph Graph, schedules nodes in topological order, reuses
+;;; `audio_rt.graph/graph-output-latency`, allocates per-node state, delay-line, parameter, bank, reset, and
+;;; all Wave 1 core and Wave 2 synthesis/dynamics nodes (using `fma` in the fused profile and `f32x4` SIMD lane
+;;; packing for SVF banks and polyphonic voice banks), wires frame steps and outputs, builds the template
+;;; layout, and runs full `audio_rt.sched` validation before returning `Ok Program`.
 (module audio_rt.lower
   (export lower-graph)
 
@@ -14,6 +14,8 @@
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.graph :as gr)
+  (import audio_rt.nodes_synth :as ns)
+  (import audio_rt.nodes_dyn :as nd)
 
   ;; Exact f32 constant expression from an f64 literal.
   (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
@@ -306,9 +308,9 @@
                          (cons (ir/make-region rn (ir/EF32) cap 16 (ir/KState) nm) rs)
                          (cons (sc/make-delayspec rn nm) ds)))))
 
-  ;; Accumulated lowered artifacts across nodes.
+  ;; Accumulated lowered artifacts across nodes (including resets and constants).
   (struct LAcc (regs (list ir/Region)) (steps (list ir/Step)) (wires (list (list sc/Wire)))
-    (delays (list sc/DelaySpec)) (consts (list sc/ConstInit)))
+    (delays (list sc/DelaySpec)) (resets (list sc/ResetInit)) (consts (list sc/ConstInit)))
 
   ;; Map graph node id -> lowered step index from topological order `order`.
   (def- build-id-map ((order (list i64)) (si i64) (m (map i64 i64))) -> (map i64 i64)
@@ -324,6 +326,14 @@
   (def- ports-to-wires ((id-map (map i64 i64)) (ps (list gr/GPort)) (acc (list sc/Wire))) -> (list sc/Wire)
     (if (null ps) (reverse acc) (ports-to-wires id-map (cdr ps) (cons (port-to-wire id-map (car ps)) acc))))
 
+  ;; Extract delay region names from a list of `DelaySpec`.
+  (def- delay-names ((ds (list sc/DelaySpec)) (acc (list str))) -> (list str)
+    (if (null ds) (reverse acc) (delay-names (cdr ds) (cons (sc/delayspec-region (car ds)) acc))))
+
+  ;; Pad a list of `ev/Val` with `k` zero `EF32` values.
+  (def- pad-f32-zeros ((k i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx<= k 0) acc (pad-f32-zeros (fx- k 1) (cons (ev/VF 0.0) acc))))
+
   ;; Lower one node `nd` onto `acc`.
   (def- lower-one-node ((fused bool) (id-map (map i64 i64)) (nd gr/GNode) (acc LAcc)) -> LAcc
     (let* ((nm (gr/gnode-name nd))
@@ -332,45 +342,91 @@
            (ct-nm (cat "ct_" nm "_sc"))
            (ins (gr/node-kind-ins nk))
            (outs (gr/node-kind-outs nk))
-           (ws (ports-to-wires id-map (gr/gnode-inputs nd) nil)))
+           (ws (ports-to-wires id-map (gr/gnode-inputs nd) nil))
+           (rs (lacc-regs acc)) (ss (lacc-steps acc)) (wrs (lacc-wires acc))
+           (dls (lacc-delays acc)) (rsts (lacc-resets acc)) (cts (lacc-consts acc)))
       (match nk
         ((gr/NGain c pid)
-         (make-lacc (lacc-regs acc) (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-gain c pid))))
-                    (append (lacc-wires acc) (list ws)) (lacc-delays acc) (lacc-consts acc)))
+         (make-lacc rs (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-gain c pid))))
+                    (append wrs (list ws)) dls rsts cts))
         ((gr/NMix nb c)
-         (make-lacc (lacc-regs acc) (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-mix nb c))))
-                    (append (lacc-wires acc) (list ws)) (lacc-delays acc) (lacc-consts acc)))
+         (make-lacc rs (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-mix nb c))))
+                    (append wrs (list ws)) dls rsts cts))
         ((gr/NPan pid)
-         (make-lacc (lacc-regs acc) (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-pan pid))))
-                    (append (lacc-wires acc) (list ws)) (lacc-delays acc) (lacc-consts acc)))
+         (make-lacc rs (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-pan pid))))
+                    (append wrs (list ws)) dls rsts cts))
         ((gr/NDcBlock c pid)
-         (make-lacc (append (lacc-regs acc) (list (ir/make-region st-nm (ir/EF32) (fx* 2 c) 16 (ir/KState) nm)))
-                    (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-dcblock fused st-nm c pid))))
-                    (append (lacc-wires acc) (list ws)) (lacc-delays acc) (lacc-consts acc)))
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EF32) (fx* 2 c) 16 (ir/KState) nm)))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-dcblock fused st-nm c pid))))
+                    (append wrs (list ws)) dls rsts cts))
         ((gr/NSmooth pid co)
-         (make-lacc (append (lacc-regs acc) (list (ir/make-region st-nm (ir/EF32) 1 16 (ir/KState) nm)))
-                    (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-smooth fused st-nm pid co))))
-                    (append (lacc-wires acc) (list ws)) (lacc-delays acc) (lacc-consts acc)))
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EF32) 1 16 (ir/KState) nm)))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-smooth fused st-nm pid co))))
+                    (append wrs (list ws)) dls rsts cts))
         ((gr/NBiquad c secs bid)
-         (make-lacc (append (lacc-regs acc) (list (ir/make-region st-nm (ir/EF32) (fx* (fx* 2 c) secs) 16 (ir/KState) nm)))
-                    (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-biquad fused st-nm (cat "bk_" (str bid) "_act") c secs))))
-                    (append (lacc-wires acc) (list ws)) (lacc-delays acc) (lacc-consts acc)))
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EF32) (fx* (fx* 2 c) secs) 16 (ir/KState) nm)))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-biquad fused st-nm (cat "bk_" (str bid) "_act") c secs))))
+                    (append wrs (list ws)) dls rsts cts))
         ((gr/NSvf nf gp kp mode scs)
-         (make-lacc (append (lacc-regs acc) (list (ir/make-region st-nm (ir/EF32) (fx* 2 nf) 16 (ir/KState) nm)
-                                                  (ir/make-region ct-nm (ir/EF32) nf 16 (ir/KConst) "")))
-                    (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-svf fused st-nm ct-nm nf gp kp mode))))
-                    (append (lacc-wires acc) (list ws)) (lacc-delays acc)
-                    (append (lacc-consts acc) (list (sc/make-constinit ct-nm (f32-vals scs nil))))))
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EF32) (fx* 2 nf) 16 (ir/KState) nm)
+                                     (ir/make-region ct-nm (ir/EF32) nf 16 (ir/KConst) "")))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-svf fused st-nm ct-nm nf gp kp mode))))
+                    (append wrs (list ws)) dls rsts (append cts (list (sc/make-constinit ct-nm (f32-vals scs nil))))))
         ((gr/NDelayInt c cap dp fp)
          (let ((dr (make-delay-regs nm 0 c cap nil nil)))
-           (make-lacc (append (lacc-regs acc) (car dr))
-                      (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-delay-int fused nm c dp fp))))
-                      (append (lacc-wires acc) (list ws)) (append (lacc-delays acc) (cdr dr)) (lacc-consts acc))))
+           (make-lacc (append rs (car dr))
+                      (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-delay-int fused nm c dp fp))))
+                      (append wrs (list ws)) (append dls (cdr dr)) rsts cts)))
         ((gr/NDelayFrac c cap dp fp)
          (let ((dr (make-delay-regs nm 0 c cap nil nil)))
-           (make-lacc (append (lacc-regs acc) (car dr))
-                      (append (lacc-steps acc) (list (ir/make-step nm (ir/SKFrame) ins outs (lower-delay-frac fused nm c cap dp fp))))
-                      (append (lacc-wires acc) (list ws)) (append (lacc-delays acc) (cdr dr)) (lacc-consts acc)))))))
+           (make-lacc (append rs (car dr))
+                      (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (lower-delay-frac fused nm c cap dp fp))))
+                      (append wrs (list ws)) (append dls (cdr dr)) rsts cts)))
+        ((gr/NPolyBlep w dp)
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EF32) 1 16 (ir/KState) nm)))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-polyblep fused st-nm w dp))))
+                    (append wrs (list ws)) dls rsts cts))
+        ((gr/NPolySine dp)
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EF32) 1 16 (ir/KState) nm)))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-polysine fused st-nm dp))))
+                    (append wrs (list ws)) dls rsts cts))
+        ((gr/NXorshift sd)
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EI32) 1 16 (ir/KState) nm)))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-xorshift st-nm sd))))
+                    (append wrs (list ws)) dls
+                    (append rsts (list (sc/make-resetinit st-nm (list (ev/VI (ev/wrap32 sd)))))) cts))
+        ((gr/NAdsr gp ap dp sp rp)
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EF32) 2 16 (ir/KState) nm)))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-adsr st-nm gp ap dp sp rp))))
+                    (append wrs (list ws)) dls rsts cts))
+        ((gr/NWaveshaper c dp md)
+         (make-lacc rs (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-waveshaper fused c dp md))))
+                    (append wrs (list ws)) dls rsts cts))
+        ((gr/NVoiceBank vs dtb gtb gp kp ap dp sp rp iphs)
+         (let ((rst-vals (append (f32-vals iphs nil) (pad-f32-zeros (fx* 4 vs) nil))))
+           (make-lacc (append rs (list (ir/make-region st-nm (ir/EF32) (fx* 5 vs) 16 (ir/KState) nm)))
+                      (append ss (list (ir/make-step nm (ir/SKFrame) ins outs
+                                         (ns/lower-voicebank fused st-nm vs dtb gtb gp kp ap dp sp rp))))
+                      (append wrs (list ws)) dls
+                      (append rsts (list (sc/make-resetinit st-nm rst-vals))) cts)))
+        ((gr/NComp c cap la tp rp ap relp mp)
+         (let* ((dr (make-delay-regs nm 0 c cap nil nil))
+                (dl-ns (delay-names (cdr dr) nil)))
+           (make-lacc (append rs (cons (ir/make-region st-nm (ir/EF32) 2 16 (ir/KState) nm) (car dr)))
+                      (append ss (list (ir/make-step nm (ir/SKFrame) ins outs
+                                         (nd/lower-comp fused st-nm dl-ns c la tp rp ap relp mp))))
+                      (append wrs (list ws)) (append dls (cdr dr)) rsts cts)))
+        ((gr/NLimiter c cap la cp relp)
+         (let* ((dr (make-delay-regs nm 0 c cap nil nil))
+                (dl-ns (delay-names (cdr dr) nil)))
+           (make-lacc (append rs (cons (ir/make-region st-nm (ir/EF32) 2 16 (ir/KState) nm) (car dr)))
+                      (append ss (list (ir/make-step nm (ir/SKFrame) ins outs
+                                         (nd/lower-limiter st-nm dl-ns c la cp relp))))
+                      (append wrs (list ws)) (append dls (cdr dr)) rsts cts)))
+        ((gr/NMeter c dp)
+         (make-lacc (append rs (list (ir/make-region st-nm (ir/EF64) 2 16 (ir/KState) nm)))
+                    (append ss (list (ir/make-step nm (ir/SKFrame) ins outs (nd/lower-meter st-nm c dp))))
+                    (append wrs (list ws)) dls rsts cts)))))
 
   ;; Lower nodes in topological order `order`.
   (def- lower-order ((fused bool) (ns (list gr/GNode)) (order (list i64)) (id-map (map i64 i64)) (acc LAcc)) -> LAcc
@@ -388,16 +444,17 @@
                          (list (ir/make-region "g_params" (ir/EF32) (len (gr/graph-params g)) 16 (ir/KParam) ""))))
                (b-regs (build-bank-regs (gr/graph-banks g) nil))
                (la (lower-order (gr/graph-fused g) (gr/graph-nodes g) order id-map
-                                (make-lacc (append p-regs b-regs) nil nil nil nil)))
+                                (make-lacc (append p-regs b-regs) nil nil nil nil nil)))
+               (g-lat (gr/graph-output-latency g))
                (k (ir/make-kernel (gr/graph-name g) (gr/graph-max-frames g) (gr/graph-chans-in g)
                                   (gr/graph-chans-out g) (gr/graph-rates g) (gr/graph-ring-log2 g)
                                   (gr/graph-budget-e g) (gr/graph-group-g g) (gr/graph-fused g)
                                   (gr/graph-ceiling g) (lacc-regs la) (lacc-steps la)))
-               (prog (sc/program-build k 0 (build-params (gr/graph-params g) nil) nil
+               (prog (sc/program-build k g-lat (build-params (gr/graph-params g) nil) nil
                                        (build-banks (gr/graph-banks g) (gr/graph-nodes g) nil)
                                        (lacc-delays la) (lacc-wires la)
                                        (ports-to-wires id-map (gr/graph-outputs g) nil)
-                                       nil (lacc-consts la) nil))
+                                       (lacc-resets la) (lacc-consts la) nil))
                (pvs (sc/program-violations prog)))
           (if (not (null pvs))
             (res/Err (cat "audio_rt.lower: " (car pvs)))

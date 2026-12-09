@@ -31,6 +31,9 @@
   (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
   (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk|wasm|all --out DIR [--release] [--aot-only] [--direct-arm64] [--a11y-strict]")
   (print "  touch_cli.aln a11y-lint [--strict] APP.aln")
+  (print "  touch_cli.aln doctor")
+  (print "  touch_cli.aln bench APP.aln")
+  (print "  touch_cli.aln replay APP.aln TAPE.tsv [--expect-sig HEX]")
   (print "  touch_cli.aln symbolicate LINEMAP.tsv FN_ID PC_OFFSET")
   (print "  touch_cli.aln test [--quick] [--out SCRATCH_DIR]")
   rc)
@@ -604,7 +607,7 @@
   (let ((runner "./build/alien-run")
         (script (if quick "tests/touch/run_touch_smoke.aln" "tests/touch/run_touch_tests.aln")))
     (if (and (require-tool runner) (sh/mkdir-p dir))
-      (let ((r (sh/exec-cmd (list runner "--no-cache" script dir) "")))
+      (let ((r (sh/exec-cmd (list runner "--no-cache" "--lib-dir" "lib" script dir) "")))
         (print (at r 1))
         (print-err (at r 2))
         (at r 0))
@@ -763,15 +766,212 @@
                 (print-findings findings)
                 (if strict 1 0)))))))))
 
+;; Wave 17C: Probe local AlienTouch toolchain & repository health in one command.
+(def- doctor-probe ((label str) (found (? str)) (required bool)) -> i64 !io
+  (cond
+    ((not (null found)) (progn (print (cat "  [OK]   " label ": " found)) 0))
+    (required
+     (progn (print (cat "  [FAIL] " label ": missing (required)")) 1))
+    (t (progn (print (cat "  [WARN] " label ": not on PATH (optional)")) 0))))
+
+(def- doctor-file ((label str) (path str)) -> i64 (!io !fs-ro)
+  (if (sh/file-p path)
+    (progn (print (cat "  [OK]   " label ": " path)) 0)
+    (progn (print (cat "  [FAIL] " label ": missing " path)) 1)))
+
+(def- doctor-command () -> i64 (!io !fs-ro !exec)
+  (let* ((cc (let ((c (sh/which "clang"))) (if (null c) (sh/sys-which "cc") c)))
+         (wclang (let ((e (sh/getenv "ALIEN_WASM_CLANG"))) (if (null e) (sh/which "clang") e)))
+         (nm (nm-tool t))
+         (javac (sh/which "javac"))
+         (node (sh/which "node"))
+         (lean (sh/which "lean"))
+         (_ (print "AlienTouch Doctor:"))
+         (e1 (doctor-probe "host C compiler" cc t))
+         (e2 (doctor-probe "wasm32 clang" wclang nil))
+         (e3 (doctor-probe "llvm-nm / nm" nm nil))
+         (e4 (doctor-probe "javac (Android JVM)" javac nil))
+         (e5 (doctor-probe "node (Web E2E)" node nil))
+         (e6 (doctor-probe "lean (Lean 4 proofs)" lean nil))
+         (e7 (doctor-file "core runtime" "ext/touch/core/am_runtime.c"))
+         (e8 (doctor-file "Lean 4 theorems" "lib/touch/verify_touch_theorems.lean"))
+         (e9 (doctor-file "Wasm32 builder" "ext/touch/web/build_wasm.aln"))
+         (errs (+ e1 e7 e8 e9)))
+    (if (= errs 0)
+      (progn (print "[PASS] doctor: AlienTouch workspace and required toolchain healthy") 0)
+      (fail (cat "doctor: " (str errs) " required check(s) failed")))))
+
+;; Wave 17C: Multi-backend compile-time, binary-size & a11y scorecard for any Touch app.
+(def- bench-command ((args (list str))) -> i64 (!io !fs-ro !try)
+  (if (not (= (len args) 1))
+    (usage 2)
+    (let* ((path (car args))
+           (src (read-file path))
+           (t0 (sys-time-ns))
+           (r-fe (fe/fe-compile src))
+           (t1 (sys-time-ns)))
+      (if (fe/fe-err? r-fe)
+        (fail (cat "bench: frontend failed: " (fe/fe-err-msg r-fe)))
+        (let* ((findings (lint-fns (fe/mirmod-fns (fe/fe-ok-mir r-fe)) nil))
+               (t2 (sys-time-ns))
+               (r-bc (bc/bc-compile-src src))
+               (t3 (sys-time-ns))
+               (r-c11 (aot/aot-compile-src src "am_bench"))
+               (t4 (sys-time-ns))
+               (r-ios (arm64/aot-arm64-compile-src src "am_bench" (arm64/TgtIosArm64) (arm64/AM-ARM64-PROFILE-WAVE3-V1)))
+               (t5 (sys-time-ns))
+               (r-and (arm64/aot-arm64-compile-src src "am_bench" (arm64/TgtAndroidArm64) (arm64/AM-ARM64-PROFILE-WAVE3-V1)))
+               (t6 (sys-time-ns))
+               (r-wasm (wasm32/aot-wasm32-compile-src src))
+               (t7 (sys-time-ns)))
+          (match r-bc
+            ((bc/BcErr c m) (fail (cat "bench: AMBC (" (str c) "): " m)))
+            ((bc/BcOk bc-b)
+             (match r-c11
+               ((aot/AotErr c m) (fail (cat "bench: C11 (" (str c) "): " m)))
+               ((aot/AotOk c11-s)
+                (if (or (arm64/aot-arm64-err? r-ios) (arm64/aot-arm64-err? r-and))
+                  (fail "bench: Direct ARM64 AOT compile failed")
+                  (match r-wasm
+                    ((wasm32/WasmAotErr c m) (fail (cat "bench: Wasm32 (" (str c) "): " m)))
+                    ((wasm32/WasmAotOk wasm-b)
+                     (progn
+                       (print (cat "[BENCH] app=" path " a11y_issues=" (str (len findings))))
+                       (print (cat "  frontend : " (str (/ (- t1 t0) 1000)) " us"))
+                       (print (cat "  ambc     : " (str (len bc-b)) " B (" (str (/ (- t3 t2) 1000)) " us)"))
+                       (print (cat "  aot-c11  : " (str (len c11-s)) " B (" (str (/ (- t4 t3) 1000)) " us)"))
+                       (print (cat "  ios-a64  : " (str (len (arm64/aot-arm64-ok-bytes r-ios))) " B (" (str (/ (- t5 t4) 1000)) " us)"))
+                       (print (cat "  and-a64  : " (str (len (arm64/aot-arm64-ok-bytes r-and))) " B (" (str (/ (- t6 t5) 1000)) " us)"))
+                       (print (cat "  wasm32   : " (str (len wasm-b)) " B (" (str (/ (- t7 t6) 1000)) " us)"))
+                       (print (cat "[PASS] bench " path ": 4/4 backends compiled"))
+                       0)))))))))))))
+
+;; Wave 17C: Deterministic TSV gesture-tape replay driver (closes DevTools -> CI regression loop).
+(def- replay-harness-c () -> str
+  (cat "#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n"
+       "#include \"am_runtime.h\"\n#include \"am_aot_rt.h\"\n"
+       "static uint64_t fnv1a(const uint8_t *p, size_t n){\n"
+       "  uint64_t h=14695981039346656037ULL;\n"
+       "  for(size_t i=0;i<n;++i){h^=p[i];h*=1099511628211ULL;} return h;\n}\n"
+       "static int kind_id(const char *s){\n"
+       "  if(!strcmp(s,\"TAP\")) return AM_EV_TAP;\n"
+       "  if(!strcmp(s,\"SCROLL\")) return AM_EV_SCROLL;\n"
+       "  if(!strcmp(s,\"PINCH\")) return AM_EV_PINCH;\n"
+       "  if(!strcmp(s,\"PAN\")) return AM_EV_PAN;\n"
+       "  if(!strcmp(s,\"SWIPE\")) return AM_EV_SWIPE;\n"
+       "  if(!strcmp(s,\"DOUBLE_TAP\")) return AM_EV_DOUBLE_TAP;\n"
+       "  if(!strcmp(s,\"REFRESH\")) return AM_EV_REFRESH;\n"
+       "  if(!strcmp(s,\"TOGGLE\")) return AM_EV_TOGGLE;\n"
+       "  if(!strcmp(s,\"TEXT_CHANGE\")) return AM_EV_TEXT_CHANGE;\n"
+       "  if(!strcmp(s,\"NAV_POP\")) return AM_EV_NAV_POP;\n"
+       "  return -1;\n}\n"
+       "static int step_ev(AmApp *app,const AmEvRec *r,AmPatchEnvelope *pe,AmMeasureEnvelope *me){\n"
+       "  uint8_t eb[512]; int hl=am_amev_write_header(eb,sizeof(eb),0,am_app_committed_view_epoch(app),am_app_committed_frame_seq(app),1);\n"
+       "  int rl=am_amev_write_record(eb+hl,sizeof(eb)-(size_t)hl,r);\n"
+       "  if(hl<0||rl<0) return -1;\n"
+       "  int rc=am_app_step(app,eb,(size_t)(hl+rl),pe,me);\n"
+       "  while(rc==AM_STATUS_MEASURE_PENDING){\n"
+       "    uint8_t mb[16384]; const uint8_t *q=me->ammq_bytes;\n"
+       "    uint32_t n=(uint32_t)q[20]|((uint32_t)q[21]<<8)|((uint32_t)q[22]<<16)|((uint32_t)q[23]<<24);\n"
+       "    int ml=am_ammr_write_header(mb,sizeof(mb),me->round,me->pending_token,me->measure_env_gen,n);\n"
+       "    uint32_t off=(uint32_t)ml; q+=24;\n"
+       "    for(uint32_t i=0;i<n;++i){\n"
+       "      if((size_t)(q-me->ammq_bytes)+20U>me->ammq_len||off+12U>sizeof(mb)) return -1;\n"
+       "      uint32_t id=(uint32_t)q[0]|((uint32_t)q[1]<<8)|((uint32_t)q[2]<<16)|((uint32_t)q[3]<<24);\n"
+       "      uint16_t sl=(uint16_t)q[18]|((uint16_t)q[19]<<8); q+=20+sl;\n"
+       "      uint32_t w=(uint32_t)sl*112U+64U, h=288U;\n"
+       "      memcpy(mb+off,&id,4); off+=4; memcpy(mb+off,&w,4); off+=4; memcpy(mb+off,&h,4); off+=4;\n"
+       "    }\n"
+       "    rc=am_app_provide_measures(app,me->pending_token,mb,off,pe,me);\n"
+       "  }\n  return rc;\n}\n"
+       "int main(int argc,char **argv){\n"
+       "  if(argc<3) return 2;\n"
+       "  FILE *f=fopen(argv[1],\"rb\"); if(!f) return 3;\n"
+       "  fseek(f,0,SEEK_END); long bl=ftell(f); fseek(f,0,SEEK_SET);\n"
+       "  if(bl<=0||bl>(4<<20)){fclose(f);return 3;}\n"
+       "  uint8_t *bc=(uint8_t*)malloc((size_t)bl); if(!bc||fread(bc,1,(size_t)bl,f)!=(size_t)bl){fclose(f);free(bc);return 3;}\n"
+       "  fclose(f);\n"
+       "  AmSlabConfig cfg=AM_SLAB_FEED; size_t sz=am_app_required_bytes_for(&cfg);\n"
+       "  void *mem=calloc(1,sz+16); uintptr_t al=((uintptr_t)mem+15U)&~(uintptr_t)15U;\n"
+       "  AmApp *app=am_app_init_with_config_profile(AM_PROFILE_UI_V1,0xFFFFU,(void*)al,sz,&cfg);\n"
+       "  if(!app||am_app_load_bytecode(app,bc,(size_t)bl)!=AM_OK){free(bc);free(mem);return 4;}\n"
+       "  AmEvRec vp; memset(&vp,0,sizeof(vp)); vp.kind=AM_EV_VIEWPORT; vp.arg0=48; vp.arg1=390*16; vp.arg2=844*16; vp.aux_seq=1;\n"
+       "  AmPatchEnvelope pe; AmMeasureEnvelope me;\n"
+       "  int rc=step_ev(app,&vp,&pe,&me);\n"
+       "  if(rc!=AM_STATUS_PATCH_PENDING){fprintf(stderr,\"boot err %d\\n\",rc);free(bc);free(mem);return 5;}\n"
+       "  uint64_t sig=fnv1a(pe.patch_bytes,pe.patch_len); uint32_t plen=pe.patch_len;\n"
+       "  am_app_commit(app,pe.pending_token);\n"
+       "  FILE *tf=fopen(argv[2],\"r\"); if(!tf){free(bc);free(mem);return 6;}\n"
+       "  char line[512]; int turns=0;\n"
+       "  while(fgets(line,sizeof(line),tf)){\n"
+       "    if(line[0]=='#'||line[0]=='\\n'||line[0]=='\\r') continue;\n"
+       "    char ks[32]={0}, tx[256]={0}; unsigned tid=1,hid=0; long long a0=0; int a1=0,a2=0;\n"
+       "    int n=sscanf(line,\"%31s %u %u %lld %d %d %255[^\\r\\n]\",ks,&tid,&hid,&a0,&a1,&a2,tx);\n"
+       "    if(n<3) continue;\n"
+       "    int k=kind_id(ks); if(k<0){fprintf(stderr,\"bad kind %s\\n\",ks);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "    AmEvRec ev; memset(&ev,0,sizeof(ev)); ev.kind=(uint8_t)k; ev.target_node_id=tid; ev.handler_id=hid;\n"
+       "    ev.arg0=(int64_t)a0; ev.arg1=a1; ev.arg2=a2;\n"
+       "    if(n>=7&&tx[0]){ev.str=(const uint8_t*)tx; ev.str_len=(uint16_t)strlen(tx);}\n"
+       "    rc=step_ev(app,&ev,&pe,&me);\n"
+       "    if(rc<0){fprintf(stderr,\"turn %d err %d\\n\",turns,rc);fclose(tf);free(bc);free(mem);return 8;}\n"
+       "    if(rc==AM_STATUS_PATCH_PENDING){sig=fnv1a(pe.patch_bytes,pe.patch_len);plen=pe.patch_len;am_app_commit(app,pe.pending_token);}\n"
+       "    turns++;\n  }\n  fclose(tf);\n"
+       "  char hex[32]; snprintf(hex,sizeof(hex),\"%016llx\",(unsigned long long)sig);\n"
+       "  if(argc>=4&&argv[3][0]&&strcmp(hex,argv[3])!=0){\n"
+       "    fprintf(stderr,\"[FAIL] replay digest mismatch: got=%s want=%s\\n\",hex,argv[3]);\n"
+       "    free(bc);free(mem);return 9;\n  }\n"
+       "  printf(\"[PASS] replay %d turn(s), final_patch=%u B, sig=%s\\n\",turns,plen,hex);\n"
+       "  free(bc);free(mem);return 0;\n}\n"))
+
+(def- replay-core-srcs () -> (list str)
+  (append (core) (list "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_anim.c"
+                       "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_primitives.c")))
+
+(def- replay-run ((app-path str) (tape-path str) (expect str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cc (let ((c (sh/which "clang"))) (if (null c) (sh/sys-which "cc") c)))
+         (ambc (emit-bc (read-file app-path))))
+    (cond
+      ((null cc) (fail "replay: no host C compiler found"))
+      ((null ambc) 1)
+      (t
+       (let ((bc-file (cat dir "/replay.ambc"))
+             (c-file (cat dir "/replay_main.c"))
+             (bin-file (cat dir "/replay_bin")))
+         (write-file bc-file ambc)
+         (write-file c-file (replay-harness-c))
+         (cond
+           ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" c-file)
+                              (replay-core-srcs) (list "-o" bin-file))))
+            (fail "replay: harness build failed"))
+           ((run (if (equal expect "") (list bin-file bc-file tape-path)
+                   (list bin-file bc-file tape-path expect)))
+            0)
+           (t (fail (cat "replay: failed for " app-path)))))))))
+
+(def- replay-command ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (< (len args) 2)
+    (usage 2)
+    (let* ((app-path (car args))
+           (tape-path (cadr args))
+           (opts (options (cddr args) (list "--expect-sig") nil (map))))
+      (if (null opts)
+        (usage 2)
+        (let ((exp (let ((v (get opts "--expect-sig"))) (if (null v) "" v))))
+          (sh/with-temp-dir "touch-replay"
+            (lambda ((dir str)) (replay-run app-path tape-path exp dir))))))))
+
 ;; One opt-in entrypoint; never load the mobile profile into the stock compiler CLI.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((or (null args) (equal args (list "--help"))) (usage 0))
+      ((equal (car args) "doctor") (doctor-command))
       ((equal (car args) "test") (test-command (cdr args)))
       ((null (cdr args)) (usage 2))
       ((equal (car args) "dev") (dev-command (cadr args) (cddr args)))
       ((equal (car args) "build") (build-command (cadr args) (cddr args)))
+      ((equal (car args) "bench") (bench-command (cdr args)))
+      ((equal (car args) "replay") (replay-command (cdr args)))
       ((equal (car args) "symbolicate") (symbolicate-command (cdr args)))
       ((equal (car args) "a11y-lint") (a11y-lint-command (cdr args)))
       (t (usage 2)))))

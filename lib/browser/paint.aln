@@ -673,23 +673,37 @@
              (make-bandscan (reverse spans) (reverse texts) has-bdr bdr cmds))))
         (_ (make-bandscan (reverse spans) (reverse texts) has-bdr bdr cmds)))))
 
-  ;; Pre-warm PAT64 (64-entry 2-char pair) register for a band's text list.
-  (def- warm-band-text-pr ((ts (list BandText)) (fill i64) (pr fx/PaintReg)) -> fx/PaintReg
-    (if (null ts)
+  ;; Pre-warm PAT64 (sc=2) and span cache (non-sc2 headings) registers for a band's text list in one bounded pass.
+  (def- warm-band-text-pr-go ((ts (list BandText)) (fill i64) (pr fx/PaintReg) (got-p64 bool) (got-sp bool) (rem i64)) -> fx/PaintReg
+    (if (or (null ts) (and got-p64 got-sp) (fx<= rem 0))
       pr
       (let* ((t0 (car ts))
              (fsp (fxshr (fx+ (q4c (bandtext-fs t0)) 15) 4))
              (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
              (rgba (bandtext-rgba t0)))
         (cond
-          ((and (fx= s1 2) (fx= (fxand rgba 255) 255) (fx= (fxand fill 255) 255))
-           (if (and (fx= rgba (fx/paintreg-p8fg pr)) (fx= fill (fx/paintreg-p8bg pr)) (fx= (len (fx/paintreg-pat8 pr)) 72))
-             pr
-             (let ((p64 (ga/make-text-pat64-sc2 rgba fill)))
-               (fx/make-paintreg (fx/paintreg-sk pr) (fx/paintreg-ssp pr) (fx/paintreg-rrk pr) (fx/paintreg-rrv pr)
-                 (fx/paintreg-tk pr) (fx/paintreg-tsp1 pr) (fx/paintreg-tsp2 pr) (fx/paintreg-tsp3 pr)
-                 rgba fill p64 0 0 0 0 0))))
-          (t (warm-band-text-pr (cdr ts) fill pr))))))
+          ((and (not got-p64) (fx= s1 2) (fx= (fxand rgba 255) 255) (fx= (fxand fill 255) 255))
+           (let ((pr1 (if (and (fx= rgba (fx/paintreg-p8fg pr)) (fx= fill (fx/paintreg-p8bg pr)) (fx= (len (fx/paintreg-pat8 pr)) 72))
+                        pr
+                        (let ((p64 (ga/make-text-pat64-sc2 rgba fill)))
+                          (fx/make-paintreg (fx/paintreg-sk pr) (fx/paintreg-ssp pr) (fx/paintreg-rrk pr) (fx/paintreg-rrv pr)
+                            (fx/paintreg-tk pr) (fx/paintreg-tsp1 pr) (fx/paintreg-tsp2 pr) (fx/paintreg-tsp3 pr)
+                            rgba fill p64 0 0 0 0 0)))))
+             (warm-band-text-pr-go (cdr ts) fill pr1 t got-sp (fx- rem 1))))
+          ((and (not got-sp) (not (fx= s1 2)) (fx= (fxand rgba 255) 255))
+           (let* ((key (fxor (fxshl rgba 4) s1))
+                  (pr1 (if (fx= key (fx/paintreg-tk pr))
+                         pr
+                         (let ((sps (ga/make-text-spans s1 rgba)))
+                           (fx/make-paintreg (fx/paintreg-sk pr) (fx/paintreg-ssp pr) (fx/paintreg-rrk pr) (fx/paintreg-rrv pr)
+                             key (at sps 0) (at sps 1) (at sps 2)
+                             (fx/paintreg-p8fg pr) (fx/paintreg-p8bg pr) (fx/paintreg-pat8 pr) 0 0 0 0 0)))))
+             (warm-band-text-pr-go (cdr ts) fill pr1 got-p64 t (fx- rem 1))))
+          (t (warm-band-text-pr-go (cdr ts) fill pr got-p64 got-sp (fx- rem 1)))))))
+
+  ;; Pre-warm PAT64 (64-entry 2-char pair) and non-sc2 span registers for a band's text list.
+  (def- warm-band-text-pr ((ts (list BandText)) (fill i64) (pr fx/PaintReg)) -> fx/PaintReg
+    (warm-band-text-pr-go ts fill pr nil nil 8))
 
   ;; Cached pre-rasterized sc=2 text run: 10 doubled RGBA scanlines (`rb * 10` bytes) for 1-call `u8-vec-blit-2d`.
   (struct RunEnt (txt str) (fg i64) (bg i64) (rb i64) (pix u8-vec))
@@ -783,7 +797,7 @@
       (u8-vec-blit-2d buf base stride (runent-pix re) 0 rb rb 10)))
 
   ;; Blit all collected band interior text runs onto the L2-hot band (strict clip + per-card monotonic by0 guard).
-  (def- draw-band-texts! ((ts (list BandText)) (buf !u8-vec) (w i64) (h i64)
+  (def- draw-band-texts! ((ts (list BandText)) (buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
                           (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (lut i64-vec) (fill i64)
                           (p8fg i64) (p8bg i64) (pat64 (vec str)) (tk i64) (tsp1 str) (tsp2 str) (tsp3 str)
                           (last-bx0 i64) (card-by0 i64) (runs (list RunEnt))) -> !u8-vec
@@ -811,13 +825,13 @@
                      (run-find runs txt rgba fill))))
         (cond
           ((or (fx= tlen 0) (fx>= xp cx1) (fx<= (fx+ xp tw) cx0) (fx>= y0 cy1) (fx<= yp cy0))
-           (draw-band-texts! (cdr ts) buf w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 cby0 runs))
+           (draw-band-texts! (cdr ts) buf w h clip cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 cby0 runs))
           ((and (not (null rhit)) (fx= (len pat64) 72) (fx>= bx0 last-bx0)
                 (fx>= y0 cby0) (fx<= (fx+ y0 10) cby1) (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1)
                 (fx>= xp bx0) (fx>= xp cx0) (fx<= (fx- (fx+ xp tw) 2) bx1) (fx<= (fx- (fx+ xp tw) 2) cx1))
            (let* (((b1 !u8-vec) (draw-run-ent! buf (fxshl (fx+ (fx* y0 w) xp) 2) (fxshl w 2) rhit))
                   (nby0 (let ((v (fx+ y0 10))) (if (fx> v cby0) v cby0))))
-             (draw-band-texts! (cdr ts) b1 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0 runs)))
+             (draw-band-texts! (cdr ts) b1 w h clip cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0 runs)))
           ((and (fx= s1 2) (fx= rgba p8fg) (fx= fill p8bg) (fx= (len pat64) 72)
                 (fx>= y0 cby0) (fx<= (fx+ y0 10) cby1)
                 (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1))
@@ -830,7 +844,7 @@
                   (x-tail (fx+ xp (fxshl i-end 3)))
                   ((b0 !u8-vec) (if (and (fx> i-start 0) (fx< xp cx1))
                                   (let ((sps (if sc2-cached? (vec tsp1 tsp2 tsp3) (ga/make-text-spans 2 rgba))))
-                                    (ga/draw-text-fast-spans-buf! buf w h (r/clip-rect cx0 cy0 cx1 cy1) lut
+                                    (ga/draw-text-fast-spans-buf! buf w h clip lut
                                       (sub txt 0 (if (fx< i-start tlen) i-start tlen)) xp y0 2 rgba
                                       (at sps 0) (at sps 1) (at sps 2)))
                                   buf))
@@ -839,32 +853,37 @@
                                   b0))
                   ((b2 !u8-vec) (if (and (fx< i-end tlen) (fx< x-tail cx1))
                                   (let ((sps (if sc2-cached? (vec tsp1 tsp2 tsp3) (ga/make-text-spans 2 rgba))))
-                                    (ga/draw-text-fast-spans-buf! b1 w h (r/clip-rect cx0 cy0 cx1 cy1) lut
+                                    (ga/draw-text-fast-spans-buf! b1 w h clip lut
                                       (sub txt i-end tlen) x-tail y0 2 rgba
                                       (at sps 0) (at sps 1) (at sps 2)))
                                   b1))
                   (nby0 (let ((v (fx+ y0 10))) (if (fx> v cby0) v cby0))))
-             (draw-band-texts! (cdr ts) b2 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0 runs)))
+             (draw-band-texts! (cdr ts) b2 w h clip cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0 runs)))
           (t
            (let* ((sc-b (fxshl s1 2))
-                  (use-cached? (and (fx= (fxand rgba 255) 255)
-                                    (fx= tk (fxor (fxshl rgba 4) s1))
+                  (opaque? (fx= (fxand rgba 255) 255))
+                  (key (fxor (fxshl rgba 4) s1))
+                  (use-cached? (and opaque?
+                                    (fx= tk key)
                                     (fx= (len tsp1) sc-b)
                                     (fx= (len tsp2) (fxshl sc-b 1))
                                     (fx= (len tsp3) (fx* sc-b 3))))
                   (sps
                     (cond
                       (use-cached? (vec))
-                      ((fx= (fxand rgba 255) 255)
-                       (ga/make-text-spans s1 rgba))
+                      (opaque? (ga/make-text-spans s1 rgba))
                       (t (vec "" "" ""))))
                   (s1a (if use-cached? tsp1 (at sps 0)))
                   (s2a (if use-cached? tsp2 (at sps 1)))
                   (s3a (if use-cached? tsp3 (at sps 2)))
-                  ((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h (r/clip-rect cx0 cy0 cx1 cy1) lut txt xp y0 s1 rgba
+                  ((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h clip lut txt xp y0 s1 rgba
                                   s1a s2a s3a))
-                  (nby0 (let ((v (fx+ y0 (fx* s1 5)))) (if (fx> v cby0) v cby0))))
-             (draw-band-texts! (cdr ts) b1 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0 runs)))))))
+                  (nby0 (let ((v (fx+ y0 (fx* s1 5)))) (if (fx> v cby0) v cby0)))
+                  (ntk (if opaque? key tk))
+                  (nt1 (if opaque? s1a tsp1))
+                  (nt2 (if opaque? s2a tsp2))
+                  (nt3 (if opaque? s3a tsp3)))
+             (draw-band-texts! (cdr ts) b1 w h clip cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 ntk nt1 nt2 nt3 bx0 nby0 runs)))))))
 
   ;; Lazy RasterLimits builder (allocated only if a fallback path requires ttf/raster).
   (def- make-rlim ((w i64) (h i64) (max-px i64)) -> r/RasterLimits
@@ -941,7 +960,7 @@
                         (pr1 (warm-band-text-pr texts fill pr))
                         (runs1 (band-runs texts fill (fx/paintreg-p8fg pr1) (fx/paintreg-p8bg pr1) (fx/paintreg-pat8 pr1)
                                  cx0 cy0 cx1 cy1 runs lut))
-                        ((b3 !u8-vec) (draw-band-texts! texts b2 w h cx0 cy0 cx1 cy1 lut fill
+                        ((b3 !u8-vec) (draw-band-texts! texts b2 w h (r/clip-rect cx0 cy0 cx1 cy1) cx0 cy0 cx1 cy1 lut fill
                                         (fx/paintreg-p8fg pr1) (fx/paintreg-p8bg pr1) (fx/paintreg-pat8 pr1)
                                         (fx/paintreg-tk pr1) (fx/paintreg-tsp1 pr1) (fx/paintreg-tsp2 pr1)
                                         (fx/paintreg-tsp3 pr1) -999999 0 runs1))
