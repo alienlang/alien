@@ -957,7 +957,7 @@
          (res-fresh-dt (pw/power-final-pet-complete (car fp-st) g1m-5s wcv-ok 3100000 1))
          (g1m-1ms (hc/hal-reg-with-now (pw/powerres-reg adm-st) 2001))
          (res-1ms-rep (pw/power-final-pet-complete (car fp-st) g1m-1ms (finish-sbsa-pet sbsa (cdr (cdr fp-st)) 5101000 1) 100000 1))
-         (res-1ms-adv (pw/power-final-pet-complete (car fp-st) g1m-1ms (finish-sbsa-pet sbsa (cdr (cdr fp-st)) 5102000 1) 101000 1))
+         (res-1ms-adv (pw/power-final-pet-complete (car fp-st) g1m-1ms (finish-sbsa-pet sbsa (cdr (cdr fp-st)) 5102001 1) 101000 1))
          ;; M1 (R7): Exact tick ceiling on armed window (30,000,001 ticks rejected, 30,000,000 exact accepted at 1 MHz / 30,000 ms)
          (res-over-1t (pw/power-final-pet-complete (car fp-st) (pw/powerres-reg adm-st) (finish-sbsa-pet sbsa (cdr (cdr fp-st)) 30100001 1) 100000 1))
          (res-exact-t (pw/power-final-pet-complete (car fp-st) (pw/powerres-reg adm-st) (finish-sbsa-pet sbsa (cdr (cdr fp-st)) 30100000 1) 100000 1))
@@ -1006,7 +1006,7 @@
           (and (equal (ht/dev-outcome-token (cdr res-over-1t)) "ERR_DEV_TIMEOUT")
                (pw/powerbroker-needs-immediate-reset (car res-over-1t))
                (fx= (ht/dev-outcome-tag (cdr res-exact-t)) 0)
-               (equal (ht/dev-outcome-value (cdr res-exact-t)) (ht/DvInt 25000))
+               (equal (ht/dev-outcome-value (cdr res-exact-t)) (ht/DvInt 24999))
                (not (pw/powerbroker-needs-immediate-reset (car res-exact-t)))))
       (ck "H2 unwired watchdog panic-reset -> final-pet-begin -> DMA-qualified force=1 commits PWR-REBOOT; force=0 & non-DMA refused"
           (and (equal (ht/dev-outcome-token (car (cdr fp-nowdt-q))) "ERR_NOSYS")
@@ -1017,12 +1017,88 @@
                (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-nowdt-ok)) 0)
                (equal (ht/dev-outcome-value (pw/powerres-outcome cm-nowdt-ok)) (ht/DvInt (pw/PWR-REBOOT)))
                (equal (ht/dev-outcome-token (pw/powerres-outcome cm-nowdt-nq)) "ERR_STATE")))
-      (ck "M1 2 Hz low-frequency SBSA rejects WCV=1 with now_cnt=0 & 100 ms fence; WCV=2 succeeds"
+      (ck "M1 2 Hz low-frequency SBSA rejects WCV=1 with now_cnt=0 & 100 ms fence; WCV=2 succeeds with 400 ms"
           (and (equal (ht/dev-outcome-token (cdr res-2hz-wcv1)) "ERR_DEV_TIMEOUT")
                (pw/powerbroker-needs-immediate-reset (car res-2hz-wcv1))
                (fx= (pw/powerbroker-commit-deadline-ms (car res-2hz-wcv1)) 2000)
                (fx= (ht/dev-outcome-tag (cdr res-2hz-wcv2)) 0)
-               (equal (ht/dev-outcome-value (cdr res-2hz-wcv2)) (ht/DvInt 900)))))))
+               (equal (ht/dev-outcome-value (cdr res-2hz-wcv2)) (ht/DvInt 400)))))))
+
+;; Test anti-re-anchoring & creep (H1), 2 Hz tick-phase uncertainty (H2), and exact 32,768 Hz programmed tick ceiling (M1).
+(def- test-wdt-freshness-and-phase () -> (list (pair str bool))
+  (let* ((sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
+         (sbsa-2hz (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 2)))
+         (sbsa-32k (res/ok-val (pw/power-wdt-sbsa-ops 1000 35000 32768)))
+         (dr (make-running-dev 20 8))
+         (plat-q (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
+         (g-base (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 2000))
+         (g1m (wire-wdt g-base 30 sbsa))
+         (g2hz (wire-wdt (hc/hal-reg-with-now g-base 2499) 30 sbsa-2hz))
+         (g32k (wire-wdt g-base 30 sbsa-32k))
+         (pbm (make-confirmed-pb t))
+         ;; H1 Case A: re-observing during pending final pet (at 17000 ms & 2001 ms) is refused ERR_STATE; completion fails closed!
+         (pb-obs (res/ok-val (pw/power-observe-counter pbm g1m 100000 1)))
+         (adm-a (pw/power-admit pb-obs g1m (pw/make-poweradmitreq 81 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp-a (pw/power-final-pet-begin (pw/powerres-broker adm-a) (pw/powerres-reg adm-a) 81 2000 5000))
+         (g-17s (hc/hal-reg-with-now (pw/powerres-reg adm-a) 17000))
+         (g-2001 (hc/hal-reg-with-now (pw/powerres-reg adm-a) 2001))
+         (reobs-17s (pw/power-observe-counter (car fp-a) g-17s 100000 1))
+         (reobs-2001 (pw/power-observe-counter (car fp-a) g-2001 100000 1))
+         (res-a17 (pw/power-final-pet-complete (car fp-a) g-17s (finish-sbsa-pet sbsa (cdr (cdr fp-a)) 20100000 1) 100000 1))
+         (res-a1m (pw/power-final-pet-complete (car fp-a) g-2001 (finish-sbsa-pet sbsa (cdr (cdr fp-a)) 5101000 1) 100000 1))
+         ;; H1 Case B: late first observation after final-pet-begin refused ERR_STATE; completion fails closed!
+         (adm-b (pw/power-admit pbm g1m (pw/make-poweradmitreq 82 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp-b (pw/power-final-pet-begin (pw/powerres-broker adm-b) (pw/powerres-reg adm-b) 82 2000 5000))
+         (g-b17 (hc/hal-reg-with-now (pw/powerres-reg adm-b) 17000))
+         (late-obs (pw/power-observe-counter (car fp-b) g-b17 100000 1))
+         (res-b17 (pw/power-final-pet-complete (car fp-b) g-b17 (finish-sbsa-pet sbsa (cdr (cdr fp-b)) 20100000 1) 100000 1))
+         ;; H1 1 ms creep across repeated observations: timestamp stays anchored at k-now - st, so 2nd stall rejects ERR_STALE!
+         (cr1 (pw/power-observe-counter pb-obs (hc/hal-reg-with-now g1m 2001) 100000 1))
+         (cr2 (pw/power-observe-counter (res/ok-val cr1) (hc/hal-reg-with-now g1m 2002) 100000 1))
+         (hon1 (pw/power-observe-counter pb-obs (hc/hal-reg-with-now g1m 2001) 101000 1))
+         (hon2 (pw/power-observe-counter (res/ok-val hon1) (hc/hal-reg-with-now g1m 2002) 102000 1))
+         ;; H2 2 Hz phase uncertainty: tick 100 read at 2499 ms, WCV=102, fence=100 ms -> budget 400 ms, deadline 2899 <= 2900!
+         (pb-2h (res/ok-val (pw/power-observe-counter pbm g2hz 100 0)))
+         (adm-2h (pw/power-admit pb-2h g2hz (pw/make-poweradmitreq 83 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp-2h (pw/power-final-pet-begin (pw/powerres-broker adm-2h) (pw/powerres-reg adm-2h) 83 2499 100))
+         (res-2h (pw/power-final-pet-complete (car fp-2h) (pw/powerres-reg adm-2h) (finish-sbsa-pet sbsa-2hz (cdr (cdr fp-2h)) 102 0) 100 0))
+         ;; M1 32,768 Hz / 30,001 ms: wor=491,536 -> exact 2-stage ceiling 983,072 ticks accepted; 983,073 rejected!
+         (arm-32k (res/ok-val (pw/power-wdt-arm pbm g32k 30001)))
+         (pb-32k (car (pw/power-wdt-arm-confirm (car arm-32k) g32k (finish-sbsa-arm sbsa-32k (cdr arm-32k) 500 0))))
+         (pb-32ko (res/ok-val (pw/power-observe-counter pb-32k g32k 1000 0)))
+         (adm-32k (pw/power-admit pb-32ko g32k (pw/make-poweradmitreq 84 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp-32k (pw/power-final-pet-begin (pw/powerres-broker adm-32k) (pw/powerres-reg adm-32k) 84 2000 5000))
+         (res-32k-ok (pw/power-final-pet-complete (car fp-32k) (pw/powerres-reg adm-32k) (finish-sbsa-pet sbsa-32k (cdr (cdr fp-32k)) 984072 0) 1000 0))
+         (res-32k-ov (pw/power-final-pet-complete (car fp-32k) (pw/powerres-reg adm-32k) (finish-sbsa-pet sbsa-32k (cdr (cdr fp-32k)) 984073 0) 1000 0)))
+    (list
+      (ck "H1 Case A: pending final pet refuses re-observation (ERR_STATE) and fails closed at 17000 & 2001 ms"
+          (and (err-code-p reobs-17s "ERR_STATE") (err-code-p reobs-2001 "ERR_STATE")
+               (equal (ht/dev-outcome-token (cdr res-a17)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-a17))
+               (equal (ht/dev-outcome-token (cdr res-a1m)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-a1m))))
+      (ck "H1 Case B: late first observation after final-pet-begin refused ERR_STATE & completion fails closed"
+          (and (err-code-p late-obs "ERR_STATE")
+               (equal (ht/dev-outcome-token (cdr res-b17)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-b17))))
+      (ck "H1 1 ms creep prevented: baseline anchors at k-now - st, 2nd stall rejects ERR_STALE, honest advance passes"
+          (and (res/ok-p cr1) (fx= (pw/powerbroker-last-cnt-ms (res/ok-val cr1)) 2000)
+               (err-code-p cr2 "ERR_STALE")
+               (res/ok-p hon2) (fx= (pw/powerbroker-last-cnt-ms (res/ok-val hon2)) 2002)))
+      (ck "H2 2 Hz phase uncertainty: WCV=102 at now_cnt=100 (2499 ms, 100 ms fence) yields budget 400 & deadline 2899 <= 2900"
+          (and (fx= (ht/dev-outcome-tag (cdr res-2h)) 0)
+               (equal (ht/dev-outcome-value (cdr res-2h)) (ht/DvInt 400))
+               (fx= (pw/powerbroker-commit-deadline-ms (car res-2h)) 2899)
+               (fx<= (pw/powerbroker-commit-deadline-ms (car res-2h)) 2900)))
+      (ck "M1 32,768 Hz / 30,001 ms exact 2-stage tick ceiling: 983,072 accepted (25000 ms); 983,073 rejected"
+          (and (fx= (pw/powerbroker-wdt-armed-ms pb-32k) 30000)
+               (fx= (pw/powerbroker-wdt-armed-ticks-lo pb-32k) 983072)
+               (fx= (pw/powerbroker-wdt-armed-ticks-hi pb-32k) 0)
+               (fx= (ht/dev-outcome-tag (cdr res-32k-ok)) 0)
+               (equal (ht/dev-outcome-value (cdr res-32k-ok)) (ht/DvInt 25000))
+               (not (pw/powerbroker-needs-immediate-reset (car res-32k-ok)))
+               (equal (ht/dev-outcome-token (cdr res-32k-ov)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-32k-ov)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Power admit/commit, fencing (DEAD/PH-ENABLING), fallback, takeover & x86
@@ -1147,11 +1223,11 @@
          (fp-b (pw/power-final-pet-begin pb-adm g2 50 2000 5000))
          (fp-stale (pw/power-final-pet-complete (car fp-b) g2 old-pet-done 1000000 0))
          (pb-fp (car (pw/power-final-pet-complete (car fp-stale) g2 (finish-sbsa-pet sbsa (cdr (cdr fp-b)) 31000000 0) 1000000 0)))
-         ;; Ordinary transition with confirmed final pet (known expiry 27000, kernel-forced=nil) can use deadline path at >= 27000!
-         (cm-ord-dl-pre (pw/power-commit pb-fp (hc/hal-reg-with-now g2 26999) 20 50 0 0 0 1 1))
-         (g2-nq (hc/hal-reg-with-now (hc/halres-reg (hc/hal-power-latch g0-nq 50)) 27000))
+         ;; Ordinary transition with confirmed final pet (known expiry 26999, kernel-forced=nil) can use deadline path at >= 26999!
+         (cm-ord-dl-pre (pw/power-commit pb-fp (hc/hal-reg-with-now g2 26998) 20 50 0 0 0 1 1))
+         (g2-nq (hc/hal-reg-with-now (hc/halres-reg (hc/hal-power-latch g0-nq 50)) 26999))
          (cm-ord-dl-nq (pw/power-commit pb-fp g2-nq 20 50 0 0 0 1 1))
-         (cm-ord-dl-ok (pw/power-commit pb-fp (hc/hal-reg-with-now g2 27000) 20 50 0 0 0 1 1))
+         (cm-ord-dl-ok (pw/power-commit pb-fp (hc/hal-reg-with-now g2 26999) 20 50 0 0 0 1 1))
          ;; Repeated kernel-reset takeovers NEVER grant a 2nd post-latch final pet or move deadline!
          (kr1 (pw/power-kernel-reset pb-fp g2 (pw/RST-REASON-PANIC)))
          (kr2 (pw/power-kernel-reset (pw/powerres-broker kr1) g2 (pw/RST-REASON-WDT-EXPIRE)))
@@ -1159,7 +1235,7 @@
          (pb-kr3 (pw/powerres-broker kr3))
          (fp-after-kr (pw/power-final-pet-begin pb-kr3 g2 50 2000 5000))
          (cm-early (pw/power-commit pb-kr3 g2 20 50 0 0 0 1 1))
-         (cm-late (pw/power-commit pb-kr3 (hc/hal-reg-with-now g2 27000) 20 50 0 0 0 1 1))
+         (cm-late (pw/power-commit pb-kr3 (hc/hal-reg-with-now g2 26999) 20 50 0 0 0 1 1))
          (kr-for (pw/power-kernel-reset pb1 (hc/halres-reg (hc/hal-power-latch g0 77)) (pw/RST-REASON-PANIC)))
          ;; Ordinary power-admit (PWR-POWEROFF, kernel-forced=nil) with unconfirmed final pet (readback=nil)
          ;; -> needs-immediate-reset=t -> force=0 refused, non-DMA-qualified force=1 refused, DMA-qualified force=1 commits PWR-REBOOT!
@@ -1178,19 +1254,19 @@
           (and (equal (ht/dev-outcome-token (cdr fp-stale)) "ERR_STALE")
                (fx= (pw/wdtpending-kind (pw/powerbroker-pending (car fp-stale))) (pw/WDT-OP-FINAL-PET))
                (fx= (pw/powerbroker-commit-deadline-ms (car fp-stale)) 0)
-               (fx= (pw/powerbroker-commit-deadline-ms pb-fp) 27000)))
-      (ck "ordinary transition uses known-expiry deadline path at >= 27000 on DMA-qualified platform"
+               (fx= (pw/powerbroker-commit-deadline-ms pb-fp) 26999)))
+      (ck "ordinary transition uses known-expiry deadline path at >= 26999 on DMA-qualified platform"
           (and (equal (ht/dev-outcome-token (pw/powerres-outcome cm-ord-dl-pre)) "ERR_STATE")
                (equal (ht/dev-outcome-token (pw/powerres-outcome cm-ord-dl-nq)) "ERR_STATE")
                (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-ord-dl-ok)) 0)
                (equal (ht/dev-outcome-value (pw/powerres-outcome cm-ord-dl-ok)) (ht/DvInt (pw/PWR-REBOOT)))))
-      (ck "repeated kernel-reset takeovers preserve FINAL-PET & deadline 27000 (at most 1 post-latch final pet)"
+      (ck "repeated kernel-reset takeovers preserve FINAL-PET & deadline 26999 (at most 1 post-latch final pet)"
           (and (fx= (pw/powerbroker-transition-state pb-kr3) (pw/PWR-ST-FINAL-PET))
                (pw/powerbroker-final-pet-done pb-kr3)
-               (fx= (pw/powerbroker-commit-deadline-ms pb-kr3) 27000)
+               (fx= (pw/powerbroker-commit-deadline-ms pb-kr3) 26999)
                (fx= (pw/powerbroker-transition-kind pb-kr3) (pw/PWR-REBOOT))
                (equal (ht/dev-outcome-token (car (cdr fp-after-kr))) "ERR_STALE")))
-      (ck "forced commit uses preserved deadline 27000 & foreign latch takeover refused"
+      (ck "forced commit uses preserved deadline 26999 & foreign latch takeover refused"
           (and (equal (ht/dev-outcome-token (pw/powerres-outcome cm-early)) "ERR_STATE")
                (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-late)) 0)
                (fx= (ht/dev-outcome-tag (pw/powerres-outcome kr-for)) 1)))
@@ -1441,11 +1517,12 @@
          (r5c (section "5c. SBSA watchdog leaf parity" (test-sbsa-goldens)))
          (r5d (section "5d. wdt boot/dev binding, window & abort" (test-wdt-binding-and-abort)))
          (r5e (section "5e. wdt WCV coherence, freshness, unwired & 2Hz" (test-wdt-coherence-and-unwired)))
+         (r5f (section "5f. wdt anti-re-anchor, phase & exact tick cap" (test-wdt-freshness-and-phase)))
          (r6a (section "6a. PetLock, admit & fencing matrix" (test-power-admit-commit-a)))
          (r6b (section "6b. takeover bound & immediate fallback" (test-power-admit-commit-b)))
          (r6c (section "6c. platform callbacks (PSCI & x86-64)" (test-platform-goldens)))
          (r7 (section "7. deterministic fuzz" (test-fuzz)))
-         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r5d r5e r6a r6b r6c r7))
+         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r5d r5e r5f r6a r6b r6c r7))
          (tot (sum-col rs 0 0))
          (fail (sum-col rs 1 0)))
     (print "[SKIP] weak-memory seqlock leg: deferred (Typed Alien-S shared-memory atomics not yet available)")
