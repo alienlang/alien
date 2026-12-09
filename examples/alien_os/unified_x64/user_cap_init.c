@@ -59,12 +59,17 @@ static int ident_has_dom(const struct dom_ident_out *id, u32 target_dom_id) {
 i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
     (void)dom_id;
     int multi_caller = (mode == 1ull);
-    int wave2_mode = (mode == 2ull);
+    int wave2_mode = (mode >= 2ull);
+    int wave3_mode = (mode >= 3ull);
+    int neg_probe_mode = (mode == 4ull);
     if (sys2(SYS_MEM_ALLOC_PAGES, U_HEAP, 1) != 1) return 1;
     if (sys1(SYS_DOM_IDENT, U_HEAP) != 0) return 2;
 
-    /* 1. Spawn blk_drv (40). */
+    /* 1. Spawn blk_drv (40) (and nic_drv (46) in Wave-3 mode). */
     if (sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_BLK_DRV) < 0) return 3;
+    if (wave3_mode) {
+        if (sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_NIC_DRV) < 0) return 3;
+    }
 
     /* 2. Spawn files (3) once blk_drv (40) publishes SYS_SVC_READY (AOS_ESTALE until ready). */
     u64 t0 = (u64)sys0(SYS_CLOCK_NS);
@@ -123,7 +128,10 @@ i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
     }
 
     if (wave2_mode) {
-        /* 4. Spawn alien-pic (6) once files (3) & display (14) are ready, then wait for alien-pic completion. */
+        /* 4. Spawn alien-pic (6) (and alien-ai (13) in neg-probe mode) once files & display are ready. */
+        if (neg_probe_mode) {
+            if (sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_ALIEN_AI) < 0) return 19;
+        }
         t0 = (u64)sys0(SYS_CLOCK_NS);
         i64 ah = AOS_ESTALE;
         while (ah == AOS_ESTALE && (u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {

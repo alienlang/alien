@@ -39,4 +39,105 @@
 #define OBJ_FLOOR 13u
 #define OBJ_SVC_EP_BASE 32u /* 32..37 for service endpoints if needed */
 
+/* ReplyTicket pending provenance flags (R14-03 dependency-publication invariant). */
+#define PROV_PEND_OBJ 1u
+#define PROV_PEND_PEER 2u
+
+struct reply_ticket {
+    u8 state; /* TICKET_FREE, TICKET_LIVE, TICKET_EXPIRED_PENDING */
+    u8 err_code;
+    u16 opcode;
+    u16 req_tag;
+    u16 req_tx_id;
+    u32 req_dom_id;
+    u32 dst_dom_id;
+    u64 boot_id;
+    u64 req_dom_gen;
+    u64 dst_dom_gen;
+    u64 reply_tok;
+    u64 slot_ep;
+    u64 expires_ns;
+    u64 lease_exp_ms;
+    u8 req_prov_pending;
+    u8 pending_obj_cls;
+    u8 pending_obj_foreign;
+    u8 pending_obj_sinks;
+    u8 pending_peer_cls;
+    u8 pending_peer_sinks;
+    u16 res_prov;
+};
+
+#define CONSENT_TICKET_CAP 16u
+#define CTICKET_FREE 0u
+#define CTICKET_ARMED 1u
+#define CTICKET_PUBLISHED 2u
+#define CTICKET_CANCELLED 3u
+
+struct consent_ticket {
+    u8 state;
+    u8 cancelled;
+    u16 dest_port;
+    u16 proto;
+    u16 res;
+    u64 ticket_id;
+    u64 boot_id;
+    u32 req_dom_id;
+    u32 owner_dom_id;
+    u64 req_dom_gen;
+    u64 owner_dom_gen;
+    u64 display_dom_gen;
+    u64 space_id;
+    u64 obj_id;
+    u64 obj_ver;
+    u64 expiry_ms;
+    u64 confirm_ms;
+    u64 presented_egress_epoch;
+    u64 picker_space_epoch;
+    u32 obj_meta_epoch;
+    u32 sink;
+    u32 dest_ip;
+    u32 ev_m_gen;
+    u8 photo_cid[32];
+};
+
+struct consent_bind {
+    u8 active;
+    u8 res0;
+    u16 dest_port;
+    u16 proto;
+    u16 res1;
+    u32 dst_dom_id;
+    u32 obj_meta_epoch;
+    u64 dst_dom_gen;
+    u64 space_id;
+    u64 obj_id;
+    u64 obj_ver;
+    u64 expiry_ms;
+    u64 presented_egress_epoch;
+    u64 picker_space_epoch;
+    u32 sink;
+    u32 dest_ip;
+    u8 photo_cid[32];
+};
+
+/* Shared Capstone state & helpers exported by kcapstone.c for knetbroker.c. */
+extern volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
+extern u64 g_boot_id, g_next_reply_tok, g_live_egress_epoch;
+extern u64 g_space_epoch[4];
+extern u8 g_space_needs_reconcile[4];
+extern u8 g_cap32_tbl[CAP32_LEN];
+extern struct consent_bind g_consent_bind[32];
+extern struct reply_ticket g_tickets[REPLY_TICKET_CAP];
+extern u64 g_ticket_slot_ep[REPLY_TICKET_CAP];
+extern int g_wave3_mode, g_neg_probe_mode;
+
+int cap_dom_is_live_slot(unsigned s);
+int cap_find_live_slot_by_dom_id(u32 dom_id);
+void cap_wake_slot_under_framelock(unsigned s);
+void cap_merge_prov_locked(unsigned slot, u32 hwm, u32 fhwm, u32 sinks);
+void cap_merge_ticket_pending_prov_locked(unsigned slot, const struct reply_ticket *t);
+u64 cap_ticket_ttl_ns(u32 dst_dom_id, u16 opcode);
+int cap_mem_eq(const u8 *a, const u8 *b, u64 n);
+u16 cap_rd_u16(const u8 *p, u64 off);
+
 #endif
