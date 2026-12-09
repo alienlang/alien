@@ -1499,7 +1499,8 @@ private func xaAirOptLvVtF32(_ a: Any?, _ cx: Any?, _ lds: Any?) -> Any? {
             (wop == "l.fadd" || wop == "l.fsub" || wop == "l.fmul" || wop == "l.fmin" || wop == "l.fmax")) {
             let vop = xaAirOptLvMapVop(wop, "f32")
             let lx = xaAirOptLvVtF32Leaf(nth(0, wa), cx, lds)
-            let ly = xaAirOptLvVtF32Leaf(nth(1, wa), cx, lds)
+            let ly0 = xaAirOptLvVtF32Leaf(nth(1, wa), cx, lds)
+            let ly = ((pairp(ly0) && ly0.0 == "l" && (vop == "v.min" || vop == "v.max")) ? ["o", "v.add", ly0, ["if32-nz"]] : ly0)
             if (vop != nil && lx != nil && ly != nil) {
                 return ["o", vop, lx, ly]
             } else {
