@@ -1035,10 +1035,14 @@ static uint64_t parse_log_seq_from_name(const char *fname) {
     const char *p = fname + 4u;
     uint64_t val = 0u;
     while (*p >= '0' && *p <= '9') {
-        val = val * 10u + (uint64_t)(*p - '0');
+        uint64_t d = (uint64_t)(*p - '0');
+        if (val > (ADM_U60_MAX - d) / 10u) {
+            return 0u;
+        }
+        val = val * 10u + d;
         p++;
     }
-    return val;
+    return (val <= ADM_U60_MAX) ? val : 0u;
 }
 
 int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writable,
@@ -1308,6 +1312,13 @@ int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writab
             goto fail_open;
         }
     }
+    /* Fail closed if OP-INSPECT still returned suspect logs after exhausting all 16 rounds. */
+    if (resp != NULL) {
+        free(resp);
+        resp = NULL;
+        st = ADM_ERR_CORRUPT;
+        goto fail_open;
+    }
 
     /* 4. OP-LOAD (op=5): load every required segment and log file. */
     for (uint32_t i = 0; i < req_cnt; i++) {
@@ -1380,15 +1391,32 @@ int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writab
             st = ADM_ERR_BAD_RECORD;
             goto fail_open;
         }
-        if (eng_w && tslot >= 0 && mb_n == ADM_ADMN_SLOT_BYTES) {
-            st = (int32_t)adm_store_handle_prepare_mutation(h);
-            if (st != ADM_OK) {
+        if (eng_w) {
+            if (!h->writable || (tslot != 0 && tslot != 1) || mb_n != ADM_ADMN_SLOT_BYTES || lname_n == 0u) {
                 free(resp);
+                st = ADM_ERR_BAD_RECORD;
                 goto fail_open;
             }
             char lstr[64];
             memcpy(lstr, lname, lname_n);
             lstr[lname_n] = '\0';
+            if (!adm_engine_file_name_valid(lstr) || strncmp(lstr, "log-", 4u) != 0 ||
+                parse_log_seq_from_name(lstr) == 0u) {
+                free(resp);
+                st = ADM_ERR_BAD_RECORD;
+                goto fail_open;
+            }
+            AdmSlotHeader shdr;
+            if (adm_admn_slot_header(mb, mb_n, &shdr) != ADM_OK) {
+                free(resp);
+                st = ADM_ERR_BAD_RECORD;
+                goto fail_open;
+            }
+            st = (int32_t)adm_store_handle_prepare_mutation(h);
+            if (st != ADM_OK) {
+                free(resp);
+                goto fail_open;
+            }
             st = (int32_t)adm_store_handle_write_file(h, lstr, 0u, lhdr, lhdr_n, true);
             if (st == ADM_OK) {
                 st = (int32_t)adm_store_handle_flush_file(h, lstr);
@@ -1398,12 +1426,6 @@ int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writab
             }
             if (st != ADM_OK) {
                 free(resp);
-                goto fail_open;
-            }
-            AdmSlotHeader shdr;
-            if (adm_admn_slot_header(mb, mb_n, &shdr) != ADM_OK) {
-                free(resp);
-                st = ADM_ERR_BAD_RECORD;
                 goto fail_open;
             }
             free(resp);
@@ -1424,8 +1446,12 @@ int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writab
             free(resp);
             resp = NULL;
         }
-        h->writable = eng_w;
+        h->writable = h->writable && eng_w;
         h->dur_degraded = eng_deg;
+        if (require_writable && !h->writable) {
+            st = ADM_ERR_DURABILITY_UNAVAILABLE;
+            goto fail_open;
+        }
     }
 
     abuf_free(&body);
