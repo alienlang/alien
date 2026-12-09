@@ -1951,6 +1951,89 @@
                (cat (nth 1 r-sl) (nth 2 r-sl)))))
     t))
 
+
+;; Verify [DUP-LINE] catches near-consecutive unindented long prose duplicates while ignoring safe cases.
+(def- test-sync-doc-dup-lines ((root str) (work str)) -> bool (!io !fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/dup_lines_repo"))
+         (long-a (cat "- **Long Prose Line Alpha:** This unindented bullet exceeds one hundred and twenty bytes "
+                      "so exact near-consecutive repetition triggers the duplicate prose guard."))
+         (long-b (cat "- **Long Prose Line Beta:** Another unindented bullet exceeding one hundred and twenty bytes "
+                      "placed between two identical lines within the four-line window."))
+         (ind-a (cat "  - **Shared Sub-Bullet:** An indented table-converted child line exceeding one hundred and twenty "
+                     "bytes that legitimately repeats under distinct parent items."))
+         (_mk (r13-exec (list "mkdir" "-p" (cat repo "/docs"))))
+         (_rm (write-file (cat repo "/README.md") "# Repo\n"))
+         (_dr (write-file (cat repo "/docs/README.md") "# Docs\n\n- [Guide](guide.md)\n"))
+         (_bad (write-file (cat repo "/docs/guide.md")
+                 (cat "# Guide\n\n" long-a "\n" long-b "\n" long-a "\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains (nth 2 r-bad) "[DUP-LINE] docs/guide.md:3 & 5"))
+               "sync-doc-extra catches near-consecutive unindented long prose duplicates"
+               (cat (nth 1 r-bad) (nth 2 r-bad))))
+         (_crlf (write-file (cat repo "/docs/guide.md")
+                  (cat "# Guide\r\n\r\n" long-a "\r\n" long-a "\r\n")))
+         (r-crlf (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (and (fx= (nth 0 r-crlf) 1)
+                              (r13-contains (nth 2 r-crlf) "[DUP-LINE] docs/guide.md:3 & 4"))
+               "sync-doc-extra catches CRLF duplicate long prose lines"
+               (cat (nth 1 r-crlf) (nth 2 r-crlf))))
+         (_ok (write-file (cat repo "/docs/guide.md")
+                (cat "# Guide\n\n"
+                     "- **Parent 1:**\n" ind-a "\n"
+                     "- **Parent 2:**\n" ind-a "\n\n"
+                     "```text\n" long-a "\n" long-a "\n```\n\n"
+                     "<!--\n" long-a "\n" long-a "\n-->\n\n"
+                     long-a "\n\nline 1\nline 2\nline 3\nline 4\n" long-a "\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-extra ignores indented sub-bullets, fenced code, HTML comments, and distant repeats"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
+;; Verify [VERIFY-TARGET-DOC] brace-group summaries (`make verify` `verify-{...}`) stay synced with Makefile.
+(def- test-sync-doc-verify-braces ((root str) (work str)) -> bool (!io !fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/verify_braces_repo"))
+         (_mk (r13-exec (list "mkdir" "-p" (cat repo "/docs"))))
+         (_mf (write-file (cat repo "/Makefile")
+                "verify: all verify-alpha verify-beta verify-gamma\n\t@true\n"))
+         (_rm (write-file (cat repo "/README.md") "# Repo\n"))
+         (_dr (write-file (cat repo "/docs/README.md")
+                "# Docs\n\n- [CLI](cli-and-tooling.md)\n- [Verify](verification-and-security.md)\n"))
+         (_vs (write-file (cat repo "/docs/verification-and-security.md")
+                "# Verify\n\nRuns `verify-alpha`, `verify-beta`, and `verify-gamma`.\n"))
+         (_cli-miss (write-file (cat repo "/docs/cli-and-tooling.md")
+                      (cat "# CLI\n\nMentions `verify-alpha`, `verify-beta`, `verify-gamma`.\n\n"
+                           "- **`make verify` (`verify-{alpha,beta}`):** missing gamma\n")))
+         (r-miss (r13-exec (list runner script "--root" repo "--check")))
+         (_0 (r13-assert (and (fx= (nth 0 r-miss) 1)
+                              (r13-contains (nth 2 r-miss) "verify-{...} summary is missing Makefile verify prerequisite 'verify-gamma'"))
+               "sync-doc-extra catches missing verify prerequisite in brace summary"
+               (cat (nth 1 r-miss) (nth 2 r-miss))))
+         (_cli-extra (write-file (cat repo "/docs/cli-and-tooling.md")
+                       (cat "# CLI\n\nMentions `verify-alpha`, `verify-beta`, `verify-gamma`.\n\n"
+                            "- **`make verify` (`verify-{alpha,beta,gamma,retired}`):** extra target\n")))
+         (r-extra (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (and (fx= (nth 0 r-extra) 1)
+                              (r13-contains (nth 2 r-extra) "verify-{...} summary lists non-prerequisite 'verify-retired'"))
+               "sync-doc-extra catches retired non-prerequisite in brace summary"
+               (cat (nth 1 r-extra) (nth 2 r-extra))))
+         (_cli-ok (write-file (cat repo "/docs/cli-and-tooling.md")
+                    (cat "# CLI\n\nMentions `verify-alpha`, `verify-beta`, `verify-gamma`.\n\n"
+                         "- **`make verify` (`verify-{alpha,beta,gamma}`):** synced\n"
+                         "- Placeholder `make verify` `verify-{target}` is ignored.\n"
+                         "- Sub-target `make verify-alpha` (`verify-{alpha,beta}`) is ignored.\n"
+                         "```sh\n# make verify verify-{stale,only}\n```\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-extra passes on exact brace summary, single placeholder, sub-target, and fenced snippet"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
 ;; Run all R13 script, setup-deps, and ML-runner regression checks inside a private scratch dir and return marker.
 (def main () -> str (!io !fs !exec !try)
   (let* ((root (sys-getcwd))
@@ -1972,6 +2055,8 @@
                  (test-sync-compiler-mod-count-doc root work)
                  (test-sync-subsys-mod-count-doc root work)
                  (test-sync-lean-inventory-doc root work)
+                 (test-sync-doc-dup-lines root work)
+                 (test-sync-doc-verify-braces root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
                  (test-sync-no-table-policy root work)

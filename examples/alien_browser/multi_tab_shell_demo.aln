@@ -2,7 +2,7 @@
 ;;; Build & run: build/alien --lib-dir lib -O2 --file examples/alien_browser/multi_tab_shell_demo.aln --bin /tmp/ab_shell && /tmp/ab_shell --call main
 ;;; Exercises live end-to-end:
 ;;;   1. Real 20-domain AlienOS boot (`os_browser/browser-os-boot`) + 3 isolated tabs in `BrowserShell`:
-;;;      - Tab 0 (`alpha.alien.dev`, CAP_STORAGE): writes KV `"user"="yariv"`, bookmarks, history.
+;;;      - Tab 0 (`alpha.alien.dev`, CAP_STORAGE): writes KV `"session_key"="alpha-secret"`, bookmarks, history.
 ;;;      - Tab 1 (`beta.alien.dev`, CAP_STORAGE): confirms `alpha` KV is strictly invisible (`nil`), writes own KV.
 ;;;      - Tab 2 (`gamma.alien.dev`, Tier-0 `caps none`): confirms `EvStorageSet` denied with `ERR_CAP_STORAGE`.
 ;;;   2. Persists full `ALST1` CRC-32 `StorageSnapshot` to real `os_vfs` at `/browser/profile.alst`
