@@ -29,6 +29,7 @@
 #include <time.h>
 
 #include "vmm_virtio.h"
+#include "vmm_tpm.h"
 
 #define EXIT_NO_KVM 77
 #define PVH_MAGIC 0x336ec578u
@@ -56,6 +57,8 @@ typedef struct {
     uint16_t udp_peer_port;
     const char *kernel, *disk, *script_path, *script_text, *scanout_ppm, *kvm_dev;
     const char *floor_file, *capstone_test;
+    const char *tpm_file, *tpm_seed;
+    int inject_tpm_timeout, inject_tpm_tamper, inject_tpm_dirsync_fail, inject_tpm_stall_ms;
     InpEv inp_evs[MAX_INP_EVENTS];
     int inp_ev_cnt;
 } Opts;
@@ -250,6 +253,12 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg9")) return 109;
     if (!strcmp(name, "neg9_smp")) return 191;
     if (!strcmp(name, "bench_b3")) return 192;
+    if (!strcmp(name, "neg10a_spike")) return 201;
+    if (!strcmp(name, "neg10a_crb")) return 202;
+    if (!strcmp(name, "neg10a_pcr12")) return 203;
+    if (!strcmp(name, "neg10a_pcr13")) return 204;
+    if (!strcmp(name, "neg10a_lattice")) return 205;
+    if (!strcmp(name, "neg10a_wire26")) return 206;
     return 0;
 }
 
@@ -460,7 +469,8 @@ static void write_start_info(int cpus) {
         memset(&bi, 0, sizeof bi);
         memcpy(bi.magic, "AOSBI1\0\0", 8);
         bi.version = 1u;
-        bi.flags = G_BOOT_INFO_FLAG_CAPSTONE | (floor_dev.present ? G_BOOT_INFO_FLAG_FLOOR : 0u);
+        bi.flags = G_BOOT_INFO_FLAG_CAPSTONE |
+                   (g_vtpm.present ? G_BOOT_INFO_FLAG_TPM : (floor_dev.present ? G_BOOT_INFO_FLAG_FLOOR : 0u));
         bi.kernel_size = kimg_size;
         memcpy(bi.kernel_sha256, kimg_sha256, 32);
         bi.test_mode = capstone_test_id(opt.capstone_test);
@@ -1514,8 +1524,13 @@ static int handle_mmio(int i) {
     uint64_t a = run->mmio.phys_addr;
     Vdev *v = NULL;
     uint64_t base = 0;
+    if (a >= G_TPM_CRB_MMIO && a < G_TPM_CRB_MMIO + G_TPM_CRB_SIZE) {
+        if (vtpm_mmio(&g_vtpm, a - G_TPM_CRB_MMIO, run->mmio.is_write, run->mmio.data, run->mmio.len) == 0) return 0;
+    }
     if (a >= G_FLOOR_MMIO && a < G_FLOOR_MMIO + G_FLOOR_MMIO_SIZE) {
-        if (floor_mmio(a - G_FLOOR_MMIO, run->mmio.is_write, run->mmio.data, run->mmio.len) == 0) return 0;
+        if (!g_vtpm.present &&
+            floor_mmio(a - G_FLOOR_MMIO, run->mmio.is_write, run->mmio.data, run->mmio.len) == 0)
+            return 0;
     }
     if (a >= G_VBLK_MMIO && a < G_VBLK_MMIO + G_VDEV_MMIO_SIZE) { v = &blk.dev; base = G_VBLK_MMIO; }
     else if (a >= G_VNET_MMIO && a < G_VNET_MMIO + G_VDEV_MMIO_SIZE) { v = &net.dev; base = G_VNET_MMIO; }
@@ -1808,13 +1823,32 @@ static void usage(void) {
             "       [--nosmap] [--noumip] [--capstone] [--floor-file PATH] [--capstone-test NAME]\n"
             "       [--net-udp-peer IP:PORT] [--net-peer-silent] [--inject-net-tx-hold]\n"
             "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n"
-            "       [--inject-gpu-stall-ms MS] [--inject-inp-overflow]\n");
+            "       [--inject-gpu-stall-ms MS] [--inject-inp-overflow]\n"
+            "       [--tpm-file PATH] [--tpm-seed HEX64] [--inject-tpm-timeout] [--inject-tpm-tamper]\n"
+            "       [--inject-tpm-dirsync-fail] [--inject-tpm-stall-ms MS]\n");
     exit(2);
+}
+static int parse_hex32(const char *s, uint8_t out[32]) {
+    if (!s || strlen(s) != 64) return -1;
+    for (int i = 0; i < 32; i++) {
+        unsigned hi = 0, lo = 0;
+        char c0 = s[i * 2], c1 = s[i * 2 + 1];
+        if (c0 >= '0' && c0 <= '9') hi = (unsigned)(c0 - '0');
+        else if (c0 >= 'a' && c0 <= 'f') hi = (unsigned)(c0 - 'a' + 10);
+        else if (c0 >= 'A' && c0 <= 'F') hi = (unsigned)(c0 - 'A' + 10);
+        else return -1;
+        if (c1 >= '0' && c1 <= '9') lo = (unsigned)(c1 - '0');
+        else if (c1 >= 'a' && c1 <= 'f') lo = (unsigned)(c1 - 'a' + 10);
+        else if (c1 >= 'A' && c1 <= 'F') lo = (unsigned)(c1 - 'A' + 10);
+        else return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
 }
 static void parse_args(int argc, char **argv) {
     enum {
         S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_INPDELAY, S_TABDELAY, S_PIN, S_KVM,
-        S_FLOOR, S_CAPTEST, S_STALL, S_GPUSTALL, S_UDPPEER, S_N
+        S_FLOOR, S_CAPTEST, S_STALL, S_GPUSTALL, S_UDPPEER, S_TPMFILE, S_TPMSEED, S_TPMSTALL, S_N
     };
     int seen[S_N] = {0};
     opt.cpus = 1;
@@ -1834,7 +1868,10 @@ static void parse_args(int argc, char **argv) {
                    : !strcmp(a, "--floor-file") ? S_FLOOR : !strcmp(a, "--capstone-test") ? S_CAPTEST
                    : !strcmp(a, "--inject-blk-stall-ms") ? S_STALL
                    : !strcmp(a, "--inject-gpu-stall-ms") ? S_GPUSTALL
-                   : !strcmp(a, "--net-udp-peer") ? S_UDPPEER : -1;
+                   : !strcmp(a, "--net-udp-peer") ? S_UDPPEER
+                   : !strcmp(a, "--tpm-file") ? S_TPMFILE
+                   : !strcmp(a, "--tpm-seed") ? S_TPMSEED
+                   : !strcmp(a, "--inject-tpm-stall-ms") ? S_TPMSTALL : -1;
         if (!strcmp(a, "--net-echo")) opt_flag(&opt.net_echo);
         else if (!strcmp(a, "--quiet")) opt_flag(&opt.quiet);
         else if (!strcmp(a, "--nosmap")) opt_flag(&opt.mask_smap);
@@ -1844,6 +1881,9 @@ static void parse_args(int argc, char **argv) {
         else if (!strcmp(a, "--inject-inp-overflow")) opt_flag(&opt.inject_inp_overflow);
         else if (!strcmp(a, "--net-peer-silent")) opt_flag(&opt.net_peer_silent);
         else if (!strcmp(a, "--inject-net-tx-hold")) opt_flag(&opt.inject_net_tx_hold);
+        else if (!strcmp(a, "--inject-tpm-timeout")) opt_flag(&opt.inject_tpm_timeout);
+        else if (!strcmp(a, "--inject-tpm-tamper")) opt_flag(&opt.inject_tpm_tamper);
+        else if (!strcmp(a, "--inject-tpm-dirsync-fail")) opt_flag(&opt.inject_tpm_dirsync_fail);
         else if (slot < 0 || !v || (slot != S_INP && seen[slot]++)) usage();
         else {
             ++i;
@@ -1865,6 +1905,9 @@ static void parse_args(int argc, char **argv) {
             case S_STALL: opt.inject_blk_stall_ms = opt_int(v, 0, 5000); break;
             case S_GPUSTALL: opt.inject_gpu_stall_ms = opt_int(v, 0, 5000); break;
             case S_UDPPEER: parse_udp_peer(v); break;
+            case S_TPMFILE: opt.tpm_file = opt_path(v); break;
+            case S_TPMSEED: opt.tpm_seed = v; break;
+            case S_TPMSTALL: opt.inject_tpm_stall_ms = opt_int(v, 0, 5000); break;
             default: opt.kvm_dev = opt_path(v); break;
             }
         }
@@ -1875,8 +1918,14 @@ static void parse_args(int argc, char **argv) {
     if (!opt.capstone &&
         (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test || seen[S_INPDELAY] || seen[S_TABDELAY] ||
          seen[S_GPUSTALL] || opt.inject_inp_overflow || opt.inp_ev_cnt > 1 ||
-         seen[S_UDPPEER] || opt.net_peer_silent || opt.inject_net_tx_hold))
+         seen[S_UDPPEER] || opt.net_peer_silent || opt.inject_net_tx_hold ||
+         seen[S_TPMFILE] || seen[S_TPMSEED] || opt.inject_tpm_timeout || opt.inject_tpm_tamper ||
+         opt.inject_tpm_dirsync_fail || seen[S_TPMSTALL]))
         usage();
+    if (opt.tpm_seed) {
+        uint8_t tmp_seed[32];
+        if (!opt.tpm_file || parse_hex32(opt.tpm_seed, tmp_seed) != 0) usage();
+    }
     if (opt.capstone_test) {
         size_t n = strlen(opt.capstone_test);
         if (n == 0 || n >= 64) usage();
@@ -1959,6 +2008,20 @@ int main(int argc, char **argv) {
     if (elf_prepare(opt.kernel, &kimg) != 0) return 1;
     if (disk_prepare() != 0) return 1;
     if (floor_prepare() != 0) return 1;
+    if (opt.tpm_file) {
+        if (vtpm_init(&g_vtpm, opt.tpm_file) != 0) {
+            fprintf(stderr, "kvm_unified: failed to init vTPM %s\n", opt.tpm_file);
+            return 1;
+        }
+        if (opt.tpm_seed) {
+            parse_hex32(opt.tpm_seed, g_vtpm.seed);
+            g_vtpm.has_seed = 1;
+        }
+        g_vtpm.inject_timeout = opt.inject_tpm_timeout;
+        g_vtpm.inject_tamper = opt.inject_tpm_tamper;
+        g_vtpm.inject_dirsync_fail = opt.inject_tpm_dirsync_fail;
+        g_vtpm.inject_stall_ms = opt.inject_tpm_stall_ms;
+    }
     int rc = vm_create(), sv[2];
     if (rc) return rc;
     if (devices_create(sv) != 0) return 1;
@@ -2012,5 +2075,6 @@ int main(int argc, char **argv) {
                 (unsigned long long)atomic_load(&echoed));
     if (opt.capstone && gpu.b1_logged)
         fprintf(stderr, "cap_b1_wall_us=%" PRIu64 "\n", (uint64_t)(gpu.b1_wall_ns / 1000u));
+    vtpm_shutdown(&g_vtpm);
     return code;
 }
