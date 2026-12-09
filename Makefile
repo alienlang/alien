@@ -1276,13 +1276,17 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # BlobRef streaming, SIG-HYBRID-1, the boot KDF, the os_init policy checks and tools/scripts/alien-pkg.aln against
 # every Appendix C vector they own), then tests/run_os_vboot_test.aln (lib/os_boot_ctl.aln AOSC codec, selection,
 # transitions, BootBackend execution over the shared AlienFS NOR SimMedia fixture, FloorPort sequencing, anchor-copy
-# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln). FAILS, exit 1, if lean is missing from PATH.
+# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln), then tests/run_os_keystore_tpm_s1_test.aln
+# (lib/os_keystore_tpm_wire.aln and lib/os_keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
+# creation checks, Section 6.2 (i)-(v) verification, 10-step PROVISION and crash cuts over an in-process TCG TPM 2.0
+# emulator; external reference TPM simulator hostile-transport validation remains pending). FAILS, exit 1, if lean is missing.
 verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_codec_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln
+	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln
 
 # Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
 # 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
@@ -1294,6 +1298,7 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln
@@ -1354,6 +1359,10 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_otp.aln --bin "$$tmp/os_hal_otp.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_time.aln --bin "$$tmp/os_time.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_time_auth.aln --bin "$$tmp/os_time_auth.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_rng.aln --bin "$$tmp/os_rng.bin"; \
@@ -1363,6 +1372,7 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln

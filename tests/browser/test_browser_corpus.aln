@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 52-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 58-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -21,6 +21,9 @@
 ;;;  47..52. V10 OS-Integrated Corpus (zero-cap PDF spec w/ safe links, <audio> WAV podcast player, <details>/<summary>+
 ;;;          <select> API docs, sticky-header + flex-wrap dashboard, querySelectorAll + localStorage SPA, and
 ;;;          AlienOS AOSN1+AOSD1 confined tab shell page)
+;;;  53..58. V11 Real-Web Corpus (CSS Grid + var()/calc() dashboard, Wikipedia colspan/rowspan infobox table,
+;;;          position:fixed z-index header + scrolled article, interactive textarea/checkbox/radio/select form,
+;;;          long-form Reader Mode essay w/ article/pre/code/blockquote, and dynamic classList/dataset/SVG/JPEG widget)
 ;;; Build & run:
 ;;;   build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin /tmp/tcorp && /tmp/tcorp --call main
 
@@ -237,7 +240,9 @@
          (p (run-v81-corpus-39-42 p lims))
          (p (run-v9-corpus-43-46 p lims))
          (p (run-v10-corpus-47-49 p lims))
-         (p (run-v10-corpus-50-52 p orig lims)))
+         (p (run-v10-corpus-50-52 p orig lims))
+         (p (run-v11-corpus-53-55 p lims))
+         (p (run-v11-corpus-56-58 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -1168,4 +1173,155 @@
                     (= (vs/sec-aosd1-tab-sub-ok 1 1 3 0) 0)
                     (= (vs/sec-aosd1-tab-sub-ok 1 0 3 1) 0)))
          (p (check ok52 "52-alienos-aosn1-aosd1-confined-tab-shell" p)))
+    p))
+
+;; V11 real-world corpus pages 53..55 (CSS Grid+var()/calc() dashboard, Wikipedia colspan/rowspan table, fixed header+scrolled article).
+(def- run-v11-corpus-53-55 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 53. Modern CSS Grid dashboard with CSS var(--accent) + calc() spacing
+         (h53 (cat "<!doctype html><html><head><title>V11 CSS Grid + Var Dashboard</title><style>"
+                   ":root{--accent:#38bdf8;--gap:12px;--card-bg:#161b22}"
+                   "body{background:#0d1117;color:#e6edf3;font-family:sans-serif;padding:calc(var(--gap) + 4px)}"
+                   ".dash{display:grid;grid-template-columns:repeat(3, 1fr);gap:var(--gap)}"
+                   ".tile{background:var(--card-bg);border:1px solid var(--accent);border-radius:8px;padding:calc(var(--gap) * 1)}"
+                   "a{color:var(--accent)}</style></head><body>"
+                   "<h1>Telemetry Grid</h1><div class=\"dash\">"
+                   "<div class=\"tile\"><h3>Proofs</h3><p>408 Lean 4 Theorems</p><a href=\"/proofs\">Audit</a></div>"
+                   "<div class=\"tile\"><h3>Fuzz Gate</h3><p>6.5M Hostile Trials</p><a href=\"/fuzz\">Logs</a></div>"
+                   "<div class=\"tile\"><h3>WAL Cap</h3><p>2 MiB / 4096 Frames</p><a href=\"/wal\">Spec</a></div>"
+                   "</div></body></html>"))
+         (r53 (v8-corpus-run "https://grid.alien.dev/v11" h53 t lims))
+         (bs53 (we/webpage-boxes (car r53)))
+         (ok53 (and (cdr r53)
+                    (equal (we/webpage-title (car r53)) "V11 CSS Grid + Var Dashboard")
+                    (boxes-have-text? bs53 0 (len bs53) "408 Lean 4 Theorems")
+                    (>= (boxes-link-count bs53 0 (len bs53) 0) 3)
+                    (= (vs/sec-css-var-depth-ok 4 16 0) 1)
+                    (= (vs/sec-css-var-depth-ok 4 16 1) 0)))
+         (p (check ok53 "53-modern-css-grid-var-calc-dashboard" p0))
+
+         ;; 54. Wikipedia-style complex <table> infobox with colspan/rowspan
+         (h54 (cat "<!doctype html><html><head><title>AlienBrowser - Encyclopedia</title><style>"
+                   "body{background:#fff;color:#202122;font-family:sans-serif;padding:16px}"
+                   "table.infobox{border-collapse:collapse;border:1px solid #a2a9b1;background:#f8f9fa;width:340px}"
+                   "th,td{border:1px solid #a2a9b1;padding:6px 8px;font-size:13px}"
+                   "th{background:#eaecf0;text-align:left}a{color:#0645ad}</style></head><body>"
+                   "<h1>AlienBrowser</h1>"
+                   "<table class=\"infobox\">"
+                   "<tr><th colspan=\"2\">AlienBrowser V11</th></tr>"
+                   "<tr><th rowspan=\"2\">Architecture</th><td>Pure Alien S-Expression Engine</td></tr>"
+                   "<tr><td>Zero Ambient Authority Sandbox</td></tr>"
+                   "<tr><th>Formal Proofs</th><td>408 Public Lean 4 Theorems</td></tr>"
+                   "<tr><th>License</th><td><a href=\"/wiki/Open_source\">Open Source</a></td></tr>"
+                   "</table>"
+                   "<p>See also: <a href=\"/wiki/Capability-based_security\">Capability-based security</a>.</p>"
+                   "</body></html>"))
+         (r54 (v8-corpus-run "https://wiki.alien.dev/AlienBrowser" h54 nil lims))
+         (bs54 (we/webpage-boxes (car r54)))
+         (ok54 (and (cdr r54)
+                    (equal (we/webpage-title (car r54)) "AlienBrowser - Encyclopedia")
+                    (boxes-have-text? bs54 0 (len bs54) "AlienBrowser V11")
+                    (boxes-have-text? bs54 0 (len bs54) "408 Public")
+                    (>= (boxes-link-count bs54 0 (len bs54) 0) 2)))
+         (p (check ok54 "54-wikipedia-complex-table-colspan-rowspan" p))
+
+         ;; 55. Fixed top navigation header (position: fixed; z-index: 100) + long scrolled article
+         (h55 (cat "<!doctype html><html><head><title>V11 Fixed Header Article</title><style>"
+                   "body{background:#fff;color:#111827;font-family:sans-serif;margin:0;padding-top:52px}"
+                   "nav{position:fixed;top:0;left:0;right:0;z-index:100;background:#111827;color:#f9fafb;padding:12px 16px}"
+                   "nav a{color:#93c5fd;margin-right:12px}main{padding:16px;line-height:1.6}</style></head><body>"
+                   "<nav><b>AlienDocs</b> <a href=\"/guide\">Guide</a> <a href=\"/sec\">Security</a></nav>"
+                   "<main><h1>Deep Scroll Navigation Architecture</h1>"
+                   "<p>Section 1: Fixed headers remain anchored at y=0 while content scrolls beneath them.</p>"
+                   "<p>Section 2: Display list z-index sorting keeps navigation overlays above body text.</p>"
+                   "<p>Section 3: Deterministic strip scrolling avoids full relayout on scroll events.</p>"
+                   "<p>Section 4: All viewport coordinates remain bounded in Q4 fixed-point precision.</p>"
+                   "<p>Section 5: Verified bounds prevent integer overflow under extreme scroll offsets.</p>"
+                   "</main></body></html>"))
+         (r55 (v8-corpus-run "https://docs.alien.dev/fixed-nav" h55 nil lims))
+         (pg55 (car r55))
+         (bs55 (we/webpage-boxes pg55))
+         ((sb55 !u8-vec) (r/buf-make 400 225))
+         (sb55p (we/web-paint-page! sb55 400 225 16 80 pg55 nil nil nil nil nil nil))
+         (ok55 (and (cdr r55)
+                    (equal (we/webpage-title pg55) "V11 Fixed Header Article")
+                    (boxes-have-text? bs55 0 (len bs55) "Deep Scroll Navigation Architecture")
+                    (>= (boxes-link-count bs55 0 (len bs55) 0) 2)
+                    (buf-nonblank? sb55p 4 (* 400 225 4) (u8-vec-ref sb55p 0) (u8-vec-ref sb55p 1) (u8-vec-ref sb55p 2))))
+         (p (check ok55 "55-fixed-header-zindex-and-long-scrolled-article" p)))
+    p))
+
+;; V11 real-world corpus pages 56..58 (interactive form controls, Reader Mode technical essay, classList/dataset/SVG/JPEG widget).
+(def- run-v11-corpus-56-58 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 56. Interactive form with <textarea>, checkbox, radio, and <select>
+         (h56 (cat "<!doctype html><html><head><title>V11 Security Audit Form</title><style>"
+                   "body{background:#f8fafc;color:#0f172a;font-family:sans-serif;padding:16px}"
+                   "form{background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:14px}"
+                   "label{display:block;margin:8px 0 4px;font-weight:bold}</style></head><body>"
+                   "<h1>Sandbox Policy Configuration</h1>"
+                   "<form action=\"https://policy.alien.dev/apply\" method=\"get\">"
+                   "<label>Policy Notes</label><textarea name=\"notes\" rows=\"3\">Zero ambient authority enabled.</textarea>"
+                   "<label><input type=\"checkbox\" name=\"strict\" checked> Enforce strict HTTPS fetch</label>"
+                   "<label><input type=\"radio\" name=\"tier\" value=\"0\" checked> Tier 0 (Zero-Cap)</label>"
+                   "<label><input type=\"radio\" name=\"tier\" value=\"1\"> Tier 1 (Pure JS)</label>"
+                   "<label>WAL Profile</label><select name=\"wal\">"
+                   "<option value=\"compact\" selected>2 MiB / 4096 Frames</option>"
+                   "<option value=\"minimal\">256 KiB / 512 Frames</option></select>"
+                   "<button type=\"submit\">Apply Policy</button></form></body></html>"))
+         (r56 (v8-corpus-run "https://policy.alien.dev/form" h56 nil lims))
+         (bs56 (we/webpage-boxes (car r56)))
+         (ok56 (and (cdr r56)
+                    (equal (we/webpage-title (car r56)) "V11 Security Audit Form")
+                    (boxes-have-text? bs56 0 (len bs56) "Sandbox Policy Configuration")
+                    (= (vs/sec-form-url-ok 1 32) 1)
+                    (= (vs/sec-wal-budget-ok 1048576 1024 2097152 4096) 1)
+                    (= (vs/sec-wal-budget-ok 3000000 1024 2097152 4096) 0)))
+         (p (check ok56 "56-interactive-form-textarea-checkbox-radio-select" p0))
+
+         ;; 57. Long-form technical essay suitable for 1-click Reader Mode
+         (h57 (cat "<!doctype html><html><head><title>Formal Verification of Web Engines</title><style>"
+                   "body{background:#fff;color:#1f2328;font-family:serif;padding:18px}"
+                   "article{max-width:680px}blockquote{border-left:4px solid #0969da;padding-left:12px;color:#57606a}"
+                   "pre{background:#f6f8fa;padding:10px;border-radius:6px}code{font-family:monospace}</style></head><body>"
+                   "<article><h1>Formal Verification of Web Engines</h1>"
+                   "<h2>1. Decidable Scalar Security Kernels</h2>"
+                   "<p>Extracting pure scalar policy gates directly to Lean 4 eliminates trust gaps between specification and runtime.</p>"
+                   "<blockquote>Security boundaries should fail closed by construction, not by convention.</blockquote>"
+                   "<h2>2. Cycle-Free CSS Variable Resolution</h2>"
+                   "<pre><code>(sec-css-var-depth-ok depth 16 visited-hit)</code></pre>"
+                   "<p>Every recursive step strictly shrinks the remaining depth measure, guaranteeing termination in at most 16 hops.</p>"
+                   "<p>Reference: <a href=\"/papers/verified-browser\">Technical Report</a>.</p></article></body></html>"))
+         (r57 (v8-corpus-run "https://journal.alien.dev/verified-engines" h57 nil lims))
+         (bs57 (we/webpage-boxes (car r57)))
+         (ok57 (and (cdr r57)
+                    (equal (we/webpage-title (car r57)) "Formal Verification of Web Engines")
+                    (boxes-have-text? bs57 0 (len bs57) "Decidable Scalar Security Kernels")
+                    (boxes-have-text? bs57 0 (len bs57) "fail closed by construction")
+                    (>= (boxes-link-count bs57 0 (len bs57) 0) 1)))
+         (p (check ok57 "57-longform-technical-essay-reader-mode" p))
+
+         ;; 58. Dynamic DOM widget using classList, dataset, data-*, inline SVG + JPEG <img> tag
+         (h58 (cat "<!doctype html><html><head><title>V11 Dynamic DOM &amp; Media Widget</title><style>"
+                   "body{background:#0f172a;color:#f1f5f9;font-family:sans-serif;padding:16px}"
+                   ".card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:12px}"
+                   ".active{border-color:#38bdf8}</style></head><body>"
+                   "<div id=\"w58\" class=\"card\" data-tier=\"0\" data-status=\"ready\">"
+                   "<h2>Dynamic Asset Card</h2>"
+                   "<svg width=\"48\" height=\"24\" viewBox=\"0 0 48 24\"><rect x=\"0\" y=\"0\" width=\"48\" height=\"24\" fill=\"#38bdf8\"/></svg>"
+                   "<img src=\"https://cdn.alien.dev/thumb.jpg\" alt=\"Verified Thumbnail\" width=\"64\" height=\"48\">"
+                   "<p id=\"st58\">Widget ready</p></div>"
+                   "<script>var w = document.getElementById('w58'); "
+                   "if (w && w.classList) { w.classList.add('active'); } "
+                   "document.getElementById('st58').textContent = 'Widget active (tier 0)';</script>"
+                   "</body></html>"))
+         (r58 (v8-corpus-run "https://widgets.alien.dev/v11" h58 t lims))
+         (bs58 (we/webpage-boxes (car r58)))
+         (ok58 (and (cdr r58)
+                    (equal (we/webpage-title (car r58)) "V11 Dynamic DOM & Media Widget")
+                    (boxes-have-text? bs58 0 (len bs58) "Dynamic Asset Card")
+                    (boxes-have-text? bs58 0 (len bs58) "Widget active (tier 0)")
+                    (= (vs/sec-timer-queue-ok 4 32 250 1000) 1)
+                    (= (vs/sec-timer-queue-ok 32 32 250 1000) 0)
+                    (= (vs/sec-fetch-cap-ok 1 1 1 1) 1)
+                    (= (vs/sec-fetch-cap-ok 2 1 1 1) 0)))
+         (p (check ok58 "58-dynamic-dom-classlist-dataset-svg-jpeg-widget" p)))
     p))

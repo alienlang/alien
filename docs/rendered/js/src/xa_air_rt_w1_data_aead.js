@@ -7919,10 +7919,10 @@ function xaAirRtW1dEccInv() {
         [
           [sym("st"), sym("ptr"), [sym("alloca"), 400n]],
           [sym("fp"), sym("ptr"), sym("st")],
-          [sym("gp"), sym("ptr"), [sym("+"), sym("st"), 80n]],
-          [sym("dv"), sym("ptr"), [sym("+"), sym("st"), 160n]],
-          [sym("ev"), sym("ptr"), [sym("+"), sym("st"), 240n]],
-          [sym("mp"), sym("ptr"), [sym("+"), sym("st"), 320n]],
+          [sym("gp"), sym("ptr"), [sym("ptr+"), sym("st"), 80n]],
+          [sym("dv"), sym("ptr"), [sym("ptr+"), sym("st"), 160n]],
+          [sym("ev"), sym("ptr"), [sym("ptr+"), sym("st"), 240n]],
+          [sym("mp"), sym("ptr"), [sym("ptr+"), sym("st"), 320n]],
           [sym("src"), sym("ptr"), [sym("i64->ptr"), sym("ap")]],
           [sym("dst"), sym("ptr"), [sym("i64->ptr"), sym("dp")]],
           [sym("mask"), sym("i64"), 67108863n],
@@ -8510,7 +8510,7 @@ function xaAirRtW1dEccInvPub() {
         [
           [sym("xy"), sym("ptr"), [sym("alloca"), 64n]],
           [sym("xp"), sym("ptr"), sym("xy")],
-          [sym("yp"), sym("ptr"), [sym("+"), sym("xy"), 32n]],
+          [sym("yp"), sym("ptr"), [sym("ptr+"), sym("xy"), 32n]],
           [sym("s"), sym("ptr"), [sym("i64->ptr"), sym("ap")]],
           [sym("dst"), sym("ptr"), [sym("i64->ptr"), sym("dp")]],
           [sym("a0"), sym("i64"), [sym("load"), sym("i64"), sym("s"), 0n]],
