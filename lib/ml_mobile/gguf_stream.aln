@@ -339,12 +339,21 @@
   (def- split-strs ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
     (if (null xs) (cons a b) (split-strs (cdr xs) b (cons (car xs) a))))
 
-  ;; Merge two sorted string lists.
-  (def- merge-strs ((a (list str)) (b (list str))) -> (list str)
+  ;; Prepend reversed string accumulator onto tail (tail-recursive).
+  (def- rev-app-strs ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (rev-app-strs (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of two sorted string lists (O(1) stack for up to 65,536 keys/tensors).
+  (def- merge-strs-acc ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
     (cond
-      ((null a) b) ((null b) a)
-      ((str-lt-p (car b) (car a)) (cons (car b) (merge-strs a (cdr b))))
-      (t (cons (car a) (merge-strs (cdr a) b)))))
+      ((null a) (rev-app-strs acc b))
+      ((null b) (rev-app-strs acc a))
+      ((str-lt-p (car b) (car a)) (merge-strs-acc a (cdr b) (cons (car b) acc)))
+      (t (merge-strs-acc (cdr a) b (cons (car a) acc)))))
+
+  ;; Merge two sorted string lists without recursion depth O(N).
+  (def- merge-strs ((a (list str)) (b (list str))) -> (list str)
+    (merge-strs-acc a b nil))
 
   ;; True when a sorted string list contains adjacent duplicates.
   (def- has-adj-dup-str ((xs (list str))) -> bool
@@ -401,12 +410,22 @@
     -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
     (if (null xs) (cons a b) (split-ranges (cdr xs) b (cons (car xs) a))))
 
-  ;; Merge two sorted range lists.
-  (def- merge-ranges ((a (list (pair i64 i64))) (b (list (pair i64 i64)))) -> (list (pair i64 i64))
+  ;; Prepend reversed range accumulator onto tail (tail-recursive).
+  (def- rev-app-ranges ((rev (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rev) tail (rev-app-ranges (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of two sorted range lists (O(1) stack for up to 65,536 tensors).
+  (def- merge-ranges-acc ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
+                          (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (cond
-      ((null a) b) ((null b) a)
-      ((fx<= (car (car a)) (car (car b))) (cons (car a) (merge-ranges (cdr a) b)))
-      (t (cons (car b) (merge-ranges a (cdr b))))))
+      ((null a) (rev-app-ranges acc b))
+      ((null b) (rev-app-ranges acc a))
+      ((fx<= (car (car a)) (car (car b))) (merge-ranges-acc (cdr a) b (cons (car a) acc)))
+      (t (merge-ranges-acc a (cdr b) (cons (car b) acc)))))
+
+  ;; Merge two sorted range lists without recursion depth O(N).
+  (def- merge-ranges ((a (list (pair i64 i64))) (b (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (merge-ranges-acc a b nil))
 
   ;; True when any two sorted half-open byte ranges overlap.
   (def- ranges-overlap-p ((rs (list (pair i64 i64)))) -> bool
