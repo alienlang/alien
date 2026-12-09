@@ -3027,6 +3027,14 @@ func xrtMtMlJobs(cfg any) any {
 			300,
 		),
 		xrtCmdJob(
+			"native-elf-diet",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/native_elf_diet_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
+		xrtCmdJob(
 			"wasm32-serial-par-r6",
 			"",
 			xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", nil),

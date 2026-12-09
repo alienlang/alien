@@ -1740,14 +1740,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+/// Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
 // local
 [[nodiscard]] AlVal xa_be_a64_standalone_jit_stubs(auto alts, auto fns, auto acc) {
   if (al_is_null(alts)) {
     return acc;
   } else {
     const auto edge = al_head(alts);
-    const auto next = al_if(al_truthy(xa_air_rt_find_fn(fns, al_tail(edge))), [&]() { return al_cons(al_list(al_sym("lbl"), al_head(edge)), al_cons(al_list(al_sym("b"), al_tail(edge)), acc)); }, [&]() { return acc; });
+    const auto next = [&]() -> AlVal {
+      if (al_truthy(xa_air_rt_find_fn(fns, al_tail(edge))) &&
+        (!(al_truthy(xa_air_rt_find_fn(fns, al_head(edge)))))) {
+        return al_cons(al_list(al_sym("lbl"), al_head(edge)), al_cons(al_list(al_sym("b"), al_tail(edge)), acc));
+      } else {
+        return acc;
+      }
+    }();
     return xa_be_a64_standalone_jit_stubs(al_tail(alts), fns, next);
   }
 }
