@@ -25,11 +25,12 @@
 ;; Pure suites run with --caps none --strict-types -O2; effect suites invoke host toolchains.
 (def- pure-suites () -> (list str)
   (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
-        "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"))
+        "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"
+        "voice_alloc_test.aln" "manifest_test.aln"))
 
-;; Effectful suites (toolchain audits and differential oracles).
+;; Effectful suites (toolchain audits, differential oracles, and Linux RT harness).
 (def- effect-suites () -> (list str)
-  (list "c11_oracle_test.aln"))
+  (list "c11_oracle_test.aln" "linux_rt_test.aln"))
 
 ;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
 (def- suites () -> (list str) (append (pure-suites) (effect-suites)))
@@ -159,10 +160,14 @@
                         "")))
     (list (str (at r 0)) (cat (at r 1) (at r 2)))))
 
+;; Write text to dir/fname and verify it; returns (exit-code combined-output).
+(def- verify-copy-as ((root str) (lean-bin str) (dir str) (fname str) (text str)) -> (list str) (!io !fs !exec)
+  (let ((p (sh/path-join dir fname)))
+    (progn (write-file p text) (verify-file root lean-bin p))))
+
 ;; Write text to dir/AdspCertificates.lean and verify it; returns (exit-code combined-output).
 (def- verify-copy ((root str) (lean-bin str) (dir str) (text str)) -> (list str) (!io !fs !exec)
-  (let ((p (sh/path-join dir "AdspCertificates.lean")))
-    (progn (write-file p text) (verify-file root lean-bin p))))
+  (verify-copy-as root lean-bin dir "AdspCertificates.lean" text))
 
 ;; Print a gate failure and return nil.
 (def- gate-fail ((msg str)) -> bool !io
@@ -241,9 +246,13 @@
                             " required theorems present, statement contract unchanged; 10 model negatives rejected"))
                 t)))))
 
-;; True when run_verify rejected a copy for the expected reason.
+;; True when run_verify rejected a copy of fname for the expected reason.
+(def- rejected-file-for ((r (list str)) (fname str) (why str)) -> bool
+  (and (not (equal (at r 0) "0")) (s/contains (at r 1) (cat "[REJECT] " fname ": ")) (s/contains (at r 1) why)))
+
+;; True when run_verify rejected a copy of AdspCertificates.lean for the expected reason.
 (def- rejected-for ((r (list str)) (why str)) -> bool
-  (and (not (equal (at r 0) "0")) (s/contains (at r 1) "[REJECT] AdspCertificates.lean: ") (s/contains (at r 1) why)))
+  (rejected-file-for r "AdspCertificates.lean" why))
 
 ;; True when text reports `lean exited 1` exactly (a Lean error), not another exit status such as a timeout.
 (def- lean-exit1-p ((text str) (from i64)) -> bool
@@ -294,12 +303,130 @@
 (def- read-opt ((root str) (rel str)) -> (? str) !fs-ro
   (let ((p (sh/path-join root rel))) (if (sh/file-p p) (read-file p) nil)))
 
+;; Verify bench/verify/audio_rt/AdspHelpers.lean on a private snapshot with negative tests (injected sorry,
+;; dropped axiom report, and broken proof).
+(def- gate-helpers-lean ((root str) (lean-bin str) (helpers-opt (? str))) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_helpers_gate"))
+        (helpers (if (null helpers-opt) "" helpers-opt)))
+    (cond
+      ((null helpers-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspHelpers.lean"))
+      ((null tdir) (gate-fail "cannot create a temporary directory for AdspHelpers"))
+      (t
+       (let* ((n (len (cert/cert-theorem-names helpers)))
+              (ok-line (cat "[OK] AdspHelpers.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+              (r0 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" helpers))
+              (sorry-copy (replace-once helpers "  cases xs <;> rfl\n" "  sorry\n"))
+              (drop-copy (replace-once helpers "#print axioms AdspHelpers.voice_alloc_unique\n" ""))
+              (broken-copy (replace-once helpers "  cases xs <;> rfl\n" "  rfl\n"))
+              (r1 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" sorry-copy))
+              (r2 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" drop-copy))
+              (r3 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" broken-copy))
+              (_ (sh/rm-rf tdir)))
+         (cond
+           ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
+            (gate-fail (cat "run_verify rejected AdspHelpers.lean:\n" (at r0 1))))
+           ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+            (gate-fail "negative test setup: a mutation target is missing from AdspHelpers.lean"))
+           ((not (rejected-file-for r1 "AdspHelpers.lean" "forbidden token(s) [sorry]"))
+            (gate-fail "AdspHelpers.lean: an injected sorry was not rejected as such"))
+           ((not (rejected-file-for r2 "AdspHelpers.lean" "without a '#print axioms' command: AdspHelpers.voice_alloc_unique"))
+            (gate-fail "AdspHelpers.lean: a dropped axiom report was not rejected as such"))
+           ((not (and (rejected-file-for r3 "AdspHelpers.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
+                      (not (s/contains (at r3 1) "timed out"))))
+            (gate-fail "AdspHelpers.lean: a broken proof was not rejected by a Lean error"))
+           (t (progn (print (cat "[OK] verify-audio-rt: AdspHelpers.lean " (str n)
+                                 " theorems verified on a private snapshot (voice_alloc_unique + voice_alloc_bounded); "
+                                 "negative controls rejected"))
+                     t))))))))
+
+;; Extract lib/audio_rt/voice_alloc.aln via alien --expand-macros + alien-lean --roots; returns text or nil.
+(def- extract-voice-alloc ((root str)) -> (? str) (!io !fs !fs-ro !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_va_ext")))
+    (if (null tdir)
+      nil
+      (let* ((exp-p (sh/path-join tdir "voice_alloc.expanded.aln"))
+             (lean-p (sh/path-join tdir "voice_alloc.lean"))
+             (roots (cat "audio_rt.voice_alloc/va-word32,audio_rt.voice_alloc/va-age-next,"
+                         "audio_rt.voice_alloc/va-age-elapsed,audio_rt.voice_alloc/va-find-note,"
+                         "audio_rt.voice_alloc/va-find-free,audio_rt.voice_alloc/va-find-oldest,"
+                         "audio_rt.voice_alloc/va-pick-voice,audio_rt.voice_alloc/va-assign-at,"
+                         "audio_rt.voice_alloc/va-set-age,audio_rt.voice_alloc/va-alloc-steps"))
+             (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros"
+                                    "--file" (sh/path-join root "lib/audio_rt/voice_alloc.aln")
+                                    "--lib-dir" (sh/path-join root "lib") "--out" exp-p)
+                              ""))
+             (r2 (if (fx= (at r1 0) 0)
+                   (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp-p
+                                      "--roots" roots "--module" "AdspHelpers" "--import-prelude"
+                                      "--out" lean-p)
+                                "")
+                   (vec 1 "" "")))
+             (txt (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p lean-p)) (read-file lean-p) nil))
+             (_ (sh/rm-rf tdir)))
+        txt))))
+
+;; True when a mutated helpers copy is rejected by source/extraction checks or the frozen helpers contract.
+(def- helpers-rejected-p ((htext str) (extracted str) (hcontract str)) -> bool
+  (or (not (null (cert/cert-helpers-violations htext extracted)))
+      (not (equal (cert/cert-helpers-spec htext) hcontract))))
+
+;; Static freshness, source-rule, contract, and 7 negative controls on the exact AdspHelpers.lean snapshot.
+(def- gate-helpers-fresh ((helpers (? str)) (hcontract (? str)) (extracted (? str))) -> bool !io
+  (cond
+    ((null helpers) (gate-fail (cat "cannot read " (cert/cert-helpers-file-path))))
+    ((null hcontract) (gate-fail (cat "cannot read " (cert/cert-helpers-contract-path))))
+    ((null extracted) (gate-fail "failed to extract lib/audio_rt/voice_alloc.aln via alien-lean"))
+    ((not (null (cert/cert-helpers-violations helpers extracted)))
+     (gate-fail (cat "AdspHelpers.lean breaks a source/extraction rule: "
+                     (car (cert/cert-helpers-violations helpers extracted)))))
+    ((not (equal (cert/cert-helpers-spec helpers) hcontract))
+     (gate-fail (cat "AdspHelpers.lean statements or definitions differ from "
+                     (cert/cert-helpers-contract-path))))
+    (t
+     (let* ((edit-ext (replace-once helpers "def audio_rt_voice_alloc_va_word32_int"
+                                    "def audio_rt_voice_alloc_va_word32_int_edit"))
+            (weak-uniq (replace-once helpers "UniqueActive notes' := by" "True := by"))
+            (weak-bnd (replace-once helpers "0 ≤ steps ∧ steps ≤ 3 * n) := by" "True) := by"))
+            (redef-ua (replace-once helpers "0 ≤ xs[i]! → xs[i]! = xs[j]! → i = j" "True"))
+            (decoy (replace-once helpers "theorem voice_alloc_unique "
+                                 "-- theorem voice_alloc_unique \ntheorem voice_alloc_unique_renamed "))
+            (extra-imp (replace-once helpers "\nnamespace AdspHelpers\n\nopen AlienPrelude"
+                                     "\nimport Std\nnamespace AdspHelpers\n\nopen AlienPrelude"))
+            (bad-var (replace-once helpers "variable [AValModel]\n\n/-- Explicit"
+                                   "variable [AValModel]\nvariable (hFalse : False)\n\n/-- Explicit")))
+       (cond
+         ((or (equal edit-ext "") (equal weak-uniq "") (equal weak-bnd "") (equal redef-ua "")
+              (equal decoy "") (equal extra-imp "") (equal bad-var ""))
+          (gate-fail "helpers negative test setup: a mutation target is missing from AdspHelpers.lean"))
+         ((not (helpers-rejected-p edit-ext extracted hcontract))
+          (gate-fail "a 1-byte edit inside the extracted voice_alloc region was accepted"))
+         ((not (helpers-rejected-p weak-uniq extracted hcontract))
+          (gate-fail "a weakened voice_alloc_unique statement was accepted"))
+         ((not (helpers-rejected-p weak-bnd extracted hcontract))
+          (gate-fail "a weakened voice_alloc_bounded statement was accepted"))
+         ((not (helpers-rejected-p redef-ua extracted hcontract))
+          (gate-fail "a redefined UniqueActive definition was accepted"))
+         ((not (helpers-rejected-p decoy extracted hcontract))
+          (gate-fail "a comment decoy for voice_alloc_unique was accepted"))
+         ((not (helpers-rejected-p extra-imp extracted hcontract))
+          (gate-fail "an extra import Std in AdspHelpers.lean was accepted"))
+         ((not (helpers-rejected-p bad-var extracted hcontract))
+          (gate-fail "an injected variable (hFalse : False) in AdspHelpers.lean was accepted"))
+         (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-helpers-file-path)
+                               " extracted region and statement contract are fresh; 7 helper negatives rejected"))
+                   t)))))))
+
 ;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
 (def- run-gate ((root str) (require-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((model (read-opt root (cert/cert-model-path)))
         (committed (read-opt root (cert/cert-file-path)))
-        (contract (read-opt root (cert/cert-contract-path))))
-    (if (not (and (gate-fresh model committed contract) (gen-check-ok root)))
+        (contract (read-opt root (cert/cert-contract-path)))
+        (helpers (read-opt root (cert/cert-helpers-file-path)))
+        (hcontract (read-opt root (cert/cert-helpers-contract-path)))
+        (extracted (extract-voice-alloc root)))
+    (if (not (and (gate-fresh model committed contract)
+                  (gate-helpers-fresh helpers hcontract extracted)
+                  (gen-check-ok root)))
       -1
       (let ((lean-bin (sh/find-lean)))
         (cond
@@ -309,7 +436,7 @@
              (progn (print "[SKIP] verify-audio-rt: lean not found; the Lean proofs were not checked") 0)))
           ((not (exact-lean-4360-p (at (sh/exec-cmd (list lean-bin "--version") "") 1)))
            (progn (print-err "[FAIL] verify-audio-rt: expected exact Lean 4.36.0") -1))
-          ((gate-lean root lean-bin committed) 1)
+          ((and (gate-lean root lean-bin committed) (gate-helpers-lean root lean-bin helpers)) 1)
           (t -1))))))
 
 ;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.
