@@ -163,13 +163,19 @@
   (def psci-ret-to-outcome ((signed-code i64)) -> ht/DevOutcome
     (hc/hal-err 1 "ERR_DEV_FAULT" signed-code))
 
-  ;; Record the outcome of a CPU_ON transducer in a per-CPU state map, strictly binding DevOk's DvInt
-  ;; acknowledgement identity to the normalized target-mpidr; mismatched or failed CPUs become PSCI-CPU-FAILED.
-  (def psci-cpu-record-outcome ((cpus (map i64 i64)) (mpidr i64) (out ht/DevOutcome)) -> (map i64 i64)
+  ;; Record the terminal DrvStep of a CPU_ON transducer in a per-CPU map, requiring done == t, op == OP-CPU-ON,
+  ;; phase 4 (completed bring-up), matching normalized target-mpidr and DevOk (DvInt canon); else PSCI-CPU-FAILED.
+  (def psci-cpu-record-outcome ((cpus (map i64 i64)) (mpidr i64) (sp ht/DrvStep)) -> (map i64 i64)
     (let* ((canon (psci-normalize-mpidr mpidr))
-           (ack-ok (and (fx= (ht/dev-outcome-tag out) 0)
-                        (match (ht/dev-outcome-value out) ((ht/DvInt ack-id) (fx= ack-id canon)) (_ nil)))))
-      (if ack-ok
+           (st (ht/drvstep-state sp))
+           (ws (ht/drvstate-words st))
+           (out (ht/drvstep-out sp))
+           (admit-ok (and (ht/drvstep-done sp) (fx>= (len ws) 9)
+                          (fx= (at ws 0) (OP-CPU-ON)) (fx= (ht/drvstate-phase st) 4)
+                          (fx= (psci-normalize-mpidr (at ws 2)) canon)
+                          (fx= (ht/dev-outcome-tag out) 0)
+                          (match (ht/dev-outcome-value out) ((ht/DvInt ack-id) (fx= ack-id canon)) (_ nil)))))
+      (if admit-ok
         (put cpus canon (PSCI-CPU-ONLINE))
         (put cpus canon (PSCI-CPU-FAILED)))))
 
@@ -236,12 +242,15 @@
          (inr (at ws 6) 1 100000)
          (inr (at ws 7) 1 (ht/WAIT-US-MAX))))
 
-  ;; Handle EvStart for any PSCI operation kind (normalizing raw MPIDR_EL1 affinity before CPU_ON).
+  ;; Handle EvStart for any PSCI operation kind (replaying EvStart after a mutating call returns tag 3 ERR_STATE).
   (def- psci-start ((st ht/DrvState) (ws (vec i64))) -> ht/DrvStep
     (let ((op (at ws 0))
-          (cd (at ws 1)))
+          (cd (at ws 1))
+          (ph (ht/drvstate-phase st)))
       (cond
-        ((not (and (fx= (ht/drvstate-phase st) 0) (psci-conduit-valid-p cd)))
+        ((not (fx= ph 0))
+         (ht/drv-finish st (hc/hal-err (if (psci-mutating-p op ph) 3 1) "ERR_STATE" 0)))
+        ((not (psci-conduit-valid-p cd))
          (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
         ((fx= op (OP-VERSION))
          (ht/drv-continue (ht/drvstate-with-phase st 1)
@@ -273,10 +282,10 @@
         (t (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0))))))
 
   ;; Handle EvRead during CPU_ON (phase 1 CPU_ON return, phase 2 AFFINITY_INFO polling).
-  ;; Guards ws length for totality; post-acceptance timeouts/faults return DevErrIndeterminate (tag 3).
+  ;; Guards ws length for totality; post-issue protocol errors, timeouts and faults return DevErrIndeterminate (tag 3).
   (def- psci-cpu-on-read ((st ht/DrvState) (ws (vec i64)) (ph i64) (rd-id i64) (sret i64)) -> ht/DrvStep
     (if (fx< (len ws) 9)
-      (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))
+      (ht/drv-finish st (hc/hal-err (if (psci-mutating-p (OP-CPU-ON) ph) 3 1) "ERR_STATE" 0))
       (let ((cd (at ws 1)) (mpidr (psci-normalize-mpidr (at ws 2))) (known-on (at ws 5))
             (max-polls (at ws 6)) (ack-us (at ws 7)) (polls (at ws 8)))
         (cond
@@ -287,7 +296,7 @@
                 (list (ht/FwCall cd (PSCI-FID-AFFINITY-INFO) mpidr 0 0 4))))
              ((fx= sret (PSCI-RET-ALREADY-ON))
               (if (fx= known-on 1)
-                (ht/drv-finish st (hc/hal-ok (ht/DvInt mpidr) 0))
+                (ht/drv-finish (cpu-on-next ws mpidr 4 polls) (hc/hal-ok (ht/DvInt mpidr) 0))
                 (ht/drv-finish st (psci-ret-to-outcome (PSCI-RET-ALREADY-ON)))))
              (t (ht/drv-finish st (psci-ret-to-outcome sret)))))
           ((and (fx= ph 2) (fx= rd-id 4))
@@ -301,7 +310,7 @@
                 (ht/drv-continue (cpu-on-next ws mpidr 2 (fx+ polls 1))
                   (list (ht/DelayUs 100) (ht/FwCall cd (PSCI-FID-AFFINITY-INFO) mpidr 0 0 4)))))
              (t (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" sret)))))
-          (t (ht/drv-finish st (hc/hal-err (if (fx>= ph 2) 3 1) "ERR_STATE" rd-id)))))))
+          (t (ht/drv-finish st (hc/hal-err (if (psci-mutating-p (OP-CPU-ON) ph) 3 1) "ERR_STATE" rd-id)))))))
 
   ;; Handle EvRead for any PSCI operation kind; returns from issued CPU_OFF/SYSTEM_OFF/SYSTEM_RESET are indeterminate.
   (def- psci-read ((st ht/DrvState) (ws (vec i64)) (rd-id i64) (lo i64)) -> ht/DrvStep
@@ -346,14 +355,14 @@
           (match ev
             ((ht/EvStart) (psci-start st ws))
             (_ (if (not (psci-ws-ok-p op ws))
-                 (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))
+                 (ht/drv-finish st (hc/hal-err (if (psci-mutating-p op ph) 3 1) "ERR_STATE" 0))
                  (match ev
                    ((ht/EvRead rd-id lo _hi) (psci-read st ws rd-id lo))
                    ((ht/EvComplete cid status)
                     (if (and (fx= op (OP-CPU-ON)) (fx= ph 3))
                       (let ((canon (psci-normalize-mpidr (at ws 2))))
                         (if (and (fx= (psci-normalize-mpidr cid) canon) (fx= status 0))
-                          (ht/drv-finish st (hc/hal-ok (ht/DvInt canon) 0))
+                          (ht/drv-finish (cpu-on-next ws canon 4 (at ws 8)) (hc/hal-ok (ht/DvInt canon) 0))
                           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" status))))
                       (ht/drv-finish st (hc/hal-err (if (psci-mutating-p op ph) 3 1) "ERR_STATE" 0))))
                    ((ht/EvTimeout k)
