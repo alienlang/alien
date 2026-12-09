@@ -322,6 +322,19 @@
     (check-err! "moe gu limit <= 0" (go/mx-moe-gate-up! sess bfh u8h u8h bfh i32h i32h i32h i32h i32h i32h bfh 1 1 1 32 1.702 -1.0))
     (check-err! "step prep alias" (go/mx-step-prep! sess i32h i32h 1))
     (check-err! "bf16 gemv M=5" (go/mx-bf16-gemv! sess bfh bfh 0 bfh 5 1 8))
+    ;; Disjoint, properly sized bf16 slots so ring-wrap probes hit the shape/window/cap guard (not size/alias).
+    (let* ((q-rw (go/mx-zalloc! sess "bf16" 32768))
+           (k-rw (go/mx-zalloc! sess "bf16" 32768))
+           (v-rw (go/mx-zalloc! sess "bf16" 32768))
+           (s-rw (go/mx-zalloc! sess "bf16" 64))
+           (o-rw (go/mx-zalloc! sess "bf16" 32768))
+           (r-c2 (go/mx-sink-attn-prefill! sess q-rw k-rw v-rw s-rw o-rw 1 512 512 512 1 1 64 128))
+           (r-c1 (go/mx-sink-attn-prefill! sess q-rw k-rw v-rw s-rw o-rw 1 400 0 384 1 1 64 64)))
+      (check! "reject: sink prefill chunk-2 ring wrap (shape/window/cap)"
+              (and (pairp r-c2) (eq (car r-c2) 'err) (s/contains (str (cdr r-c2)) "invalid shape/window/cap")))
+      (check! "reject: sink prefill chunk-1 ring wrap (shape/window/cap)"
+              (and (pairp r-c1) (eq (car r-c1) 'err) (s/contains (str (cdr r-c1)) "invalid shape/window/cap")))
+      (go/mx-free-all! sess (list q-rw k-rw v-rw s-rw o-rw)))
     (check-err! "bf16 gemv alias out==x" (go/mx-bf16-gemv! sess bfh bfh 0 bfh 1 1 8))
     (go/mx-free-all! sess (list u8h bfh i32h f32h))
     ;; Verify session stayed healthy after all hostile probes
@@ -348,7 +361,23 @@
     ((and (equal (car args) "--ckpt-dir") (pairp (cdr args))) (cadr args))
     (t (parse-ckpt-arg (cdr args)))))
 
+;; Pure-host checks for sliding-window KV ring sizing and 16-byte shared-memory alignment in RT_MXFP4_PTX.
+(def test-host-invariants! () (!io !fs-ro)
+  (let* ((cap128 (go/gptoss-slide-cap 512 128 2048))
+         (cap64 (go/gptoss-slide-cap 512 64 2048))
+         (cap0 (go/gptoss-slide-cap 512 0 2048))
+         (hdr (read-file "ext/ml/rt_cuda_mxfp4.h")))
+    (check! "H0. slide-cap(512, 128) == 768 >= 512+127 (no chunk-2 ring clobber)" (fx= cap128 768))
+    (check! "H0. slide-cap(512, 64) == 640 >= 512+63 (no chunk-1 ring clobber)" (fx= cap64 640))
+    (check! "H0. slide-cap(512, 0) == max-ctx" (fx= cap0 2048))
+    (check! "H0. RT_MXFP4_PTX s_k/s_v 16B aligned for st.shared.v4.u32"
+            (and (not (s/contains hdr ".shared .align 2 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_"))
+                 (not (s/contains hdr ".shared .align 2 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_"))
+                 (s/contains hdr ".shared .align 16 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_k[8192]")
+                 (s/contains hdr ".shared .align 16 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_k[8192]")))))
+
 (def main () (!io !fs !fs-ro !net !exec !try)
+  (test-host-invariants!)
   (let* ((ckpt-dir (parse-ckpt-arg (cdr (sys-argv))))
          (rtbin (resolve-rtbin))
          (sr (rt/rt-start rtbin "cuda")))
