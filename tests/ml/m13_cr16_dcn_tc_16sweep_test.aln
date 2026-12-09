@@ -115,7 +115,8 @@
 (def- test-pure-cr16 () -> bool (!io !try)
   (check "prep8w bad dt fails closed" (raises-p (lambda () (b/dcn-tc-bwd-prep8w-name 'f32 nil))))
   (check "prep8w grid-x 4096 == 16" (fx= (b/dcn-tc-bwd-prep8w-grid-x 4096) 16))
-  (check "prep8w grid-y 2048 4096 == 14" (fx= (b/dcn-tc-bwd-prep8w-grid-y 2048 4096) 14))
+  (check "prep8w grid-y 2048 4096 == 27" (fx= (b/dcn-tc-bwd-prep8w-grid-y 2048 4096) 27))
+  (check "prep8w grid-y 2048 1024 == 14" (fx= (b/dcn-tc-bwd-prep8w-grid-y 2048 1024) 14))
   (check "prep8w block == 256" (fx= (b/dcn-tc-bwd-prep8w-block) 256))
   (check-prep8w-ptx 'bf16 nil) (check-prep8w-ptx 'bf16 t)
   (check-prep8w-ptx 'f16 nil)  (check-prep8w-ptx 'f16 t)
@@ -127,7 +128,12 @@
          (ks-det (d/dcn-tc-dyn-kernels-ex c-tr t))
          (p-det (d/dcn-tc-dyn-plan-compile-ex! c-tr (dummy-kids ks-det 1 (map)) in-refs t)))
     (check "1-pass epilogue marker L_ep1:" (s/contains fwd-ptx "L_ep1:"))
+    (check "2x-pipelined interior fast epilogue L_ep_fast:" (s/contains fwd-ptx "L_ep_fast:"))
+    (check "res streaming load ld.global.cs.v4.b32" (s/contains fwd-ptx "ld.global.cs.v4.b32"))
     (check "no 2-pass L_ep_p1:" (not (s/contains fwd-ptx "L_ep_p1:")))
+    (let ((p8w-ptx (d/dcn-tc-dyn-ptx-module (list (b/dcn-tc-bwd-prep8w-ptx 'bf16 t)) nil)))
+      (check "prep8w 2x-unrolled loop L_p8w_loop2:" (s/contains p8w-ptx "L_p8w_loop2:"))
+      (check "prep8w odd-stripe tail L_p8w_tail:" (s/contains p8w-ptx "L_p8w_tail:")))
     (check "wide train plan uses LT_GEMM_ACC" (any-line-contains-p (d/dcntcdynplan-lines p-tr) "LT_GEMM_ACC"))
     (check "wide train plan uses 4 kernels" (fx= (length ks-tr) 4))
     (check "det-dx train plan omits LT_GEMM_ACC" (not (any-line-contains-p (d/dcntcdynplan-lines p-det) "LT_GEMM_ACC")))
@@ -471,6 +477,41 @@
       "  printf(\"[OK] fail_closed_trap (prep8w misaligned %s): control OK, invalid launch trapped (719)\\n\", bad_db?\"p_db+2B\":\"p_dout+1B\");"
       "  return 0;"
       "}"
+      "static void run_san_train(RtFfiState *st, const char *pdir, const char *mp, const char *tag, int is_f16, int B, int D, int L) {"
+      "  size_t nBD=(size_t)B*D, nDD=(size_t)D*D; int32_t dt=is_f16?RT_FFI_F16:RT_FFI_BF16;"
+      "  int32_t pid = create_plan(st, pdir, mp);"
+      "  uint16_t *x0=calloc(nBD,2), *g0=calloc(nBD,2), *W=calloc(nDD,2), *out=malloc(nBD*2); float *bf=calloc((size_t)D,4);"
+      "  uint64_t hx0, hg0, hW[4], hB[4], dl=0; int64_t ih[16], oh[16]; int32_t nout=0;"
+      "  chk(alien_ml_ffi_upload(st,dt,x0,nBD,&hx0)==RT_FFI_OK,\"san upx0\"); chk(alien_ml_ffi_upload(st,dt,g0,nBD,&hg0)==RT_FFI_OK,\"san upg0\");"
+      "  ih[0]=(int64_t)hx0; ih[1]=(int64_t)hg0;"
+      "  for (int l=0;l<L;++l) {"
+      "    chk(alien_ml_ffi_upload(st,dt,W,nDD,&hW[l])==RT_FFI_OK,\"san upW\"); chk(alien_ml_ffi_upload(st,RT_FFI_F32,bf,D,&hB[l])==RT_FFI_OK,\"san upB\");"
+      "    ih[2+l*2]=(int64_t)hW[l]; ih[3+l*2]=(int64_t)hB[l];"
+      "  }"
+      "  chk(alien_ml_ffi_plan_run_handles(st, pid, ih, 2+L*2, oh, 2+L*2, &nout, 0)==RT_FFI_OK, \"san plan run\");"
+      "  chk(alien_ml_ffi_download(st,(uint64_t)oh[0],out,nBD*2,&dl)==RT_FFI_OK,\"san dlo\");"
+      "  for (int i=0;i<nout;++i) alien_ml_ffi_free(st, (uint64_t)oh[i]);"
+      "  char fc[64], resp[256]; snprintf(fc,sizeof(fc),\"PLAN_FREE %d\",pid); exec_ok(st,fc,resp,sizeof(resp));"
+      "  for (int l=0;l<L;++l) { alien_ml_ffi_free(st,hW[l]); alien_ml_ffi_free(st,hB[l]); }"
+      "  alien_ml_ffi_free(st,hx0); alien_ml_ffi_free(st,hg0); free(x0); free(g0); free(W); free(out); free(bf);"
+      "  printf(\"[OK] cr16_san (%s)\\n\", tag);"
+      "}"
+      "static void run_san_prep8w(RtFfiState *st, const char *pdir, int M, int N) {"
+      "  size_t nMN=(size_t)M*N; uint16_t *z=calloc(nMN,2); float *zf=calloc((size_t)N,4);"
+      "  uint64_t h0,h1,h2,h3,h4,hdb,dl=0;"
+      "  chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h0)==RT_FFI_OK,\"sp0\"); chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h1)==RT_FFI_OK,\"sp1\");"
+      "  chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h2)==RT_FFI_OK,\"sp2\"); chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h3)==RT_FFI_OK,\"sp3\");"
+      "  chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h4)==RT_FFI_OK,\"sp4\"); chk(alien_ml_ffi_upload(st,RT_FFI_F32,zf,(size_t)N,&hdb)==RT_FFI_OK,\"spdb\");"
+      "  int kid = load_ptx(st, pdir, \"alien_dcn_tc_dyn_bwd_prep8w_bf16_acc\", 256);"
+      "  int gx = (N+255)/256, gy = (N>=2048) ? ((M+63)/64 > 27 ? 27 : (M+63)/64) : 14;"
+      "  char cmd[512], resp[256];"
+      "  snprintf(cmd,sizeof(cmd),\"KERNEL_LAUNCH %d %d %d 1 256 1 1 0 8 r:bf16:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu w:bf16:%llu w:f32:%llu s:u32:%d s:u32:%d\","
+      "    kid,gx,gy,(unsigned long long)h0,(unsigned long long)h1,(unsigned long long)h2,(unsigned long long)h3,(unsigned long long)h4,(unsigned long long)hdb,M,N);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)), \"san prep8w\");"
+      "  chk(alien_ml_ffi_download(st, hdb, zf, (size_t)N*4, &dl)==RT_FFI_OK, \"san prep8w dl\");"
+      "  alien_ml_ffi_free(st,h0); alien_ml_ffi_free(st,h1); alien_ml_ffi_free(st,h2); alien_ml_ffi_free(st,h3); alien_ml_ffi_free(st,h4); alien_ml_ffi_free(st,hdb);"
+      "  free(z); free(zf); printf(\"[OK] cr16_san (prep8w_bf16_acc M=%d N=%d gx=%d gy=%d)\\n\", M, N, gx, gy);"
+      "}"
       "int main(int argc, char **argv) {"
       "  if (argc < 3) return 2;"
       "  const char *pdir = argv[1], *mdir = argv[2], *mode = (argc >= 4) ? argv[3] : \"full\";"
@@ -487,6 +528,8 @@
       "    check_fwd_k(st, kbf, 0, 129, 136, 360);"
       "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_520.plan\", mdir); run_aba_train(st, pdir, mp, \"san_bf16_520\", 0, 1, 0, 19, 520, 2, 0);"
       "    snprintf(mp, sizeof(mp), \"%s/tr_f16_520.plan\", mdir);  run_aba_train(st, pdir, mp, \"san_f16_520\", 1, 1, 0, 19, 520, 2, 0);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_256_520.plan\", mdir); run_san_train(st, pdir, mp, \"san_bf16_256_520_epfast\", 0, 256, 520, 1);"
+      "    run_san_prep8w(st, pdir, 1665, 2048);"
       "  } else {"
       "    int kbf = load_ptx(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 128);"
       "    int kf16 = load_ptx(st, pdir, \"alien_dcn_tc_dyn_fwd_f16_nk_bf32\", 128);"
@@ -560,6 +603,7 @@
             (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 33 136 1 'f16 nil t 'f32)))
             (write-compiled-plan-ex pdir (cat mdir "/tr_bf16_520.plan") (d/make-dcntcdyncfg 19 520 2 'bf16 t t 'f32) nil)
             (write-compiled-plan-ex pdir (cat mdir "/tr_f16_520.plan") (d/make-dcntcdyncfg 19 520 2 'f16 t t 'f32) nil)
+            (write-compiled-plan-ex pdir (cat mdir "/tr_bf16_256_520.plan") (d/make-dcntcdyncfg 256 520 1 'bf16 t t 'f32) nil)
             (write-compiled-plan-ex pdir (cat mdir "/tr_bf16_300_520.plan") (d/make-dcntcdyncfg 300 520 3 'bf16 t t 'f32) nil)
             (write-compiled-plan-ex pdir (cat mdir "/tr_f16_257_1024.plan") (d/make-dcntcdyncfg 257 1024 3 'f16 t nil 'f16) nil)
             (write-compiled-plan-ex pdir (cat mdir "/tr_f16_257_1024_det.plan") (d/make-dcntcdyncfg 257 1024 3 'f16 t nil 'f16) t)
