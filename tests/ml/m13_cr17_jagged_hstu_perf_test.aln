@@ -136,6 +136,10 @@
       (audit-ptx! ptxas dir (cat tag "_90") (hg/hstu-gate-ptx-module dt c 'sm_90) '("sm_90" "sm_100"))
       (audit-gate-dt! ptxas dir dt (cdr cols-list)))))
 
+;; Builds a list of n zero sequence lengths for pure-CPU batch-limit boundary checks.
+(def- mk-zero-lens ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (mk-zero-lens (fx- n 1) (cons 0 acc))))
+
 ;; Gate 1: validates configs, 0 bra.uni, and ptxas -v 0-stack/0-spill/0-warnings across all 18 variants x 4 arches.
 (def- gate-1-ptx! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ptxas (find-cuda-tool "ptxas"))
@@ -149,6 +153,22 @@
     (check "reject f16 d=128" (not (equal (pw/jagged-hstu-cfg-error bad-f16-d) "")))
     (check "reject f16 P>0" (not (equal (pw/jagged-hstu-cfg-error bad-f16-p) "")))
     (check "reject i32 dt" (not (equal (pw/jagged-hstu-cfg-error bad-dt) "")))
+    (let* (((cu-ok !i32-vec) (i32-vec-make 65536 0))
+           ((cu-hi !i32-vec) (i32-vec-make 65537 0))
+           ((cu-1a !i32-vec) (i32-vec-make 2 0))
+           ((cu-1 !i32-vec) (put cu-1a 1 10))
+           (lens-ok (mk-zero-lens 65535 nil))
+           (lens-hi (cons 0 lens-ok)))
+      (check "accept cu B=65535" (equal (pw/jagged-cu-i32-error cu-ok 0 16) ""))
+      (check "reject cu B=65536 > gridDim.z" (not (equal (pw/jagged-cu-i32-error cu-hi 0 16) "")))
+      (check "reject cu negative max-seq-len" (not (equal (pw/jagged-cu-i32-error cu-1 10 -1) "")))
+      (check "reject lens empty" (not (equal (jp/jagged-hstu-lens-error nil 0 16) "")))
+      (check "accept lens valid jagged" (equal (jp/jagged-hstu-lens-error '(10 20 0 34) 64 34) ""))
+      (check "reject lens negative" (not (equal (jp/jagged-hstu-lens-error '(10 -1) 9 16) "")))
+      (check "reject lens > max-seq-len" (not (equal (jp/jagged-hstu-lens-error '(17) 17 16) "")))
+      (check "reject lens sum != total-l" (not (equal (jp/jagged-hstu-lens-error '(10 5) 16 16) "")))
+      (check "accept lens B=65535" (equal (jp/jagged-hstu-lens-error lens-ok 0 16) ""))
+      (check "reject lens B=65536 > gridDim.z" (not (equal (jp/jagged-hstu-lens-error lens-hi 0 16) ""))))
     (audit-ptx! ptxas dir "attn_bf16" (ha/hstu-attn-ptx-module 'bf16 64 'sm_80) '("sm_80" "sm_86"))
     (audit-ptx! ptxas dir "attn_f16"  (ha/hstu-attn-ptx-module 'f16  64 'sm_80) '("sm_80" "sm_86"))
     (audit-ptx! ptxas dir "attn_f32"  (ha/hstu-attn-ptx-module 'f32  64 'sm_80) '("sm_80" "sm_86"))
