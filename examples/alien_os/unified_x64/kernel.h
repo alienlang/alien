@@ -45,6 +45,7 @@ extern i64 upt_tomb(void *pt, i64 pn, i64 va);
 extern i64 elf_hdr_check(const void *img, i64 n);
 extern i64 elf_phdr_check(const void *img, i64 n, i64 i);
 extern i64 vq_reset(void *q, i64 qn);
+extern i64 vdev_reset(void *mmio, i64 mn);
 extern i64 vdev_init(void *mmio, i64 mn, i64 dev, i64 qpa, i64 nq);
 extern i64 vdev_isr(void *mmio, i64 mn);
 extern i64 vdev_notify(void *mmio, i64 mn, i64 q);
@@ -76,7 +77,7 @@ extern i64 uk_wrmsr(i64 msr, i64 val);
 #define PG 4096ull
 #define NX_BIT (1ull << 63)
 #define OBJS_LEN 1024       /* 64 x 16-byte ObjEntry */
-#define CAPS_DOM 512        /* 16 x 32-byte CapSlot per domain */
+#define CAPS_DOM 1024       /* 32 x 32-byte CapSlot per domain */
 #define OBJ_DOM(d) (16 + (d))
 #define IPC_RING_LEN 208    /* 16-byte header + 8 x 24-byte descriptors */
 #define OBJ_CONSOLE 0
@@ -87,6 +88,8 @@ extern i64 uk_wrmsr(i64 msr, i64 val);
 #define OBJ_IRQ_NET 5
 #define OBJ_DMA 6
 #define OBJ_SHARED 7
+#define OBJ_NETBROKER 8
+#define OBJ_KIND_NETBROKER 9
 
 /* GS_BASE points here: gs:0 self, gs:8 CPU index, gs:16 SYSCALL stack top, gs:24 user RSP scratch. */
 struct percpu {
@@ -113,7 +116,7 @@ extern u8 st[ST_LEN];
 extern u8 mbox[MBOX_LEN];
 extern volatile u32 sched_lock, print_lock;
 extern volatile u64 flag_leaks;
-extern u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits;
+extern u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
 extern u64 kernel_pml4[512], kernel_pdpt[512];
 void *memset(void *dst, int byte, size_t len);
 void *memcpy(void *dst, const void *src, size_t len);
