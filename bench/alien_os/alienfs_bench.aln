@@ -1,0 +1,915 @@
+#!/usr/bin/env alien-run
+;;; bench/alien_os/alienfs_bench.aln -- Master Section 6.2 benchmark driver & SVG generator
+;;; for AlienFS & Proven Access: Native x86-64 (-O2), Wasm32 (Node v24), T0/T1/T1-Enc/T3-Wasm
+;;; footprint deltas (via build_embedded.aln --json & fs_wasm.aln), simulated NOR flash wear &
+;;; log-flush write amplification, JSON artifact (bench/alien_os/alienfs_results.json), and
+;;; responsive mobile-readable 390px Light/Dark SVGs (bench/alien_os/alienfs_bench_{light,dark}.svg).
+;;; Usage: alienfs_bench.aln [--render-only | --check | --native-worker]
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import json :as json)
+(import os_access :as acc)
+(import os_fs_wire)
+(import os_fs_log)
+(import os_fs_store)
+(import os_fs_core)
+
+;; Build a deterministic 16-byte store UUID.
+(def- make-uuid16 () -> str
+  (let* (((b !strbuf) (strbuf-new 16))
+         ((b !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b 16) 32) 48) 64))
+         ((b !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b 80) 96) 112) 128))
+         ((b !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b 144) 160) 176) 192))
+         ((b !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b 208) 224) 240) 1)))
+    (strbuf-to-str b)))
+
+;; Build a deterministic byte payload of exact length `n` seeded by `seed`.
+(def- make-payload ((n i64) (seed i64)) -> str
+  (let* ((pfx (cat "AFSB" (str seed) ":"))
+         (rem (fx- n (len pfx)))
+         (unit "0123456789abcdef"))
+    (if (fx<= rem 0)
+      (sub pfx 0 n)
+      (let ((body (sub (s/repeat unit (fx+ (fx/ rem 16) 1)) 0 rem)))
+        (cat pfx body)))))
+
+;; Build a vector of `k` distinct 1024-byte payloads for op7 inline put benchmarks.
+(def- make-payloads-1k ((i i64) (k i64) (acc (vec str))) -> (vec str)
+  (if (fx>= i k)
+    acc
+    (make-payloads-1k (fx+ i 1) k (vec-push acc (make-payload 1024 (fx+ 700 i))))))
+
+;; Insert `x` into a sorted ascending list of f64 samples.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Sort a list of f64 samples ascending.
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (insert-f64 (car xs) (sort-f64 (cdr xs)))))
+
+;; Return percentile (num/den, e.g. 50/100 or 99/100) from a sorted f64 list.
+(def- pct-f64 ((sorted (list f64)) (num i64) (den i64)) -> f64
+  (let* ((n (len sorted))
+         (idx (if (fx<= n 1) 0 (fx/ (fx* (fx- n 1) num) den))))
+    (nth idx sorted)))
+
+;; Round non-negative f64 to 2 decimal places.
+(def- round2 ((v f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* v 100.0) 0.5))) 100.0))
+
+;; Format non-negative f64 to exact 2 decimal places in pure ASCII.
+(def- fmt2 ((v f64)) -> str
+  (let* ((sc (int (f64+ (f64* v 100.0) 0.5)))
+         (whole (fx/ sc 100))
+         (frac (fxmod sc 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Format non-negative whole KiB (rounded) from byte count `b` (or "n/a" if negative).
+(def- fmt-kib0 ((b i64)) -> str
+  (if (fx< b 0)
+    "n/a"
+    (str (fx/ (fx+ b 512) 1024))))
+
+;; Build a depth-8 capability chain (slots 1..9) in `CapTable` for op2 benchmarks.
+(def- build-chain8 ((d i64) (tbl (map i64 acc/CapRecord))) -> (map i64 acc/CapRecord)
+  (if (fx> d 8)
+    tbl
+    (let* ((sid (fx+ d 1))
+           (par (if (fx= d 0) 0 d))
+           (pep (if (fx= d 0) 0 1))
+           (cap (acc/make-caprecord sid 0 par pep d 7 1 0 1 1 "" 3 1 1 1 63 4095 63 7 0 3 "" 0 t)))
+      (build-chain8 (fx+ d 1) (put tbl sid cap)))))
+
+;; Create `n` distinct 1 KiB objects sequentially on `st`.
+(def- populate-1k-objs ((st FsStore) (slot i64) (i i64) (n i64)) -> FsStore
+  (if (fx>= i n)
+    st
+    (let ((o (os-fs-create st slot 3 (fx+ 1000 i) 1 (acc/TYPE-BLOB) (acc/CLS-PUBLIC) (acc/SINK-LOCAL)
+                           0 (cat "obj-" (str i)) nil (map) (make-payload 1024 (fx+ 100 i)))))
+      (if (not (os-fs-outcome-ok-p o))
+        (error (cat "populate-1k-objs failed: " (fsoutcome-err o)))
+        (populate-1k-objs (fsoutcome-store o) slot (fx+ i 1) n)))))
+
+;; Append `n` 128-byte entries sequentially to fast log object `oid` without sealing.
+(def- populate-log-entries ((st FsStore) (slot i64) (oid i64) (entry str) (i i64) (n i64)) -> FsStore
+  (if (fx>= i n)
+    st
+    (let ((o (os-fs-log-append st slot 3 (fx+ 2000 i) 1 oid entry)))
+      (if (not (os-fs-outcome-ok-p o))
+        (error (cat "populate-log-entries failed: " (fsoutcome-err o)))
+        (populate-log-entries (fsoutcome-store o) slot oid entry (fx+ i 1) n)))))
+
+;; Convert boolean `b` to canonical JSON boolean atom.
+(def- jbool ((b bool)) -> any
+  (if b (json/json-true) (json/json-false)))
+
+;; Check that bytes `[i, end)` of `s` are all 0xFF (erased).
+(def- all-ff-p ((s str) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (byte s i) 255)) nil)
+    (t (all-ff-p s (fx+ i 1) end))))
+
+;; Read `n` bytes starting at `off` from sparse 4 KiB block map `m`.
+(def- sparse-read-loop ((m (map i64 str)) (off i64) (n i64) (blank str) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat (reverse acc))
+    (let* ((blk (fx/ off 4096))
+           (boff (fxmod off 4096))
+           (avail (fx- 4096 boff))
+           (take (if (fx< n avail) n avail))
+           (pg (get-or m blk blank)))
+      (sparse-read-loop m (fx+ off take) (fx- n take) blank (cons (sub pg boff (fx+ boff take)) acc)))))
+
+;; Write `data[pos..]` starting at `off` into sparse 4 KiB block map `m`.
+(def- sparse-write-loop ((m (map i64 str)) (off i64) (data str) (pos i64) (blank str)) -> (map i64 str)
+  (if (fx>= pos (len data))
+    m
+    (let* ((blk (fx/ off 4096))
+           (boff (fxmod off 4096))
+           (avail (fx- 4096 boff))
+           (rem (fx- (len data) pos))
+           (take (if (fx< rem avail) rem avail))
+           (pg (get-or m blk blank))
+           (chunk (sub data pos (fx+ pos take)))
+           (pg1 (cat (sub pg 0 boff) (cat chunk (sub pg (fx+ boff take) 4096)))))
+      (sparse-write-loop (put m blk pg1) (fx+ off take) data (fx+ pos take) blank))))
+
+;; Check whether byte range `[off, end)` in sparse 4 KiB block map `m` is all 0xFF.
+(def- sparse-blank-loop ((m (map i64 str)) (off i64) (end i64)) -> bool
+  (if (fx>= off end)
+    t
+    (let* ((blk (fx/ off 4096))
+           (boff (fxmod off 4096))
+           (avail (fx- 4096 boff))
+           (rem (fx- end off))
+           (take (if (fx< rem avail) rem avail)))
+      (if (and (has m blk) (not (all-ff-p (get m blk) boff (fx+ boff take))))
+        nil
+        (sparse-blank-loop m (fx+ off take) end)))))
+
+;; Construct a sparse 4 KiB page-mapped RAM FsBackend of `usable` bytes (avoids flat-image copying on T2).
+(def- make-sparse-ram-backend ((usable i64)) -> FsBackend
+  (let ((blank (s/repeat (bytes-byte 255) 4096)))
+    (make-fsbackend
+      "sparse-ram" 4096 16 usable nil t
+      (lambda ((st any) (off i64) (n i64)) -> (res/Result str str)
+        (if (or (fx< off 0) (fx< n 0) (fx> off usable) (fx> n (fx- usable off)))
+          (res/Err "ERR_IO: read out of range")
+          (res/Ok (sparse-read-loop st off n blank nil))))
+      (lambda ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
+        (if (or (fx< off 0) (fx> off usable) (fx> (len data) (fx- usable off)))
+          (cons st (res/Err "ERR_IO: write out of range"))
+          (cons (sparse-write-loop st off data 0 blank) (res/Ok t))))
+      (lambda ((st any) (blk i64)) -> (pair any (res/Result bool str))
+        (cons (del st blk) (res/Ok t)))
+      (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str)
+        (res/Ok (sparse-blank-loop st off (fx+ off n))))
+      (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok nil))
+      (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok nil))
+      (lambda ((st any)) -> (pair any (res/Result (pair i64 i64) str)) (cons st (res/Ok (cons 1 1))))
+      (lambda ((st any) (tok i64) (ep i64) (wit str)) -> (pair any (res/Result bool str))
+        (if (and (fx= tok 1) (fx= ep 1)) (cons st (res/Ok t)) (cons st (res/Err "ERR_CAS: bad token"))))
+      (lambda ((st any) (slot-ab i64)) -> (res/Result str str)
+        (res/Ok (get-or st (fx+ 2 slot-ab) blank)))
+      (lambda ((st any) (slot-ab i64) (data str)) -> (pair any (res/Result bool str))
+        (cons (put st (fx+ 2 slot-ab) (cat data (sub blank 0 (fx- 4096 (len data))))) (res/Ok t)))
+      (lambda ((st any)) -> (pair any (res/Result bool str)) (cons st (res/Ok t))))))
+
+;; Format a RAM-backed FsStore at profile `tier`, register domains 1 and 3, create Space 1, and mint root cap.
+(def- init-ram-store-tier ((nonce str) (tier i64) (usable i64) (max-b i64) (max-sb i64) (max-ckpt i64)) -> (pair FsStore i64)
+  (let* ((be (if (fx= tier 1) (os-fs-make-ram-backend 4096 16 usable) (make-sparse-ram-backend usable)))
+         (med (if (fx= tier 1) (os-fs-make-sim-media usable) (map)))
+         (rf (os-fs-format be med tier (make-uuid16) nonce))
+         (st0 (if (res/err-p rf) (error (res/err-err rf)) (res/ok-val rf)))
+         (st1 (os-fs-register-domain (os-fs-register-domain st0 1 "kernel" nil) 3 "bench" nil))
+         (osp (os-fs-create-space st1 1 "bench" 3 (acc/CLS-PUBLIC) nil nil
+                                  max-b max-sb 200 4 max-ckpt 4096))
+         (st2 (if (not (os-fs-outcome-ok-p osp)) (error (fsoutcome-err osp)) (fsoutcome-store osp)))
+         (rmc (os-fs-mint-root-cap st2 1))
+         (pr (if (res/err-p rmc) (error (res/err-err rmc)) (res/ok-val rmc))))
+    (cons (car pr) (acc/caprecord-slot-id (cdr pr)))))
+
+;; Format a RAM-backed T1 FsStore of `usable` bytes, register domains 1 and 3, create Space 1, and mint root cap.
+(def- init-ram-store ((nonce str) (usable i64) (max-b i64)) -> (pair FsStore i64)
+  (init-ram-store-tier nonce 1 usable max-b 32768 28672))
+
+;; Loop helper for op1: scalar os-acc-fs-allowed-core decision kernel.
+(def- op1-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((ok (acc/os-acc-fs-allowed-core
+                1 0 1 7 7 3 3 1 1 1 1 1 1 1 1 0 (fx+ 1 (fxand i 15)) 1 1 1
+                63 4095 63 0 3 0 0 0 0 63 63 0 0 0 0 0 63 3 2 1 1 (fx+ 100 i) 0)))
+      (op1-loop (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Loop helper for op2: full typed os-acc-check-fs + depth-8 os-acc-cap-anc-alive.
+(def- op2-loop ((tbl (map i64 acc/CapRecord)) (cap acc/CapRecord) (dom acc/DomainState)
+                (dg (map i64 i64)) (obj acc/AccObject) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((now (fx+ 100 i))
+           (anc (acc/os-acc-cap-anc-alive tbl cap 7 dg now))
+           (ctx (acc/make-accctx 7 now 1 anc))
+           (ok (acc/os-acc-check-fs cap 1 dom ctx obj 0 0 0 63 0 1)))
+      (op2-loop tbl cap dom dg obj (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Loop helper for op3: hot cached verified 4 KiB BlobRef read (access check + cache hit).
+(def- op3-loop ((be FsBackend) (m any) (blobs (map str str)) (locs (map str (vec i64)))
+                (cid str) (cap acc/CapRecord) (dom acc/DomainState) (ao acc/AccObject)
+                (bid i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((ctx (acc/make-accctx bid (fx+ 200 i) 1 1))
+           (ok (acc/os-acc-check-visible cap 1 dom ctx ao 1)))
+      (if (not ok)
+        -1
+        (let ((rb (os-fs-resolve-blob be m blobs locs cid)))
+          (if (res/err-p rb)
+            -2
+            (let ((bb (res/ok-val rb)))
+              (op3-loop be m blobs locs cid cap dom ao bid (fx+ i 1) n
+                        (fx+ acc (fx+ (len bb) (byte bb (fxand i 4095))))))))))))
+
+;; Loop helper for op4: 128 B hot no-seal os-fs-log-append (resets every 20 appends to stay no-seal).
+(def- op4-loop ((st-base FsStore) (st-cur FsStore) (slot i64) (oid i64) (entry str)
+                (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((s0 (if (fx= (fxmod i 20) 0) st-base st-cur))
+           (o (os-fs-log-append s0 slot 3 (fx+ 300 i) 1 oid entry)))
+      (if (not (os-fs-outcome-ok-p o))
+        -1
+        (let* ((s1 (fsoutcome-store o))
+               (hs (get (fsstore-hot-segments s1) (os-fs-hot-key 1 oid))))
+          (op4-loop st-base s1 slot oid entry (fx+ i 1) n (fx+ acc (len (hotsegment-buf hs)))))))))
+
+;; Loop helper for op5: fast app log os-fs-log-read-range (exact 4,096 B hot tail).
+(def- op5-loop ((fs FsStore) (slot i64) (oid i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((r (os-fs-log-read-range fs slot 3 (fx+ 400 i) 1 oid 0 4096)))
+      (if (res/err-p r)
+        -1
+        (let ((bb (cdr (res/ok-val r))))
+          (if (not (fx= (len bb) 4096))
+            -2
+            (op5-loop fs slot oid (fx+ i 1) n (fx+ acc (fx+ (len bb) (byte bb (fxand i 4095)))))))))))
+
+;; Loop helper for op6: cold uncached 4 KiB BlobRef read from media + SHA-256 verify.
+(def- op6-loop ((be FsBackend) (m any) (empty (map str str)) (locs (map str (vec i64)))
+                (cid str) (cap acc/CapRecord) (dom acc/DomainState) (ao acc/AccObject)
+                (bid i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((ctx (acc/make-accctx bid (fx+ 500 i) 1 1))
+           (ok (acc/os-acc-check-visible cap 1 dom ctx ao 1)))
+      (if (not ok)
+        -1
+        (let ((rb (os-fs-resolve-blob be m empty locs cid)))
+          (if (res/err-p rb)
+            -2
+            (let ((bb (res/ok-val rb)))
+              (op6-loop be m empty locs cid cap dom ao bid (fx+ i 1) n
+                        (fx+ acc (fx+ (len bb) (byte bb (fxand i 4095))))))))))))
+
+;; Loop helper for op7: inline 1 KiB os-fs-create + SHA-256 + CRC-32C on RAM log.
+(def- op7-loop ((fs FsStore) (slot i64) (pls (vec str)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((o (os-fs-create fs slot 3 (fx+ 600 i) 1 (acc/TYPE-BLOB) (acc/CLS-PUBLIC)
+                           (acc/SINK-LOCAL) 0 "" nil (map) (at pls (fxand i 7)))))
+      (if (not (os-fs-outcome-ok-p o))
+        -1
+        (op7-loop fs slot pls (fx+ i 1) n
+                  (fx+ acc (superblock-sb-seq (fsstore-sb (fsoutcome-store o)))))))))
+
+;; Loop helper for op8: os-fs-snapshot-create (measured at 10-obj and 100-obj Space sizes).
+(def- op8-loop ((fs FsStore) (slot i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((o (os-fs-snapshot-create fs slot 3 (fx+ 700 i) 1 "snap-bench")))
+      (if (not (os-fs-outcome-ok-p o))
+        -1
+        (op8-loop fs slot (fx+ i 1) n (fx+ acc (fsoutcome-val o)))))))
+
+;; Loop helper for op9: cold AOSLOG1 streaming replay (os-fs-mount) of 100 x 1 KiB objects.
+(def- op9-loop ((be FsBackend) (m any) (prev-bid i64) (doms (map i64 acc/DomainState))
+                (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((rm (os-fs-mount be m 1 nil prev-bid "replay-bench" doms nil nil nil 4096)))
+      (if (res/err-p rm)
+        -1
+        (let* ((st1 (res/ok-val rm))
+               (sp (os-fs-get-space st1 1))
+               (cnt (if (null sp) 0 (map-len (spacestate-entries sp)))))
+          (if (not (fx= cnt 100))
+            -2
+            (op9-loop be m prev-bid doms (fx+ i 1) n (fx+ acc cnt))))))))
+
+;; Warmup helper executing `fn` `w` times and checking `chk` on each return value.
+(def- warmup-loop ((name str) (fn (fn (i64) i64)) (batch i64) (w i64) (chk (fn (i64 i64) bool)) (sink i64)) -> i64
+  (if (fx<= w 0)
+    sink
+    (let ((rv (fn batch)))
+      (if (not (chk rv batch))
+        (error (cat name ": warmup check failed with rv=" (str rv)))
+        (warmup-loop name fn batch (fx- w 1) chk (fx+ sink rv))))))
+
+;; Collect `k` timed nanosecond-per-op samples for `fn` with DCE sink verification outside timing.
+(def- sample-loop ((name str) (fn (fn (i64) i64)) (batch i64) (k i64) (chk (fn (i64 i64) bool))
+                   (acc (list f64)) (sink i64)) -> (pair (list f64) i64) !io
+  (if (fx<= k 0)
+    (cons (sort-f64 acc) sink)
+    (let* ((t0 (sys-time-ns))
+           (rv (fn batch))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (not (chk rv batch))
+        (error (cat name ": sample check failed with rv=" (str rv)))
+        (sample-loop name fn batch (fx- k 1) chk
+                     (cons (f64/ (f64 dt) (f64 batch)) acc) (fx+ sink rv))))))
+
+;; Measure one benchmark operation and return its JSON-ready stats map with Section 6.2 target fields.
+(def- measure-op ((name str) (fn (fn (i64) i64)) (batch i64) (warm i64) (samples i64)
+                  (tgt-p50 i64) (tgt-p99 i64) (chk (fn (i64 i64) bool))) -> (map str any) !io
+  (let* ((s0 (warmup-loop name fn batch warm chk 0))
+         (pr (sample-loop name fn batch samples chk nil s0))
+         (sorted (car pr))
+         (p50 (round2 (pct-f64 sorted 50 100)))
+         (p99 (round2 (pct-f64 sorted 99 100)))
+         (kind (if (fx= batch 1) "per_op" "batch_mean"))
+         (m (map "p50_ns" p50 "p99_ns" p99
+                 "p50_us" (round2 (f64/ p50 1000.0)) "p99_us" (round2 (f64/ p99 1000.0))
+                 "p99_kind" kind
+                 "samples" samples "batch" batch "sink" (cdr pr))))
+    (if (fx> tgt-p50 0)
+      (put (put (put (put m "target_p50_ns" tgt-p50)
+                     "target_p50_met" (jbool (f64< p50 (f64 tgt-p50))))
+                "target_p99_ns" tgt-p99)
+           "target_p99_met" (jbool (f64< p99 (f64 tgt-p99))))
+      m)))
+
+;; Run `n` sequential 128-byte updates on a simulated NOR store to measure physical wear and erase cycles.
+(def- run-nor-commits ((st FsStore) (slot i64) (oid i64) (i i64) (n i64)) -> FsStore
+  (if (fx>= i n)
+    st
+    (let ((o (os-fs-update st slot 3 (fx+ 5000 i) 1 oid (acc/CLS-PUBLIC) (acc/SINK-LOCAL)
+                           0 nil (map) (make-payload 128 (fx+ 900 i)))))
+      (if (not (os-fs-outcome-ok-p o))
+        (error (cat "run-nor-commits failed at i=" (str i) ": " (fsoutcome-err o)))
+        (run-nor-commits (fsoutcome-store o) slot oid (fx+ i 1) n)))))
+
+;; Measure simulated NOR flash durability: dirty 1 KiB log-flush latency & write amplification
+;; (including dual AOSB superblock writes), clean no-op flush (0 B), and exact 100-commit wear.
+(def- bench-nor-wear () -> (map str any) !io
+  (let* ((be (os-fs-make-nor-backend 4096 16 131072 t))
+         (rf (os-fs-format be (os-fs-make-sim-media 131072) 1 (make-uuid16) "nor-wear-bench"))
+         (st0 (if (res/err-p rf) (error (res/err-err rf)) (res/ok-val rf)))
+         (st1 (os-fs-register-domain (os-fs-register-domain st0 1 "kernel" nil) 3 "bench" nil))
+         (osp (os-fs-create-space st1 1 "wear" 3 (acc/CLS-PUBLIC) nil nil 65536 16384 64 4 16384 4096))
+         (st2 (if (os-fs-outcome-ok-p osp) (fsoutcome-store osp) (error (fsoutcome-err osp))))
+         (rmc (os-fs-mint-root-cap st2 1))
+         (pr (if (res/ok-p rmc) (res/ok-val rmc) (error (res/err-err rmc))))
+         (st3 (car pr))
+         (slot (acc/caprecord-slot-id (cdr pr)))
+         (o-log (os-fs-create st3 slot 3 100 1 (acc/TYPE-TEXT) (acc/CLS-PUBLIC) (acc/SINK-LOCAL)
+                              0 "wear.log" nil (put (map) "alienfs.kind" "log") ""))
+         (st4 (if (os-fs-outcome-ok-p o-log) (fsoutcome-store o-log) (error (fsoutcome-err o-log))))
+         (log-oid (fsoutcome-val o-log))
+         ;; 8 x 128 B = 1024 B newly durable entry payload bytes in hot buffer
+         (st-dirty (populate-log-entries st4 slot log-oid (make-payload 128 33) 0 8))
+         (pb-pre (simmedia-prog-bytes (fsstore-media st-dirty)))
+         (fl-sample (measure-op "nor_log_flush_1k"
+                      (lambda ((n i64)) -> i64
+                        (let ((o (os-fs-log-flush st-dirty slot 3 2500 1 log-oid)))
+                          (if (os-fs-outcome-ok-p o) (fsoutcome-val o) -1)))
+                      1 5 100 0 0 (lambda ((v i64) (n i64)) -> bool (fx> v 0))))
+         (o-fl (os-fs-log-flush st-dirty slot 3 2600 1 log-oid))
+         (st-clean (if (os-fs-outcome-ok-p o-fl) (fsoutcome-store o-fl) (error (fsoutcome-err o-fl))))
+         (pb-post (simmedia-prog-bytes (fsstore-media st-clean)))
+         (fl-phys-bytes (fx- pb-post pb-pre))
+         ;; Clean no-op flush must program 0 bytes
+         (o-noop (os-fs-log-flush st-clean slot 3 2601 1 log-oid))
+         (st-noop (if (os-fs-outcome-ok-p o-noop) (fsoutcome-store o-noop) (error (fsoutcome-err o-noop))))
+         (noop-bytes (fx- (simmedia-prog-bytes (fsstore-media st-noop)) pb-post))
+         ;; Exact 100 sequential 128 B updates on NOR flash (reported directly per_100_commits)
+         (o-obj (os-fs-create st-noop slot 3 2700 1 (acc/TYPE-BLOB) (acc/CLS-PUBLIC) (acc/SINK-LOCAL)
+                              0 "wear.dat" nil (map) (make-payload 128 44)))
+         (st-w0 (if (os-fs-outcome-ok-p o-obj) (fsoutcome-store o-obj) (error (fsoutcome-err o-obj))))
+         (w-oid (fsoutcome-val o-obj))
+         (pb0 (simmedia-prog-bytes (fsstore-media st-w0)))
+         (ec0 (simmedia-erase-count (fsstore-media st-w0)))
+         (st-w1 (run-nor-commits st-w0 slot w-oid 0 100))
+         (d-pb (fx- (simmedia-prog-bytes (fsstore-media st-w1)) pb0))
+         (d-ec (fx- (simmedia-erase-count (fsstore-media st-w1)) ec0)))
+    (map "log_flush_dirty_1k_us"
+         (map "p50" (get fl-sample "p50_us") "p99" (get fl-sample "p99_us")
+              "samples" 100 "p99_kind" "per_op")
+         "log_flush_physical_prog_bytes" fl-phys-bytes
+         "log_flush_write_amp" (round2 (f64/ (f64 fl-phys-bytes) 1024.0))
+         "log_flush_write_amp_includes_aosb" (jbool t)
+         "log_flush_write_amp_note"
+         "physical programmed bytes (log record + padding + dual AOSB superblock slots) / 1024 B newly durable entry payload"
+         "log_flush_clean_noop_bytes" noop-bytes
+         "log_flush_clean_noop" (if (fx= noop-bytes 0) "0 B / noop" (cat (str noop-bytes) " B"))
+         "nor_commits_measured" 100
+         "nor_prog_bytes_per_100_commits" d-pb
+         "nor_erase_cycles_per_100_commits" d-ec)))
+
+;; Execute all Native x86-64 (-O2) AlienFS benchmarks plus NOR wear and print JSON to stdout.
+(def- run-native-worker () -> i64 !io
+  (let* ((tbl8 (build-chain8 0 (map)))
+         (leaf-cap (get tbl8 9))
+         (dom3 (acc/make-domainstate 3 "bench" 1 nil 0 0 63 9))
+         (dom-gens (put (map) 3 1))
+         (acc-obj (acc/make-accobject 1 1 0 0 3 2 63 0 1 0 "" nil))
+         (pr-a (init-ram-store "nat-bench-a" 131072 65536))
+         (st-a0 (car pr-a))
+         (slot-a (cdr pr-a))
+         (o-4k (os-fs-create st-a0 slot-a 3 100 1 (acc/TYPE-BLOB) (acc/CLS-PUBLIC) (acc/SINK-LOCAL)
+                             0 "blob4k" nil (map) (make-payload 4096 42)))
+         (st-a1 (if (os-fs-outcome-ok-p o-4k) (fsoutcome-store o-4k) (error (fsoutcome-err o-4k))))
+         (oid-4k (fsoutcome-val o-4k))
+         (sp-a1 (get (fsstore-spaces st-a1) 1))
+         (om-4k (get (spacestate-entries sp-a1) oid-4k))
+         (cid-4k (objectmeta-cid om-4k))
+         (ao-4k (os-fs-meta-to-acc-obj 1 om-4k 0))
+         (cap-a (get (fsstore-cap-table st-a1) slot-a))
+         (dom-a (get (fsstore-domains st-a1) 3))
+         (o-log (os-fs-create st-a1 slot-a 3 110 1 (acc/TYPE-TEXT) (acc/CLS-PUBLIC) (acc/SINK-LOCAL)
+                              0 "app.log" nil (put (map) "alienfs.kind" "log") ""))
+         (st-a2 (if (os-fs-outcome-ok-p o-log) (fsoutcome-store o-log) (error (fsoutcome-err o-log))))
+         (oid-log (fsoutcome-val o-log))
+         (e128 (make-payload 128 99))
+         (e124 (make-payload 124 98))
+         (st-log-warm (populate-log-entries st-a2 slot-a oid-log e128 0 1))
+         ;; 32 x (4B len prefix + 124B payload) = exact 4,096 B hot tail segment
+         (st-log-4k (populate-log-entries st-a2 slot-a oid-log e124 0 32))
+         (pr-b (init-ram-store "nat-bench-b" 131072 65536))
+         (st-put (car pr-b))
+         (slot-put (cdr pr-b))
+         (pls-1k (make-payloads-1k 0 8 (vec)))
+         (pr-c10 (init-ram-store-tier "nat-bench-c10" 2 17039360 262144 262144 262144))
+         (st-snap-10 (populate-1k-objs (car pr-c10) (cdr pr-c10) 0 10))
+         (slot-snap-10 (cdr pr-c10))
+         (pr-c100 (init-ram-store-tier "nat-bench-c100" 2 17039360 262144 262144 262144))
+         (st-snap-100 (populate-1k-objs (car pr-c100) (cdr pr-c100) 0 100))
+         (slot-snap-100 (cdr pr-c100))
+         (pr-d (init-ram-store "nat-bench-d" 524288 262144))
+         (st-rep (populate-1k-objs (car pr-d) (cdr pr-d) 0 100))
+         (eq1 (lambda ((v i64) (n i64)) -> bool (fx= v n)))
+         (eq100 (lambda ((v i64) (n i64)) -> bool (fx= v (fx* n 100))))
+         (pos (lambda ((v i64) (n i64)) -> bool (fx> v 0)))
+         (be-a (fsstore-backend st-a1))
+         (m-a (fsstore-media st-a1))
+         (bl-a (fsstore-blobs st-a1))
+         (lc-a (fsstore-blob-locs st-a1))
+         (bid-a (fsstore-boot-id st-a1))
+         (empty-bl (map))
+         (m1 (measure-op "op1" (lambda ((n i64)) -> i64 (op1-loop 0 n 0)) 20000 5 100 50 150 eq1))
+         (m2 (measure-op "op2" (lambda ((n i64)) -> i64 (op2-loop tbl8 leaf-cap dom3 dom-gens acc-obj 0 n 0)) 2000 5 100 250 600 eq1))
+         (m3 (measure-op "op3" (lambda ((n i64)) -> i64 (op3-loop be-a m-a bl-a lc-a cid-4k cap-a dom-a ao-4k bid-a 0 n 0)) 2000 5 100 1000 3000 pos))
+         (m4 (measure-op "op4" (lambda ((n i64)) -> i64 (op4-loop st-log-warm st-log-warm slot-a oid-log e128 0 n 0)) 200 5 100 500 1500 pos))
+         (m5 (put (measure-op "op5" (lambda ((n i64)) -> i64 (op5-loop st-log-4k slot-a oid-log 0 n 0)) 200 5 100 1000 3000 pos)
+                  "read_bytes" 4096))
+         (m6 (measure-op "op6" (lambda ((n i64)) -> i64 (op6-loop be-a m-a empty-bl lc-a cid-4k cap-a dom-a ao-4k bid-a 0 n 0)) 1 5 100 15000 35000 pos))
+         (m7 (measure-op "op7" (lambda ((n i64)) -> i64 (op7-loop st-put slot-put pls-1k 0 n 0)) 1 5 100 20000 50000 pos))
+         (m8-10 (put (measure-op "op8_10" (lambda ((n i64)) -> i64 (op8-loop st-snap-10 slot-snap-10 0 n 0)) 1 5 100 5000 15000 pos)
+                     "space_objects" 10))
+         (m8-100 (put (measure-op "op8_100" (lambda ((n i64)) -> i64 (op8-loop st-snap-100 slot-snap-100 0 n 0)) 1 5 100 5000 15000 pos)
+                      "space_objects" 100))
+         (m9 (measure-op "op9" (lambda ((n i64)) -> i64 (op9-loop (fsstore-backend st-rep) (fsstore-media st-rep) (fsstore-boot-id st-rep) (fsstore-domains st-rep) 0 n 0)) 1 3 100 5000000 12000000 eq100))
+         (wear (bench-nor-wear))
+         (out (map "native_x86_64_o2"
+                   (map "target" "x86-64 -O2"
+                        "ops" (map "op1_scalar_allowed" m1 "op2_wrapper_chain8" m2
+                                   "op3_hot_blob_read_4k" m3 "op4_log_append_128b" m4
+                                   "op5_log_read_range_4k" m5 "op6_cold_blob_read_4k" m6
+                                   "op7_inline_put_1k" m7 "op8_snapshot_10obj" m8-10
+                                   "op8_snapshot_100obj" m8-100 "op9_replay_100x1k" m9))
+                   "durability_wear" wear)))
+    (print (json/stringify out))
+    0))
+
+;; Convert a JSON numeric value (i64 or f64) to f64.
+(def- num-f64 ((v any)) -> f64
+  (f64 v))
+
+;; Render one paired Native vs Wasm32 bar group at vertical offset `y` inside a 386px viewBox.
+(def- svg-bar-row ((lbl str) (nat-ns f64) (wasm-ns f64) (y i64)
+                   (fg str) (mut str) (al str) (ot str) (trk str)) -> str
+  (let* ((mx (if (f64> nat-ns wasm-ns) nat-ns wasm-ns))
+         (scale (cond ((not (f64< mx 1000000.0)) 1000000.0) ((not (f64< mx 1000.0)) 1000.0) (t 1.0)))
+         (unit (cond ((not (f64< mx 1000000.0)) "ms") ((not (f64< mx 1000.0)) "us") (t "ns")))
+         (nv (f64/ nat-ns scale))
+         (wv (f64/ wasm-ns scale))
+         (den (if (f64> mx 0.0) mx 1.0))
+         (nw0 (int (f64* 346.0 (f64/ nat-ns den))))
+         (ww0 (int (f64* 346.0 (f64/ wasm-ns den))))
+         (nw (if (fx< nw0 6) 6 nw0))
+         (ww (if (fx< ww0 6) 6 ww0)))
+    (cat "  <text x=\"20\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"14.5\" font-weight=\"600\">" lbl "</text>\n"
+         "  <text x=\"20\" y=\"" (str (fx+ y 19)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">Native: " (fmt2 nv) " " unit "</text>\n"
+         "  <text x=\"366\" y=\"" (str (fx+ y 19)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">Wasm32: " (fmt2 wv) " " unit "</text>\n"
+         "  <rect x=\"20\" y=\"" (str (fx+ y 25)) "\" width=\"346\" height=\"8\" rx=\"4\" fill=\"" trk "\"/>\n"
+         "  <rect x=\"20\" y=\"" (str (fx+ y 25)) "\" width=\"" (str nw) "\" height=\"8\" rx=\"4\" fill=\"" al "\"/>\n"
+         "  <rect x=\"20\" y=\"" (str (fx+ y 37)) "\" width=\"346\" height=\"8\" rx=\"4\" fill=\"" trk "\"/>\n"
+         "  <rect x=\"20\" y=\"" (str (fx+ y 37)) "\" width=\"" (str ww) "\" height=\"8\" rx=\"4\" fill=\"" ot "\"/>\n")))
+
+;; Read `p50_ns` for operation key `k` from an ops map.
+(def- op-p50-ns ((ops (map str any)) (k str)) -> f64
+  (num-f64 (get (get ops k) "p50_ns")))
+
+;; Extract integer `wasm_gz_delta` from a footprint tier map (or -1 if skipped/missing).
+(def- fp-gz-delta ((fp (map str any)) (tier-k str)) -> i64
+  (if (not (has fp tier-k))
+    -1
+    (let ((v (get fp tier-k)))
+      (if (mapp v) (get-or v "wasm_gz_delta" -1) -1))))
+
+;; Render one mobile-friendly responsive 390px Light or Dark SVG chart from parsed `results` map.
+(def- render-svg ((dark bool) (res-m (map str any))) -> str
+  (let* ((bg (if dark "#0d1117" "#ffffff"))
+         (card (if dark "#161b22" "#f6f8fa"))
+         (bdr (if dark "#30363d" "#d0d7de"))
+         (fg (if dark "#e6edf3" "#1f2328"))
+         (mut (if dark "#8b949e" "#57606a"))
+         (al (if dark "#58a6ff" "#0969da"))
+         (ot (if dark "#6e7681" "#8c959f"))
+         (trk (if dark "#21262d" "#eaeef2"))
+         (n-ops (get (get res-m "native_x86_64_o2") "ops"))
+         (w-ops (get (get res-m "wasm32_node") "ops"))
+         (fp (get res-m "footprint"))
+         (t0-gz (fmt-kib0 (fp-gz-delta fp "t0")))
+         (t1-gz (fmt-kib0 (fp-gz-delta fp "t1")))
+         (te-gz (fmt-kib0 (fp-gz-delta fp "t1_enc")))
+         (row (lambda ((lbl str) (k str) (y i64)) -> str
+                (svg-bar-row lbl (op-p50-ns n-ops k) (op-p50-ns w-ops k) y fg mut al ot trk))))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 756\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
+         "  <rect width=\"386\" height=\"756\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
+         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"736\" rx=\"8\" fill=\"" card "\"/>\n"
+         "  <text x=\"20\" y=\"34\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienFS &amp; Proven Access (p50)</text>\n"
+         "  <text x=\"20\" y=\"54\" fill=\"" mut "\" font-size=\"13\">Native x86-64 (-O2) vs Wasm32 Node v24</text>\n"
+         "  <text x=\"20\" y=\"72\" fill=\"" mut "\" font-size=\"13\">T0 +" t0-gz " / T1 +" t1-gz " / T1-Enc +" te-gz " KiB gz</text>\n"
+         (row "1. Access Core (os-acc-fs-allowed)" "op1_scalar_allowed" 100)
+         (row "2. Typed Wrapper + Depth-8 Chain" "op2_wrapper_chain8" 162)
+         (row "3. Hot Cached BlobRef Read (4 KiB)" "op3_hot_blob_read_4k" 224)
+         (row "4. Fast Log Append (128 B hot)" "op4_log_append_128b" 286)
+         (row "5. Fast Log Read Range (4,096 B)" "op5_log_read_range_4k" 348)
+         (row "6. Cold BlobRef Read + SHA-256 (4K)" "op6_cold_blob_read_4k" 410)
+         (row "7. Inline Put 1 KiB + SHA-256/CRC" "op7_inline_put_1k" 472)
+         (row "8a. Snapshot Create (10 objs)" "op8_snapshot_10obj" 534)
+         (row "8b. Snapshot Create (100 objs)" "op8_snapshot_100obj" 596)
+         (row "9. Cold Replay 100x1 KiB (mount)" "op9_replay_100x1k" 658)
+         "  <text x=\"20\" y=\"732\" fill=\"" mut "\" font-size=\"13\">Lower is faster; Cortex-M33 HW skipped</text>\n"
+         "</svg>\n")))
+
+;; Parse JSON string `raw` or abort with `what` diagnostic.
+(def- parse-json-or-die ((raw str) (what str)) -> (map str any)
+  (let ((pr (json/parse raw)))
+    (if (car pr) (cdr pr) (error (cat "alienfs_bench: failed to parse " what ": " (str (cdr pr)))))))
+
+;; Return true iff `s` at index `i` starts a valid XML named entity (&amp;, &lt;, &gt;, &quot;, &apos;).
+(def- xml-entity-ok-p ((s str) (i i64)) -> bool
+  (or (and (fx<= (fx+ i 5) (len s)) (equal (sub s i (fx+ i 5)) "&amp;"))
+      (and (fx<= (fx+ i 4) (len s)) (equal (sub s i (fx+ i 4)) "&lt;"))
+      (and (fx<= (fx+ i 4) (len s)) (equal (sub s i (fx+ i 4)) "&gt;"))
+      (and (fx<= (fx+ i 6) (len s)) (equal (sub s i (fx+ i 6)) "&quot;"))
+      (and (fx<= (fx+ i 6) (len s)) (equal (sub s i (fx+ i 6)) "&apos;"))))
+
+;; Scan XML element name bytes starting at `i` and return end index.
+(def- xml-scan-name ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+              (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95) (fx= b 58))
+        (xml-scan-name s (fx+ i 1))
+        i))))
+
+;; Scan XML tag attributes from `i` to closing '>' verifying balanced quotes and entities; return '>' index or -1.
+(def- xml-scan-tag-end ((s str) (i i64) (in-q bool)) -> i64
+  (if (fx>= i (len s))
+    -1
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 34) (xml-scan-tag-end s (fx+ i 1) (not in-q)))
+        ((and (not in-q) (fx= b 62)) i)
+        ((fx= b 60) -1)
+        ((and (fx= b 38) (not (xml-entity-ok-p s i))) -1)
+        (t (xml-scan-tag-end s (fx+ i 1) in-q))))))
+
+;; Pure-Alien XML single-root tag-balance and entity well-formedness loop over `s`.
+(def- xml-wf-loop ((s str) (i i64) (stk (list str)) (roots i64)) -> bool
+  (if (fx>= i (len s))
+    (and (fx= roots 1) (null stk))
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 38) (if (and (not (null stk)) (xml-entity-ok-p s i)) (xml-wf-loop s (fx+ i 1) stk roots) nil))
+        ((fx= b 62) nil)
+        ((not (fx= b 60))
+         (if (and (null stk) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+           nil
+           (xml-wf-loop s (fx+ i 1) stk roots)))
+        ((fx>= (fx+ i 1) (len s)) nil)
+        ((fx= (byte s (fx+ i 1)) 47)
+         (let* ((ne (xml-scan-name s (fx+ i 2)))
+                (ename (sub s (fx+ i 2) ne)))
+           (if (or (fx= ne (fx+ i 2)) (fx>= ne (len s)) (not (fx= (byte s ne) 62))
+                   (null stk) (not (equal (car stk) ename)))
+             nil
+             (xml-wf-loop s (fx+ ne 1) (cdr stk) roots))))
+        (t
+         (let* ((ne (xml-scan-name s (fx+ i 1)))
+                (ename (sub s (fx+ i 1) ne))
+                (gt (xml-scan-tag-end s ne nil))
+                (nroots (if (null stk) (fx+ roots 1) roots)))
+           (if (or (fx= ne (fx+ i 1)) (fx< gt 0) (fx> nroots 1))
+             nil
+             (let ((self-close (fx= (byte s (fx- gt 1)) 47)))
+               (if self-close
+                 (xml-wf-loop s (fx+ gt 1) stk nroots)
+                 (xml-wf-loop s (fx+ gt 1) (cons ename stk) nroots))))))))))
+
+;; Return true iff `raw` is well-formed XML with single root <svg ...>...</svg>, width="390", and viewBox="0 0 386 ...".
+(def- svg-xml-valid-p ((raw str)) -> bool
+  (let ((tr (s/trim raw)))
+    (and (s/starts-with tr "<svg ")
+         (s/ends-with tr "</svg>")
+         (s/contains tr "width=\"390\"")
+         (s/contains tr "viewBox=\"0 0 386 ")
+         (xml-wf-loop tr 0 nil 0))))
+
+;; Render both Light and Dark SVGs from `bench/alien_os/alienfs_results.json`.
+(def- run-render-only () -> i64 (!io !fs !fs-ro)
+  (let* ((raw (read-file "bench/alien_os/alienfs_results.json"))
+         (res-m (parse-json-or-die raw "bench/alien_os/alienfs_results.json")))
+    (write-file "bench/alien_os/alienfs_bench_light.svg" (render-svg nil res-m))
+    (write-file "bench/alien_os/alienfs_bench_dark.svg" (render-svg t res-m))
+    (print "[OK] Regenerated bench/alien_os/alienfs_bench_{light,dark}.svg from alienfs_results.json")
+    0))
+
+;; Ordered list of all 10 required AlienFS operation keys in `native_x86_64_o2.ops` and `wasm32_node.ops`.
+(def- required-op-keys () -> (list str)
+  (list "op1_scalar_allowed" "op2_wrapper_chain8" "op3_hot_blob_read_4k"
+        "op4_log_append_128b" "op5_log_read_range_4k" "op6_cold_blob_read_4k"
+        "op7_inline_put_1k" "op8_snapshot_10obj" "op8_snapshot_100obj"
+        "op9_replay_100x1k"))
+
+;; Validate one operation entry in `ops` for positive p50, p99 >= p50, >= 100 samples, p99_kind, and targets.
+(def- check-op-entry ((suite str) (k str) (ops (map str any))) -> bool !io
+  (if (or (not (has ops k)) (not (mapp (get ops k))))
+    (progn (print-err (cat "[FAIL] " suite " missing op " k)) nil)
+    (let* ((m (get ops k))
+           (p50 (num-f64 (get-or m "p50_ns" 0)))
+           (p99 (num-f64 (get-or m "p99_ns" 0)))
+           (samp (get-or m "samples" 0))
+           (bat (get-or m "batch" 0))
+           (kind (get-or m "p99_kind" ""))
+           (want-kind (if (fx= bat 1) "per_op" "batch_mean"))
+           (tp50 (get-or m "target_p50_ns" 0))
+           (tp50-m (get-or m "target_p50_met" nil))
+           (tp99 (get-or m "target_p99_ns" 0))
+           (tp99-m (get-or m "target_p99_met" nil))
+           (rb-ok (or (not (equal k "op5_log_read_range_4k")) (fx= (get-or m "read_bytes" 0) 4096)))
+           (ok (and (f64> p50 0.0)
+                    (not (f64< p99 p50))
+                    (fixnump samp) (fx>= samp 100)
+                    (fixnump bat) (fx>= bat 1)
+                    (equal kind want-kind)
+                    (fixnump tp50) (fx> tp50 0)
+                    (json/json-bool-p tp50-m)
+                    (eq (json/json-true-p tp50-m) (f64< p50 (f64 tp50)))
+                    (fixnump tp99) (fx> tp99 0)
+                    (json/json-bool-p tp99-m)
+                    (eq (json/json-true-p tp99-m) (f64< p99 (f64 tp99)))
+                    rb-ok)))
+      (if ok t (progn (print-err (cat "[FAIL] " suite "." k " failed latency/sample/target check")) nil)))))
+
+;; Validate all required operation keys inside one suite's `ops` map.
+(def- check-all-ops ((suite str) (ops (map str any)) (ks (list str))) -> bool !io
+  (cond
+    ((null ks) t)
+    ((check-op-entry suite (car ks) ops) (check-all-ops suite ops (cdr ks)))
+    (t nil)))
+
+;; Validate one embedded footprint tier entry (`t0`, `t1`, `t1_enc`) has valid target fields.
+(def- check-fp-tier ((fp (map str any)) (k str)) -> bool !io
+  (if (or (not (has fp k)) (not (mapp (get fp k))))
+    (progn (print-err (cat "[FAIL] footprint missing tier " k)) nil)
+    (let* ((tm (get fp k))
+           (tgz (get-or tm "target_gz_bytes" 0))
+           (tmet (get-or tm "target_met" nil))
+           (gzd (get-or tm "wasm_gz_delta" -1))
+           (ttxt (get-or tm "target_text_bytes" 0))
+           (txtd (get-or tm "text_os_delta" -1))
+           (want (and (fx>= gzd 0) (fx<= gzd tgz) (fx>= txtd 0) (fx<= txtd ttxt)))
+           (ok (and (fixnump tgz) (fx> tgz 0)
+                    (fixnump ttxt) (fx> ttxt 0)
+                    (json/json-bool-p tmet)
+                    (eq (json/json-true-p tmet) want))))
+      (if ok t (progn (print-err (cat "[FAIL] footprint." k " failed target_gz_bytes/target_met check")) nil)))))
+
+;; Validate full `alienfs_results.json` schema, latency invariants, targets, footprint, wear, and skip status.
+(def- check-results-schema ((res-m (map str any))) -> bool !io
+  (let* ((sch-ok (equal (get-or res-m "schema" "") "alienfs-bench-v1"))
+         (cm33 (get-or res-m "embedded_cortex_m33" (map)))
+         (cm33-ok (and (mapp cm33) (equal (get-or cm33 "status" "") "skipped")))
+         (nat (get-or res-m "native_x86_64_o2" (map)))
+         (wasm (get-or res-m "wasm32_node" (map)))
+         (fp (get-or res-m "footprint" (map)))
+         (wear (get-or res-m "durability_wear" (map)))
+         (t3 (get-or fp "t3_wasm" (map)))
+         (t3-ok (and (mapp t3) (equal (get-or t3 "status" "") "ok")
+                     (fx> (get-or t3 "wasm_bytes" 0) 0)
+                     (fx> (get-or t3 "wasm_gz_bytes" 0) 0)
+                     (fx= (get-or t3 "wasm_imports" -1) 0)))
+         (wear-ok (and (mapp wear)
+                       (fx= (get-or wear "nor_commits_measured" 0) 100)
+                       (fx> (get-or wear "nor_prog_bytes_per_100_commits" 0) 0)
+                       (fx>= (get-or wear "nor_erase_cycles_per_100_commits" -1) 0)
+                       (fx= (get-or wear "log_flush_clean_noop_bytes" -1) 0)
+                       (json/json-true-p (get-or wear "log_flush_write_amp_includes_aosb" nil)))))
+    (cond
+      ((not sch-ok) (print-err "[FAIL] schema must equal alienfs-bench-v1") nil)
+      ((not cm33-ok) (print-err "[FAIL] embedded_cortex_m33.status must equal skipped") nil)
+      ((or (not (mapp nat)) (not (mapp (get-or nat "ops" nil)))) (print-err "[FAIL] missing native_x86_64_o2.ops") nil)
+      ((or (not (mapp wasm)) (not (mapp (get-or wasm "ops" nil)))) (print-err "[FAIL] missing wasm32_node.ops") nil)
+      ((not (check-all-ops "native_x86_64_o2" (get nat "ops") (required-op-keys))) nil)
+      ((not (check-all-ops "wasm32_node" (get wasm "ops") (required-op-keys))) nil)
+      ((not (and (mapp fp) (check-fp-tier fp "t0") (check-fp-tier fp "t1") (check-fp-tier fp "t1_enc"))) nil)
+      ((not t3-ok) (print-err "[FAIL] footprint.t3_wasm missing or invalid") nil)
+      ((not wear-ok) (print-err "[FAIL] durability_wear failed exact 100-commit/AOSB schema check") nil)
+      (t t))))
+
+;; Verify JSON schema/targets/invariants plus well-formed XML, responsive dimensions, and byte-exact SVGs.
+(def- run-check () -> i64 (!io !fs-ro)
+  (let* ((raw (read-file "bench/alien_os/alienfs_results.json"))
+         (res-m (parse-json-or-die raw "bench/alien_os/alienfs_results.json")))
+    (if (not (check-results-schema res-m))
+      1
+      (let* ((want-l (render-svg nil res-m))
+             (want-d (render-svg t res-m))
+             (got-l (read-file "bench/alien_os/alienfs_bench_light.svg"))
+             (got-d (read-file "bench/alien_os/alienfs_bench_dark.svg")))
+        (cond
+          ((not (svg-xml-valid-p got-l))
+           (print-err "[FAIL] bench/alien_os/alienfs_bench_light.svg failed XML/width/viewBox validation")
+           1)
+          ((not (svg-xml-valid-p got-d))
+           (print-err "[FAIL] bench/alien_os/alienfs_bench_dark.svg failed XML/width/viewBox validation")
+           1)
+          ((not (equal want-l got-l))
+           (print-err "[DRIFT] bench/alien_os/alienfs_bench_light.svg differs from alienfs_results.json")
+           1)
+          ((not (equal want-d got-d))
+           (print-err "[DRIFT] bench/alien_os/alienfs_bench_dark.svg differs from alienfs_results.json")
+           1)
+          (t
+           (print "[PASS] alienfs_results.json schema/targets/invariants & alienfs_bench_{light,dark}.svg verified")
+           0))))))
+
+;; Format one summary table line for operation `key`.
+(def- print-op-summary ((label str) (k str) (n-ops (map str any)) (w-ops (map str any))) -> i64 !io
+  (let* ((nm (get n-ops k))
+         (wm (get w-ops k))
+         (np50 (num-f64 (get nm "p50_ns")))
+         (np99 (num-f64 (get nm "p99_ns")))
+         (wp50 (num-f64 (get wm "p50_ns")))
+         (wp99 (num-f64 (get wm "p99_ns")))
+         (mx (if (f64> wp99 np99) wp99 np99))
+         (sc (cond ((not (f64< mx 1000000.0)) 1000000.0) ((not (f64< mx 1000.0)) 1000.0) (t 1.0)))
+         (un (cond ((not (f64< mx 1000000.0)) "ms") ((not (f64< mx 1000.0)) "us") (t "ns"))))
+    (print (cat label " | Native p50/p99=" (fmt2 (f64/ np50 sc)) "/" (fmt2 (f64/ np99 sc)) " " un
+                " | Wasm32 p50/p99=" (fmt2 (f64/ wp50 sc)) "/" (fmt2 (f64/ wp99 sc)) " " un))
+    0))
+
+;; Annotate footprint tier `k` in `fp` with Section 6.2 `target_gz_bytes`, `target_text_bytes`, and `target_met`.
+(def- annotate-fp-tier ((fp (map str any)) (k str) (tgt-gz i64) (tgt-txt i64)) -> (map str any)
+  (if (or (not (has fp k)) (not (mapp (get fp k))))
+    fp
+    (let* ((tm (get fp k))
+           (gzd (get-or tm "wasm_gz_delta" -1))
+           (txtd (get-or tm "text_os_delta" -1))
+           (gz-ok (and (fx>= gzd 0) (fx<= gzd tgt-gz)))
+           (txt-ok (and (fx>= txtd 0) (fx<= txtd tgt-txt)))
+           (tm1 (put (put (put (put (put tm "target_gz_bytes" tgt-gz)
+                                    "target_gz_met" (jbool gz-ok))
+                               "target_text_bytes" tgt-txt)
+                          "target_text_met" (jbool txt-ok))
+                     "target_met" (jbool (and gz-ok txt-ok)))))
+      (put fp k tm1))))
+
+;; Compute gzip -9 byte length of `path` (or -1 if `gzip` is absent).
+(def- gzip-size-bytes ((path str)) -> i64 (!fs-ro !exec)
+  (if (null (sh/which "gzip"))
+    -1
+    (let ((r (sh/exec-cmd (list "sh" "-c" "gzip -c -9 \"$1\" | wc -c" "--" path) "")))
+      (if (fx= (at r 0) 0)
+        (let ((n (string-to-number (s/trim (at r 1)))))
+          (if (fixnump n) n -1))
+        -1))))
+
+;; Measure live `T3-Wasm` (`examples/alien_os/fs_wasm.aln`) raw bytes, gzip bytes, and Wasm import count.
+(def- measure-t3-wasm ((node-bin str) (tdir str)) -> (map str any) (!fs-ro !exec)
+  (let ((src "examples/alien_os/fs_wasm.aln"))
+    (if (not (sh/file-p src))
+      (map "source" src "status" "skipped" "reason" "examples/alien_os/fs_wasm.aln not present")
+      (let* ((fsw-bin (sh/path-join tdir "fs_wasm.wasm"))
+             (fc (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
+                                    "--wasm-compact" "--wasm-strip" "--caps" "ffi"
+                                    "--no-macro-cache" "--lib-dir" "lib"
+                                    "--file" src "--out-obj" fsw-bin) ""))
+             (_ (if (fx= (at fc 0) 0) t (error (cat "t3_wasm build failed: " (at fc 1) (at fc 2)))))
+             (raw-b (len (read-file fsw-bin)))
+             (gz-b (gzip-size-bytes fsw-bin))
+             (ic (sh/exec-cmd (list node-bin "-e"
+                                    "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));console.log(WebAssembly.Module.imports(m).length);"
+                                    fsw-bin) ""))
+             (_ (if (fx= (at ic 0) 0) t (error (cat "t3_wasm import check failed: " (at ic 2)))))
+             (imp-n (string-to-number (s/trim (at ic 1)))))
+        (map "source" src "status" "ok"
+             "wasm_bytes" raw-b "wasm_gz_bytes" gz-b
+             "wasm_imports" (if (fixnump imp-n) imp-n -1))))))
+
+;; Run the full live suite (Native -O2 ELF, Wasm32 Node v24, embedded + T3-Wasm footprint JSON, SVGs).
+(def- run-master () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((node-bin (let ((nb (sh/which "node")))
+                     (if (null nb) (error "alienfs_bench: node not found on PATH") nb)))
+         (ext
+           (sh/with-temp-dir "alienfs_bench_"
+             (lambda ((tdir str)) -> (map str any)
+               (let* ((nbin (sh/path-join tdir "alienfs_native_o2"))
+                      (wbin (sh/path-join tdir "alienfs_bench_wasm.wasm"))
+                      (nc (sh/exec-cmd (list "./build/alien" "-O2" "--no-macro-cache" "--lib-dir" "lib"
+                                             "--file" "bench/alien_os/alienfs_bench.aln" "--out-elf" nbin) ""))
+                      (_ (if (fx= (at nc 0) 0) t (error (cat "native -O2 build failed: " (at nc 1) (at nc 2)))))
+                      (nr (sh/exec-cmd (list nbin "--native-worker") ""))
+                      (_ (if (fx= (at nr 0) 0) t (error (cat "native -O2 worker failed: " (at nr 1) (at nr 2)))))
+                      (wc (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
+                                             "--wasm-compact" "--wasm-strip" "--wasm-max-pages" "4096"
+                                             "--no-macro-cache" "--lib-dir" "lib"
+                                             "--file" "bench/alien_os/alienfs_bench_wasm.aln" "--out-obj" wbin) ""))
+                      (_ (if (fx= (at wc 0) 0) t (error (cat "wasm32 build failed: " (at wc 1) (at wc 2)))))
+                      (wr (sh/exec-cmd (list node-bin "bench/alien_os/alienfs_bench_wasm.mjs" wbin) ""))
+                      (_ (if (fx= (at wr 0) 0) t (error (cat "wasm32 node run failed: " (at wr 1) (at wr 2)))))
+                      (fr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                             "examples/alien_os/embedded/build_embedded.aln" "--json") ""))
+                      (_ (if (fx= (at fr 0) 0) t (error (cat "build_embedded --json failed: " (at fr 1) (at fr 2)))))
+                      (t3m (measure-t3-wasm node-bin tdir)))
+                 (map "nat_json" (s/trim (at nr 1))
+                      "wasm_json" (s/trim (at wr 1))
+                      "fp_json" (s/trim (at fr 1))
+                      "t3_wasm" t3m)))))
+         (nat-wrap (parse-json-or-die (get ext "nat_json") "native worker JSON"))
+         (wasm-m (parse-json-or-die (get ext "wasm_json") "wasm32 node JSON"))
+         (fp0 (parse-json-or-die (get ext "fp_json") "build_embedded footprint JSON"))
+         (fp1 (annotate-fp-tier (annotate-fp-tier (annotate-fp-tier fp0 "t0" 12288 16384) "t1" 131072 98304)
+                                "t1_enc" 393216 393216))
+         (fp-m (put fp1 "t3_wasm" (get ext "t3_wasm")))
+         (res-m (map "schema" "alienfs-bench-v1"
+                     "native_x86_64_o2" (get nat-wrap "native_x86_64_o2")
+                     "wasm32_node" wasm-m
+                     "embedded_cortex_m33" (map "status" "skipped"
+                                                "reason" "Cortex-M33 hardware unavailable on hosted x86-64 runner")
+                     "durability_wear" (get nat-wrap "durability_wear")
+                     "footprint" fp-m))
+         (n-ops (get (get res-m "native_x86_64_o2") "ops"))
+         (w-ops (get wasm-m "ops")))
+    (write-file "bench/alien_os/alienfs_results.json" (cat (json/stringify res-m) "\n"))
+    (write-file "bench/alien_os/alienfs_bench_light.svg" (render-svg nil res-m))
+    (write-file "bench/alien_os/alienfs_bench_dark.svg" (render-svg t res-m))
+    (print-op-summary "op1_scalar_allowed   " "op1_scalar_allowed" n-ops w-ops)
+    (print-op-summary "op2_wrapper_chain8   " "op2_wrapper_chain8" n-ops w-ops)
+    (print-op-summary "op3_hot_blob_read_4k " "op3_hot_blob_read_4k" n-ops w-ops)
+    (print-op-summary "op4_log_append_128b  " "op4_log_append_128b" n-ops w-ops)
+    (print-op-summary "op5_log_read_range_4k" "op5_log_read_range_4k" n-ops w-ops)
+    (print-op-summary "op6_cold_blob_read_4k" "op6_cold_blob_read_4k" n-ops w-ops)
+    (print-op-summary "op7_inline_put_1k    " "op7_inline_put_1k" n-ops w-ops)
+    (print-op-summary "op8_snapshot_10obj   " "op8_snapshot_10obj" n-ops w-ops)
+    (print-op-summary "op8_snapshot_100obj  " "op8_snapshot_100obj" n-ops w-ops)
+    (print-op-summary "op9_replay_100x1k    " "op9_replay_100x1k" n-ops w-ops)
+    (print "[SKIP] cortex_m33: Cortex-M33 hardware unavailable on hosted x86-64 runner")
+    (print (cat "FOOTPRINT wasm_gz_delta: T0=+" (fmt-kib0 (fp-gz-delta fp-m "t0"))
+                " KiB | T1=+" (fmt-kib0 (fp-gz-delta fp-m "t1"))
+                " KiB | T1-Enc=+" (fmt-kib0 (fp-gz-delta fp-m "t1_enc"))
+                " KiB | T3-Wasm=" (fmt-kib0 (get-or (get fp-m "t3_wasm") "wasm_gz_bytes" -1)) " KiB"))
+    0))
+
+;; CLI entrypoint dispatching full benchmark run, --native-worker, --render-only, or --check.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (run-master))
+      ((equal args (list "--native-worker")) (run-native-worker))
+      ((equal args (list "--render-only")) (run-render-only))
+      ((equal args (list "--check")) (run-check))
+      (t
+       (print-err "usage: alienfs_bench.aln [--render-only | --check | --native-worker]")
+       2))))
