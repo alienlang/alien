@@ -637,10 +637,11 @@
         ((and (fx= ph 8) (fx= tg 7))
          (if (fx= (fxand lo 32768) 32768) (ht/drv-continue st nil) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" lo))))
         ((and (fx= ph 8) (fx= tg 8))
-         (let ((el1 (fx+ el (fx* (fx+ 1 (if (fx= op 3) rlen wlen)) bus-u))))
+         (let* ((el1 (fx+ el (fx* (fx+ 1 (if (fx= op 3) rlen wlen)) bus-u)))
+                (el-chk (if (fx= op 4) (fx+ el1 (fx* (fx+ 1 rlen) bus-u)) el1)))
            (cond
              ((not (fx= (fxand lo 127) addr)) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" lo)))
-             ((deadline-hit-p ws polls el1) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" polls)))
+             ((deadline-hit-p ws polls el-chk) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" polls)))
              (t (ht/drv-continue (next-st (if (fx= op 3) 20 10) ws 0 polls 0 el1 bs)
                                  (bcm-launch-ops op w bs wlen rlen))))))
         ((and (fx= ph 10) (fx= tg 10))
@@ -682,6 +683,7 @@
          (cond
            ((not (fx= (fxand lo 512) 0)) (bcm-enter-cleanup ws w ridx polls (if (fx= op 3) 1 3) 1 el))
            ((not (fx= (fxand lo 256) 0)) (bcm-enter-cleanup ws w ridx polls (if (fx= op 3) 1 3) 2 el))
+           ;; TA&&DONE catches a missed repeated-START while active; I2C-CAP-BSC-REPSTART prevents late-STOP+fast-DONE.
            ((and (fx= op 4) (not (fx= (fxand lo 1) 0)) (not (fx= (fxand lo 2) 0)))
             (bcm-enter-cleanup ws w ridx polls 3 2 el))
            ((and (fx< ridx rlen) (not (fx= (fxand lo 32) 0)))
