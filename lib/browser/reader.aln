@@ -15,7 +15,8 @@
           ReaderSummary make-readersummary readersummary-p
           readersummary-title readersummary-word-count readersummary-est-read-sec
           readersummary-heading-count readersummary-para-count readersummary-aml-src
-          find-in-page find-next find-prev find-highlight-cmds reader-extract-aml)
+          find-in-page find-next find-prev find-highlight-cmds reader-extract-aml
+          reader-summarize-extractive)
 
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
@@ -329,4 +330,110 @@
                      "(view (page :style reader " body ")))"))
            (wc (readeracc-words acc))
            (sec (let ((s (fx/ (fx* wc 60) 200))) (if (and (fx> wc 0) (fx< s 1)) 1 s))))
-      (make-readersummary title wc sec (readeracc-headings acc) (readeracc-paras acc) aml))))
+      (make-readersummary title wc sec (readeracc-headings acc) (readeracc-paras acc) aml)))
+
+  ;; Split plain text into bounded sentences (<= 512 sentences, <= 64 KiB scanned, zero regex).
+  (def- split-sents-go ((s str) (i i64) (start i64) (n i64) (acc (list str)) (cnt i64)) -> (list str)
+    (cond
+      ((fx>= cnt 512) (reverse acc))
+      ((fx>= i n)
+       (let* ((a (skip-ws-l s start n)) (b (skip-ws-r s a n)))
+         (reverse (if (fx>= (fx- b a) 16) (cons (sub s a b) acc) acc))))
+      (t
+       (let ((c (byte s i)))
+         (if (and (or (fx= c 46) (fx= c 33) (fx= c 63))
+                  (or (fx= (fx+ i 1) n) (fx<= (byte s (fx+ i 1)) 32)))
+           (let* ((a (skip-ws-l s start (fx+ i 1))) (b (skip-ws-r s a (fx+ i 1)))
+                  (ok (fx>= (fx- b a) 20)))
+             (split-sents-go s (fx+ i 1) (fx+ i 1) n (if ok (cons (sub s a b) acc) acc) (if ok (fx+ cnt 1) cnt)))
+           (split-sents-go s (fx+ i 1) start n acc cnt))))))
+
+  (def- skip-ws-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx<= (byte s i) 32)) (skip-ws-l s (fx+ i 1) n) i))
+
+  (def- skip-ws-r ((s str) (lo i64) (e i64)) -> i64
+    (if (and (fx> e lo) (fx<= (byte s (fx- e 1)) 32)) (skip-ws-r s lo (fx- e 1)) e))
+
+  ;; Tokenize ASCII lowercase words of length >= 4 into term-frequency map.
+  (def- tf-add-sent ((s str) (i i64) (n i64) (wstart i64) (tf (map str i64))) -> (map str i64)
+    (if (fx>= i n)
+      (if (and (fx>= wstart 0) (fx>= (fx- n wstart) 4))
+        (let ((w (bytes-ascii-downcase (sub s wstart n)))) (put tf w (fx+ (get-or tf w 0) 1)))
+        tf)
+      (let* ((c (byte s i))
+             (alnum (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)))))
+        (cond
+          (alnum (tf-add-sent s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf))
+          ((and (fx>= wstart 0) (fx>= (fx- i wstart) 4))
+           (let ((w (bytes-ascii-downcase (sub s wstart i))))
+             (tf-add-sent s (fx+ i 1) n -1 (put tf w (fx+ (get-or tf w 0) 1)))))
+          (t (tf-add-sent s (fx+ i 1) n -1 tf))))))
+
+  (def- tf-build ((ss (list str)) (tf (map str i64))) -> (map str i64)
+    (if (null ss) tf (tf-build (cdr ss) (tf-add-sent (car ss) 0 (len (car ss)) -1 tf))))
+
+  (def- score-sent-go ((s str) (i i64) (n i64) (wstart i64) (tf (map str i64)) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (and (fx>= wstart 0) (fx>= (fx- n wstart) 4))
+        (fx+ acc (get-or tf (bytes-ascii-downcase (sub s wstart n)) 0))
+        acc)
+      (let* ((c (byte s i))
+             (alnum (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)))))
+        (cond
+          (alnum (score-sent-go s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf acc))
+          ((and (fx>= wstart 0) (fx>= (fx- i wstart) 4))
+           (score-sent-go s (fx+ i 1) n -1 tf (fx+ acc (get-or tf (bytes-ascii-downcase (sub s wstart i)) 0))))
+          (t (score-sent-go s (fx+ i 1) n -1 tf acc))))))
+
+  ;; Insert `(score . (idx . text))` descending by score (ties by idx asc), capped at k items.
+  (def- topk-ins ((item (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str)))) (rem i64))
+      -> (list (pair i64 (pair i64 str)))
+    (cond
+      ((fx<= rem 0) nil)
+      ((null xs) (list item))
+      ((or (fx> (car item) (car (car xs)))
+           (and (fx= (car item) (car (car xs))) (fx< (car (cdr item)) (car (cdr (car xs))))))
+       (cons item (topk-take xs (fx- rem 1))))
+      (t (cons (car xs) (topk-ins item (cdr xs) (fx- rem 1))))))
+
+  (def- topk-take ((xs (list (pair i64 (pair i64 str)))) (k i64)) -> (list (pair i64 (pair i64 str)))
+    (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (topk-take (cdr xs) (fx- k 1)))))
+
+  (def- score-all ((ss (list str)) (idx i64) (tf (map str i64)) (k i64)
+                   (top (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
+    (if (null ss)
+      top
+      (let* ((s (car ss)) (n (len s))
+             (lead (cond ((fx= idx 0) 6) ((fx<= idx 2) 3) (t 0)))
+             (sc (fx+ lead (score-sent-go s 0 n -1 tf 0)))
+             (snip (if (fx> n 220) (cat (sub s 0 (utf8-align-lo s 217)) "...") s)))
+        (score-all (cdr ss) (fx+ idx 1) tf k (topk-ins (cons sc (cons idx snip)) top k)))))
+
+  (def- sort-by-idx-ins ((item (pair i64 str)) (xs (list (pair i64 str)))) -> (list (pair i64 str))
+    (cond
+      ((null xs) (list item))
+      ((fx< (car item) (car (car xs))) (cons item xs))
+      (t (cons (car xs) (sort-by-idx-ins item (cdr xs))))))
+
+  (def- sort-by-idx ((xs (list (pair i64 (pair i64 str)))) (acc (list (pair i64 str)))) -> (list str)
+    (if (null xs)
+      (extract-snd acc nil)
+      (sort-by-idx (cdr xs) (sort-by-idx-ins (cdr (car xs)) acc))))
+
+  (def- extract-snd ((xs (list (pair i64 str))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (extract-snd (cdr xs) (cons (cdr (car xs)) acc))))
+
+  ;; Deterministic bounded offline extractive key-sentence summarizer (<= 64 KiB, <= 512 sentences, top-k).
+  (def reader-summarize-extractive ((raw str) (max-bullets i64)) -> (list str)
+    (let* ((k (cond ((fx< max-bullets 1) 1) ((fx> max-bullets 8) 8) (t max-bullets)))
+           (n (let ((ln (len raw))) (if (fx> ln 65536) (utf8-align-lo raw 65536) ln)))
+           (s (sub raw 0 n))
+           (sents (split-sents-go s 0 0 n nil 0)))
+      (if (null sents)
+        (let* ((a (skip-ws-l s 0 n)) (b (skip-ws-r s a n)))
+          (if (fx<= b a) nil
+            (let ((snip (sub s a (if (fx> (fx- b a) 220) (fx+ a (utf8-align-lo (sub s a b) 220)) b))))
+              (list snip))))
+        (let* ((tf (tf-build sents (map)))
+               (top (score-all sents 0 tf k nil)))
+          (sort-by-idx top nil))))))
