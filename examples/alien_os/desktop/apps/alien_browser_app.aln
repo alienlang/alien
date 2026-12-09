@@ -218,6 +218,8 @@
       (let* ((sl (get (browserapp-tabs a) slot-idx))
              (vr (browser-app-viewport-rect a)))
         (cond
+          ((or (fx> (browsertabslot-sub-handle sl) 0) (fx> (browsertabslot-revoke-handle sl) 0))
+           (res/Err "ERR_STATE: tab slot already has a live sub-surface; drain first"))
           ((not (fx= (browsertabslot-net-recv-ok sl) 0))
            (res/Err "ERR_RIGHTS: supervised tab must have net_recv_ok = 0"))
           ((fx< (browsertabslot-tab-dom sl) (BROWSER-TAB-DOM-BASE))

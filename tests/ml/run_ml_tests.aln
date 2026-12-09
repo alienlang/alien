@@ -936,6 +936,7 @@
           (list "m12_bh10_cuda_plan_cublaslt_test" "xa-cli-main" "M12_BH10_CUDA_PLAN_PASSED" cc (list 'o1 'rt))
           (list "m12_bh11_gpu_verify_ptx_emit_test" "main" "M12_BH11_GPU_VERIFY_PTX_EMIT_ALL_PASSED" nil nil)
           (list "m12_bh12_nccl_alloc_memplan_test" "xa-cli-main" "M12_BH12_NCCL_ALLOC_MEMPLAN_PASSED" cc-timeout (list 'o1))
+          (list "m12_ep8_train_safety_test" "xa-cli-main" "M12_EP8_TRAIN_SAFETY_PASSED" cc-timeout (list 'o1))
           (list "m12_opt2_xform_lowering_test" "main" "M12_OPT2_XFORM_LOWERING_PASSED" any-cc nil)
           (list "m12_opt4_ann_hstu_tbe_test" "main" "M12_OPT4_ALL_PASSED" (list (list "gcc" "cc")) (list 'rt))
           (list "m12_opt6_dist_optim_ckpt_test" "main" "M12_OPT6_ALL_TESTS_PASSED" any-cc (list 'rt))

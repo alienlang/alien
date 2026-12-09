@@ -162,13 +162,40 @@ async function sha256Hex(bytes) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+// Bounded O(1)-memory replay tracker: rejects moveId <= hwmMoveId or already in the 256-entry window (Neon L1).
+export class MoveReplayWindow {
+  constructor(maxWindow = 256) {
+    this.maxWindow = maxWindow;
+    this.hwmMoveId = 0;
+    this.window = new Set();
+  }
+
+  tryAccept(moveId) {
+    if (!Number.isSafeInteger(moveId) || moveId <= 0) return false;
+    if (moveId <= this.hwmMoveId || this.window.has(moveId)) return false;
+    this.window.add(moveId);
+    if (this.window.size > this.maxWindow) {
+      let minId = Infinity;
+      for (const id of this.window) {
+        if (id < minId) minId = id;
+      }
+      this.window.delete(minId);
+      if (minId > this.hwmMoveId) this.hwmMoveId = minId;
+      for (const id of this.window) {
+        if (id <= this.hwmMoveId) this.window.delete(id);
+      }
+    }
+    return true;
+  }
+}
+
 // Worker runtime message handler (active only when running inside a Web Worker global).
 if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typeof window === 'undefined') {
   let instance = null;
   let memory = null;
   let boundPrincipal = null;
   let bootStarted = false;
-  const settledMoves = new Set();
+  const settledMoves = new MoveReplayWindow(256);
 
   self.addEventListener('message', async (ev) => {
     const msg = ev.data;
@@ -247,12 +274,11 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
         buf = null;
       };
       const moveId = Number.isSafeInteger(msg.return_move_id) && msg.return_move_id > 0 ? msg.return_move_id : 0;
-      if (moveId === 0 || settledMoves.has(moveId)) {
+      if (moveId === 0 || !settledMoves.tryAccept(moveId)) {
         scrubNow();
         self.postMessage({ type: 'move_ack', kind: 'scrub_and_drop', return_move_id: moveId, bytes: 0, principal: boundPrincipal });
         return;
       }
-      settledMoves.add(moveId);
       if (!buf || !memory || !instance || msg.scrub === true || buf.byteLength === 0) {
         scrubNow();
         self.postMessage({ type: 'move_ack', kind: 'scrub_and_drop', return_move_id: moveId, bytes: 0, principal: boundPrincipal });
