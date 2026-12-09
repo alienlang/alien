@@ -581,10 +581,14 @@
   (def- helper-scope-word-p ((line str)) -> bool
     (not (equal (first-word-in (code-tokens line) (list "variable" "open" "section" "namespace" "end")) "")))
 
-  ;; Validate every line strictly between `namespace AdspHelpers` and `end AdspHelpers` in the proof tail.
+  ;; Validate every line strictly between `namespace AdspHelpers` and `end AdspHelpers` in the proof tail. An
+  ;; allowlisted line followed by an indented code line is rejected: Lean would continue that command there.
   (def- helper-layout-violations ((lines (list str)) (acc (list str))) -> (list str)
     (cond
       ((null lines) (reverse acc))
+      ((and (helper-allowed-line-p (car lines)) (not (null (cdr lines))) (fx> (len (car (cdr lines))) 0)
+            (blank-byte-p (byte (car (cdr lines)) 0)))
+       (helper-layout-violations (cdr lines) (cons (cat "an indented continuation of: " (car lines)) acc)))
       ((helper-allowed-line-p (car lines))
        (helper-layout-violations (cdr lines) acc))
       ((and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))) (not (decl-line-p (car lines))))

@@ -57,6 +57,7 @@ function openApp(file) {
   const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
   return {
     init: (gen) => bytes((k) => e.ofl_init(BigInt(gen), k)),
+    initWord: (gen, k) => e.ofl_init(BigInt(gen), BigInt(k)),
     put: (lsn, id, done, cost, title) =>
       withCStr(title, (p) => bytes((k) => e.ofl_put(BigInt(lsn), BigInt(id), done ? 1n : 0n, BigInt(cost), p, k))),
     putRaw: (lsn, id, done, cost, title) =>
@@ -162,6 +163,8 @@ function main() {
   step('bounds: negative and oversized costs rejected so sentinels never collide and sums never overflow i61',
     app.putRaw(8, 5, false, -3, 'Bad cost') === -1n && app.putRaw(8, 5, false, -1, 'Bad cost') === -1n &&
     app.putRaw(8, 5, false, 1000000000001, 'Too huge') === -1n && app.putRaw(8, 5, false, 1000000000000, 'Max ok') > 0n);
+  step('bounds: huge word index k returns -2 without fix61 multiply overflow',
+    app.initWord(1, 164703072086692426n) === -2n && app.initWord(1, 1152921504606846975n) === -2n);
 
   // 9. Regression: committed logs > 33 KiB (> 65536 hex chars) replay and checkpoint cleanly.
   const longTitle = 'T'.repeat(200);
