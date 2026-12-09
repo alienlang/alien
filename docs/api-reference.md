@@ -27,10 +27,10 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
   - [`f32` Gather-Dot, Best-First Beam & Compact-Code Primitives (`12`)](#f32-gather-dot-best-first-beam--compact-code-primitives-12)
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
-  - [Packed 32-Wide AVX2 `u8-vec` (`11`)](#packed-32-wide-avx2-u8-vec-11)
+  - [Packed 32-Wide AVX2 `u8-vec` (`19`)](#packed-32-wide-avx2-u8-vec-19)
   - [Vectorized Analytics, Filter, Scatter & Radix Kernels (`15`)](#vectorized-analytics-filter-scatter--radix-kernels-15)
 - [5. Byte Scanners & Immutable Binary Operations](#5-byte-scanners--immutable-binary-operations)
-  - [CRC32C, JSON/Span Scanners & Packed-Vector Byte Casts (`12`)](#crc32c-jsonspan-scanners--packed-vector-byte-casts-12)
+  - [Checksums, JSON/Span Scanners & Packed-Vector Byte Casts (`16`)](#checksums-jsonspan-scanners--packed-vector-byte-casts-16)
   - [Float Loads (`3`)](#float-loads-3)
   - [ASCII Case Maps (`2`)](#ascii-case-maps-2)
   - [Range Hashes (`3`)](#range-hashes-3)
@@ -477,7 +477,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L156):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1315)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1334)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L164):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -1068,7 +1068,7 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Cap:** `pure`
   - **Description:** Sum of all lanes returning an **exact arbitrary-precision integer**.
 
-### Packed 32-Wide AVX2 `u8-vec` (`11`)
+### Packed 32-Wide AVX2 `u8-vec` (`19`)
 
 - **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1843):**
   - **Signature:** `(u8-vec-make n fill)`
@@ -1094,6 +1094,38 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update at index `i` (in-place FBIP on `!u8-vec`).
+- **`u8-vec-u16-at`:**
+  - **Signature:** `(u8-vec-u16-at v off)`
+  - **Cap:** `pure`
+  - **Description:** Decode unsigned 16-bit little-endian integer (`0..65535`) at byte offset `off` (`0 <= off <= len - 2`); borrows `!u8-vec` read-only and lowers inline on `-O1`/`-O2`.
+- **`u8-vec-u32-at`:**
+  - **Signature:** `(u8-vec-u32-at v off)`
+  - **Cap:** `pure`
+  - **Description:** Decode unsigned 32-bit little-endian integer (`0..4294967295`) at byte offset `off` (`0 <= off <= len - 4`); borrows `!u8-vec` read-only and lowers inline on `-O1`/`-O2`.
+- **`u8-vec-u56-at`:**
+  - **Signature:** `(u8-vec-u56-at v off)`
+  - **Cap:** `pure`
+  - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
+- **`u8-vec-set-u16`:**
+  - **Signature:** `(u8-vec-set-u16 v off val)`
+  - **Cap:** `pure`
+  - **Description:** Write the low 16 bits of fixnum `val` little-endian at `off` (`0 <= off <= len - 2`), updating affine `!u8-vec` in place (inlined with writable-flag threading) and copying shared vectors first. Validates bounds and `val` before any copy or mutation.
+- **`u8-vec-set-u32`:**
+  - **Signature:** `(u8-vec-set-u32 v off val)`
+  - **Cap:** `pure`
+  - **Description:** Write the low 32 bits of fixnum `val` little-endian at `off` (`0 <= off <= len - 4`), updating affine `!u8-vec` in place (inlined with writable-flag threading) and copying shared vectors first. Validates bounds and `val` before any copy or mutation.
+- **`u8-vec-set-u56`:**
+  - **Signature:** `(u8-vec-set-u56 v off val)`
+  - **Cap:** `pure`
+  - **Description:** Write the low 56 bits of fixnum `val` little-endian at `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte stores (never touching byte `off + 7`), updating affine `!u8-vec` in place and copying shared vectors first. Validates bounds and `val` before any copy or mutation.
+- **`u8-vec-copy`:**
+  - **Signature:** `(u8-vec-copy dst dst-off src src-off count)`
+  - **Cap:** `pure`
+  - **Description:** Overlap-safe `memmove` copy of `count` bytes from `src[src-off..src-off+count)` into `dst[dst-off..dst-off+count)`, checking both spans up front. Supports affine in-place updates (including self-copy when `dst` and `src` name the same `!u8-vec`) and shared copy-first; empty spans with valid offsets return `dst` unchanged.
+- **`u8-vec-fill`:**
+  - **Signature:** `(u8-vec-fill dst off count byte)`
+  - **Cap:** `pure`
+  - **Description:** Fill `dst[off..off+count)` with the low 8 bits of fixnum `byte` via `memset`, checking receiver, bounds, and `byte` before returning on `count = 0`, copying, or writing. Updates affine `!u8-vec` in place and copies shared vectors first.
 - **`u8-vec-copy-str`:**
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
@@ -1185,7 +1217,7 @@ Pure (`--caps none`) batch columnar analytics kernels powering selection-vector 
 ## 5. Byte Scanners & Immutable Binary Operations
 
 Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning plus little-endian/big-endian binary encoding and decoding:
-- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `strbuf-push-u*!` appends, and `fxmulhi` are modeled byte-exactly (`alien-verify` still rejects them).
+- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `u8-vec` word loads/stores/copy/fill (`u8-vec-u{16,32,56}-at`, `u8-vec-set-u{16,32,56}`, `u8-vec-copy`, `u8-vec-fill`), IEEE CRC-32 and Adler-32 checksums, `strbuf-push-u*!` appends, and `fxmulhi` are modeled byte-exactly (`alien-verify` still rejects them).
 - **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
 
 Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, `bytes-i64-at`, `bytes-u64-at`):
@@ -1266,9 +1298,9 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Cap:** `!fs`
   - **Description:** Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`).
 
-### CRC32C, JSON/Span Scanners & Packed-Vector Byte Casts (`12`)
+### Checksums, JSON/Span Scanners & Packed-Vector Byte Casts (`16`)
 
-Pure (`--caps none`) Castagnoli CRC32C checksums, bounded JSON/span scanners, and zero-element-loop packed typed-vector byte conversions:
+Pure (`--caps none`) Castagnoli CRC32C, IEEE 802.3 CRC-32, and RFC 1950 Adler-32 checksums, bounded JSON/span scanners, and zero-element-loop packed typed-vector byte conversions:
 
 - **`bytes-crc32c`:**
   - **Signature:** `(bytes-crc32c src start len)`
@@ -1282,6 +1314,24 @@ Pure (`--caps none`) Castagnoli CRC32C checksums, bounded JSON/span scanners, an
   - **Signature:** `(crc32c-u8-vec seed buf off len)`
   - **Cap:** `pure`
   - **Description:** Seeded Castagnoli CRC32C over `u8-vec` slice `[off..off+len)` returning `i64`.
+- **`crc32-ieee-str`:**
+  - **Signature:** `(crc32-ieee-str seed s off len)`
+  - **Cap:** `pure`
+  - **Description:** Seeded IEEE 802.3 CRC-32 (`0xEDB88320`, pre- and post-inverted, `seed = 0` starts a stream) over `str` slice `[off..off+len)` returning `i64` (x86-64 `PCLMULQDQ`, AArch64 `PMULL`, native slicing-by-8 fallback, compact 1 KiB `wasm32` table).
+- **`crc32-ieee-u8-vec`:**
+  - **Signature:** `(crc32-ieee-u8-vec seed buf off len)`
+  - **Cap:** `pure`
+  - **Description:** Seeded IEEE 802.3 CRC-32 (`0xEDB88320`) over `u8-vec` slice `[off..off+len)` returning `i64`; borrows `!u8-vec` read-only without consuming ownership.
+- **`adler32-update`:**
+  - **Signature:** `(adler32-update adler s off len)`
+  - **Cap:** `pure`
+  - **Description:** RFC 1950 Adler-32 checksum update over `str` or `u8-vec` slice `[off..off+len)` returning `i64` (initial state `1`; rejects non-canonical seeds outside `a, b in 0..65520` even on empty spans; x86-64 AVX2/SSSE3, AArch64 NEON, portable `NMAX = 5552` fallback).
+- **`adler32-combine`:**
+  - **Signature:** `(adler32-combine adler1 adler2 len2)`
+  - **Cap:** `pure`
+  - **Description:** Combine two canonical RFC 1950 Adler-32 checksums where `adler2` is the suffix checksum of `len2 >= 0` bytes computed from seed `1`, returning `i64` (rejects non-canonical states and negative `len2`).
+- **Hardware acceleration control (`ALIEN_NO_HW_MEDIA`):**
+  - On Linux and Android x86-64/AArch64 targets, setting `ALIEN_NO_HW_MEDIA=1` disables the SIMD/PMULL/PCLMULQDQ checksum leaves and forces the portable fallbacks; setting `ALIEN_NO_HW_MEDIA=2` on x86-64 disables only the AVX2 Adler-32 leaf to exercise SSSE3. Windows uses the portable path and Apple targets ignore this variable.
 - **`bytes-find-byte-in`:**
   - **Signature:** `(bytes-find-byte-in s start end ch)`
   - **Cap:** `pure`
@@ -1503,39 +1553,39 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(bytes-aes256-gcm-open-iv key iv aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** AES-256-GCM open with a 32-byte key and arbitrary-length IV (`1..2^28` bytes per NIST SP 800-38D §7.1): returns plaintext or `nil` on authentication failure or short input; empty/oversize IVs and bad key lengths are fatal.
-- **[`bytes-chacha20-poly1305-seal`](../src/xa_air_rt_w1_data_aead.aln#L760):**
+- **[`bytes-chacha20-poly1305-seal`](../src/xa_air_rt_w1_data_aead.aln#L765):**
   - **Signature:** `(bytes-chacha20-poly1305-seal key nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** ChaCha20-Poly1305 (RFC 8439) with a 32-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. On x86-64 one fused leaf runs 8-block AVX2 ChaCha20 (AVX-512VL rotates and BMI2 `mulx` when present) interleaved with radix-2^64 Poly1305; AArch64 Linux fuses 4-block NEON ChaCha20 with radix-2^64 Poly1305; `ALIEN_NO_HW_AEAD=1` selects the portable path. `pt` over `2^38 - 64` bytes (32-bit block counter exhaustion) is fatal.
-- **[`bytes-chacha20-poly1305-open`](../src/xa_air_rt_w1_data_aead.aln#L793):**
+- **[`bytes-chacha20-poly1305-open`](../src/xa_air_rt_w1_data_aead.aln#L798):**
   - **Signature:** `(bytes-chacha20-poly1305-open key nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** Returns the plaintext or `nil` on authentication failure or short input. The fused x86-64 and AArch64 Linux leaves authenticate while decrypting into a private buffer, compare the full tag before release, and wipe the buffer on mismatch. The portable path verifies before decrypting.
-- **[`bytes-keccak-f1600`](../src/xa_air_rt_w1_data_aead.aln#L997):**
+- **[`bytes-keccak-f1600`](../src/xa_air_rt_w1_data_aead.aln#L1002):**
   - **Signature:** `(bytes-keccak-f1600 state)`
   - **Cap:** `pure`
   - **Description:** Return a Keccak-f[1600] permuted copy of a 200-byte state (25 little-endian 64-bit lanes, FIPS 202 lane order). Constant time: an x86-64 scalar leaf or AArch64 Linux SHA3 instructions (`HWCAP_SHA3`); otherwise, or with `ALIEN_NO_HW_PQC=1`, the portable permutation. Any other length is fatal.
-- **[`bytes-keccak-absorb`](../src/xa_air_rt_w1_data_aead.aln#L1011):**
+- **[`bytes-keccak-absorb`](../src/xa_air_rt_w1_data_aead.aln#L1016):**
   - **Signature:** `(bytes-keccak-absorb msg rate ds)`
   - **Cap:** `pure`
   - **Description:** FIPS 202 sponge absorb: XOR `msg` into a zero state in `rate`-byte blocks, pad with domain byte `ds` and the closing `0x80`, permute, and return the 200-byte state, whose first `rate` bytes are the first output block (streaming SHAKE). `rate` must be a multiple of 8 in `8..192` and `ds` in `1..255`; otherwise fatal.
-- **[`bytes-keccak-sponge`](../src/xa_air_rt_w1_data_aead.aln#L1030):**
+- **[`bytes-keccak-sponge`](../src/xa_air_rt_w1_data_aead.aln#L1035):**
   - **Signature:** `(bytes-keccak-sponge msg rate ds outlen)`
   - **Cap:** `pure`
   - **Description:** One-shot FIPS 202 sponge returning `outlen` bytes: SHA3-256 is `(bytes-keccak-sponge m 136 6 32)`, SHAKE128 is rate 168 with `ds` 31. Same parameter rules as `bytes-keccak-absorb`; `outlen` must be in `0..2^32`. Used by [`lib/crypto_sha3.aln`](../lib/crypto_sha3.aln).
-- **[`bytes-keccak-f1600-4x`](../src/xa_air_rt_w1_data_aead.aln#L1180):**
+- **[`bytes-keccak-f1600-4x`](../src/xa_air_rt_w1_data_aead.aln#L1185):**
   - **Signature:** `(bytes-keccak-f1600-4x states)`
   - **Cap:** `pure`
   - **Description:** Permute four independent 200-byte Keccak states at once: the 800-byte result equals four `bytes-keccak-f1600` calls on the consecutive 200-byte quarters. x86-64 with AVX2 runs a 4-lane leaf (one ymm register per lane index of all four states, frame and registers wiped); other targets, CPUs without AVX2 or `ALIEN_NO_HW_PQC=1` run four portable permutations. Any length other than 800 is fatal.
-- **[`bytes-keccak-xof4x`](../src/xa_air_rt_w1_data_aead.aln#L1198):**
+- **[`bytes-keccak-xof4x`](../src/xa_air_rt_w1_data_aead.aln#L1203):**
   - **Signature:** `(bytes-keccak-xof4x msgs rate ds outlen)`
   - **Cap:** `pure`
   - **Description:** Four FIPS 202 sponges in one pass over the four equal quarters of `msgs` (its length must be a multiple of 4): returns `4 outlen + 800` bytes, stream `j` at `[j outlen, (j + 1) outlen)` followed by the four final 200-byte sponge states, so whole-block outputs can keep squeezing. Same `rate` / `ds` rules as `bytes-keccak-absorb`, `outlen` in `0..2^30`, same 4-lane dispatch as `bytes-keccak-f1600-4x`. Used by [`crypto_sha3/shake-x4`](../lib/crypto_sha3.aln) for the ML-KEM / ML-DSA matrix, CBD, `ExpandS` and `ExpandMask` streams.
-- **[`bytes-sha512`](../src/xa_air_rt_w1_data_aead.aln#L1870):**
+- **[`bytes-sha512`](../src/xa_air_rt_w1_data_aead.aln#L1878):**
   - **Signature:** `(bytes-sha512 s)`
   - **Cap:** `pure`
   - **Description:** Return the 64-byte FIPS 180-4 SHA-512 digest of byte string `s`. AArch64 Linux uses the ARMv8.2 `SHA512H`/`SHA512H2`/`SHA512SU0`/`SHA512SU1` leaf when `AT_HWCAP` bit 21 is set; x86-64 with BMI1/BMI2 and AVX uses a `rorx`/`andn` scalar round leaf with a 2-word AVX message schedule; elsewhere (or with `ALIEN_NO_HW_SHA=1`) a portable unrolled compressor. Data-independent control flow; used by [`lib/crypto.aln`](../lib/crypto.aln) `sha512` / `hmac-sha512` and Ed25519.
-- **[`bytes-sha384`](../src/xa_air_rt_w1_data_aead.aln#L1874):**
+- **[`bytes-sha384`](../src/xa_air_rt_w1_data_aead.aln#L1882):**
   - **Signature:** `(bytes-sha384 s)`
   - **Cap:** `pure`
   - **Description:** Return the 48-byte FIPS 180-4 SHA-384 digest of `s` (SHA-512 compression from the SHA-384 initial value, truncated), with the same hardware dispatch as `bytes-sha512`. Used by `crypto/sha384`, `x509_crypto/sha384` and the TLS 1.3 `TLS_AES_256_GCM_SHA384` transcript hash.
@@ -1547,31 +1597,97 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(bytes-blake2b-param data out-len key salt personal)`
   - **Cap:** `pure`
   - **Description:** Return the `out-len`-byte RFC 7693 BLAKE2b digest with optional key (`0..64` B), salt (`0..16` B) and personalization (`0..16` B) in the Section 2.5 parameter block. Constant-time 64-bit compression with the `h` state, padded block scratch buffers, and compressor stack spill slots/registers scrubbed before return. Out-of-range lengths are fatal.
-- **[`bytes-sha1`](../src/xa_air_rt_w1_data_sha1.aln#L154):**
+- **[`bytes-sha1`](../src/xa_air_rt_w1_data_sha1.aln#L173):**
   - **Signature:** `(bytes-sha1 data)`
   - **Cap:** `pure`
-  - **Description:** Return the 20-byte FIPS 180-4 SHA-1 digest of byte string `data` via a fully unrolled constant-time 80-round 32-bit compressor with zero secret-dependent branches or loads and scratch buffers (state, message schedule, and padding blocks) zeroized before return. **Legacy/compatibility only (RFC 9155):** SHA-1 is collision-broken; use `sha256`, `bytes-sha512`, or `bytes-blake2b` for collision-resistant hashing.
-- **[`bytes-hmac-sha1`](../src/xa_air_rt_w1_data_sha1.aln#L227):**
+  - **Description:** Return the 20-byte FIPS 180-4 SHA-1 digest of byte string `data` via hardware SHA-NI (`sha1rnds4`/`sha1nexte`/`sha1msg1`/`sha1msg2`) on x86-64 and ARMv8.0-Crypto (`sha1c`/`sha1p`/`sha1m`/`sha1h`/`sha1su0`/`sha1su1`) on AArch64 when available, with a constant-time 80-round scalar fallback and scratch buffers/registers zeroized before return. **Legacy/compatibility only (RFC 9155):** SHA-1 is collision-broken; use `sha256`, `bytes-sha512`, or `bytes-blake2b` for collision-resistant hashing.
+- **[`bytes-hmac-sha1`](../src/xa_air_rt_w1_data_sha1.aln#L269):**
   - **Signature:** `(bytes-hmac-sha1 key msg)`
   - **Cap:** `pure`
   - **Description:** Return the 20-byte RFC 2104 / RFC 2202 HMAC-SHA1 tag over arbitrary-length `key` (hashing keys longer than 64 bytes per RFC 2104) and `msg`. Constant-time compression with ipad, opad, message-schedule, padding, and state scratch buffers zeroized before return. Provided for legacy/compatibility protocols (e.g., RFC 6238 TOTP / PBKDF2-HMAC-SHA1); prefer `hmac-sha256` or `bytes-blake2b` for new designs.
-- **[`i64-vec-ntt`](../src/xa_air_rt_w1_data_aead.aln#L1540):**
+- **[`bytes-hmac-sha256-init`](../src/xa_air_rt_w1_data_hmac.aln#L123):**
+  - **Signature:** `(bytes-hmac-sha256-init key)`
+  - **Cap:** `pure`
+  - **Description:** Precompute a reusable 64-byte opaque RFC 2104 HMAC-SHA256 midstate (`ipad_st[32] || opad_st[32]`, internal native-endian layout, non-portable across targets) for arbitrary-length `key` (hashing keys longer than 64 bytes per RFC 2104), dispatching to `rt_sha256_blocks_shani` when hardware SHA-256 is available or the constant-time scalar compressor otherwise, with explicit stack scratch buffers zeroized before return. Treat the returned midstate as secret key-equivalent material (do not log, serialize, or compare with `equal`).
+- **[`bytes-hmac-sha256-mac`](../src/xa_air_rt_w1_data_hmac.aln#L256):**
+  - **Signature:** `(bytes-hmac-sha256-mac state64 msg)`
+  - **Cap:** `pure`
+  - **Description:** Compute the 32-byte RFC 2104 HMAC-SHA256 tag over `msg` using a 64-byte midstate `state64` produced by `bytes-hmac-sha256-init` (passing an uninitialized 64-byte raw key instead produces a different tag), skipping ipad/opad re-compression (2 SHA-256 blocks total for messages up to 55 bytes). Validates that `state64` is a 64-byte string (raising a runtime error otherwise), dispatches to hardware SHA-256 or scalar compression, and zeroizes explicit stack scratch buffers before return.
+- **[`bytes-modexp-ct`](../src/xa_air_rt_w1_data_modexp.aln#L421):**
+  - **Signature:** `(bytes-modexp-ct base exp mod)`
+  - **Cap:** `pure`
+  - **Description:** Constant-time 64-bit Montgomery modular exponentiation `(base ^ exp) mod mod` over big-endian unsigned byte strings (`0 <= len(base), len(exp) <= 512`, `1 <= len(mod) <= 512`, odd `mod >= 3`), returning an exact `len(mod)`-byte big-endian string (left zero-padded). Uses a 4-bit fixed window with constant-time linear masked table gather (zero secret branches or secret-indexed memory accesses w.r.t. `base`, `exp`, and `mod` values for valid moduli; byte lengths and modulus validity are public) and wipes both the scratch buffer and dead callee stack frames via `store-rel` + `fence` before return. Invalid types, lengths, even moduli, or `mod < 3` are fatal.
+  - **Hardware Dispatch:** Standalone x86-64 Linux ELF and JIT builds dispatch to BMI2+ADX+AVX2 SOS multiply/squaring, `R mod N`, and 256-bit table-gather leaves (`--ct-leaf` audited, full GPR/vector/flag scrub) unless `ALIEN_NO_HW_MOD=1`; object/library builds and non-x86-64 targets (AArch64, Windows, Wasm32) run the portable 64-bit CIOS runtime.
+- **[`i64-vec-ntt`](../src/xa_air_rt_w1_data_aead.aln#L1545):**
   - **Signature:** `(i64-vec-ntt v mode o n)`
   - **Cap:** `pure`
   - **Description:** Constant-time NTT transform over `n` consecutive 256-coeff polynomials at offset `o` of `v` (modes `0`/`1`: FIPS 204 NTT/invNTT; `2`/`3`: FIPS 203 NTT/invNTT; updates `!i64-vec` in place, copies shared; bit-identical to [`crypto_mldsa_ntt`](../lib/crypto_mldsa_ntt.aln) / [`crypto_mlkem_ntt`](../lib/crypto_mlkem_ntt.aln); outputs sign-extended from bit 60).
   - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf for exact-range lanes (`|x| < 2^30, 2^29, 2^15, 2^13`); AArch64 Linux ASIMD 2-lane Montgomery leaf; `ALIEN_NO_HW_PQC=1` forces portable code; invalid mode or out-of-range slice is fatal.
-- **[`i64-vec-pqmul`](../src/xa_air_rt_w1_data_aead.aln#L1681):**
+- **[`i64-vec-pqmul`](../src/xa_air_rt_w1_data_aead.aln#L1686):**
   - **Signature:** `(i64-vec-pqmul d a b spec)`
   - **Cap:** `pure`
   - **Description:** Constant-time NTT-domain products into polynomial `o` of `d` (in-place on `!i64-vec`; `spec = mode | k << 2 | o << 5 | ao << 13 | as << 21 | bo << 29`): mode `0` ML-DSA `montgomery-reduce(a b)`, `1` add+`reduce32`, `2` ML-KEM `k`-term BaseCaseMultiply (bit-identical to [`crypto_mldsa_ntt/product-at`](../lib/crypto_mldsa_ntt.aln) and [`crypto_mlkem_ntt/basemul-acc-at`](../lib/crypto_mlkem_ntt.aln)).
   - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf (`|x| < 2^29` ML-DSA, `2^15` ML-KEM) and AArch64 Linux ASIMD 2-lane leaf unless `ALIEN_NO_HW_PQC=1`; invalid spec or OOB index is fatal.
-- **[`i64-vec-ecc`](../src/xa_air_rt_w1_data_aead.aln#L2421):**
+- **[`i64-vec-ecc`](../src/xa_air_rt_w1_data_aead.aln#L2881):**
   - **Signature:** `(i64-vec-ecc st code lo hi)`
   - **Cap:** `pure`
   - **Description:** Constant-time 4x64-bit elliptic-curve field VM over `GF(2^255 - 19)` and Montgomery `GF(p256)` (`R = 2^256 mod p`), running words `lo..(hi & 4095)-1` of `code` over 4-lane 256-bit slots of `st` (in-place on `!i64-vec` unless `hi & 4096` returns a fresh `[0, 2^52)`-masked vector; used by [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) and [`lib/crypto_p256.aln`](../lib/crypto_p256.aln)).
   - **Hardware Dispatch:** x86-64 BMI2+ADX (`mulx`/`adcx`/`adox` with GPR/flag scrub, `--ct-leaf` audited) unless `ALIEN_NO_HW_ECC=1`; portable 4x64-bit runtime elsewhere.
 
-- The eleven AEAD builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there).
+- **[`bytes-aes256-gcm-siv-seal`](../src/xa_air_rt_w1_data_siv.aln#L182):**
+  - **Signature:** `(bytes-aes256-gcm-siv-seal key nonce aad pt)`
+  - **Cap:** `pure`
+  - **Description:** RFC 8452 nonce-misuse-resistant AES-256-GCM-SIV (32-byte key, 12-byte nonce) returning `ciphertext || tag(16)`. On x86-64 with AVX-512 VAES + VPCLMULQDQ, dispatches to the 16-block ZMM leaf `rt_aead_aes256_gcm_siv_hw` (`src/xa_comp_aead_simd_x64.aln`, `--ct-leaf` audited) with a portable constant-time fallback.
+- **[`bytes-aes256-gcm-siv-open`](../src/xa_air_rt_w1_data_siv.aln#L204):**
+  - **Signature:** `(bytes-aes256-gcm-siv-open key nonce aad ct-tag)`
+  - **Cap:** `pure`
+  - **Description:** RFC 8452 AES-256-GCM-SIV authenticated decryption returning plaintext on success or `nil` on tag mismatch or short input, wiping failed output in constant time.
+- **[`secret-slot-from-bytes`](../src/xa_air_rt_w1_data_siv.aln#L362):**
+  - **Signature:** `(secret-slot-from-bytes s)`
+  - **Cap:** `pure`
+  - **Description:** Copy a `1..96`-byte key string into a non-moving `512 KiB` (`4,096 x 128 B`, `MADV_DONTDUMP` + `MADV_WIPEONFORK`) slab slot protected by a CAS spinlock, returning an opaque generation-checked fixnum handle.
+- **[`secret-slot-random`](../src/xa_air_rt_w1_data_siv.aln#L372):**
+  - **Signature:** `(secret-slot-random n)`
+  - **Cap:** `!fs-ro`
+  - **Description:** Draw `1..96` bytes directly from the OS CSPRNG into a fresh `SecretSlot` without creating a GC-managed string, returning its opaque fixnum handle.
+- **[`secret-slot-len`](../src/xa_air_rt_w1_data_siv.aln#L391):**
+  - **Signature:** `(secret-slot-len h)`
+  - **Cap:** `pure`
+  - **Description:** Return the byte length (`1..96`) of live `SecretSlot` handle `h` (traps if wiped or invalid).
+- **`secret-slot-wipe!`** ([`rt_b_secret_slot_wipe`](../src/xa_air_rt_w1_data_siv.aln#L400)):
+  - **Signature:** `(secret-slot-wipe! h)`
+  - **Cap:** `pure`
+  - **Description:** Scrub `SecretSlot` `h` via a DSE-immune `store-rel` + `fence` wipe and bump its generation counter, returning `t` if wiped or `nil` if already wiped/invalid.
+- **[`secret-slot-aead-seal`](../src/xa_air_rt_w1_data_siv.aln#L425):**
+  - **Signature:** `(secret-slot-aead-seal alg h nonce aad pt)`
+  - **Cap:** `pure`
+  - **Description:** Seal `pt` using the key stored in `SecretSlot` `h` (supporting AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, and AES-256-GCM-SIV) without copying the key onto the GC heap.
+- **[`secret-slot-aead-open`](../src/xa_air_rt_w1_data_siv.aln#L473):**
+  - **Signature:** `(secret-slot-aead-open alg h nonce aad ct-tag)`
+  - **Cap:** `pure`
+  - **Description:** Open `ct-tag` using the key stored in `SecretSlot` `h` without copying the key onto the GC heap, returning plaintext or `nil` on authentication failure.
+- **[`secret-slot-hmac-into`](../src/xa_air_rt_w1_data_siv.aln#L531):**
+  - **Signature:** `(secret-slot-hmac-into alg h msg)`
+  - **Cap:** `pure`
+  - **Description:** Compute HMAC over `msg` keyed by `SecretSlot` `h` and write the output directly into a fresh `SecretSlot` handle (zero GC key or MAC copy).
+- **[`secret-slot-hkdf-expand`](../src/xa_air_rt_w1_data_siv.aln#L550):**
+  - **Signature:** `(secret-slot-hkdf-expand alg prk-h info out-len)`
+  - **Cap:** `pure`
+  - **Description:** Derive `1..96` bytes via HKDF-Expand from PRK `SecretSlot` `prk-h` directly into a fresh `SecretSlot` handle (zero GC copy).
+- **[`secret-slot-hkdf-iv12`](../src/xa_air_rt_w1_data_siv.aln#L586):**
+  - **Signature:** `(secret-slot-hkdf-iv12 alg prk-h info)`
+  - **Cap:** `pure`
+  - **Description:** Derive a 12-byte non-secret IV string via HKDF-Expand from PRK `SecretSlot` `prk-h` without exposing `prk-h` to the GC heap.
+- **[`secret-slot-aes128-ecb`](../src/xa_air_rt_w1_data_siv.aln#L609):**
+  - **Signature:** `(secret-slot-aes128-ecb h blk16)`
+  - **Cap:** `pure`
+  - **Description:** Encrypt one 16-byte block (QUIC header protection) directly from `SecretSlot` `h` without copying the key onto the GC heap.
+- **[`secret-slot-ct-eq`](../src/xa_air_rt_w1_data_siv.aln#L638):**
+  - **Signature:** `(secret-slot-ct-eq h1 h2)`
+  - **Cap:** `pure`
+  - **Description:** Constant-time full-length equality comparison between two live `SecretSlot` handles.
+
+- The AEAD builtins (`bytes-aes128-*`, `bytes-aes256-gcm-*`, `bytes-aes256-gcm-siv-*`, `bytes-chacha20-poly1305-*`), the eleven `secret-slot-*` builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, `bytes-modexp-ct`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there).
 - The TLS 1.3 stack in `lib/acr_tls.aln` uses the AEAD builtins for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
 
 ---

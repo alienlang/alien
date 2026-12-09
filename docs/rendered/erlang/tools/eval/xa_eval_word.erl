@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 3 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 7 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_b_bytes_xxh/3, xae_word_reg_builtins/1, xae_dispatch_word/3, al_toplevel/0]).
+-export([xae_b_bytes_xxh/3, xae_b_crc32_ieee_str/2, xae_b_crc32_ieee_u8_vec/2, xae_b_adler32_update/2, xae_b_adler32_combine/2, xae_word_reg_builtins/1, xae_dispatch_word/3, al_toplevel/0]).
 
 %% XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
 %% builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
@@ -18,6 +18,26 @@ xae_b_bytes_xxh(Args, Name, Mode) ->
             false -> bytes_xxh64_low(S, A, B, K)
         end
     end.
+
+%% Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+xae_b_crc32_ieee_str(Args, Genv) ->
+    xae_arity4(Args, "crc32-ieee-str"),
+    crc32_ieee_str(al_car(Args), al_car(al_cdr(Args)), al_nth(2, Args), al_nth(3, Args)).
+
+%% Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+xae_b_crc32_ieee_u8_vec(Args, Genv) ->
+    xae_arity4(Args, "crc32-ieee-u8-vec"),
+    crc32_ieee_u8_vec(al_car(Args), al_car(al_cdr(Args)), al_nth(2, Args), al_nth(3, Args)).
+
+%% RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+xae_b_adler32_update(Args, Genv) ->
+    xae_arity4(Args, "adler32-update"),
+    adler32_update(al_car(Args), al_car(al_cdr(Args)), al_nth(2, Args), al_nth(3, Args)).
+
+%% RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+xae_b_adler32_combine(Args, Genv) ->
+    xae_arity3(Args, "adler32-combine"),
+    adler32_combine(al_car(Args), al_car(al_cdr(Args)), al_nth(2, Args)).
 
 %% Registers the word builtins in the global binding map built by xae-make-env-ex.
 % -spec xae_word_reg_builtins(xae_sym_map()) -> xae_sym_map().
@@ -50,7 +70,11 @@ xae_word_reg_builtins(M) ->
             'bits->f64',
             'i64-popcnt',
             'i64-ctz',
-            'i64-clz'
+            'i64-clz',
+            'crc32-ieee-str',
+            'crc32-ieee-u8-vec',
+            'adler32-update',
+            'adler32-combine'
         ]
     ).
 
@@ -83,6 +107,10 @@ xae_dispatch_word(Bname, ArgVals, Genv) ->
         'i64-popcnt' -> xae_b_i64_popcnt(ArgVals, Genv);
         'i64-ctz' -> xae_b_i64_ctz(ArgVals, Genv);
         'i64-clz' -> xae_b_i64_clz(ArgVals, Genv);
+        'crc32-ieee-str' -> xae_b_crc32_ieee_str(ArgVals, Genv);
+        'crc32-ieee-u8-vec' -> xae_b_crc32_ieee_u8_vec(ArgVals, Genv);
+        'adler32-update' -> xae_b_adler32_update(ArgVals, Genv);
+        'adler32-combine' -> xae_b_adler32_combine(ArgVals, Genv);
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
 

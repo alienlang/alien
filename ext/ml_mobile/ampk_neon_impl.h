@@ -121,6 +121,49 @@ float AMPK_TIER_FN(ampk_dot_q4_0_a8_32_)(const uint8_t *w, const uint8_t *a, siz
     return acc[0] + acc[1];
 }
 
+void AMPK_TIER_FN(ampk_dot_q8_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]) {
+    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    for (size_t b = 0; b < nb; b++) {
+        const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
+        int8x16_t a0 = vld1q_s8((const int8_t *)(ab + 4));
+        int8x16_t a1 = vld1q_s8((const int8_t *)(ab + 20));
+        float da = ampk_f16_to_f32(ampk_load_u16(ab));
+        for (size_t l = 0; l < 4u; l++) {
+            const uint8_t *ql = wq + (b * 4u + l) * 32u;
+            int32x4_t s = vdupq_n_s32(0);
+            s = ampk_neon_dot16(s, vld1q_s8((const int8_t *)ql), a0);
+            s = ampk_neon_dot16(s, vld1q_s8((const int8_t *)(ql + 16)), a1);
+            float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
+            acc[l][b & 1u] += (float)vaddvq_s32(s) * (dw * da);
+        }
+    }
+    for (size_t l = 0; l < 4u; l++) out[l] = acc[l][0] + acc[l][1];
+}
+
+void AMPK_TIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]) {
+    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    const uint8x16_t hi_mask = vdupq_n_u8(0xF0u);
+    for (size_t b = 0; b < nb; b++) {
+        const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
+        int8x16_t a0 = vld1q_s8((const int8_t *)(ab + 4));
+        int8x16_t a1 = vld1q_s8((const int8_t *)(ab + 20));
+        float da = ampk_f16_to_f32(ampk_load_u16(ab));
+        for (size_t l = 0; l < 4u; l++) {
+            const uint8_t *ql = wq + (b * 4u + l) * 16u;
+            uint8x16_t packed = vld1q_u8(ql);
+            int8x16_t w_lo = vreinterpretq_s8_u8(vshlq_n_u8(packed, 4));
+            int8x16_t w_hi = vreinterpretq_s8_u8(vandq_u8(packed, hi_mask));
+            int32x4_t s = vdupq_n_s32(0);
+            s = ampk_neon_dot16(s, w_lo, a0);
+            s = ampk_neon_dot16(s, w_hi, a1);
+            int32_t isum = vaddvq_s32(s) / 16;
+            float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
+            acc[l][b & 1u] += (float)isum * (dw * da);
+        }
+    }
+    for (size_t l = 0; l < 4u; l++) out[l] = acc[l][0] + acc[l][1];
+}
+
 float AMPK_TIER_FN(ampk_dot_f32_)(const float *x, const float *y, size_t n) {
     float32x4_t p03 = vdupq_n_f32(0.0f), p47 = vdupq_n_f32(0.0f);
     size_t e = 0;

@@ -2146,14 +2146,22 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_w2s_unwind_try_jit") orelse
         (Nm =:= "rt_thr_pthread_start") orelse
         (Nm =:= "rt_sha256_blocks_shani") orelse
+        (Nm =:= "rt_sha1_blocks_shani") orelse
         (Nm =:= "rt_aead_hw_probe") orelse
         (Nm =:= "rt_aead_aes128_ecb_hw") orelse
         (Nm =:= "rt_aead_aes128_gcm_hw") orelse
         (Nm =:= "rt_aead_aes256_gcm_hw") orelse
+        (Nm =:= "rt_adler32_hw") orelse
+        (Nm =:= "rt_aead_aes256_gcm_siv_hw") orelse
+        (Nm =:= "rt_cg3_probe") orelse
+        (Nm =:= "rt_crc32_ieee_hw") orelse
+        (Nm =:= "rt_media_hw_probe") orelse
         (Nm =:= "rt_aead_chacha20_avx2") orelse
+        (Nm =:= "rt_aead_chacha20_avx512") orelse
         (Nm =:= "rt_aead_poly1305_x64") orelse
         (Nm =:= "rt_sha512_hw_probe") orelse
         (Nm =:= "rt_sha512_blocks_hw") orelse
+        (Nm =:= "rt_sha512_blocks_avx512") orelse
         (Nm =:= "rt_pqc_hw_probe") orelse
         (Nm =:= "rt_keccak1x_hw") orelse
         (Nm =:= "rt_keccak4x_hw") orelse
@@ -2168,6 +2176,16 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_fe25519_sub_hw") orelse
         (Nm =:= "rt_p256_add_hw") orelse
         (Nm =:= "rt_p256_sub_hw") orelse
+        (Nm =:= "rt_p256_dbl_hw") orelse
+        (Nm =:= "rt_p256_madd_hw") orelse
+        (Nm =:= "rt_fe25519_ed_dbl_hw") orelse
+        (Nm =:= "rt_fe25519_ed_add_hw") orelse
+        (Nm =:= "rt_ecc_lookup_hw") orelse
+        (Nm =:= "rt_modexp_hw_probe") orelse
+        (Nm =:= "rt_mont_mul_hw") orelse
+        (Nm =:= "rt_mont_sqr_hw") orelse
+        (Nm =:= "rt_mont_gather_hw") orelse
+        (Nm =:= "rt_mont_rmodn_hw") orelse
         (Nm =:= "rt_ffi_bmi2_probe") orelse
         (Nm =:= "rt_ffi_leb128_dec_bmi2") orelse
         (Nm =:= "rt_ffi_leb128_enc_bmi2") orelse
@@ -3453,6 +3471,7 @@ xav_fp_cptr_prop(Dst, Cm, Csts, Wl) ->
 xav_fp_rt_icall_ok_p(Nm) ->
     ((Nm =:= "rt_b_sys_time_ns") orelse
         (Nm =:= "rt_b_sys_wall_seconds") orelse
+        (Nm =:= "rt_pal_vdso_gettime_raw") orelse
         (Nm =:= "rt_w2p_pmap_chunk_entry") orelse
         (Nm =:= "rt_w2p_apply1_entry") orelse
         (Nm =:= "rt_w2p_pfold_chunk_entry") orelse

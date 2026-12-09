@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 153 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1778,8 +1778,80 @@ export function xaAirRaCheckResultCore(mfn: unknown, target: unknown, res: unkno
       : xaAirRaChkArenaCfgBlks(order, xaAirRaMfnBlks(mfn), al_len(xaAirRaMfnBlks(mfn)), acfgIdMap, acfgArenaIn, acfgCstkIn, errs16a)
   );
   const errs18 = xaAirRaChkSavePlan(plan, -1n, cspM, gcFloor, nGcSlots, ownedM, target, errs16);
-  const finalErrs = reverse(errs18);
+  const errs19 = (
+    al_equal(xaAirRaTgtName(target), "aarch64")
+      ? xaAirRaChkA64CspBlks(al_vec_ref(mfn, 3n), 0n, al_len(al_vec_ref(mfn, 3n)), countedP, plan, errs18)
+      : errs18
+  );
+  const finalErrs = reverse(errs19);
   return [al_bool((finalErrs === null)), finalErrs];
+}
+
+/**
+ * AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+ * clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+ * `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+ */
+export function xaAirRaChkA64CspBlks(blks: unknown, i: unknown, n: unknown, countedP: unknown, plan: unknown, errs: unknown): unknown {
+  if ((i >= n)) {
+    if (((!al_truthy(countedP)) && al_truthy(xaAirRaChkPlanHasGcP(plan)))) {
+      return cons("A64 cold-safepoint save plan holds a GC save slot in an uncounted frame", errs);
+    } else {
+      return errs;
+    }
+  } else {
+    const ms = al_vec_ref(al_vec_ref(blks, i), 4n);
+    return xaAirRaChkA64CspBlks(blks, al_wrap((i + 1n)), n, countedP, plan, xaAirRaChkA64CspInsts(ms, 0n, al_len(ms), errs));
+  }
+}
+
+/** Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n). */
+export function xaAirRaChkA64CspInsts(ms: unknown, i: unknown, n: unknown, errs: unknown): unknown {
+  if ((i >= n)) {
+    return errs;
+  } else {
+    const mi = al_vec_ref(ms, i);
+    const op = al_vec_ref(mi, 0n);
+    const fl = al_vec_ref(mi, 4n);
+    const bad = (
+      al_bool((!((fl & 256n) === 0n))) &&
+      al_bool((!(al_truthy((
+        al_equal(op, "l.alloc")
+          ? al_bool(((fl & 259n) === 257n))
+          : (
+            (al_equal(op, "call") || (al_equal(op, "call.u") || al_equal(op, "call.rt"))) &&
+            (al_bool(((fl & 3n) === 3n)) && al_bool((al_vec_ref(mi, 3n) === null)))
+          )
+      )))))
+    );
+    return xaAirRaChkA64CspInsts(ms, al_wrap((i + 1n)), n, (
+      al_truthy(bad)
+        ? cons(("A64 cold safepoint on an ineligible instruction: " + al_str(op)), errs)
+        : errs
+    ));
+  }
+}
+
+/** True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot. */
+export function xaAirRaChkPlanHasGcP(plan: unknown): unknown {
+  if ((plan === null)) {
+    return null;
+  } else if (al_truthy(xaAirRaChkEntsHaveGcP(tail(head(plan))))) {
+    return true;
+  } else {
+    return xaAirRaChkPlanHasGcP(tail(plan));
+  }
+}
+
+/** True when one position's save entries use a GC save slot. */
+export function xaAirRaChkEntsHaveGcP(ents: unknown): unknown {
+  if ((ents === null)) {
+    return null;
+  } else if (al_truthy(xaAirRaGcSlotP(nth(1n, head(ents))))) {
+    return true;
+  } else {
+    return xaAirRaChkEntsHaveGcP(tail(ents));
+  }
 }
 
 /** Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks. */
@@ -3527,6 +3599,109 @@ function xaAirRaBsRawRoot(tx64: unknown): unknown {
 }
 
 /**
+ * AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+ * with flags `fl` and clobbers `clobs`, all three consumed after it.
+ */
+// local
+function xaAirRaBsCspA64Mfn(op: unknown, fl: unknown, clobs: unknown): unknown {
+  return xaAirRaMkMfn(
+    "csp_a64",
+    xaAirListToVec(
+      [
+        xaAirRaMkVreg(0n, "v", "val"),
+        xaAirRaMkVreg(1n, "n", "i64"),
+        xaAirRaMkVreg(2n, "d", "f64"),
+        xaAirRaMkVreg(3n, "r", "val"),
+        xaAirRaMkVreg(4n, "s", "i64")
+      ]
+    ),
+    xaAirListToVec(
+      [
+        xaAirRaMkMblk(
+          0n,
+          "entry",
+          true,
+          [0n, 1n, 2n],
+          xaAirListToVec(
+            [
+              xaAirRaMkMinst(op, null, [xaAirRaMkDef(3n, [sym("fixed"), "x0"])], clobs, fl),
+              xaAirRaMkMinst(
+                "l.add",
+                [
+                  xaAirRaMkUse(0n, sym("any")),
+                  xaAirRaMkUse(1n, sym("any")),
+                  xaAirRaMkUse(2n, sym("any")),
+                  xaAirRaMkUse(3n, sym("any"))
+                ],
+                [xaAirRaMkDef(4n, sym("any"))],
+                null,
+                0n
+              ),
+              xaAirRaMkMinst("ret", [xaAirRaMkUse(4n, [sym("fixed"), "x0"])], null, null, 0n)
+            ]
+          ),
+          null,
+          null
+        )
+      ]
+    ),
+    true,
+    null,
+    null
+  );
+}
+
+/** True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`. */
+// local
+function xaAirRaBsCspA64RejP(op: unknown, fl: unknown, clobs: unknown, ta64: unknown): unknown {
+  const m = xaAirRaBsCspA64Mfn(op, fl, clobs);
+  return al_bool((nth(0n, xaAirRaCheckResult(m, ta64, xaAirRaAllocate(m, ta64))) === null));
+}
+
+/**
+ * Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+ * in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+ * post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+ * and a GC save slot in a forged uncounted result.
+ */
+// local
+function xaAirRaBsCspA64(ta64: unknown): unknown {
+  const mfn = xaAirRaBsCspA64Mfn("call", 259n, null);
+  const res = xaAirRaAllocate(mfn, ta64);
+  const plan = xaAirRaResSavePlan(res);
+  const ents = (pairp(plan) ? tail(head(plan)) : null);
+  return (
+    al_truthy(nth(0n, xaAirRaCheckResult(mfn, ta64, res)))
+      ? (
+        al_truthy(xaAirRaResCountedP(res))
+          ? (
+            (xaListLen(ents) === 3n)
+              ? (
+                al_truthy(xaAirRaChkEntsHaveGcP(ents))
+                  ? (
+                    al_truthy(xaAirRaBsCspA64RejP("call.clo", 259n, null, ta64))
+                      ? (
+                        al_truthy(xaAirRaBsCspA64RejP("call", 258n, null, ta64))
+                          ? (
+                            al_truthy(xaAirRaBsCspA64RejP("call", 259n, ["x0"], ta64))
+                              ? al_bool((nth(0n, xaAirRaCheckResult(mfn, ta64, xaAirRaTResWith(res, 5n, null))) === null))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
  * safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
  */
@@ -4146,6 +4321,7 @@ export function xaAirRaBenchSuite(): unknown {
   const livEqOk = nth(1n, tcl);
   const rawRootOk = xaAirRaBsRawRoot(tx64);
   const cspOk = xaAirRaBsCsp(tx64);
+  const cspA64Ok = xaAirRaBsCspA64(ta64);
   const ccChainOk = (
     al_truthy(xaAirRaCcdTestP())
       ? (
@@ -4211,30 +4387,34 @@ export function xaAirRaBenchSuite(): unknown {
                                                                                     ? (
                                                                                       al_truthy(cspOk)
                                                                                         ? (
-                                                                                          al_truthy(ccChainOk)
+                                                                                          al_truthy(cspA64Ok)
                                                                                             ? (
-                                                                                              al_truthy(fastAeOk)
+                                                                                              al_truthy(ccChainOk)
                                                                                                 ? (
-                                                                                                  al_truthy(ceArOk)
+                                                                                                  al_truthy(fastAeOk)
                                                                                                     ? (
-                                                                                                      al_truthy(rematOk)
+                                                                                                      al_truthy(ceArOk)
                                                                                                         ? (
-                                                                                                          al_truthy(rematF64Ok)
+                                                                                                          al_truthy(rematOk)
                                                                                                             ? (
-                                                                                                              al_truthy(loopCoOk)
+                                                                                                              al_truthy(rematF64Ok)
                                                                                                                 ? (
-                                                                                                                  al_truthy(xaAirRaSpillHomesTest())
+                                                                                                                  al_truthy(loopCoOk)
                                                                                                                     ? (
-                                                                                                                      al_truthy(xaAirRaCompactCrossingTest(tx64))
+                                                                                                                      al_truthy(xaAirRaSpillHomesTest())
                                                                                                                         ? (
-                                                                                                                          al_truthy(xaAirRaCompactCrossingTest(ta64))
+                                                                                                                          al_truthy(xaAirRaCompactCrossingTest(tx64))
                                                                                                                             ? (
-                                                                                                                              (nth(0n, negChk) === null)
+                                                                                                                              al_truthy(xaAirRaCompactCrossingTest(ta64))
                                                                                                                                 ? (
-                                                                                                                                  al_truthy(nth(0n, bStressX64))
+                                                                                                                                  (nth(0n, negChk) === null)
                                                                                                                                     ? (
-                                                                                                                                      al_truthy(nth(1n, bStressX64))
-                                                                                                                                        ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                                      al_truthy(nth(0n, bStressX64))
+                                                                                                                                        ? (
+                                                                                                                                          al_truthy(nth(1n, bStressX64))
+                                                                                                                                            ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                                            : null
+                                                                                                                                        )
                                                                                                                                         : null
                                                                                                                                     )
                                                                                                                                     : null
@@ -4320,6 +4500,7 @@ export function xaAirRaBenchSuite(): unknown {
     [sym("remat"), rematOk],
     [sym("remat-f64"), rematF64Ok],
     [sym("loop-coalesce"), loopCoOk],
+    [sym("csp-a64"), cspA64Ok],
     [sym("neg-caught"), al_bool((nth(0n, negChk) === null))],
     [sym("stress-x64"), bStressX64],
     [sym("stress-a64"), bStressA64]

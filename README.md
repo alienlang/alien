@@ -35,42 +35,42 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#2-database-aliendb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg"><img src="docs/assets/alien-db-icon.svg" alt="2. Database (AlienDB)" width="48" height="48"></picture></a>
+      <a href="#2-web-alienweb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg"><img src="docs/assets/alien-web-icon.svg" alt="2. Web (AlienWeb)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#2-database-aliendb">2. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
-      • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
-      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>82.75 KiB</strong> Wasm (176x Node / 174x Bun PK lookups vs sql.js), <strong>429</strong> public Lean proofs.
-    </td>
-  </tr>
-  <tr>
-    <td align="center" valign="middle" width="64">
-      <a href="#3-web-alienweb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg"><img src="docs/assets/alien-web-icon.svg" alt="3. Web (AlienWeb)" width="48" height="48"></picture></a>
-    </td>
-    <td valign="middle">
-      <strong><a href="#3-web-alienweb">3. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#2-web-alienweb">2. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
-      • <strong>58.1k req/s</strong> full-stack SSR (11.6x Go, 1.71x Bun), <strong>169.5k req/s</strong> MVCC writes (1.16x Go), <strong>5/5 #1</strong> TechEmpower, <strong>574.8k RPC/s</strong> (beats C), <strong>925</strong> public Lean proofs.
+      • <strong>58.1k req/s</strong> full-stack SSR (11.6x Go, 1.71x Bun), <strong>169.5k req/s</strong> MVCC writes (1.16x Go), <strong>5/5 #1</strong> TechEmpower, <strong>623.1k RPC/s</strong> & <strong>4/4</strong> core sweep vs C, <strong>925</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#4-mobile-alientouch"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-icon.svg"><img src="docs/assets/alien-touch-icon.svg" alt="4. Mobile (AlienTouch)" width="48" height="48"></picture></a>
+      <a href="#3-mobile-alientouch"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-icon.svg"><img src="docs/assets/alien-touch-icon.svg" alt="3. Mobile (AlienTouch)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#4-mobile-alientouch">4. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
+      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
-      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>202</strong> public Lean proofs.
+      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>277</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#5-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="5. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
+      <a href="#4-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="4. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#5-machine-learning-alien-ml">5. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#4-machine-learning-alien-ml">4. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
       • Up to <strong>4.18x</strong> faster than PyTorch on A100 Llama-3 inference, <strong>1.01x-1.06x</strong> vs PyTorch/JAX GPT pre-training, <strong>352</strong> public Lean proofs (209 extracted + 143 hand-modeled).
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle" width="64">
+      <a href="#5-database-aliendb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg"><img src="docs/assets/alien-db-icon.svg" alt="5. Database (AlienDB)" width="48" height="48"></picture></a>
+    </td>
+    <td valign="middle">
+      <strong><a href="#5-database-aliendb">5. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
+      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>82.75 KiB</strong> Wasm (176x Node / 174x Bun PK lookups vs sql.js), <strong>429</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -80,7 +80,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#6-data-warehouse-aliendw">6. Data Warehouse (AlienDW)</a></strong> (<a href="docs/ALIEN-DW-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A columnar lakehouse and GPU OLAP engine with zero-C Parquet and edge Wasm.<br>
-      • Faster 22-query TPC-H than DuckDB, up to <strong>60x</strong> ClickBench vs ClickHouse, <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>148</strong> public Lean proofs.
+      • Faster 22-query TPC-H than DuckDB (<strong>489 ms</strong> vs 1,258 ms), up to <strong>60x</strong> ClickBench vs ClickHouse, <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>150</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -100,14 +100,12 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#8-browser-alienbrowser">8. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
-      • <strong>104 us</strong> 720p render (2.13x C11, 15.6x V8), <strong>206 us</strong> cold load (6.20x HTML5+CSS4), <strong>8 us</strong> tab recycle, <strong>386</strong> public Lean proofs.
+      • <strong>103 us</strong> 720p render (2.16x C11, 15.8x V8), <strong>202 us</strong> cold load (6.64x HTML5+CSS4), <strong>8 us</strong> tab recycle, <strong>408</strong> public Lean proofs.
     </td>
   </tr>
 </table>
 <!-- README-ICON-TABLE:END -->
 
-> **Effortless Bug Prevention Across the Stack:** Pure, immutable defaults let short function contracts machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
-> Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
 
 ---
 
@@ -140,13 +138,12 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **15x** smaller than Go (`5.65 MB`) and **28x** smaller than Rust (`10.78 MB`), second only to dynamic C (`66 KB`).
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - **191-module** compiler (**171** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
+  - **195-module** compiler (**175** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 - **Built-in Cryptography:**
-  - Zero-dependency post-quantum stack (ML-KEM-768, ML-DSA-65, TLS 1.3) with **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md)).
-  - **1.8x-3.1x** faster than OpenSSL 3.5.9 (up to **4.6x** Go) on 1-core ML-KEM/ML-DSA ([benchmarks](bench/crypto/README.md)).
-  - **1,447 MB/s** SHA-256 throughput.
-  - X25519 at **16,211 ops/s**, **1.07x** OpenSSL and **1.43x** Go on one x86-64 core.
-  - Constant-time checked on x86-64 and AArch64 machine IR, for your own code too: `alien-ir-verify --file app.aln --ct-check-all` ([example](examples/crypto_ct_verified.aln)).
+  - Zero-dependency post-quantum stack (complete NIST triad: FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA, plus TLS 1.3 and `SecretSlot` non-moving key slabs) with **27** Lean 4 `0 sorry` crypto proof files ([Cryptography](docs/CRYPTOGRAPHY.md)).
+  - **#1 faster than both OpenSSL 3.5.9 and Go 1.27.3 on 10/16 workloads** (5/5 ECC + 5/5 PQC, up to **3.16x** OpenSSL and **4.55x** Go) plus **22.6x** OpenSSL on 16 KiB RFC 8452 AES-256-GCM-SIV (**7,743 MB/s**) ([benchmarks](bench/crypto/README.md)).
+  - **1,445 MB/s** SHA-256 and **824 MB/s** SHA-512 throughput (at parity with OpenSSL 3.5.9).
+  - Constant-time checked across x86-64 and AArch64 (`932` + `20` IR/MIR taint checks, `158` `--ct-leaf` machine-code leaf checks), for your own code too: `alien-ir-verify --file app.aln --ct-check-all` ([example](examples/crypto_ct_verified.aln)).
   - *Not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).*
 
 <p align="center">
@@ -252,13 +249,352 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 <p>
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-banner-light.svg">
+    <img src="docs/assets/alien-web-banner-light.svg" alt="AlienWeb: Native HTTP/1.1, HTTP/2, HTTP/3 and Typed RPC" width="440">
+  </picture>
+</p>
+
+## 2. Web (AlienWeb)
+
+**AlienWeb (`lib/web/`)** is a zero-C, green-actor web stack combining HTTP/1.1, native TLS 1.3 + HTTP/2/3, typed binary RPC (`ALNR` v1 + `wasm32`), live CDC views, and XSS-immune `SafeHtml`.
+
+- **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md) ([MVC benchmarks](bench/web/mvc/README.md)):**
+  - **58** AlienMVC modules with SSE/WebSocket live views and `wasm32` browser RPC
+  - **143** public Lean 4 MVC proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean))
+  - Full-stack board app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw)
+  - **58.1k req/s** full-stack SSR (**11.6x** Go, **1.71x** Bun; **4.1x** lower RAM & **8.3x** lower p99 than Bun at `40.0 MB`)
+  - **168.9k req/s** Bearer JSON (**1.30x** Bun, **2.57x** Go; `397 us` p99 at `31.0 MB`)
+  - **169.5k req/s** MVCC writes (**1.16x** Go at **2.14x** lower p99, `433 us`)
+  - **270.8k req/s** `422` SSR re-renders (**2.51x** Bun, **2.65x** Go; `276 us` p99 at `22.0 MB`)
+- **TechEmpower-style 5-endpoint HTTP + AlienDB suite (5/5 #1, [benchmarks](bench/web/techempower/README.md)):**
+  - `/json` **357.9k req/s** (**1.60x** Bun, **2.47x** Go), `/db` **276.7k** (**1.45x** Bun), `/fortunes` **215.4k** (**1.90x** Bun, **4.21x** Go), `/queries` **174.8k** (**1.43x** Bun), `/updates` **151.9k** (**1.33x** Bun & Go)
+- **Core API, RPC, SSR, CDC & TLS 1.3 throughput ([benchmarks](bench/web/README.md)):**
+  - **567.0k req/s** JSON API (**1.03x** C, **2.62x** Go, **5.01x** Node)
+  - **623.1k RPC/s** typed binary RPC (**1.11x** C, **1.27x** Go)
+  - **123.8k pages/s** escaped SSR (**1.40x** C, **19.1x** Go; **103.1k** at default 16 KiB nursery, **1.17x** C)
+  - **580.7k req/s** HTTP + 10k KV (**1.14x** C in `RUNS=5` sweep; **630.4k** vs C `653.3k` in sustained 320k A/B)
+  - **773.5k patches/s** live CDC (**44%** lower p99 than Go)
+  - **105k-114k req/s** direct MVCC reader leases (**30%** less RAM than Go)
+  - Native TLS 1.3 + HTTP/2 (**1.28x** Go at **2.64x** less RAM)
+- **Injection-proof & verified:**
+  - Closed `SafeHtml` tree (zero raw-HTML escape hatch, URL allowlists) covering escaping, smuggling, TLS 1.3, RPC, CDC, and auth.
+  - **925 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [transport/webhook/mailer proofs](bench/verify/web/AlienWebWave6Safety.lean) + **235** in [compression/cache/rate-limit/OpenAPI proofs](bench/verify/web/AlienWebWave7Safety.lean) + **49** in [HEAD/range/Early Hints proofs](bench/verify/web/AlienWebWave75Safety.lean) + **294** in [AlienLive/auth/admin/client/Brotli proofs](bench/verify/web/AlienWebWave8Safety.lean)).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-1-light.svg"><img src="docs/assets/bench/mvc-1-light.svg" alt="AlienMVC M1: Full-Stack SSR Index (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-3-light.svg"><img src="docs/assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST MVCC Create (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-1-light.svg"><img src="docs/assets/bench/te-1-light.svg" alt="TechEmpower: /json (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-5-light.svg"><img src="docs/assets/bench/te-5-light.svg" alt="TechEmpower: /updates (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-2-light.svg"><img src="docs/assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-3-light.svg"><img src="docs/assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
+</p>
+
+**Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
+
+**Alien** (checked with `--strict-types --caps none`):
+
+```lisp
+(import result :as res)
+(import web.types :as web)
+(import web.router :as route)
+(import web.html :as html)
+
+;; Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
+(def greet-page ((name str)) -> web/WebResp
+  (web/resp-html-safe 200 nil
+    (html/html-render-safe
+      (html/h-el 'h1 nil (list (html/h-text (cat "Hello, " name)))))))
+
+;; Dispatches matched routes to escaped HTML or a digit-checked JSON API.
+(def handle-hit ((m route/RouteMatch)) -> web/WebResp
+  (if (fx= (route/routematch-id m) 1)
+    (greet-page "<AlienWeb>")
+    (web/resp-json 200 (cat "{\"id\":\"" (cdr (at (route/routematch-params m) 0)) "\"}"))))
+
+;; Compiles static and typed-parameter routes once at startup.
+(def app-routes () -> (res/Result route/Router web/WebErr)
+  (route/router-build
+    (list (route/make-routespec "GET" "/" 1)
+          (route/make-routespec "GET" "/api/users/:id<i64>" 2))))
+```
+
+**Rendered Python** (live output of `build/alien-render --lang py`, semantics helpers elided):
+
+```python
+# [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
+import result as res
+import web.types as web
+import web.router as route
+import web.html as html
+
+# Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
+def greet_page(name: str) -> web.Webresp:
+    return web.resp_html_safe(
+        200,
+        None,
+        html.html_render_safe(html.h_el(sym("h1"), None, [html.h_text(("Hello, " + name))]))
+    )
+
+# Dispatches matched routes to escaped HTML or a digit-checked JSON API.
+def handle_hit(m: route.Routematch) -> web.Webresp:
+    if al_num_eq(route.routematch_id(m), 1):
+        return greet_page("<AlienWeb>")
+    else:
+        return web.resp_json(200, ("{\"id\":\"" + tail(al_at(route.routematch_params(m), 0)) + "\"}"))
+
+# Compiles static and typed-parameter routes once at startup.
+def app_routes() -> res.Result[route.Router, web.Weberr]:
+    return route.router_build([route.make_routespec("GET", "/", 1), route.make_routespec("GET", "/api/users/:id<i64>", 2)])
+```
+
+**Deep links:** [Quickstart](docs/ALIEN-WEB-GUIDE.md#quick-start-http11-json-and-html) · [Typed Routing](docs/ALIEN-WEB-GUIDE.md#typed-routing-and-canonical-paths) · [Safe HTML](docs/ALIEN-WEB-GUIDE.md#safe-server-rendered-html) ·
+[TLS 1.3 & HTTP/2](docs/ALIEN-WEB-GUIDE.md#native-tls-13-and-http2) · [Typed RPC & `wasm32`](docs/ALIEN-WEB-GUIDE.md#pure-alien-typed-rpc) · [AlienMVC Guide](docs/ALIEN-MVC-GUIDE.md) ·
+[MVC Benchmarks](bench/web/mvc/README.md) · [14-Stack & Core Benchmarks](bench/web/README.md) · [TechEmpower-Style Suite](bench/web/techempower/README.md)
+
+---
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-banner-light.svg">
+    <img src="docs/assets/alien-touch-banner-light.svg" alt="AlienTouch: Native iOS UIKit, Android Views and Web/PWA" width="440">
+  </picture>
+</p>
+
+## 3. Mobile (AlienTouch)
+
+**AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond 120 Hz frames and instant stateful hot reload.
+
+- **iOS 26 (`AlienPic` 10K-photo app on iPhone 17 Pro, vs Apple SwiftUI):**
+  - **119.5 ms** zero-VM AOT cold start (**1.49x** faster than SwiftUI `178.1 ms`)
+  - **19.4 MiB** peak RAM (**60.6%** less than SwiftUI `49.2 MiB`)
+  - **0.15 ms** gesture p50 (**56x** under the **8.33 ms** 120 Hz budget) with **0.00%** jank (vs `0.83%` SwiftUI)
+  - **0.29 ms** 10K scroll frame time
+  - **9.1 ms** live stateful edits (**333x** faster than warm `swiftc` at `3.02 s`; **0.76 ms** warm reload)
+- **Android 15 (`AlienPic` 10K-photo app on SDK 35, vs Android SDK):**
+  - **203 ms** cold start (**3.64x** faster than native Android `738 ms`)
+  - **56.1 MiB** peak RAM (**37.9%** less than native Android `90.3 MiB`)
+  - **0.28 ms** gesture p50 (**30x** under the **8.33 ms** 120 Hz budget)
+  - **0.45 ms** 10K scroll frame time
+  - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
+  - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
+- **Scale, tooling & formal safety:**
+  - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
+  - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
+  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, 3-platform embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), CLI `doctor`/`bench`/`replay`/`a11y-lint --strict`, and live DevTools with deterministic gesture replay
+  - **277** public (**285** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+
+![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
+
+**Start here:** **[AlienTouch Guide & Architecture](docs/TOUCH.md)** · **[AlienPic Live Demo](https://alienlang.github.io/alien/alienpic/)** · **[Wasm Showcase](https://alienlang.github.io/alien/touch/)** · **[Examples & CLI](examples/touch/README.md)**
+
+**Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), verbatim):
+
+```lisp
+;;; Run through touch's checked frontend, not the general Alien CLI.
+(struct State (count i64))
+
+;; Start the counter at zero on a fresh app instance.
+(def init () -> State (make-State 0))
+
+;; Increment only on the counter button's committed tap binding.
+(def update ((s State) (ev Event))
+  (cons (if (= (ev-handler-id ev) 1)
+          (make-State (+ (State-count s) 1))
+          s)
+        nil))
+
+;; Keep widget identities stable so a tap updates the label without remounting.
+(def view ((s State))
+  (let ((st (make-style -1 -1 0 536870911 0 536870911 16 16 16 16 16 0 1 -1 3 0 255))
+        (button-style (make-style 1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))
+    (v-vstack 1 st
+      (vec (v-text 2 (default-style) (str-cat "Count: " (int->str (State-count s))))
+           (v-button 3 button-style "Increment" 1)))))
+```
+
+**Rendered Swift** (live output of `build/alien-render --lang swift examples/touch/counter.aln`):
+
+```swift
+// Generated by alien-render --lang swift
+// [Alien pure view (swift) | 3 fns, 1 structs | 0 effectful]
+
+/// Run through touch's checked frontend, not the general Alien CLI.
+struct State {
+    let count: Int64
+}
+
+/// Start the counter at zero on a fresh app instance.
+func `init`() -> State {
+    return State(count: 0)
+}
+
+/// Increment only on the counter button's committed tap binding.
+func update(_ s: State, _ ev: Event) -> Any? {
+    return ((evHandlerId(ev) == 1 ? State(count: s.count + 1) : s), nil)
+}
+
+/// Keep widget identities stable so a tap updates the label without remounting.
+func view(_ s: State) -> Any? {
+    let st = makeStyle(-1, -1, 0, 536870911, 0, 536870911, 16, 16, 16, 16, 16, 0, 1, -1, 3, 0, 255)
+    let buttonStyle = makeStyle(1536, 704, 0, 536870911, 0, 536870911, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 255)
+    return vVstack(
+        1,
+        st,
+        [vText(2, defaultStyle(), "Count: " + String(s.count)), vButton(3, buttonStyle, "Increment", 1)]
+    )
+}
+```
+
+**Rendered Kotlin** (live output of `build/alien-render --lang kotlin examples/touch/counter.aln`):
+
+```kotlin
+// Generated by alien-render --lang kotlin
+// [Alien pure view (kotlin) | 3 fns, 1 structs | 0 effectful]
+
+// Run through touch's checked frontend, not the general Alien CLI.
+data class State(val count: Long)
+
+// Start the counter at zero on a fresh app instance.
+fun init(): State {
+    return State(0L)
+}
+
+// Increment only on the counter button's committed tap binding.
+fun update(s: State, ev: Event): Any? {
+    return Pair(if (evHandlerId(ev) == 1L) State(s.count + 1L) else s, null)
+}
+
+// Keep widget identities stable so a tap updates the label without remounting.
+fun view(s: State): Any? {
+    val st = makeStyle(
+        -1L, -1L, 0L, 536870911L, 0L, 536870911L, 16L, 16L, 16L, 16L, 16L, 0L, 1L,
+        -1L, 3L, 0L, 255L
+    )
+    val buttonStyle = makeStyle(
+        1536L, 704L, 0L, 536870911L, 0L, 536870911L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+        -1L, 0L, 0L, 255L
+    )
+    return vVstack(
+        1L,
+        st,
+        listOf(
+            vText(2L, defaultStyle(), "Count: " + s.count.toString()),
+            vButton(3L, buttonStyle, "Increment", 1L)
+        )
+    )
+}
+```
+
+**Deep links:** [Architecture & Protocols](docs/TOUCH.md) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md) · [Examples & `touch_cli.aln`](examples/touch/README.md) · [AlienPic 10K-Photo App](examples/alienpic/README.md) · [Mobile Benchmarks](bench/touch/)
+
+---
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-banner-light.svg">
+    <img src="docs/assets/alien-ml-banner-light.svg" alt="Alien-ML: Pure Autodiff, Direct PTX GPU and LLM Serving" width="440">
+  </picture>
+</p>
+
+## 4. Machine Learning (Alien-ML)
+
+**Alien-ML (`lib/ml/`, 239 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+
+- **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
+  - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
+  - **Speedups across all precisions:**
+    - **1.03x-1.28x** BF16
+    - **1.03x-1.45x** FP32
+    - **1.11x-2.18x** W8A16
+    - **1.19x-4.18x** W4A16
+- **Multi-GPU & whole-model training:**
+  - **1.05x-3.70x** faster Llama-3 8B inference on 4xA100 TP2/TP4
+  - **1.005x** on 16-layer DP4 FSDP training on 4xA100
+  - Parity-verified GPT pre-training faster than PyTorch 2.17 (**1.007x**) and JAX 0.12.1 (**1.057x**; BF16 parity in progress, [results](bench/ml/results_a100_train.json))
+- **CPU LLM serving & training:**
+  - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
+  - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU
+  - **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` (`Q4_0` at ~half RSS)
+  - **3.01x** faster MiniGPT training on CPU
+  - **2.79x** faster GPT-2 decode on CPU
+- **Pure models to PTX, Metal & Vulkan:**
+  - `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA/QLoRA, `.safetensors`, DDP/FSDP/TP4, and Metal/Vulkan compute.
+  - Direct PTX 7.x `deftile` GPU kernels (**83** PTX modules / **445** zero-spill kernels on `sm_80`/`sm_90`) with zero LLVM or CUDA SDK.
+- **Machine-checked GPU safety:**
+  - **352 proofs** (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates)).
+  - Static SIMT barrier/bank-conflict checks and `:donate` linear buffer ownership.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-2-light.svg"><img src="docs/assets/bench/ml-a100-2-light.svg" alt="Alien-ML A100-80GB: Prefill S=512 (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-3-light.svg"><img src="docs/assets/bench/ml-a100-3-light.svg" alt="Alien-ML A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-4-light.svg"><img src="docs/assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
+</p>
+
+**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)**
+
+**Alien** (pure `--caps none` model block & reverse-mode AD from [`examples/ml/guide/guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln)):
+
+```lisp
+(import ml.ops :as F)
+(import ml.nn :as nn)
+(import ml.autograd :as ag)
+
+;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
+(def block-loss (params x target)
+  (let* ((mlp (get params "mlp"))
+         (h (nn/rmsnorm-fwd (get params "norm") 1e-5 x))
+         (out (F/t-add x (nn/swiglu-fwd (get mlp "w_gate") (get mlp "w_up") (get mlp "w_down") h)))
+         (diff (F/t-sub out target)))
+    (F/t-mean (F/t-mul diff diff) nil nil)))
+
+;; Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
+(def loss-and-grads (params x target)
+  (ag/value-and-grad (lambda (p) (block-loss p x target)) params))
+```
+
+**Rendered Python** (live output of `build/alien-render --lang py`):
+
+```python
+# [Alien pure view (python) | 2 fns, 0 structs | 0 effectful]
+
+import ml.ops as f
+
+import ml.nn as nn
+
+import ml.autograd as ag
+
+# Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
+def block_loss(params, x, target):
+    mlp = params.get("mlp")
+    h = nn.rmsnorm_fwd(params.get("norm"), 1.0e-5, x)
+    out = f.t_add(x, nn.swiglu_fwd(mlp.get("w_gate"), mlp.get("w_up"), mlp.get("w_down"), h))
+    diff = f.t_sub(out, target)
+    return f.t_mean(f.t_mul(diff, diff), None, None)
+
+# Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
+def loss_and_grads(params, x, target):
+    return ag.value_and_grad((lambda p: block_loss(p, x, target)), params)
+```
+
+**Deep links:** [60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) ·
+[Distributed Training](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) ·
+[Quantized Inference](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) · [CPU ANN](docs/ML-ANN.md)
+
+---
+
+<p>
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-banner-light.svg">
     <img src="docs/assets/alien-db-banner-light.svg" alt="AlienDB: Embedded and Distributed Verified Database" width="440">
   </picture>
 </p>
 
-## 2. Database (AlienDB)
+## 5. Database (AlienDB)
 
 **AlienDB (`lib/db/`, 63 modules, 39,318 LOC: 27 core/lite + 36 opt-in)** scales from a zero-runtime embedded library (**82.75 KiB** gzip lite `wasm32`, `84,741 B` gz / `200,607 B` raw, `16`-page `1.0 MiB` startup, `3.97x` smaller than `sql.js`; or **200.2 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
@@ -412,344 +748,6 @@ $$;
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-banner-light.svg">
-    <img src="docs/assets/alien-web-banner-light.svg" alt="AlienWeb: Native HTTP/1.1, HTTP/2, HTTP/3 and Typed RPC" width="440">
-  </picture>
-</p>
-
-## 3. Web (AlienWeb)
-
-**AlienWeb (`lib/web/`)** is a zero-C, green-actor web stack combining HTTP/1.1, native TLS 1.3 + HTTP/2/3, typed binary RPC (`ALNR` v1 + `wasm32`), live CDC views, and XSS-immune `SafeHtml`.
-
-- **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md) ([MVC benchmarks](bench/web/mvc/README.md)):**
-  - **58** AlienMVC modules with SSE/WebSocket live views and `wasm32` browser RPC
-  - **143** public Lean 4 MVC proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean))
-  - Full-stack board app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw)
-  - **58.1k req/s** full-stack SSR (**11.6x** Go, **1.71x** Bun; **4.1x** lower RAM & **8.3x** lower p99 than Bun at `40.0 MB`)
-  - **168.9k req/s** Bearer JSON (**1.30x** Bun, **2.57x** Go; `397 us` p99 at `31.0 MB`)
-  - **169.5k req/s** MVCC writes (**1.16x** Go at **2.14x** lower p99, `433 us`)
-  - **270.8k req/s** `422` SSR re-renders (**2.51x** Bun, **2.65x** Go; `276 us` p99 at `22.0 MB`)
-- **TechEmpower-style 5-endpoint HTTP + AlienDB suite (5/5 #1, [benchmarks](bench/web/techempower/README.md)):**
-  - `/json` **357.9k req/s** (**1.60x** Bun, **2.47x** Go), `/db` **276.7k** (**1.45x** Bun), `/fortunes` **215.4k** (**1.90x** Bun, **4.21x** Go), `/queries` **174.8k** (**1.43x** Bun), `/updates` **151.9k** (**1.33x** Bun & Go)
-- **Core API, RPC, SSR, CDC & TLS 1.3 throughput ([benchmarks](bench/web/README.md)):**
-  - **474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node)
-  - **574.8k RPC/s** typed binary RPC (**4.1%** faster than C, **1.17x** Go)
-  - **110.4k pages/s** escaped SSR (**1.23x** C, **18.0x** Go)
-  - **773.5k patches/s** live CDC (**44%** lower p99 than Go)
-  - **105k-114k req/s** direct MVCC reader leases (**30%** less RAM than Go)
-  - Native TLS 1.3 + HTTP/2 (**1.28x** Go at **2.64x** less RAM)
-- **Injection-proof & verified:**
-  - Closed `SafeHtml` tree (zero raw-HTML escape hatch, URL allowlists) covering escaping, smuggling, TLS 1.3, RPC, CDC, and auth.
-  - **925 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [transport/webhook/mailer proofs](bench/verify/web/AlienWebWave6Safety.lean) + **235** in [compression/cache/rate-limit/OpenAPI proofs](bench/verify/web/AlienWebWave7Safety.lean) + **49** in [HEAD/range/Early Hints proofs](bench/verify/web/AlienWebWave75Safety.lean) + **294** in [AlienLive/auth/admin/client/Brotli proofs](bench/verify/web/AlienWebWave8Safety.lean)).
-
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-1-light.svg"><img src="docs/assets/bench/mvc-1-light.svg" alt="AlienMVC M1: Full-Stack SSR Index (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-3-light.svg"><img src="docs/assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST MVCC Create (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-1-light.svg"><img src="docs/assets/bench/te-1-light.svg" alt="TechEmpower: /json (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-5-light.svg"><img src="docs/assets/bench/te-5-light.svg" alt="TechEmpower: /updates (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-2-light.svg"><img src="docs/assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-3-light.svg"><img src="docs/assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
-</p>
-
-**Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
-
-**Alien** (checked with `--strict-types --caps none`):
-
-```lisp
-(import result :as res)
-(import web.types :as web)
-(import web.router :as route)
-(import web.html :as html)
-
-;; Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
-(def greet-page ((name str)) -> web/WebResp
-  (web/resp-html-safe 200 nil
-    (html/html-render-safe
-      (html/h-el 'h1 nil (list (html/h-text (cat "Hello, " name)))))))
-
-;; Dispatches matched routes to escaped HTML or a digit-checked JSON API.
-(def handle-hit ((m route/RouteMatch)) -> web/WebResp
-  (if (fx= (route/routematch-id m) 1)
-    (greet-page "<AlienWeb>")
-    (web/resp-json 200 (cat "{\"id\":\"" (cdr (at (route/routematch-params m) 0)) "\"}"))))
-
-;; Compiles static and typed-parameter routes once at startup.
-(def app-routes () -> (res/Result route/Router web/WebErr)
-  (route/router-build
-    (list (route/make-routespec "GET" "/" 1)
-          (route/make-routespec "GET" "/api/users/:id<i64>" 2))))
-```
-
-**Rendered Python** (live output of `build/alien-render --lang py`, semantics helpers elided):
-
-```python
-# [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
-import result as res
-import web.types as web
-import web.router as route
-import web.html as html
-
-# Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
-def greet_page(name: str) -> web.Webresp:
-    return web.resp_html_safe(
-        200,
-        None,
-        html.html_render_safe(html.h_el(sym("h1"), None, [html.h_text(("Hello, " + name))]))
-    )
-
-# Dispatches matched routes to escaped HTML or a digit-checked JSON API.
-def handle_hit(m: route.Routematch) -> web.Webresp:
-    if al_num_eq(route.routematch_id(m), 1):
-        return greet_page("<AlienWeb>")
-    else:
-        return web.resp_json(200, ("{\"id\":\"" + tail(al_at(route.routematch_params(m), 0)) + "\"}"))
-
-# Compiles static and typed-parameter routes once at startup.
-def app_routes() -> res.Result[route.Router, web.Weberr]:
-    return route.router_build([route.make_routespec("GET", "/", 1), route.make_routespec("GET", "/api/users/:id<i64>", 2)])
-```
-
-**Deep links:** [Quickstart](docs/ALIEN-WEB-GUIDE.md#quick-start-http11-json-and-html) · [Typed Routing](docs/ALIEN-WEB-GUIDE.md#typed-routing-and-canonical-paths) · [Safe HTML](docs/ALIEN-WEB-GUIDE.md#safe-server-rendered-html) ·
-[TLS 1.3 & HTTP/2](docs/ALIEN-WEB-GUIDE.md#native-tls-13-and-http2) · [Typed RPC & `wasm32`](docs/ALIEN-WEB-GUIDE.md#pure-alien-typed-rpc) · [AlienMVC Guide](docs/ALIEN-MVC-GUIDE.md) ·
-[MVC Benchmarks](bench/web/mvc/README.md) · [14-Stack & Core Benchmarks](bench/web/README.md) · [TechEmpower-Style Suite](bench/web/techempower/README.md)
-
----
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-banner-light.svg">
-    <img src="docs/assets/alien-touch-banner-light.svg" alt="AlienTouch: Native iOS UIKit, Android Views and Web/PWA" width="440">
-  </picture>
-</p>
-
-## 4. Mobile (AlienTouch)
-
-**AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond 120 Hz frames and instant stateful hot reload.
-
-- **iOS 26 (`AlienPic` 10K-photo app on iPhone 17 Pro, vs Apple SwiftUI):**
-  - **119.5 ms** zero-VM AOT cold start (**1.49x** faster than SwiftUI `178.1 ms`)
-  - **19.4 MiB** peak RAM (**60.6%** less than SwiftUI `49.2 MiB`)
-  - **0.15 ms** gesture p50 (**56x** under the **8.33 ms** 120 Hz budget) with **0.00%** jank (vs `0.83%` SwiftUI)
-  - **0.29 ms** 10K scroll frame time
-  - **9.1 ms** live stateful edits (**333x** faster than warm `swiftc` at `3.02 s`; **0.76 ms** warm reload)
-- **Android 15 (`AlienPic` 10K-photo app on SDK 35, vs Android SDK):**
-  - **203 ms** cold start (**3.64x** faster than native Android `738 ms`)
-  - **56.1 MiB** peak RAM (**37.9%** less than native Android `90.3 MiB`)
-  - **0.28 ms** gesture p50 (**30x** under the **8.33 ms** 120 Hz budget)
-  - **0.45 ms** 10K scroll frame time
-  - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
-  - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
-- **Scale, tooling & formal safety:**
-  - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
-  - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
-  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, embedded `AlienDB` + `ADML v1` persistence (`touch.bridge.db.v1`), CLI `--a11y-strict`, and live DevTools with deterministic gesture replay
-  - **202** public (**210** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
-
-![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
-
-**Start here:** **[AlienTouch Guide & Architecture](docs/TOUCH.md)** · **[AlienPic Live Demo](https://alienlang.github.io/alien/alienpic/)** · **[Wasm Showcase](https://alienlang.github.io/alien/touch/)** · **[Examples & CLI](examples/touch/README.md)**
-
-**Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), verbatim):
-
-```lisp
-;;; Run through touch's checked frontend, not the general Alien CLI.
-(struct State (count i64))
-
-;; Start the counter at zero on a fresh app instance.
-(def init () -> State (make-State 0))
-
-;; Increment only on the counter button's committed tap binding.
-(def update ((s State) (ev Event))
-  (cons (if (= (ev-handler-id ev) 1)
-          (make-State (+ (State-count s) 1))
-          s)
-        nil))
-
-;; Keep widget identities stable so a tap updates the label without remounting.
-(def view ((s State))
-  (let ((st (make-style -1 -1 0 536870911 0 536870911 16 16 16 16 16 0 1 -1 3 0 255))
-        (button-style (make-style 1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))
-    (v-vstack 1 st
-      (vec (v-text 2 (default-style) (str-cat "Count: " (int->str (State-count s))))
-           (v-button 3 button-style "Increment" 1)))))
-```
-
-**Rendered Swift** (live output of `build/alien-render --lang swift examples/touch/counter.aln`):
-
-```swift
-// Generated by alien-render --lang swift
-// [Alien pure view (swift) | 3 fns, 1 structs | 0 effectful]
-
-/// Run through touch's checked frontend, not the general Alien CLI.
-struct State {
-    let count: Int64
-}
-
-/// Start the counter at zero on a fresh app instance.
-func `init`() -> State {
-    return State(count: 0)
-}
-
-/// Increment only on the counter button's committed tap binding.
-func update(_ s: State, _ ev: Event) -> Any? {
-    return ((evHandlerId(ev) == 1 ? State(count: s.count + 1) : s), nil)
-}
-
-/// Keep widget identities stable so a tap updates the label without remounting.
-func view(_ s: State) -> Any? {
-    let st = makeStyle(-1, -1, 0, 536870911, 0, 536870911, 16, 16, 16, 16, 16, 0, 1, -1, 3, 0, 255)
-    let buttonStyle = makeStyle(1536, 704, 0, 536870911, 0, 536870911, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 255)
-    return vVstack(
-        1,
-        st,
-        [vText(2, defaultStyle(), "Count: " + String(s.count)), vButton(3, buttonStyle, "Increment", 1)]
-    )
-}
-```
-
-**Rendered Kotlin** (live output of `build/alien-render --lang kotlin examples/touch/counter.aln`):
-
-```kotlin
-// Generated by alien-render --lang kotlin
-// [Alien pure view (kotlin) | 3 fns, 1 structs | 0 effectful]
-
-// Run through touch's checked frontend, not the general Alien CLI.
-data class State(val count: Long)
-
-// Start the counter at zero on a fresh app instance.
-fun init(): State {
-    return State(0L)
-}
-
-// Increment only on the counter button's committed tap binding.
-fun update(s: State, ev: Event): Any? {
-    return Pair(if (evHandlerId(ev) == 1L) State(s.count + 1L) else s, null)
-}
-
-// Keep widget identities stable so a tap updates the label without remounting.
-fun view(s: State): Any? {
-    val st = makeStyle(
-        -1L, -1L, 0L, 536870911L, 0L, 536870911L, 16L, 16L, 16L, 16L, 16L, 0L, 1L,
-        -1L, 3L, 0L, 255L
-    )
-    val buttonStyle = makeStyle(
-        1536L, 704L, 0L, 536870911L, 0L, 536870911L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-        -1L, 0L, 0L, 255L
-    )
-    return vVstack(
-        1L,
-        st,
-        listOf(
-            vText(2L, defaultStyle(), "Count: " + s.count.toString()),
-            vButton(3L, buttonStyle, "Increment", 1L)
-        )
-    )
-}
-```
-
-**Deep links:** [Architecture & Protocols](docs/TOUCH.md) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md) · [Examples & `touch_cli.aln`](examples/touch/README.md) · [AlienPic 10K-Photo App](examples/alienpic/README.md) · [Mobile Benchmarks](bench/touch/)
-
----
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-banner-light.svg">
-    <img src="docs/assets/alien-ml-banner-light.svg" alt="Alien-ML: Pure Autodiff, Direct PTX GPU and LLM Serving" width="440">
-  </picture>
-</p>
-
-## 5. Machine Learning (Alien-ML)
-
-**Alien-ML (`lib/ml/`, 221 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
-
-- **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
-  - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
-  - **Speedups across all precisions:**
-    - **1.03x-1.28x** BF16
-    - **1.03x-1.45x** FP32
-    - **1.11x-2.18x** W8A16
-    - **1.19x-4.18x** W4A16
-- **Multi-GPU & whole-model training:**
-  - **1.05x-3.70x** faster Llama-3 8B inference on 4xA100 TP2/TP4
-  - **1.005x** on 16-layer DP4 FSDP training on 4xA100
-  - Parity-verified GPT pre-training faster than PyTorch 2.17 (**1.007x**) and JAX 0.12.1 (**1.057x**; BF16 parity in progress, [results](bench/ml/results_a100_train.json))
-- **CPU LLM serving & training:**
-  - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
-  - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU
-  - **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` (`Q4_0` at ~half RSS)
-  - **3.01x** faster MiniGPT training on CPU
-  - **2.79x** faster GPT-2 decode on CPU
-- **Pure models to PTX, Metal & Vulkan:**
-  - `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA/QLoRA, `.safetensors`, DDP/FSDP/TP4, and Metal/Vulkan compute.
-  - Direct PTX 7.x `deftile` GPU kernels (**83** PTX modules / **445** zero-spill kernels on `sm_80`/`sm_90`) with zero LLVM or CUDA SDK.
-- **Machine-checked GPU safety:**
-  - **352 proofs** (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates)).
-  - Static SIMT barrier/bank-conflict checks and `:donate` linear buffer ownership.
-
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-2-light.svg"><img src="docs/assets/bench/ml-a100-2-light.svg" alt="Alien-ML A100-80GB: Prefill S=512 (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-3-light.svg"><img src="docs/assets/bench/ml-a100-3-light.svg" alt="Alien-ML A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-4-light.svg"><img src="docs/assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
-</p>
-
-**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)**
-
-**Alien** (pure `--caps none` model block & reverse-mode AD from [`examples/ml/guide/guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln)):
-
-```lisp
-(import ml.ops :as F)
-(import ml.nn :as nn)
-(import ml.autograd :as ag)
-
-;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
-(def block-loss (params x target)
-  (let* ((mlp (get params "mlp"))
-         (h (nn/rmsnorm-fwd (get params "norm") 1e-5 x))
-         (out (F/t-add x (nn/swiglu-fwd (get mlp "w_gate") (get mlp "w_up") (get mlp "w_down") h)))
-         (diff (F/t-sub out target)))
-    (F/t-mean (F/t-mul diff diff) nil nil)))
-
-;; Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
-(def loss-and-grads (params x target)
-  (ag/value-and-grad (lambda (p) (block-loss p x target)) params))
-```
-
-**Rendered Python** (live output of `build/alien-render --lang py`):
-
-```python
-# [Alien pure view (python) | 2 fns, 0 structs | 0 effectful]
-
-import ml.ops as f
-
-import ml.nn as nn
-
-import ml.autograd as ag
-
-# Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
-def block_loss(params, x, target):
-    mlp = params.get("mlp")
-    h = nn.rmsnorm_fwd(params.get("norm"), 1.0e-5, x)
-    out = f.t_add(x, nn.swiglu_fwd(mlp.get("w_gate"), mlp.get("w_up"), mlp.get("w_down"), h))
-    diff = f.t_sub(out, target)
-    return f.t_mean(f.t_mul(diff, diff), None, None)
-
-# Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
-def loss_and_grads(params, x, target):
-    return ag.value_and_grad((lambda p: block_loss(p, x, target)), params)
-```
-
-**Deep links:** [60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) ·
-[Distributed Training](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) ·
-[Quantized Inference](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) · [CPU ANN](docs/ML-ANN.md)
-
----
-
-<p>
-  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-dw-banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-dw-banner-light.svg">
     <img src="docs/assets/alien-dw-banner-light.svg" alt="AlienDW: Columnar Lakehouse, AlienQL and GPU OLAP" width="440">
@@ -761,24 +759,24 @@ def loss_and_grads(params, x, target):
 **AlienDW (`lib/dw/`)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and statically verified Alien PTX/CUDA kernels for GPU OLAP, columnar decoding, and dense and jagged tensor preprocessing.
 It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, Arrow/Iceberg v2, live AlienDB HTAP delta-stripes, and zero-copy 8xA100 GPU VRAM feature-store handoff into Alien-ML DDP.
 
-- **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-9)):**
-  - Full 22-query TPC-H SF1 faster than DuckDB (**1,180** vs `1,258 ms`)
-  - ClickBench up to **60x** faster than ClickHouse
-  - **2.0x-56x** faster Core OLAP queries
-  - Direct-on-disk `io_uring` Parquet predicate and projection pushdown
+- **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/ALIEN-DW-GUIDE.md#scale-out-alienql-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks)):**
+  - Full 22-query TPC-H SF1 in **489 ms** (**2.57x** faster than DuckDB `1,258 ms` and **1.35x** faster than DataFusion `660 ms`)
+  - ClickBench 1M in **0.003-0.95 ms** (up to **60x** faster than ClickHouse)
+  - **2.0x-56x** faster Core 1M OLAP queries (**9.33 ms** ASOF vs DuckDB `187.7 ms`, **0.87 ms** Top-20 T=8 vs DuckDB `5.10 ms`)
+  - Direct-on-disk `io_uring` Parquet predicate and projection pushdown (**20.50 ms** 6M-row Snappy group-by vs DuckDB `24.84 ms`)
   - Out-of-core disk-spilling HashAgg in **2.4x** less RAM than DuckDB without OOM
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML
 - **Verified optimizer & lakehouse:**
-  - **148** public (**155** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, GPU slab alignment, and jagged CSR bounds
+  - **150** public (**159** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, GPU slab alignment, bit-unpack straddling, and jagged CSR bounds
   - **2,500** 4-oracle DuckDB fuzz trials
-  - **32** automated test suites
-- **Clean AQL perimeter, `<90 KiB` edge Wasm & open-format interop:**
+  - **33** core test suites (**88** multi-mode & AArch64 package checks + `test-dw-stream` ALDW C ABI suite)
+- **Clean AQL perimeter, `<85 KiB` edge Wasm & open-format interop:**
   - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB
-  - **Compact deployment profiles:**
-    - **`85.9 KiB` raw / `39.5 KiB` gz** `AlienDW-Lite` Wasm (**>400x** smaller than ~35 MiB DuckDB-Wasm)
-    - **`2.76 MiB`** full Wasm binary
-    - **`224 KiB`** arm64 C-ABI library
-  - Bidirectional Parquet, Arrow, Iceberg v2, and pure zero-C Nimble-compatible columnar/jagged stream interop, plus single-slab GPU batch export and **26** verified PTX kernels
+  - **Compact stripped deployment profiles:**
+    - **`83.2 KiB` raw / `38.5 KiB` gz** `AlienDW-Lite` Wasm (`--wasm-strip`, **>420x** smaller than ~35 MiB DuckDB-Wasm)
+    - **`1.64 MiB` raw / `663 KiB` gz** full Wasm binary (`--wasm-strip`)
+    - **`154 KiB`** AArch64 C-ABI library (`alndw_lite.o`) and **`7.20 MiB` raw / `2.14 MiB` gz** standalone `alien-dw` CLI
+  - Bidirectional Parquet, Arrow, Iceberg v2, and pure zero-C Nimble-compatible columnar/jagged stream interop, plus single-slab GPU batch export, async ALDW streaming C ABI, and **26** verified PTX kernels
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-1-light.svg"><img src="docs/assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -838,7 +836,7 @@ ORDER BY region ASC;
 
 ## 7. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 47 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
+**AlienOS (`lib/os*.aln`, 103 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
   - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux `146.1 ms`)
@@ -850,8 +848,8 @@ ORDER BY region ASC;
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **511 KiB** (**207 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
-  - **2,027 public (2,223 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
-  - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **178** public extracted S1/SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
+  - **2,072 public (2,299 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **223** public (**254** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
   - **1,634** public decision-kernel proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,606** negative MIR exploit tests (`1,055` x86-64 + `551` AArch64)
@@ -938,24 +936,24 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
-  - **104 us** full-fidelity 720p page render (**9,615 FPS**: **2.13x** C11 `-O3`, **2.68x** Rust `-O3`, **12.7x** Bun JSC, **15.6x** Node V8)
+  - **103 us** full-fidelity 720p page render (**9,709 FPS**: **2.16x** C11 `-O3`, **2.71x** Rust `-O3`, **12.8x** Bun JSC, **15.8x** Node V8)
   - **8 us** dirty-tile repaint (**125,000 FPS**: **1.38x** faster than C11/Rust flat `11 us`, **3.75x-26.6x** faster than full-fidelity C11/Rust/Bun/Node)
-  - **206 us** cold `.amlb` v2 first frame (**6.20x** faster than HTML5+CSS4) & **1 us** `AMLP1` patch+relayout
-  - **32.8x** faster AML parse+audit (`35 us`) and **33 us** 2D Grid layout
+  - **202 us** cold `.amlb` v2 first frame (**6.64x** faster than HTML5+CSS4) & **1 us** `AMLP1` patch+relayout
+  - **32.8x** faster AML parse+audit (`35 us`) and **30 us** 2D Grid layout
   - **3.29 ms** live QUIC HTTP/3 fetch-to-pixel
   - **8 us** hardware-isolated 20-domain multi-tab recycling (**15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node)
-  - Sandboxed `AMLV1` (`55 ns`, **5.40x** V8 & **8.73x** JSC) and Legacy JS `JBC` (`68 ns`, **4.37x** V8 & **7.06x** JSC) both beating Node V8 (`297 ns`) & Bun JSC (`480 ns`)
+  - Sandboxed `AMLV1` (`56 ns`, **5.30x** V8 & **8.57x** JSC) and Legacy JS `JBC` (`70 ns`, **4.24x** V8 & **6.86x** JSC) both beating Node V8 (`297 ns`) & Bun JSC (`480 ns`)
 - **Real-world web engine, HiDPI TrueType typography & multi-tab shell:**
   - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, external `<link rel="stylesheet">`, `margin: 0 auto`, shadows, gradients, `opacity`) + inline `<svg>` / `<img>` (PNG/GIF/WebP/BMP/SVG) + interactive `<form>`/`<input>` + fuel-metered JS DOM engine (`JSON`, `Array`/`String` methods, event handlers) + native zero-WebView AlienTouch iOS/Android app (`examples/alien_browser/mobile/`).
   - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe RFC 7932 `br` (Brotli) / `zstd` / `gzip` / `deflate`, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
   - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
-  - **386** public Lean 4.36.0 `0 sorry` theorems (`40` extracted from `verify_sec.aln` + `346` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **605** security assertions
-  - **6.0M** fuzz trials
-  - **52-page** offline corpus
+  - **408** public Lean 4.36.0 `0 sorry` theorems (`44` extracted from `verify_sec.aln` + `364` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
+  - **655** security assertions
+  - **6.5M** fuzz trials
+  - **58-page** offline corpus
   - **16** E2E gates
-  - [Live URL-loading Retina Wasm32 browser](https://alienlang.github.io/alien/browser/) and **`534 KiB`** (`220 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
+  - [Live URL-loading Retina Wasm32 browser](https://alienlang.github.io/alien/browser/) and **`535 KiB`** (`221 KiB` gz) Ultra-Slim Core (`5` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -1017,7 +1015,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 49 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, CORS/SRI, pinned TLS 1.3 pool, and 386 Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 53 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), ADML v1 WAL persistence, lean split Wasm32, CORS/SRI, pinned TLS 1.3 pool, and 408 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [215 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).
@@ -1025,25 +1023,25 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 **Verification, Security & Internals**
 - **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md):** Progressive L0-L4 privacy policies, durable erasure, consent withdrawal, and extracted Lean 4 certificates.
 - **[Verification & Security](docs/verification-and-security.md):** Plain-English formal verification, caught bugs, `--verify-native`, Lean 4 extraction, capabilities, and sandboxes.
-- **[Cryptography](docs/CRYPTOGRAPHY.md):** Zero-dependency `crypto` (ML-KEM-768, ML-DSA-65, TLS 1.3, X.509) and misuse-resistant [`crypto_safe`](docs/CRYPTOGRAPHY.md#misuse-resistant-by-construction-crypto_safe).
+- **[Cryptography](docs/CRYPTOGRAPHY.md):** Zero-dependency `crypto` (FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA, TLS 1.3, X.509, `SecretSlot`) and misuse-resistant [`crypto_safe`](docs/CRYPTOGRAPHY.md#misuse-resistant-by-construction-crypto_safe).
   - Verified with Lean 4 proofs, OpenSSL differential checks, and CT-taint analysis; not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
-- **[Compiler Internals](docs/internals.md):** 191-module compiler (`171` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
+- **[Compiler Internals](docs/internals.md):** 195-module compiler (`175` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 191 Stage-0 compiler sources (`171` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 195 Stage-0 compiler sources (`175` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 15 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
   - Also holds [`tools/scripts/`](tools/scripts/), [`tools/aln/`](tools/aln/README.md), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
   - [`lib/`](lib/README.md) (`1,400+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`audio_rt/`](lib/audio_rt/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/).
-- [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`, `ext/ml_mobile/`), AlienTouch (`ext/touch/`), and real-time audio (`ext/audio_rt/`).
+- [`ext/`](ext/): Native and web host runtime adapters for Alien-ML (`ext/ml/`, `ext/ml_mobile/`), AlienTouch (`ext/touch/`), and real-time audio (`ext/audio_rt/`, [`ext/audio_rt/web/`](ext/audio_rt/web/README.md)).
 - [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 11 AlienTouch, AlienWeb, AlienOS (`examples/alien_os/`), and real-time audio ([`examples/audio_rt/`](examples/audio_rt/README.md)).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
 - [`docs/`](docs/): Stack guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and rendered views ([`docs/rendered/`](docs/rendered/)).

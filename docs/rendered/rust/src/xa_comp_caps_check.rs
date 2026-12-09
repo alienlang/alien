@@ -1566,7 +1566,8 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                         ((argc == 2) && al_truthy(&(xa_uq_ro_2arg_p(bhn)))) ||
                         ((argc == 3) &&
                             al_truthy(&(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")))) ||
-                        ((argc == 4) && (bhn == "crc32c-u8-vec")) ||
+                        ((argc == 4) &&
+                            al_truthy(&(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update")))) ||
                         ((argc == 5) &&
                             al_truthy(&(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at"))))) {
                         xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)

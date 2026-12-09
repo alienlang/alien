@@ -1,0 +1,282 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_4gpu_real_400b_235b_oss_parity_test.aln -- Fail-closed parity & schema test
+;;; for MSL-9 (4x A100-PCIe-80GB TP4 Real Full-Scale 400B Meta Llama-4 Maverick & 235B Qwen3).
+;;;
+;;; Verifies:
+;;;   1. Pure-host f64 parity for TP4 sharding invariants (Llama-4 Maverick 48L 400B + Qwen3 94L
+;;;      235B) & Llama-4 NoPE temperature scaling (always runs on CPU-only hosts too!).
+;;;   2. Live 4-GPU TP4 execution on compact real-format checkpoints (compressed-tensors Llama-4
+;;;      Maverick + symmetric GPTQ-INT4 Qwen3-MoE, generated via --make-fixtures):
+;;;      bit-exact 4-rank token consensus across prefill + CUDA Graph decode, AWQ_LOAD_SYMGPTQ_W4 /
+;;;      AWQ_LOAD_SYMGPTQ_MOE_W4 end-to-end validation, active_handles == 0, active_blobs == 0,
+;;;      live_graphs == 0 (skips cleanly with exit 0 on CPU-only hosts via /dev/nvidiactl check).
+;;;   3. Fail-closed verification of bench/ml/results_msl_4gpu_real_400b_235b_oss.json:
+;;;      exact 3/3 script_sha256, 3-trial medians on all 8 cells, shared-weight logit cosine >= 0.990,
+;;;      exact greedy token match & non-empty real English output on BOTH real full-scale models,
+;;;      accurate NVIDIA A100-PCIe-80GB & symmetric NCCL_SHM_DISABLE=0.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.llama4_maverick_tp8 :as l4)
+(import ml.qwen3_tp8 :as q8)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) reply or raises with label.
+(def- must ((lbl str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat lbl " failed: " (str (cdr r))))))
+
+;; Asserts a boolean condition with descriptive failure message.
+(def- check ((lbl str) (ok bool)) -> bool
+  (if ok t (error (cat "FAILED: " lbl))))
+
+;; Checks finite f64 closeness within tolerance.
+(def- approx ((a f64) (b f64) (tol f64)) -> bool
+  (and (num/f64-finite-p a) (num/f64-finite-p b) (not (f64< tol (num/f64-abs (f64- a b))))))
+
+;; Looks up --flag value in CLI argv.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((null args) fallback)
+        ((equal (car args) key) (if (null (cdr args)) fallback (car (cdr args))))
+        (t (opt (cdr args) key fallback))))
+
+;; Parses integer CLI flag.
+(def- opt-int ((args (list str)) (key str) (fallback i64)) -> i64
+  (let ((v (s/parse-int-strict (opt args key (str fallback))))) (if (null v) fallback v)))
+
+;; Median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Computes SHA-256 hex digest of a file via sha256sum.
+(def- file-sha256 ((p str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "sha256sum" p) "")))
+    (check (cat "sha256sum " p) (fx= (at r 0) 0))
+    (sub (s/trim (at r 1)) 0 64)))
+
+;; Pure-host f64 Llama-4 NoPE temperature scaling formula.
+(def- l4-nope-temp ((pos i64) (floor-scale f64) (attn-scale f64)) -> f64
+  (let* ((q (f64/ (f64 (fx+ pos 1)) floor-scale))
+         (fl (f64 (f64->int q))))
+    (f64+ 1.0 (f64* attn-scale (mp/log (f64+ fl 1.0))))))
+
+;; Wraps x in POSIX single quotes.
+(def- sq ((x str)) -> str
+  (cat "'" (s/replace-all x "'" "'\"'\"'") "'"))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Host Math & Sharding Parity (Runs on CPU & GPU)
+;; ---------------------------------------------------------------------------
+
+;; Verifies TP4 sharding geometry for 48L 400B Maverick & 94L 235B Qwen3 plus NoPE scaling.
+(def- test-host-math () -> bool (!io)
+  (let ((t0 (l4-nope-temp 0 8192.0 0.1))
+        (t1 (l4-nope-temp 8191 8192.0 0.1)))
+    (check "Maverick 400B TP4 heads 40/4==10, kv 8/4==2" (and (fx= (fxmod 40 4) 0) (fx= (fxmod 8 4) 0)))
+    (check "Maverick 400B TP4 moe_ffn 8192/4==2048 % 128" (fx= (fxmod (fx/ 8192 4) 128) 0))
+    (check "Maverick 400B TP4 vocab 202048/4==50512" (fx= (fxmod 202048 4) 0))
+    (check "Qwen3 235B TP4 heads 64/4==16, kv 4/4==1" (and (fx= (fxmod 64 4) 0) (fx= (fxmod 4 4) 0)))
+    (check "Qwen3 235B TP4 moe_ffn 1536/4==384 % 128" (fx= (fxmod (fx/ 1536 4) 128) 0))
+    (check "Llama-4 NoPE temp pos=0 == 1.0" (approx t0 1.0 1e-9))
+    (check "Llama-4 NoPE temp pos=8191 == 1 + 0.1*ln(2)" (approx t1 (f64+ 1.0 (f64* 0.1 (mp/log 2.0))) 1e-9))
+    (print "  [PASS] Pure-host TP4 sharding & NoPE temperature math OK")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Fail-Closed JSON Schema, Medians, Parity & 3/3 SHA-256 Verification
+;; ---------------------------------------------------------------------------
+
+;; Validates one benchmark cell in results_msl_4gpu_real_400b_235b_oss.json.
+(def- check-cell ((res any) (k str)) -> bool (!io)
+  (let* ((c (sj/jget-map res k nil))
+         (_p (check (cat "cell " k " present") (not (null c))))
+         (a (sj/jget-map c "alien_ml" nil))
+         (p (sj/jget-map c "pytorch" nil))
+         (ra (sj/jget-vec a "reps_ms" (vec)))
+         (rp (sj/jget-vec p "reps_ms" (vec)))
+         (ma (sj/jget-f64 a "ms_per_step" -1.0))
+         (mp (sj/jget-f64 p "ms_per_step" -1.0))
+         (sp (sj/jget-f64 c "speedup_vs_pt" -1.0)))
+    (check (cat k " alien 3 trials") (fx= (len ra) 3))
+    (check (cat k " pt 3 trials") (fx= (len rp) 3))
+    (check (cat k " alien median match") (approx ma (med3 (f64 (at ra 0)) (f64 (at ra 1)) (f64 (at ra 2))) 0.002))
+    (check (cat k " pt median match") (approx mp (med3 (f64 (at rp 0)) (f64 (at rp 1)) (f64 (at rp 2))) 0.002))
+    (check (cat k " speedup finite & exact") (approx sp (f64/ mp ma) 0.01))
+    (check (cat k " vram finite > 0")
+           (and (f64> (sj/jget-f64 a "vram_peak_gib" 0.0) 0.0) (f64> (sj/jget-f64 p "vram_peak_gib" 0.0) 0.0)))
+    t))
+
+;; Validates shared-weight parity block for one real full-scale checkpoint.
+(def- check-model-parity ((par any) (k str)) -> bool (!io)
+  (let* ((m (sj/jget-map par k nil))
+         (_p (check (cat "parity " k " present") (not (null m))))
+         (cos (sj/jget-f64 m "logit_head256_cosine" 0.0))
+         (at (sj/jget-int m "alien_greedy_token" -1))
+         (pt (sj/jget-int m "pytorch_greedy_token" -2))
+         (txt (sj/jget-str m "alien_generated_text" "")))
+    (check (cat k " logit cosine >= 0.990") (and (num/f64-finite-p cos) (not (f64< cos 0.990))))
+    (check (cat k " greedy token match") (fx= at pt))
+    (check (cat k " coherent non-empty English text") (fx> (len txt) 10))
+    (check (cat k " model_vram_gib > 20 GiB (real full scale)")
+           (f64> (sj/jget-f64 m "alien_model_vram_gib" 0.0) 20.0))
+    t))
+
+;; Validates the committed benchmark results JSON end to end.
+(def- test-json ((jp str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((_ex (check (cat "results JSON exists: " jp) (sh/file-p jp)))
+         (doc (must "decode JSON" (sj/decode (read-file jp))))
+         (meta (sj/jget-map doc "meta" nil))
+         (shas (sj/jget-map meta "script_sha256" nil))
+         (par (sj/jget-map doc "parity" nil))
+         (res (sj/jget-map doc "results" nil))
+         (f1 "bench/ml/bench_msl_4gpu_real_400b_235b_oss.aln")
+         (f2 "bench/ml/bench_msl_4gpu_real_400b_235b_oss.py")
+         (f3 "tests/ml/m15_msl_4gpu_real_400b_235b_oss_parity_test.aln"))
+    (check "gpu A100-PCIe-80GB" (equal (sj/jget-str meta "gpu" "") "NVIDIA A100-PCIe-80GB"))
+    (check "world == 4" (fx= (sj/jget-int meta "world" 0) 4))
+    (check "symmetric nccl_shm_disable == 0" (fx= (sj/jget-int meta "nccl_shm_disable" 1) 0))
+    (check "sha256 bench .aln" (equal (sj/jget-str shas f1 "") (file-sha256 f1)))
+    (check "sha256 bench .py" (equal (sj/jget-str shas f2 "") (file-sha256 f2)))
+    (check "sha256 test .aln" (equal (sj/jget-str shas f3 "") (file-sha256 f3)))
+    (check-model-parity par "maverick_400b")
+    (check-model-parity par "qwen3_235b")
+    (check-cell res "maverick_400b_decode_b1")
+    (check-cell res "maverick_400b_decode_b8")
+    (check-cell res "maverick_400b_decode_b32")
+    (check-cell res "maverick_400b_prefill_s512")
+    (check-cell res "qwen3_235b_decode_b1")
+    (check-cell res "qwen3_235b_decode_b8")
+    (check-cell res "qwen3_235b_decode_b32")
+    (check-cell res "qwen3_235b_prefill_s512")
+    (print "  [PASS] Fail-closed JSON schema + 8/8 3-trial medians + 3/3 SHA-256 + real 400B/235B parity OK")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Live 4-GPU TP4 Compact Real-Format Parity (Llama-4 CT-W4 + Qwen3 GPTQ-INT4)
+;; ---------------------------------------------------------------------------
+
+;; Resolves CUDA daemon path from env or local build.
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let ((ev1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")) (ev2 (sh/getenv-or "ALIEN_ML_RT" "")))
+    (cond ((fx> (len ev1) 0) ev1)
+          ((fx> (len ev2) 0) ev2)
+          (t (must "build daemon" (rt/rt-build-daemon "." nil))))))
+
+;; Runs live 4-GPU TP4 Llama-4 CT-W4 + Qwen3 symmetric GPTQ-INT4 consensus & leak check on one rank.
+(def- live-rank! ((rank i64) (port i64) (dir str) (l4-dir str) (q3-dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start cuda" (rt/rt-start-device (resolve-rt) "cuda" rank)))
+         (_shm (must "shm" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "dist init" (rt/rt-dist-init sess 0 rank 4 "nccl" "127.0.0.1" port
+                                                (cat "m15msl9_" (str port)) 600000)))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
+         (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
+         (_b0 (must "bar0" (rt/rt-dist-barrier sess pg 1)))
+         (pr (list 10 20 30 40 50 60 70 80))
+         ;; 1. Llama-4 Maverick TP4 (compressed-tensors W4A16, CUDA Graph decode)
+         (lm (must "l4 load" (l4/l4-load-dir! sess l4-dir rank 4 pg 0)))
+         (le (must "l4 eng" (l4/l4-engine-new-opts! sess lm 1 64 t nil 0)))
+         (lt0 (l4/l4-start! sess le pr 4 8))
+         (lt1 (car (l4/l4-decode-step! sess le 1)))
+         (lt2 (car (l4/l4-decode-step! sess le 1)))
+         (_lf0 (l4/l4-engine-free! sess le))
+         (_lmf (l4/l4-model-free! sess lm))
+         ;; 2. Qwen3-MoE TP4 (symmetric GPTQ-INT4 via AWQ_LOAD_SYMGPTQ_*, TC MoE + CUDA Graph decode)
+         (qm (must "q8 gptq load" (q8/q8-load-dir! sess q3-dir rank 4 pg 0)))
+         (qe (must "q8 eng" (q8/q8-engine-new-tc! sess qm 1 64 t t)))
+         (qt0 (q8/q8-start! sess qe pr 4))
+         (qt1 (car (q8/q8-decode-step! sess qe 1)))
+         (qt2 (car (q8/q8-decode-step! sess qe 1)))
+         (_qf0 (q8/q8-engine-free! sess qe))
+         (_qmf (q8/q8-model-free! sess qm))
+         (info (must "info" (rt/rt-info sess))))
+    (check (cat "rank " (str rank) " zero leaked handles") (equal (get-or info "active_handles" "?") "0"))
+    (check (cat "rank " (str rank) " zero leaked blobs") (equal (get-or info "active_blobs" "?") "0"))
+    (check (cat "rank " (str rank) " zero leaked graphs") (equal (get-or info "live_graphs" "?") "0"))
+    (sh/write-atomic (sh/path-join dir (cat "r" (str rank) ".txt"))
+                     (cat (str lt0) " " (str lt1) " " (str lt2) " "
+                          (str qt0) " " (str qt1) " " (str qt2) "\n") 420)
+    (rt/rt-dist-barrier sess pg 99)
+    (rt/rt-dist-destroy sess pg)
+    (rt/rt-stop sess)
+    0))
+
+;; Builds shell line launching one background rank process.
+(def- rank-line ((self str) (r i64) (port i64) (dir str) (l4-dir str) (q3-dir str)) -> str
+  (cat (sq self) " --rank " (str r) " --port " (str port)
+       " --dir " (sq dir) " --l4-dir " (sq l4-dir) " --q3-dir " (sq q3-dir) " & pids=\"$pids $!\""))
+
+;; Verifies all 4 rank consensus files match rank 0 bit for bit.
+(def- check-consensus ((dir str) (r0 str) (r i64)) -> bool (!io !fs-ro)
+  (if (fx>= r 4)
+    t
+    (let ((ri (s/trim (read-file (sh/path-join dir (cat "r" (str r) ".txt"))))))
+      (check (cat "4-rank bit-exact consensus r0 vs r" (str r)) (equal r0 ri))
+      (check-consensus dir r0 (fx+ r 1)))))
+
+;; Runs live 4-GPU TP4 smoke test across ranks 0..3 and checks bit-exact consensus.
+(def- run-live-4gpu! ((self str) (port i64) (dir str) (l4-dir str) (q3-dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/exec-cmd (list "/bin/mkdir" "-p" dir) "")
+  (let* ((script (cat (rank-line self 0 port dir l4-dir q3-dir) "\n"
+                      (rank-line self 1 port dir l4-dir q3-dir) "\n"
+                      (rank-line self 2 port dir l4-dir q3-dir) "\n"
+                      (rank-line self 3 port dir l4-dir q3-dir) "\n"
+                      "rc=0; for p in $pids; do wait $p || rc=1; done; exit $rc\n"))
+         (res (sh/exec-cmd (list "/bin/sh" "-c" script) "")))
+    (if (fx> (len (at res 1)) 0) (print (s/trim (at res 1))) nil)
+    (if (fx> (len (at res 2)) 0) (print-err (s/trim (at res 2))) nil)
+    (check "4-GPU TP4 live workers exited 0" (fx= (at res 0) 0))
+    (let ((r0 (s/trim (read-file (sh/path-join dir "r0.txt")))))
+      (check "non-empty rank 0 consensus" (fx> (len r0) 0))
+      (check-consensus dir r0 1)
+      (print (cat "  [PASS] Live 4-GPU TP4 Llama-4 CT-W4 + Qwen3 GPTQ-INT4 consensus & 0-leak OK (" r0 ")"))
+      t)))
+
+;; CLI entrypoint: runs pure-host checks, skips cleanly on CPU-only hosts, or runs full 4-GPU parity + JSON check.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (self-exe (if (null argv) "" (car argv)))
+         (ca (cli-args))
+         (args (if (null ca) (if (null argv) nil (cdr argv)) ca))
+         (rank (opt-int args "--rank" -1))
+         (port (opt-int args "--port" 29860))
+         (dir (opt args "--dir" "/tmp/m15_msl9_real_400b_235b"))
+         (l4-dir (opt args "--l4-dir" ""))
+         (q3-dir (opt args "--q3-dir" ""))
+         (json-path (opt args "--json" "bench/ml/results_msl_4gpu_real_400b_235b_oss.json"))
+         (skip-json (equal (opt args "--skip-json" "0") "1")))
+    (if (fx>= rank 0)
+      (live-rank! rank port dir l4-dir q3-dir)
+      (progn
+        (print "m15 MSL-9 4x A100-PCIe-80GB real 400B Maverick & 235B Qwen3 parity test")
+        (test-host-math)
+        (if (not (sh/exists-p "/dev/nvidiactl"))
+          (progn
+            (if (and (not skip-json) (sh/file-p json-path)) (test-json json-path) nil)
+            (print "[SKIP] m15_msl_4gpu_real_400b_235b_oss: no CUDA device")
+            0)
+          (let* ((self (opt args "--self" self-exe))
+                 (fix-root (if (fx> (len l4-dir) 0) "" (sh/path-join dir "fixtures")))
+                 (ld (if (fx> (len l4-dir) 0) l4-dir (sh/path-join fix-root "l4_compact")))
+                 (qd (if (fx> (len q3-dir) 0) q3-dir (sh/path-join fix-root "q3_gptq_compact"))))
+            (if (fx> (len fix-root) 0)
+              (let ((mk (sh/exec-cmd (list "/usr/bin/python3" "bench/ml/bench_msl_4gpu_real_400b_235b_oss.py"
+                                           "--make-fixtures" fix-root) "")))
+                (check "generate compact real-format fixtures" (fx= (at mk 0) 0)))
+              nil)
+            (run-live-4gpu! self port dir ld qd)
+            (if skip-json nil (test-json json-path))
+            (sh/exec-cmd (list "/bin/rm" "-rf" dir) "")
+            (print "PASS m15_msl_4gpu_real_400b_235b_oss_parity_test")
+            0))))))

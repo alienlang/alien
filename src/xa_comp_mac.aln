@@ -553,7 +553,9 @@
     ((equal name "append-file") (list 2 "rt_b_append_file" "rt_clo_append_file"))
     ((equal name "assoc") (list 2 "rt_b_assoc" "rt_clo_assoc"))
     ((equal name "apply") (list -1 "rt_b_apply" "rt_clo_apply"))
-    (t nil)))
+    ((equal name "adler32-update") (list 4 "rt_b_adler32_update" "rt_clo_adler32_update"))
+    ((equal name "adler32-combine") (list 3 "rt_b_adler32_combine" "rt_clo_adler32_combine"))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`b*`): byte/bytes primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 (def xa-builtin-info-b (name)
@@ -623,7 +625,9 @@
     ((equal name "cli-args") (list 0 "rt_b_cli_args" "rt_clo_cli_args"))
     ((equal name "crc32c-u8-vec") (list 4 "rt_b_crc32c_u8_vec" "rt_clo_crc32c_u8_vec"))
     ((equal name "crc32c-str") (list 4 "rt_b_crc32c_str" "rt_clo_crc32c_str"))
-    (t nil)))
+    ((equal name "crc32-ieee-u8-vec") (list 4 "rt_b_crc32_ieee_u8_vec" "rt_clo_crc32_ieee_u8_vec"))
+    ((equal name "crc32-ieee-str") (list 4 "rt_b_crc32_ieee_str" "rt_clo_crc32_ieee_str"))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`e*`): equality, element access, and error mapped to runtime labels.
 (def xa-builtin-info-e (name)
@@ -995,7 +999,7 @@
         (cond
           ((equal name "self") (list 0 "rt_b_self" "rt_clo_self"))
           ((equal name "send") (list 2 "rt_b_send" "rt_clo_send"))
-          (t nil)))
+          (t (xa-word-builtin-info name))))
       (else nil))))
 
 ;; Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
@@ -1090,6 +1094,14 @@
     ((equal name "u8-vec-copy-str") (list 3 "rt_b_u8_vec_copy_str" "rt_clo_u8_vec_copy_str"))
     ((equal name "u8-vec-copy-str-2d") (list 5 "rt_b_u8_vec_copy_str_2d" "rt_clo_u8_vec_copy_str_2d"))
     ((equal name "u8-vec-blit-2d") (list 8 "rt_b_u8_vec_blit_2d" "rt_clo_u8_vec_blit_2d"))
+    ((equal name "u8-vec-u16-at") (list 2 "rt_b_u8_vec_u16_at" "rt_clo_u8_vec_u16_at"))
+    ((equal name "u8-vec-u32-at") (list 2 "rt_b_u8_vec_u32_at" "rt_clo_u8_vec_u32_at"))
+    ((equal name "u8-vec-u56-at") (list 2 "rt_b_u8_vec_u56_at" "rt_clo_u8_vec_u56_at"))
+    ((equal name "u8-vec-set-u16") (list 3 "rt_b_u8_vec_set_u16" "rt_clo_u8_vec_set_u16"))
+    ((equal name "u8-vec-set-u32") (list 3 "rt_b_u8_vec_set_u32" "rt_clo_u8_vec_set_u32"))
+    ((equal name "u8-vec-set-u56") (list 3 "rt_b_u8_vec_set_u56" "rt_clo_u8_vec_set_u56"))
+    ((equal name "u8-vec-copy") (list 5 "rt_b_u8_vec_copy" "rt_clo_u8_vec_copy"))
+    ((equal name "u8-vec-fill") (list 4 "rt_b_u8_vec_fill" "rt_clo_u8_vec_fill"))
     ((equal name "u8-vec-find")
      (list 3 "rt_b_u8_vec_find" "rt_clo_u8_vec_find"))
     ((equal name "u8-vec-sum") (list 1 "rt_b_u8_vec_sum" "rt_clo_u8_vec_sum"))
@@ -2455,10 +2467,10 @@
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "bytes-crc32c" "u8-vec-find" "ffi-write-bytes"
-                   "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
+                   "adler32-combine" "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
                    "sys-fd-read-ptr" "sys-fd-read-exact-ptr" "sys-fd-write-ptr"
                    "ffi-memcpy" "ffi-memset" "ffi-write-f64-vec" "ffi-write-i64-vec") 1 0))
-    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes" "crc32c-u8-vec" "crc32c-str" "ffi-write-leb128" "ffi-write-zigzag" "ffi-write-i64-dec") 1 0))
+    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes" "crc32c-u8-vec" "crc32c-str" "crc32-ieee-u8-vec" "crc32-ieee-str" "adler32-update" "ffi-write-leb128" "ffi-write-zigzag" "ffi-write-i64-dec") 1 0))
     ((and (equal argc 5) (xa-str-in hname "ffi-copy-at" "ffi-parse-i64-to" "ffi-parse-f64-to" "ffi-read-leb128-to" "ffi-read-zigzag-to" "ffi-read-zigzag-array" "ffi-write-zigzag-from" "ffi-write-zigzag-array")) 1)
     ((and (equal argc 6) (equal hname "ffi-scan-copy-json-str")) 1)
     (t 0)))
@@ -2548,8 +2560,9 @@
                "i32-vec")
               ((or (and (equal argc 1) (equal hname "u8-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "u8-vec-make" "ffi-read-bytes" "sys-fd-read-bytes"))
-                   (and (equal argc 3) (xa-str-in hname "u8-vec-set" "fd-mmap-read-u8"))
-                   (and (equal argc 5) (xa-str-in hname "i32-vec-mask-range" "u8-vec-copy-str-2d"))
+                   (and (equal argc 3) (xa-str-in hname "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56" "fd-mmap-read-u8"))
+                   (and (equal argc 4) (equal hname "u8-vec-fill"))
+                   (and (equal argc 5) (xa-str-in hname "i32-vec-mask-range" "u8-vec-copy-str-2d" "u8-vec-copy"))
                    (and (equal argc 8) (equal hname "u8-vec-blit-2d"))
                    (and (equal argc 6) (equal hname "f64-vec-mask-filter")))
                "u8-vec")

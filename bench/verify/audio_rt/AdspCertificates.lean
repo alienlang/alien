@@ -3300,18 +3300,20 @@ namespace AdspCertificates
 /-- Layout soundness certificate for kernel adsp_w1_biquad8: power-of-two base alignments cover every region,
 and all slab and constant regions are aligned, positive-sized, in bounds, and pairwise disjoint. -/
 theorem adsp_w1_biquad8_layout_ok :
-    384 ≤ 5632 ∧ 5632 ≤ 67108864 ∧ 128 ≤ 128 ∧ 128 ≤ 4096 ∧ 128 = 2 ^ 7 ∧ 5632 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧ 16 ≤ 4096 ∧ 16 = 2 ^ 4 ∧
-    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 384 ≤ 384 ∧ 384 + 160 ≤ 5632 ∧ 384 % 16 = 0 ∧
-    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 544 ≤ 544 ∧ 544 + 160 ≤ 5632 ∧ 544 % 16 = 0 ∧
-    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 704 ≤ 704 ∧ 704 + 160 ≤ 5632 ∧ 704 % 16 = 0 ∧
-    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 864 ≤ 864 ∧ 864 + 160 ≤ 5632 ∧ 864 % 16 = 0 ∧
-    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1024 ≤ 1024 ∧ 1024 + 128 ≤ 5632 ∧ 1024 % 16 = 0 ∧
-    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1152 ≤ 1152 ∧ 1152 + 1024 ≤ 5632 ∧ 1152 % 16 = 0 ∧
-    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 2176 ≤ 2176 ∧ 2176 + 1024 ≤ 5632 ∧ 2176 % 16 = 0 ∧
-    0 < 1536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3200 ≤ 3200 ∧ 3200 + 1536 ≤ 5632 ∧ 3200 % 16 = 0 ∧
-    0 < 768 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 4736 ≤ 4736 ∧ 4736 + 768 ≤ 5632 ∧ 4736 % 16 = 0 ∧
-    0 < 40 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5504 ≤ 5504 ∧ 5504 + 40 ≤ 5632 ∧ 5504 % 16 = 0 ∧
-    0 < 20 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5544 ≤ 5552 ∧ 5552 + 20 ≤ 5632 ∧ 5552 % 16 = 0 := by
+    384 ≤ 6272 ∧ 6272 ≤ 67108864 ∧ 128 ≤ 128 ∧ 128 ≤ 4096 ∧ 128 = 2 ^ 7 ∧ 6272 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧ 16 ≤ 4096 ∧ 16 = 2 ^ 4 ∧
+    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 384 ≤ 384 ∧ 384 + 160 ≤ 6272 ∧ 384 % 16 = 0 ∧
+    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 544 ≤ 544 ∧ 544 + 160 ≤ 6272 ∧ 544 % 16 = 0 ∧
+    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 704 ≤ 704 ∧ 704 + 160 ≤ 6272 ∧ 704 % 16 = 0 ∧
+    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 864 ≤ 864 ∧ 864 + 160 ≤ 6272 ∧ 864 % 16 = 0 ∧
+    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1024 ≤ 1024 ∧ 1024 + 128 ≤ 6272 ∧ 1024 % 16 = 0 ∧
+    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1152 ≤ 1152 ∧ 1152 + 128 ≤ 6272 ∧ 1152 % 16 = 0 ∧
+    0 < 512 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1280 ≤ 1280 ∧ 1280 + 512 ≤ 6272 ∧ 1280 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1792 ≤ 1792 ∧ 1792 + 1024 ≤ 6272 ∧ 1792 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 2816 ≤ 2816 ∧ 2816 + 1024 ≤ 6272 ∧ 2816 % 16 = 0 ∧
+    0 < 1536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3840 ≤ 3840 ∧ 3840 + 1536 ≤ 6272 ∧ 3840 % 16 = 0 ∧
+    0 < 768 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5376 ≤ 5376 ∧ 5376 + 768 ≤ 6272 ∧ 5376 % 16 = 0 ∧
+    0 < 40 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 6144 ≤ 6144 ∧ 6144 + 40 ≤ 6272 ∧ 6144 % 16 = 0 ∧
+    0 < 20 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 6184 ≤ 6192 ∧ 6192 + 20 ≤ 6272 ∧ 6192 % 16 = 0 := by
   omega
 
 /-- IR-level memory-access bounds certificate for kernel adsp_w1_biquad8: for every admitted loop
@@ -3467,7 +3469,7 @@ def adsp_w1_biquad8_step_0_prog : Prog :=
 /-- IR-level work-bound certificate for kernel adsp_w1_biquad8: evaluates staticBound directly on each
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_biquad8_work_bound (frames : Nat) (hf : frames ≤ 128) :
-    frames * (24 + staticBound adsp_w1_biquad8_step_0_prog) + 32 * (16 + 1) + 16 * 368 + 144 ≤ 131072 := by
+    frames * (670 + staticBound adsp_w1_biquad8_step_0_prog) + 40 * (16 + 1 + ((frames + 63) / 64 + 1)) + 16 * 1008 + 124336 ≤ 393216 := by
   have hs0 : staticBound adsp_w1_biquad8_step_0_prog = 614 := rfl
   rw [hs0]
   omega
@@ -3666,6 +3668,734 @@ theorem adsp_w1_delay_work_bound (frames : Nat) (hf : frames ≤ 128) :
 
 end AdspCertificates
 
+namespace AdspCertificates
+
+/-- Layout soundness certificate for kernel adsp_w3_synth64: power-of-two base alignments cover every region,
+and all slab and constant regions are aligned, positive-sized, in bounds, and pairwise disjoint. -/
+theorem adsp_w3_synth64_layout_ok :
+    384 ≤ 5632 ∧ 5632 ≤ 67108864 ∧ 128 ≤ 128 ∧ 128 ≤ 4096 ∧ 128 = 2 ^ 7 ∧ 5632 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧ 16 ≤ 4096 ∧ 16 = 2 ^ 4 ∧
+    0 < 536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 384 ≤ 384 ∧ 384 + 536 ≤ 5632 ∧ 384 % 16 = 0 ∧
+    0 < 1280 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 920 ≤ 928 ∧ 928 + 1280 ≤ 5632 ∧ 928 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 2208 ≤ 2208 ∧ 2208 + 1024 ≤ 5632 ∧ 2208 % 16 = 0 ∧
+    0 < 1536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3232 ≤ 3232 ∧ 3232 + 1536 ≤ 5632 ∧ 3232 % 16 = 0 ∧
+    0 < 768 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 4768 ≤ 4768 ∧ 4768 + 768 ≤ 5632 ∧ 4768 % 16 = 0 ∧
+    0 < 40 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5536 ≤ 5536 ∧ 5536 + 40 ≤ 5632 ∧ 5536 % 16 = 0 ∧
+    0 < 4 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5576 ≤ 5584 ∧ 5584 + 4 ≤ 5632 ∧ 5584 % 16 = 0 := by
+  omega
+
+/-- IR-level memory-access bounds certificate for kernel adsp_w3_synth64: for every admitted loop
+environment, every IR index expression satisfies AllInRange and wrapping 32-bit wordEval
+stays within its region count and below 2^27 bytes. -/
+theorem adsp_w3_synth64_access_in_bounds :
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 128) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 128)).toInt ∧ (wordEval env (IExpr.const 128)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 128)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 128) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 128)).toInt ∧ (wordEval env (IExpr.const 128)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 128)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 128) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 128)).toInt ∧ (wordEval env (IExpr.const 128)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 128)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 129) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 129)).toInt ∧ (wordEval env (IExpr.const 129)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 129)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 129) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 129)).toInt ∧ (wordEval env (IExpr.const 129)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 129)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 129) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 129)).toInt ∧ (wordEval env (IExpr.const 129)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 129)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 130) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 130)).toInt ∧ (wordEval env (IExpr.const 130)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 130)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 130) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 130)).toInt ∧ (wordEval env (IExpr.const 130)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 130)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 130) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 130)).toInt ∧ (wordEval env (IExpr.const 130)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 130)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 131) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 131)).toInt ∧ (wordEval env (IExpr.const 131)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 131)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 131) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 131)).toInt ∧ (wordEval env (IExpr.const 131)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 131)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 131) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 131)).toInt ∧ (wordEval env (IExpr.const 131)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 131)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 132) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 132)).toInt ∧ (wordEval env (IExpr.const 132)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 132)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 132) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 132)).toInt ∧ (wordEval env (IExpr.const 132)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 132)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 132) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 132)).toInt ∧ (wordEval env (IExpr.const 132)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 132)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 133) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 133)).toInt ∧ (wordEval env (IExpr.const 133)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 133)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 133) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 133)).toInt ∧ (wordEval env (IExpr.const 133)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 133)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 133) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 133)).toInt ∧ (wordEval env (IExpr.const 133)).toInt + 1 ≤ 134 ∧ ((wordEval env (IExpr.const 133)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.mulc 4 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.mulc 4 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.mulc 4 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt + 4 ≤ 134 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt + 4 ≤ 134 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt + 4 ≤ 134 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4 ≤ 134 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4 ≤ 134 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4 ≤ 134 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 134) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.mulc 4 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 16 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt + 4 ≤ 320 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 320) := by
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 128) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 128) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 128) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 128) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 128) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 128) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 129) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 129) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 129) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 129) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 129) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 129) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 130) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 130) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 130) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 130) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 130) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 130) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 131) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 131) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 131) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 131) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 131) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 131) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 132) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 132) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 132) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 132) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 132) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 132) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 133) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 133) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 133) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 133) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 133) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 133) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 4 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 4 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 4 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 4 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 4 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 4 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 4 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 4 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 64)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 128)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 192)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  intro env h
+  have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+  have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 256)) hall
+  refine ⟨hall, ?_⟩
+  rw [hw]; dsimp [exactEval]; omega
+
+def adsp_w3_synth64_step_0_prog : Prog :=
+  (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))))) (Prog.chain (Prog.counted 16 (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim Prog.prim))) (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))) Prog.prim)) Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))) Prog.prim)) Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))) Prog.prim)) Prog.prim)) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim)) Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim Prog.prim))) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))) Prog.prim)) Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim))) Prog.prim)) Prog.prim)) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim Prog.prim))))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))))))))))) Prog.prim))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim Prog.prim))))))))))) Prog.prim))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))))))))))))))))))))))))))))))))))) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim Prog.prim))))))))))))
+
+/-- IR-level work-bound certificate for kernel adsp_w3_synth64: evaluates staticBound directly on each
+step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
+theorem adsp_w3_synth64_work_bound (frames : Nat) (hf : frames ≤ 128) :
+    frames * (20 + staticBound adsp_w3_synth64_step_0_prog) + 32 * (16 + 1) + 16 * 80 + 136 ≤ 524288 := by
+  have hs0 : staticBound adsp_w3_synth64_step_0_prog = 3644 := rfl
+  rw [hs0]
+  omega
+
+end AdspCertificates
+
+namespace AdspCertificates
+
+/-- Layout soundness certificate for kernel adsp_w6_comp_lim: power-of-two base alignments cover every region,
+and all slab and constant regions are aligned, positive-sized, in bounds, and pairwise disjoint. -/
+theorem adsp_w6_comp_lim_layout_ok :
+    384 ≤ 5504 ∧ 5504 ≤ 67108864 ∧ 128 ≤ 128 ∧ 128 ≤ 4096 ∧ 128 = 2 ^ 7 ∧ 5504 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧ 16 ≤ 4096 ∧ 16 = 2 ^ 4 ∧
+    0 < 28 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 384 ≤ 384 ∧ 384 + 28 ≤ 5504 ∧ 384 % 16 = 0 ∧
+    0 < 8 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 412 ≤ 416 ∧ 416 + 8 ≤ 5504 ∧ 416 % 16 = 0 ∧
+    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 424 ≤ 432 ∧ 432 + 128 ≤ 5504 ∧ 432 % 16 = 0 ∧
+    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 560 ≤ 560 ∧ 560 + 128 ≤ 5504 ∧ 560 % 16 = 0 ∧
+    0 < 8 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 688 ≤ 688 ∧ 688 + 8 ≤ 5504 ∧ 688 % 16 = 0 ∧
+    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 696 ≤ 704 ∧ 704 + 128 ≤ 5504 ∧ 704 % 16 = 0 ∧
+    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 832 ≤ 832 ∧ 832 + 128 ≤ 5504 ∧ 832 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 960 ≤ 960 ∧ 960 + 1024 ≤ 5504 ∧ 960 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1984 ≤ 1984 ∧ 1984 + 1024 ≤ 5504 ∧ 1984 % 16 = 0 ∧
+    0 < 1536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3008 ≤ 3008 ∧ 3008 + 1536 ≤ 5504 ∧ 3008 % 16 = 0 ∧
+    0 < 768 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 4544 ≤ 4544 ∧ 4544 + 768 ≤ 5504 ∧ 4544 % 16 = 0 ∧
+    0 < 40 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5312 ≤ 5312 ∧ 5312 + 40 ≤ 5504 ∧ 5312 % 16 = 0 ∧
+    0 < 20 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5352 ≤ 5360 ∧ 5360 + 20 ≤ 5504 ∧ 5360 % 16 = 0 := by
+  omega
+
+/-- IR-level memory-access bounds certificate for kernel adsp_w6_comp_lim: for every admitted loop
+environment, every IR index expression satisfies AllInRange and wrapping 32-bit wordEval
+stays within its region count and below 2^27 bytes. -/
+theorem adsp_w6_comp_lim_access_in_bounds :
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 2) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 2)).toInt ∧ (wordEval env (IExpr.const 2)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 2)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 2) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 2)).toInt ∧ (wordEval env (IExpr.const 2)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 2)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 2) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 2)).toInt ∧ (wordEval env (IExpr.const 2)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 2)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 3) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 3)).toInt ∧ (wordEval env (IExpr.const 3)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 3)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 3) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 3)).toInt ∧ (wordEval env (IExpr.const 3)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 3)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 3) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 3)).toInt ∧ (wordEval env (IExpr.const 3)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 3)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 4) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 4)).toInt ∧ (wordEval env (IExpr.const 4)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 4)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 4) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 4)).toInt ∧ (wordEval env (IExpr.const 4)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 4)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 4) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 4)).toInt ∧ (wordEval env (IExpr.const 4)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 4)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.mask 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 5) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 5)).toInt ∧ (wordEval env (IExpr.const 5)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 5)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 5) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 5)).toInt ∧ (wordEval env (IExpr.const 5)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 5)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 5) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 5)).toInt ∧ (wordEval env (IExpr.const 5)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 5)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 6) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 6)).toInt ∧ (wordEval env (IExpr.const 6)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 6)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 6) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 6)).toInt ∧ (wordEval env (IExpr.const 6)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 6)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 6) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 6)).toInt ∧ (wordEval env (IExpr.const 6)).toInt + 1 ≤ 7 ∧ ((wordEval env (IExpr.const 6)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 7) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) := by
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 5 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 5 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 5 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 5 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 2) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 2) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 2) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 2) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 2) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 2) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 3) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 3) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 3) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 3) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 3) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 3) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 4) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 4) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 4) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 4) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 4) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 4) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 5 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 5 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 5 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 5 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 5) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 5) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 5) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 5) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 5) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 5) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 6) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 6) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 6) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 6) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 6) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 6) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  intro env
+  have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+  have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+  refine ⟨hall, ?_⟩
+  rw [hw]; dsimp [exactEval]; omega
+
+def adsp_w6_comp_lim_step_0_prog : Prog :=
+  (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))))))))))))))))))))))))))))))))))))))))))))))))))
+
+def adsp_w6_comp_lim_step_1_prog : Prog :=
+  (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))))))))))))))))))))))
+
+/-- IR-level work-bound certificate for kernel adsp_w6_comp_lim: evaluates staticBound directly on each
+step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
+theorem adsp_w6_comp_lim_work_bound (frames : Nat) (hf : frames ≤ 128) :
+    frames * (32 + staticBound adsp_w6_comp_lim_step_0_prog + staticBound adsp_w6_comp_lim_step_1_prog) + 32 * (16 + 1) + 16 * 80 + 144 ≤ 131072 := by
+  have hs0 : staticBound adsp_w6_comp_lim_step_0_prog = 156 := rfl
+  have hs1 : staticBound adsp_w6_comp_lim_step_1_prog = 79 := rfl
+  rw [hs0, hs1]
+  omega
+
+end AdspCertificates
+
 -- Axiom audit: one report for every theorem above.
 #print axioms AdspCertificates.bmod_of_inR
 #print axioms AdspCertificates.toInt_ofInt_of_inR
@@ -3812,3 +4542,9 @@ end AdspCertificates
 #print axioms AdspCertificates.adsp_w1_delay_layout_ok
 #print axioms AdspCertificates.adsp_w1_delay_access_in_bounds
 #print axioms AdspCertificates.adsp_w1_delay_work_bound
+#print axioms AdspCertificates.adsp_w3_synth64_layout_ok
+#print axioms AdspCertificates.adsp_w3_synth64_access_in_bounds
+#print axioms AdspCertificates.adsp_w3_synth64_work_bound
+#print axioms AdspCertificates.adsp_w6_comp_lim_layout_ok
+#print axioms AdspCertificates.adsp_w6_comp_lim_access_in_bounds
+#print axioms AdspCertificates.adsp_w6_comp_lim_work_bound

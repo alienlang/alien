@@ -770,7 +770,10 @@ function xaBeX64RtNogcP(rtName) {
       {
         return (
           al_equal(rtName, "rt_slice_chk") ||
-          (al_equal(rtName, "rt_str_range_eq") || al_equal(rtName, "rt_sha256_blocks_shani"))
+          (
+            al_equal(rtName, "rt_str_range_eq") ||
+            (al_equal(rtName, "rt_sha256_blocks_shani") || al_equal(rtName, "rt_sha1_blocks_shani"))
+          )
         );
       }
       case 118n:
@@ -1359,7 +1362,8 @@ function xaBeX64RtFixedArity2(rtName) {
       } else if ((al_equal(rtName, "rt_slice_chk") ||
         al_equal(rtName, "rt_str_range_to_str") ||
         al_equal(rtName, "rt_str_range_to_sym") ||
-        al_equal(rtName, "rt_sha256_blocks_shani"))) {
+        al_equal(rtName, "rt_sha256_blocks_shani") ||
+        al_equal(rtName, "rt_sha1_blocks_shani"))) {
         return 3n;
       } else if (al_equal(rtName, "rt_str_range_eq")) {
         return 4n;
