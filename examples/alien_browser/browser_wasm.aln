@@ -53,6 +53,7 @@
 (import browser.web_media :as wm)
 (import browser.web_v10 :as w10)
 (import browser.devtools :as dt)
+(import browser.storage_wal :as wal)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -180,7 +181,7 @@
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
                             (str (osb/browserosstate-next-nav-id bs1))
-                            ",\"lean4_theorems\":386,\"security_assertions\":605,\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"lean4_theorems\":408,\"security_assertions\":655,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
                             ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
@@ -688,12 +689,14 @@
 ;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)`, so each paint strip scans only on-screen boxes
 ;; (decoded images and controls are kept: the engine culls images itself).
 (def- visible-page ((pg we/WebPage) (s0 i64) (s1 i64)) -> we/WebPage
-  (let ((bs (we/webpage-boxes pg)))
-    (we/make-webpage-v9 (we/webpage-url pg) (we/webpage-title pg) (we/webpage-bg-rgba pg) (we/webpage-content-h pg)
-      (we/webpage-vw pg) (we/webpage-vh pg) (apply vec (reverse (vis-boxes bs 0 (len bs) s0 s1 nil)))
-      (we/webpage-scripts-ran pg) (we/webpage-scripts-skipped pg) (we/webpage-ignored-tags pg)
-      (we/webpage-console-logs pg) (we/webpage-js-state pg) (we/webpage-raw-html pg)
-      (we/webpage-imgs pg) (we/webpage-controls pg))))
+  (if (or (fx> (len (we/webpage-stickies pg)) 0) (fx> (len (we/webpage-fixeds pg)) 0))
+    pg
+    (let ((bs (we/webpage-boxes pg)))
+      (we/make-webpage-v9 (we/webpage-url pg) (we/webpage-title pg) (we/webpage-bg-rgba pg) (we/webpage-content-h pg)
+        (we/webpage-vw pg) (we/webpage-vh pg) (apply vec (reverse (vis-boxes bs 0 (len bs) s0 s1 nil)))
+        (we/webpage-scripts-ran pg) (we/webpage-scripts-skipped pg) (we/webpage-ignored-tags pg)
+        (we/webpage-console-logs pg) (we/webpage-js-state pg) (we/webpage-raw-html pg)
+        (we/webpage-imgs pg) (we/webpage-controls pg)))))
 
 ;; Effective font slot of a box (mirrors the page engine: bold and mono fall back to sans when not loaded).
 (def- eff-slot ((st BwState) (slot i64)) -> i64
@@ -778,7 +781,7 @@
            (nb (fx* (fx* pw h) 4))
            (wrote (with-arena
                     (let* (((b0 !u8-vec) (r/buf-make pw h))
-                           ((b1 !u8-vec) (we/web-paint-page! b0 pw h dq (fx+ sy (fx/ (fx* r 16) dq)) pg
+                           ((b1 !u8-vec) (we/web-paint-page! b0 pw h dq (fx+ sy (fx/ (fx* r 16) dq)) (we/web-page-with-strip-offset pg (fx/ (fx* r 16) dq))
                                            (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
                                            (bwstate-f2 st) (bwstate-a2 st))))
                       (if (fx= (u8-vec-len b1) nb) (ffi-write-bytes (ffi-ptr-add out (fx* (fx* r pw) 4)) nb b1) -1)))))
@@ -853,7 +856,8 @@
              (_ (if (and (not (eq fb fb0)) (fx> (bwframe-ptr fb0) 0) (not (fx= (bwframe-ptr fb) (bwframe-ptr fb0))))
                   (ffi-free-buf (bwframe-ptr fb0) (bwframe-cap fb0))
                   nil))
-             (plan (blit-plan fb (bwstate-gen st1) pw ph dq sy u))
+             (has-ov (or (fx> (len (we/webpage-stickies pg)) 0) (fx> (len (we/webpage-fixeds pg)) 0)))
+             (plan (if has-ov (vec 0 ph 0 0 0) (blit-plan fb (bwstate-gen st1) pw ph dq sy u)))
              (r0 (at plan 0))
              (r1 (at plan 1))
              (s0 (fx+ sy (fx/ (fx* r0 16) dq)))
@@ -1010,7 +1014,7 @@
                        ",\"title\":" (json/quote-str (we/webpage-title pg1))
                        ",\"content_h\":" (str (we/webpage-content-h pg1))
                        ",\"kind\":" (json/quote-str (click-kind pg x (fx+ y sy) (at r 1) changed))
-                       ",\"info\":" (we/web-click-info-json pg x (fx+ y sy)) "}")))
+                       ",\"info\":" (we/web-click-info-json-vp pg x y sy) "}")))
          (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
            (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
            nil)
@@ -1555,3 +1559,111 @@
 
 (export-c "browser_web_select_text_json" browser-web-select-text-json
   ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; V11 exports (1-Click Reader Mode, Tab/Shift+Tab Focus Cycling, ADML v1 WAL Persistence)
+;; ---------------------------------------------------------------------------
+
+;; Extract distraction-free Reader Mode JSON from the active WebPage via `w10/web-reader-mode-json`.
+(def browser-web-reader-mode-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (let* ((st (bw-state))
+           (pg (cur-page st)))
+      (if (null pg)
+        (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap)
+        (with-arena
+          (write-out (w10/web-reader-mode-json pg (bwstate-dark st) (lim/browser-default-limits))
+                     out-buf out-cap))))))
+
+;; Cycle keyboard focus across form controls of the active WebPage (`dir < 0` for Shift+Tab, else Tab).
+(def browser-web-focus-next-json ((cur-idx i64) (dir i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (let ((pg (cur-page (bw-state))))
+      (if (null pg)
+        (write-out "{\"ok\":false,\"action\":\"none\",\"ctl\":\"\",\"kind\":\"\",\"count\":0}" out-buf out-cap)
+        (with-arena
+          (let* ((cs (we/webpage-controls pg))
+                 (n (len cs))
+                 (cur-ctl (if (and (fx>= cur-idx 0) (fx< cur-idx n)) (we/webcontrol-id (at cs cur-idx)) ""))
+                 (key (if (fx< dir 0) "Shift+Tab" "Tab")))
+            (write-out (we/web-focus-next-control-json pg cur-ctl key) out-buf out-cap)))))))
+
+;; Append JSON array of [url, title] pairs into BrowserWalState as bookmarks (is-bm=t) or history (is-bm=nil).
+(def- wal-add-pairs ((arr any) (i i64) (n i64) (is-bm bool) (st wal/BrowserWalState))
+    -> (res/Result wal/BrowserWalState str)
+  (if (fx>= i n)
+    (res/Ok st)
+    (let ((item (at arr i)))
+      (if (or (not (vecp item)) (not (fx= (len item) 2))
+              (not (stringp (at item 0))) (not (stringp (at item 1))))
+        (res/Err "ERR_WAL_JSON: expected [url, title] string pair")
+        (let ((r (if is-bm
+                   (wal/browser-wal-append-bookmark st (at item 0) (at item 1))
+                   (wal/browser-wal-append-history st (at item 0) (at item 1)))))
+          (match r
+            ((res/Err e) (res/Err e))
+            ((res/Ok st1) (wal-add-pairs arr (fx+ i 1) n is-bm st1))))))))
+
+;; Parse JSON `{bookmarks:[[u,t],...], history:[[u,t],...]}` and build a BrowserWalState.
+(def- wal-state-from-json ((raw str)) -> (res/Result wal/BrowserWalState str)
+  (let ((pr (json/parse raw)))
+    (if (or (not (car pr)) (not (mapp (cdr pr))))
+      (res/Err "ERR_WAL_JSON: expected JSON object")
+      (let* ((obj (cdr pr))
+             (bms (get-or obj "bookmarks" nil))
+             (hs (get-or obj "history" nil))
+             (st0 (wal/browser-wal-empty)))
+        (cond
+          ((and (not (null bms)) (not (vecp bms))) (res/Err "ERR_WAL_JSON: bookmarks must be array"))
+          ((and (not (null hs)) (not (vecp hs))) (res/Err "ERR_WAL_JSON: history must be array"))
+          (t
+           (let ((r1 (if (null bms) (res/Ok st0) (wal-add-pairs bms 0 (len bms) t st0))))
+             (match r1
+               ((res/Err e) (res/Err e))
+               ((res/Ok st1)
+                (if (null hs) (res/Ok st1) (wal-add-pairs hs 0 (len hs) nil st1)))))))))))
+
+;; Encode compact bookmarks+history JSON into CRC32C-checksummed, salt-bound ADML v1 WAL bytes.
+(def browser-storage-export-wal ((json-ptr any) (json-len i64) (salt-ptr any) (salt-len i64)
+                                 (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< json-len 2) (fx> json-len 2097152) (ffi-ptr-null? json-ptr)
+         (not (fx= salt-len 8)) (ffi-ptr-null? salt-ptr) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str json-ptr json-len))
+             (salt (ffi-read-str salt-ptr salt-len)))
+         (match (wal-state-from-json raw)
+           ((res/Err _) -1)
+           ((res/Ok st)
+            (match (wal/browser-wal-encode st salt)
+              ((res/Err _) -1)
+              ((res/Ok blob) (write-out blob out-buf out-cap))))))))))
+
+;; CRC32C and salt verify raw ADML v1 WAL bytes and serialize the recovered state to JSON (-1 on any tamper).
+(def browser-storage-import-wal ((wal-ptr any) (wal-len i64) (salt-ptr any) (salt-len i64)
+                                 (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< wal-len 1) (fx> wal-len 2097152) (ffi-ptr-null? wal-ptr)
+         (not (fx= salt-len 8)) (ffi-ptr-null? salt-ptr) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str wal-ptr wal-len))
+             (salt (ffi-read-str salt-ptr salt-len)))
+         (match (wal/browser-wal-decode raw salt)
+           ((res/Err _) -1)
+           ((res/Ok st) (write-out (wal/browser-wal-to-json st) out-buf out-cap))))))))
+
+(export-c "browser_web_reader_mode_json" browser-web-reader-mode-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_focus_next_json" browser-web-focus-next-json
+  ((cur-idx i64) (dir i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_storage_export_wal" browser-storage-export-wal
+  ((json-ptr c-ptr) (json-len i64) (salt-ptr c-ptr) (salt-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_storage_import_wal" browser-storage-import-wal
+  ((wal-ptr c-ptr) (wal-len i64) (salt-ptr c-ptr) (salt-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
