@@ -1186,7 +1186,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_secret_slot_aead_seal",
     "rt_b_secret_slot_aead_open",
     "rt_b_u8_vec_copy",
-    "rt_fbip_u8_vec_copy"
+    "rt_fbip_u8_vec_copy",
+    "rt_b_u8_vec_eq_range"
   );
 }
 
@@ -1273,7 +1274,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_copy", int64_t{5})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_copy", int64_t{5})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_fill", int64_t{4})) &&
-    al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_fill", int64_t{4}))) {
+    al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_fill", int64_t{4})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_eq_range", int64_t{5}))) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)"));

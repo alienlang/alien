@@ -3270,7 +3270,7 @@ func xaLeanPushMovimm(_ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
 func xaLeanInstChecks(_ ins: Any?, _ va: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     let op = ins.0
     switch op {
-    case 0, 21, 46, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105:
+    case 0, 21, 46, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 243, 244:
         return acc
     case 191:
         if (ins.1 == nil ||

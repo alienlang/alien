@@ -3069,6 +3069,8 @@ template <typename V = AlVal>
       case int64_t{233}:
       case int64_t{234}:
       case int64_t{237}:
+      case int64_t{243}:
+      case int64_t{244}:
       {
         if (alen == int64_t{1}) {
           return nullptr;

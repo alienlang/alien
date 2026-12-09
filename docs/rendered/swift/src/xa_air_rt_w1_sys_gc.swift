@@ -574,20 +574,55 @@ private func xaAirRtW1sGcArenaRoutinesPart01() -> Any? {
             [
                 "let",
                 [["depth", "i64", ["tc-load", "arena-depth"]]],
-                ["if", ["u>=", "depth", 64], ["progn", ["call-void", "rt_err_arena_depth"], ["ret"]]],
+                [
+                    "if",
+                    ["!=", "depth", 0],
+                    [
+                        "progn",
+                        ["if", ["u>=", "depth", 64], ["progn", ["call-void", "rt_err_arena_depth"], ["ret"]]],
+                        [
+                            "let*",
+                            [
+                                ["tc", "i64", ["tc-load", "base"]],
+                                ["ent", "ptr", ["i64->ptr", ["+", ["+", "tc", 63424], ["shl", "depth", 5]]]],
+                                ["cur_hp", "i64", ["hp-get"]],
+                                ["caller_fp", "i64", ["load", "i64", ["i64->ptr", ["fp-get"]], 0]]
+                            ],
+                            ["store", "i64", "ent", 0, "cur_hp"],
+                            [
+                                "store",
+                                "i64",
+                                "ent",
+                                8,
+                                [
+                                    "or",
+                                    ["and", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 4294967295],
+                                    ["shl", ["tc-load", "remset-count"], 32]
+                                ]
+                            ],
+                            ["store", "i64", "ent", 16, ["shl", ["tc-load", "catch-top"], 1]],
+                            ["store", "i64", "ent", 24, "caller_fp"],
+                            ["tc-store", "arena-base", "cur_hp"],
+                            ["tc-store", "arena-depth", ["+", "depth", 1]],
+                            ["storex", "i64", ["i64->ptr", ["+", "tc", 72192]], "depth", 8, 0, ["tc-load", "arena-epoch"]],
+                            ["tc-store", "arena-epoch", 0],
+                            ["ret"]
+                        ]
+                    ]
+                ],
                 [
                     "let*",
                     [
                         ["tc", "i64", ["tc-load", "base"]],
-                        ["ent", "i64", ["+", ["+", "tc", 63424], ["shl", "depth", 5]]],
+                        ["ent", "ptr", ["i64->ptr", ["+", "tc", 63424]]],
                         ["cur_hp", "i64", ["hp-get"]],
                         ["caller_fp", "i64", ["load", "i64", ["i64->ptr", ["fp-get"]], 0]]
                     ],
-                    ["store", "i64", ["i64->ptr", "ent"], 0, "cur_hp"],
+                    ["store", "i64", "ent", 0, "cur_hp"],
                     [
                         "store",
                         "i64",
-                        ["i64->ptr", "ent"],
+                        "ent",
                         8,
                         [
                             "or",
@@ -595,10 +630,11 @@ private func xaAirRtW1sGcArenaRoutinesPart01() -> Any? {
                             ["shl", ["tc-load", "remset-count"], 32]
                         ]
                     ],
-                    ["store", "i64", ["i64->ptr", "ent"], 16, ["shl", ["tc-load", "catch-top"], 1]],
-                    ["store", "i64", ["i64->ptr", "ent"], 24, "caller_fp"],
+                    ["store", "i64", "ent", 16, ["shl", ["tc-load", "catch-top"], 1]],
+                    ["store", "i64", "ent", 24, "caller_fp"],
                     ["tc-store", "arena-base", "cur_hp"],
                     ["tc-store", "arena-depth", ["+", "depth", 1]],
+                    ["if", ["!=", ["tc-load", "arena-epoch"], 0], ["tc-store", "arena-epoch", "depth"]],
                     ["ret"]
                 ]
             ]
@@ -613,7 +649,8 @@ private func xaAirRtW1sGcArenaRoutinesPart01() -> Any? {
             [
                 "let*",
                 [
-                    ["depth", "i64", ["tc-load", "arena-depth"]],
+                    ["orig_depth", "i64", ["tc-load", "arena-depth"]],
+                    ["depth", "i64", "orig_depth"],
                     ["arr", "i64", ["+", ["tc-load", "base"], 63424]],
                     ["new_abase", "i64", 0]
                 ],
@@ -650,7 +687,12 @@ private func xaAirRtW1sGcArenaRoutinesPart01() -> Any? {
                     ]
                 ],
                 ["tc-store", "arena-depth", "depth"],
-                ["tc-store", "arena-base", "new_abase"]
+                ["tc-store", "arena-base", "new_abase"],
+                [
+                    "if",
+                    ["and", ["<", "depth", "orig_depth"], [">", "depth", 0]],
+                    ["tc-store", "arena-epoch", ["loadx", "i64", ["i64->ptr", ["+", "arr", 8768]], "depth", 8, 0]]
+                ]
             ]
         ]
     ]
@@ -694,6 +736,11 @@ private func xaAirRtW1sGcArenaRoutinesPart02() -> Any? {
                         "let",
                         [["ent", "i64", ["+", "arr", ["shl", ["-", "target_depth", 1], 5]]]],
                         ["tc-store", "arena-base", ["load", "i64", ["i64->ptr", "ent"], 0]],
+                        [
+                            "tc-store",
+                            "arena-epoch",
+                            ["loadx", "i64", ["i64->ptr", ["+", "tc", 72192]], "target_depth", 8, 0]
+                        ],
                         [
                             "if",
                             ["!=", "dirty", 0],
@@ -1807,6 +1854,11 @@ private func xaAirRtW1sGcArenaRoutinesPart06() -> Any? {
                             "let",
                             [["outer", "i64", ["+", "arr", ["shl", ["-", "new_depth", 1], 5]]]],
                             [
+                                "tc-store",
+                                "arena-epoch",
+                                ["loadx", "i64", ["i64->ptr", ["+", "tc", 72192]], "new_depth", 8, 0]
+                            ],
+                            [
                                 "store",
                                 "i64",
                                 ["i64->ptr", "outer"],
@@ -2016,7 +2068,16 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                         ]
                     ],
                     ["tc-store", "arena-depth", "new_depth"],
-                    ["tc-store", "arena-base", "new_abase"]
+                    ["tc-store", "arena-base", "new_abase"],
+                    [
+                        "if",
+                        [">", "new_depth", 0],
+                        [
+                            "tc-store",
+                            "arena-epoch",
+                            ["loadx", "i64", ["i64->ptr", ["+", "tc", 72192]], "new_depth", 8, 0]
+                        ]
+                    ]
                 ],
                 [
                     "let*",
@@ -2058,6 +2119,11 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                         "let",
                         [["outer", "i64", ["-", "ent", 32]]],
                         ["tc-store", "arena-base", ["load", "i64", ["i64->ptr", "outer"], 0]],
+                        [
+                            "tc-store",
+                            "arena-epoch",
+                            ["loadx", "i64", ["i64->ptr", ["+", "tc", 72192]], "new_depth", 8, 0]
+                        ],
                         [
                             "store",
                             "i64",
@@ -2110,6 +2176,86 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
             [
                 "let",
                 [["depth", "i64", ["tc-load", "arena-depth"]]],
+                ["if", ["!=", "depth", 1], ["tailcall", "rt_w1s_arena_exit_nest", "v"]],
+                [
+                    "let*",
+                    [
+                        ["tc", "i64", ["tc-load", "base"]],
+                        ["ent", "i64", ["+", "tc", 63424]],
+                        ["flags", "i64", ["load", "i64", ["i64->ptr", "ent"], 16]]
+                    ],
+                    ["if", ["!=", ["and", "flags", 1], 0], ["tailcall", "rt_w1s_arena_exit_dirty", "v"]],
+                    [
+                        "if",
+                        [
+                            "!=",
+                            ["and", ["load", "i64", ["i64->ptr", "ent"], 8], 4294967295],
+                            ["and", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 4294967295]
+                        ],
+                        ["tailcall", "rt_w1s_arena_exit_dirty", "v"]
+                    ],
+                    [
+                        "let",
+                        [["saved_hp", "i64", ["load", "i64", ["i64->ptr", "ent"], 0]], ["cur_hp", "i64", ["hp-get"]]],
+                        ["if", ["u<=", "cur_hp", "saved_hp"], ["tailcall", "rt_w1s_arena_exit_dirty", "v"]],
+                        ["tc-store", "mv-roots", 0, [nil]],
+                        ["tc-store", "mv-roots", 1, [nil]],
+                        ["tc-store", "mv-roots", 2, [nil]],
+                        ["tc-store", "mv-roots", 3, [nil]],
+                        ["if", ["!=", ["and", "flags", 2], 0], ["tailcall", "rt_w1s_arena_exit_remchk", "v"]],
+                        [
+                            "let",
+                            [["z", "i64", ["-", "depth", 1]]],
+                            ["tc-store", "arena-depth", "z"],
+                            ["tc-store", "arena-base", "z"]
+                        ],
+                        [
+                            "let*",
+                            [["vw", "i64", ["val->i64", "v"]], ["tg", "i64", ["and", "vw", 7]]],
+                            [
+                                "if",
+                                [
+                                    "and",
+                                    ["u<", ["-", "tg", 1], 6],
+                                    ["u<", ["-", ["-", "vw", "tg"], "saved_hp"], ["-", "cur_hp", "saved_hp"]]
+                                ],
+                                ["tailcall", "rt_w1s_arena_exit_evac", "v", "saved_hp", "cur_hp", 0]
+                            ]
+                        ],
+                        [
+                            "if",
+                            [
+                                "or",
+                                ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 69720]], 0], 0],
+                                ["==", ["tc-load", "sandbox"], 2]
+                            ],
+                            ["tailcall", "rt_w1s_arena_reset_ret", "v", "tc", "saved_hp"]
+                        ],
+                        ["hp-set", "saved_hp"],
+                        [
+                            "if",
+                            [
+                                "u<",
+                                ["+", ["tc-load", "nursery-start"], ["tc-load", "nursery-size"]],
+                                ["tc-load", "nursery-end"]
+                            ],
+                            ["tailcall", "rt_w1s_arena_shrink_ret", "v"]
+                        ],
+                        ["ret", "v"]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "routine",
+            "rt_w1s_arena_exit_nest",
+            [["v", "val"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "let",
+                [["depth", "i64", ["tc-load", "arena-depth"]]],
                 ["if", ["==", "depth", 0], ["ret", "v"]],
                 [
                     "let*",
@@ -2139,10 +2285,11 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
                         ["tc-store", "mv-roots", 3, [nil]],
                         ["if", ["!=", ["and", "flags", 2], 0], ["tailcall", "rt_w1s_arena_exit_remchk", "v"]],
                         ["tc-store", "arena-depth", "new_depth"],
+                        ["tc-store", "arena-base", ["load", "i64", ["i64->ptr", ["-", "ent", 32]], 0]],
                         [
                             "tc-store",
-                            "arena-base",
-                            ["if", ["==", "new_depth", 0], 0, ["load", "i64", ["i64->ptr", ["-", "ent", 32]], 0]]
+                            "arena-epoch",
+                            ["loadx", "i64", ["i64->ptr", ["+", "tc", 72192]], "new_depth", 8, 0]
                         ],
                         [
                             "let*",
@@ -2167,19 +2314,6 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
                             ["tailcall", "rt_w1s_arena_reset_ret", "v", "tc", "saved_hp"]
                         ],
                         ["hp-set", "saved_hp"],
-                        [
-                            "if",
-                            ["==", "new_depth", 0],
-                            [
-                                "if",
-                                [
-                                    "u<",
-                                    ["+", ["tc-load", "nursery-start"], ["tc-load", "nursery-size"]],
-                                    ["tc-load", "nursery-end"]
-                                ],
-                                ["tailcall", "rt_w1s_arena_shrink_ret", "v"]
-                            ]
-                        ],
                         ["ret", "v"]
                     ]
                 ]

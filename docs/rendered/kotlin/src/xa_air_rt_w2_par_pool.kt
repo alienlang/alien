@@ -65,8 +65,9 @@ private fun xaAirRtW2pPoolPart01(): Any? {
                         listOf("tc", "i64", listOf("tc-load", "base")),
                         listOf("cd", "i64", listOf("if", listOf("u>", "d", 64L), 64L, "d")),
                         listOf("nb", "i64", listOf("shl", "cd", 5L)),
-                        listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 2048L))),
+                        listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 2560L))),
                         listOf("abase", "i64", listOf("tc-load", "arena-base")),
+                        listOf("aep", "i64", listOf("tc-load", "arena-epoch")),
                         listOf(
                             "ep0",
                             "i64",
@@ -79,8 +80,19 @@ private fun xaAirRtW2pPoolPart01(): Any? {
                         listOf("i64->ptr", listOf("+", "tc", 63424L)),
                         "nb"
                     ),
+                    listOf(
+                        "if",
+                        listOf(">", "cd", 1L),
+                        listOf(
+                            "memcpy",
+                            listOf("i64->ptr", listOf("+", "sbuf", 2048L)),
+                            listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                            listOf("shl", "cd", 3L)
+                        )
+                    ),
                     listOf("tc-store", "arena-depth", 0L),
                     listOf("tc-store", "arena-base", 0L),
+                    listOf("tc-store", "arena-epoch", 0L),
                     listOf(
                         "let",
                         listOf(
@@ -101,7 +113,18 @@ private fun xaAirRtW2pPoolPart01(): Any? {
                             listOf("i64->ptr", "sbuf"),
                             "nb"
                         ),
+                        listOf(
+                            "if",
+                            listOf(">", "cd", 1L),
+                            listOf(
+                                "memcpy",
+                                listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                                listOf("i64->ptr", listOf("+", "sbuf", 2048L)),
+                                listOf("shl", "cd", 3L)
+                            )
+                        ),
                         listOf("tc-store", "arena-depth", "cd"),
+                        listOf("tc-store", "arena-epoch", "aep"),
                         listOf(
                             "if",
                             listOf(
@@ -1885,6 +1908,7 @@ private fun xaAirRtW2pPoolPart08(): Any? {
                         listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69792L)), 0L)
                     ),
                     listOf("store", "i64", "sb", 2376L, "is_nest"),
+                    listOf("store", "i64", "sb", 2384L, listOf("tc-load", "arena-epoch")),
                     listOf(
                         "let",
                         listOf(listOf("ad", "i64", listOf("tc-load", "arena-depth"))),
@@ -1899,6 +1923,16 @@ private fun xaAirRtW2pPoolPart08(): Any? {
                                     listOf("i64->ptr", listOf("+", "save_buf", 256L)),
                                     listOf("i64->ptr", listOf("+", "tc", 63424L)),
                                     listOf("shl", "cad", 5L)
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf(">", "cad", 1L),
+                                    listOf(
+                                        "memcpy",
+                                        listOf("i64->ptr", listOf("+", "save_buf", 2392L)),
+                                        listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                                        listOf("shl", "cad", 3L)
+                                    )
                                 )
                             )
                         )
@@ -1922,6 +1956,7 @@ private fun xaAirRtW2pPoolPart08(): Any? {
                         listOf("tc-store", "semi-size", listOf("load", "i64", "scp", 64L)),
                         listOf("tc-store", "arena-base", 0L),
                         listOf("tc-store", "arena-depth", 0L),
+                        listOf("tc-store", "arena-epoch", 0L),
                         listOf("tc-store", "non-main", 2L),
                         listOf("tc-store", "sandbox", 0L),
                         listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69632L)), 0L, "save_buf"),
@@ -2032,6 +2067,7 @@ private fun xaAirRtW2pPoolPart09(): Any? {
                 listOf("tc-store", "remset-count", listOf("load", "i64", "sb", 96L)),
                 listOf("tc-store", "remset-cap", listOf("load", "i64", "sb", 104L)),
                 listOf("tc-store", "arena-base", listOf("load", "i64", "sb", 112L)),
+                listOf("tc-store", "arena-epoch", listOf("load", "i64", "sb", 2384L)),
                 listOf(
                     "let",
                     listOf(listOf("ad", "i64", listOf("load", "i64", "sb", 120L))),
@@ -2047,6 +2083,16 @@ private fun xaAirRtW2pPoolPart09(): Any? {
                                 listOf("i64->ptr", listOf("+", "tc", 63424L)),
                                 listOf("i64->ptr", listOf("+", "save_buf", 256L)),
                                 listOf("shl", "cad", 5L)
+                            ),
+                            listOf(
+                                "if",
+                                listOf(">", "cad", 1L),
+                                listOf(
+                                    "memcpy",
+                                    listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                                    listOf("i64->ptr", listOf("+", "save_buf", 2392L)),
+                                    listOf("shl", "cad", 3L)
+                                )
                             )
                         )
                     )
@@ -4228,7 +4274,7 @@ private fun xaAirRtW2pPoolPart15(): Any? {
             listOf(
                 "let",
                 listOf(
-                    listOf("save_buf", "i64", listOf("ptr->i64", listOf("alloca", 2560L))),
+                    listOf("save_buf", "i64", listOf("ptr->i64", listOf("alloca", 3088L))),
                     listOf("jn", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 8L))
                 ),
                 listOf("call-void", "rt_w2p_pool_enter_steal", "save_buf", 0L),
@@ -6069,7 +6115,7 @@ private fun xaAirRtW2pParRunPiece2(): Any? {
                                     listOf("j1p", "ptr", listOf("i64->ptr", "j1")),
                                     listOf("in_a", "i64", listOf("+", "j1", 64L)),
                                     listOf("out_a", "i64", listOf("+", "j1", 192L)),
-                                    listOf("save_buf", "i64", listOf("ptr->i64", listOf("alloca", 2560L))),
+                                    listOf("save_buf", "i64", listOf("ptr->i64", listOf("alloca", 3088L))),
                                     listOf("local_out", "i64", listOf("ptr->i64", listOf("alloca", 128L))),
                                     listOf("k", "i64", 0L)
                                 ),
@@ -7348,15 +7394,27 @@ private fun xaAirRtW2pPoolPart20(): Any? {
                             24L,
                             listOf("+", listOf("tc-load", "gc-minor-cnt"), listOf("tc-load", "gc-major-cnt"))
                         ),
+                        listOf("store", "i64", listOf("i64->ptr", "sbuf"), 32L, listOf("tc-load", "arena-epoch")),
                         listOf(
                             "memcpy",
-                            listOf("i64->ptr", listOf("+", "sbuf", 32L)),
+                            listOf("i64->ptr", listOf("+", "sbuf", 40L)),
                             listOf("i64->ptr", listOf("+", "tc", 63424L)),
                             listOf("shl", "cd", 5L)
+                        ),
+                        listOf(
+                            "if",
+                            listOf(">", "cd", 1L),
+                            listOf(
+                                "memcpy",
+                                listOf("i64->ptr", listOf("+", "sbuf", 2088L)),
+                                listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                                listOf("shl", "cd", 3L)
+                            )
                         ),
                         listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70088L)), 0L, "sbuf"),
                         listOf("tc-store", "arena-depth", 0L),
                         listOf("tc-store", "arena-base", 0L),
+                        listOf("tc-store", "arena-epoch", 0L),
                         listOf("ret")
                     )
                 ),
@@ -7381,16 +7439,28 @@ private fun xaAirRtW2pPoolPart20(): Any? {
                             listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "sbuf"), 0L)),
                             listOf("cd", "i64", listOf("load", "i64", listOf("i64->ptr", "sbuf"), 8L)),
                             listOf("abase", "i64", listOf("load", "i64", listOf("i64->ptr", "sbuf"), 16L)),
-                            listOf("ep0", "i64", listOf("load", "i64", listOf("i64->ptr", "sbuf"), 24L))
+                            listOf("ep0", "i64", listOf("load", "i64", listOf("i64->ptr", "sbuf"), 24L)),
+                            listOf("aep", "i64", listOf("load", "i64", listOf("i64->ptr", "sbuf"), 32L))
                         ),
                         listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70088L)), 0L, "prev"),
                         listOf(
                             "memcpy",
                             listOf("i64->ptr", listOf("+", "tc", 63424L)),
-                            listOf("i64->ptr", listOf("+", "sbuf", 32L)),
+                            listOf("i64->ptr", listOf("+", "sbuf", 40L)),
                             listOf("shl", "cd", 5L)
                         ),
+                        listOf(
+                            "if",
+                            listOf(">", "cd", 1L),
+                            listOf(
+                                "memcpy",
+                                listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                                listOf("i64->ptr", listOf("+", "sbuf", 2088L)),
+                                listOf("shl", "cd", 3L)
+                            )
+                        ),
                         listOf("tc-store", "arena-depth", "cd"),
+                        listOf("tc-store", "arena-epoch", "aep"),
                         listOf(
                             "if",
                             listOf("==", "cd", 0L),
@@ -7486,7 +7556,7 @@ private fun xaAirRtW2pPoolPart20(): Any? {
                     "wasm32",
                     listOf(
                         "let",
-                        listOf(listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 2080L)))),
+                        listOf(listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 2600L)))),
                         listOf("call-void", "rt_w2p_wasm_arena_save", "sbuf"),
                         listOf(
                             "let",
@@ -7511,7 +7581,7 @@ private fun xaAirRtW2pPoolPart20(): Any? {
                     "wasm32",
                     listOf(
                         "let",
-                        listOf(listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 2080L)))),
+                        listOf(listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 2600L)))),
                         listOf("call-void", "rt_w2p_wasm_arena_save", "sbuf"),
                         listOf(
                             "let",
@@ -7536,7 +7606,7 @@ private fun xaAirRtW2pPoolPart20(): Any? {
                     "wasm32",
                     listOf(
                         "let",
-                        listOf(listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 2080L)))),
+                        listOf(listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 2600L)))),
                         listOf("call-void", "rt_w2p_wasm_arena_save", "sbuf"),
                         listOf(
                             "let",

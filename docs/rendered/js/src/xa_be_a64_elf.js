@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 123 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2091,9 +2091,10 @@ function xaBeA64PeepSinkMovz(revBlks, lblM, linM, blUse, trapLive, callUseM) {
 /**
  * Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
  * Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
+ * `raw-mv-p` keeps `x1..x7` live at every `(ret)` even when `(str-x 31 28 224)` ran earlier in the same block.
  */
-function xaBeA64PeepDceRetarget(ir, flagM, callUseM) {
-  const sp0 = xaBeA64PeepSplitBlks(
+function xaBeA64PeepDceRetargetEx(ir, flagM, callUseM, rawMvP) {
+  const sp0 = xaBeA64PeepSplitBlksEx(
     ir,
     0n,
     null,
@@ -2104,6 +2105,7 @@ function xaBeA64PeepDceRetarget(ir, flagM, callUseM) {
     477630463n,
     477626369n,
     callUseM,
+    rawMvP,
     null,
     new Map(),
     null
@@ -2113,7 +2115,7 @@ function xaBeA64PeepDceRetarget(ir, flagM, callUseM) {
   const trapLive = (al_truthy(ladrP) ? 536346625n : 477626369n);
   const sp = (
     al_truthy(ladrP)
-      ? xaBeA64PeepSplitBlks(
+      ? xaBeA64PeepSplitBlksEx(
         ir,
         0n,
         null,
@@ -2124,6 +2126,7 @@ function xaBeA64PeepDceRetarget(ir, flagM, callUseM) {
         536350719n,
         536346625n,
         callUseM,
+        rawMvP,
         null,
         new Map(),
         null
@@ -2145,6 +2148,11 @@ function xaBeA64PeepDceRetarget(ir, flagM, callUseM) {
     );
     return xaBeA64PeepBwdAll(rblks1, lblM, linM, blUse, trapLive, callUseM, flagM, null);
   }
+}
+
+/** Legacy wrapper for `xa-be-a64-peep-dce-retarget-ex` (`raw-mv-p = nil`). */
+function xaBeA64PeepDceRetarget(ir, flagM, callUseM) {
+  return xaBeA64PeepDceRetargetEx(ir, flagM, callUseM, null);
 }
 
 /** Fast pre-scan for `[x28+224]` MV-marker CFG pass: returns `(cons has-clr-p x28-escaped-p)`. */
@@ -3372,8 +3380,9 @@ function xaBeA64PeepStripDeadBlks(ir) {
 /**
  * Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
  * unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
+ * When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
  */
-function xaBeA64PeepholeCoreSv(irList, safeSlotMin, hasJtblP, callUseM, svM) {
+function xaBeA64PeepholeCoreSvEx(irList, safeSlotMin, hasJtblP, callUseM, svM, rawMvP) {
   if ((irList === null)) {
     return irList;
   } else {
@@ -3382,7 +3391,14 @@ function xaBeA64PeepholeCoreSv(irList, safeSlotMin, hasJtblP, callUseM, svM) {
     const info = xaBeA64PeepLabelInfoEx(ir1, new Map(), new Map(), new Map(), new Map(), new Map());
     const ir1s = xaBeA64PeepStripUnrefLbls(ir1, nth(0n, info));
     const x16Ok = al_bool((!(al_truthy(xaBeA64PeepX16UeP(ir1s, null)))));
-    const cfg = [nth(0n, info), nth(1n, info), nth(2n, info), nth(3n, info), svM, x16Ok];
+    const cfg = [
+      nth(0n, info),
+      nth(1n, info),
+      (al_truthy(rawMvP) ? new Map() : nth(2n, info)),
+      nth(3n, info),
+      svM,
+      x16Ok
+    ];
     const ir2 = xaBeA64PeepRunR6(
       ir1s,
       cfg,
@@ -3402,9 +3418,14 @@ function xaBeA64PeepholeCoreSv(irList, safeSlotMin, hasJtblP, callUseM, svM) {
     );
     const ir2d = xaBeA64PeepStripDeadBlks(ir2);
     const flagM2 = nth(1n, xaBeA64PeepLabelInfoEx(ir2d, new Map(), new Map(), new Map(), new Map(), new Map()));
-    const ir3 = xaBeA64PeepDceRetarget(ir2d, flagM2, callUseM);
+    const ir3 = xaBeA64PeepDceRetargetEx(ir2d, flagM2, callUseM, rawMvP);
     return xaBeA64PeepMvclrOpt(ir3, svM);
   }
+}
+
+/** Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`). */
+function xaBeA64PeepholeCoreSv(irList, safeSlotMin, hasJtblP, callUseM, svM) {
+  return xaBeA64PeepholeCoreSvEx(irList, safeSlotMin, hasJtblP, callUseM, svM, null);
 }
 
 /** Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing). */

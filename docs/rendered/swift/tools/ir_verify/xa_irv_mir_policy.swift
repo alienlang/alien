@@ -362,7 +362,7 @@ func xavAmirJtblLoadSite(_ imap: XaiInstVec, _ s: Int64, _ cur: Int64, _ dstReg:
             } else {
                 return (-1, nil)
             }
-        } else if (op == 9 || op == 59 || op == 53 || op == 54 || op == 55) {
+        } else if (op == 9 || op == 59 || op == 53 || op == 54 || op == 55 || op == 243 || op == 244) {
             return (-1, nil)
         } else if !((xavGprWriteSuperset(ins) & xavBitm(dstReg)) == 0) {
             return (-1, nil)
@@ -1384,7 +1384,8 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             return 4
         } else if (nm == "rt_b_uring_ring_pwrite_sync" ||
             nm == "rt_b_u8_vec_copy_str_2d" ||
-            nm == "rt_b_u8_vec_copy") {
+            nm == "rt_b_u8_vec_copy" ||
+            nm == "rt_b_u8_vec_eq_range") {
             return 5
         } else if (nm == "rt_b_unix_read_line_bounded" ||
             nm == "rt_b_unix_write_bounded" ||
@@ -2306,6 +2307,12 @@ func xavAmirClobSlotErr(_ ins: [Any], _ mkind: Int64, _ base: Int64, _ disp: Int
         } else {
             return "rep movs over the frame while a call-clobbered spill is live"
         }
+    } else if (op == 243 || op == 244) {
+        if (xavFpBaseEa(7, rsp, framed, fpm)) == nil {
+            return ""
+        } else {
+            return "rep stos over the frame while a call-clobbered spill is live"
+        }
     } else if op == 19 {
         if xavAmirClobRangeP(rslots, rsp + 8, 8) {
             return "pop of a call-clobbered spill slot"
@@ -2361,6 +2368,8 @@ func xavAmirClobDeadErr(_ ins: [Any], _ mkind: Int64, _ base: Int64, _ rsp: Int6
             return "call-clobbered register " + xavRegName(esc) + " escapes register file"
         } else if ((op == 54 || op == 55) && !((c0 & 194) == 0)) {
             return "rep movs through call-clobbered rcx/rsi/rdi"
+        } else if ((op == 243 || op == 244) && !((c0 & 131) == 0)) {
+            return "rep stos through call-clobbered rax/rcx/rdi"
         } else if (op == 53 && !((c0 & 1989) == 0)) {
             return "call-clobbered register passed to syscall"
         } else {

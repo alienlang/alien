@@ -1333,7 +1333,8 @@ pub fn xa_air_m4b_rt_data_scalars(acc: Val) -> Val {
     let __th_77 = xa_rt_data_q("rt_has_sha_ni", 0, __th_76);
     let __th_78 = xa_rt_data_q("rt_has_sse42", 0, __th_77);
     let __th_79 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_78);
-    xa_rt_data_q("rt_nur_rsv_end", 0, __th_79)
+    let __th_80 = xa_rt_data_q("rt_nur_rsv_end", 0, __th_79);
+    xa_rt_data_q("rt_arena_epoch_gen", 0, __th_80)
 }
 
 /// Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.

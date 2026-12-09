@@ -3078,27 +3078,36 @@ xaire_tc_slot_info(Name) ->
                                                                                                                                                                     true -> [65488, nil];
                                                                                                                                                                     false -> case (Name =:= "arena-depth") of
                                                                                                                                                                         true -> [65496, nil];
-                                                                                                                                                                        false -> case (Name =:= "errbuf") of
-                                                                                                                                                                            true -> [65536, nil];
-                                                                                                                                                                            false -> case (Name =:= "efw") of
-                                                                                                                                                                                true -> [66560, nil];
-                                                                                                                                                                                false -> case (Name =:= "ffi-saved-hp") of
-                                                                                                                                                                                    true -> [70016, nil];
-                                                                                                                                                                                    false -> case (Name =:= "ffi-saved-hl") of
-                                                                                                                                                                                        true -> [70024, nil];
-                                                                                                                                                                                        false -> case (Name =:= "ffi-host-gs") of
-                                                                                                                                                                                            true -> [70032, nil];
-                                                                                                                                                                                            false -> case (Name =:= "ffi-depth") of
-                                                                                                                                                                                                true -> [70040, nil];
-                                                                                                                                                                                                false -> case (Name =:= "ffi-last-err") of
-                                                                                                                                                                                                    true -> [70048, nil];
-                                                                                                                                                                                                    false -> case (Name =:= "ffi-saved-fp") of
-                                                                                                                                                                                                        true -> [70056, nil];
-                                                                                                                                                                                                        false -> case (Name =:= "ffi-cleanup-top") of
-                                                                                                                                                                                                            true -> [70064, nil];
-                                                                                                                                                                                                            false -> case (Name =:= "ffi-tramp-prev") of
-                                                                                                                                                                                                                true -> [70072, nil];
-                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                        false -> case (Name =:= "arena-epoch") of
+                                                                                                                                                                            true -> [70112, nil];
+                                                                                                                                                                            false -> case (Name =:= "arena-epoch-gen") of
+                                                                                                                                                                                true -> [70120, nil];
+                                                                                                                                                                                false -> case (Name =:= "arena-epochs") of
+                                                                                                                                                                                    true -> [72192, nil];
+                                                                                                                                                                                    false -> case (Name =:= "errbuf") of
+                                                                                                                                                                                        true -> [65536, nil];
+                                                                                                                                                                                        false -> case (Name =:= "efw") of
+                                                                                                                                                                                            true -> [66560, nil];
+                                                                                                                                                                                            false -> case (Name =:= "ffi-saved-hp") of
+                                                                                                                                                                                                true -> [70016, nil];
+                                                                                                                                                                                                false -> case (Name =:= "ffi-saved-hl") of
+                                                                                                                                                                                                    true -> [70024, nil];
+                                                                                                                                                                                                    false -> case (Name =:= "ffi-host-gs") of
+                                                                                                                                                                                                        true -> [70032, nil];
+                                                                                                                                                                                                        false -> case (Name =:= "ffi-depth") of
+                                                                                                                                                                                                            true -> [70040, nil];
+                                                                                                                                                                                                            false -> case (Name =:= "ffi-last-err") of
+                                                                                                                                                                                                                true -> [70048, nil];
+                                                                                                                                                                                                                false -> case (Name =:= "ffi-saved-fp") of
+                                                                                                                                                                                                                    true -> [70056, nil];
+                                                                                                                                                                                                                    false -> case (Name =:= "ffi-cleanup-top") of
+                                                                                                                                                                                                                        true -> [70064, nil];
+                                                                                                                                                                                                                        false -> case (Name =:= "ffi-tramp-prev") of
+                                                                                                                                                                                                                            true -> [70072, nil];
+                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                end
                                                                                                                                                                                                             end
                                                                                                                                                                                                         end
                                                                                                                                                                                                     end
@@ -3166,13 +3175,16 @@ xaire_tc_slot_qwords(Name) ->
                         true -> 6836;
                         false -> case (Name =:= "arena-stack") of
                             true -> 256;
-                            false -> case (Name =:= "errbuf") of
-                                true -> 128;
-                                false -> case (Name =:= "efw") of
-                                    true -> 8;
-                                    false -> case (not al_null(xaire_tc_slot_info(Name))) of
-                                        true -> 1;
-                                        false -> 0
+                            false -> case (Name =:= "arena-epochs") of
+                                true -> 64;
+                                false -> case (Name =:= "errbuf") of
+                                    true -> 128;
+                                    false -> case (Name =:= "efw") of
+                                        true -> 8;
+                                        false -> case (not al_null(xaire_tc_slot_info(Name))) of
+                                            true -> 1;
+                                            false -> 0
+                                        end
                                     end
                                 end
                             end

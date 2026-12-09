@@ -2876,6 +2876,8 @@ func xairePackedRtSpec(_ rname: String) -> Any? {
         return (5, u8VecCopy)
     case "rt_b_u8_vec_fill", "rt_fbip_u8_vec_fill":
         return (4, u8VecFill)
+    case "rt_b_u8_vec_eq_range":
+        return (5, u8VecEqRange)
     case "rt_b_u8_vec_sum":
         return (1, u8VecSum)
     case "rt_b_u8_vec_find":

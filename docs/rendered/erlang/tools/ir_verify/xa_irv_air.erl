@@ -1620,6 +1620,9 @@ xav_air_tc_slot_rows() ->
     [
         ["arena-base", nil, 1, nil],
         ["arena-depth", nil, 1, nil],
+        ["arena-epoch", nil, 1, nil],
+        ["arena-epoch-gen", nil, 1, nil],
+        ["arena-epochs", nil, 64, nil],
         ["arena-stack", nil, 256, nil],
         ["base", nil, 1, nil],
         ["caps-mask", nil, 1, nil],
@@ -2120,6 +2123,7 @@ xav_air_builtin_clo_names() ->
         "u8-vec-copy",
         "u8-vec-copy-str-2d",
         "u8-vec-fill",
+        "u8-vec-eq-range",
         "u8-vec-hamming-rows",
         "u8-vec-set-u16",
         "u8-vec-set-u32",

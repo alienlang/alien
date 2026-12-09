@@ -3863,7 +3863,7 @@ xa_lean_push_movimm(Dst, Imm, Acc) ->
 xa_lean_inst_checks(Ins, Va, Tbl, Acc) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105 -> Acc;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105; AlCase_1 =:= 243; AlCase_1 =:= 244 -> Acc;
         191 -> case (al_null(al_cdr(Ins)) orelse
             (al_null(al_cdr(al_cdr(Ins))) andalso
                 is_number(al_nth(1, Ins)) andalso

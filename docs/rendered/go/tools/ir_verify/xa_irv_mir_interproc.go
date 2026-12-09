@@ -498,6 +498,8 @@ func xavAmirMayWriteSlotP(ins []any, off int64) bool {
 		(op == 53) ||
 		(op == 54) ||
 		(op == 55) ||
+		(op == 243) ||
+		(op == 244) ||
 		(op == 72) ||
 		(op == 73) ||
 		(op == 74) ||
@@ -601,6 +603,8 @@ func xavAmirTrapLeafBlkP(imap XaiInstVec, idx int64, end int64, sawTrap bool) bo
 			(op == 53) ||
 			(op == 54) ||
 			(op == 55) ||
+			(op == 243) ||
+			(op == 244) ||
 			(op == 148)) {
 			return nil
 		} else if ((op == 1) && (alEqual(xavI2(ins), 4) || alEqual(xavI2(ins), 5))) {
@@ -812,6 +816,8 @@ func xavAmirIsrSlotOkP(imap XaiInstVec, i int64, n int64, saveIdx int64, slot in
 			(op == 53) ||
 			(op == 54) ||
 			(op == 55) ||
+			(op == 243) ||
+			(op == 244) ||
 			(op == 59) ||
 			(op == 60) ||
 			(op == 103) ||
@@ -872,7 +878,14 @@ func xavAmirTsvInsOkP(imap XaiInstVec, i int64, si int64, off int64, r int64, lm
 	ins := alAt(imap, i)
 	op := alHead(ins)
 	n := alLen(imap)
-	if ((op == 53) || (op == 54) || (op == 55) || (op == 72) || (op == 73) || (op == 74)) {
+	if ((op == 53) ||
+		(op == 54) ||
+		(op == 55) ||
+		(op == 243) ||
+		(op == 244) ||
+		(op == 72) ||
+		(op == 73) ||
+		(op == 74)) {
 		return nil
 	} else if alEqual(ins, []any{1, 4, 5}) {
 		return ((alWrap((i + 2)) < n) &&
@@ -2854,6 +2867,8 @@ func xavEnvXRead(ins []any, op int64, s []any, ext int64, rm int64, wm int64, xw
 			(op == 71) ||
 			(op == 54) ||
 			(op == 55) ||
+			(op == 243) ||
+			(op == 244) ||
 			(!(xw == 0)))) {
 		return s, xavEnvUnbounded()
 	} else if (mk >= 1) {
@@ -4461,6 +4476,8 @@ func xavAmirIpraScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b 
 		if ((op == 53) ||
 			(op == 54) ||
 			(op == 55) ||
+			(op == 243) ||
+			(op == 244) ||
 			(op == 59) ||
 			(op == 70) ||
 			(op == 71) ||

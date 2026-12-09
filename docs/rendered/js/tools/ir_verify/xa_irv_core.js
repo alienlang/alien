@@ -2536,6 +2536,8 @@ function xavCheckInstOperands(ins, fnName, idx, op, alen) {
     case 233n:
     case 234n:
     case 237n:
+    case 243n:
+    case 244n:
     {
       if ((alen === 1n)) {
         return null;

@@ -2693,7 +2693,7 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
                 }
                 return (t1 + ("g:" + dst.toString() to "inst:" + idx.toString()))
             }
-            (op == 54L || op == 55L) -> {
+            (op == 54L || op == 55L || op == 243L || op == 244L) -> {
                 return xavT2StepTokX64Default(
                     ins,
                     idx,

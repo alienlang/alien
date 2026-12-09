@@ -358,7 +358,9 @@ def xav_amir_jtbl_load_site(imap: XaiInstVec, s: int, cur: int, dst_reg: int, re
             al_num_eq(op, 59) or
             al_num_eq(op, 53) or
             al_num_eq(op, 54) or
-            al_num_eq(op, 55)):
+            al_num_eq(op, 55) or
+            al_num_eq(op, 243) or
+            al_num_eq(op, 244)):
             return (-1, None)
         elif (not al_num_eq((xav_gpr_write_superset(ins) & xav_bitm(dst_reg)), 0)):
             return (-1, None)
@@ -1504,7 +1506,8 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             return 4
         elif (al_equal(nm, "rt_b_uring_ring_pwrite_sync") or
             al_equal(nm, "rt_b_u8_vec_copy_str_2d") or
-            al_equal(nm, "rt_b_u8_vec_copy")):
+            al_equal(nm, "rt_b_u8_vec_copy") or
+            al_equal(nm, "rt_b_u8_vec_eq_range")):
             return 5
         elif (al_equal(nm, "rt_b_unix_read_line_bounded") or
             al_equal(nm, "rt_b_unix_write_bounded") or
@@ -2378,6 +2381,11 @@ def xav_amir_clob_slot_err(ins: list[Any], mkind: int, base: int, disp: int, wid
             return ""
         else:
             return "rep movs over the frame while a call-clobbered spill is live"
+    elif (al_num_eq(op, 243) or al_num_eq(op, 244)):
+        if (xav_fp_base_ea(7, rsp, framed, fpm) is None):
+            return ""
+        else:
+            return "rep stos over the frame while a call-clobbered spill is live"
     elif al_num_eq(op, 19):
         if al_truthy(xav_amir_clob_range_p(rslots, al_wrap((rsp + 8)), 8)):
             return "pop of a call-clobbered spill slot"
@@ -2443,6 +2451,8 @@ def xav_amir_clob_dead_err(ins: list[Any], mkind: int, base: int, rsp: int, fram
             return ("call-clobbered register " + xav_reg_name(esc) + " escapes register file")
         elif ((al_num_eq(op, 54) or al_num_eq(op, 55)) and (not al_num_eq((c0 & 194), 0))):
             return "rep movs through call-clobbered rcx/rsi/rdi"
+        elif ((al_num_eq(op, 243) or al_num_eq(op, 244)) and (not al_num_eq((c0 & 131), 0))):
+            return "rep stos through call-clobbered rax/rcx/rdi"
         elif (al_num_eq(op, 53) and (not al_num_eq((c0 & 1989), 0))):
             return "call-clobbered register passed to syscall"
         else:

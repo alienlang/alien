@@ -1221,6 +1221,15 @@ fun xaAirTcSlotInfoLo(name: Any?): Any? {
         name == "arena-depth" -> {
             return listOf(65496L, null)
         }
+        name == "arena-epoch" -> {
+            return listOf(70112L, null)
+        }
+        name == "arena-epoch-gen" -> {
+            return listOf(70120L, null)
+        }
+        name == "arena-epochs" -> {
+            return listOf(72192L, null)
+        }
         name == "arena-stack" -> {
             return listOf(63424L, null)
         }
@@ -1441,6 +1450,9 @@ fun xaAirTcSlotQwords(slot: Any?): Any? {
         }
         slot == "arena-stack" -> {
             return 256L
+        }
+        slot == "arena-epochs" -> {
+            return 64L
         }
         slot == "errbuf" -> {
             return 128L

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 121 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_peep_blk_live_out/8, xa_be_a64_peep_live_sweep/6, xa_be_a64_peep_live_all29/2, xa_be_a64_peep_live_solve/6, xa_be_a64_peep_retgt_barrier_p/1, xa_be_a64_peep_fix_lout/4, xa_be_a64_peep_rev_prepend/2, xa_be_a64_peep_has_retgt_mov_p/3, xa_be_a64_peep_find_retgt_mov/10, xa_be_a64_peep_pref_no_touch_p/5, xa_be_a64_peep_shift_kind/1, xa_be_a64_peep_bwd_fold_add_mem/3, xa_be_a64_peep_c_free_cc_p/1, xa_be_a64_peep_c_free_readers_p/4, xa_be_a64_peep_bwd_fuse2/6, xa_be_a64_peep_bwd_fuse_cset_cmp/4, xa_be_a64_peep_pure_cmp_p/1, xa_be_a64_peep_zload_top/1, xa_be_a64_peep_bwd_fold_addr_middle/4, xa_be_a64_peep_bwd_fuse3/5, xa_be_a64_peep_bwd_blk/9, xa_be_a64_peep_bwd_all/8, xa_be_a64_peep_sink_scan/4, xa_be_a64_peep_sink_find/10, xa_be_a64_peep_splice_fwd/3, xa_be_a64_peep_sink_collect/11, xa_be_a64_peep_sink_apply/3, xa_be_a64_peep_sink_movz/6, xa_be_a64_peep_dce_retarget/3, xa_be_a64_mv_prescan/2, xa_be_a64_mv_split/7, xa_be_a64_mv_nonfp_store_p/1, xa_be_a64_mv_fwd_blk/5, xa_be_a64_mv_leading_bad_p/2, xa_be_a64_mv_build_preds/5, xa_be_a64_mv_fwd_sum/3, xa_be_a64_mv_all_preds_t_p/2, xa_be_a64_mv_fwd_init/5, xa_be_a64_mv_fwd_sweep/6, xa_be_a64_mv_fwd_solve/6, xa_be_a64_mv_fwd_rewrite/4, xa_be_a64_mv_bwd_blk/5, xa_be_a64_mv_bwd_lout/3, xa_be_a64_mv_bwd_sweep/5, xa_be_a64_mv_bwd_solve/5, xa_be_a64_mv_bwd_emit/5, xa_be_a64_mv_flatten_blks/2, xa_be_a64_peep_mvclr_opt/2, xa_be_a64_peep_loop_test/3, xa_be_a64_peep_loop_latch/5, xa_be_a64_peep_rotate_loops/2, xa_be_a64_peep_strip_dead_blks/1, xa_be_a64_peephole_core_sv/5, xa_be_a64_peephole_core/4, xa_be_a64_peephole_ex/3, xa_be_a64_peephole/1, xa_be_a64_stream_new/2, xa_be_a64_push_nop_words/2, xa_be_a64_fn_collect_str_lbls/2, xa_be_a64_fn_has_ext_br_p/2, xa_be_a64_fn_widen_ext_br_loop/3, xa_be_a64_fn_widen_ext_br/3, xa_be_a64_fn_bind_pending/6, xa_be_a64_fn_layout_loop/7, xa_be_a64_fn_has_oob_tbz_p/5, xa_be_a64_fn_widen_bcond_loop/7, xa_be_a64_fn_layout_fixpoint/5, xa_be_a64_fn_enc_rel_br/8, xa_be_a64_fn_encode_loop/8, xa_be_a64_stream_add_fn_ir/3, xa_be_a64_stream_finish_chunk/1, xa_be_a64_shift_sdefs/3, xa_be_a64_shift_chunks_loop/5, xa_be_a64_resolve_rels_loop/4, xa_be_a64_push_resolved_chunks/3, xa_be_a64_par_merge_packed_parts/6, xa_be_a64_par_merge_packed_opts/4, xa_be_a64_link_runtime_packed/4, xa_be_a64_link_runtime_parts/4, xa_be_a64_link_acr_packed/3, xa_be_a64_par_merge_packed/3, xa_be_a64_norm_raw_form/1, xa_be_a64_norm_raw_forms/2, xa_be_a64_emit_raw_elf/1, xa_be_a64_emit_raw_elf_nfs/1, xa_be_a64_emit_air_raw_elf/1]).
+-export([xa_be_a64_peep_blk_live_out/8, xa_be_a64_peep_live_sweep/6, xa_be_a64_peep_live_all29/2, xa_be_a64_peep_live_solve/6, xa_be_a64_peep_retgt_barrier_p/1, xa_be_a64_peep_fix_lout/4, xa_be_a64_peep_rev_prepend/2, xa_be_a64_peep_has_retgt_mov_p/3, xa_be_a64_peep_find_retgt_mov/10, xa_be_a64_peep_pref_no_touch_p/5, xa_be_a64_peep_shift_kind/1, xa_be_a64_peep_bwd_fold_add_mem/3, xa_be_a64_peep_c_free_cc_p/1, xa_be_a64_peep_c_free_readers_p/4, xa_be_a64_peep_bwd_fuse2/6, xa_be_a64_peep_bwd_fuse_cset_cmp/4, xa_be_a64_peep_pure_cmp_p/1, xa_be_a64_peep_zload_top/1, xa_be_a64_peep_bwd_fold_addr_middle/4, xa_be_a64_peep_bwd_fuse3/5, xa_be_a64_peep_bwd_blk/9, xa_be_a64_peep_bwd_all/8, xa_be_a64_peep_sink_scan/4, xa_be_a64_peep_sink_find/10, xa_be_a64_peep_splice_fwd/3, xa_be_a64_peep_sink_collect/11, xa_be_a64_peep_sink_apply/3, xa_be_a64_peep_sink_movz/6, xa_be_a64_peep_dce_retarget_ex/4, xa_be_a64_peep_dce_retarget/3, xa_be_a64_mv_prescan/2, xa_be_a64_mv_split/7, xa_be_a64_mv_nonfp_store_p/1, xa_be_a64_mv_fwd_blk/5, xa_be_a64_mv_leading_bad_p/2, xa_be_a64_mv_build_preds/5, xa_be_a64_mv_fwd_sum/3, xa_be_a64_mv_all_preds_t_p/2, xa_be_a64_mv_fwd_init/5, xa_be_a64_mv_fwd_sweep/6, xa_be_a64_mv_fwd_solve/6, xa_be_a64_mv_fwd_rewrite/4, xa_be_a64_mv_bwd_blk/5, xa_be_a64_mv_bwd_lout/3, xa_be_a64_mv_bwd_sweep/5, xa_be_a64_mv_bwd_solve/5, xa_be_a64_mv_bwd_emit/5, xa_be_a64_mv_flatten_blks/2, xa_be_a64_peep_mvclr_opt/2, xa_be_a64_peep_loop_test/3, xa_be_a64_peep_loop_latch/5, xa_be_a64_peep_rotate_loops/2, xa_be_a64_peep_strip_dead_blks/1, xa_be_a64_peephole_core_sv_ex/6, xa_be_a64_peephole_core_sv/5, xa_be_a64_peephole_core/4, xa_be_a64_peephole_ex/3, xa_be_a64_peephole/1, xa_be_a64_stream_new/2, xa_be_a64_push_nop_words/2, xa_be_a64_fn_collect_str_lbls/2, xa_be_a64_fn_has_ext_br_p/2, xa_be_a64_fn_widen_ext_br_loop/3, xa_be_a64_fn_widen_ext_br/3, xa_be_a64_fn_bind_pending/6, xa_be_a64_fn_layout_loop/7, xa_be_a64_fn_has_oob_tbz_p/5, xa_be_a64_fn_widen_bcond_loop/7, xa_be_a64_fn_layout_fixpoint/5, xa_be_a64_fn_enc_rel_br/8, xa_be_a64_fn_encode_loop/8, xa_be_a64_stream_add_fn_ir/3, xa_be_a64_stream_finish_chunk/1, xa_be_a64_shift_sdefs/3, xa_be_a64_shift_chunks_loop/5, xa_be_a64_resolve_rels_loop/4, xa_be_a64_push_resolved_chunks/3, xa_be_a64_par_merge_packed_parts/6, xa_be_a64_par_merge_packed_opts/4, xa_be_a64_link_runtime_packed/4, xa_be_a64_link_runtime_parts/4, xa_be_a64_link_acr_packed/3, xa_be_a64_par_merge_packed/3, xa_be_a64_norm_raw_form/1, xa_be_a64_norm_raw_forms/2, xa_be_a64_emit_raw_elf/1, xa_be_a64_emit_raw_elf_nfs/1, xa_be_a64_emit_air_raw_elf/1]).
 
 %% Read a block's 29-bit live-in mask from either a dense `i64-vec` or sparse map (`0` when unset/oob).
 % local
@@ -1885,8 +1885,24 @@ xa_be_a64_peep_sink_movz(RevBlks, LblM, LinM, BlUse, TrapLive, CallUseM) ->
 
 %% Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
 %% Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
-xa_be_a64_peep_dce_retarget(Ir, FlagM, CallUseM) ->
-    Sp0 = xa_be_a64_peep_split_blks(Ir, 0, nil, nil, nil, 0, 0, 477630463, 477626369, CallUseM, nil, #{}, nil),
+%% `raw-mv-p` keeps `x1..x7` live at every `(ret)` even when `(str-x 31 28 224)` ran earlier in the same block.
+xa_be_a64_peep_dce_retarget_ex(Ir, FlagM, CallUseM, RawMvP) ->
+    Sp0 = xa_be_a64_peep_split_blks_ex(
+        Ir,
+        0,
+        nil,
+        nil,
+        nil,
+        0,
+        0,
+        477630463,
+        477626369,
+        CallUseM,
+        RawMvP,
+        nil,
+        #{},
+        nil
+    ),
     LadrP = al_nth(2, Sp0),
     BlUse = case al_truthy(LadrP) of
         true -> 536350719;
@@ -1897,7 +1913,23 @@ xa_be_a64_peep_dce_retarget(Ir, FlagM, CallUseM) ->
         false -> 477626369
     end,
     Sp = case al_truthy(LadrP) of
-        true -> xa_be_a64_peep_split_blks(Ir, 0, nil, nil, nil, 0, 0, 536350719, 536346625, CallUseM, nil, #{}, nil);
+        true ->
+            xa_be_a64_peep_split_blks_ex(
+                Ir,
+                0,
+                nil,
+                nil,
+                nil,
+                0,
+                0,
+                536350719,
+                536346625,
+                CallUseM,
+                RawMvP,
+                nil,
+                #{},
+                nil
+            );
         false -> Sp0
     end,
     RevBlks = al_nth(0, Sp),
@@ -1924,6 +1956,10 @@ xa_be_a64_peep_dce_retarget(Ir, FlagM, CallUseM) ->
             xa_be_a64_peep_bwd_all(Rblks1, LblM, LinM, BlUse, TrapLive, CallUseM, FlagM, nil)
         end
     end.
+
+%% Legacy wrapper for `xa-be-a64-peep-dce-retarget-ex` (`raw-mv-p = nil`).
+xa_be_a64_peep_dce_retarget(Ir, FlagM, CallUseM) ->
+    xa_be_a64_peep_dce_retarget_ex(Ir, FlagM, CallUseM, nil).
 
 %% Fast pre-scan for `[x28+224]` MV-marker CFG pass: returns `(cons has-clr-p x28-escaped-p)`.
 xa_be_a64_mv_prescan(Xs, HasClr) ->
@@ -3317,7 +3353,8 @@ xa_be_a64_peep_strip_dead_blks(Ir) ->
 
 %% Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
 %% unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
-xa_be_a64_peephole_core_sv(IrList, SafeSlotMin, HasJtblP, CallUseM, SvM) ->
+%% When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+xa_be_a64_peephole_core_sv_ex(IrList, SafeSlotMin, HasJtblP, CallUseM, SvM, RawMvP) ->
     case (IrList =:= nil orelse IrList =:= []) of
         true -> IrList;
         false ->
@@ -3329,7 +3366,17 @@ xa_be_a64_peephole_core_sv(IrList, SafeSlotMin, HasJtblP, CallUseM, SvM) ->
             Info = xa_be_a64_peep_label_info_ex(Ir1, #{}, #{}, #{}, #{}, #{}),
             Ir1s = xa_be_a64_peep_strip_unref_lbls(Ir1, al_nth(0, Info)),
             X16Ok = (not al_truthy(xa_be_a64_peep_x16_ue_p(Ir1s, nil))),
-            Cfg = al_vec([al_nth(0, Info), al_nth(1, Info), al_nth(2, Info), al_nth(3, Info), SvM, X16Ok]),
+            Cfg = al_vec([
+                al_nth(0, Info),
+                al_nth(1, Info),
+                case al_truthy(RawMvP) of
+                    true -> #{};
+                    false -> al_nth(2, Info)
+                end,
+                al_nth(3, Info),
+                SvM,
+                X16Ok
+            ]),
             Ir2 = xa_be_a64_peep_run_r6(
                 Ir1s,
                 Cfg,
@@ -3349,9 +3396,13 @@ xa_be_a64_peephole_core_sv(IrList, SafeSlotMin, HasJtblP, CallUseM, SvM) ->
             ),
             Ir2d = xa_be_a64_peep_strip_dead_blks(Ir2),
             FlagM2 = al_nth(1, xa_be_a64_peep_label_info_ex(Ir2d, #{}, #{}, #{}, #{}, #{})),
-            Ir3 = xa_be_a64_peep_dce_retarget(Ir2d, FlagM2, CallUseM),
+            Ir3 = xa_be_a64_peep_dce_retarget_ex(Ir2d, FlagM2, CallUseM, RawMvP),
             xa_be_a64_peep_mvclr_opt(Ir3, SvM)
     end.
+
+%% Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`).
+xa_be_a64_peephole_core_sv(IrList, SafeSlotMin, HasJtblP, CallUseM, SvM) ->
+    xa_be_a64_peephole_core_sv_ex(IrList, SafeSlotMin, HasJtblP, CallUseM, SvM, nil).
 
 %% Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
 xa_be_a64_peephole_core(IrList, SafeSlotMin, HasJtblP, CallUseM) ->

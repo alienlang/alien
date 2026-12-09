@@ -839,7 +839,8 @@ function xaWordRtArity5P(rtn) {
     "rt_b_secret_slot_aead_seal",
     "rt_b_secret_slot_aead_open",
     "rt_b_u8_vec_copy",
-    "rt_fbip_u8_vec_copy"
+    "rt_fbip_u8_vec_copy",
+    "rt_b_u8_vec_eq_range"
   );
 }
 
@@ -930,7 +931,8 @@ function xaWordAbiSelftest() {
     al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_copy", 5n)) &&
     al_truthy(xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_fill", 4n)) &&
-    al_truthy(xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4n)))) {
+    al_truthy(xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_eq_range", 5n)))) {
     return true;
   } else {
     throw new Error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");

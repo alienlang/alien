@@ -2480,7 +2480,7 @@ fn xav_t2_step_tok_x64(ins: Val, idx: i64, rmap: Val, pro_sp: Val, lbl_to_air: V
             let so = (if tmap.contains_key("sp") { xav_t2_parse_fp_off(tmap.get("sp")) } else { None });
             let t1 = (if (dst == 5) { xav_t2_drop_all_mem(map_keys(tmap), map_del(tmap, "sp")) } else { (if al_truthy(&(fixnump(so))) { map_put(tmap, "sp", concat("fp:", (al_wrap((so + 8))).to_string())) } else { tmap }) });
             map_put(t1, concat("g:", dst.to_string()), concat("inst:", idx.to_string()))
-        } else if ((op == 54) || (op == 55)) {
+        } else if ((op == 54) || (op == 55) || (op == 243) || (op == 244)) {
             xav_t2_step_tok_x64_default(ins, idx, xav_t2_drop_all_mem(map_keys(tmap), map_del(map_del(tmap, "hclean"), "f64clean")))
         } else if ((op == 4) &&
             (xav_list_len(ins) >= 3) &&

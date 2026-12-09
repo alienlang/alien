@@ -2079,7 +2079,7 @@ private func xavCheckInstOperands(_ ins: Any?, _ fnName: String, _ idx: Int64, _
         } else {
             return fnName + "@" + String(idx) + ": invalid push-i imm32"
         }
-    case 21, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 227, 228, 229, 230, 231, 232, 233, 234, 237:
+    case 21, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 227, 228, 229, 230, 231, 232, 233, 234, 237, 243, 244:
         if alen == 1 {
             return nil
         } else {

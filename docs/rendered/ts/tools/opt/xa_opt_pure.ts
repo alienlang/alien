@@ -452,6 +452,10 @@ export function xaoPureOpP(sym_2: unknown): unknown {
     {
       return true;
     }
+    case sym("u8-vec-eq-range"):
+    {
+      return true;
+    }
     case sym("u8-vec-find"):
     {
       return true;

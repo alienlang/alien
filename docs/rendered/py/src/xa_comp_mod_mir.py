@@ -1193,7 +1193,8 @@ def xa_air_m4b_rt_data_scalars(acc):
     __th_77 = xa_rt_data_q("rt_has_sha_ni", 0, __th_76)
     __th_78 = xa_rt_data_q("rt_has_sse42", 0, __th_77)
     __th_79 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_78)
-    return xa_rt_data_q("rt_nur_rsv_end", 0, __th_79)
+    __th_80 = xa_rt_data_q("rt_nur_rsv_end", 0, __th_79)
+    return xa_rt_data_q("rt_arena_epoch_gen", 0, __th_80)
 
 # Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 def xa_air_m4b_rt_data_cstrs(acc):

@@ -238,6 +238,9 @@ fun xaBeX64LvStep(ins: Any?, live: Any?, lblToBid: Any?, liveInM: Any?, callArit
         54L, 55L -> {
             return live or 194L
         }
+        243L, 244L -> {
+            return live or 131L
+        }
         56L, 77L, 78L, 189L, 139L -> {
             return (live and (131071L xor (1L shl cadr(ins)))) or (1L shl nth(2L, ins))
         }
@@ -428,6 +431,9 @@ fun xaBeX64LvBodyUd(revBody: Any?, u: Any?, k: Any?, callArityM: Any?): Any? {
             }
             54L, 55L -> {
                 return xaBeX64LvBodyUd(rem, u or 194L, k, callArityM)
+            }
+            243L, 244L -> {
+                return xaBeX64LvBodyUd(rem, u or 131L, k, callArityM)
             }
             57L, 58L, 67L -> {
                 return xaBeX64LvBodyUd(rem, u or (2L or (1L shl cadr(ins))), k, callArityM)

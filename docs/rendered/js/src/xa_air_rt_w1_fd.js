@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 60 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3263,6 +3263,110 @@ function xaAirRtW1fFbipU8VecFillRoutine() {
   ];
 }
 
+/**
+ * Checked byte-range equality between two u8-vecs: (u8-vec-eq-range a a-off b b-off count) -> bool.
+ * Validates both u8-vec receivers and unsigned bounds, charges Tier-1 sandbox fuel, and tailcalls the SIMD comparator.
+ */
+function xaAirRtW1fU8VecEqRangeRoutine() {
+  return [
+    sym("routine"),
+    "rt_b_u8_vec_eq_range",
+    [
+      [sym("a"), sym("val")],
+      [sym("aoff_v"), sym("val")],
+      [sym("b"), sym("val")],
+      [sym("boff_v"), sym("val")],
+      [sym("cnt_v"), sym("val")]
+    ],
+    sym("->"),
+    [sym("val")],
+    [
+      sym("let"),
+      [
+        [sym("aw"), sym("i64"), [sym("val->i64"), sym("a")]],
+        [sym("bw"), sym("i64"), [sym("val->i64"), sym("b")]]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), sym("aw"), 7n], 5n],
+        [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("aw")]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("aw")], -5n], 248n], 248n],
+        [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("aw")]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), sym("bw"), 7n], 5n],
+        [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("bw")]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("bw")], -5n], 248n], 248n],
+        [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("bw")]
+      ],
+      [
+        sym("if"),
+        [
+          sym("!="),
+          [
+            sym("and"),
+            [
+              sym("or"),
+              [sym("val->i64"), sym("aoff_v")],
+              [sym("or"), [sym("val->i64"), sym("boff_v")], [sym("val->i64"), sym("cnt_v")]]
+            ],
+            7n
+          ],
+          0n
+        ],
+        [sym("tailcall"), "rt_prim_oob_val"]
+      ],
+      [
+        sym("let"),
+        [
+          [sym("aoff"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("aoff_v")], 3n]],
+          [sym("boff"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("boff_v")], 3n]],
+          [sym("cnt"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("cnt_v")], 3n]],
+          [sym("alen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("aw")], 3n]],
+          [sym("blen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("bw")], 3n]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("u>"), sym("aoff"), sym("alen")],
+            [sym("u>"), sym("boff"), sym("blen")],
+            [sym("u>"), sym("cnt"), [sym("-"), sym("alen"), sym("aoff")]],
+            [sym("u>"), sym("cnt"), [sym("-"), sym("blen"), sym("boff")]]
+          ],
+          [sym("tailcall"), "rt_prim_oob_val"]
+        ],
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1n, [sym("shr"), sym("cnt"), 6n]]]
+        ],
+        [sym("if"), [sym("=="), sym("cnt"), 0n], [sym("ret"), [sym("true")]]],
+        [
+          sym("if"),
+          [sym("and"), [sym("=="), sym("aw"), sym("bw")], [sym("=="), sym("aoff"), sym("boff")]],
+          [sym("ret"), [sym("true")]]
+        ],
+        [
+          sym("tailcall"),
+          "rt_w1d_eq_bytes_val",
+          [sym("+"), [sym("+"), sym("aw"), 11n], sym("aoff")],
+          sym("cnt"),
+          [sym("+"), [sym("+"), sym("bw"), 11n], sym("boff")],
+          sym("cnt")
+        ]
+      ]
+    ]
+  ];
+}
+
 /** Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, and u8-vec word/copy/fill routines into one flat list. */
 function xaAirRtW1fRoutines() {
   return [
@@ -3313,7 +3417,8 @@ function xaAirRtW1fRoutines() {
     xaAirRtW1fFbipU8VecCopyRoutine(),
     xaAirRtW1fU8FillRoutine(),
     xaAirRtW1fU8VecFillRoutine(),
-    xaAirRtW1fFbipU8VecFillRoutine()
+    xaAirRtW1fFbipU8VecFillRoutine(),
+    xaAirRtW1fU8VecEqRangeRoutine()
   ];
 }
 

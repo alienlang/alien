@@ -2011,7 +2011,7 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                                     ((Argc =:= 4) andalso
                                                                         al_truthy(xa_str_in(Bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) orelse
                                                                     ((Argc =:= 5) andalso
-                                                                        al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) of
+                                                                        al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))) of
                                                                     true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);
                                                                     false -> case (xa_uq_ro_upd_idx(Bhn, Argc) >= 0) of
                                                                         true -> xa_uq_eval_ro_upd(Bhn, Args, xa_uq_ro_upd_idx(Bhn, Argc), Env, Dead, Uid, Kstk, State);

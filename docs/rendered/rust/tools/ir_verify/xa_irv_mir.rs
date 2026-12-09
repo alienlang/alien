@@ -927,12 +927,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 242) ||
+            (op > 244) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..242: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..244: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -2219,7 +2219,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 242) ||
+            (op > 244) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
@@ -2227,7 +2227,14 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
             (None, 0)
         } else {
             let (rmask, wmask, _xrm, _xwm) = xav_amir_rw_masks(ins);
-            let (d1, tk1) = (if ((op == 53) || (op == 54) || (op == 55) || (op == 59) || (op == 177) || (op == 178)) { (None, 0) } else { (if (op == 60) { {
+            let (d1, tk1) = (if ((op == 53) ||
+    (op == 54) ||
+    (op == 55) ||
+    (op == 243) ||
+    (op == 244) ||
+    (op == 59) ||
+    (op == 177) ||
+    (op == 178)) { (None, 0) } else { (if (op == 60) { {
     let tlbl = if (pairp(jtbls) && (!imap.is_none())) {
         xav_amir_jtbl_find_mov(imap, blk_start, al_wrap((idx - 1)), xav_i1(ins), 3)
     } else {
@@ -3726,6 +3733,9 @@ pub fn xav_amir_escape_src(ins: Vec<Val>) -> i64 {
         18 => {
             xav_i1(ins)
         }
+        243 | 244 => {
+            0
+        }
         _ => {
             -1
         }
@@ -4066,6 +4076,19 @@ pub fn xav_amir_implicit_mem_err(ins: Vec<Val>, fpm: XaiFpMap) -> String {
                 "rep movs writes through a rip-relative label address in rdi"
             } else if ((fpm.len() > 0) && (!((al_map_get_or(fpm, 37, 0) & 64) == 0))) {
                 "rep movs reads through a rip-relative label address in rsi"
+            } else {
+                ""
+            }
+        }
+        243 | 244 => {
+            if (!((xav_fp_mask(fpm) & 128) == 0)) {
+                "rep stos through a frame-derived rdi"
+            } else if al_truthy(&(xav_tc_any_p(fpm, 128, 0))) {
+                "rep stos through a thread-context rdi"
+            } else if ((fpm.len() > 0) && (!((al_map_get_or(fpm, 36, 0) & 128) == 0))) {
+                "rep stos through a local code label or jump-table rdi"
+            } else if ((fpm.len() > 0) && (!((al_map_get_or(fpm, 37, 0) & 128) == 0))) {
+                "rep stos writes through a rip-relative label address in rdi"
             } else {
                 ""
             }

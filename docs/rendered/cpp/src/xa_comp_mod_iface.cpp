@@ -4642,6 +4642,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{103}:
       case int64_t{104}:
       case int64_t{105}:
+      case int64_t{243}:
+      case int64_t{244}:
       {
         return acc;
       }

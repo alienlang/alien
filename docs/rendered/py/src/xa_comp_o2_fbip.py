@@ -843,6 +843,22 @@ def xa_o2_vlin_safe_read_push(hn, args, active, shad, funs, rem):
             al_equal(hn, "u8-vec-find") and
             al_truthy(xa_o2_is_var_p(head(args), active))):
             return cons(True, cons([nth(1, args), None, active, shad], cons([nth(2, args), None, active, shad], rem)))
+        elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-eq-range")):
+            a0 = head(args)
+            a2 = nth(2, args)
+            o1 = [nth(1, args), None, active, shad]
+            o3 = [nth(3, args), None, active, shad]
+            o4 = [nth(4, args), None, active, shad]
+            base = cons(o1, cons(o3, cons(o4, rem)))
+            if al_truthy(xa_o2_is_var_p(a0, active)):
+                if al_truthy(xa_o2_is_var_p(a2, active)):
+                    return cons(True, base)
+                else:
+                    return cons(True, cons([a2, None, active, shad], base))
+            elif al_truthy(xa_o2_is_var_p(a2, active)):
+                return cons(True, cons([a0, None, active, shad], base))
+            else:
+                return None
         else:
             return None
 

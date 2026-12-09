@@ -3021,7 +3021,7 @@ xav_t2_step_tok_x64(Ins, Idx, Rmap, ProSp, LblToAir, Tmap) ->
                                                     end
                                                 end,
                                                 al_put(T1, ("g:" ++ al_str(Dst)), ("inst:" ++ al_str(Idx)));
-                                                false -> case ((Op =:= 54) orelse (Op =:= 55)) of
+                                                false -> case ((Op =:= 54) orelse (Op =:= 55) orelse (Op =:= 243) orelse (Op =:= 244)) of
                                                     true -> xav_t2_step_tok_x64_default(
                                                         Ins,
                                                         Idx,

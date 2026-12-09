@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 56 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2593,6 +2593,156 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
+/// Verify AArch64 `raw-mv` peephole/liveness/RCS invariants: `(str-x 31 28 224)` after an unknown call must NEVER kill
+/// live `x1..x7` return lanes, enable `ret1-m` `fold-mov-cmp-br`, or narrow the RCS/peephole `ret` exit-live masks.
+/// Every case also runs the legacy (`raw-mv-p = nil`) path and requires it to differ, so no check passes vacuously.
+[[nodiscard]] AlVal xa_be_a64_raw_mv_peep_selftest() {
+  const auto dce_ir = sexp(
+    sexp(al_sym("lbl"), "rmv_dce"),
+    sexp(al_sym("bl"), "xfn_rmv_callee"),
+    sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+    sexp(al_sym("movz"), int64_t{1}, int64_t{5}, int64_t{0}),
+    sexp(al_sym("movz"), int64_t{2}, int64_t{7}, int64_t{0}),
+    sexp(al_sym("ret"))
+  );
+  const auto dce_rmv = xa_be_a64_peephole_core_sv_ex(
+    dce_ir,
+    int64_t{-1000000000},
+    true,
+    nullptr,
+    nullptr,
+    true
+  );
+  const auto dce_sv = xa_be_a64_peephole_core_sv_ex(
+    dce_ir,
+    int64_t{-1000000000},
+    true,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto r1_ir = sexp(
+    sexp(al_sym("lbl"), "rmv_ret1"),
+    sexp(al_sym("mov-rr"), int64_t{1}, int64_t{0}),
+    sexp(al_sym("cmp-i"), int64_t{1}, int64_t{0}),
+    sexp(al_sym("bcond"), "eq", int64_t{10}),
+    sexp(al_sym("movz"), int64_t{1}, int64_t{9}, int64_t{0}),
+    sexp(al_sym("ret")),
+    sexp(al_sym("lbl"), int64_t{10}),
+    sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+    sexp(al_sym("ret"))
+  );
+  const auto r1_rmv = xa_be_a64_peephole_core_sv_ex(r1_ir, int64_t{-1000000000}, true, nullptr, nullptr, true);
+  const auto r1_sv = xa_be_a64_peephole_core_sv_ex(
+    r1_ir,
+    int64_t{-1000000000},
+    true,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto ex_ir = sexp(
+    sexp(al_sym("lbl"), "rmv_ex"),
+    sexp(al_sym("bl"), "xfn_rmv_callee"),
+    sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+    sexp(al_sym("ret"))
+  );
+  const auto pb_rmv = al_head(al_nth(int64_t{0}, xa_be_a64_peep_split_blks_ex(
+    ex_ir,
+    int64_t{0},
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    int64_t{477630463},
+    int64_t{477626369},
+    nullptr,
+    true,
+    nullptr,
+    AlMap{},
+    nullptr
+  )));
+  const auto pb_sv = al_head(al_nth(int64_t{0}, xa_be_a64_peep_split_blks_ex(
+    ex_ir,
+    int64_t{0},
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    int64_t{477630463},
+    int64_t{477626369},
+    nullptr,
+    nullptr,
+    nullptr,
+    AlMap{},
+    nullptr
+  )));
+  const auto rb_rmv = al_head(al_head(xa_be_a64_rcs_split_blks_ex(
+    ex_ir,
+    int64_t{0},
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    true,
+    AlMap{},
+    nullptr
+  )));
+  const auto rb_sv = al_head(al_head(xa_be_a64_rcs_split_blks_ex(
+    ex_ir,
+    int64_t{0},
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    nullptr,
+    AlMap{},
+    nullptr
+  )));
+  return al_and(
+    xa_be_a64_ir_has_exact_op_p(
+      dce_rmv,
+      sexp(al_sym("movz"), int64_t{1}, int64_t{5}, int64_t{0})
+    ),
+    [&]() -> AlVal {
+      return al_and(
+        xa_be_a64_ir_has_exact_op_p(
+          dce_rmv,
+          sexp(al_sym("movz"), int64_t{2}, int64_t{7}, int64_t{0})
+        ),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_truthy(xa_be_a64_ir_has_exact_op_p(
+              dce_sv,
+              sexp(al_sym("movz"), int64_t{1}, int64_t{5}, int64_t{0})
+            )))),
+            [&]() -> AlVal {
+              return al_and(
+                xa_be_a64_ir_has_exact_op_p(r1_rmv, sexp(al_sym("mov-rr"), int64_t{1}, int64_t{0})),
+                [&]() -> AlVal {
+                  return ((!(al_truthy(xa_be_a64_ir_has_exact_op_p(r1_sv, sexp(al_sym("mov-rr"), int64_t{1}, int64_t{0}))))) &&
+                    (al_nth(int64_t{5}, pb_rmv) == int64_t{536346879}) &&
+                    (al_nth(int64_t{5}, pb_sv) == int64_t{536346625}) &&
+                    (al_nth(int64_t{5}, rb_rmv) == int64_t{536346879}) &&
+                    (al_nth(int64_t{5}, rb_sv) == int64_t{536346625}));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
 /// Check segment of `xa-be-a64-selftest`: Encoder bit-pattern spot checks
 /// Evaluates bindings `_r16-pair` through `_e4d` in order and returns the list (lmod cmod0 fmap irs ir-arith ir-reg mfr mfn cas-ir) consumed by later checks.
 // local
@@ -2609,6 +2759,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       return true;
     } else {
       throw std::runtime_error(al_str("a64 R16 branch range selftest failed"));
+    }
+  }();
+  [[maybe_unused]] const auto _raw_mv_peep = [&]() -> AlVal {
+    if (al_truthy(xa_be_a64_raw_mv_peep_selftest())) {
+      return true;
+    } else {
+      throw std::runtime_error(al_str("a64 raw-mv peephole selftest failed"));
     }
   }();
   [[maybe_unused]] const auto _acr_bss_check = [&]() -> AlVal {

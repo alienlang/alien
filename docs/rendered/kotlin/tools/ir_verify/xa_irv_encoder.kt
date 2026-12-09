@@ -627,7 +627,9 @@ private fun xavGenFpxOps(acc: List<Any?>): List<Any?> {
             listOf(232L),
             listOf(233L),
             listOf(234L),
-            listOf(237L)
+            listOf(237L),
+            listOf(243L),
+            listOf(244L)
         ),
         __th_16
     )

@@ -410,7 +410,7 @@ fun xavAmirJtblLoadSite(imap: XaiInstVec, s: Long, cur: Long, dstReg: Long, rem:
                         return Pair(-1L, null)
                     }
                 }
-                (op == 9L || op == 59L || op == 53L || op == 54L || op == 55L) -> {
+                (op == 9L || op == 59L || op == 53L || op == 54L || op == 55L || op == 243L || op == 244L) -> {
                     return Pair(-1L, null)
                 }
                 !((xavGprWriteSuperset(ins) and xavBitm(dstReg)) == 0L) -> {
@@ -1666,7 +1666,8 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                 }
                 (nm == "rt_b_uring_ring_pwrite_sync" ||
                     nm == "rt_b_u8_vec_copy_str_2d" ||
-                    nm == "rt_b_u8_vec_copy") -> {
+                    nm == "rt_b_u8_vec_copy" ||
+                    nm == "rt_b_u8_vec_eq_range") -> {
                     return 5L
                 }
                 (nm == "rt_b_unix_read_line_bounded" ||
@@ -2846,6 +2847,13 @@ fun xavAmirClobSlotErr(ins: List<Any?>, mkind: Long, base: Long, disp: Long, wid
                 return "rep movs over the frame while a call-clobbered spill is live"
             }
         }
+        (op == 243L || op == 244L) -> {
+            if ((xavFpBaseEa(7L, rsp, framed, fpm)) == null) {
+                return ""
+            } else {
+                return "rep stos over the frame while a call-clobbered spill is live"
+            }
+        }
         op == 19L -> {
             if (xavAmirClobRangeP(rslots, rsp + 8L, 8L)) {
                 return "pop of a call-clobbered spill slot"
@@ -2919,6 +2927,9 @@ fun xavAmirClobDeadErr(ins: List<Any?>, mkind: Long, base: Long, rsp: Long, fram
             }
             ((op == 54L || op == 55L) && !((c0 and 194L) == 0L)) -> {
                 return "rep movs through call-clobbered rcx/rsi/rdi"
+            }
+            ((op == 243L || op == 244L) && !((c0 and 131L) == 0L)) -> {
+                return "rep stos through call-clobbered rax/rcx/rdi"
             }
             (op == 53L && !((c0 and 1989L) == 0L)) -> {
                 return "call-clobbered register passed to syscall"

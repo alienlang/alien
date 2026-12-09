@@ -3158,6 +3158,12 @@ func xaireTcSlotInfo(name string) XaaeAnyList {
 		return []any{65488, nil}
 	} else if alEqual(name, "arena-depth") {
 		return []any{65496, nil}
+	} else if alEqual(name, "arena-epoch") {
+		return []any{70112, nil}
+	} else if alEqual(name, "arena-epoch-gen") {
+		return []any{70120, nil}
+	} else if alEqual(name, "arena-epochs") {
+		return []any{72192, nil}
 	} else if alEqual(name, "errbuf") {
 		return []any{65536, nil}
 	} else if alEqual(name, "efw") {
@@ -3197,6 +3203,8 @@ func xaireTcSlotQwords(name string) int64 {
 		return 6836
 	} else if alEqual(name, "arena-stack") {
 		return 256
+	} else if alEqual(name, "arena-epochs") {
+		return 64
 	} else if alEqual(name, "errbuf") {
 		return 128
 	} else if alEqual(name, "efw") {

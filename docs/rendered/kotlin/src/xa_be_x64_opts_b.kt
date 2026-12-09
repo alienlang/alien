@@ -774,6 +774,9 @@ fun xaBeX64RcsDefMask(ins: Any?, lblToBid: Any?): Any? {
         54L, 55L -> {
             return 194L
         }
+        243L, 244L -> {
+            return 131L
+        }
         57L, 58L, 67L -> {
             return 2L or (1L shl nth(1L, ins))
         }
@@ -889,7 +892,7 @@ fun xaBeX64RcsR(r: Any?, remapM: Any?): Any? {
 fun xaBeX64RcsSubstIns(ins: Any?, remapM: Any?): Any? {
     val op = ins.first
     when (op) {
-        0L, 5L, 6L, 7L, 8L, 9L, 20L, 21L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 52L, 53L, 54L, 55L, 68L, 75L, 186L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 99L, 100L, 101L, 102L, 103L, 104L, 105L, 108L, 109L, 110L, 112L, 113L, 116L, 117L, 118L, 119L, 123L, 124L, 125L, 129L, 130L, 131L, 133L, 150L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 172L, 173L, 174L, 175L, 176L, 179L, 180L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L -> {
+        0L, 5L, 6L, 7L, 8L, 9L, 20L, 21L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 52L, 53L, 54L, 55L, 243L, 244L, 68L, 75L, 186L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 99L, 100L, 101L, 102L, 103L, 104L, 105L, 108L, 109L, 110L, 112L, 113L, 116L, 117L, 118L, 119L, 123L, 124L, 125L, 129L, 130L, 131L, 133L, 150L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 172L, 173L, 174L, 175L, 176L, 179L, 180L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L -> {
             return ins
         }
         1L -> {
@@ -1098,6 +1101,8 @@ fun xaBeX64RcsCanStripFrameP(xs: Any?, seenPro: Any?): Any? {
                         op == 52L ||
                         op == 54L ||
                         op == 55L ||
+                        op == 243L ||
+                        op == 244L ||
                         op == 68L ||
                         op == 75L ||
                         op == 186L ||
@@ -3983,6 +3988,8 @@ private fun xaBeX64CrfBadInsP(ins: Any?): Any? {
             op == 53L ||
             op == 54L ||
             op == 55L ||
+            op == 243L ||
+            op == 244L ||
             op == 59L ||
             op == 60L ||
             op == 103L ||
@@ -5508,7 +5515,7 @@ fun xaBeX64XsFrameWrite(ins: Any?): Any? {
                 return null
             }
         }
-        54L, 55L -> {
+        54L, 55L, 243L, 244L -> {
             return "all"
         }
         else -> {

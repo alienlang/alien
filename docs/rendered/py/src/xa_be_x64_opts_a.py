@@ -197,6 +197,8 @@ def xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
         return ((live & (131071 ^ 4)) | 1)
     elif al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55):
         return (live | 194)
+    elif al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
+        return (live | 131)
     elif al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 139):
         return ((live & (131071 ^ al_wrap((1 << (head(tail(ins)) & 63))))) | al_wrap((1 << (nth(2, ins) & 63))))
     elif al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 67):
@@ -315,6 +317,8 @@ def xa_be_x64_lv_body_ud(rev_body, u, k, call_arity_m):
             return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 4)) | 1), (k | 4), call_arity_m)
         elif al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55):
             return xa_be_x64_lv_body_ud(rem, (u | 194), k, call_arity_m)
+        elif al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
+            return xa_be_x64_lv_body_ud(rem, (u | 131), k, call_arity_m)
         elif al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 67):
             return xa_be_x64_lv_body_ud(rem, (u | (2 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)
         elif al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64):

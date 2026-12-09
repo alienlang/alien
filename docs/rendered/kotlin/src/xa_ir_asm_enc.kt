@@ -122,7 +122,7 @@ fun xaInstSize(ins: Any?, pos: Any?): Any? {
         5L -> {
             return 6L
         }
-        6L, 8L, 52L, 53L, 54L, 68L, 75L, 228L, 231L, 233L, 234L -> {
+        6L, 8L, 52L, 53L, 54L, 68L, 75L, 228L, 231L, 233L, 234L, 243L -> {
             return 2L
         }
         7L, 9L, 69L, 79L, 80L, 92L, 93L -> {
@@ -388,7 +388,7 @@ fun xaInstSize(ins: Any?, pos: Any?): Any? {
                 return 2L
             }
         }
-        1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 55L, 56L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 182L -> {
+        1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 55L, 56L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 182L, 244L -> {
             return 3L
         }
         else -> {
@@ -1134,6 +1134,12 @@ private fun xaEncInstRawHigh(ins: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any
         }
         242L -> {
             return xaEnc0f38XxRaw(202L, nth(1L, ins), nth(2L, ins), acc)
+        }
+        243L -> {
+            return Pair(xaPk2(243L, 170L), acc)
+        }
+        244L -> {
+            return Pair(xaPk3(243L, 72L, 171L), acc)
         }
         161L -> {
             return xaEncVexRrrPpRaw(2L, 1L, 1L, 0L, 185L, nth(1L, ins), nth(2L, ins), nth(3L, ins), acc)

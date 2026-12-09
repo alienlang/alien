@@ -129,7 +129,7 @@ def xa_inst_size(ins, pos):
         return xa_movri_size(nth(1, ins), nth(2, ins))
     elif al_equal(__xar_case_k, 5):
         return 6
-    elif al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 234):
+    elif al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 234) or al_equal(__xar_case_k, 243):
         return 2
     elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93):
         return 5
@@ -314,7 +314,7 @@ def xa_inst_size(ins, pos):
             return 3
         else:
             return 2
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 182):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 182) or al_equal(__xar_case_k, 244):
         return 3
     else:
         return xa_x64_mir_unknown_err(head(ins))
@@ -803,6 +803,10 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         return xa_enc_0f38_xx_raw(201, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 242):
         return xa_enc_0f38_xx_raw(202, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 243):
+        return cons(xa_pk2(243, 170), acc)
+    elif al_equal(__xar_case_k, 244):
+        return cons(xa_pk3(243, 72, 171), acc)
     elif al_equal(__xar_case_k, 161):
         return xa_enc_vex_rrr_pp_raw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 162):

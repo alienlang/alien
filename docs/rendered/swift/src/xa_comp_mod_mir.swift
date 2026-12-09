@@ -1389,7 +1389,8 @@ func xaAirM4bRtDataScalars(_ acc: Any?) -> Any? {
     let __th_77 = xaRtDataQ("rt_has_sha_ni", 0, __th_76)
     let __th_78 = xaRtDataQ("rt_has_sse42", 0, __th_77)
     let __th_79 = xaRtDataQ("rt_nur_rsv_base", 0, __th_78)
-    return xaRtDataQ("rt_nur_rsv_end", 0, __th_79)
+    let __th_80 = xaRtDataQ("rt_nur_rsv_end", 0, __th_79)
+    return xaRtDataQ("rt_arena_epoch_gen", 0, __th_80)
 }
 
 /// Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.

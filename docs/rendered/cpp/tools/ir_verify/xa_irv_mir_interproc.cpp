@@ -900,6 +900,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (op == int64_t{53}) ||
     (op == int64_t{54}) ||
     (op == int64_t{55}) ||
+    (op == int64_t{243}) ||
+    (op == int64_t{244}) ||
     (op == int64_t{72}) ||
     (op == int64_t{73}) ||
     (op == int64_t{74}) ||
@@ -1032,6 +1034,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (op == int64_t{53}) ||
       (op == int64_t{54}) ||
       (op == int64_t{55}) ||
+      (op == int64_t{243}) ||
+      (op == int64_t{244}) ||
       (op == int64_t{148})) {
       return false;
     } else if ((op == int64_t{1}) &&
@@ -1300,6 +1304,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (op == int64_t{53}) ||
       (op == int64_t{54}) ||
       (op == int64_t{55}) ||
+      (op == int64_t{243}) ||
+      (op == int64_t{244}) ||
       (op == int64_t{59}) ||
       (op == int64_t{60}) ||
       (op == int64_t{103}) ||
@@ -1412,6 +1418,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if ((op == int64_t{53}) ||
     (op == int64_t{54}) ||
     (op == int64_t{55}) ||
+    (op == int64_t{243}) ||
+    (op == int64_t{244}) ||
     (op == int64_t{72}) ||
     (op == int64_t{73}) ||
     (op == int64_t{74})) {
@@ -3625,6 +3633,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (op == int64_t{71}) ||
       (op == int64_t{54}) ||
       (op == int64_t{55}) ||
+      (op == int64_t{243}) ||
+      (op == int64_t{244}) ||
       (!(xw == int64_t{0})))) {
     return std::make_tuple(s, xav_env_unbounded());
   } else if (mk >= int64_t{1}) {
@@ -5474,6 +5484,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if ((op == int64_t{53}) ||
       (op == int64_t{54}) ||
       (op == int64_t{55}) ||
+      (op == int64_t{243}) ||
+      (op == int64_t{244}) ||
       (op == int64_t{59}) ||
       (op == int64_t{70}) ||
       (op == int64_t{71}) ||

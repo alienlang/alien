@@ -8525,22 +8525,46 @@ pub fn xa_air_rt_w1d_strbuf_freeze_routines() -> Val {
                                     0
                                 ]
                             ],
+                            vec![sym("old"), sym("i64"), 0]
+                        ],
+                        vec![
+                            sym("if"),
                             vec![
-                                sym("old"),
-                                sym("i64"),
+                                sym("and"),
+                                vec![sym("=="), sym("young"), 0],
+                                vec![sym("or"), vec![sym("=="), sym("mode"), 0], vec![sym("=="), sym("mode"), 3]],
+                                vec![sym("u>="), sym("obj"), vec![sym("tc-load"), sym("old-start")]],
+                                vec![sym("u<"), sym("obj"), vec![sym("tc-load"), sym("old-bump")]]
+                            ],
+                            vec![
+                                sym("if"),
                                 vec![
-                                    sym("if"),
+                                    sym("and"),
+                                    vec![sym("=="), sym("ab"), 0],
+                                    vec![sym("=="), vec![sym("tc-load"), sym("arena-depth")], 0]
+                                ],
+                                vec![sym("set!"), sym("old"), 1],
+                                vec![
+                                    sym("let"),
+                                    vec![vec![sym("ep"), sym("i64"), vec![sym("tc-load"), sym("arena-epoch")]]],
                                     vec![
-                                        sym("and"),
-                                        vec![sym("=="), sym("young"), 0],
-                                        vec![sym("=="), sym("ab"), 0],
-                                        vec![sym("=="), vec![sym("tc-load"), sym("arena-depth")], 0],
-                                        vec![sym("or"), vec![sym("=="), sym("mode"), 0], vec![sym("=="), sym("mode"), 3]],
-                                        vec![sym("u>="), sym("obj"), vec![sym("tc-load"), sym("old-start")]],
-                                        vec![sym("u<"), sym("obj"), vec![sym("tc-load"), sym("old-bump")]]
-                                    ],
-                                    1,
-                                    0
+                                        sym("if"),
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("!="), sym("ep"), 0],
+                                            vec![
+                                                sym("u>="),
+                                                vec![sym("-"), sym("end"), sym("obj")],
+                                                vec![sym("+"), vec![sym("load"), sym("i64"), sym("p"), 11], 33]
+                                            ],
+                                            vec![
+                                                sym("=="),
+                                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("end"), 8]], 0],
+                                                sym("ep")
+                                            ]
+                                        ],
+                                        vec![sym("set!"), sym("old"), 1]
+                                    ]
                                 ]
                             ]
                         ],
@@ -8644,6 +8668,163 @@ pub fn xa_air_rt_w1d_strbuf_freeze_routines() -> Val {
                         ]
                     ]
                 ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1d_strbuf_alloc_slow",
+            vec![vec![sym("cap"), sym("i64")], vec![sym("n"), sym("i64")], vec![sym("size"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_alloc", sym("size")]],
+                    vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("p")]]
+                ],
+                vec![sym("store"), sym("i64"), sym("pp"), 0, vec![sym("or"), vec![sym("shl"), sym("size"), 8], 208]],
+                vec![sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                vec![sym("store"), sym("i64"), sym("pp"), 16, sym("cap")],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![
+                        sym("memset"),
+                        vec![sym("ptr+"), sym("pp"), 24],
+                        vec![sym("trunc"), sym("i8"), 0],
+                        vec![sym("-"), sym("size"), 24]
+                    ]
+                ],
+                vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1d_strbuf_alloc_arena",
+            vec![vec![sym("cap"), sym("i64")], vec![sym("n"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![
+                    sym("tailcall"),
+                    "rt_w1d_strbuf_alloc_slow",
+                    sym("cap"),
+                    sym("n"),
+                    vec![sym("and"), vec![sym("+"), sym("cap"), 32], -8]
+                ]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("size"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("cap"), 40], -8]],
+                    vec![sym("ep"), sym("i64"), vec![sym("tc-load"), sym("arena-epoch")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("ep"), 0],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("gen"), sym("i64"), vec![sym("tc-load"), sym("arena-epoch-gen")]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("<="), vec![sym("sext"), sym("i64"), vec![sym("trunc"), sym("i32"), sym("gen")]], 0],
+                            vec![sym("tailcall"), "rt_w1d_strbuf_alloc_arena_slow", sym("cap"), sym("n"), sym("size")]
+                        ],
+                        vec![sym("set!"), sym("ep"), vec![sym("+"), sym("gen"), 1]],
+                        vec![sym("tc-store"), sym("arena-epoch-gen"), sym("ep")],
+                        vec![sym("tc-store"), sym("arena-epoch"), sym("ep")]
+                    ]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("cur"), sym("i64"), vec![sym("hp-get")]],
+                        vec![sym("nxt"), sym("i64"), vec![sym("+"), sym("cur"), sym("size")]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("u>="), sym("nxt"), sym("cur")],
+                            vec![sym("u<="), sym("nxt"), vec![sym("hl-get")]]
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("cur")]]],
+                            vec![sym("hp-set"), sym("nxt")],
+                            vec![sym("store"), sym("i64"), sym("pp"), 0, vec![sym("or"), vec![sym("shl"), sym("size"), 8], 208]],
+                            vec![sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                            vec![sym("store"), sym("i64"), sym("pp"), 16, sym("cap")],
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("nxt"), 8]], 0, sym("ep")],
+                            vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("cur"), 5]]]
+                        ]
+                    ],
+                    vec![sym("tailcall"), "rt_w1d_strbuf_alloc_arena_slow", sym("cap"), sym("n"), sym("size")]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1d_strbuf_alloc_arena_slow",
+            vec![vec![sym("cap"), sym("i64")], vec![sym("n"), sym("i64")], vec![sym("size"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("ep"), sym("i64"), vec![sym("tc-load"), sym("arena-epoch")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("ep"), 0],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("gen"), sym("i64"), vec![sym("tc-load"), sym("arena-epoch-gen")]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("<="), vec![sym("sext"), sym("i64"), vec![sym("trunc"), sym("i32"), sym("gen")]], 0],
+                            vec![
+                                sym("set!"),
+                                sym("gen"),
+                                vec![
+                                    sym("+"),
+                                    vec![
+                                        sym("xadd"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_arena_epoch_gen"]],
+                                        0,
+                                        4294967296
+                                    ],
+                                    4294967296
+                                ]
+                            ]
+                        ],
+                        vec![sym("set!"), sym("ep"), vec![sym("+"), sym("gen"), 1]],
+                        vec![sym("tc-store"), sym("arena-epoch-gen"), sym("ep")],
+                        vec![sym("tc-store"), sym("arena-epoch"), sym("ep")]
+                    ]
+                ]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_alloc", sym("size")]],
+                    vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("p")]]
+                ],
+                vec![sym("store"), sym("i64"), sym("pp"), 0, vec![sym("or"), vec![sym("shl"), sym("size"), 8], 208]],
+                vec![sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                vec![sym("store"), sym("i64"), sym("pp"), 16, sym("cap")],
+                vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("+"), sym("p"), vec![sym("-"), sym("size"), 8]]],
+                    0,
+                    vec![sym("tc-load"), sym("arena-epoch")]
+                ],
+                vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
             ]
         ]
     ]

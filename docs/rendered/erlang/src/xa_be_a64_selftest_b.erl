@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 56 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -1621,6 +1621,90 @@ xa_be_a64_selftest() ->
 )))
     end.
 
+%% Verify AArch64 `raw-mv` peephole/liveness/RCS invariants: `(str-x 31 28 224)` after an unknown call must NEVER kill
+%% live `x1..x7` return lanes, enable `ret1-m` `fold-mov-cmp-br`, or narrow the RCS/peephole `ret` exit-live masks.
+%% Every case also runs the legacy (`raw-mv-p = nil`) path and requires it to differ, so no check passes vacuously.
+xa_be_a64_raw_mv_peep_selftest() ->
+    DceIr = [
+        [lbl, "rmv_dce"],
+        [bl, "xfn_rmv_callee"],
+        ['str-x', 31, 28, 224],
+        [movz, 1, 5, 0],
+        [movz, 2, 7, 0],
+        [ret]
+    ],
+    DceRmv = xa_be_a64_peephole_core_sv_ex(DceIr, -1000000000, true, nil, nil, true),
+    DceSv = xa_be_a64_peephole_core_sv_ex(DceIr, -1000000000, true, nil, nil, nil),
+    R1Ir = [
+        [lbl, "rmv_ret1"],
+        ['mov-rr', 1, 0],
+        ['cmp-i', 1, 0],
+        [bcond, "eq", 10],
+        [movz, 1, 9, 0],
+        [ret],
+        [lbl, 10],
+        ['str-x', 31, 28, 224],
+        [ret]
+    ],
+    R1Rmv = xa_be_a64_peephole_core_sv_ex(R1Ir, -1000000000, true, nil, nil, true),
+    R1Sv = xa_be_a64_peephole_core_sv_ex(R1Ir, -1000000000, true, nil, nil, nil),
+    ExIr = [[lbl, "rmv_ex"], [bl, "xfn_rmv_callee"], ['str-x', 31, 28, 224], [ret]],
+    PbRmv = al_car(al_nth(0, xa_be_a64_peep_split_blks_ex(
+    ExIr,
+    0,
+    nil,
+    nil,
+    nil,
+    0,
+    0,
+    477630463,
+    477626369,
+    nil,
+    true,
+    nil,
+    #{},
+    nil
+))),
+    PbSv = al_car(al_nth(0, xa_be_a64_peep_split_blks_ex(
+    ExIr,
+    0,
+    nil,
+    nil,
+    nil,
+    0,
+    0,
+    477630463,
+    477626369,
+    nil,
+    nil,
+    nil,
+    #{},
+    nil
+))),
+    RbRmv = al_car(al_car(xa_be_a64_rcs_split_blks_ex(ExIr, 0, nil, nil, nil, 0, 0, 0, nil, true, #{}, nil))),
+    RbSv = al_car(al_car(xa_be_a64_rcs_split_blks_ex(ExIr, 0, nil, nil, nil, 0, 0, 0, nil, nil, #{}, nil))),
+    case al_truthy(xa_be_a64_ir_has_exact_op_p(DceRmv, [movz, 1, 5, 0])) of
+        true ->
+            case al_truthy(xa_be_a64_ir_has_exact_op_p(DceRmv, [movz, 2, 7, 0])) of
+                true ->
+                    case (not al_truthy(xa_be_a64_ir_has_exact_op_p(DceSv, [movz, 1, 5, 0]))) of
+                        true ->
+                            case al_truthy(xa_be_a64_ir_has_exact_op_p(R1Rmv, ['mov-rr', 1, 0])) of
+                                true ->
+                                    ((not al_truthy(xa_be_a64_ir_has_exact_op_p(R1Sv, ['mov-rr', 1, 0]))) andalso
+                                        (al_nth(5, PbRmv) =:= 536346879) andalso
+                                        (al_nth(5, PbSv) =:= 536346625) andalso
+                                        (al_nth(5, RbRmv) =:= 536346879) andalso
+                                        (al_nth(5, RbSv) =:= 536346625));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Check segment of `xa-be-a64-selftest`: Encoder bit-pattern spot checks
 %% Evaluates bindings `_r16-pair` through `_e4d` in order and returns the list (lmod cmod0 fmap irs ir-arith ir-reg mfr mfn cas-ir) consumed by later checks.
 % local
@@ -1632,6 +1716,10 @@ xa_be_a64_selftest_encoder_bit_pattern_spot() ->
     _R16Branch = case al_truthy(xa_be_a64_r16_branch_selftest()) of
         true -> true;
         false -> error("a64 R16 branch range selftest failed")
+    end,
+    _RawMvPeep = case al_truthy(xa_be_a64_raw_mv_peep_selftest()) of
+        true -> true;
+        false -> error("a64 raw-mv peephole selftest failed")
     end,
     _AcrBssCheck = case al_truthy(xa_be_a64_acr_bss_selftest()) of
         true -> true;

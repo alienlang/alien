@@ -3471,7 +3471,7 @@ pub fn xa_lean_push_movimm(dst: Val, imm: Val, acc: Val) -> Val {
 pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 21 | 46 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 => {
+        0 | 21 | 46 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 243 | 244 => {
             acc
         }
         191 => {

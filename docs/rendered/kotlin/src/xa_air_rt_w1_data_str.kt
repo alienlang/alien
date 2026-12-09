@@ -6915,22 +6915,34 @@ fun xaAirRtW1dStrbufFreezeRoutines(): Any? {
                                     0L
                                 )
                             ),
+                            listOf("old", "i64", 0L)
+                        ),
+                        listOf(
+                            "if",
                             listOf(
-                                "old",
-                                "i64",
+                                "and",
+                                listOf("==", "young", 0L),
+                                listOf("or", listOf("==", "mode", 0L), listOf("==", "mode", 3L)),
+                                listOf("u>=", "obj", listOf("tc-load", "old-start")),
+                                listOf("u<", "obj", listOf("tc-load", "old-bump"))
+                            ),
+                            listOf(
+                                "if",
+                                listOf("and", listOf("==", "ab", 0L), listOf("==", listOf("tc-load", "arena-depth"), 0L)),
+                                listOf("set!", "old", 1L),
                                 listOf(
-                                    "if",
+                                    "let",
+                                    listOf(listOf("ep", "i64", listOf("tc-load", "arena-epoch"))),
                                     listOf(
-                                        "and",
-                                        listOf("==", "young", 0L),
-                                        listOf("==", "ab", 0L),
-                                        listOf("==", listOf("tc-load", "arena-depth"), 0L),
-                                        listOf("or", listOf("==", "mode", 0L), listOf("==", "mode", 3L)),
-                                        listOf("u>=", "obj", listOf("tc-load", "old-start")),
-                                        listOf("u<", "obj", listOf("tc-load", "old-bump"))
-                                    ),
-                                    1L,
-                                    0L
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf("!=", "ep", 0L),
+                                            listOf("u>=", listOf("-", "end", "obj"), listOf("+", listOf("load", "i64", "p", 11L), 33L)),
+                                            listOf("==", listOf("load", "i64", listOf("i64->ptr", listOf("-", "end", 8L)), 0L), "ep")
+                                        ),
+                                        listOf("set!", "old", 1L)
+                                    )
                                 )
                             )
                         ),
@@ -7028,6 +7040,151 @@ fun xaAirRtW1dStrbufFreezeRoutines(): Any? {
                         )
                     )
                 )
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_w1d_strbuf_alloc_slow",
+            listOf(listOf("cap", "i64"), listOf("n", "i64"), listOf("size", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("p", "i64", listOf("call", "rt_alloc", "size")),
+                    listOf("pp", "ptr", listOf("i64->ptr", "p"))
+                ),
+                listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "size", 8L), 208L)),
+                listOf("store", "i64", "pp", 8L, "n"),
+                listOf("store", "i64", "pp", 16L, "cap"),
+                listOf(
+                    "if",
+                    listOf("==", listOf("tc-load", "sandbox"), 2L),
+                    listOf("memset", listOf("ptr+", "pp", 24L), listOf("trunc", "i8", 0L), listOf("-", "size", 24L))
+                ),
+                listOf("ret", listOf("i64->val", listOf("or", "p", 5L)))
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_w1d_strbuf_alloc_arena",
+            listOf(listOf("cap", "i64"), listOf("n", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "if",
+                listOf("==", listOf("tc-load", "sandbox"), 2L),
+                listOf(
+                    "tailcall",
+                    "rt_w1d_strbuf_alloc_slow",
+                    "cap",
+                    "n",
+                    listOf("and", listOf("+", "cap", 32L), -8L)
+                )
+            ),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("size", "i64", listOf("and", listOf("+", "cap", 40L), -8L)),
+                    listOf("ep", "i64", listOf("tc-load", "arena-epoch"))
+                ),
+                listOf(
+                    "if",
+                    listOf("==", "ep", 0L),
+                    listOf(
+                        "let",
+                        listOf(listOf("gen", "i64", listOf("tc-load", "arena-epoch-gen"))),
+                        listOf(
+                            "if",
+                            listOf("<=", listOf("sext", "i64", listOf("trunc", "i32", "gen")), 0L),
+                            listOf("tailcall", "rt_w1d_strbuf_alloc_arena_slow", "cap", "n", "size")
+                        ),
+                        listOf("set!", "ep", listOf("+", "gen", 1L)),
+                        listOf("tc-store", "arena-epoch-gen", "ep"),
+                        listOf("tc-store", "arena-epoch", "ep")
+                    )
+                ),
+                listOf(
+                    "let*",
+                    listOf(listOf("cur", "i64", listOf("hp-get")), listOf("nxt", "i64", listOf("+", "cur", "size"))),
+                    listOf(
+                        "if",
+                        listOf("and", listOf("u>=", "nxt", "cur"), listOf("u<=", "nxt", listOf("hl-get"))),
+                        listOf(
+                            "let",
+                            listOf(listOf("pp", "ptr", listOf("i64->ptr", "cur"))),
+                            listOf("hp-set", "nxt"),
+                            listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "size", 8L), 208L)),
+                            listOf("store", "i64", "pp", 8L, "n"),
+                            listOf("store", "i64", "pp", 16L, "cap"),
+                            listOf("store", "i64", listOf("i64->ptr", listOf("-", "nxt", 8L)), 0L, "ep"),
+                            listOf("ret", listOf("i64->val", listOf("or", "cur", 5L)))
+                        )
+                    ),
+                    listOf("tailcall", "rt_w1d_strbuf_alloc_arena_slow", "cap", "n", "size")
+                )
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_w1d_strbuf_alloc_arena_slow",
+            listOf(listOf("cap", "i64"), listOf("n", "i64"), listOf("size", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let",
+                listOf(listOf("ep", "i64", listOf("tc-load", "arena-epoch"))),
+                listOf(
+                    "if",
+                    listOf("==", "ep", 0L),
+                    listOf(
+                        "let",
+                        listOf(listOf("gen", "i64", listOf("tc-load", "arena-epoch-gen"))),
+                        listOf(
+                            "if",
+                            listOf("<=", listOf("sext", "i64", listOf("trunc", "i32", "gen")), 0L),
+                            listOf(
+                                "set!",
+                                "gen",
+                                listOf(
+                                    "+",
+                                    listOf(
+                                        "xadd",
+                                        "i64",
+                                        listOf("i64->ptr", listOf("sym-addr", "rt_arena_epoch_gen")),
+                                        0L,
+                                        4294967296L
+                                    ),
+                                    4294967296L
+                                )
+                            )
+                        ),
+                        listOf("set!", "ep", listOf("+", "gen", 1L)),
+                        listOf("tc-store", "arena-epoch-gen", "ep"),
+                        listOf("tc-store", "arena-epoch", "ep")
+                    )
+                )
+            ),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("p", "i64", listOf("call", "rt_alloc", "size")),
+                    listOf("pp", "ptr", listOf("i64->ptr", "p"))
+                ),
+                listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "size", 8L), 208L)),
+                listOf("store", "i64", "pp", 8L, "n"),
+                listOf("store", "i64", "pp", 16L, "cap"),
+                listOf(
+                    "store",
+                    "i64",
+                    listOf("i64->ptr", listOf("+", "p", listOf("-", "size", 8L))),
+                    0L,
+                    listOf("tc-load", "arena-epoch")
+                ),
+                listOf("ret", listOf("i64->val", listOf("or", "p", 5L)))
             )
         )
     )

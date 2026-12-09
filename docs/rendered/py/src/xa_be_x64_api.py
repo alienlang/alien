@@ -186,7 +186,7 @@ def xa_be_x64_sh_slot_touch(ins, off, groot):
             return sym("use")
         else:
             return None
-    elif al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 59):
+    elif al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
         return sym("use")
     else:
         return None

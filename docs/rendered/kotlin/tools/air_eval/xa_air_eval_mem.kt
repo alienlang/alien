@@ -3433,6 +3433,9 @@ fun xairePackedRtSpec(rname: String): Any? {
         "rt_b_u8_vec_fill", "rt_fbip_u8_vec_fill" -> {
             return Pair(4L, u8VecFill)
         }
+        "rt_b_u8_vec_eq_range" -> {
+            return Pair(5L, u8VecEqRange)
+        }
         "rt_b_u8_vec_sum" -> {
             return Pair(1L, u8VecSum)
         }

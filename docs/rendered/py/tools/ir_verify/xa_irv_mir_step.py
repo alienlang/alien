@@ -869,6 +869,8 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                 al_num_eq(op, 53) or
                 al_num_eq(op, 54) or
                 al_num_eq(op, 55) or
+                al_num_eq(op, 243) or
+                al_num_eq(op, 244) or
                 al_num_eq(op, 71) or
                 al_num_eq(op, 79) or
                 al_num_eq(op, 92) or
@@ -2675,7 +2677,9 @@ def xav_amir_jtbl_find_mov(imap: XaiInstVec, start_idx: int, cur_idx: int, dst_r
             al_num_eq(op, 59) or
             al_num_eq(op, 53) or
             al_num_eq(op, 54) or
-            al_num_eq(op, 55)):
+            al_num_eq(op, 55) or
+            al_num_eq(op, 243) or
+            al_num_eq(op, 244)):
             return None
         elif (not al_num_eq((xav_gpr_write_superset(ins) & xav_bit(dst_reg)), 0)):
             return None
@@ -3520,8 +3524,8 @@ def xav_amir_pre_insts(insts, idx: int, fname: str, code_lbls: XaiStrSet, owners
     else:
         ins = head(insts)
         alen = (xav_list_len(ins) if pairp(ins) else -1)
-        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 242))):
-            return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..242): " + str(ins)), code_lbls, owners, dup_err, ll)
+        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 244))):
+            return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..244): " + str(ins)), code_lbls, owners, dup_err, ll)
         elif ((not al_eq(head(ins), 0)) or (alen < 2)):
             return xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         else:
