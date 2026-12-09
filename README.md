@@ -60,7 +60,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-machine-learning-alien-ml">4. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> faster than PyTorch on A100 Llama-3 inference, <strong>1.01x-1.06x</strong> vs PyTorch/JAX GPT pre-training, <strong>352</strong> public Lean proofs (209 extracted + 143 hand-modeled).
+      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.54x</strong> 70B spec decode (113.9 tok/s), <strong>1.65x-1.67x</strong> 8xA100 EP=8 MoE, <strong>352</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -90,7 +90,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#7-operating-system-alienos">7. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/os/">Live Wasm Demo</a>)<br>
       • An early-stage capability microkernel aiming to be the fastest, most secure OS.<br>
-      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, up to <strong>8.4%</strong> faster Ring-0 than GCC -O3, <strong>215</strong> public Lean proofs.
+      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.43x</strong> C11 NVMe HAL leaf, <strong>2,120</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -380,9 +380,10 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
   - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
   - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
 - **Scale, tooling & formal safety:**
+  - **69.3 KiB** (`70,968 B` gz9) cold Web/PWA UI shell (`alien_touch_core.wasm` + `alienpic.aot.wasm` + minified ESM glue)
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
-  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, 3-platform embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), CLI `doctor`/`bench`/`replay`/`a11y-lint --strict`, and live DevTools with deterministic gesture replay
+  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, 3-platform embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), all-pillar `AlienPic Studio` (`ml_mobile` Llama-3.2/Qwen3 BPE + `audio_rt` feedback DSP, `0 B` core bloat), CLI `doctor`/`bench`/`replay`/`a11y-lint --strict`, and live DevTools with deterministic gesture replay
   - **300** public (**308** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
@@ -510,10 +511,17 @@ fun view(s: State): Any? {
     - **1.03x-1.45x** FP32
     - **1.11x-2.18x** W8A16
     - **1.19x-4.18x** W4A16
-- **Multi-GPU & whole-model training:**
+- **Multi-GPU, 70B RL/speculative decoding & whole-model training:**
+  - **1.65x-1.67x** faster Qwen3-30B-A3B Sparse MoE training on 8xA100 EP=8 ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)) and **1.46x-1.68x** on 4xA100 EP=4 ([results](bench/ml/results_msl_4gpu_ep_moe_train_oss.json))
+  - **1.54x** geomean faster 4xA100 Llama-3.3-70B lossless speculative decoding (**113.9 tok/s**, **0** PyTorch wins; [results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
+  - **1.33x** avg speedup on 4xA100 70B DPO/GRPO ([results](bench/ml/results_msl_4gpu_70b_grpo_oss.json)) and **1.52x** avg (**1.63x** peak, **1.78x** rollout) on 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
   - **1.05x-3.70x** faster Llama-3 8B inference on 4xA100 TP2/TP4
   - **1.005x** on 16-layer DP4 FSDP training on 4xA100
   - Parity-verified GPT pre-training faster than PyTorch 2.17 (**1.007x**) and JAX 0.12.1 (**1.057x**; BF16 parity in progress, [results](bench/ml/results_a100_train.json))
+- **Multimodal A100-80GB inference (beats PyTorch `torch.compile`, 0 PyTorch wins; [results](bench/ml/results_a100_multimodal_oss.json)):**
+  - **11.6x-22.7x** faster Whisper Large v3 (`1.55B`, BF16)
+  - **1.14x-1.76x** faster Qwen3-VL-8B ViT (`224x224` through `1024x1024`)
+  - **1.04x-1.17x** faster Flux.1-Schnell (`12B`, `512` and `1024` end-to-end)
 - **CPU LLM serving & training:**
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
   - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU
@@ -843,6 +851,7 @@ ORDER BY region ASC;
   - **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`)
   - Hardware-isolated CR3+PCID IPC **10.1x** faster than Linux
   - Ring-0 `/dev/kvm` syscalls and SMP/`virtio-net` paths up to **8.4%** faster than bare-metal GCC `-O3`
+  - Typed Alien-S HW-HAL leaves beat C11 `-O3`: **31.11 ns** NVMe 4K QD1 (**1.43x** vs `44.52 ns`) and **9.07 us** FDT 64 KiB (**1.13x** vs `10.21 us`; [HAL JSON](bench/alien_os/alienhal_results.json))
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
