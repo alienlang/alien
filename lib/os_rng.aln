@@ -3,23 +3,29 @@
 ;;; Pure deterministic entropy broker and SP 800-90B health-test harness (docs/ALIEN-OS-HW-HAL-DESIGN.md
 ;;; Sections 5.3, 11 item 5, 13.1 and Appendix B.1):
 ;;;   1. Entropy sources 1..10 (CPU-SEED, CPU-RAND, VIRTIO-RNG, MMIO-TRNG, TPM2, BOOT-SEED, HOST-CSPRNG,
-;;;      JITTER, RESTORE-SEED, STAGE1-SEED) with source-specific credit policies.
+;;;      JITTER, RESTORE-SEED, STAGE1-SEED) with strict width-capped credit and reserved seed classes.
 ;;;   2. SP 800-90B 1,024-sample start-up testing and continuous RCT/APT strictly through Roots 15-16 of
 ;;;      os_dev_access (whole-bit credits H = 1..8, both implemented and RNG_APT_STANDARD = 1 cutoffs,
-;;;      and stuck-output RCT cutoff 2 on 64-bit conditioned instruction words).
-;;;   3. Kernel-held sticky health latch (RngKernelLatch) surviving entropyd respawns, one-use sample
-;;;      accounting, independence-class max-credit aggregation and 128-bit restore-generation tracking.
-;;;   4. Crypto-owned conditioning and DRBG state ratchet via read-only crypto/hkdf-sha512-* and
-;;;      crypto/hmac-sha512, gated by Root 17 (os-rng-release-ok) before and at copy-out.
-;;; Pure (--caps none), imports result, os_dev_access, os_hal_core, os_hal_types and crypto only.
+;;;      and stuck-output RCT cutoff 2 on conditioned sources).
+;;;   3. Kernel-held sticky health latch (RngKernelLatch) surviving entropyd respawns, kernel-held
+;;;      per-source high-water sample_seq, generation-bound one-use samples, independence-class max-credit
+;;;      aggregation, 128-bit restore-generation tracking and serialized release transaction sequence.
+;;;   4. D5 crypto-owned DRBG interface (RngDrbgOps: instantiate, reseed, generate, zeroize) gated by
+;;;      Root 17 (os-rng-release-ok) before and at copy-out. os_rng implements NO cryptographic primitive;
+;;;      unwired profiles fail closed with ERR_NOSYS until the D5 DRBG adapter is bound.
+;;; Pure (--caps none), imports result, os_dev_access, os_hal_core, os_hal_types and crypto (ct-eq only).
 
 (module os_rng
   (export
     ;; Source IDs and constants
     RNG-SRC-CPU-SEED RNG-SRC-CPU-RAND RNG-SRC-VIRTIO-RNG RNG-SRC-MMIO-TRNG RNG-SRC-TPM2
     RNG-SRC-BOOT-SEED RNG-SRC-HOST-CSPRNG RNG-SRC-JITTER RNG-SRC-RESTORE-SEED RNG-SRC-STAGE1-SEED
+    RNG-MAX-USER-CLASS RNG-CLASS-BOOT-SEED RNG-CLASS-STAGE1-SEED RNG-CLASS-RESTORE-SEED
     RNG-STARTUP-SAMPLES RNG-MAX-REQ-BYTES RNG-MIN-SEED-BITS RNG-STUCK-RCT-CUTOFF
     RNG-STAGE1-SEED-LEN RNG-STAGE1-CREDIT-BITS RNG-DEFAULT-RESEED-MAX
+    ;; D5 crypto-owned DRBG interface
+    RngDrbgOps make-rngdrbgops rngdrbgops-p rngdrbgops-qualified rngdrbgops-instantiate
+    rngdrbgops-reseed rngdrbgops-generate rngdrbgops-zeroize rng-drbg-unwired
     ;; SP 800-90B cutoff tables and source validation
     rng-rct-cutoff rng-apt-window rng-apt-cutoff
     RngSourceSpec make-rngsourcespec rngsourcespec-p rngsourcespec-src-id rngsourcespec-kind
@@ -30,27 +36,30 @@
     RngGen128 make-rnggen128 rnggen128-p rnggen128-w0 rnggen128-w1 rnggen128-w2 rnggen128-w3
     rng-gen128-eq-p rng-gen128-valid-p rng-gen128-bytes
     RngKernelLatch make-rngkernellatch rngkernellatch-p rngkernellatch-boot-id
-    rngkernellatch-unhealthy-srcs rngkernellatch-stage1-consumed rngkernellatch-boot-seed-consumed
-    rngkernellatch-restore-gen rngkernellatch-restore-gen-changed rngkernellatch-d4g-qualified
-    rngkernellatch-restore-seed-used-gen rngkernellatch-quarantined
+    rngkernellatch-unhealthy-srcs rngkernellatch-source-high-seq rngkernellatch-stage1-consumed
+    rngkernellatch-boot-seed-consumed rngkernellatch-restore-gen rngkernellatch-restore-gen-changed
+    rngkernellatch-d4g-qualified rngkernellatch-restore-seed-used-gen rngkernellatch-quarantined
+    rngkernellatch-release-tx-seq
     rng-latch-init rng-latch-source-healthy-p rng-latch-mark-unhealthy rng-latch-set-restore-gen
     rng-latch-set-quarantined
     ;; Health state, sample records, broker state and outcomes
     RngHealthState make-rnghealthstate rnghealthstate-p rnghealthstate-startup-count
     rnghealthstate-rct-init rnghealthstate-rct-last rnghealthstate-rct-count
     rnghealthstate-apt-init rnghealthstate-apt-ref rnghealthstate-apt-pos rnghealthstate-apt-count
-    rnghealthstate-last-seq
     RngSampleRec make-rngsamplerec rngsamplerec-p rngsamplerec-src-id rngsamplerec-sample-seq
-    rngsamplerec-indep-class rngsamplerec-credit-bits rngsamplerec-bytes
+    rngsamplerec-indep-class rngsamplerec-credit-bits rngsamplerec-sample-gen
+    rngsamplerec-is-restore-seed rngsamplerec-bytes
     RngQuotaRec make-rngquotarec rngquotarec-p rngquotarec-win-sec rngquotarec-bytes-used
     RngBroker make-rngbroker rngbroker-p rngbroker-boot-id rngbroker-apt-standard
-    rngbroker-reseed-max rngbroker-specs rngbroker-health rngbroker-pending rngbroker-drbg-key
-    rngbroker-drbg-v rngbroker-drbg-gen rngbroker-seed-bits rngbroker-credited-srcs
-    rngbroker-reseed-ctr rngbroker-needs-reseed rngbroker-quotas
+    rngbroker-reseed-max rngbroker-specs rngbroker-health rngbroker-pending rngbroker-drbg-ops
+    rngbroker-drbg-state rngbroker-drbg-init rngbroker-drbg-gen rngbroker-seed-bits
+    rngbroker-credited-srcs rngbroker-reseed-ctr rngbroker-needs-reseed rngbroker-release-seq
+    rngbroker-quotas
     RngStepRes make-rngstepres rngstepres-p rngstepres-broker rngstepres-latch rngstepres-outcome
     ;; Operations
-    rng-broker-init rng-respawn-broker rng-ingest-sample rng-ingest-stage1-seed
-    rng-ingest-boot-seed rng-ingest-restore-seed rng-reseed rng-credited-healthy-p rng-release)
+    rng-broker-init rng-respawn-broker rng-broker-drop-stale-pending
+    rng-ingest-sample rng-ingest-stage1-seed rng-ingest-boot-seed rng-ingest-restore-seed
+    rng-reseed rng-credited-healthy-p rng-release)
 
   (import result :as res)
   (import os_dev_access :as acc)
@@ -59,7 +68,7 @@
   (import crypto :as cr)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Constants and SP 800-90B cutoff tables (Section 5.3)
+  ;; 1. Constants, D5 DRBG interface and SP 800-90B cutoff tables (Section 5.3)
   ;; ---------------------------------------------------------------------------
 
   ;; Source kind 1: CPU raw seed instruction (RDSEED / RNDRRS).
@@ -83,13 +92,22 @@
   ;; Source kind 10: Stage-1 TPM2_GetRandom 32-byte secret-page seed (credited 256 bits once per boot).
   (def RNG-SRC-STAGE1-SEED () -> i64 10)
 
+  ;; Maximum independence class ID allowed for non-seed manifest sources (253..255 are reserved).
+  (def RNG-MAX-USER-CLASS () -> i64 252)
+  ;; Reserved independence class for BOOT-SEED.
+  (def RNG-CLASS-BOOT-SEED () -> i64 253)
+  ;; Reserved independence class for STAGE1-SEED.
+  (def RNG-CLASS-STAGE1-SEED () -> i64 254)
+  ;; Reserved independence class for RESTORE-SEED.
+  (def RNG-CLASS-RESTORE-SEED () -> i64 255)
+
   ;; SP 800-90B start-up test sample count before any raw-source credit.
   (def RNG-STARTUP-SAMPLES () -> i64 1024)
   ;; Maximum bytes per single RngCap READ request.
   (def RNG-MAX-REQ-BYTES () -> i64 65536)
   ;; Minimum health-tested seed bits required by Root 17.
   (def RNG-MIN-SEED-BITS () -> i64 256)
-  ;; Stuck-output RCT cutoff on 64-bit conditioned instruction words.
+  ;; Stuck-output RCT cutoff on conditioned sources (including 64-bit CPU instruction words).
   (def RNG-STUCK-RCT-CUTOFF () -> i64 2)
   ;; Exact byte length of STAGE1-SEED.
   (def RNG-STAGE1-SEED-LEN () -> i64 32)
@@ -97,6 +115,34 @@
   (def RNG-STAGE1-CREDIT-BITS () -> i64 256)
   ;; Default maximum generate requests before reseed is required.
   (def RNG-DEFAULT-RESEED-MAX () -> i64 65536)
+
+  ;; D5 crypto-owned DRBG interface record; os_rng implements no cryptographic primitive.
+  (struct RngDrbgOps
+    (qualified bool)
+    (instantiate (fn (str str) (res/Result any str)))
+    (reseed (fn (any str str) (res/Result any str)))
+    (generate (fn (any i64) (res/Result (pair any str) str)))
+    (zeroize (fn (any) any)))
+
+  ;; Unwired DRBG instantiate stub returning ERR_NOSYS.
+  (def- unwired-inst ((ikm str) (pers str)) -> (res/Result any str)
+    (res/Err "ERR_NOSYS"))
+
+  ;; Unwired DRBG reseed stub returning ERR_NOSYS.
+  (def- unwired-reseed ((st any) (ikm str) (extra str)) -> (res/Result any str)
+    (res/Err "ERR_NOSYS"))
+
+  ;; Unwired DRBG generate stub returning ERR_NOSYS.
+  (def- unwired-gen ((st any) (n i64)) -> (res/Result (pair any str) str)
+    (res/Err "ERR_NOSYS"))
+
+  ;; Unwired DRBG zeroize stub.
+  (def- unwired-zero ((st any)) -> any
+    nil)
+
+  ;; Fail-closed unwired DRBG placeholder used when no D5 crypto-owned DRBG adapter is bound.
+  (def rng-drbg-unwired () -> RngDrbgOps
+    (make-rngdrbgops nil unwired-inst unwired-reseed unwired-gen unwired-zero))
 
   ;; Positive 52-bit identifier.
   (def- idp ((x i64)) -> bool
@@ -110,9 +156,19 @@
   (def- max2 ((a i64) (b i64)) -> i64
     (if (fx>= a b) a b))
 
+  ;; Smaller of two integers.
+  (def- min2 ((a i64) (b i64)) -> i64
+    (if (fx<= a b) a b))
+
   ;; True iff x is a member of xs.
   (def- mem-i64 ((xs (list i64)) (x i64)) -> bool
     (cond ((null xs) nil) ((fx= (car xs) x) t) (t (mem-i64 (cdr xs) x))))
+
+  ;; True iff source kind k is virtualized / possibly replayed after a snapshot restore (Section 5.3).
+  (def- virtualized-kind-p ((k i64)) -> bool
+    (or (fx= k (RNG-SRC-CPU-SEED)) (fx= k (RNG-SRC-CPU-RAND))
+        (fx= k (RNG-SRC-VIRTIO-RNG)) (fx= k (RNG-SRC-TPM2))
+        (fx= k (RNG-SRC-HOST-CSPRNG))))
 
   ;; Push a little-endian u32 into sb.
   (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
@@ -157,25 +213,38 @@
     (src-id i64) (kind i64) (indep-class i64) (credit-bits i64) (rct-cutoff i64)
     (apt-cutoff i64) (apt-window i64) (kernel-resident bool) (raw-noise bool))
 
-  ;; Validate one source spec against Section 5.3 whole-bit credit, cutoff and TPM2 transport rules.
+  ;; Validate one source spec against Section 5.3 / V6 width bounds, reserved classes and health cutoffs.
   (def rng-source-spec-valid-p ((sp RngSourceSpec) (apt-standard bool)) -> bool
     (let ((sid (rngsourcespec-src-id sp))
           (k (rngsourcespec-kind sp))
           (cls (rngsourcespec-indep-class sp))
           (cb (rngsourcespec-credit-bits sp))
+          (rct (rngsourcespec-rct-cutoff sp))
+          (apt-c (rngsourcespec-apt-cutoff sp))
+          (apt-w (rngsourcespec-apt-window sp))
           (raw (rngsourcespec-raw-noise sp)))
-      (cond ((not (and (idp sid) (inr k 1 10) (inr cls 1 255) (inr cb 0 256))) nil)
+      (cond ((not (and (idp sid) (inr k 1 10) (inr cb 0 256))) nil)
             ((fx= k (RNG-SRC-JITTER)) nil)
-            ((and (fx= k (RNG-SRC-TPM2)) (not (rngsourcespec-kernel-resident sp))) (fx= cb 0))
-            ((fx= k (RNG-SRC-BOOT-SEED)) (fx= cb 0))
+            ((fx= k (RNG-SRC-BOOT-SEED))
+             (and (fx= cls (RNG-CLASS-BOOT-SEED)) (fx= cb 0) (not raw) (fx= rct 0) (fx= apt-c 0) (fx= apt-w 0)))
+            ((fx= k (RNG-SRC-STAGE1-SEED))
+             (and (fx= cls (RNG-CLASS-STAGE1-SEED)) (fx= cb (RNG-STAGE1-CREDIT-BITS))
+                  (not raw) (fx= rct 0) (fx= apt-c 0) (fx= apt-w 0)))
+            ((fx= k (RNG-SRC-RESTORE-SEED))
+             (and (fx= cls (RNG-CLASS-RESTORE-SEED)) (inr cb 0 256)
+                  (not raw) (fx= rct 0) (fx= apt-c 0) (fx= apt-w 0)))
+            ((not (inr cls 1 (RNG-MAX-USER-CLASS))) nil)
+            ((and (fx= k (RNG-SRC-TPM2)) (not (rngsourcespec-kernel-resident sp)))
+             (and (fx= cb 0) (not raw) (fx= rct 0) (fx= apt-c 0) (fx= apt-w 0)))
             (raw
-             (and (inr cb 1 8)
-                  (fx= (rngsourcespec-rct-cutoff sp) (rng-rct-cutoff cb))
-                  (fx= (rngsourcespec-apt-window sp) (rng-apt-window cb))
-                  (fx= (rngsourcespec-apt-cutoff sp) (rng-apt-cutoff cb apt-standard))))
+             (and (fx= k (RNG-SRC-MMIO-TRNG)) (inr cb 1 8)
+                  (fx= rct (rng-rct-cutoff cb))
+                  (fx= apt-w (rng-apt-window cb))
+                  (fx= apt-c (rng-apt-cutoff cb apt-standard))))
             ((or (fx= k (RNG-SRC-CPU-SEED)) (fx= k (RNG-SRC-CPU-RAND)))
-             (fx= (rngsourcespec-rct-cutoff sp) (RNG-STUCK-RCT-CUTOFF)))
-            (t t))))
+             (and (inr cb 0 64) (fx= rct (RNG-STUCK-RCT-CUTOFF)) (fx= apt-c 0) (fx= apt-w 0)))
+            (t
+             (and (inr cb 0 256) (fx= rct (RNG-STUCK-RCT-CUTOFF)) (fx= apt-c 0) (fx= apt-w 0))))))
 
   ;; Exact 128-bit restore generation as four unsigned 32-bit limbs.
   (struct RngGen128 (w0 i64) (w1 i64) (w2 i64) (w3 i64))
@@ -201,18 +270,19 @@
           (rnggen128-w2 g))
         (rnggen128-w3 g))))
 
-  ;; Kernel-held sticky health latch and restore-generation state (lives outside entropyd across respawns).
+  ;; Kernel-held sticky health latch, per-source high-water seq, restore-gen and serialized tx seq.
   (struct RngKernelLatch
-    (boot-id i64) (unhealthy-srcs (list i64)) (stage1-consumed bool) (boot-seed-consumed bool)
-    (restore-gen RngGen128) (restore-gen-changed bool) (d4g-qualified bool)
-    (restore-seed-used-gen (res/Option RngGen128)) (quarantined bool))
+    (boot-id i64) (unhealthy-srcs (list i64)) (source-high-seq (map i64 i64))
+    (stage1-consumed bool) (boot-seed-consumed bool) (restore-gen RngGen128)
+    (restore-gen-changed bool) (d4g-qualified bool) (restore-seed-used-gen (res/Option RngGen128))
+    (quarantined bool) (release-tx-seq i64))
 
   ;; Initialize kernel-held sticky latch for a fresh boot.
   (def rng-latch-init ((boot-id i64) (init-gen RngGen128) (d4g-qualified bool))
       -> (res/Result RngKernelLatch str)
     (if (not (and (idp boot-id) (rng-gen128-valid-p init-gen)))
       (res/Err "ERR_ARG")
-      (res/Ok (make-rngkernellatch boot-id nil nil nil init-gen nil d4g-qualified (res/None) nil))))
+      (res/Ok (make-rngkernellatch boot-id nil (map) nil nil init-gen nil d4g-qualified (res/None) nil 0))))
 
   ;; True iff source src-id has not been latched unhealthy in this boot.
   (def rng-latch-source-healthy-p ((latch RngKernelLatch) (src-id i64)) -> bool
@@ -224,13 +294,43 @@
       latch
       (make-rngkernellatch (rngkernellatch-boot-id latch)
                            (cons src-id (rngkernellatch-unhealthy-srcs latch))
+                           (rngkernellatch-source-high-seq latch)
                            (rngkernellatch-stage1-consumed latch)
                            (rngkernellatch-boot-seed-consumed latch)
                            (rngkernellatch-restore-gen latch)
                            (rngkernellatch-restore-gen-changed latch)
                            (rngkernellatch-d4g-qualified latch)
                            (rngkernellatch-restore-seed-used-gen latch)
-                           (rngkernellatch-quarantined latch))))
+                           (rngkernellatch-quarantined latch)
+                           (rngkernellatch-release-tx-seq latch))))
+
+  ;; Update the kernel-held high-water sample_seq for source src-id (survives entropyd respawns).
+  (def- latch-with-seq ((latch RngKernelLatch) (src-id i64) (sseq i64)) -> RngKernelLatch
+    (make-rngkernellatch (rngkernellatch-boot-id latch)
+                         (rngkernellatch-unhealthy-srcs latch)
+                         (put (rngkernellatch-source-high-seq latch) src-id sseq)
+                         (rngkernellatch-stage1-consumed latch)
+                         (rngkernellatch-boot-seed-consumed latch)
+                         (rngkernellatch-restore-gen latch)
+                         (rngkernellatch-restore-gen-changed latch)
+                         (rngkernellatch-d4g-qualified latch)
+                         (rngkernellatch-restore-seed-used-gen latch)
+                         (rngkernellatch-quarantined latch)
+                         (rngkernellatch-release-tx-seq latch)))
+
+  ;; Advance the serialized release transaction sequence in latch.
+  (def- latch-bump-tx ((latch RngKernelLatch)) -> RngKernelLatch
+    (make-rngkernellatch (rngkernellatch-boot-id latch)
+                         (rngkernellatch-unhealthy-srcs latch)
+                         (rngkernellatch-source-high-seq latch)
+                         (rngkernellatch-stage1-consumed latch)
+                         (rngkernellatch-boot-seed-consumed latch)
+                         (rngkernellatch-restore-gen latch)
+                         (rngkernellatch-restore-gen-changed latch)
+                         (rngkernellatch-d4g-qualified latch)
+                         (rngkernellatch-restore-seed-used-gen latch)
+                         (rngkernellatch-quarantined latch)
+                         (fx+ (rngkernellatch-release-tx-seq latch) 1)))
 
   ;; Update the live 128-bit restore generation (models VMGenID / snapshot restore).
   (def rng-latch-set-restore-gen ((latch RngKernelLatch) (new-gen RngGen128)) -> (res/Result RngKernelLatch str)
@@ -239,38 +339,45 @@
       (let ((changed (not (rng-gen128-eq-p (rngkernellatch-restore-gen latch) new-gen))))
         (res/Ok (make-rngkernellatch (rngkernellatch-boot-id latch)
                                      (rngkernellatch-unhealthy-srcs latch)
+                                     (rngkernellatch-source-high-seq latch)
                                      (rngkernellatch-stage1-consumed latch)
                                      (rngkernellatch-boot-seed-consumed latch)
                                      new-gen
                                      (or (rngkernellatch-restore-gen-changed latch) changed)
                                      (rngkernellatch-d4g-qualified latch)
                                      (rngkernellatch-restore-seed-used-gen latch)
-                                     (rngkernellatch-quarantined latch))))))
+                                     (rngkernellatch-quarantined latch)
+                                     (if changed
+                                       (fx+ (rngkernellatch-release-tx-seq latch) 1)
+                                       (rngkernellatch-release-tx-seq latch)))))))
 
   ;; Set or clear the broker quarantine flag in the kernel latch.
   (def rng-latch-set-quarantined ((latch RngKernelLatch) (q bool)) -> RngKernelLatch
     (make-rngkernellatch (rngkernellatch-boot-id latch)
                          (rngkernellatch-unhealthy-srcs latch)
+                         (rngkernellatch-source-high-seq latch)
                          (rngkernellatch-stage1-consumed latch)
                          (rngkernellatch-boot-seed-consumed latch)
                          (rngkernellatch-restore-gen latch)
                          (rngkernellatch-restore-gen-changed latch)
                          (rngkernellatch-d4g-qualified latch)
                          (rngkernellatch-restore-seed-used-gen latch)
-                         q))
+                         q
+                         (rngkernellatch-release-tx-seq latch)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Broker state, health tests (Roots 15-16) and sample ingestion
   ;; ---------------------------------------------------------------------------
 
-  ;; Per-source continuous SP 800-90B health-test and one-use sequence state inside entropyd.
+  ;; Per-source continuous SP 800-90B health-test state inside entropyd.
   (struct RngHealthState
     (startup-count i64) (rct-init bool) (rct-last str) (rct-count i64)
-    (apt-init bool) (apt-ref str) (apt-pos i64) (apt-count i64) (last-seq i64))
+    (apt-init bool) (apt-ref str) (apt-pos i64) (apt-count i64))
 
-  ;; One health-tested entropy sample awaiting consumption by a single reseed.
+  ;; One generation-bound health-tested entropy sample awaiting consumption by a single reseed.
   (struct RngSampleRec
-    (src-id i64) (sample-seq i64) (indep-class i64) (credit-bits i64) (bytes str))
+    (src-id i64) (sample-seq i64) (indep-class i64) (credit-bits i64)
+    (sample-gen RngGen128) (is-restore-seed bool) (bytes str))
 
   ;; Per-domain 1-second quota tracker.
   (struct RngQuotaRec (win-sec i64) (bytes-used i64))
@@ -279,16 +386,16 @@
   (struct RngBroker
     (boot-id i64) (apt-standard bool) (reseed-max i64)
     (specs (map i64 RngSourceSpec)) (health (map i64 RngHealthState))
-    (pending (list RngSampleRec)) (drbg-key str) (drbg-v str) (drbg-gen RngGen128)
-    (seed-bits i64) (credited-srcs (list i64)) (reseed-ctr i64)
-    (needs-reseed bool) (quotas (map i64 RngQuotaRec)))
+    (pending (list RngSampleRec)) (drbg-ops RngDrbgOps) (drbg-state any) (drbg-init bool)
+    (drbg-gen RngGen128) (seed-bits i64) (credited-srcs (list i64)) (reseed-ctr i64)
+    (needs-reseed bool) (release-seq i64) (quotas (map i64 RngQuotaRec)))
 
   ;; Result of a broker step returning updated broker, kernel latch and DevOutcome.
   (struct RngStepRes (broker RngBroker) (latch RngKernelLatch) (outcome ht/DevOutcome))
 
   ;; Initial fresh health state for one source.
   (def- empty-health () -> RngHealthState
-    (make-rnghealthstate 0 nil "" 1 nil "" 1 1 0))
+    (make-rnghealthstate 0 nil "" 1 nil "" 1 1))
 
   ;; Populate specs and fresh health maps from a list of validated RngSourceSpec entries.
   (def- init-specs-loop ((xs (list RngSourceSpec)) (apt-std bool)
@@ -301,46 +408,70 @@
           (res/Err "ERR_ARG")
           (init-specs-loop (cdr xs) apt-std (put sm sid sp) (put hm sid (empty-health)))))))
 
-  ;; Initialize a new RngBroker bound to latch's boot-id and restore generation.
+  ;; Initialize a new RngBroker bound to latch's boot-id, restore generation and D5 DRBG ops.
   (def rng-broker-init ((latch RngKernelLatch) (apt-standard bool) (reseed-max i64)
-                        (sources (list RngSourceSpec))) -> (res/Result RngBroker str)
+                        (sources (list RngSourceSpec)) (drbg-ops RngDrbgOps))
+      -> (res/Result RngBroker str)
     (if (not (inr reseed-max 1 281474976710656))
       (res/Err "ERR_ARG")
       (match (init-specs-loop sources apt-standard (map) (map))
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
          (res/Ok (make-rngbroker (rngkernellatch-boot-id latch) apt-standard reseed-max
-                                 (car pr) (cdr pr) nil "" "" (rngkernellatch-restore-gen latch)
-                                 0 nil 0 t (map)))))))
+                                 (car pr) (cdr pr) nil drbg-ops nil nil
+                                 (rngkernellatch-restore-gen latch) 0 nil 0 t
+                                 (rngkernellatch-release-tx-seq latch) (map)))))))
 
-  ;; Respawn entropyd: resets broker state and start-up counters while preserving kernel-held sticky latch.
+  ;; Respawn entropyd: resets broker state and start-up counters while preserving kernel-held latch & seqs.
   (def rng-respawn-broker ((latch RngKernelLatch) (apt-standard bool) (reseed-max i64)
-                           (sources (list RngSourceSpec))) -> (res/Result RngBroker str)
-    (rng-broker-init latch apt-standard reseed-max sources))
+                           (sources (list RngSourceSpec)) (drbg-ops RngDrbgOps))
+      -> (res/Result RngBroker str)
+    (rng-broker-init latch apt-standard reseed-max sources drbg-ops))
+
+  ;; Filter pending samples to keep only those collected under gen.
+  (def- filter-gen-samples ((ps (list RngSampleRec)) (gen RngGen128) (acc (list RngSampleRec)))
+      -> (list RngSampleRec)
+    (if (null ps)
+      (reverse acc)
+      (let ((r (car ps)))
+        (if (rng-gen128-eq-p (rngsamplerec-sample-gen r) gen)
+          (filter-gen-samples (cdr ps) gen (cons r acc))
+          (filter-gen-samples (cdr ps) gen acc)))))
+
+  ;; Immediately discard all pending samples collected under prior restore generations and mark stale DRBG.
+  (def rng-broker-drop-stale-pending ((b RngBroker) (latch RngKernelLatch)) -> RngBroker
+    (let* ((cur-gen (rngkernellatch-restore-gen latch))
+           (kept (filter-gen-samples (rngbroker-pending b) cur-gen nil))
+           (gen-ok (rng-gen128-eq-p (rngbroker-drbg-gen b) cur-gen)))
+      (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b) (rngbroker-reseed-max b)
+                      (rngbroker-specs b) (rngbroker-health b) kept (rngbroker-drbg-ops b)
+                      (rngbroker-drbg-state b) (rngbroker-drbg-init b) (rngbroker-drbg-gen b)
+                      (if gen-ok (rngbroker-seed-bits b) 0)
+                      (if gen-ok (rngbroker-credited-srcs b) nil)
+                      (rngbroker-reseed-ctr b)
+                      (or (rngbroker-needs-reseed b) (not gen-ok))
+                      (rngbroker-release-seq b) (rngbroker-quotas b))))
 
   ;; Run one RCT step through Root 15 (os-rng-rct-next); returns None on health failure.
   (def- step-rct ((hs RngHealthState) (sample str) (cutoff i64)) -> (res/Option RngHealthState)
     (if (not (rnghealthstate-rct-init hs))
       (res/Some (make-rnghealthstate (rnghealthstate-startup-count hs) t sample 1
                                      (rnghealthstate-apt-init hs) (rnghealthstate-apt-ref hs)
-                                     (rnghealthstate-apt-pos hs) (rnghealthstate-apt-count hs)
-                                     (rnghealthstate-last-seq hs)))
+                                     (rnghealthstate-apt-pos hs) (rnghealthstate-apt-count hs)))
       (let* ((same (if (cr/ct-eq sample (rnghealthstate-rct-last hs)) 1 0))
              (nxt (acc/os-rng-rct-next (rnghealthstate-rct-count hs) same cutoff)))
         (if (fx< nxt 0)
           (res/None)
           (res/Some (make-rnghealthstate (rnghealthstate-startup-count hs) t sample nxt
                                          (rnghealthstate-apt-init hs) (rnghealthstate-apt-ref hs)
-                                         (rnghealthstate-apt-pos hs) (rnghealthstate-apt-count hs)
-                                         (rnghealthstate-last-seq hs)))))))
+                                         (rnghealthstate-apt-pos hs) (rnghealthstate-apt-count hs)))))))
 
   ;; Run one APT step through Root 16 (os-rng-apt-next); returns None on health failure.
   (def- step-apt ((hs RngHealthState) (sample str) (window i64) (cutoff i64)) -> (res/Option RngHealthState)
     (if (not (rnghealthstate-apt-init hs))
       (res/Some (make-rnghealthstate (rnghealthstate-startup-count hs)
                                      (rnghealthstate-rct-init hs) (rnghealthstate-rct-last hs)
-                                     (rnghealthstate-rct-count hs) t sample 1 1
-                                     (rnghealthstate-last-seq hs)))
+                                     (rnghealthstate-rct-count hs) t sample 1 1))
       (let* ((mt (if (cr/ct-eq sample (rnghealthstate-apt-ref hs)) 1 0))
              (nxt (acc/os-rng-apt-next (rnghealthstate-apt-count hs) (rnghealthstate-apt-pos hs)
                                        mt window cutoff)))
@@ -348,13 +479,11 @@
               ((fx= nxt 0)
                (res/Some (make-rnghealthstate (rnghealthstate-startup-count hs)
                                               (rnghealthstate-rct-init hs) (rnghealthstate-rct-last hs)
-                                              (rnghealthstate-rct-count hs) nil "" 1 1
-                                              (rnghealthstate-last-seq hs))))
+                                              (rnghealthstate-rct-count hs) nil "" 1 1)))
               (t (res/Some (make-rnghealthstate (rnghealthstate-startup-count hs)
                                                 (rnghealthstate-rct-init hs) (rnghealthstate-rct-last hs)
                                                 (rnghealthstate-rct-count hs) t (rnghealthstate-apt-ref hs)
-                                                (fxshr nxt 16) (fxand nxt 65535)
-                                                (rnghealthstate-last-seq hs))))))))
+                                                (fxshr nxt 16) (fxand nxt 65535))))))))
 
   ;; Helper to build a RngStepRes error outcome.
   (def- step-err ((b RngBroker) (l RngKernelLatch) (code str)) -> RngStepRes
@@ -365,12 +494,48 @@
     (let ((nh (put (rngbroker-health b) sid hs))
           (np (match rec ((res/None) (rngbroker-pending b)) ((res/Some r) (cons r (rngbroker-pending b))))))
       (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b) (rngbroker-reseed-max b)
-                      (rngbroker-specs b) nh np (rngbroker-drbg-key b) (rngbroker-drbg-v b)
-                      (rngbroker-drbg-gen b) (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
-                      (rngbroker-reseed-ctr b) (rngbroker-needs-reseed b) (rngbroker-quotas b))))
+                      (rngbroker-specs b) nh np (rngbroker-drbg-ops b) (rngbroker-drbg-state b)
+                      (rngbroker-drbg-init b) (rngbroker-drbg-gen b) (rngbroker-seed-bits b)
+                      (rngbroker-credited-srcs b) (rngbroker-reseed-ctr b) (rngbroker-needs-reseed b)
+                      (rngbroker-release-seq b) (rngbroker-quotas b))))
+
+  ;; Run RCT/APT health steps, enforce width-capped credit and post-restore zeroing, and advance kernel seq.
+  (def- ingest-sample-core ((b RngBroker) (latch RngKernelLatch) (sp RngSourceSpec) (hs0 RngHealthState)
+                            (sid i64) (sseq i64) (sample str)) -> RngStepRes
+    (let* ((raw (rngsourcespec-raw-noise sp))
+           (k (rngsourcespec-kind sp))
+           (rct-c (rngsourcespec-rct-cutoff sp))
+           (hs1 (if (fx> rct-c 0) (step-rct hs0 sample rct-c) (res/Some hs0))))
+      (match hs1
+        ((res/None) (step-err b (rng-latch-mark-unhealthy (latch-with-seq latch sid sseq) sid) "ERR_DEV_FAULT"))
+        ((res/Some hs1v)
+         (let ((hs2 (if raw
+                      (step-apt hs1v sample (rngsourcespec-apt-window sp) (rngsourcespec-apt-cutoff sp))
+                      (res/Some hs1v))))
+           (match hs2
+             ((res/None) (step-err b (rng-latch-mark-unhealthy (latch-with-seq latch sid sseq) sid) "ERR_DEV_FAULT"))
+             ((res/Some hs2v)
+              (let* ((sc (fx+ (rnghealthstate-startup-count hs2v) 1))
+                     (hs3 (make-rnghealthstate sc (rnghealthstate-rct-init hs2v) (rnghealthstate-rct-last hs2v)
+                                               (rnghealthstate-rct-count hs2v) (rnghealthstate-apt-init hs2v)
+                                               (rnghealthstate-apt-ref hs2v) (rnghealthstate-apt-pos hs2v)
+                                               (rnghealthstate-apt-count hs2v)))
+                     (ready (or (not raw) (fx> sc (RNG-STARTUP-SAMPLES))))
+                     (phys-max (fx* 8 (len sample)))
+                     (base-cb (min2 (rngsourcespec-credit-bits sp) phys-max))
+                     (virt-zero (and (rngkernellatch-restore-gen-changed latch) (virtualized-kind-p k)))
+                     (tpm-r3 (and (fx= k (RNG-SRC-TPM2)) (not (rngsourcespec-kernel-resident sp))))
+                     (cb (if (and ready (not tpm-r3) (not virt-zero)) base-cb 0))
+                     (cur-gen (rngkernellatch-restore-gen latch))
+                     (rec (if ready
+                            (res/Some (make-rngsamplerec sid sseq (rngsourcespec-indep-class sp) cb cur-gen nil sample))
+                            (res/None)))
+                     (b2 (commit-sample b sid hs3 rec))
+                     (l2 (latch-with-seq latch sid sseq)))
+                (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt (if ready cb 0)) 0))))))))))
 
   ;; Ingest one health-tested sample from a configured source (1..5, 7); enforces 1,024-sample start-up,
-  ;; Roots 15-16 RCT/APT, stuck-output RCT on 64-bit instruction words, sticky kernel latch and one-use seq.
+  ;; Roots 15-16 RCT/APT, width-capped credit, sticky kernel latch and kernel-held one-use seq.
   (def rng-ingest-sample ((b RngBroker) (latch RngKernelLatch) (src-id i64)
                           (sample-seq i64) (sample str)) -> RngStepRes
     (cond ((not (fx= (rngbroker-boot-id b) (rngkernellatch-boot-id latch))) (step-err b latch "ERR_STALE"))
@@ -379,8 +544,9 @@
           ((or (fx<= sample-seq 0) (fx= (len sample) 0)) (step-err b latch "ERR_ARG"))
           (t (let* ((sp (get (rngbroker-specs b) src-id))
                     (hs0 (get (rngbroker-health b) src-id))
+                    (hi-seq (get-or (rngkernellatch-source-high-seq latch) src-id 0))
                     (k (rngsourcespec-kind sp)))
-               (cond ((fx<= sample-seq (rnghealthstate-last-seq hs0)) (step-err b latch "ERR_STALE"))
+               (cond ((fx<= sample-seq hi-seq) (step-err b latch "ERR_STALE"))
                      ((or (fx= k (RNG-SRC-BOOT-SEED)) (fx= k (RNG-SRC-RESTORE-SEED))
                           (fx= k (RNG-SRC-STAGE1-SEED)))
                       (step-err b latch "ERR_ARG"))
@@ -389,123 +555,112 @@
                       (step-err b latch "ERR_ARG"))
                      (t (ingest-sample-core b latch sp hs0 src-id sample-seq sample)))))))
 
-  ;; Run RCT/APT health steps and record pending sample or latch failure for rng-ingest-sample.
-  (def- ingest-sample-core ((b RngBroker) (latch RngKernelLatch) (sp RngSourceSpec) (hs0 RngHealthState)
-                            (sid i64) (sseq i64) (sample str)) -> RngStepRes
-    (let* ((raw (rngsourcespec-raw-noise sp))
-           (k (rngsourcespec-kind sp))
-           (need-rct (or raw (fx= k (RNG-SRC-CPU-SEED)) (fx= k (RNG-SRC-CPU-RAND))))
-           (hs1 (if need-rct (step-rct hs0 sample (rngsourcespec-rct-cutoff sp)) (res/Some hs0))))
-      (match hs1
-        ((res/None) (step-err b (rng-latch-mark-unhealthy latch sid) "ERR_DEV_FAULT"))
-        ((res/Some hs1v)
-         (let ((hs2 (if raw
-                      (step-apt hs1v sample (rngsourcespec-apt-window sp) (rngsourcespec-apt-cutoff sp))
-                      (res/Some hs1v))))
-           (match hs2
-             ((res/None) (step-err b (rng-latch-mark-unhealthy latch sid) "ERR_DEV_FAULT"))
-             ((res/Some hs2v)
-              (let* ((sc (fx+ (rnghealthstate-startup-count hs2v) 1))
-                     (hs3 (make-rnghealthstate sc (rnghealthstate-rct-init hs2v) (rnghealthstate-rct-last hs2v)
-                                               (rnghealthstate-rct-count hs2v) (rnghealthstate-apt-init hs2v)
-                                               (rnghealthstate-apt-ref hs2v) (rnghealthstate-apt-pos hs2v)
-                                               (rnghealthstate-apt-count hs2v) sseq))
-                     (ready (or (not raw) (fx> sc (RNG-STARTUP-SAMPLES))))
-                     (cb (if (and ready (not (and (fx= k (RNG-SRC-TPM2)) (not (rngsourcespec-kernel-resident sp)))))
-                           (rngsourcespec-credit-bits sp) 0))
-                     (rec (if ready
-                            (res/Some (make-rngsamplerec sid sseq (rngsourcespec-indep-class sp) cb sample))
-                            (res/None)))
-                     (b2 (commit-sample b sid hs3 rec)))
-                (make-rngstepres b2 latch (hc/hal-ok (ht/DvInt (if ready cb 0)) 0))))))))))
+  ;; Append a seed sample record to broker b.
+  (def- append-pending ((b RngBroker) (rec RngSampleRec)) -> RngBroker
+    (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b) (rngbroker-reseed-max b)
+                    (rngbroker-specs b) (rngbroker-health b) (cons rec (rngbroker-pending b))
+                    (rngbroker-drbg-ops b) (rngbroker-drbg-state b) (rngbroker-drbg-init b)
+                    (rngbroker-drbg-gen b) (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
+                    (rngbroker-reseed-ctr b) (rngbroker-needs-reseed b)
+                    (rngbroker-release-seq b) (rngbroker-quotas b)))
 
-  ;; Deliver STAGE1-SEED (source 10): exact 32 bytes credited at 256 bits ONCE per boot; replays or short seeds get 0 credit.
+  ;; Deliver STAGE1-SEED (source 10) bound to a configured STAGE1-SEED spec: exact 32 bytes once per boot.
   (def rng-ingest-stage1-seed ((b RngBroker) (latch RngKernelLatch) (src-id i64) (seed str)) -> RngStepRes
     (cond ((not (fx= (rngbroker-boot-id b) (rngkernellatch-boot-id latch))) (step-err b latch "ERR_STALE"))
-          ((not (idp src-id)) (step-err b latch "ERR_ARG"))
-          ((or (rngkernellatch-stage1-consumed latch) (not (fx= (len seed) (RNG-STAGE1-SEED-LEN))))
+          ((not (has (rngbroker-specs b) src-id)) (step-err b latch "ERR_ARG"))
+          ((not (fx= (rngsourcespec-kind (get (rngbroker-specs b) src-id)) (RNG-SRC-STAGE1-SEED)))
+           (step-err b latch "ERR_ARG"))
+          ((or (rngkernellatch-stage1-consumed latch) (rngkernellatch-restore-gen-changed latch)
+               (not (fx= (len seed) (RNG-STAGE1-SEED-LEN))))
            (step-err b latch "ERR_STALE"))
-          (t (let* ((l2 (make-rngkernellatch (rngkernellatch-boot-id latch)
-                                             (rngkernellatch-unhealthy-srcs latch) t
-                                             (rngkernellatch-boot-seed-consumed latch)
-                                             (rngkernellatch-restore-gen latch)
+          (t (let* ((sp (get (rngbroker-specs b) src-id))
+                    (cur-g (rngkernellatch-restore-gen latch))
+                    (l2 (make-rngkernellatch (rngkernellatch-boot-id latch)
+                                             (rngkernellatch-unhealthy-srcs latch)
+                                             (rngkernellatch-source-high-seq latch) t
+                                             (rngkernellatch-boot-seed-consumed latch) cur-g
                                              (rngkernellatch-restore-gen-changed latch)
                                              (rngkernellatch-d4g-qualified latch)
                                              (rngkernellatch-restore-seed-used-gen latch)
-                                             (rngkernellatch-quarantined latch)))
-                    (rec (make-rngsamplerec src-id 1 254 (RNG-STAGE1-CREDIT-BITS) seed))
-                    (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b) (rngbroker-reseed-max b)
-                                        (rngbroker-specs b) (rngbroker-health b) (cons rec (rngbroker-pending b))
-                                        (rngbroker-drbg-key b) (rngbroker-drbg-v b) (rngbroker-drbg-gen b)
-                                        (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
-                                        (rngbroker-reseed-ctr b) (rngbroker-needs-reseed b) (rngbroker-quotas b))))
-               (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt (RNG-STAGE1-CREDIT-BITS)) 0))))))
+                                             (rngkernellatch-quarantined latch)
+                                             (rngkernellatch-release-tx-seq latch)))
+                    (rec (make-rngsamplerec src-id 1 (rngsourcespec-indep-class sp)
+                                            (RNG-STAGE1-CREDIT-BITS) cur-g nil seed)))
+               (make-rngstepres (append-pending b rec) l2 (hc/hal-ok (ht/DvInt (RNG-STAGE1-CREDIT-BITS)) 0))))))
 
-  ;; Mix BOOT-SEED (source 6) once per boot as uncredited (0-bit) additional input; refused after restore-gen change.
+  ;; Mix BOOT-SEED (source 6) bound to a configured BOOT-SEED spec: 0-bit once per boot, never post-restore.
   (def rng-ingest-boot-seed ((b RngBroker) (latch RngKernelLatch) (src-id i64) (seed str)) -> RngStepRes
     (cond ((not (fx= (rngbroker-boot-id b) (rngkernellatch-boot-id latch))) (step-err b latch "ERR_STALE"))
-          ((or (not (idp src-id)) (fx= (len seed) 0)) (step-err b latch "ERR_ARG"))
+          ((not (has (rngbroker-specs b) src-id)) (step-err b latch "ERR_ARG"))
+          ((not (fx= (rngsourcespec-kind (get (rngbroker-specs b) src-id)) (RNG-SRC-BOOT-SEED)))
+           (step-err b latch "ERR_ARG"))
+          ((fx= (len seed) 0) (step-err b latch "ERR_ARG"))
           ((or (rngkernellatch-boot-seed-consumed latch) (rngkernellatch-restore-gen-changed latch))
            (step-err b latch "ERR_STALE"))
-          (t (let* ((l2 (make-rngkernellatch (rngkernellatch-boot-id latch)
+          (t (let* ((sp (get (rngbroker-specs b) src-id))
+                    (cur-g (rngkernellatch-restore-gen latch))
+                    (l2 (make-rngkernellatch (rngkernellatch-boot-id latch)
                                              (rngkernellatch-unhealthy-srcs latch)
-                                             (rngkernellatch-stage1-consumed latch) t
-                                             (rngkernellatch-restore-gen latch)
+                                             (rngkernellatch-source-high-seq latch)
+                                             (rngkernellatch-stage1-consumed latch) t cur-g
                                              (rngkernellatch-restore-gen-changed latch)
                                              (rngkernellatch-d4g-qualified latch)
                                              (rngkernellatch-restore-seed-used-gen latch)
-                                             (rngkernellatch-quarantined latch)))
-                    (rec (make-rngsamplerec src-id 1 253 0 seed))
-                    (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b) (rngbroker-reseed-max b)
-                                        (rngbroker-specs b) (rngbroker-health b) (cons rec (rngbroker-pending b))
-                                        (rngbroker-drbg-key b) (rngbroker-drbg-v b) (rngbroker-drbg-gen b)
-                                        (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
-                                        (rngbroker-reseed-ctr b) (rngbroker-needs-reseed b) (rngbroker-quotas b))))
-               (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt 0) 0))))))
+                                             (rngkernellatch-quarantined latch)
+                                             (rngkernellatch-release-tx-seq latch)))
+                    (rec (make-rngsamplerec src-id 1 (rngsourcespec-indep-class sp) 0 cur-g nil seed)))
+               (make-rngstepres (append-pending b rec) l2 (hc/hal-ok (ht/DvInt 0) 0))))))
 
-  ;; Deliver RESTORE-SEED (source 9): at most one use per 128-bit restore generation; credited only when D4g-qualified.
-  (def rng-ingest-restore-seed ((b RngBroker) (latch RngKernelLatch) (src-id i64)
-                                (seed str) (credit-bits i64)) -> RngStepRes
+  ;; Deliver RESTORE-SEED (source 9) bound to a configured RESTORE-SEED spec after a restore-gen change:
+  ;; at most one use per generation, credit capped at min(spec.credit-bits, 8 * len(seed)) when D4g-qualified.
+  (def rng-ingest-restore-seed ((b RngBroker) (latch RngKernelLatch) (src-id i64) (seed str)) -> RngStepRes
     (let ((cur-g (rngkernellatch-restore-gen latch)))
       (cond ((not (fx= (rngbroker-boot-id b) (rngkernellatch-boot-id latch))) (step-err b latch "ERR_STALE"))
-            ((or (not (idp src-id)) (fx= (len seed) 0) (not (inr credit-bits 0 256))) (step-err b latch "ERR_ARG"))
+            ((not (has (rngbroker-specs b) src-id)) (step-err b latch "ERR_ARG"))
+            ((not (fx= (rngsourcespec-kind (get (rngbroker-specs b) src-id)) (RNG-SRC-RESTORE-SEED)))
+             (step-err b latch "ERR_ARG"))
+            ((fx= (len seed) 0) (step-err b latch "ERR_ARG"))
+            ((not (rngkernellatch-restore-gen-changed latch)) (step-err b latch "ERR_STATE"))
             ((match (rngkernellatch-restore-seed-used-gen latch)
                ((res/None) nil)
                ((res/Some ug) (rng-gen128-eq-p ug cur-g)))
              (step-err b latch "ERR_STALE"))
-            (t (let* ((eff-cb (if (rngkernellatch-d4g-qualified latch) credit-bits 0))
+            (t (let* ((sp (get (rngbroker-specs b) src-id))
+                      (eff-cb (if (rngkernellatch-d4g-qualified latch)
+                                (min2 (rngsourcespec-credit-bits sp) (fx* 8 (len seed)))
+                                0))
                       (l2 (make-rngkernellatch (rngkernellatch-boot-id latch)
                                                (rngkernellatch-unhealthy-srcs latch)
+                                               (rngkernellatch-source-high-seq latch)
                                                (rngkernellatch-stage1-consumed latch)
-                                               (rngkernellatch-boot-seed-consumed latch)
-                                               cur-g (rngkernellatch-restore-gen-changed latch)
+                                               (rngkernellatch-boot-seed-consumed latch) cur-g
+                                               (rngkernellatch-restore-gen-changed latch)
                                                (rngkernellatch-d4g-qualified latch)
-                                               (res/Some cur-g) (rngkernellatch-quarantined latch)))
-                      (rec (make-rngsamplerec src-id 1 255 eff-cb seed))
-                      (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b) (rngbroker-reseed-max b)
-                                          (rngbroker-specs b) (rngbroker-health b) (cons rec (rngbroker-pending b))
-                                          (rngbroker-drbg-key b) (rngbroker-drbg-v b) (rngbroker-drbg-gen b)
-                                          (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
-                                          (rngbroker-reseed-ctr b) (rngbroker-needs-reseed b) (rngbroker-quotas b))))
-                 (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt eff-cb) 0)))))))
+                                               (res/Some cur-g) (rngkernellatch-quarantined latch)
+                                               (rngkernellatch-release-tx-seq latch)))
+                      (rec (make-rngsamplerec src-id 1 (rngsourcespec-indep-class sp) eff-cb cur-g t seed)))
+                 (make-rngstepres (append-pending b rec) l2 (hc/hal-ok (ht/DvInt eff-cb) 0)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. Independence-class accounting, crypto-owned conditioning & Root 17 release
+  ;; 4. Independence-class accounting, D5 DRBG reseed & serialized Root 17 release
   ;; ---------------------------------------------------------------------------
 
-  ;; Accumulate per-source credit sums, source->class mapping, credited source list and raw sample bytes.
-  (def- accum-pending ((ps (list RngSampleRec)) (latch RngKernelLatch)
+  ;; Accumulate per-source credit sums, source->class map, credited sources, restore-seed flag and bytes.
+  (def- accum-pending ((ps (list RngSampleRec)) (latch RngKernelLatch) (specs (map i64 RngSourceSpec))
                        (src-bits (map i64 i64)) (src-cls (map i64 i64))
-                       (cred-srcs (list i64)) (chunks (list str)))
-      -> (vec any)
+                       (cred-srcs (list i64)) (has-rst bool) (chunks (list str))) -> (vec any)
     (if (null ps)
-      (vec src-bits src-cls cred-srcs (bytes-concat (reverse chunks)))
+      (vec src-bits src-cls cred-srcs has-rst (bytes-concat (reverse chunks)))
       (let* ((r (car ps)) (sid (rngsamplerec-src-id r)) (cls (rngsamplerec-indep-class r))
-             (cb (if (rng-latch-source-healthy-p latch sid) (rngsamplerec-credit-bits r) 0))
+             (virt-z (and (rngkernellatch-restore-gen-changed latch) (has specs sid)
+                          (virtualized-kind-p (rngsourcespec-kind (get specs sid)))))
+             (cb (if (and (rng-latch-source-healthy-p latch sid) (not virt-z))
+                   (rngsamplerec-credit-bits r) 0))
              (nsb (put src-bits sid (fx+ (get-or src-bits sid 0) cb)))
              (nsc (put src-cls sid cls))
-             (ncs (if (and (fx> cb 0) (not (mem-i64 cred-srcs sid))) (cons sid cred-srcs) cred-srcs)))
-        (accum-pending (cdr ps) latch nsb nsc ncs (cons (rngsamplerec-bytes r) chunks)))))
+             (ncs (if (and (fx> cb 0) (not (mem-i64 cred-srcs sid))) (cons sid cred-srcs) cred-srcs))
+             (nrst (or has-rst (and (rngsamplerec-is-restore-seed r) (fx> cb 0)))))
+        (accum-pending (cdr ps) latch specs nsb nsc ncs nrst (cons (rngsamplerec-bytes r) chunks)))))
 
   ;; Compute max per-source credit within each independence class (never summing members of the same class).
   (def- class-max-loop ((sids (list i64)) (src-bits (map i64 i64)) (src-cls (map i64 i64))
@@ -531,82 +686,94 @@
     (and (fx>= (rngbroker-seed-bits b) (RNG-MIN-SEED-BITS))
          (all-healthy-p (rngbroker-credited-srcs b) latch)))
 
-  ;; Reseed (or instantiate) the DRBG from all pending one-use samples via crypto/hkdf-sha512-extract/expand.
+  ;; Reseed (or instantiate) the D5 DRBG from current-generation pending samples, discarding stale-gen samples.
   (def rng-reseed ((b RngBroker) (latch RngKernelLatch) (extra-input str)) -> RngStepRes
-    (cond ((not (fx= (rngbroker-boot-id b) (rngkernellatch-boot-id latch))) (step-err b latch "ERR_STALE"))
-          ((null (rngbroker-pending b)) (step-err b latch "ERR_STATE"))
-          (t (let* ((acc-v (accum-pending (rngbroker-pending b) latch (map) (map) nil nil))
-                    (src-bits (at acc-v 0))
-                    (src-cls (at acc-v 1))
-                    (cred-srcs (at acc-v 2))
-                    (ikm (at acc-v 3))
-                    (cls-max (class-max-loop (map-keys src-bits) src-bits src-cls (map)))
-                    (total-bits (sum-map-vals (map-keys cls-max) cls-max 0))
-                    (cur-gen (rngkernellatch-restore-gen latch))
-                    (salt (if (fx= (len (rngbroker-drbg-key b)) 0)
-                            (cat "AOS-RNG-V1" (rng-gen128-bytes cur-gen))
-                            (cat (rngbroker-drbg-key b) (rng-gen128-bytes cur-gen))))
-                    (prk (cr/hkdf-sha512-extract salt (cat ikm extra-input))))
-               (match (cr/hkdf-sha512-expand prk "AOS-DRBG-STATE" 128)
-                 ((res/Err _) (step-err b latch "ERR_STATE"))
-                 ((res/Ok st-bytes)
-                  (let* ((nk (sub st-bytes 0 64))
-                         (nv (sub st-bytes 64 128))
-                         (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
-                                             (rngbroker-reseed-max b) (rngbroker-specs b) (rngbroker-health b)
-                                             nil nk nv cur-gen total-bits cred-srcs 0
-                                             (fx< total-bits (RNG-MIN-SEED-BITS)) (rngbroker-quotas b))))
-                    (make-rngstepres b2 latch (hc/hal-ok (ht/DvInt total-bits) 0)))))))))
-
-  ;; Generate n-bytes using crypto/hmac-sha512 blocks and ratchet (K, V) for forward secrecy.
-  (def- drbg-gen-blocks ((k str) (v str) (rem i64) (acc (list str))) -> (pair str str)
-    (if (fx<= rem 0)
-      (cons v (bytes-concat (reverse acc)))
-      (let* ((v1 (cr/hmac-sha512 k v))
-             (take (if (fx>= rem 64) 64 rem))
-             (piece (if (fx= take 64) v1 (sub v1 0 take))))
-        (drbg-gen-blocks k v1 (fx- rem take) (cons piece acc)))))
+    (let* ((cur-gen (rngkernellatch-restore-gen latch))
+           (ops (rngbroker-drbg-ops b))
+           (fresh (filter-gen-samples (rngbroker-pending b) cur-gen nil)))
+      (cond ((not (fx= (rngbroker-boot-id b) (rngkernellatch-boot-id latch))) (step-err b latch "ERR_STALE"))
+            ((not (rngdrbgops-qualified ops)) (step-err (rng-broker-drop-stale-pending b latch) latch "ERR_NOSYS"))
+            ((null fresh) (step-err (rng-broker-drop-stale-pending b latch) latch "ERR_STALE"))
+            (t (let* ((acc-v (accum-pending fresh latch (rngbroker-specs b) (map) (map) nil nil nil))
+                      (src-bits (at acc-v 0)) (src-cls (at acc-v 1))
+                      (cred-srcs (at acc-v 2)) (has-rst (at acc-v 3)) (ikm (at acc-v 4))
+                      (cls-max (class-max-loop (map-keys src-bits) src-bits src-cls (map)))
+                      (total-bits (sum-map-vals (map-keys cls-max) cls-max 0))
+                      (gen-in (cat extra-input (rng-gen128-bytes cur-gen)))
+                      (drbg-r (if (rngbroker-drbg-init b)
+                                (funcall (rngdrbgops-reseed ops) (rngbroker-drbg-state b) ikm gen-in)
+                                (funcall (rngdrbgops-instantiate ops) ikm gen-in))))
+                 (match drbg-r
+                   ((res/Err e) (step-err (rng-broker-drop-stale-pending b latch) latch e))
+                   ((res/Ok nst)
+                    (let* ((rst-changed (rngkernellatch-restore-gen-changed latch))
+                           (can-advance (or (not rst-changed)
+                                            (and (rngkernellatch-d4g-qualified latch)
+                                                 has-rst (fx>= total-bits (RNG-MIN-SEED-BITS)))))
+                           (ngen (if can-advance cur-gen (rngbroker-drbg-gen b)))
+                           (need-r (or (not can-advance) (fx< total-bits (RNG-MIN-SEED-BITS))))
+                           (l2 (latch-bump-tx latch))
+                           (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
+                                               (rngbroker-reseed-max b) (rngbroker-specs b)
+                                               (rngbroker-health b) nil ops nst t ngen
+                                               (if can-advance total-bits 0)
+                                               (if can-advance cred-srcs nil) 0 need-r
+                                               (rngkernellatch-release-tx-seq l2) (rngbroker-quotas b))))
+                      (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt (if can-advance total-bits 0)) 0))))))))))
 
   ;; Evaluate Root 17 (os-rng-release-ok) for broker b against kernel latch l.
   (def- release-gate-ok-p ((b RngBroker) (l RngKernelLatch)) -> bool
-    (let ((cred-ok (if (rng-credited-healthy-p b l) 1 0))
-          (gen-ok (if (rng-gen128-eq-p (rngbroker-drbg-gen b) (rngkernellatch-restore-gen l)) 1 0))
-          (quar (if (rngkernellatch-quarantined l) 1 0)))
-      (and (not (rngbroker-needs-reseed b))
+    (let* ((cred-ok (if (rng-credited-healthy-p b l) 1 0))
+           (gen-eq (rng-gen128-eq-p (rngbroker-drbg-gen b) (rngkernellatch-restore-gen l)))
+           (post-rst-ok (or (not (rngkernellatch-restore-gen-changed l)) (rngkernellatch-d4g-qualified l)))
+           (gen-ok (if (and gen-eq post-rst-ok) 1 0))
+           (quar (if (rngkernellatch-quarantined l) 1 0)))
+      (and (rngdrbgops-qualified (rngbroker-drbg-ops b))
+           (rngbroker-drbg-init b)
+           (not (rngbroker-needs-reseed b))
            (acc/os-rng-release-ok (rngbroker-seed-bits b) cred-ok (rngbroker-reseed-ctr b)
                                   (rngbroker-reseed-max b) (rngbroker-boot-id b)
                                   (rngkernellatch-boot-id l) gen-ok quar))))
 
-  ;; Mark broker b as needing reseed and discard any queued/generated output on mid-release failure.
-  (def- invalidate-drbg ((b RngBroker)) -> RngBroker
-    (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b) (rngbroker-reseed-max b)
-                    (rngbroker-specs b) (rngbroker-health b) (rngbroker-pending b)
-                    (rngbroker-drbg-key b) (rngbroker-drbg-v b) (rngbroker-drbg-gen b)
-                    0 nil (rngbroker-reseed-ctr b) t (rngbroker-quotas b)))
+  ;; Zeroize DRBG state via D5 ops and mark broker b as needing reseed on mid-release failure.
+  (def- invalidate-drbg ((b RngBroker) (tx-seq i64)) -> RngBroker
+    (let ((zst (funcall (rngdrbgops-zeroize (rngbroker-drbg-ops b)) (rngbroker-drbg-state b))))
+      (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b) (rngbroker-reseed-max b)
+                      (rngbroker-specs b) (rngbroker-health b) (rngbroker-pending b)
+                      (rngbroker-drbg-ops b) zst nil (rngbroker-drbg-gen b) 0 nil
+                      (rngbroker-reseed-ctr b) t tx-seq (rngbroker-quotas b))))
 
-  ;; Release n-bytes in one serialized transaction checking quota, Root 17 before generate, and Root 17 at copy-out.
+  ;; Release n-bytes in one serialized transaction checking D5 binding, tx-seq, quota, and Root 17
+  ;; before generate and at copy-out; advances release-tx-seq so stale broker snapshots cannot double-release.
   (def rng-release ((b RngBroker) (latch-before RngKernelLatch) (latch-after RngKernelLatch)
                     (dom-id i64) (n-bytes i64) (now-ms i64) (quota-bps i64)) -> RngStepRes
-    (cond ((not (and (idp dom-id) (inr n-bytes 1 (RNG-MAX-REQ-BYTES)) (fx>= now-ms 0) (fx>= quota-bps 1)))
-           (step-err b latch-after "ERR_ARG"))
-          (t (let* ((sec (fx/ now-ms 1000))
-                    (qr (get-or (rngbroker-quotas b) dom-id (make-rngquotarec -1 0)))
-                    (used (if (fx= (rngquotarec-win-sec qr) sec) (rngquotarec-bytes-used qr) 0)))
-               (cond ((fx> (fx+ used n-bytes) quota-bps) (step-err b latch-after "ERR_LIMIT"))
-                     ((not (release-gate-ok-p b latch-before)) (step-err b latch-after "ERR_STATE"))
-                     (t (let* ((gen-pr (drbg-gen-blocks (rngbroker-drbg-key b) (rngbroker-drbg-v b) n-bytes nil))
-                               (v1 (car gen-pr))
-                               (out-bytes (cdr gen-pr))
-                               (nk (cr/hmac-sha512 (rngbroker-drbg-key b) (cat v1 (bytes-byte 0))))
-                               (nv (cr/hmac-sha512 nk v1)))
-                          (if (not (release-gate-ok-p b latch-after))
-                            (step-err (invalidate-drbg b) latch-after "ERR_STALE")
-                            (let* ((nq (put (rngbroker-quotas b) dom-id (make-rngquotarec sec (fx+ used n-bytes))))
-                                   (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
-                                                       (rngbroker-reseed-max b) (rngbroker-specs b)
-                                                       (rngbroker-health b) (rngbroker-pending b) nk nv
-                                                       (rngbroker-drbg-gen b) (rngbroker-seed-bits b)
-                                                       (rngbroker-credited-srcs b)
-                                                       (fx+ (rngbroker-reseed-ctr b) 1) nil nq)))
-                              (make-rngstepres b2 latch-after (hc/hal-ok (ht/DvBytes out-bytes) 0)))))))))))
+    (let ((ops (rngbroker-drbg-ops b)))
+      (cond ((not (and (idp dom-id) (inr n-bytes 1 (RNG-MAX-REQ-BYTES)) (fx>= now-ms 0) (fx>= quota-bps 1)))
+             (step-err b latch-after "ERR_ARG"))
+            ((not (rngdrbgops-qualified ops)) (step-err b latch-after "ERR_NOSYS"))
+            ((not (and (fx= (rngbroker-release-seq b) (rngkernellatch-release-tx-seq latch-before))
+                       (fx= (rngkernellatch-release-tx-seq latch-before)
+                            (rngkernellatch-release-tx-seq latch-after))))
+             (step-err b latch-after "ERR_STALE"))
+            (t (let* ((sec (fx/ now-ms 1000))
+                      (qr (get-or (rngbroker-quotas b) dom-id (make-rngquotarec -1 0)))
+                      (used (if (fx= (rngquotarec-win-sec qr) sec) (rngquotarec-bytes-used qr) 0)))
+                 (cond ((fx> (fx+ used n-bytes) quota-bps) (step-err b latch-after "ERR_LIMIT"))
+                       ((not (release-gate-ok-p b latch-before)) (step-err b latch-after "ERR_STATE"))
+                       (t (match (funcall (rngdrbgops-generate ops) (rngbroker-drbg-state b) n-bytes)
+                            ((res/Err e) (step-err b latch-after e))
+                            ((res/Ok gen-pr)
+                             (let ((l2 (latch-bump-tx latch-after)))
+                               (if (not (release-gate-ok-p b latch-after))
+                                 (step-err (invalidate-drbg b (rngkernellatch-release-tx-seq l2)) l2 "ERR_STALE")
+                                 (let* ((nq (put (rngbroker-quotas b) dom-id
+                                                 (make-rngquotarec sec (fx+ used n-bytes))))
+                                        (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
+                                                            (rngbroker-reseed-max b) (rngbroker-specs b)
+                                                            (rngbroker-health b) (rngbroker-pending b)
+                                                            ops (car gen-pr) t (rngbroker-drbg-gen b)
+                                                            (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
+                                                            (fx+ (rngbroker-reseed-ctr b) 1) nil
+                                                            (rngkernellatch-release-tx-seq l2) nq)))
+                                   (make-rngstepres b2 l2 (hc/hal-ok (ht/DvBytes (cdr gen-pr)) 0))))))))))))))
 )
