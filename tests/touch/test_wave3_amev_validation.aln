@@ -492,6 +492,27 @@
                      (+ fab fcm))))))
        (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 f5)))))))))
 
+;; Wave 21C regressions: negative i64 wire encoding (wr-i64/sb-i64) & AM_EV_SCROLL bounds in codec.aln.
+(def- w21c-codec-parity () -> i64 !io
+  (let* (;; Negative arg0 in left SWIPE (-1000) must encode via fxshr (0xFFFFFFFFFFFFFC18) and round-trip!
+         (sw (cod/make-amevrecord 11 1 2 10 -1000 1 0 1 120 0 ""))
+         (enc-sw (cod/encode-amev-profile (p/AM-PROFILE-WAVE3-V1) (cod/make-amevpacket 0 1 1 (list sw))))
+         (f1 (match enc-sw
+               ((res/Err e) (assert-eq "w21c negative swipe encode" e 0))
+               ((res/Ok bs)
+                (match (cod/decode-amev-profile (p/AM-PROFILE-WAVE3-V1) bs)
+                  ((res/Err e) (assert-eq "w21c negative swipe decode" e 0))
+                  ((res/Ok b) (assert-eq "w21c negative swipe arg0"
+                                         (cod/amevrecord-arg0 (car (cod/amevpacket-events b))) -1000))))))
+         ;; AM_EV_SCROLL rejects negative arg0 and out-of-range arg2 velocity.
+         (bad-sc1 (cod/encode-amev-profile (p/AM-PROFILE-UI-V1)
+                    (cod/make-amevpacket 0 1 1 (list (cod/make-amevrecord 5 1 2 10 -16 0 0 1 0 1 "")))))
+         (bad-sc2 (cod/encode-amev-profile (p/AM-PROFILE-UI-V1)
+                    (cod/make-amevpacket 0 1 1 (list (cod/make-amevrecord 5 1 2 10 64 0 (+ (p/AM-Q4-COORD-MAX) 1) 1 0 1 "")))))
+         (f2 (match bad-sc1 ((res/Err e) (assert-eq "w21c neg scroll err" e (p/AM-ERR-INVALID))) (_ 1)))
+         (f3 (match bad-sc2 ((res/Err e) (assert-eq "w21c vel scroll err" e (p/AM-ERR-INVALID))) (_ 1))))
+    (+ f1 (+ f2 f3))))
+
 ;; Entry point invoked by `run_touch_tests.aln --call main`.
 (def main () -> i64 !io
   (let* ((f1 (pos-cases))
@@ -508,7 +529,8 @@
          (f12 (dl-length))
          (f13 (swipe-and-ui-v1))
          (f14 (runtime-w3-parity))
-         (fails (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 f14)))))))))))))))
+         (f15 (w21c-codec-parity))
+         (fails (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
     (if (= fails 0)
       (progn (print "[PASS] Wave 3 AMEV + runtime admission parity: pure Alien") 0)
       (progn (print-err (cat "[FAIL] Wave 3 validation: " (str fails) " failure(s)")) 1))))

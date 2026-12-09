@@ -339,6 +339,10 @@
        "  (if (fx>= i n) d (f32-add (f32-vec-set d i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))\n"
        "(def f32-mul ((d !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec\n"
        "  (if (fx>= i n) d (f32-mul (f32-vec-set d i (f64* (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))\n"
+       "(def f32-slp-mm ((p !f32-vec) (q !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> list\n"
+       "  (if (fx>= i n) (list p q)\n"
+       "    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))\n"
+       "      (f32-slp-mm (f32-vec-set p i (if (f64< x y) x y)) (f32-vec-set q i (if (f64> x y) x y)) a b (fx+ i 1) n))))\n"
        "(def all-eq-u32 ((v f32-vec) (want i64) (i i64) (n i64)) -> i64\n"
        "  (if (fx>= i n) want\n"
        "    (let ((w (bytes-u32-at (bytes-from-tvec v i 1) 0)))\n"
@@ -347,20 +351,25 @@
        "  (let* ((n 37)\n"
        "         (sn (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 2139095041) 0 n) 0 n))\n"
        "         (qn (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 2143289346) 0 n) 0 n))\n"
+       "         (one (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 1065353216) 0 n) 0 n))\n"
        "         (cp (f32-copy (f32-vec-make n 0.0) sn 0 n))\n"
        "         (slp (f32-slp2 (f32-vec-make n 0.0) (f32-vec-make n 0.0) qn sn 0 n))\n"
        "         (ad (f32-add (f32-vec-make n 0.0) qn sn 0 n))\n"
-       "         (ml (f32-mul (f32-vec-make n 0.0) qn sn 0 n)))\n"
+       "         (ml (f32-mul (f32-vec-make n 0.0) qn sn 0 n))\n"
+       "         (mm1 (f32-slp-mm (f32-vec-make n 0.0) (f32-vec-make n 0.0) one sn 0 n))\n"
+       "         (mm2 (f32-slp-mm (f32-vec-make n 0.0) (f32-vec-make n 0.0) qn sn 0 n)))\n"
        "    (print (list (all-eq-u32 sn 2139095041 0 n) (all-eq-u32 cp 2143289345 0 n)\n"
        "                 (all-eq-u32 (car slp) 2143289346 0 n) (all-eq-u32 (cadr slp) 2143289346 0 n)))\n"
-       "    (print (list (all-eq-u32 ad 2143289346 0 n) (all-eq-u32 ml 2143289346 0 n)))))\n"
+       "    (print (list (all-eq-u32 ad 2143289346 0 n) (all-eq-u32 ml 2143289346 0 n)\n"
+       "                 (all-eq-u32 (car mm1) 2143289345 0 n) (all-eq-u32 (cadr mm1) 2143289345 0 n)\n"
+       "                 (all-eq-u32 (car mm2) 2143289345 0 n) (all-eq-u32 (cadr mm2) 2143289345 0 n)))))\n"
        "(run-snan)\n"))
 
 ;; Verify raw-bits f32 sNaN/qNaN parity across x86-64, AArch64, and Wasm32 -O2 (with exact expected tuple).
 (def- check-snan ((alien str) (qemu (? str)) (work str)) -> i64 (!io !exec !fs)
   (let* ((src (join-path work "snan_f32.aln"))
          (_ (write-file src (snan-src)))
-         (want "(2139095041 2143289345 2143289346 2143289346)\n(2143289346 2143289346)")
+         (want "(2139095041 2143289345 2143289346 2143289346)\n(2143289346 2143289346 2143289345 2143289345 2143289345 2143289345)")
          (x1 (build-run alien src (join-path work "sn_x1") (list "-O1") nil nil))
          (x2 (build-run alien src (join-path work "sn_x2") (list "-O2") nil nil))
          (f0 (ck (and (car x1) (equal (cdr x1) want)) "sNaN raw-bits x86-64 -O1 == expected" (cdr x1)))
