@@ -6,24 +6,27 @@
 (caps timer haptic native)
 
 ;; Compact AMSD v1 root state:
-;;   m  = #(dark filter refresh epoch hp ha photo_pid prof_id nav_mode kb_bot rtl db_tx)
-;;        nav_mode: 0=Feed, 1=Photo, 2=Profile, 3=Profile->Photo, 4=Photo->Profile
+;;   m  = #(dark filter refresh epoch hp ha photo_pid prof_id nav_mode kb_bot rtl db_tx bm25_n bm25_pid sync_n)
+;;        nav_mode: 0=Feed, 1=Photo, 2=Profile, 3=Profile->Photo, 4=Photo->Profile, 5=CommentSheet
 ;;        kb_bot:   Wave 3 IME keyboard inset in Q4 px (updated via EvInsets)
 ;;        rtl:      Wave 14A Layout Engine v2 direction (0=LTR, 1=RTL)
-;;        db_tx:    Wave 14-DB AlienDB + ADML v1 transaction sequence hydrated via touch.bridge.db.v1
+;;        db_tx:    AlienDB Mobile + ADML v1 transaction sequence hydrated via touch.bridge.db.v1
+;;        bm25_n / bm25_pid: Live fold-v1 BM25 search hit count & top ranked photo ID
+;;        sync_n:   Live 60-bit HLC LWW multi-device sync merge counter (db_mobile.registers)
 ;;   lk = toggled likes (list of pid)
 ;;   sv = bookmarked posts (list of pid)
 ;;   rx = reactions (+ (* pid 8) r) for r in 1..4, and followed profiles (- -1 u) for u in 0..11
 ;;   cp / ct = user-posted comment post-ids & texts (parallel lists, capped at 16)
 ;;   xf = #(post sc tx ty s0 t0x t0y f0x f0y anim)  [shared by feed pinch & lightbox]
+;;   dr = comment composer draft, ts = live status toast, sq = live BM25 search query
 (struct State (m (vec i64)) (lk (list i64)) (sv (list i64)) (rx (list i64))
-              (cp (list i64)) (ct (list str)) (xf (vec i64)) (dr str) (ts str))
+              (cp (list i64)) (ct (list str)) (xf (vec i64)) (dr str) (ts str) (sq str))
 
 (def ix () -> (vec i64) (vec -1 256 0 0 256 0 0 0 0 0))
 
 ;; Initialize AlienPic in Cosmic Dark theme, All Worlds filter, 10,000-photo feed.
 (def init () -> State
-  (make-State (vec 1 -1 0 1 -1 0 -1 -1 0 0 0 0) nil nil nil nil nil (ix) "" ""))
+  (make-State (vec 1 -1 0 1 -1 0 -1 -1 0 0 0 0 0 -1 0) nil nil nil nil nil (ix) "" "" ""))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Helpers (ID sets, 12 alien creators, comments, reactions, Q5/Q16 pinch/pan)
@@ -156,7 +159,16 @@
 ;; ---------------------------------------------------------------------------
 
 (def sm ((s State) (m (vec i64)) (xf (vec i64)) (dr str) (ts str)) -> State
-  (make-State m (State-lk s) (State-sv s) (State-rx s) (State-cp s) (State-ct s) xf dr ts))
+  (make-State m (State-lk s) (State-sv s) (State-rx s) (State-cp s) (State-ct s) xf dr ts (State-sq s)))
+
+(def smq ((s State) (m (vec i64)) (ts str) (sq str)) -> State
+  (make-State m (State-lk s) (State-sv s) (State-rx s) (State-cp s) (State-ct s) (State-xf s) (State-dr s) ts sq))
+
+(def sync-peer-eff ((ep i64)) -> Effect
+  (let ((pp (% (+ (* ep 7) 5) 24))
+        (hm (+ 1700000080000 (* ep 2000))))
+    (db-eff (str-cat "sync_remote:like:"
+              (str-cat (int->str pp) (str-cat ":1:" (str-cat (int->str hm) ":2")))))))
 
 (def pop-nav ((s State)) -> State
   (let* ((m (State-m s)) (nm (vec-get m 8))
@@ -223,26 +235,32 @@
                  (on (= (= (% pid 7) 0) (= (has-id nl pid) 0)))
                  (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) (if on ":1" ":0"))))))
             (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m) nl sv rx cp ct xf (State-dr s)
-                              (if on "Swiped: Liked!" "Swiped: Unliked"))
+                              (if on "Swiped: Liked!" "Swiped: Unliked") (State-sq s))
                   (if on (vec (make-effect 3 "medium") (make-effect 1 "550") dbe)
                          (vec (make-effect 3 "light") dbe)))))
          ((and (= grp 5) (= dir 1))
           (let* ((ns (tog-id sv pid 63 nil nil))
                  (is-sv (= (has-id ns pid) 1)))
             (cons (make-State m lk ns rx cp ct xf (State-dr s)
-                              (if is-sv "Swiped: Saved!" "Swiped: Unsaved"))
+                              (if is-sv "Swiped: Saved!" "Swiped: Unsaved") (State-sq s))
                   (vec (make-effect 3 "light")
                        (db-eff (str-cat "save:" (str-cat (int->str pid) (if is-sv ":1" ":0"))))))))
          ((and (= (vec-get m 8) 5) (= dir 4)) (cons (pop-nav s) nil))
          (t (cons (if (and (= dir 2) (or (>= sp 0) (>= pr 0))) (pop-nav s) s) nil))))
       ((EvRefresh _ _ _ _ _ _ _ _)
-       (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing...")
-             (vec (make-effect 3 "light") (make-effect 1 "650") (db-eff "sync"))))
+       (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing HLC...")
+             (vec (make-effect 3 "light") (make-effect 1 "650") (sync-peer-eff (vec-get m 3)))))
       ((EvDeepLink _ _ _ _ _ _ _ route)
        (cons (handle-deep-link s route) hap))
       ((EvInsets _ _ _ _ _ _ _ _)
        (cons (sm s (vec-set m 9 (mob-clamp (ev-arg3 ev) 0 16384)) xf (State-dr s) (State-ts s)) nil))
-      ((EvTextChange _ _ _ _ _ _ _ txt) (cons (sm s m xf txt (State-ts s)) nil))
+      ((EvTextChange _ _ _ _ _ _ _ txt)
+       (if (= hid 11)
+         (if (str-eq txt "")
+           (cons (smq s (vec-set (vec-set m 12 0) 13 -1) "" "") nil)
+           (cons (smq s m (str-cat "Searching " txt) txt)
+                 (vec (db-eff (str-cat "search:" (db-clean txt 0 (str-byte-len txt) ""))))))
+         (cons (sm s m xf txt (State-ts s)) nil)))
       ((EvTimer _ _ _ _ _ _ _ _)
        (let ((rf (= (vec-get m 2) 1)))
          (cons (sm s (vec-set (vec-set (vec-set m 2 0) 5 0) 3 (+ (vec-get m 3) (if rf 1 0)))
@@ -251,6 +269,8 @@
        (cond
          ((and (= code 0) (> (str-byte-len detail) 2) (str-eq (str-slice-bytes detail 0 3) "db:"))
           (cons (sm s (vec-set m 11 (+ (vec-get m 11) 1)) xf (State-dr s) (State-ts s)) nil))
+         ((and (= code 0) (> (str-byte-len detail) 4) (str-eq (str-slice-bytes detail 0 5) "bm25:"))
+          (cons s nil))
          ((= code -25) (cons s nil))
          (t (cons (sm s m xf (State-dr s)
                       (case code (0 "Done!") (-30 "Cancel") (-31 "Copy") (t "Err"))) nil))))
@@ -259,12 +279,12 @@
          (1 (let* ((nl (tog-id lk pid 63 nil nil))
                    (on (= (= (% pid 7) 0) (= (has-id nl pid) 0)))
                    (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) (if on ":1" ":0"))))))
-              (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m) nl sv rx cp ct xf (State-dr s) "")
+              (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m) nl sv rx cp ct xf (State-dr s) "" (State-sq s))
                     (if on (vec (make-effect 3 "medium") (make-effect 1 "550") dbe) (vec (make-effect 3 "light") dbe)))))
          (2 (let ((on (= (= (% pid 7) 0) (= (has-id lk pid) 0)))
                   (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) ":1")))))
               (cons (make-State (vec-set (vec-set m 4 pid) 5 255)
-                                (if on lk (tog-id lk pid 63 nil nil)) sv rx cp ct xf (State-dr s) "")
+                                (if on lk (tog-id lk pid 63 nil nil)) sv rx cp ct xf (State-dr s) "" (State-sq s))
                     (vec (make-effect 3 "medium") (make-effect 1 "550") dbe))))
          (3 (cons (sm s m (step-xf xf pid ev 1) (State-dr s) (State-ts s)) nil))
          (4 (cons (if (= pid 99999) (pop-nav s) (open-photo s pid)) nil))
@@ -272,10 +292,11 @@
          (t
           (case hid
             (1 (cons (sm s (vec-set m 0 (- 1 (vec-get m 0))) xf (State-dr s) "") hap))
-            (2 (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing...")
-                     (vec (make-effect 3 "light") (make-effect 1 "650") (db-eff "sync"))))
+            (2 (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing HLC...")
+                     (vec (make-effect 3 "light") (make-effect 1 "650") (sync-peer-eff (vec-get m 3)))))
             ((3 4 5 6 7 8 9) (cons (sm s (vec-set (vec-set m 1 (- hid 4)) 5 0) (ix) "" "") nil))
             (10 (cons (sm s (vec-set m 10 (- 1 (vec-get m 10))) xf (State-dr s) "") hap))
+            (12 (cons (smq s (vec-set (vec-set m 12 0) 13 -1) "" "") hap))
             (20 (cons (pop-nav s) nil))
             ((21 22)
              (let ((u "https://alienlang.github.io/alien/alienpic/"))
@@ -289,7 +310,7 @@
             (23 (let* ((ns (tog-id sv sp 63 nil nil))
                        (is-sv (= (has-id ns sp) 1)))
                   (cons (make-State m lk ns rx cp ct xf (State-dr s)
-                                    (if is-sv "Saved!" "Unsaved"))
+                                    (if is-sv "Saved!" "Unsaved") (State-sq s))
                         (vec (make-effect 3 "light")
                              (db-eff (str-cat "save:" (str-cat (int->str sp) (if is-sv ":1" ":0"))))))))
             ((24 25) (cons (sm s m (step-xf xf -1 ev (if (= hid 24) 0 2)) (State-dr s) (State-ts s)) nil))
@@ -301,34 +322,41 @@
                     (cons (sm s m xf "" "Type a comment first") nil)
                     (cons (make-State m lk sv rx
                                       (cons sp (take-i cp 15)) (cons d (take-s ct 15))
-                                      xf "" "Comment posted!")
+                                      xf "" "Comment posted!" (State-sq s))
                           (vec (make-effect 3 "light")
                                (db-eff (str-cat "comment:" (str-cat (int->str sp)
                                          (str-cat ":" (db-clean d 0 (str-byte-len d) ""))))))))))
             ((30 31 32 33)
              (let ((rkey (+ (* sp 8) (- hid 29))))
-               (cons (make-State m lk sv (tog-id rx rkey 63 nil nil) cp ct xf (State-dr s) "") hap)))
+               (cons (make-State m lk sv (tog-id rx rkey 63 nil nil) cp ct xf (State-dr s) "" (State-sq s)) hap)))
             (40 (if (< pr 0) (cons s nil)
                   (let* ((nr (tog-id rx (- -1 pr) 63 nil nil))
                          (fol (= (has-id nr (- -1 pr)) 1)))
                     (cons (make-State m lk sv nr cp ct xf (State-dr s)
-                                      (if fol "Following!" "Unfollowed"))
+                                      (if fol "Following!" "Unfollowed") (State-sq s))
                           (vec (make-effect 3 "light")
                                (db-eff (str-cat "follow:" (str-cat (int->str pr) (if fol ":1" ":0")))))))))
             ((50 51 52 53 54 55 56 57 58 59 60 61)
              (cons (open-prof s (- hid 50)) hap))
             (80
-             (let ((op (ev-arg0 ev)) (id (ev-arg1 ev)) (txt (ev-text ev)))
+             (let ((op (ev-arg0 ev)) (id (ev-arg1 ev)) (a2 (ev-arg2 ev)) (txt (ev-text ev)))
                (case op
                  (1 (let ((need-tog (not (= (% id 7) 0))))
-                      (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s)) nil)))
+                      (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil)))
                  (6 (let ((need-tog (= (% id 7) 0)))
-                      (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s)) nil)))
-                 (2 (cons (make-State m lk (set-id sv id t) rx cp ct xf (State-dr s) (State-ts s)) nil))
-                 (3 (cons (make-State m lk sv (set-id rx (- -1 id) t) cp ct xf (State-dr s) (State-ts s)) nil))
+                      (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil)))
+                 (2 (cons (make-State m lk (set-id sv id t) rx cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil))
+                 (3 (cons (make-State m lk sv (set-id rx (- -1 id) t) cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil))
                  (4 (if (str-eq txt "") (cons s nil)
-                      (cons (make-State m lk sv rx (cons id (take-i cp 15)) (cons txt (take-s ct 15)) xf (State-dr s) (State-ts s)) nil)))
+                      (cons (make-State m lk sv rx (cons id (take-i cp 15)) (cons txt (take-s ct 15)) xf (State-dr s) (State-ts s) (State-sq s)) nil)))
                  (5 (cons (sm s (vec-set m 11 id) xf (State-dr s) (State-ts s)) nil))
+                 (7 (cons (sm s (vec-set (vec-set m 12 id) 13 a2) xf (State-dr s)
+                              (if (> id 0)
+                                (str-cat "BM25: " (str-cat (int->str id) (str-cat " hits · " txt)))
+                                "BM25: 0 hits")) nil))
+                 (8 (cons (sm s (vec-set m 14 id) xf (State-dr s)
+                              (str-cat "HLC Sync #" (str-cat (int->str id)
+                                (str-cat " (peer #" (str-cat (int->str a2) ")"))))) nil))
                  (t (cons s nil)))))
             (t (cons s nil)))))))))
 
@@ -566,15 +594,18 @@
 (def view ((s State))
   (let* ((m (State-m s)) (dk (vec-get m 0)) (fw (vec-get m 1))
          (sp (vec-get m 6)) (pr (vec-get m 7)) (nm (vec-get m 8))
-         (rtl (vec-get m 10)) (db-tx (vec-get m 11)) (pl (pal dk))
-         (fg (vec-get pl 3)) (mu (vec-get pl 4)) (ts (State-ts s))
+         (rtl (vec-get m 10)) (db-tx (vec-get m 11))
+         (bm-n (vec-get m 12)) (bm-pid (vec-get m 13)) (sn-n (vec-get m 14))
+         (pl (pal dk)) (fg (vec-get pl 3)) (mu (vec-get pl 4))
+         (ts (State-ts s)) (sq (State-sq s))
          (hdr-fl (pack-layout-flags 0 0 rtl))
          (chip-fl (pack-layout-flags 1 0 rtl))
          (total-n (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)))
          (sticky-lbl (str-cat (if (< fw 0) "All Worlds" (w-name fw))
                        (str-cat " · " (str-cat (int->str total-n)
                          (str-cat " photos · DB tx #" (str-cat (int->str db-tx)
-                           (if (str-eq ts "") "" (str-cat " · " ts))))))))
+                           (str-cat (if (> sn-n 0) (str-cat " · HLC " (int->str sn-n)) "")
+                             (if (str-eq ts "") "" (str-cat " · " ts)))))))))
          (db-cfg (str-cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"tx\":\""
                           (str-cat (int->str db-tx) "\"}")))
          (root
@@ -595,6 +626,23 @@
                  (vec (chip fw pl -1) (chip fw pl 0) (chip fw pl 1) (chip fw pl 2)
                       (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
                  (make-style -1 800 0 536870911 0 536870911 48 80 48 80 64 0 1 -1 1 0 255 chip-fl) nil)
+               (v-node 2 8 (vec (make-prop 1 (vec-get pl 0)) (make-prop 104 "chrome:search_bar")) nil
+                 (if (and (> bm-n 0) (>= bm-pid 0))
+                   (vec (v-node 6 1 (vec (make-prop 1 (vec-get pl 2)) (make-prop 2 fg) (make-prop 3 208)
+                                         (make-prop 5 160) (make-prop 16 2) (make-prop 100 sq)
+                                         (make-prop 101 "Search worlds, creators, comments (BM25)...")
+                                         (make-prop 103 "Search photos"))
+                                (vec (make-bind 4 11)) nil
+                                (make-style -1 704 0 536870911 0 536870911 48 112 48 112 0 1 1 0 1 0 255) nil)
+                        (btn 2 9828095 -1 (str-cat "Top #" (int->str bm-pid)) (+ 400000 bm-pid))
+                        (btn 3 (vec-get pl 5) fg "Clear" 12))
+                   (vec (v-node 6 1 (vec (make-prop 1 (vec-get pl 2)) (make-prop 2 fg) (make-prop 3 208)
+                                         (make-prop 5 160) (make-prop 16 2) (make-prop 100 sq)
+                                         (make-prop 101 "Search worlds, creators, comments (BM25)...")
+                                         (make-prop 103 "Search photos"))
+                                (vec (make-bind 4 11)) nil
+                                (make-style -1 704 0 536870911 0 536870911 48 112 48 112 0 1 1 0 1 0 255) nil)))
+                 (make-style -1 768 0 536870911 0 536870911 32 112 32 112 64 0 1 -1 1 0 255 hdr-fl) nil)
                (v-node 2 7 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:sticky_header")) nil
                  (vec (tx 1 mu 192 sticky-lbl))
                  (make-style -1 448 0 536870911 0 536870911 64 160 64 160 0 0 1 -1 1 0 255 hdr-fl) nil)
