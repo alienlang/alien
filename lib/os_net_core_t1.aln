@@ -366,7 +366,7 @@
         (let* ((cid (cs/netbrokerstate-next-rec-id st1))
                (cgen (cs/netbrokerstate-next-gen st1))
                (conn (cs/make-connrecord
-                       cid cgen oid 0 (cs/CONN-STATE-READY) slot-id
+                       cid cgen oid 1 (cs/CONN-STATE-READY) slot-id
                        (cs/netcaprecord-slot-epoch slot) 0
                        (cs/netbrokerstate-boot-id st1)
                        (cs/netcaller-dom-id caller) (cs/netcaller-domain-gen caller)
@@ -380,7 +380,7 @@
                        (cs/netcaprecord-ingress-sinks slot)
                        (cs/netcaprecord-lease-exp slot) nil 0
                        (abi/make-flowsnapshot "" 0 0 0 0 0 0 "" 0 "")
-                       0 0 0 "" 0 0 nil 1))
+                       0 0 63 "" 0 0 nil 1))
                (st2b (cs/net-broker-with-ops-handles
                        st1 (cs/netbrokerstate-ops st1) (cs/netbrokerstate-handles st1)
                        (cs/netbrokerstate-staged st1) cid
@@ -393,6 +393,16 @@
             ((res/Ok st3)
              (t1-open-bind-slot (core/net-op-record-progress st3 oid 1 0 0)
                                 t1a idx h hgen oid cid cgen)))))))
+
+  ;; Roll back a pre-admitted T1 handle and any pre-attached ConnRecord/K7 ledger entry on open failure.
+  (def- t1-open-abort ((st1 cs/NetBrokerState) (t1a T1State) (caller cs/NetCaller)
+                      (h i64) (hgen i64) (oid i64) (code str) (q bool)) -> T1CallResult
+    (let* ((pre-cid (if (has (cs/netbrokerstate-ops st1) oid)
+                      (cs/oprecord-conn-id (get (cs/netbrokerstate-ops st1) oid))
+                      0))
+           (stc (cs/netcallresult-state (core/net-close st1 caller h hgen)))
+           (stc2 (if (fx> pre-cid 0) (core/net-conn-retire stc pre-cid) stc)))
+      (make-t1callresult "" stc2 t1a (cs/net-outcome-clean code q) "" nil)))
 
   ;; Open a T1 synchronous native UDP endpoint with deterministic port allocation (Sections 4.2, 6.6).
   (def net-t1-open ((st cs/NetBrokerState) (t1 T1State) (caller cs/NetCaller)
@@ -417,24 +427,19 @@
                     (oid (cs/nethandleentry-op-id he))
                     (idx (t1-find-free-ep-loop 0 (t1state-endpoints t1a) now-ms)))
                (if (fx< idx 0)
-                 (make-t1callresult "" (cs/netcallresult-state (core/net-close st1 caller h hgen))
-                                    t1a (cs/net-outcome-clean "ERR_LIMIT" q) "" nil)
+                 (t1-open-abort st1 t1a caller h hgen oid "ERR_LIMIT" q)
                  (match (url/os-net-url-parse url-str)
                    ((res/Err _)
-                    (make-t1callresult "" (cs/netcallresult-state (core/net-close st1 caller h hgen))
-                                       t1a (cs/net-outcome-clean "ERR_ARG" q) "" nil))
+                    (t1-open-abort st1 t1a caller h hgen oid "ERR_ARG" q))
                    ((res/Ok pu)
                     (match (t1-resolve-host-v4 (cs/netbrokerstate-policy st1) pu)
                       ((res/Err ec)
-                       (make-t1callresult "" (cs/netcallresult-state (core/net-close st1 caller h hgen))
-                                          t1a (cs/net-outcome-clean ec q) "" nil))
+                       (t1-open-abort st1 t1a caller h hgen oid ec q))
                       ((res/Ok peer-ip)
                        (let* ((pre-cid (cs/oprecord-conn-id (get (cs/netbrokerstate-ops st1) oid)))
                               (eff-room (if (fx> pre-cid 0) 1 (core/net-ledger-conn-room st1 slot-id))))
                          (if (not (t1-open-dial-ok-p st1 t1a caller slot-id pu peer-ip eff-room now-ms q))
-                           (let* ((stc (cs/netcallresult-state (core/net-close st1 caller h hgen)))
-                                  (stc2 (if (fx> pre-cid 0) (core/net-conn-retire stc pre-cid) stc)))
-                             (make-t1callresult "" stc2 t1a (cs/net-outcome-clean "ERR_RIGHTS" q) "" nil))
+                           (t1-open-abort st1 t1a caller h hgen oid "ERR_RIGHTS" q)
                            (t1-open-commit-conn st1 t1a caller slot-id h hgen oid idx pu peer-ip q)))))))))))))))
 
   ;; Step 2 of T1 send: evaluate S8 (os-net-tx-chunk-ok + AlienFS egress) without charging (Section 6.6).

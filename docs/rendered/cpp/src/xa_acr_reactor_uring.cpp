@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 16 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7751,10 +7751,167 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
   );
 }
 
-/// Emit deadline expiry, SQ staging of parked waiters and ring failure fallback.
+/// Emit deferred relative-timeout arming and shard deadline expiry under the shard lock.
 // local
-[[nodiscard]] AlVal xa_acr_reactor_uring_stage_routines() {
+[[nodiscard]] AlVal xa_acr_reactor_expire_routines() {
   return sexp(
+    sexp(
+      al_sym("routine"),
+      "rt_acr_reactor_arm_rel_locked",
+      sexp(
+        sexp(al_sym("sb"), al_sym("i64")),
+        sexp(al_sym("now"), al_sym("i64")),
+        sexp(al_sym("wake0"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("i64")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), al_sym("sb")),
+        int64_t{80},
+        sexp(
+          al_sym("and"),
+          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("sb")), int64_t{80}),
+          int64_t{-3}
+        )
+      ),
+      sexp(
+        al_sym("let"),
+        sexp(
+          sexp(al_sym("whd"), al_sym("i64"), sexp(al_sym("+"), al_sym("sb"), int64_t{24})),
+          sexp(
+            al_sym("cur"),
+            al_sym("i64"),
+            sexp(
+              al_sym("load"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("sb"), int64_t{24})),
+              int64_t{0}
+            )
+          ),
+          sexp(al_sym("wake"), al_sym("i64"), al_sym("wake0"))
+        ),
+        sexp(
+          al_sym("while"),
+          sexp(al_sym("!="), al_sym("cur"), int64_t{0}),
+          sexp(
+            al_sym("let"),
+            sexp(
+              sexp(
+                al_sym("nxt"),
+                al_sym("i64"),
+                sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("cur")), int64_t{0})
+              ),
+              sexp(
+                al_sym("tns"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("load"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), al_sym("cur")),
+                  int64_t{144}
+                )
+              )
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym("!="), al_sym("tns"), int64_t{0}),
+                sexp(
+                  al_sym("=="),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur")),
+                    int64_t{88}
+                  ),
+                  int64_t{0}
+                )
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("<"), al_sym("now"), int64_t{4611686018427387904LL}),
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("store"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur")),
+                    int64_t{32},
+                    sexp(al_sym("+"), al_sym("now"), al_sym("tns"))
+                  ),
+                  sexp(
+                    al_sym("store"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur")),
+                    int64_t{144},
+                    int64_t{0}
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(
+                      al_sym("<"),
+                      sexp(al_sym("call"), "rt_acr_reactor_heap_push", al_sym("sb"), al_sym("cur")),
+                      int64_t{0}
+                    ),
+                    sexp(
+                      al_sym("progn"),
+                      sexp(al_sym("call-void"), "rt_acr_reactor_unlink_locked", al_sym("whd"), al_sym("cur")),
+                      sexp(
+                        al_sym("store"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), al_sym("cur")),
+                        int64_t{48},
+                        int64_t{0}
+                      ),
+                      sexp(
+                        al_sym("store"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), al_sym("cur")),
+                        int64_t{0},
+                        al_sym("wake")
+                      ),
+                      sexp(al_sym("set!"), al_sym("wake"), al_sym("cur"))
+                    )
+                  )
+                ),
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("store"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur")),
+                    int64_t{144},
+                    int64_t{0}
+                  ),
+                  sexp(al_sym("call-void"), "rt_acr_reactor_unlink_locked", al_sym("whd"), al_sym("cur")),
+                  sexp(
+                    al_sym("store"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur")),
+                    int64_t{48},
+                    int64_t{0}
+                  ),
+                  sexp(
+                    al_sym("store"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur")),
+                    int64_t{0},
+                    al_sym("wake")
+                  ),
+                  sexp(al_sym("set!"), al_sym("wake"), al_sym("cur"))
+                )
+              )
+            ),
+            sexp(al_sym("set!"), al_sym("cur"), al_sym("nxt"))
+          )
+        ),
+        sexp(al_sym("ret"), al_sym("wake"))
+      )
+    ),
     sexp(
       al_sym("routine"),
       "rt_acr_reactor_expire_locked",
@@ -7785,11 +7942,42 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
           ),
           sexp(al_sym("whd"), al_sym("i64"), sexp(al_sym("+"), al_sym("sb"), int64_t{24})),
           sexp(
+            al_sym("wake"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(
+                  al_sym("!="),
+                  sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("sb")), int64_t{64}),
+                  int64_t{0}
+                ),
+                sexp(
+                  al_sym("!="),
+                  sexp(
+                    al_sym("and"),
+                    sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("sb")), int64_t{80}),
+                    int64_t{2}
+                  ),
+                  int64_t{0}
+                )
+              ),
+              sexp(
+                al_sym("call"),
+                "rt_acr_reactor_arm_rel_locked",
+                al_sym("sb"),
+                al_sym("now"),
+                al_sym("wake0")
+              ),
+              al_sym("wake0")
+            )
+          ),
+          sexp(
             al_sym("hp"),
             al_sym("i64"),
             sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("sb")), int64_t{96})
           ),
-          sexp(al_sym("wake"), al_sym("i64"), al_sym("wake0")),
           sexp(al_sym("cnt"), al_sym("i64"), int64_t{0})
         ),
         sexp(
@@ -7838,17 +8026,24 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                 sexp(al_sym("<"), al_sym("now"), int64_t{4611686018427387904LL})
               ),
               sexp(
-                al_sym("progn"),
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("adl"),
+                    al_sym("i64"),
+                    sexp(
+                      al_sym("+"),
+                      al_sym("now"),
+                      sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("w")), int64_t{144})
+                    )
+                  )
+                ),
                 sexp(
                   al_sym("store"),
                   al_sym("i64"),
                   sexp(al_sym("i64->ptr"), al_sym("w")),
                   int64_t{32},
-                  sexp(
-                    al_sym("+"),
-                    al_sym("now"),
-                    sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("w")), int64_t{144})
-                  )
+                  al_sym("adl")
                 ),
                 sexp(
                   al_sym("store"),
@@ -7857,12 +8052,19 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                   int64_t{144},
                   int64_t{0}
                 ),
-                sexp(al_sym("call-void"), "rt_acr_reactor_heap_remove", al_sym("sb"), al_sym("w")),
-                sexp(al_sym("call"), "rt_acr_reactor_heap_push", al_sym("sb"), al_sym("w")),
                 sexp(
-                  al_sym("set!"),
+                  al_sym("call-void"),
+                  "rt_acr_reactor_heap_down",
                   al_sym("hp"),
-                  sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("sb")), int64_t{96})
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("sb")),
+                    int64_t{104}
+                  ),
+                  int64_t{0},
+                  al_sym("adl"),
+                  al_sym("w")
                 ),
                 sexp(al_sym("set!"), al_sym("cnt"), sexp(al_sym("+"), al_sym("cnt"), int64_t{1})),
                 sexp(al_sym("continue"))
@@ -7995,7 +8197,14 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
           sexp(al_sym("ret"), al_sym("next"), al_sym("wake"))
         )
       )
-    ),
+    )
+  );
+}
+
+/// Emit SQ staging of parked waiters and ring failure fallback under the shard lock.
+// local
+[[nodiscard]] AlVal xa_acr_reactor_uring_stage_routines() {
+  return sexp(
     sexp(
       al_sym("routine"),
       "rt_acr_uring_stage_locked",
@@ -9229,6 +9438,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       xa_acr_reactor_uring_harvest_routines(),
       xa_acr_reactor_uring_wait_routines(),
       xa_acr_reactor_uring_inline_routines(),
+      xa_acr_reactor_expire_routines(),
       xa_acr_reactor_uring_stage_routines(),
       xa_acr_reactor_uring_entry_routines()
     )
