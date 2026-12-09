@@ -1996,6 +1996,8 @@
         nil "main" "M13_CR18_HOPPER_RECSYS_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr19_dcn_wide_test" "tests/ml/m13_cr19_dcn_wide_test.aln"
         nil "xa-cli-main" "M13_CR19_DCN_WIDE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr18_nccl_overlap_test" "tests/ml/m13_cr18_nccl_overlap_test.aln"
+        nil "main" "M13_CR18_NCCL_OVERLAP_PASS" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
