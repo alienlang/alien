@@ -223,13 +223,14 @@ export class WasmBridge {
     );
   }
 
-  /** Poison and discard the instance on an ABI violation so it can never remain stuck in ResponsePending. */
+  /** Poison, mark trapped, and discard the instance on an ABI violation so the Worker runs §9 trap drain. */
   _onAbiViolation(message) {
+    this._trapped = true;
     this._poisoned = true;
     this._disposed = true;
     this._instance = null;
     this._exports = null;
-    return new AlienDBError('protocol-error', message);
+    return new AlienDBError('protocol-error', message, 0, { trapped: true, abiViolation: true });
   }
 
   /**
