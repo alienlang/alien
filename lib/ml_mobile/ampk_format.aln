@@ -555,14 +555,14 @@
   (def pack-ampk ((spec AmpkSpec)) -> (pair bool str)
     (let ((e (pack-error spec)))
       (if (null e)
-        (let* ((b (pack-bytes spec)) (v0 (ac/check-package b nil)) (v (if (ad/v-ok-p v0) (plan-verdict b) v0)))
-          (if (ad/v-ok-p v)
+        (let* ((b (pack-bytes spec)) (v0 (ac/check-package b nil)) (v (if (ac/v-ok-p v0) (plan-verdict b) v0)))
+          (if (ac/v-ok-p v)
             (cons t b)
-            (cons nil (cat "the structural checker rejects it: rule " (cat (str (ad/verdict-check v)) (cat " at " (str (ad/verdict-where v))))))))
+            (cons nil (cat "the structural checker rejects it: rule " (cat (str (ac/verdict-check v)) (cat " at " (str (ac/verdict-where v))))))))
         (cons nil e))))
 
   ;; The plan checker's verdict on a package whose prefix and TENSORS were accepted.
-  (def- plan-verdict ((b str)) -> ad/Verdict
+  (def- plan-verdict ((b str)) -> ac/Verdict
     (pc/check-plan (sub b 0 1152) (section-of b 2) (section-of b 4) (section-of b 5)))
 
   ;; The bytes of the first section of a kind in a package the prefix check accepted.

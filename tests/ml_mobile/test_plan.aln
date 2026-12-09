@@ -363,10 +363,11 @@
          (random-plan-fixtures (cdr bases) all-bases (fx- n 1) (fx/xs (fx/xs s1)) (cons (fx/fx-plan (at q 0) (at q 1) pl mp) acc))))))
 
 ;; Full-tier 50,000 random plan mutants in five shards of 10,000 under MemoryMax=4G when systemd-run is present.
-;; Counts completed replays so missing harnesses never print a false [PASS].
-(def- run-plan-shards ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+;; Uses bin-dir (emptied before this invocation's builds) so stale binaries from a reused scratch directory can
+;; never be replayed, and counts completed replays so missing harnesses never print a false [PASS].
+(def- run-plan-shards ((dir str) (bin-dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cap (tc/memory-cap)) (cap-skip (if (null cap) (tc/skip "plan mutants memory cap: systemd-run --user is unavailable, so the shards run uncapped") 0))
-         (res (shards-loop (fx/valid-packages) 0 5 dir cap 0 0)) (bad (car res)) (ran (cdr res)) (fails (tc/fails-of bad)))
+         (res (shards-loop (fx/valid-packages) 0 5 dir bin-dir cap 0 0)) (bad (car res)) (ran (cdr res)) (fails (tc/fails-of bad)))
     (cond
       ((fx= ran 0) (fx+ cap-skip (fx+ bad (tc/skip "plan mutants replay: no C harness was built to replay the 50,000 plan mutants"))))
       ((fx= fails 0)
@@ -375,19 +376,19 @@
       (t (fx+ cap-skip bad)))))
 
 ;; Shards k .. n - 1; returns (combined fails+skips . executed shard replays).
-(def- shards-loop ((valid (list str)) (k i64) (n i64) (dir str) (cap (list str)) (acc i64) (ran i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- shards-loop ((valid (list str)) (k i64) (n i64) (dir str) (bin-dir str) (cap (list str)) (acc i64) (ran i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (if (fx>= k n)
     (cons acc ran)
     (let* ((fxs (random-plan-fixtures valid valid 10000 (fx+ 1000003 (fx* k 7919)) nil))
            (fix (cat dir (cat "/plan_shard_" (cat (str k) ".bin")))) (exp (cat dir (cat "/plan_shard_" (cat (str k) ".txt"))))
            (want (fx/write-fixtures fxs fix exp))
-           (r0 (shard-run (cat dir "/plan-clang-O2") fix want k "clang-O2" cap))
-           (r1 (shard-run (cat dir "/plan-gcc-O2") fix want k "gcc-O2" cap))
-           (r2 (shard-run (cat dir "/plan-ubsan") fix want k "trapping UBSan" cap))
-           (r3 (shard-run (cat dir "/plan-asan") fix want k "ASan+UBSan" cap))
+           (r0 (shard-run (cat bin-dir "/plan-clang-O2") fix want k "clang-O2" cap))
+           (r1 (shard-run (cat bin-dir "/plan-gcc-O2") fix want k "gcc-O2" cap))
+           (r2 (shard-run (cat bin-dir "/plan-ubsan") fix want k "trapping UBSan" cap))
+           (r3 (shard-run (cat bin-dir "/plan-asan") fix want k "ASan+UBSan" cap))
            (bad (fx+ (fx+ (car r0) (car r1)) (fx+ (car r2) (car r3))))
            (done (fx+ (fx+ (cdr r0) (cdr r1)) (fx+ (cdr r2) (cdr r3)))))
-      (shards-loop valid (fx+ k 1) n dir cap (fx+ acc bad) (fx+ ran done)))))
+      (shards-loop valid (fx+ k 1) n dir bin-dir cap (fx+ acc bad) (fx+ ran done)))))
 
 ;; One shard under one harness build; returns (fails-or-skip . 1 if executed else 0).
 (def- shard-run ((bin str) (fix str) (want (list str)) (k i64) (label str) (cap (list str))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -502,15 +503,18 @@
              (expect-fails (fx+ (fx/check-valid "plan" (fx/valid-packages) 0) (fx/check-cases "plan" cases)))
              (_e (if (fx= expect-fails 0) (print "[PASS] plan expectations: every valid package accepted, every plan case gives its written rule (Alien checker)") nil))
              (hosted (inputs-of "format-hosted"))
+             (bin-dir (cat dir "/bins"))
+             (_cln (sh/rm-rf bin-dir))
+             (_mkb (sh/mkdir-p bin-dir))
              (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
              (total (fx+ (fx+ (fx+ (fx+ expect-fails (check-kind-sets)) (fx+ (check-role-sizes) (check-constants)))
                               (fx+ (check-encoder-refusals) (check-plan-refusals (plan-refusals) 0)))
-                         (fx+ (fx+ (fx/run-native "plan" "clang" opts hosted fix want dir) (fx/run-native "plan" "gcc" opts hosted fix want dir))
-                              (fx+ (fx+ (fx/run-ubsan "plan" hosted fix want dir) (fx/run-asan "plan" hosted fix want dir))
+                         (fx+ (fx+ (fx/run-native "plan" "clang" opts hosted fix want bin-dir) (fx/run-native "plan" "gcc" opts hosted fix want bin-dir))
+                              (fx+ (fx+ (fx/run-ubsan "plan" hosted fix want bin-dir) (fx/run-asan "plan" hosted fix want bin-dir))
                                    (fx+ (fx+ (fx/run-aarch64 "plan" (inputs-of "format-nolibc") fix want dir)
                                              (fx/run-wasm "plan" (inputs-of "format-wasm") (input-of "wasm-driver") fix want dir))
                                         (fx+ (fx+ (run-mutations fix expected dir) (fx/run-archive "plan" hosted fix want dir))
-                                             (if full (run-plan-shards dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
+                                             (if full (run-plan-shards dir bin-dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
              (fails (tc/fails-of total))
              (skips (tc/skips-of total)))
         (cond
