@@ -552,19 +552,23 @@
                   (fx>= (xa-be-a64-minos-major (if (pairp mo) (xa-nth-safe 4 mo) nil)) 16))
                  (t nil))))))))))
 
-;; Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+;; Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+;; last flag wins, else `nil`.
 (def xa-be-a64-cli-lse-after-dd-p (argv seen-dd mode)
   (if (not (pairp argv))
     mode
-    (let ((a (car argv)))
+    (let ((a (car argv))
+          (rest (cdr argv)))
       (cond
-        ((and seen-dd (equal a "--a64-lse"))
-         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t 'on))
-        ((and seen-dd (equal a "--no-a64-lse"))
-         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t 'off))
-        ((equal a "--")
-         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t mode))
-        (t (xa-be-a64-cli-lse-after-dd-p (cdr argv) seen-dd mode))))))
+        ((not seen-dd)
+         (xa-be-a64-cli-lse-after-dd-p rest (equal a "--") mode))
+        ((equal a "--a64-lse")
+         (xa-be-a64-cli-lse-after-dd-p rest t 'on))
+        ((equal a "--no-a64-lse")
+         (xa-be-a64-cli-lse-after-dd-p rest t 'off))
+        ((xa-ffi-cli-obj-val-flag-p a)
+         (if (pairp rest) (xa-be-a64-cli-lse-after-dd-p (cdr rest) t mode) mode))
+        (t (xa-be-a64-cli-lse-after-dd-p rest t mode))))))
 
 ;; Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 (def xa-be-a64-cli-lse-p () (!io !try)

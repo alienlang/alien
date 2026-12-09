@@ -1040,6 +1040,45 @@
                   "fixed2048_compact=ok pages=2048 heavy=200"))))
     (+ n1 n2 n3)))
 
+;; Verify rt_wasm_memory_grow bounds guard (i64.gt_u 65536), xa-be-wasm-split-data-blocks label-before-align
+;; (including consecutive align8/align16 directives), and standalone --assemble + --wasm-* rejection.
+(def- run-wasm-hardening-checks ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((sb1 (trim-ws (emb-run "check split-data-blocks label-before-align"
+                         (list "./build/alien-compiler" "--call" "xa-be-wasm-split-data-blocks"
+                               "--args" "(((0 \"lbl\") (50) (46 123)) nil nil nil nil nil)"))))
+         (sb2 (trim-ws (emb-run "check split-data-blocks consecutive align8+align16"
+                         (list "./build/alien-compiler" "--call" "xa-be-wasm-split-data-blocks"
+                               "--args" "(((0 \"lbl\") (50) (51) (46 123)) nil nil nil nil nil)"))))
+         (sb3 (trim-ws (emb-run "check split-data-blocks consecutive align16+align8"
+                         (list "./build/alien-compiler" "--call" "xa-be-wasm-split-data-blocks"
+                               "--args" "(((0 \"lbl\") (51) (50) (46 123)) nil nil nil nil nil)"))))
+         (n1 (if (and (fx>= (string-find sb1 "((\"lbl\") ((0 \"lbl\") (50) (46 123)))" 0) 0)
+                      (fx>= (string-find sb2 "((\"lbl\") ((0 \"lbl\") (50) (51) (46 123)))" 0) 0)
+                      (fx>= (string-find sb3 "((\"lbl\") ((0 \"lbl\") (51) (50) (46 123)))" 0) 0))
+               (progn (print "[PASS] xa-be-wasm-split-data-blocks preserves single and consecutive aligns after label") 1)
+               (error (cat "xa-be-wasm-split-data-blocks mismatch: " sb1 " / " sb2 " / " sb3))))
+         (n2 (emb-reject "--wasm-compact rejected with standalone --assemble" "cannot be combined with --assemble"
+               (list "./build/alien" "--assemble" "src" "--wasm-compact")))
+         (gsrc (cat dir "/grow_guard.aln"))
+         (gwasm (cat dir "/grow_guard.wasm"))
+         (gjs (cat dir "/grow_guard.mjs"))
+         (_w0 (write-file gsrc
+                (cat "(def alloc-sum ((n i64)) -> i64 (let ((v (vec-make n 1))) (len v)))\n"
+                     "(export-c \"alloc_sum\" alloc-sum ((n i64)) -> i64)\n")))
+         (_w1 (write-file gjs
+                (cat "import fs from 'node:fs';\n"
+                     "const bytes = fs.readFileSync(process.argv[2]);\n"
+                     "const pat = Buffer.from([0x20, 0x00, 0x42, 0x80, 0x80, 0x04, 0x56, 0x04, 0x40, 0x42, 0x7f, 0x0f, 0x0b, 0x20, 0x00, 0xa7, 0x40, 0x00]);\n"
+                     "if (bytes.indexOf(pat) < 0) throw new Error('rt_wasm_memory_grow missing >65536 guard before i32.wrap_i64');\n"
+                     "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+                     "if (instance.exports.alloc_sum(64n) !== 64n) throw new Error('alloc_sum failed');\n"
+                     "console.log('grow-guard=ok');\n")))
+         (_b0 (emb-run "build grow_guard wasm32-web"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--file" gsrc "--out-obj" gwasm)))
+         (n3 (+ (run-live-check "node" "grow-guard" (list gjs gwasm) "grow-guard=ok")
+                (run-live-check "bun" "grow-guard" (list gjs gwasm) "grow-guard=ok"))))
+    (+ n1 n2 n3)))
+
 ;; Build all fixtures in a private scratch directory and run every check.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io)
   (let* ((_tools (if (and (sh/file-p "./build/alien-compiler") (sh/file-p "./build/alien")) nil
@@ -1054,7 +1093,8 @@
          (runs (+ (run-engine "node" js dir vs (cdr built) 0) (run-engine "bun" js dir vs (cdr built) 0)))
          (tc1 (run-tc1 dir))
          (h1m2 (run-h1-and-m2 src dir))
-         (r1 (run-r1-regressions dir)))
+         (r1 (run-r1-regressions dir))
+         (hc (run-wasm-hardening-checks dir)))
     (sh/rm-rf dir)
-    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1 h1m2 r1)) " FAIL=0"))
+    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1 h1m2 r1 hc)) " FAIL=0"))
     0))

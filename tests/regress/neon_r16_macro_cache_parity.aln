@@ -191,7 +191,67 @@
            (cmw2-c (cat dir "/cache_mw2")))
       (write-file mw2 "(module prec_mw2 (export f) (defmacro m0 () (quote (len \"hello\"))) (def- h () (m0)) (defmacro m1 () (h)) (def f () -> i64 (m1)))\n")
       (write-file cmw2 "(import prec_mw2)\n(def len (x) 655)\n(def main () -> i64 (prec_mw2/f))\n")
-      (r16-check-all-modes cmw2-c xao cmw2 "prec_mw2" dir "655\n"))))
+      (r16-check-all-modes cmw2-c xao cmw2 "prec_mw2" dir "655\n"))
+    (let* ((em0 (cat dir "/exp_mw_u0.aln"))
+           (em1 (cat dir "/exp_mw_u1.aln"))
+           (em2 (cat dir "/exp_mw_u2.aln"))
+           (eman (cat dir "/exp_mw.man"))
+           (exao (cat dir "/xao_exp_mw"))
+           (eb-nomac (cat dir "/exp_mw_nomac"))
+           (eb-xao (cat dir "/exp_mw_xao")))
+      (write-file em0 "(defmacro m0 () (quote (len \"hello\")))\n(def- h () (m0))\n(defmacro m1 () (h))\n")
+      (write-file em1 "(def len (x) 655)\n")
+      (write-file em2 "(def main () -> i64 (m1))\n")
+      (write-file eman (cat em0 "\n" em1 "\n" em2 "\n"))
+      (r16-ok (r16-cli cache (list "--no-macro-cache" "--aln-manifest" eman "--bin" eb-nomac)))
+      (r16-ok (r16-cli cache (list "--xao-cache" exao "--aln-manifest" eman "--bin" eb-xao)))
+      (r16-check (equal (r16-ok (sys-exec (list eb-nomac "--call" "main") "")) "655\n") "exp_mw 3-unit nomac")
+      (r16-check (equal (r16-ok (sys-exec (list eb-xao "--call" "main") "")) "655\n") "exp_mw 3-unit xao-cache"))))
+
+;; Write `srcs` as `<dir>/<tag>_u<i>.aln` units, returning their paths in manifest order.
+(def- r16-write-units ((dir str) (tag str) (srcs (list str)) (i i64) (acc (list str))) -> (list str) !fs
+  (if (null srcs)
+    (reverse acc)
+    (let ((p (cat dir "/" tag "_u" (str i) ".aln")))
+      (write-file p (car srcs))
+      (r16-write-units dir tag (cdr srcs) (fx+ i 1) (cons p acc)))))
+
+;; Build one manifest (one per shape, so no sibling unit forces the full prelude) with --no-macro-cache and
+;; --xao-cache, and require `expected` from both binaries.
+(def- r16-xao-man-parity ((cache str) (dir str) (tag str) (srcs (list str)) (expected str)) -> nil (!fs !exec)
+  (let* ((man (cat dir "/" tag ".man"))
+         (b-nomac (cat dir "/" tag "_nomac"))
+         (b-xao (cat dir "/" tag "_xao")))
+    (write-file man (cat (string-join (r16-write-units dir tag srcs 0 nil) "\n") "\n"))
+    (r16-ok (r16-cli cache (list "--no-macro-cache" "--aln-manifest" man "--bin" b-nomac)))
+    (r16-ok (r16-cli cache (list "--xao-cache" (cat dir "/xao_" tag) "--aln-manifest" man "--bin" b-xao)))
+    (r16-check (equal (r16-ok (sys-exec (list b-nomac "--call" "main") "")) expected) (cat tag " nomac"))
+    (r16-check (equal (r16-ok (sys-exec (list b-xao "--call" "main") "")) expected) (cat tag " xao-cache"))))
+
+;; Verify cross-unit macro-time chains: the quoting macro lives in its own unit and a sibling's helper or macro
+;; expands it while being defined, so the shadowing `len`/`helper` must reach the prelude.
+(def- r16-test-xao-sib-chain ((dir str)) -> nil (!fs !exec)
+  (let ((cache (cat dir "/cache_sib"))
+        (m0 "(defmacro m0 () (quote (len \"hello\")))\n")
+        (len655 "(def len (x) 655)\n")
+        (main1 "(def main () -> i64 (m1))\n"))
+    (r16-xao-man-parity cache dir "sib_helper" (list m0 "(def- h () (m0))\n(defmacro m1 () (h))\n" len655 main1) "655\n")
+    (r16-xao-man-parity cache dir "sib_direct" (list m0 "(defmacro m1 () (m0))\n" len655 main1) "655\n")
+    (r16-xao-man-parity cache dir "sib_priv_macro"
+      (list m0 "(module mm (export run) (def- h () (m0)) (defmacro m1 () (h)) (def run () -> i64 (m1)))\n" len655
+            "(import mm)\n(def main () -> i64 (mm/run))\n")
+      "655\n")
+    (r16-xao-man-parity cache dir "sib_own_helper"
+      (list "(def helper () 655)\n(defmacro m0 () (quote (helper)))\n" "(def- h () (m0))\n(defmacro m1 () (h))\n" main1)
+      "655\n")
+    ;; A quoted (never evaluated) mention of `ma/afun` must not force Pass 1b on module `ma`, whose private macro
+    ;; needs the imported `mq/mc` and expands only against the shared prelude.
+    (r16-xao-man-parity cache dir "quoted_mod_mention"
+      (list "(module mq (export mc) (defmacro mc () 42))\n"
+            "(module ma (export afun run) (import mq) (defmacro pm () (mq/mc)) (def afun (x) (+ x 1)) (def run () -> i64 (pm)))\n"
+            "(defmacro mb () (quote (quote (ma/afun 1))))\n(defmacro m1 () (length (mb)))\n"
+            "(import ma)\n(def main () -> i64 (+ (m1) (ma/run)))\n")
+      "44\n")))
 
 ;; Count `comp_<64hex>.sha256` sidecar files in `names`.
 (def- r16-comp-entries ((names (list str)) (acc (list str))) -> (list str)
@@ -253,6 +313,7 @@
                       (r16-test-transitive dir)
                       (r16-test-multiwave dir)
                       (r16-test-precision dir)
+                      (r16-test-xao-sib-chain dir)
                       (r16-test-fingerprint dir)))))
     (r16-ok (sys-exec (list "rm" "-rf" "--" dir) ""))
     (if (eq (at r 0) 'ok) "ok" (error (format-sexp (at r 1))))))
