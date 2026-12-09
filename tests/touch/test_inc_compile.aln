@@ -584,8 +584,8 @@
                      (app-edits dir "examples/touch/pulse_feed.aln" "pulse" 4
                        "dc81d6854612bf0f466ab00a326092ddbd39959104659351e6512c152650f942"
                        "(make-State 10000)" "(make-State 9999)" "\"Pulse \"")
-                     (app-edits dir "examples/alienpic/alienpic.aln" "alienpic" 45
-                       "8dd1ad94fb1a8acb4d762296bf4f52d74a4ad834fe8b0626dffec7883f07be71"
+                     (app-edits dir "examples/alienpic/alienpic.aln" "alienpic" 47
+                       "e394d8adc1b81f2c6ef70c0f16d2f739cfca5eaeef04aea7a942bb1c445c419f"
                        "(vec -1 256 0 0 256" "(vec -1 257 0 0 256" "\"Europa\""))))))
       (print "[PASS] Incremental compiler, AMDP wire, and scaling")
       (vm-tests dir pairs))))
