@@ -528,6 +528,7 @@ fun view(s: State): Any? {
   - Variable-length listwise `Self-Attn` & `PMA Cross-Attn` (A100-40GB; [results](bench/ml/results_a100_listwise_attn.json)): **1.22x-1.87x** faster than PyTorch 2.8 Manual CUDAGraph (**1.24x-1.97x** vs Eager) across all 8 configs (**0** PyTorch wins)
   - End-to-end 4-kernel RecSys ranking pipeline (`PLE` + `DCN-V2` + `Listwise Attn` + `8-task BCE` in 1 CUDA Graph; [results](bench/ml/results_a100_recsys_e2e.json)): **86.2 us** serving (`B=16`, up to **1.50M req/s** / **29.9M cands/s** at `B=256`, **1.28x-1.49x** vs PT CG / **3.55x-6.76x** vs Eager) and **534.6-856.1 us** training (**1.00x-1.20x** vs PT CG / **2.99x-4.49x** vs Eager)
   - Fused multi-table jagged `EmbeddingBag` + sparse Adagrad (A100-40GB; [results](bench/ml/results_a100_recsys_sparse_emb.json)): **3.46x-15.71x** faster than PyTorch 2.8 Manual CUDAGraph (**5.42x-58.01x** vs Eager) across all 7 configs (`20.9-59.0 us` `T=26/64` `BF16` fwd, **0** PyTorch wins)
+  - Fused multi-task `MMoE` softmax gate + combine (A100-40GB; [results](bench/ml/results_a100_recsys_mmoe.json)): **1.18x-3.51x** faster than PyTorch 2.8 Manual CUDAGraph (**1.32x-3.59x** vs Eager) across all 8 configs (`63.2-73.7 us` fwd, `173.5-212.0 us` train, **0** PyTorch wins)
 - **CPU LLM serving & training:**
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
   - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU
