@@ -1915,6 +1915,8 @@
         nil "main" "M13_CR16_SEQ_VEC8_SWEEP_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_moe_route_fused_test" "tests/ml/m13_cr17_moe_route_fused_test.aln"
         nil "main" "M13_CR17_MOE_ROUTE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln"
+        nil "main" "M13_CR16_SHARDED_UPGRADE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"
         nil "main" "M13_CR15_TBE_I32_LT_NOSTALL_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_dlrm_train_fused_test" "tests/ml/m13_cr15_dlrm_train_fused_test.aln"
