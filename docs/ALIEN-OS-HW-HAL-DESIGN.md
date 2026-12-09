@@ -183,7 +183,7 @@ Every module allowed to import `os_hal_core` may also import `os_hal_types` dire
 ### 3.3 Three-Layer Driver Architecture
 
 1. **Data plane (Typed Alien-S leaves)**: register access with the checked MMIO accessors and fences, ring updates and doorbells; `noguard` and allocation-free; unprivileged leaves are gated by `alien-ir-verify --strict-unpriv` on x86-64 and AArch64, kernel leaves by the privileged AIR verifier (`xa-air-verify-mod-opts`); emitted per track by `examples/alien_os/hal/hal_emit_{bus,plat,drv}.aln`.
-2. **Control plane (pure `--caps none` transducers)**: each driver is a total function `(DrvState, DevEvent) -> (DrvState', (list BusOp))` with `BusOp` one of `MmioRd`, `MmioWr`, `Fence`, `WaitEvent(kind, deadline_us)`, `DelayUs`, `DmaSync(iova, len, dir)`, `FwCall(conduit, fid, x1, x2, x3, tag)` (Appendix A.1); read results arrive as events. The identical code runs against the deterministic models of Section 11 and against hardware.
+2. **Control plane (pure `--caps none` transducers)**: each driver is a total function `(DrvState, DevEvent) -> (DrvState', (list BusOp))` with `BusOp` one of `MmioRd`, `MmioWr`, `Fence`, `WaitEvent(kind, deadline_us)`, `DelayUs`, `DmaSync(iova, len, dir)`, `FwCall(conduit, fid, x1, x2, x3, tag)` (Appendix A.1); read results arrive as events. Returning a non-terminal `DrvStep` with an empty op list (`done = false`, `ops = nil`) leaves any outstanding `WaitEvent` and its original deadline armed. The identical code runs against the deterministic models of Section 11 and against hardware.
 3. **Effect adapter (thin)**: executes `BusOp` lists through layer-1 leaves in a domain holding the matching `DevCap`s, using the PAL mapping handles of `D4e` on `T2`/`T3-HW`.
 
 Hot paths (NVMe submission/completion, xHCI transfer events) run entirely in layer 1 over pre-validated ring memory; layer 2 handles setup and exceptions.
@@ -706,7 +706,7 @@ Every writable backend in v1 must pass its `FsBackend` legs before it is enabled
 - **Generic timer**: virtual timer PPI 11 (INTID `27`), `CNTFRQ_EL0` (or the DTB `clock-frequency` when firmware left it zero), `CNTVCT_EL0`, `CNTV_CVAL_EL0`/`CNTV_CTL_EL0`.
 - **PSCI**:
   - Conduit `hvc` or `smc` from `/psci method`. `PSCI_VERSION 0x84000000` must report at least 1.0 to use `PSCI_FEATURES 0x8400000A`. Versions 0.2 to 0.x use only `CPU_OFF 0x84000002`, `CPU_ON 0xC4000003`, `AFFINITY_INFO 0xC4000004`, `SYSTEM_OFF 0x84000008` and `SYSTEM_RESET 0x84000009`. PSCI 0.1 is unsupported.
-  - After `CPU_ON`, `SUCCESS` or `ON_PENDING (-5)` is followed by polling `AFFINITY_INFO` until the CPU is on (bounded). The kernel then waits, with a deadline, for the secondary's own entry acknowledgement (a per-CPU flag written from its entry path). A CPU that never acknowledges is marked failed and never scheduled.
+  - After `CPU_ON`, `SUCCESS` or `ON_PENDING (-5)` is followed by polling `AFFINITY_INFO` until the CPU is on (bounded). The kernel then waits, with a deadline, for the secondary's own entry acknowledgement (a per-CPU flag written from its entry path). The kernel CPU table owns a monotonic `ctx-id` counter in `1..2^32 - 1` (`0` refused) and passes a fresh, non-reused `ctx-id` to `PlatformOps.cpu-on-begin(mpidr, entry, ctx-id)` as PSCI `context_id`; the secondary echoes `ctx-id` as `EvComplete.status` (checked as `attempt-id`), so stale completions from prior attempts are ignored without resetting the deadline. A CPU that never acknowledges is marked failed and never scheduled.
   - `ALREADY_ON (-4)` is an error unless the kernel already knows that CPU's entry state. `NOT_SUPPORTED (-1)`, `INVALID_PARAMS (-2)`, `DENIED (-3)` and `INTERNAL_FAILURE (-6)` map to `ERR_DEV_FAULT`, with the firmware code in the outcome's diagnostic field.
 - System-register access, `hvc`/`smc` and cache maintenance need the `D4a` intrinsics; until they land these paths stay in the freestanding assembly glue of the AArch64 boot track and the pure layer-2 logic is verified against models.
 
@@ -1109,6 +1109,7 @@ Round-18 LOW findings stay in the review record.
   (EvComplete (id i64) (status i64)) (EvFault (cause i64)))
 
 ;; Transducers: (DrvState, DevEvent) -> DrvStep; out is meaningful once done.
+;; A non-terminal DrvStep with ops = nil (empty drv-continue) leaves the outstanding WaitEvent and its original deadline armed.
 (struct DrvState (phase i64) (words (vec i64)) (bytes str))
 (struct DrvStep (state DrvState) (ops (list BusOp)) (done bool) (out DevOutcome))
 
@@ -1124,10 +1125,10 @@ Round-18 LOW findings stay in the review record.
   (kind i64) (min-timeout-ms i64) (max-timeout-ms i64) (readback bool)
   (arm-begin (fn (i64) DrvState)) (pet-begin (fn () DrvState)) (readback-begin (fn () DrvState))
   (step (fn (DrvState DevEvent) DrvStep)))
-(struct PlatformOps                ;; Sections 5.4 step 7, 7.1, 7.6
+(struct PlatformOps                ;; Sections 5.4 step 7, 7.1, 7.6; cpu-on-begin takes (mpidr entry ctx-id)
   (arch i64) (reset-methods i64) (off-methods i64) (psci-conduit i64) (psci-version i64) (slp-typa i64)
   (slp-typb i64) (dma-reset-qualified bool) (cpu-count i64)
-  (reset-begin (fn (i64) DrvState)) (off-begin (fn (i64) DrvState)) (cpu-on-begin (fn (i64 i64) DrvState))
+  (reset-begin (fn (i64) DrvState)) (off-begin (fn (i64) DrvState)) (cpu-on-begin (fn (i64 i64 i64) DrvState))
   (step (fn (DrvState DevEvent) DrvStep)))
 (struct SensorOps                  ;; Section 5.6
   (sensor-id i64) (kind i64) (led-class i64) (flags i64)
@@ -1141,7 +1142,7 @@ Round-18 LOW findings stay in the review record.
 (struct LinkQual (rx-prefix i64) (rx-span i64) (quals i64) (drain-bound-us i64))
 ```
 
-- **Record encodings**: `FlashChip.media` `1` SPI-NOR, `2` SPI-NAND; `part-flags` bits `1` `reprog_ok`, `2` `erase_no_rev`, `4` `erase_monotone`, `8` `unlimited_partial_program`; a NOR part above 16 MiB needs `addr-bytes = 4` and declared 4-byte opcodes. `ClockSource.kind` `1` TSC, `2` ARM-GENERIC, `3` HPET, `4` ACPI-PM, `5` HOST-MONO, `6` RTC, `7` HOST-WALL, with `quality-cap` `0` for monotonic sources and `1` (`2` only for `HOST-WALL`) for wall sources. `WatchdogOps.kind` `1` SBSA, `2` SP805, `3` BCM2835-PM, `4` I6300ESB, `5` HOST-WORKER, timeouts inside `1,000..600,000` ms. `PlatformOps.arch` `1` x86-64, `2` aarch64, `3` wasm32; `reset-methods` bits `1` PSCI, `2` FADT `RESET_REG`, `4` `0xCF9`, `8` triple fault, `16` VMM port; `off-methods` bits `1` PSCI, `2` `SLEEP_CONTROL_REG`, `4` PM1 control, `8` VMM port (ACPI power-off needs `slp-typa`). `SensorOps` follows `SensorSpec` (`kind`, `led-class`, `flags`).
+- **Record encodings**: `FlashChip.media` `1` SPI-NOR, `2` SPI-NAND; `part-flags` bits `1` `reprog_ok`, `2` `erase_no_rev`, `4` `erase_monotone`, `8` `unlimited_partial_program`; a NOR part above 16 MiB needs `addr-bytes = 4` and declared 4-byte opcodes. `ClockSource.kind` `1` TSC, `2` ARM-GENERIC, `3` HPET, `4` ACPI-PM, `5` HOST-MONO, `6` RTC, `7` HOST-WALL, with `quality-cap` `0` for monotonic sources and `1` (`2` only for `HOST-WALL`) for wall sources. `WatchdogOps.kind` `1` SBSA, `2` SP805, `3` BCM2835-PM, `4` I6300ESB, `5` HOST-WORKER, timeouts inside `1,000..600,000` ms. `PlatformOps.arch` `1` x86-64, `2` aarch64, `3` wasm32; `reset-methods` bits `1` PSCI, `2` FADT `RESET_REG`, `4` `0xCF9`, `8` triple fault, `16` VMM port; `off-methods` bits `1` PSCI, `2` `SLEEP_CONTROL_REG`, `4` PM1 control, `8` VMM port (ACPI power-off needs `slp-typa`); `cpu-on-begin` takes `(mpidr entry ctx-id)` where the caller (kernel CPU table) supplies a fresh, monotonic, non-reused `ctx-id` in `1..2^32 - 1` (`0` refused), passed as PSCI `context_id` and echoed by the secondary as `EvComplete.status` (checked as `attempt-id`). `SensorOps` follows `SensorSpec` (`kind`, `led-class`, `flags`).
 - **Core registry** (`lib/os_hal_core.aln`):
   - Isolation-group states `0 DETACHED`, `1 RUNNING`, `2 DRAINING`, `3 QUARANTINING`, `4 FENCED` (teardown complete behind a qualified barrier; only respawn leaves it), `5 DEAD` (no barrier or a timeout: frames stay pinned until platform reset); one fence owner per group; quarantine causes `1` IOMMU fault, `2` device fatal, `3` watchdog miss, `4` interrupt storm, `5` ring invariant, `6` planned (only through the planned fence), `7` BAR moved, `8` unmatched completion.
   - Teardown runs in acknowledged phases (Sections 5.4, 7.7): a fault fence stops the driver and requests the interrupt clear (`PH-IRQ`); a planned fence first unmaps the driver's MMIO with a TLB shootdown, stops it and issues the configuration readback (`PH-READBACK`), runs the normal class shutdown only after a qualified readback (`PH-SHUTDOWN`), and takes the forced path otherwise. `cleared` and the single deferred EOI are published only when the worker acknowledges the completed remapping clear and handler drain, which then sweeps, clears bus mastering and aborts the context (`PH-SWEPT`). Respawn keeps the group `FENCED` and non-admitting (`PH-ENABLING`) until the fresh context of the new attachment generation is acknowledged.
