@@ -942,13 +942,81 @@
               (equal (get (vec-ref r-hn-ps 2) "code") "ERR_ARG") (equal (get (vec-ref r-hv 2) "code") "ERR_ARG"))
          "HARDENING-10b: cancel-preps ABA, display-epoch forgery, reserve_rects, audio_play & all ERR_ARG guards" t)))
 
+;; Helper: copy vector v while replacing element at idx with val.
+(def- vec-with-loop ((v (vec any)) (dst !vec) (idx i64) (val any) (i i64) (n i64)) -> (vec any)
+  (if (fx>= i n)
+    dst
+    (vec-with-loop v (vec-set dst i (if (fx= i idx) val (vec-ref v i))) idx val (fx+ i 1) n)))
+
+;; Helper: return a shallow copy of v with element idx replaced by val.
+(def- vec-with ((v (vec any)) (idx i64) (val any)) -> (vec any)
+  (let* ((n (vec-len v))
+         ((dst !vec) (vec-make n nil)))
+    (vec-with-loop v dst idx val 0 n)))
+
+;; Helper: verify substituting "bad" at every index in pos yields ERR_ARG for top-level trap args.
+(def- check-bad-arg-pos ((drv y/OsDriver) (st svc/UiKernelState) (p y/Principal)
+                         (op str) (tmpl (vec any)) (pos (list i64))) -> bool
+  (if (null pos)
+    t
+    (let ((r (y/os-trap drv st p op (vec-with tmpl (car pos) "bad"))))
+      (and (equal (get (vec-ref r 2) "code") "ERR_ARG")
+           (check-bad-arg-pos drv st p op tmpl (cdr pos))))))
+
+;; Helper: verify substituting "bad" at every index in pos yields ERR_ARG for (vec slot nested-vec) args.
+(def- check-bad-nested-pos ((drv y/OsDriver) (st svc/UiKernelState) (p y/Principal)
+                            (op str) (slot i64) (tmpl (vec any)) (pos (list i64))) -> bool
+  (if (null pos)
+    t
+    (let ((r (y/os-trap drv st p op (vec slot (vec-with tmpl (car pos) "bad")))))
+      (and (equal (get (vec-ref r 2) "code") "ERR_ARG")
+           (check-bad-nested-pos drv st p op slot tmpl (cdr pos))))))
+
+;; Helper: sweep every integer arg position in host ops, all 4 rect slots, and all 8 typed Pcm fields.
+(def- test-hardening-all-guard-positions ((drv y/OsDriver) (st0 svc/UiKernelState)) -> bool !io
+  (let* ((p3 (y/make-principal 7 "alien-files" 1)) (p5 (y/make-principal 7 "alien-browser" 1))
+         (phost (y/make-principal 7 "host" 1))
+         (lv (caps/make-uicaplive 7 1 1000 0))
+         (mspk (res/ok-val (caps/os-ui-caps-mint (svc/uikernelstate-caps st0) (get (svc/uikernelstate-rows st0) 3)
+                                                 1 lv (ui/CAP-SPEAKER) (caps/TARGET-SPEAKER) 1 1 2 0)))
+         (st-s (kst-with-fields st0 (svc/uikernelstate-domains st0) (caps/uicapminted-table mspk)
+                                (svc/uikernelstate-display st0) (svc/uikernelstate-ledger st0)
+                                (svc/uikernelstate-focus st0) (svc/uikernelstate-gestures st0)
+                                (svc/uikernelstate-reservations st0) (svc/uikernelstate-fs-catalog st0)))
+         (spkh (caps/uicapminted-handle mspk))
+         (rc5 (uis/svc-ui-surface-create drv st-s p5 1 0 320 200 0))
+         (st1 (vec-ref rc5 0)) (sh5 (get (vec-ref rc5 2) "surface_handle"))
+         (sid5 (caps/uicaprecord-target-id (res/ok-val (caps/os-ui-caps-resolve (svc/uikernelstate-caps st1) 5 1 sh5))))
+         (sf5 (res/ok-val (disp/os-display-surface (svc/uikernelstate-display st1) sid5)))
+         (pcm-ok (make-pcm-block 1 960 123))
+         (ptag (vec-ref (vec-ref (vec pcm-ok 0) 0) 0))
+         (pcm-tmpl (vec ptag 48000 1 16 16 960 nil (i64-vec-make 960 0) (pcm/empty-f64) 4))
+         (rect-tmpl (vec (disp/surface-x sf5) (disp/surface-y sf5) 20 20))
+         (ok-hosts
+           (and (check-bad-arg-pos drv st1 phost "ui_host_sensor"
+                                   (vec "power-ack" 1 1 1 1 1 1 1 1) '(1 2 3 4 5 6 7 8))
+                (check-bad-arg-pos drv st1 phost "ui_host_sensor"
+                                   (vec "power-off-observed" 1 1 1 1) '(1 2 3 4))
+                (check-bad-arg-pos drv st1 phost "ui_host_sensor"
+                                   (vec "power-state" 1 1 1 1 1 1 1) '(1 2 3 4 5 6 7))
+                (check-bad-arg-pos drv st1 phost "ui_host_sync_draw" (vec 1 1) '(0 1))
+                (check-bad-arg-pos drv st1 phost "ui_host_speaker" (vec "period-retired" 1 1) '(1 2))
+                (check-bad-arg-pos drv st1 phost "ui_host_speaker" (vec "flush-ack" 1 1 1 1) '(1 2 3 4))
+                (check-bad-arg-pos drv st1 phost "ui_host_vblank" (vec "blank-complete" 1 1) '(1 2))
+                (check-bad-arg-pos drv st1 phost "ui_host_sak" (vec 1 1) '(0 1))))
+         (ok-rects (check-bad-nested-pos drv st1 p5 "ui_surface_reserve_rects" sh5 rect-tmpl '(0 1 2 3)))
+         (ok-pcm (check-bad-nested-pos drv st-s p3 "ui_audio_play" spkh pcm-tmpl '(1 2 3 4 5 7 8 9))))
+    (chk (and ok-hosts ok-rects ok-pcm)
+         "HARDENING-10c: table-driven all-position host, rect (x/y/w/h) & Pcm (all 8 typed fields) ERR_ARG guards" t)))
+
 ;; Group 10 (HARDENING): Pins consent completion, tile slot, prep cancellation, forgery & typed ERR_ARG guards.
 (def- test-ui-svc-hardening-regressions () -> bool !io
   (let* ((drv (svc/os-ui-driver))
          (st0 (unlocked-kst nil 1000))
          (ok1 (test-hardening-consent-and-slots drv st0))
-         (ok2 (test-hardening-preps-forgery-and-args drv st0)))
-    (and ok1 ok2)))
+         (ok2 (test-hardening-preps-forgery-and-args drv st0))
+         (ok3 (test-hardening-all-guard-positions drv st0)))
+    (and ok1 ok2 ok3)))
 
 ;; Entry point: runs all 10 osh-3 verification groups.
 (def xa-cli-main () -> i64 (!io !fs-ro)
