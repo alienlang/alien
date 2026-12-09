@@ -874,6 +874,7 @@
        "    uint8_t mb[16384]; const uint8_t *q=me->ammq_bytes;\n"
        "    uint32_t n=(uint32_t)q[20]|((uint32_t)q[21]<<8)|((uint32_t)q[22]<<16)|((uint32_t)q[23]<<24);\n"
        "    int ml=am_ammr_write_header(mb,sizeof(mb),me->round,me->pending_token,me->measure_env_gen,n);\n"
+       "    if(ml<0) return -1;\n"
        "    uint32_t off=(uint32_t)ml; q+=24;\n"
        "    for(uint32_t i=0;i<n;++i){\n"
        "      if((size_t)(q-me->ammq_bytes)+20U>me->ammq_len||off+12U>sizeof(mb)) return -1;\n"

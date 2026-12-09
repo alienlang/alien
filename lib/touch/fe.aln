@@ -1517,6 +1517,17 @@
         ((res/Err ep) (res/Err ep))
         ((res/Ok mf) (lower-all-fns (cdr sigs) env (cons mf acc))))))
 
+  ;; Structural equality for inferred MirTypes (used to unify MEIf branches fail-closed).
+  (def- mirtype-same? ((a MirType) (b MirType)) -> bool
+    (match a
+      ((MTNil) (match b ((MTNil) t) (_ nil)))
+      ((MTBool) (match b ((MTBool) t) (_ nil)))
+      ((MTI59) (match b ((MTI59) t) (_ nil)))
+      ((MTStr) (match b ((MTStr) t) (_ nil)))
+      ((MTVNode) (match b ((MTVNode) t) (_ nil)))
+      ((MTRef ia _) (match b ((MTRef ib _) (= ia ib)) (_ nil)))
+      (_ nil)))
+
   ;; Infer root State type from init's lowered body when not annotated or named State.
   (def- infer-expr-type ((e MirExpr) (types (list MirTypeDef))) -> MirType
     (match e
@@ -1529,7 +1540,10 @@
          ((res/Some td) (MTRef tidx (mirtypedef-name td)))
          ((res/None) (MTAny))))
       ((MELet _ body) (infer-expr-type body types))
-      ((MEIf _ te _) (infer-expr-type te types))
+      ((MEIf _ te ee)
+       (let ((t1 (infer-expr-type te types))
+             (t2 (infer-expr-type ee types)))
+         (if (mirtype-same? t1 t2) t1 (MTAny))))
       ((MEProgn es) (if (null es) (MTNil) (infer-expr-type (car (reverse es)) types)))
       ((MEBinOp op _ _)
        (if (sx/str-in-list? op (list "=" "<" "<=" ">" ">=")) (MTBool) (MTI59)))
