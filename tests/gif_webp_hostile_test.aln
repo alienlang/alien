@@ -361,19 +361,17 @@
     ;; 32767 = 0x7FFF (15b), 1023<<15 = 0x1FF8000 (10b -> 25b = 0x1FFFFFF = 33554431), 1<<25 = 33554432 -> sum = 67108863!
     (w7-emit-rle4096 (w7-put-bits dst pos 67108863 27) (fx+ pos 27) (fx- k 1))))
 
-;; Builds a 1024x772 (790,528 px) stream containing:
-;;   - 60-bit 15-bit secondary-table G/R/B/A literal (crossing mid-token reload!)
-;;   - 192 x 4096-pixel dist=1 RLE matches (786,432 px)
-;;   - ONE 58-bit LZ77 match (sym=279 [15b] + 10b len extra + dsym=39 [15b] + 18b dist extra -> dist=786,313, len=4096!)
-;;   - 3 more 60-bit literals (crossing safe-end -> tail-loop!) + 32 bytes of 0xFF poison!
-;; Verifies exact decode at true-end AND rejection at EVERY truncation cut = 1..128 (covering both 60-bit literals & 58-bit match!).
+;; Builds a 1008x784 (790,272 px) stream with:
+;;   - px 0 = 60-bit literal (15, 15, 14, 15); px 1 = 4-bit literal (0, 0, 0, 0)
+;;   - 191 x 4096 + 1 x 3976 dist=1 RLE matches -> fills 786,312 zeros -> i = 786,314 EXACTLY!
+;;   - ONE 58-bit LZ77 match with NONZERO dist_ex = 1 (sym=279 [15b] + 10b len_ex=881 [len=3,954] + dsym=39 [15b] + 18b dist_ex=1 -> dist=786,314)!
+;;     Because dist = 786,314 = i, it copies px 0 = (15, 15, 14, 15) into px 786,314 (whereas dist_ex=0 copies px 1 = 0, and dist_ex>=2 fails)!
+;;   - 4 trailing 60-bit literals (240 bits > 128!) so p58 = true-end - 298 <= safe-end = true-end - 128 -> PROVEN INSIDE fast-match reload!!
+;;   - PLUS a second 1008x784 stream (len=3,957, 1 trailing 60-bit literal -> p58 = true-end - 118) swept at cut = 1..128 with 32B 0xFF poison!
 (def- check-w7-trunc-128-sweep () -> bool
-  (let* ((w 1024) (h 772)
-         ;; 1 + 192*4096 + 4096 + 3 = 790,532? Use w=1024, h=772 -> 790,528 = 1 + 192*4096 + 4092 + 3!
-         ;; So for the 58-bit match, len=4092 -> extra = 4092 - 3073 = 1019 (10b)! Total = 1 + 786432 + 4092 + 3 = 790,528!
+  (let* ((w 1008) (h 784) (npx (fx* w h))
          ((v0 !u8-vec) (u8-vec-make 1200 255))
          ((v1 !u8-vec) (u8-vec-fill v0 0 1100 0))
-         ;; 2b header (no-cb=0, no-meta=0) -> G(280 syms, 15b sym 279, 153b) at bit 2 -> p-r = 155
          ((v2 !u8-vec) (w7-norm-15bit-hi v1 2 280))
          (p-r 155)
          ((v3 !u8-vec) (w7-norm-15bit v2 p-r))
@@ -381,31 +379,49 @@
          ((v5 !u8-vec) (w7-norm-15bit v4 (fx+ p-r 272)))
          ((v6 !u8-vec) (w7-norm-15bit-hi v5 (fx+ p-r 408) 40))
          (p0 (fx+ (fx+ p-r 408) 141))
-         ;; px 0: 60-bit literal (G=14 [16383:15b], R=15 [32767:15b], B=15 [32767:15b], A=15 [32767:15b])
+         ;; px 0: 60-bit literal (15, 15, 14, 15); px 1: 4-bit literal (0, 0, 0, 0) [4 zero bits]
          ((v7 !u8-vec) (w7-put-bits (w7-put-bits v6 p0 (fxor 16383 (fxshl 32767 15)) 30) (fx+ p0 30) 1073741823 30))
-         ;; 192 x 4096 RLE matches (192 * 27 = 5184 bits)
-         ((v8 !u8-vec) (w7-emit-rle4096 v7 (fx+ p0 60) 192))
-         (p58 (fx+ p0 5244))
-         ;; 58-bit LZ77 match: sym=279(32767:15b) + len_ex=1019(10b) + dsym=39(32767:15b) + dist_ex=0(18b)!
-         ;; First 25b: 32767 | (1019 << 15) = 32767 + 33390592 = 33423359; next 15b: 32767; next 18b: 0!
-         ((v9 !u8-vec) (w7-put-bits (w7-put-bits v8 p58 33423359 25) (fx+ p58 25) 32767 15))
-         (ptail (fx+ p58 58))
-         ;; 1 final 60-bit literal + 2 x 4-bit literals (sym 0 = 1b x 4 = 0) -> total 68 bits after 58-bit match (so 1..128 sweep hits BOTH the 60-bit literal AND the 58-bit match!)
-         ((v10 !u8-vec) (w7-put-bits (w7-put-bits v9 ptail (fxor 16383 (fxshl 32767 15)) 30) (fx+ ptail 30) 1073741823 30))
-         (true-end (fx+ ptail 68))
-         (nbytes (fxshr (fx+ true-end 7) 3))
-         ;; Poison every byte from nbytes..nbytes+31 with 0xFF!
-         ((v11 !u8-vec) (u8-vec-fill v10 nbytes 32 255))
-         (pois (bytes-from-tvec v11 0 (fx+ nbytes 32)))
-         (full (wp/decode-pixels-owned (wh/make-bitinput pois true-end) 0 w h t 512 8388608 8388608))
-         (npx (fx* w h))
-         (ok-full (and (fx= (i32-vec-len full) (fx+ npx 3))
-                       (fx= (i32-vec-ref full npx) 0)
-                       (fx= (i32-vec-ref full (fx+ npx 1)) true-end)
-                       (fx= (i32-vec-ref full 0) (wp/signed32-pixel (wp/pack-argb 15 15 14 15)))
-                       (fx= (i32-vec-ref full (fx- npx 3)) (wp/signed32-pixel (wp/pack-argb 15 15 14 15)))
-                       (fx= (i32-vec-ref full (fx- npx 1)) 0))))
-    (and ok-full (sweep-trunc-128 pois true-end w h 1))))
+         ;; 191 x 4096 RLE (191 * 27 = 5157b) + 1 x 3976 RLE (sym=279 [32767:15b] + extra=903 [10b] + dsym=1 [1:2b] = 63176703 in 27b)
+         ((v8 !u8-vec) (w7-put-bits (w7-emit-rle4096 v7 (fx+ p0 64) 191) (fx+ p0 5221) 63176703 27))
+         (p58 (fx+ p0 5248))
+         ;; Save base prefix before p58 so we can build BOTH the fast-path 58-bit stream (240b tail) AND the 1..128b sweep stream (60b tail)!
+         (base-s (bytes-from-tvec v8 0 1200))
+         ((vf0 !u8-vec) (u8-vec-copy-str (u8-vec-make 1200 0) 0 base-s))
+         ;; Fast-path 58-bit match (p58 = true-end - 298 <= safe-end): len_ex=881 (len=3954), dsym=39 (32767), dist_ex=1 (18b)!
+         ;; 25b: 32767 | (881<<15) = 28901375; next 15b: 32767; next 18b: 1!
+         ((vf1 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits vf0 p58 28901375 25) (fx+ p58 25) 32767 15) (fx+ p58 40) 1 18))
+         (pt-f (fx+ p58 58))
+         ;; 4 x 60-bit literals = 240 trailing bits (> 128 -> p58 is 170 bits BEFORE safe-end!)
+         ((vf2 !u8-vec) (w7-put-bits (w7-put-bits vf1 pt-f (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 30) 1073741823 30))
+         ((vf3 !u8-vec) (w7-put-bits (w7-put-bits vf2 (fx+ pt-f 60) (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 90) 1073741823 30))
+         ((vf4 !u8-vec) (w7-put-bits (w7-put-bits vf3 (fx+ pt-f 120) (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 150) 1073741823 30))
+         ((vf5 !u8-vec) (w7-put-bits (w7-put-bits vf4 (fx+ pt-f 180) (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 210) 1073741823 30))
+         (end-f (fx+ pt-f 240))
+         (nb-f (fxshr (fx+ end-f 7) 3))
+         ((vf6 !u8-vec) (u8-vec-fill vf5 nb-f 32 255))
+         (res-f (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec vf6 0 (fx+ nb-f 32)) end-f) 0 w h t 512 8388608 8388608))
+         (p15 (wp/signed32-pixel (wp/pack-argb 15 15 14 15)))
+         ;; Verify fast-path 58-bit match with dist_ex=1 copied px 0 = p15 into px 786,314 AND px 1 = 0 into px 786,315!
+         (ok-fast58 (and (fx= (i32-vec-len res-f) (fx+ npx 3))
+                         (fx= (i32-vec-ref res-f npx) 0)
+                         (fx= (i32-vec-ref res-f (fx+ npx 1)) end-f)
+                         (fx= (i32-vec-ref res-f 786314) p15)
+                         (fx= (i32-vec-ref res-f 786315) 0)
+                         (fx= (i32-vec-ref res-f (fx- npx 1)) p15)))
+         ;; Tail-sweep stream (len_ex=884 -> len=3957, dist_ex=1, 1 trailing 60-bit literal -> p58 = true-end - 118 -> cut=1..128 hits BOTH!)
+         ((vs0 !u8-vec) (u8-vec-copy-str (u8-vec-make 1200 0) 0 base-s))
+         ((vs1 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits vs0 p58 28999679 25) (fx+ p58 25) 32767 15) (fx+ p58 40) 1 18))
+         ((vs2 !u8-vec) (w7-put-bits (w7-put-bits vs1 pt-f (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 30) 1073741823 30))
+         (end-s (fx+ pt-f 60))
+         (nb-s (fxshr (fx+ end-s 7) 3))
+         ((vs3 !u8-vec) (u8-vec-fill vs2 nb-s 32 255))
+         (pois-s (bytes-from-tvec vs3 0 (fx+ nb-s 32)))
+         (res-s (wp/decode-pixels-owned (wh/make-bitinput pois-s end-s) 0 w h t 512 8388608 8388608))
+         (ok-s (and (fx= (i32-vec-len res-s) (fx+ npx 3))
+                    (fx= (i32-vec-ref res-s npx) 0)
+                    (fx= (i32-vec-ref res-s 786314) p15)
+                    (fx= (i32-vec-ref res-s (fx- npx 1)) p15))))
+    (and ok-fast58 ok-s (sweep-trunc-128 pois-s end-s w h 1))))
 
 ;; Checks exact error message equality on a Result.
 (def- err-msg? ((r (res/Result img/Image str)) (want str)) -> bool

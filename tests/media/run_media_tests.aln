@@ -630,7 +630,7 @@
          (b (native-quiet (list alien "-O2" "--lib-dir" "lib" "--file" "bench/media/classify.aln" "--bin" bin) bin))
          (r (if (fx= (len (nth 0 b)) 0) (sh/exec-cmd (list bin "--call" "self-test") "") (vec 1 "" (nth 0 b))))
          (rec (terminal-record (at r 1))))
-    (if (and (fx= (len (nth 0 b)) 0) (= (at r 0) 0) (equal rec "MEDIA_CLASSIFY_SELFTEST_OK cases=19"))
+    (if (and (fx= (len (nth 0 b)) 0) (= (at r 0) 0) (equal rec "MEDIA_CLASSIFY_SELFTEST_OK cases=20"))
       (let ((k (+ (pass-skips (lines-of (nth 1 b))) (+ (pass-skips (lines-of (nth 2 b))) (child-skips r))))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
       (progn (print "[FAIL] bench/media/classify.aln self-test") (show (at r 1) (at r 2)) (list 1 0)))))
 
