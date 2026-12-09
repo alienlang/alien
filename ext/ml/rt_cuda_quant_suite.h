@@ -10391,9 +10391,12 @@ static bool rt_qs_fits(const RtSlot *s, RtDtype dt, uint64_t need, uint64_t alig
 
 static bool rt_qs_overlap(const RtSlot *a, const RtSlot *b) {
     if (!a || !b) return false;
-    uint64_t a0 = (uint64_t)a->dev_ptr, a1 = a0 + (uint64_t)a->alloc_bytes;
-    uint64_t b0 = (uint64_t)b->dev_ptr, b1 = b0 + (uint64_t)b->alloc_bytes;
-    return a0 < b1 && b0 < a1;
+    if (a == b) return true;
+    uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
+    uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
+    if (alen == 0u || blen == 0u) return false;
+    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
+    return (a0 <= b0) ? ((b0 - a0) < alen) : ((a0 - b0) < blen);
 }
 
 static int rt_qs_launch(RtState *st, RtQsState *qs, int fn_idx, unsigned gx, unsigned gy, unsigned bx,
@@ -10789,6 +10792,7 @@ static int rt_qs_gptq_col_update(RtState *st, char **a, char *errcode, char *err
         !rt_qs_fits(ww, DT_F32, nk, 16u) || !rt_qs_fits(um, DT_F32, kk, 16u) ||
         !rt_qs_fits(cd, DT_U32, nc, 4u) || !rt_qs_fits(sc, DT_F32, ns, 4u) ||
         !rt_qs_fits(eb, DT_F32, ne, 4u) ||
+        rt_qs_overlap(ww, um) ||
         rt_qs_overlap(cd, ww) || rt_qs_overlap(cd, um) || rt_qs_overlap(cd, sc) || rt_qs_overlap(cd, eb) ||
         rt_qs_overlap(sc, ww) || rt_qs_overlap(sc, um) || rt_qs_overlap(sc, eb) ||
         rt_qs_overlap(eb, ww) || rt_qs_overlap(eb, um)) {

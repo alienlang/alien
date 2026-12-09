@@ -13,7 +13,6 @@
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m17_sm90a_wgmma_ffi_test: " label))))
 
-;; Pins NaN propagation in every attention kernel's online softmax: the row max keeps NaN
 ;; Counts non-overlapping occurrences of needle in hay at or after index i.
 (def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
   (let ((j (string-find hay needle i)))
@@ -25,6 +24,7 @@
   (let ((n (count-occ hdr ops 0 0)))
     (and (fx> n 0) (fx= (count-occ hdr (cat op ops) 0 0) n))))
 
+;; Pins NaN propagation in every attention kernel's online softmax: the row max keeps NaN
 ;; (max.NaN.f32) and the m/l validity tests are unordered, so NaN scores never become -inf/0.
 (def- ptx-nan-pin! () -> bool (!io !fs-ro)
   (let ((hdr (read-file "ext/ml/rt_cuda_sm90a_wgmma.h")))
