@@ -1113,11 +1113,10 @@
                  "\"targets_status\":{\"root5_native_lt_60ns\":null,"))
          (json-dup-ok (and (not (equal jdup jraw))
                            (match (validate-results-json-str jdup) ((res/None) t) ((res/Some _) nil))))
-         (nat (get m "alien_native_x64"))
-         (r5-a (cat "Alien: " (fmt2 (f64 (get (get nat "root5_ns") "p50"))) " ns"))
-         (r14-a (cat "Alien: " (fmt2 (f64 (get (get nat "root14_ns") "p50"))) " ns"))
-         (smut (str-replace-first (str-replace-first (str-replace-first sraw r5-a "__TMP_R5__") r14-a r5-a)
-                                  "__TMP_R5__" r14-a))
+         (l5 "Root 5: DMA Map Policy Check")
+         (l14 "Root 14: Time Cert Policy Check")
+         (smut (str-replace-first (str-replace-first (str-replace-first sraw l5 "__TMP_L5__") l14 l5)
+                                  "__TMP_L5__" l14))
          (svg-swap-ok (and (not (equal smut sraw)) (not (validate-svg-str smut nil m))))
          (sbar (svg-mutate-first-alien-bar sraw))
          (svg-bar-ok (and (not (equal sbar sraw)) (not (validate-svg-str sbar nil m))))
@@ -1130,9 +1129,10 @@
                             (not (validate-svg-str smulti nil m)))))
     (and json-neg-ok json-dup-ok svg-swap-ok svg-bar-ok xml-neg-ok svg-multi-ok)))
 
-;; Verify a synthetic valid 65 ns (root5_native_lt_60ns=false, shorter Alien bar) artifact pair passes all checks.
-(def- check-synthetic-65ns-fixture ((m (map str any))) -> bool
-  (let* ((nat (put (get m "alien_native_x64") "root5_ns" (map "p50" 65.0 "p99" 68.0)))
+;; Verify one synthetic valid artifact pair with explicit Root 5 / Root 14 timings passes all checks.
+(def- check-synthetic-fixture-case ((m (map str any)) (r5 f64) (r14 f64) (r14-ok bool)) -> bool
+  (let* ((nat (put (put (get m "alien_native_x64") "root5_ns" (map "p50" r5 "p99" (f64+ r5 3.0)))
+                   "root14_ns" (map "p50" r14 "p99" (f64+ r14 0.35))))
          (c11 (put (get m "c11_o3_native") "root5_ns" (map "p50" 130.0 "p99" 135.0)))
          (s2 (get (get m "alien_s_s2_leaf") "timepage_seqlock_ns"))
          (s2-in (map "skipped" (json/json-true-p (get s2 "skipped"))
@@ -1142,7 +1142,7 @@
                   (put wm "skipped" nil)))
          (ts (get m "targets_status"))
          (tmap (map "root5_native_lt_60ns" nil
-                    "root14_native_lt_15ns" (json/json-true-p (get ts "root14_native_lt_15ns"))
+                    "root14_native_lt_15ns" r14-ok
                     "root24_native_lt_15ns" (json/json-true-p (get ts "root24_native_lt_15ns"))
                     "roots_wasm_lt_2us" (json/json-true-p (get ts "roots_wasm_lt_2us"))
                     "timepage_s2_lt_25ns" (json/json-true-p (get ts "timepage_s2_lt_25ns"))
@@ -1160,6 +1160,11 @@
        (let ((ssyn (canonical-svg-from-json nil msyn)))
          (and (validate-svg-str ssyn nil msyn)
               (check-json-svg-neg-pair jsyn ssyn msyn)))))))
+
+;; Verify synthetic valid 65 ns fixtures (distinct Root 14 and equal-timing 65 ns Root 14) pass all checks.
+(def- check-synthetic-65ns-fixture ((m (map str any))) -> bool
+  (and (check-synthetic-fixture-case m 65.0 3.15 t)
+       (check-synthetic-fixture-case m 65.0 65.0 nil)))
 
 ;; Run targeted negative regression checks for TimePage, NVMe high-PRP1, JSON/SVG/XML, and ACPI GAS alignment.
 (def- check-regressions ((m (map str any)) (tdir str) (cbin str) (dtb-path str) (tp-path str) (tbls (map str str)))
