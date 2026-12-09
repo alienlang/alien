@@ -117,7 +117,7 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT INT TERM
     --out-obj "$WORK_DIR/adm_engine.o"
 
 CFLAGS=(
-    -std=c11 -O2 -fPIC -Wall -Wextra -Werror -fvisibility=hidden
+    -std=c11 -O2 -fPIC -Wall -Wextra -Werror -Wpedantic -fvisibility=hidden
     "-I$CORE_DIR"
 )
 
@@ -126,7 +126,22 @@ CFLAGS=(
 "$NDK_CLANG" "${CFLAGS[@]}" -c "$CORE_DIR/adm_core.c" -o "$WORK_DIR/adm_core.o"
 "$NDK_CLANG" "${CFLAGS[@]}" -c "$SCRIPT_DIR/adm_jni.c" -o "$WORK_DIR/adm_jni.o"
 
-mkdir -p -- "$(dirname -- "$OUT_SO")"
+OUT_PARENT="$(dirname -- "$OUT_SO")"
+OUT_BASE="$(basename -- "$OUT_SO")"
+case "$OUT_BASE" in
+    *.so) ;;
+    *)
+        printf "build_android_so: refusing --out path '%s' (must end with .so)\n" "$OUT_SO" >&2
+        exit 1
+        ;;
+esac
+if [ -L "$OUT_SO" ] || { [ -e "$OUT_SO" ] && [ ! -f "$OUT_SO" ]; }; then
+    printf "build_android_so: refusing symlink or non-regular --out path '%s'\n" "$OUT_SO" >&2
+    exit 1
+fi
+mkdir -p -- "$OUT_PARENT"
+TMP_SO="$(mktemp "$OUT_PARENT/.${OUT_BASE}.tmp.XXXXXX")"
+trap 'rm -rf -- "$WORK_DIR" "$TMP_SO"' EXIT INT TERM
 
 # Link with -Wl,-z,max-page-size=16384 for Android 15 (SDK 35) 16 KiB ELF page alignment.
 "$NDK_CLANG" \
@@ -136,7 +151,7 @@ mkdir -p -- "$(dirname -- "$OUT_SO")"
     -Wl,-z,noexecstack \
     -Wl,-z,relro \
     -Wl,-z,now \
-    -o "$OUT_SO" \
+    -o "$TMP_SO" \
     "$WORK_DIR/adm_engine.o" \
     "$WORK_DIR/adm_crc32c.o" \
     "$WORK_DIR/adm_store_posix.o" \
@@ -144,5 +159,8 @@ mkdir -p -- "$(dirname -- "$OUT_SO")"
     "$WORK_DIR/adm_jni.o" \
     -lm \
     -llog
+
+mv -- "$TMP_SO" "$OUT_SO"
+TMP_SO=""
 
 printf "[PASS] built %s (profile=%s, abi=arm64-v8a, api=%s, max-page-size=16384)\n" "$OUT_SO" "$PROFILE" "$ANDROID_API"
