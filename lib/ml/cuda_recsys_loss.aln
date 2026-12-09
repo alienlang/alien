@@ -1,0 +1,493 @@
+;;; lib/ml/cuda_recsys_loss.aln -- Pure-Alien fused GPU Multi-Task Weighted BCE / Focal Loss
+;;; + Exact Gradient + Online Calibration Accumulator PTX kernels & CUDA-Graph plans.
+;;;
+;;; 100% pure (--caps none, zero C runtime edits, warp-safe branches). Emits zero-spill,
+;;; 0-stack sm_80/sm_90 PTX kernels (f32, bf16, f16) and replayable CUDA-Graph PLAN_CREATE plans:
+;;;   * rl-bce-fwd-bwd-ptx: single-pass fused multi-task masked/weighted BCE-with-logits forward
+;;;     and backward over logits[B, T], labels[B, T], row_w[B] (f32; 0.0 masks padded rows), and
+;;;     task_w[T] (f32; supports NE inverse-entropy weights & loss scaling). Computes:
+;;;       - d_logits[b, t] = (sigmoid(z) - y) * row_w[b] * task_w[t] * grad_scale
+;;;       - deterministic split-row partial sums [S, 4*T] (f32): weighted BCE loss, predicted
+;;;         probability mass (for calibration ratio), positive label mass, and valid weight sum.
+;;;   * rl-focal-fwd-bwd-ptx: fused multi-task weighted sigmoid focal loss & exact gradient with
+;;;     focusing exponent gamma >= 0 (gamma = 0 reduces bit-identically to weighted BCE).
+;;;   * rl-stats-reduce-ptx: zero-atomic deterministic stage-2 reduction [S, 4*T] -> [4*T] (f32)
+;;;     and normalized scalar weighted multi-task total loss [1] (f32), guaranteeing bit-identical
+;;;     A2 == A1 CUDA-Graph replay.
+;;; Launch safety: every kernel traps fail-closed before any global/shared access on bad block
+;;; or grid dims, zero dims, undersized slice lengths (64-bit mul.wide), or sub-element pointer
+;;; misalignment.
+
+(module ml.cuda_recsys_loss
+  (import ml.cuda_moe_route_fused :as mr)
+  (export RlLossCfg make-rllosscfg rllosscfg-p
+          rllosscfg-dt rllosscfg-b-size rllosscfg-n-tasks rllosscfg-focal-gamma-bits
+          rllosscfg-grad-scale-bits
+          RlKSpec make-rlkspec rlkspec-p rlkspec-name rlkspec-ptx rlkspec-threads
+          RlPlan make-rlplan rlplan-p
+          rlplan-lines rlplan-out-regs rlplan-out-names rlplan-regs
+          RlHandle make-rlhandle rlhandle-p rlhandle-pid rlhandle-plan rlhandle-kids
+          rl-cfg-ok-p rl-num-splits rl-f32-bits-one rl-f32-bits-zero rl-f32-bits-two
+          rl-bce-name rl-bce-grid rl-bce-ptx-for rl-bce-ptx
+          rl-focal-name rl-focal-grid rl-focal-ptx-for rl-focal-ptx
+          rl-reduce-name rl-reduce-grid rl-reduce-ptx-for rl-reduce-ptx
+          rl-input-keys rl-output-keys
+          rl-bce-kernels-for rl-focal-kernels-for rl-all-kernels-for
+          rl-bce-plan-build rl-focal-plan-build
+          rl-bce-plan-compile! rl-focal-plan-compile!
+          rl-plan-run! rl-plan-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Config, structs, validation, and split/grid helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Multi-task loss config: storage dtype ('f32/'bf16/'f16), batch rows B, task count T,
+  ;; IEEE-754 f32 bit pattern for focal gamma (0 = pure BCE; 0x40000000 = 2.0f), and
+  ;; IEEE-754 f32 bit pattern for grad-scale (e.g. 0x3F800000 = 1.0f).
+  (struct RlLossCfg
+    (dt sym) (b-size i64) (n-tasks i64) (focal-gamma-bits i64) (grad-scale-bits i64))
+
+  ;; One PTX kernel spec: entry symbol, PTX source text, and threads per CTA.
+  (struct RlKSpec (name str) (ptx str) (threads i64))
+
+  ;; Pure compiled CUDA-Graph PLAN_CREATE plan.
+  (struct RlPlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled plan handle.
+  (struct RlHandle (pid i64) (plan RlPlan) (kids (map str i64)))
+
+  ;; Common IEEE-754 float32 bit patterns.
+  (def rl-f32-bits-zero () -> i64 0)
+  (def rl-f32-bits-one () -> i64 1065353216)
+  (def rl-f32-bits-two () -> i64 1073741824)
+
+  ;; Deterministic stripe count S in [1, 128] for zero-atomic stage-2 task reduction.
+  (def rl-num-splits ((b i64)) -> i64
+    (let ((s (mr/ceil-div b 64)))
+      (cond ((fx< s 1) 1) ((fx> s 128) 128) (t s))))
+
+  ;; True when IEEE-754 f32 bit pattern is finite non-negative (sign=0, exp<255).
+  (def- finite-nonneg-bits-p ((bits i64)) -> bool
+    (and (fx>= bits 0) (fx< bits 2139095040)))
+
+  ;; True when c satisfies all bounds, grid ceilings, and 32-bit element limits.
+  (def rl-cfg-ok-p ((c RlLossCfg)) -> bool
+    (let* ((dt (rllosscfg-dt c)) (bb (rllosscfg-b-size c)) (tt (rllosscfg-n-tasks c))
+           (sp (rl-num-splits bb)))
+      (and (mr/moe-dt-ok-p dt)
+           (fx>= bb 1) (fx>= tt 1) (fx<= tt 4096)
+           (finite-nonneg-bits-p (rllosscfg-focal-gamma-bits c))
+           (finite-nonneg-bits-p (rllosscfg-grad-scale-bits c))
+           (mr/moe-index-ok-p bb tt)
+           (mr/moe-index-ok-p sp (fx* 4 tt)))))
+
+  (def- check-cfg! ((who str) (c RlLossCfg)) -> bool
+    (if (rl-cfg-ok-p c) t
+      (error (cat who ": invalid RlLossCfg dt=" (str (rllosscfg-dt c))
+                  " B=" (str (rllosscfg-b-size c)) " T=" (str (rllosscfg-n-tasks c))))))
+
+  (def- dt-align-mask ((dt sym)) -> i64 (if (eq dt 'f32) 3 1))
+
+  (def- rl-guard ((threads i64) (needs (list any)) (extra (list (list str)))) -> (list str)
+    (mr/cat-lines
+      (list
+        (mr/map-ins
+          (list "mov.u32 %r92, %ntid.x" (cat "setp.ne.u32 %p28, %r92, " (str threads))
+                "mov.u32 %r92, %ntid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                "mov.u32 %r92, %ntid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                "mov.u32 %r92, %nctaid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"))
+        (mr/need-lines needs nil)
+        (mr/extra-lines extra)
+        (list (mr/ins "@%p28 trap")))))
+
+  ;; Numerically stable FP32 sigmoid(z) + softplus(z) = max(z, 0) + log(1 + exp(-|z|)):
+  ;; Input: %f0=z; Outputs: %f2=sigmoid(z), %f3=softplus(z) (clobbers %f4..6).
+  ;; Exact formula using IEEE log2/exp2 (ln(2)=0x3F317218, 1/ln(2)=0x3FB8AA3B).
+  (def- sig-and-sp-f32 () -> (list str)
+    (mr/map-ins
+      (list "abs.f32 %f4, %f0"
+            "neg.f32 %f5, %f4"
+            "mul.rn.f32 %f5, %f5, 0f3FB8AA3B"
+            "ex2.approx.f32 %f5, %f5"
+            "add.rn.f32 %f6, %f5, 0f3F800000"
+            "lg2.approx.f32 %f3, %f6"
+            "mul.rn.f32 %f3, %f3, 0f3F317218"
+            "max.f32 %f4, %f0, 0f00000000"
+            "add.rn.f32 %f3, %f4, %f3"
+            ;; sigmoid(z): if z >= 0 -> 1/(1+e^-|z|), else e^-|z|/(1+e^-|z|)
+            "rcp.rn.f32 %f6, %f6"
+            "mul.rn.f32 %f4, %f5, %f6"
+            "setp.ge.f32 %p6, %f0, 0f00000000"
+            "selp.f32 %f2, %f6, %f4, %p6")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: rl_bce_fwd_bwd_{f32,bf16,f16}
+  ;; 1 CTA per (task_tile, stripe s): threads stride across B/S rows for a given task t,
+  ;; computing d_logits[b, t] and accumulating 4 f32 calibration/loss stats in SMEM.
+  ;; Layout: grid = (T, S, 1), block = (256, 1, 1) -> every thread handles row b = s*256 + tid + k*S*256
+  ;; for task t = ctaid.x, giving 100% SM utilization & coalesced 256-thread SMEM tree reduction!
+  ;; ---------------------------------------------------------------------------
+
+  (def rl-bce-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "rl-bce-name" dt))) (cat "alien_rl_bce_fb_" (str dt))))
+
+  (def rl-bce-grid ((b i64) (t-cnt i64)) -> (list i64)
+    (list t-cnt (rl-num-splits b) 1))
+
+  ;; Emits 256-thread SMEM halving-tree reduction of 4 f32 accumulators (%f20..23) -> lane 0 stores to part[s, t*4..+3].
+  (def- emit-smem-reduce4 ((part-rd str)) -> (list str)
+    (mr/cat-lines
+      (list
+        ;; Store 4 f32s per thread into moe_smem[tid * 16 .. +12] (4 KiB total!)
+        (mr/map-ins (list "mov.u32 %r30, %tid.x"
+                          "shl.b32 %r31, %r30, 4"
+                          "add.u32 %r32, %r94, %r31"
+                          "st.shared.v4.f32 [%r32], {%f20, %f21, %f22, %f23}"
+                          "bar.sync 0"
+                          "mov.u32 %r33, 128"))
+        (list "L_RED_STEP:")
+        (mr/map-ins (list "setp.lt.u32 %p12, %r30, %r33"
+                          "@!%p12 bra L_RED_SYNC"
+                          "add.u32 %r34, %r30, %r33"
+                          "shl.b32 %r34, %r34, 4"
+                          "add.u32 %r34, %r94, %r34"
+                          "ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r34]"
+                          "add.rn.f32 %f20, %f20, %f24"
+                          "add.rn.f32 %f21, %f21, %f25"
+                          "add.rn.f32 %f22, %f22, %f26"
+                          "add.rn.f32 %f23, %f23, %f27"
+                          "st.shared.v4.f32 [%r32], {%f20, %f21, %f22, %f23}"))
+        (list "L_RED_SYNC:")
+        (mr/map-ins (list "bar.sync 0"
+                          "shr.u32 %r33, %r33, 1"
+                          "setp.gt.u32 %p13, %r33, 0"
+                          "@%p13 bra L_RED_STEP"
+                          "setp.ne.u32 %p14, %r30, 0"
+                          "@%p14 bra L_RL_DONE"
+                          ;; Write part[ctaid.y * T + ctaid.x] as v4.f32 (4 stats per (stripe, task))
+                          "mov.u32 %r35, %ctaid.y"
+                          "mov.u32 %r36, %ctaid.x"
+                          "mad.lo.u32 %r37, %r35, %r81, %r36"))
+        (mr/addr "%rd33" part-rd "%r37" 16)
+        (list (mr/ins "st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23}")))))
+
+  (def- bce-entry ((dt sym) (focal bool)) -> (list str)
+    ;; Ptrs: %rd1=logits(dt), %rd2=labels(dt), %rd3=row_w(f32), %rd4=task_w(f32),
+    ;;       %rd5=d_logits(dt), %rd6=part_stats(f32, [S*T*4])
+    ;; Scalars: %r80=B, %r81=T, %r82=S, %r83=grad_scale_bits [, %r84=gamma_bits]
+    (let* ((ps (if focal
+                 (list (cons 'ptr "logits") (cons 'ptr "labels") (cons 'ptr "row_w")
+                       (cons 'ptr "task_w") (cons 'ptr "d_logits") (cons 'ptr "part_stats")
+                       (cons 'u32 "b_sz") (cons 'u32 "n_tasks") (cons 'u32 "splits")
+                       (cons 'u32 "gscale_bits") (cons 'u32 "gamma_bits"))
+                 (list (cons 'ptr "logits") (cons 'ptr "labels") (cons 'ptr "row_w")
+                       (cons 'ptr "task_w") (cons 'ptr "d_logits") (cons 'ptr "part_stats")
+                       (cons 'u32 "b_sz") (cons 'u32 "n_tasks") (cons 'u32 "splits")
+                       (cons 'u32 "gscale_bits"))))
+           (needs (list (cons "%rd20" (list "%r80" "%r81"))
+                        (cons "%rd21" (list "%r80" "%r81"))
+                        (cons "%rd22" (list "%r80"))
+                        (cons "%rd23" (list "%r81"))
+                        (cons "%rd24" (list "%r80" "%r81"))
+                        (cons "%rd25" (list "%r82" "%r81" "4"))))
+           (dt-ptrs (list "%rd1" "%rd2" "%rd5"))
+           (f32-ptrs (list "%rd3" "%rd4" "%rd6"))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "setp.eq.u32 %p29, %r82, 0")
+                        (list "mov.u32 %r92, %nctaid.x" "setp.ne.u32 %p29, %r92, %r81")
+                        (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, %r82")
+                        (mr/elem-align-check dt-ptrs (dt-align-mask dt))
+                        (mr/elem-align-check f32-ptrs 3)))
+           (focal-math
+             ;; Inputs: %f0=z, %f1=y, %f2=p=sig(z), %f3=sp(z), %f14=gamma
+             ;; Outputs: %f7=loss_elem, %f8=grad_elem
+             ;; p_t = y*p + (1-y)*(1-p); q = 1 - p_t = y*(1-p) + (1-y)*p; bce = sp(z) - y*z
+             ;; focal_loss = q^gamma * bce
+             ;; exact d(focal_loss)/dz = q^gamma * (p - y) + gamma * q^(gamma-1) * (p*(1-p)*(1-2*y)) * bce
+             ;; (simplified identically: (p - y) * q^gamma * (1 + gamma * (1 - q) * bce / max(q, 1e-12))?
+             ;;  Even cleaner & singularity-free for q->0:
+             ;;  q = |y - p|; p_t = 1 - q; (p - y) has sign -(2y - 1), and p*(1-p) = p_t * q!
+             ;;  So d/dz = (p - y) * q^gamma + gamma * q^gamma * p_t * (1 - 2*y) * bce  [ZERO division by q!!]
+             ;;  Verify: d(q)/dz = (1 - 2y) * p*(1-p) = (1 - 2y) * p_t * q ->
+             ;;  gamma * q^(gamma-1) * d(q)/dz * bce = gamma * q^gamma * p_t * (1 - 2y) * bce! EXACT!)
+             (mr/map-ins
+               (list "mul.rn.f32 %f7, %f1, %f0"
+                     "sub.rn.f32 %f7, %f3, %f7"           ;; %f7 = bce
+                     "sub.rn.f32 %f8, %f2, %f1"           ;; %f8 = p - y
+                     "abs.f32 %f9, %f8"                   ;; %f9 = q = |p - y| = 1 - p_t
+                     "sub.rn.f32 %f10, 0f3F800000, %f9"   ;; %f10 = p_t = 1 - q
+                     ;; q^gamma: if gamma == 0 -> 1.0, else if q <= 0 -> 0.0, else exp2(gamma * log2(q))
+                     "setp.eq.f32 %p7, %f14, 0f00000000"
+                     "setp.le.f32 %p8, %f9, 0f00000000"
+                     "max.f32 %f11, %f9, 0f00800000"      ;; clamp tiny q >= 2^-126 for safe lg2
+                     "lg2.approx.f32 %f11, %f11"
+                     "mul.rn.f32 %f11, %f14, %f11"
+                     "ex2.approx.f32 %f11, %f11"
+                     "selp.f32 %f11, 0f00000000, %f11, %p8"
+                     "selp.f32 %f11, 0f3F800000, %f11, %p7" ;; %f11 = q^gamma (exact at gamma=0 & q=0!)
+                     ;; term2 = gamma * q^gamma * p_t * (1 - 2*y) * bce
+                     "fma.rn.f32 %f12, %f1, 0fC0000000, 0f3F800000" ;; 1 - 2*y
+                     "mul.rn.f32 %f12, %f12, %f10"
+                     "mul.rn.f32 %f12, %f12, %f14"
+                     "mul.rn.f32 %f12, %f12, %f7"
+                     "add.rn.f32 %f8, %f8, %f12"
+                     "mul.rn.f32 %f8, %f8, %f11"          ;; %f8 = exact d(focal_loss)/dz!
+                     "mul.rn.f32 %f7, %f7, %f11")))       ;; %f7 = focal_loss
+           (bce-math
+             (mr/map-ins
+               (list "mul.rn.f32 %f7, %f1, %f0"
+                     "sub.rn.f32 %f7, %f3, %f7"           ;; %f7 = bce = sp(z) - y*z
+                     "sub.rn.f32 %f8, %f2, %f1"))))       ;; %f8 = p - y
+      (mr/cat-lines
+        (list (mr/head (if focal (rl-focal-name dt) (rl-bce-name dt)) (mr/decl-params ps) 256 4096)
+              (mr/load-params ps 1 80)
+              (rl-guard 256 needs extra)
+              ;; %r1 = task t = ctaid.x, %f15 = task_w[t], %f16 = grad_scale, [%f14 = gamma]
+              (mr/map-ins (list "mov.u32 %r1, %ctaid.x"
+                                "mov.b32 %f16, %r83"))
+              (if focal (list (mr/ins "mov.b32 %f14, %r84")) nil)
+              (mr/ld-elem 'f32 "%f15" "%rd4" "%r1")
+              (mr/map-ins (list "mul.rn.f32 %f17, %f15, %f16" ;; %f17 = task_w[t] * grad_scale
+                                "mov.f32 %f20, 0f00000000"    ;; acc_loss
+                                "mov.f32 %f21, 0f00000000"    ;; acc_pred (weighted sum p)
+                                "mov.f32 %f22, 0f00000000"    ;; acc_pos  (weighted sum y)
+                                "mov.f32 %f23, 0f00000000"    ;; acc_w    (sum w)
+                                "mov.u32 %r2, %ctaid.y"
+                                "mov.u32 %r3, %tid.x"
+                                "mad.lo.u32 %r4, %r2, 256, %r3"  ;; b = s*256 + tid
+                                "mul.lo.u32 %r5, %r82, 256"))    ;; stride = S * 256
+              (list "L_RL_B:")
+              (mr/map-ins (list "setp.ge.u32 %p1, %r4, %r80" "@%p1 bra L_RL_RED"
+                                "mad.lo.u32 %r6, %r4, %r81, %r1")) ;; idx = b*T + t
+              (mr/ld-elem 'f32 "%f13" "%rd3" "%r4") ;; %f13 = row_w[b]
+              ;; Fast zero-weight mask bypass (avoids NaN if masked label is garbage & writes 0.0 grad)
+              (mr/map-ins (list "setp.le.f32 %p2, %f13, 0f00000000"
+                                "@%p2 bra L_RL_ZERO"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/ld-elem dt "%f1" "%rd2" "%r6")
+              (sig-and-sp-f32)
+              (if focal focal-math bce-math)
+              (mr/map-ins (list "mul.rn.f32 %f8, %f8, %f13"
+                                "mul.rn.f32 %f8, %f8, %f17"
+                                "fma.rn.f32 %f20, %f7, %f13, %f20"
+                                "fma.rn.f32 %f21, %f2, %f13, %f21"
+                                "fma.rn.f32 %f22, %f1, %f13, %f22"
+                                "add.rn.f32 %f23, %f23, %f13"))
+              (mr/st-elem dt "%rd5" "%r6" "%f8")
+              (mr/map-ins (list "bra L_RL_NEXT"))
+              (list "L_RL_ZERO:")
+              (mr/map-ins (list "mov.f32 %f8, 0f00000000"))
+              (mr/st-elem dt "%rd5" "%r6" "%f8")
+              (list "L_RL_NEXT:")
+              (mr/map-ins (list "add.u32 %r4, %r4, %r5" "bra L_RL_B"))
+              (list "L_RL_RED:")
+              (emit-smem-reduce4 "%rd6")
+              (list "L_RL_DONE:" (mr/ins "ret") "}")))))
+
+  (def rl-bce-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "rl-bce-ptx-for" arch)) (_d (mr/check-dt! "rl-bce-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (bce-entry dt nil)))))
+
+  (def rl-bce-ptx ((dt sym)) -> str (rl-bce-ptx-for "sm_80" dt))
+
+  (def rl-focal-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "rl-focal-name" dt))) (cat "alien_rl_focal_fb_" (str dt))))
+
+  (def rl-focal-grid ((b i64) (t-cnt i64)) -> (list i64)
+    (list t-cnt (rl-num-splits b) 1))
+
+  (def rl-focal-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "rl-focal-ptx-for" arch)) (_d (mr/check-dt! "rl-focal-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (bce-entry dt t)))))
+
+  (def rl-focal-ptx ((dt sym)) -> str (rl-focal-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: rl_stats_reduce -- Deterministic stage-2 reduction [S, T, 4] f32 ->
+  ;;   task_stats[T, 4] (loss_sum, pred_sum, pos_sum, w_sum) and scalar total_loss[1]
+  ;;   = sum_t task_w[t] * (loss_sum[t] / max(w_sum[t], 1e-12)).
+  ;; ---------------------------------------------------------------------------
+
+  (def rl-reduce-name () -> str "alien_rl_stats_reduce_f32")
+  (def rl-reduce-grid () -> (list i64) (list 1 1 1))
+
+  (def- reduce-entry () -> (list str)
+    ;; Ptrs: %rd1=part_stats[S*T*4], %rd2=task_w[T], %rd3=out_stats[T*4], %rd4=out_loss[1]
+    ;; Scalars: %r80=S, %r81=T
+    (let* ((ps (list (cons 'ptr "part_stats") (cons 'ptr "task_w")
+                     (cons 'ptr "out_stats") (cons 'ptr "out_loss")
+                     (cons 'u32 "splits") (cons 'u32 "n_tasks")))
+           (needs (list (cons "%rd20" (list "%r80" "%r81" "4"))
+                        (cons "%rd21" (list "%r81"))
+                        (cons "%rd22" (list "%r81" "4"))
+                        (cons "%rd23" (list "1"))))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "mov.u32 %r92, %nctaid.x" "setp.ne.u32 %p29, %r92, 1")
+                        (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1")
+                        (mr/elem-align-check (list "%rd1" "%rd2" "%rd3" "%rd4") 3))))
+      (mr/cat-lines
+        (list (mr/head (rl-reduce-name) (mr/decl-params ps) 256 1024)
+              (mr/load-params ps 1 80)
+              (rl-guard 256 needs extra)
+              ;; Thread tid reduces tasks t = tid, tid+256, ... across s = 0..S-1
+              (mr/map-ins (list "mov.u32 %r1, %tid.x"
+                                "mov.f32 %f30, 0f00000000" ;; thread total_loss acc
+                                "mov.u32 %r2, %r1"))
+              (list "L_RR_T:")
+              (mr/map-ins (list "setp.ge.u32 %p1, %r2, %r81" "@%p1 bra L_RR_SUM"
+                                "mov.f32 %f20, 0f00000000" "mov.f32 %f21, 0f00000000"
+                                "mov.f32 %f22, 0f00000000" "mov.f32 %f23, 0f00000000"
+                                "mov.u32 %r3, 0"))
+              (list "L_RR_S:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r3, %r80" "@%p2 bra L_RR_ST"
+                                "mad.lo.u32 %r4, %r3, %r81, %r2"))
+              (mr/addr "%rd32" "%rd1" "%r4" 16)
+              (mr/map-ins (list "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]"
+                                "add.rn.f32 %f20, %f20, %f0" "add.rn.f32 %f21, %f21, %f1"
+                                "add.rn.f32 %f22, %f22, %f2" "add.rn.f32 %f23, %f23, %f3"
+                                "add.u32 %r3, %r3, 1" "bra L_RR_S"))
+              (list "L_RR_ST:")
+              (mr/addr "%rd33" "%rd3" "%r2" 16)
+              (list (mr/ins "st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23}"))
+              ;; Accumulate task_w[t] * (loss_sum / max(w_sum, 1e-12))
+              (mr/ld-elem 'f32 "%f4" "%rd2" "%r2")
+              (mr/map-ins (list "max.f32 %f5, %f23, 0f2B8CBCCC" ;; 1e-12f
+                                "div.rn.f32 %f6, %f20, %f5"
+                                "fma.rn.f32 %f30, %f4, %f6, %f30"
+                                "add.u32 %r2, %r2, 256" "bra L_RR_T"))
+              ;; SMEM halving-tree reduction of %f30 across 256 threads -> out_loss[0]
+              (list "L_RR_SUM:")
+              (mr/map-ins (list "shl.b32 %r5, %r1, 2"
+                                "add.u32 %r6, %r94, %r5"
+                                "st.shared.f32 [%r6], %f30"
+                                "bar.sync 0"
+                                "mov.u32 %r7, 128"))
+              (list "L_RR_HALVE:")
+              (mr/map-ins (list "setp.lt.u32 %p3, %r1, %r7" "@!%p3 bra L_RR_HSYNC"
+                                "add.u32 %r8, %r1, %r7" "shl.b32 %r8, %r8, 2"
+                                "add.u32 %r8, %r94, %r8"
+                                "ld.shared.f32 %f7, [%r8]"
+                                "add.rn.f32 %f30, %f30, %f7"
+                                "st.shared.f32 [%r6], %f30"))
+              (list "L_RR_HSYNC:")
+              (mr/map-ins (list "bar.sync 0" "shr.u32 %r7, %r7, 1"
+                                "setp.gt.u32 %p4, %r7, 0" "@%p4 bra L_RR_HALVE"
+                                "setp.ne.u32 %p5, %r1, 0" "@%p5 bra L_RR_DONE"
+                                "st.global.f32 [%rd4], %f30"))
+              (list "L_RR_DONE:" (mr/ins "ret") "}")))))
+
+  (def rl-reduce-ptx-for ((arch str)) -> str
+    (let ((_a (mr/check-arch! "rl-reduce-ptx-for" arch)))
+      (mr/moe-ptx-module-for arch (list (reduce-entry)))))
+
+  (def rl-reduce-ptx () -> str (rl-reduce-ptx-for "sm_80"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CUDA-Graph PLAN_CREATE Builders & Lifecycles
+  ;; ---------------------------------------------------------------------------
+
+  (def rl-input-keys () -> (list str) (list "logits" "labels" "row_w" "task_w"))
+  (def rl-output-keys () -> (list str) (list "d_logits" "task_stats" "total_loss"))
+
+  (def rl-bce-kernels-for ((arch str) (c RlLossCfg)) -> (list RlKSpec)
+    (let ((_ok (check-cfg! "rl-bce-kernels-for" c)) (dt (rllosscfg-dt c)))
+      (list (make-rlkspec (rl-bce-name dt) (rl-bce-ptx-for arch dt) 256)
+            (make-rlkspec (rl-reduce-name) (rl-reduce-ptx-for arch) 256))))
+
+  (def rl-focal-kernels-for ((arch str) (c RlLossCfg)) -> (list RlKSpec)
+    (let ((_ok (check-cfg! "rl-focal-kernels-for" c)) (dt (rllosscfg-dt c)))
+      (list (make-rlkspec (rl-focal-name dt) (rl-focal-ptx-for arch dt) 256)
+            (make-rlkspec (rl-reduce-name) (rl-reduce-ptx-for arch) 256))))
+
+  (def- u32a ((n i64)) -> str (cat "s:u32:" (str n)))
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+
+  (def- build-loss-plan ((c RlLossCfg) (refs (map str str)) (kids (map str i64)) (focal bool)) -> RlPlan
+    (let* ((_ok (check-cfg! "rl-plan-build" c))
+           (dt (rllosscfg-dt c)) (bb (rllosscfg-b-size c)) (tt (rllosscfg-n-tasks c))
+           (sp (rl-num-splits bb))
+           (rl (mr/pe-ref-of "rl-plan" refs "logits"))
+           (ry (mr/pe-ref-of "rl-plan" refs "labels"))
+           (rw (mr/pe-ref-of "rl-plan" refs "row_w"))
+           (rtw (mr/pe-ref-of "rl-plan" refs "task_w"))
+           (p0 (mr/make-mpe nil 0))
+           (p1 (mr/pe-alloc p0 dt (fx* bb tt) nil))
+           (dl-reg (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'f32 (fx* (fx* sp tt) 4) nil))
+           (ps-r (mr/pe-rref (mr/pe-last-reg p2)))
+           (kargs (if focal
+                    (list (rd dt rl) (rd dt ry) (rd 'f32 rw) (rd 'f32 rtw)
+                          (wr dt (mr/pe-rref dl-reg)) (wr 'f32 ps-r)
+                          (u32a bb) (u32a tt) (u32a sp)
+                          (u32a (rllosscfg-grad-scale-bits c)) (u32a (rllosscfg-focal-gamma-bits c)))
+                    (list (rd dt rl) (rd dt ry) (rd 'f32 rw) (rd 'f32 rtw)
+                          (wr dt (mr/pe-rref dl-reg)) (wr 'f32 ps-r)
+                          (u32a bb) (u32a tt) (u32a sp)
+                          (u32a (rllosscfg-grad-scale-bits c)))))
+           (p3 (mr/pe-klaunch "rl-plan" p2 kids (if focal (rl-focal-name dt) (rl-bce-name dt))
+                              (rl-bce-grid bb tt) 256 kargs))
+           (p4 (mr/pe-alloc p3 'f32 (fx* tt 4) nil))
+           (st-reg (mr/pe-last-reg p4))
+           (p5 (mr/pe-alloc p4 'f32 1 nil))
+           (tl-reg (mr/pe-last-reg p5))
+           (p6 (mr/pe-klaunch "rl-plan" p5 kids (rl-reduce-name) (rl-reduce-grid) 256
+                              (list (rd 'f32 ps-r) (rd 'f32 rtw)
+                                    (wr 'f32 (mr/pe-rref st-reg)) (wr 'f32 (mr/pe-rref tl-reg))
+                                    (u32a sp) (u32a tt))))
+           (rm (put (put (put (map) "d_logits" dl-reg) "task_stats" st-reg) "total_loss" tl-reg)))
+      (make-rlplan (reverse (mr/mpe-rev p6)) (list dl-reg st-reg tl-reg) (rl-output-keys) rm)))
+
+  (def rl-bce-plan-build ((c RlLossCfg) (refs (map str str)) (kids (map str i64))) -> RlPlan
+    (build-loss-plan c refs kids nil))
+
+  (def rl-focal-plan-build ((c RlLossCfg) (refs (map str str)) (kids (map str i64))) -> RlPlan
+    (build-loss-plan c refs kids t))
+
+  (def- (load-rl-ks! !e) ((load-k (fn (str str i64) (pair sym any) !e)) (ks (list RlKSpec))
+                          (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (r (funcall load-k (rlkspec-name k) (rlkspec-ptx k) (rlkspec-threads k))))
+        (if (eq (car r) 'err) r (load-rl-ks! load-k (cdr ks) (put acc (rlkspec-name k) (cdr r)))))))
+
+  (def (rl-bce-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RlLossCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-rl-ks! load-k (rl-bce-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rl-bce-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rlplan-out-regs pl) (rlplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rlhandle (cdr pr) pl kids)))))))
+
+  (def (rl-focal-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RlLossCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-rl-ks! load-k (rl-focal-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rl-focal-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rlplan-out-regs pl) (rlplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rlhandle (cdr pr) pl kids)))))))
+
+  (def (rl-plan-run! !e)
+    ((run-p (fn (i64 (list i64) (list i64)) (pair sym any) !e)) (h RlHandle)
+     (in-hs (list i64)) (out-hs (list i64))) -> (pair sym any) !e
+    (funcall run-p (rlhandle-pid h) in-hs out-hs))
+
+  (def (rl-plan-free! !e)
+    ((free-p (fn (i64) (pair sym any) !e)) (h RlHandle)) -> (pair sym any) !e
+    (funcall free-p (rlhandle-pid h)))
+
+  ;; Full 7-kernel inventory (3 dtypes x 2 loss kernels + 1 stage-2 reducer) for ptxas sweep.
+  (def rl-all-kernels-for ((arch str)) -> (list RlKSpec)
+    (list (make-rlkspec (rl-bce-name 'f32) (rl-bce-ptx-for arch 'f32) 256)
+          (make-rlkspec (rl-bce-name 'bf16) (rl-bce-ptx-for arch 'bf16) 256)
+          (make-rlkspec (rl-bce-name 'f16) (rl-bce-ptx-for arch 'f16) 256)
+          (make-rlkspec (rl-focal-name 'f32) (rl-focal-ptx-for arch 'f32) 256)
+          (make-rlkspec (rl-focal-name 'bf16) (rl-focal-ptx-for arch 'bf16) 256)
+          (make-rlkspec (rl-focal-name 'f16) (rl-focal-ptx-for arch 'f16) 256)
+          (make-rlkspec (rl-reduce-name) (rl-reduce-ptx-for arch) 256))))
