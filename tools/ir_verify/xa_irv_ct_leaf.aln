@@ -628,7 +628,8 @@
 ;; The x86-64 ECC arithmetic leaves share the stricter register scrub policy and allow no verdict branches.
 (def xcl-x64-ecc-leaves ()
   '("rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
-    "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"))
+    "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"
+    "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"))
 
 ;; Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
 ;; probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
@@ -710,7 +711,14 @@
          (pk (at pol 0))
          (av (xcl-av arch pk))
          (ctxk (if (equal arch "aarch64") 0 7))
-         (st0 (xcl-init-st (at av 0) (if (fx= pk 1) (list (cons ctxk 3)) nil)))
+         (init-regs (cond
+                      ((fx= pk 1) (list (cons ctxk 3)))
+                      ((and (equal arch "x86-64") (or (equal sym "rt_p256_madd_hw") (equal sym "rt_fe25519_ed_add_hw")))
+                       (list (cons 2 2)))
+                      ((and (equal arch "x86-64") (equal sym "rt_ecc_lookup_hw"))
+                       (list (cons 8 2)))
+                      (t nil)))
+         (st0 (xcl-init-st (at av 0) init-regs))
          (extra (if (fx> (len pol) 2) (at pol 2) nil))
          (strict-cc (eq extra 'strict-cc))
          (cc-sig (if strict-cc (xcl-unhex "ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa" 0 nil) nil))
