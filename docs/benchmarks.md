@@ -1259,7 +1259,7 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   - **C11 (`-O3`):** 30 us (`11 us` flat) | **Rust (`-O3`):** 35 us (`11 us` flat) | **Bun (JSC):** 106 us | **Node.js (V8):** 213 us
   - **Result:** **#1** (**3.33x** C11, **3.89x** Rust, **11.8x** Bun, **23.7x** Node; **1.22x** faster than flat `11 us`)
 - **20-Domain Tab Recycle** (AlienOS `os_ref` reference-model `DRAIN_SLOT` vs OS proc/VM ctx):
-  - **AlienBrowser (`-O2`):** **7 us** idle-slot `os_ref` recycle (0 queued frames) | **165 us** loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp` exercising full cap-table lookup, `ipc_recv`, `mem_unmap`, and crash/recovery/respawn)
+  - **AlienBrowser (`-O2`):** **7 us** idle-slot `os_ref` recycle (0 queued frames) | **91 us** loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp`, `2.02x` faster via cap-table identity reuse & empty-queue short-circuiting while exercising full `ipc_recv`, `mem_unmap`, and crash/recovery/respawn)
   - **Reference OS process / VM context baselines:** Bun (JSC) `124 us` (`vm`) | C11 (`-O3`) `125 us` (`fork`) | Rust (`-O3`) `378 us` (`Command`) | Node.js (V8) `509 us` (`vm`)
   - **Scope note:** C11/Rust/Bun/Node baselines measure OS process or VM teardown rather than in-process reference-kernel slots, so no cross-paradigm speedup ratio is claimed
 - **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
@@ -1275,9 +1275,9 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 - **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
   - **AlienBrowser (`-O2`):** **1 us** layout / **10 us** E2E (**100,000 live DOM+pixel updates/sec**)
 - **6 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
-  - **Wasm32 Sizes (`gzip -9`, `0` imports each):** **2.61 MiB** (`1.03 MiB` gz9, `-52.5%` cold gz / `-52.6%` raw vs Full, 0 cold JS & 0 cold media fetches) Lean Web (+**1.47 MiB** / `584 KiB` gz9 Lazy JS + **2.18 MiB** / `887 KiB` gz9 Lazy Media) / **5.51 MiB** (`2.17 MiB` gz9, 46 exports) Full / **1.03 MiB** (`419 KiB` gz9) Slim / **525 KiB** (`219 KiB` gz9, `10.2x` gz / `10.7x` raw smaller than Full) Core
-  - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **34,514 B** (`13,587 B` gz9, **-24.2%** smaller than `45,528 B` Apple Clang `-O2`), Android `AArch64` ELF64 **40,128 B** (`14,102 B` gz9), Wasm32 AOT **21,639 B** (`7,351 B` gz9), `app.ambc` **11,283 B** (`5,576 B` gz9), `app.c` **172,259 B** (`17,180 B` gz9)
-  - **Runtime:** `0` Wasm imports (`46` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; iOS Simulator Mobile Safari `?v=13.0`: `36 ms` cold / `15 ms` warm boot, `13 ms` lazy JS boot, `23 ms` render, 0 cold JS & 0 cold media fetches; `0.00 MB` soak drift, `48.69 MB` peak)
+  - **Wasm32 Sizes (`gzip -9`, `0` imports each):** **2.23 MiB** (**`887.1 KiB`** gz9, `-57.7%` cold gz / `-57.8%` raw vs Full, 0 cold JS & 0 cold media fetches) Lean Web (+**1.40 MiB** / `546.4 KiB` gz9 Lazy JS + **2.24 MiB** / `897.7 KiB` gz9 Lazy Media) / **5.28 MiB** (`2.05 MiB` gz9, 47 exports) Full / **0.91 MiB** (`363.1 KiB` gz9) Slim / **439.6 KiB** (`179.7 KiB` gz9, `11.7x` gz / `12.3x` raw smaller than Full) Core
+  - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **35,922 B** (`14,290 B` gz9, **-22.7%** smaller than `46,464 B` Apple Clang `-O2`), Android `AArch64` ELF64 **41,704 B** (`14,619 B` gz9), Wasm32 AOT **20,418 B** (`7,637 B` gz9), `app.ambc` **11,675 B** (`5,753 B` gz9), `app.c` **178,286 B** (`17,689 B` gz9)
+  - **Runtime:** `0` Wasm imports (`47` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; iOS 27.0 iPhone 18 Pro Simulator Mobile Safari `?v=14.0`: `42 ms` cold / `3 ms` warm boot, `19 ms` lazy JS boot, `27 ms` render, 0 cold JS & 0 cold media fetches; `0.00 MB` soak drift, `54.00 MB` peak)
 
 
 ## 9. Additional A/B Harnesses
