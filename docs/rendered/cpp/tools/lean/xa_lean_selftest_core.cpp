@@ -2419,7 +2419,11 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   const auto t9c_rej = xal_st_all_rejected_with_p(
     al_list(
       al_cat(sh, "(bytes-find-byte s 0 60))"),
-      al_cat(sh, "(bytes-find-html-special s 0))")
+      al_cat(sh, "(bytes-find-html-special s 0))"),
+      al_cat(sh, "(crc32-ieee-str 0 s 0 0))"),
+      al_cat(sh, "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))"),
+      al_cat(sh, "(adler32-update 1 s 0 0))"),
+      al_cat(sh, "(adler32-combine 1 1 0))")
     ),
     "Trait error: return in constrained generic bad expected a, got i64"
   );

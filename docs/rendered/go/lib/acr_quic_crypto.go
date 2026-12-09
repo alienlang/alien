@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 111 fns, 3 structs | 0 effectful]
 package acr_quic_crypto
 
 // Alien semantics helpers used below
@@ -133,7 +133,7 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 
 // module acr_quic_crypto
 
-// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
+// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
 // import acr_tls as tls
 
@@ -383,6 +383,88 @@ func quicSecretLenOk(secret string) bool {
 // TLS 1.3 Transcript-Hash of msgs under the suite's hash (SHA-384 for TLS_AES_256_GCM_SHA384, else SHA-256).
 func quicTranscriptHash(cipher int64, msgs string) string {
 	return tc.tlsTh(cipher, msgs)
+}
+
+// Zero-GC-residue 1-RTT packet protection key set backed by non-moving SecretSlots (zero !ffi needed).
+type QSlotKeys struct {
+	Cipher int64
+	SecSlot int64
+	KeySlot int64
+	Iv string
+	HpSlot int64
+}
+
+func makeQslotkeys(cipher int64, secSlot int64, keySlot int64, iv string, hpSlot int64) QSlotKeys {
+	return QSlotKeys{Cipher: cipher, SecSlot: secSlot, KeySlot: keySlot, Iv: iv, HpSlot: hpSlot}
+}
+
+// RFC 8446 / 9001 HkdfLabel wire encoding for secret-slot-hkdf-expand / -iv12.
+// local
+func quicSlotHkdfInfo(outLen int64, label string) string {
+	full := alCat("tls13 ", label)
+	return alCat(bytesByte((alShr(outLen, 8) & 255)), bytesByte((outLen & 255)), bytesByte(alLen(full)), full, bytesByte(0))
+}
+
+// SecretSlot AEAD alg ID matching a QUIC TLS 1.3 cipher suite.
+// local
+func quicSlotAlg(cipher int64) int64 {
+	if (cipher == cipherAes128Gcm()) {
+		return 1
+	} else if (cipher == cipherAes256Gcm()) {
+		return 2
+	} else {
+		return 3
+	}
+}
+
+// Derive 1-RTT QSlotKeys (sec-slot, key-slot, 12-B iv, hp-slot) directly into non-moving SecretSlots.
+func quicSlotKeysFromSecret(cipher int64, secret string) QSlotKeys {
+	halg := func() any { if (alLen(secret) == 48) { return 2 }; return 1 }()
+	kl := quicKeyLen(cipher)
+	ss := secretSlotFromBytes(secret)
+	ks := secretSlotHkdfExpand(halg, ss, quicSlotHkdfInfo(kl, "quic key"), kl)
+	iv := secretSlotHkdfIv12(halg, ss, quicSlotHkdfInfo(12, "quic iv"))
+	hs := secretSlotHkdfExpand(halg, ss, quicSlotHkdfInfo(kl, "quic hp"), kl)
+	return makeQslotkeys(cipher, ss, ks, iv, hs)
+}
+
+// RFC 9001 Section 6.1 Key Update directly SecretSlot -> SecretSlot; wipes previous sec-slot and key-slot.
+func quicSlotKuNextBang(sk QSlotKeys) QSlotKeys {
+	cipher := qslotkeysCipher(sk)
+	oldSs := qslotkeysSecSlot(sk)
+	oldKs := qslotkeysKeySlot(sk)
+	hl := func() any { if (cipher == cipherAes256Gcm()) { return 48 }; return 32 }()
+	halg := func() any { if (hl == 48) { return 2 }; return 1 }()
+	kl := quicKeyLen(cipher)
+	nss := secretSlotHkdfExpand(halg, oldSs, quicSlotHkdfInfo(hl, "quic ku"), hl)
+	nks := secretSlotHkdfExpand(halg, nss, quicSlotHkdfInfo(kl, "quic key"), kl)
+	niv := secretSlotHkdfIv12(halg, nss, quicSlotHkdfInfo(12, "quic iv"))
+	_w1 := func() any { if (oldKs > 0) { return secretSlotWipeBang(oldKs) }; return nil }()
+	_w2 := func() any { if (oldSs > 0) { return secretSlotWipeBang(oldSs) }; return nil }()
+	return makeQslotkeys(cipher, nss, nks, niv, qslotkeysHpSlot(sk))
+}
+
+// Seal a QUIC packet payload reading the AEAD key directly from QSlotKeys (zero GC key copy).
+func quicSlotAeadSeal(sk QSlotKeys, nonce string, aad string, pt string) string {
+	return secretSlotAeadSeal(quicSlotAlg(qslotkeysCipher(sk)), qslotkeysKeySlot(sk), nonce, aad, pt)
+}
+
+// Open a QUIC packet payload reading the AEAD key directly from QSlotKeys; nil on auth failure.
+func quicSlotAeadOpen(sk QSlotKeys, nonce string, aad string, ct string) *string {
+	return secretSlotAeadOpen(quicSlotAlg(qslotkeysCipher(sk)), qslotkeysKeySlot(sk), nonce, aad, ct)
+}
+
+// Compute 5-byte AES-128-ECB QUIC header protection mask directly from QSlotKeys hp-slot.
+func quicSlotAes128Hp(sk QSlotKeys, sample string) string {
+	return alSub(secretSlotAes128Ecb(qslotkeysHpSlot(sk), sample), 0, 5)
+}
+
+// Deterministically zeroize (store-rel + fence) all SecretSlots in QSlotKeys.
+func quicSlotKeysWipeBang(sk QSlotKeys) bool {
+	_1 := func() any { if (qslotkeysKeySlot(sk) > 0) { return secretSlotWipeBang(qslotkeysKeySlot(sk)) }; return nil }()
+	_2 := func() any { if (qslotkeysSecSlot(sk) > 0) { return secretSlotWipeBang(qslotkeysSecSlot(sk)) }; return nil }()
+	_3 := func() any { if (qslotkeysHpSlot(sk) > 0) { return secretSlotWipeBang(qslotkeysHpSlot(sk)) }; return nil }()
+	return true
 }
 
 // Packet protection suite for keys of key's length negotiated as cipher: a 16-byte key is AES-128-GCM (Initial
