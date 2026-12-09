@@ -944,11 +944,28 @@
 
 ;; Wave 17C: Deterministic TSV gesture-tape replay driver (closes DevTools -> CI regression loop).
 (def- replay-harness-c () -> str
-  (cat "#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n"
+  (cat "#include <errno.h>\n#include <limits.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n"
        "#include \"am_runtime.h\"\n#include \"am_aot_rt.h\"\n"
        "static uint64_t fnv1a(const uint8_t *p, size_t n){\n"
        "  uint64_t h=14695981039346656037ULL;\n"
        "  for(size_t i=0;i<n;++i){h^=p[i];h*=1099511628211ULL;} return h;\n}\n"
+       "static void skip_ws(const char **pp){while(**pp==' '||**pp=='\\t')(*pp)++;}\n"
+       "static int at_eol(const char *p){return *p=='\\0'||*p=='\\n'||*p=='\\r';}\n"
+       "static int sep_or_eol(char c){return c==' '||c=='\\t'||c=='\\0'||c=='\\n'||c=='\\r';}\n"
+       "static int parse_u32(const char **pp,uint32_t *out){\n"
+       "  skip_ws(pp); const char *p=*pp; if(*p<'0'||*p>'9') return 0;\n"
+       "  errno=0; char *e=NULL; unsigned long long v=strtoull(p,&e,10);\n"
+       "  if(errno!=0||e==p||v>UINT32_MAX||!sep_or_eol(*e)) return 0;\n"
+       "  *out=(uint32_t)v; *pp=e; return 1;\n}\n"
+       "static int parse_i64(const char **pp,int64_t *out){\n"
+       "  skip_ws(pp); const char *p=*pp; const char *d=p; if(*d=='-'||*d=='+') d++;\n"
+       "  if(*d<'0'||*d>'9') return 0;\n"
+       "  errno=0; char *e=NULL; long long v=strtoll(p,&e,10);\n"
+       "  if(errno!=0||e==p||!sep_or_eol(*e)) return 0;\n"
+       "  *out=(int64_t)v; *pp=e; return 1;\n}\n"
+       "static int parse_i32(const char **pp,int32_t *out){\n"
+       "  int64_t v=0; if(!parse_i64(pp,&v)||v<INT32_MIN||v>INT32_MAX) return 0;\n"
+       "  *out=(int32_t)v; return 1;\n}\n"
        "static int kind_id(const char *s){\n"
        "  if(!strcmp(s,\"TAP\")) return AM_EV_TAP;\n"
        "  if(!strcmp(s,\"SCROLL\")) return AM_EV_SCROLL;\n"
@@ -962,9 +979,10 @@
        "  if(!strcmp(s,\"NAV_POP\")) return AM_EV_NAV_POP;\n"
        "  return -1;\n}\n"
        "static int step_ev(AmApp *app,const AmEvRec *r,AmPatchEnvelope *pe,AmMeasureEnvelope *me){\n"
-       "  uint8_t eb[512]; int hl=am_amev_write_header(eb,sizeof(eb),0,am_app_committed_view_epoch(app),am_app_committed_frame_seq(app),1);\n"
+       "  uint8_t eb[1024]; int hl=am_amev_write_header(eb,sizeof(eb),0,am_app_committed_view_epoch(app),am_app_committed_frame_seq(app),1);\n"
+       "  if(hl<0||(size_t)hl>sizeof(eb)) return -1;\n"
        "  int rl=am_amev_write_record(eb+hl,sizeof(eb)-(size_t)hl,r);\n"
-       "  if(hl<0||rl<0) return -1;\n"
+       "  if(rl<0) return -1;\n"
        "  int rc=am_app_step(app,eb,(size_t)(hl+rl),pe,me);\n"
        "  while(rc==AM_STATUS_MEASURE_PENDING){\n"
        "    uint8_t mb[16384]; const uint8_t *q=me->ammq_bytes;\n"
@@ -1006,15 +1024,31 @@
        "  while(fgets(line,sizeof(line),tf)){\n"
        "    lineno++;\n"
        "    if(!strchr(line,'\\n')&&!feof(tf)){fprintf(stderr,\"line %d too long\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
-       "    const char *p=line; while(*p==' '||*p=='\\t') p++;\n"
-       "    if(*p=='#'||*p=='\\n'||*p=='\\r'||*p=='\\0') continue;\n"
-       "    char ks[32]={0}, tx[256]={0}; unsigned tid=1,hid=0; long long a0=0; int a1=0,a2=0;\n"
-       "    int n=sscanf(p,\"%31s %u %u %lld %d %d %255[^\\r\\n]\",ks,&tid,&hid,&a0,&a1,&a2,tx);\n"
-       "    if(n<3){fprintf(stderr,\"malformed tape line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "    const char *p=line; skip_ws(&p);\n"
+       "    if(*p=='#'||at_eol(p)) continue;\n"
+       "    char ks[32]={0}, tx[512]={0}; size_t kl=0;\n"
+       "    while(!sep_or_eol(*p)&&kl+1<sizeof(ks)) ks[kl++]=*p++;\n"
+       "    if(kl==0||!sep_or_eol(*p)){fprintf(stderr,\"malformed kind at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "    uint32_t tid=1,hid=0; int64_t a0=0; int32_t a1=0,a2=0; int has_tx=0;\n"
+       "    if(!parse_u32(&p,&tid)||!parse_u32(&p,&hid)){fprintf(stderr,\"malformed tape line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "    skip_ws(&p);\n"
+       "    if(!at_eol(p)){\n"
+       "      if(!parse_i64(&p,&a0)){fprintf(stderr,\"malformed a0 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "      skip_ws(&p);\n"
+       "      if(!at_eol(p)){\n"
+       "        if(!parse_i32(&p,&a1)){fprintf(stderr,\"malformed a1 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "        skip_ws(&p);\n"
+       "        if(!at_eol(p)){\n"
+       "          if(!parse_i32(&p,&a2)){fprintf(stderr,\"malformed a2 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "          skip_ws(&p);\n"
+       "          if(!at_eol(p)){size_t tl=0; while(!at_eol(p)&&tl+1<sizeof(tx)) tx[tl++]=*p++; has_tx=tl>0;}\n"
+       "        }\n"
+       "      }\n"
+       "    }\n"
        "    int k=kind_id(ks); if(k<0){fprintf(stderr,\"bad kind %s at line %d\\n\",ks,lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
        "    AmEvRec ev; memset(&ev,0,sizeof(ev)); ev.kind=(uint8_t)k; ev.target_node_id=tid; ev.handler_id=hid;\n"
-       "    ev.arg0=(int64_t)a0; ev.arg1=a1; ev.arg2=a2;\n"
-       "    if(n>=7&&tx[0]){ev.str=(const uint8_t*)tx; ev.str_len=(uint16_t)strlen(tx);}\n"
+       "    ev.arg0=a0; ev.arg1=a1; ev.arg2=a2; ev.arg3_u=am_app_committed_view_epoch(app); ev.arg3=(int32_t)ev.arg3_u;\n"
+       "    if(has_tx){ev.str=(const uint8_t*)tx; ev.str_len=(uint16_t)strlen(tx);}\n"
        "    rc=step_ev(app,&ev,&pe,&me);\n"
        "    if(rc<0){fprintf(stderr,\"turn %d err %d\\n\",turns,rc);fclose(tf);free(bc);free(mem);return 8;}\n"
        "    if(rc==AM_STATUS_PATCH_PENDING){sig=fnv1a(pe.patch_bytes,pe.patch_len);plen=pe.patch_len;am_app_commit(app,pe.pending_token);}\n"
@@ -1033,25 +1067,29 @@
                        "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_primitives.c")))
 
 (def- replay-run ((app-path str) (tape-path str) (expect str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cc (let ((c (sh/which "clang"))) (if (null c) (sh/sys-which "cc") c)))
-         (ambc (emit-bc (read-file app-path))))
-    (cond
-      ((null cc) (fail "replay: no host C compiler found"))
-      ((null ambc) 1)
-      (t
-       (let ((bc-file (cat dir "/replay.ambc"))
-             (c-file (cat dir "/replay_main.c"))
-             (bin-file (cat dir "/replay_bin")))
-         (write-file bc-file ambc)
-         (write-file c-file (replay-harness-c))
-         (cond
-           ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" c-file)
-                              (replay-core-srcs) (list "-o" bin-file))))
-            (fail "replay: harness build failed"))
-           ((run (if (equal expect "") (list bin-file bc-file tape-path)
-                   (list bin-file bc-file tape-path expect)))
-            0)
-           (t (fail (cat "replay: failed for " app-path)))))))))
+  (cond
+    ((not (sh/file-p app-path)) (fail (cat "replay: app not found: " app-path)))
+    ((not (sh/file-p tape-path)) (fail (cat "replay: tape not found: " tape-path)))
+    (t
+     (let* ((cc (let ((c (sh/which "clang"))) (if (null c) (sh/sys-which "cc") c)))
+            (ambc (emit-bc (read-file app-path))))
+       (cond
+         ((null cc) (fail "replay: no host C compiler found"))
+         ((null ambc) 1)
+         (t
+          (let ((bc-file (cat dir "/replay.ambc"))
+                (c-file (cat dir "/replay_main.c"))
+                (bin-file (cat dir "/replay_bin")))
+            (write-file bc-file ambc)
+            (write-file c-file (replay-harness-c))
+            (cond
+              ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" c-file)
+                                 (replay-core-srcs) (list "-o" bin-file))))
+               (fail "replay: harness build failed"))
+              ((run (if (equal expect "") (list bin-file bc-file tape-path)
+                      (list bin-file bc-file tape-path expect)))
+               0)
+              (t (fail (cat "replay: failed for " app-path)))))))))))
 
 (def- replay-command ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (if (< (len args) 2)
