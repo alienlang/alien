@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 201 fns, 0 structs | 37 effectful]
+// [Alien pure view (cpp) | 205 fns, 0 structs | 37 effectful]
 
 #include <any>
 #include <cstddef>
@@ -482,7 +482,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_xao_imp_has_as_p(auto opts);
 [[nodiscard]] AlVal xa_xao_index_mac_map(auto tmacs, auto acc);
 [[nodiscard]] AlVal xa_xao_seed_mac_syms(auto tmacs, auto hmap, auto tmap, auto acc);
+[[nodiscard]] AlVal xa_xao_reach_all_ext(auto todo, auto hmap, auto tmap, auto mmap, auto vseen, auto tseen, auto mseen, auto facc, auto ext, auto rmap);
 [[nodiscard]] AlVal xa_xao_reach_all(auto todo, auto hmap, auto tmap, auto mmap, auto vseen, auto tseen, auto mseen, auto facc);
+[[nodiscard]] AlVal xa_xao_macgen_set(auto tmacs, auto acc);
 [[nodiscard]] AlVal xa_xao_strip_tags(auto tforms, auto acc);
 [[nodiscard]] AlVal xa_xao_collect_pub_aliases(auto helpers, auto pub_raw, auto seen, auto acc);
 [[nodiscard]] AlVal xa_xao_macro_prelude_with_types(auto units, auto outer_types, auto outer_mods);
@@ -1960,7 +1962,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, nullptr);
       const auto mmap = xa_xao_index_mac_map(pmacs, nullptr);
       const auto todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, nullptr);
-      const auto h0 = xa_xao_reach_all(
+      const auto h0 = al_head(xa_xao_reach_all_ext(
         todo,
         hmap,
         tmap,
@@ -1968,8 +1970,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_cons(nullptr, nullptr),
         al_cons(nullptr, nullptr),
         nullptr,
-        nullptr
-      );
+        nullptr,
+        nullptr,
+        rmap
+      ));
       const auto blocked = al_and(
         al_is_null(force),
         [&]() -> AlVal {
@@ -2116,8 +2120,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_cons(al_head(fin), xa_append_fast(al_reverse(uinfo_acc), al_tail(fin)));
 }
 
-/// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
-[[nodiscard]] AlVal xa_xao_collect_priv_ext_helpers(auto uinfos, auto rmaps, auto hmap, auto tmap, auto seen, auto acc) {
+/// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s, expanding sibling
+/// exported macros (`emmap`) a private macro's helpers call while being defined.
+[[nodiscard]] AlVal xa_xao_collect_priv_ext_helpers(auto uinfos, auto rmaps, auto hmap, auto tmap, auto emmap, auto seen, auto acc) {
   if (al_is_null(uinfos)) {
     return acc;
   } else {
@@ -2129,11 +2134,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto rmap = al_if(al_is_null(rhit), [&]() { return nullptr; }, [&]() { return al_tail(rhit); });
     const auto pmacs = xa_xao_collect_unit_priv_macs(um, uid, mod_exps, rmap, nullptr);
     if (al_is_null(pmacs)) {
-      return xa_xao_collect_priv_ext_helpers(al_tail(uinfos), rmaps, hmap, tmap, seen, acc);
+      return xa_xao_collect_priv_ext_helpers(al_tail(uinfos), rmaps, hmap, tmap, emmap, seen, acc);
     } else {
-      const auto mmap = xa_xao_index_mac_map(pmacs, nullptr);
+      const auto mmap = xa_xao_merge_avl(xa_xao_index_mac_map(pmacs, nullptr), emmap);
       const auto todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, nullptr);
-      const auto h0 = xa_xao_reach_all(
+      const auto h0 = al_head(xa_xao_reach_all_ext(
         todo,
         hmap,
         tmap,
@@ -2141,8 +2146,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_cons(nullptr, nullptr),
         al_cons(nullptr, nullptr),
         nullptr,
-        nullptr
-      );
+        nullptr,
+        nullptr,
+        rmap
+      ));
       const auto sib_h = xa_xao_filter_other_uid(h0, uid, nullptr);
       const auto dd = xa_xao_dedup_tagged_helpers(sib_h, seen, nullptr);
       return xa_xao_collect_priv_ext_helpers(
@@ -2150,6 +2157,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         rmaps,
         hmap,
         tmap,
+        emmap,
         al_head(dd),
         xa_append_fast(acc, al_tail(dd))
       );
@@ -2157,8 +2165,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
-/// plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+/// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers and reached
+/// local macros) in one unit, plus whether full-prelude extraction is required; returns `(cons ext-refs need-full)`.
 [[nodiscard]] AlVal xa_xao_priv_mac_ext_refs(auto u0, auto types_avl) {
   const auto um0 = xa_expand_modules_with_mods_opt(u0, types_avl, nullptr, true);
   const auto mod_exps = xa_xao_unit_mod_exports(u0, nullptr);
@@ -2171,7 +2179,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     const auto mmap = xa_xao_index_mac_map(pmacs, nullptr);
     const auto todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, nullptr);
-    const auto helpers = xa_xao_reach_all(
+    const auto rr = xa_xao_reach_all_ext(
       todo,
       hmap,
       tmap,
@@ -2179,19 +2187,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_cons(nullptr, nullptr),
       al_cons(nullptr, nullptr),
       nullptr,
+      nullptr,
+      nullptr,
       nullptr
     );
-    const auto ext0 = xa_xao_collect_mac_type_ext_refs(
-      pmacs,
-      hmap,
-      tmap,
-      xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, nullptr)
-    );
+    const auto helpers = al_head(rr);
+    const auto ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, al_tail(rr));
     const auto ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0);
-    const auto need_full = al_and(
-      (!al_is_null(ext_refs)),
+    const auto need_full = al_or(
+      (!(al_is_null(xa_xao_macgen_set(pmacs, nullptr)))),
       [&]() -> AlVal {
-        return xa_xao_unit_has_unqual_import_stk(al_list(u0));
+        return al_and(
+          (!al_is_null(ext_refs)),
+          [&]() -> AlVal {
+            return xa_xao_unit_has_unqual_import_stk(al_list(u0));
+          }
+        );
       }
     );
     return al_cons(ext_refs, need_full);
@@ -2364,10 +2375,74 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
-[[nodiscard]] AlVal xa_xao_reach_all(auto todo, auto hmap, auto tmap, auto mmap, auto vseen, auto tseen, auto mseen, auto facc) {
+/// Record an unresolved type reference into `ext` unless it is a builtin type name.
+// local
+[[nodiscard]] AlVal xa_xao_ext_put_type(auto nm, auto ext) {
+  if (al_truthy(xa_str_in(
+    nm,
+    "i64",
+    "f64",
+    "bool",
+    "str",
+    "sym",
+    "any",
+    "vec",
+    "list",
+    "map",
+    "pair",
+    "pvec",
+    "slice",
+    "fn"
+  ))) {
+    return ext;
+  } else {
+    return xa_avl_put(nm, true, ext);
+  }
+}
+
+/// Record an unresolved value reference into `ext` unless it is a non-overridable special form.
+// local
+[[nodiscard]] AlVal xa_xao_ext_put_val(auto nm, auto ext) {
+  if (al_truthy(xa_xao_special_form_p(nm))) {
+    return ext;
+  } else {
+    return xa_avl_put(nm, true, ext);
+  }
+}
+
+/// Tag macro body symbols as value requirements, resolving unmangled quoted names through `rmap` into `hmap` keys.
+// local
+[[nodiscard]] AlVal xa_xao_tag_mac_syms(auto syms, auto mmap, auto rmap, auto acc) {
+  if (al_is_null(syms)) {
+    return acc;
+  } else {
+    const auto nm = al_head(syms);
+    const auto rhit = al_if(al_is_null(rmap), [&]() { return nullptr; }, [&]() { return xa_avl_get(nm, rmap); });
+    if (al_is_null(rhit)) {
+      return xa_xao_tag_mac_syms(al_tail(syms), mmap, rmap, al_cons(al_cons(nullptr, nm), acc));
+    } else if (al_is_null(xa_avl_get(nm, mmap))) {
+      return xa_xao_tag_mac_syms(
+        al_tail(syms),
+        mmap,
+        rmap,
+        al_cons(al_cons(nullptr, al_string_downcase(al_str(al_tail(rhit)))), acc)
+      );
+    } else {
+      return xa_xao_tag_mac_syms(
+        al_tail(syms),
+        mmap,
+        rmap,
+        al_cons(al_cons(nullptr, al_string_downcase(al_str(al_tail(rhit)))), al_cons(al_cons(nullptr, nm), acc))
+      );
+    }
+  }
+}
+
+/// Transitive reachability closure collecting reached helpers/types and all unresolved external refs (including symbols
+/// surfaced when expanding macros in `mmap`, resolved through `rmap`), returning `(cons helpers ext-avl)`.
+[[nodiscard]] AlVal xa_xao_reach_all_ext(auto todo, auto hmap, auto tmap, auto mmap, auto vseen, auto tseen, auto mseen, auto facc, auto ext, auto rmap) {
   if (al_is_null(todo)) {
-    return al_reverse(facc);
+    return al_cons(al_reverse(facc), ext);
   } else {
     const auto it = al_head(todo);
     const auto is_treq = al_head(it);
@@ -2377,11 +2452,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto tvis = al_head(tseen);
       const auto temit = al_tail(tseen);
       if (!(al_is_null(xa_avl_get(nm, tvis)))) {
-        return xa_xao_reach_all(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc);
+        return xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap);
       } else {
         const auto hit = xa_avl_get(nm, tmap);
         if (al_is_null(hit)) {
-          return xa_xao_reach_all(
+          return xa_xao_reach_all_ext(
             rem,
             hmap,
             tmap,
@@ -2389,7 +2464,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             vseen,
             al_cons(xa_avl_put(nm, true, tvis), temit),
             mseen,
-            facc
+            facc,
+            xa_xao_ext_put_type(nm, ext),
+            rmap
           );
         } else {
           const auto tagf = al_tail(hit);
@@ -2401,7 +2478,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           const auto tseen1 = al_cons(xa_avl_put(nm, true, tvis), xa_avl_put(tkey, true, temit));
           const auto facc1 = al_if(al_truthy(already), [&]() { return facc; }, [&]() { return al_cons(tagf, facc); });
           const auto hsyms = al_if(al_truthy(already), [&]() { return nullptr; }, [&]() { return xa_xao_tagged_extra_syms(hf, hmap); });
-          return xa_xao_reach_all(
+          return xa_xao_reach_all_ext(
             xa_rev_prepend(hsyms, rem),
             hmap,
             tmap,
@@ -2409,7 +2486,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             vseen,
             tseen1,
             mseen,
-            facc1
+            facc1,
+            ext,
+            rmap
           );
         }
       }
@@ -2417,13 +2496,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto vvis = al_head(vseen);
       const auto vemit = al_tail(vseen);
       if (!(al_is_null(xa_avl_get(nm, vvis)))) {
-        return xa_xao_reach_all(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc);
+        return xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap);
       } else {
         const auto mhit = xa_avl_get(nm, mmap);
         if ((!al_is_null(mhit)) && al_is_null(xa_avl_get(nm, mseen))) {
           const auto mf = al_tail(mhit);
-          const auto msyms = xa_umac_tag_val_syms(
+          const auto msyms = xa_xao_tag_mac_syms(
             xa_umac_all_syms_loop(al_list(al_tail(al_tail(al_tail(mf)))), nullptr),
+            mmap,
+            rmap,
             nullptr
           );
           const auto dhit = xa_avl_get(nm, hmap);
@@ -2433,7 +2514,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             al_is_sym(al_head(al_tail(al_tail(dhit)))) &&
             al_equal(al_string_downcase(al_str(al_head(al_tail(al_tail(dhit))))), "data"));
           const auto todo1 = xa_rev_prepend(msyms, rem);
-          return xa_xao_reach_all(
+          return xa_xao_reach_all_ext(
             al_if(al_truthy(is_data), [&]() { return al_cons(it, todo1); }, [&]() { return todo1; }),
             hmap,
             tmap,
@@ -2441,12 +2522,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             al_if(al_truthy(is_data), [&]() { return vseen; }, [&]() { return al_cons(xa_avl_put(nm, true, vvis), vemit); }),
             tseen,
             xa_avl_put(nm, true, mseen),
-            facc
+            facc,
+            ext,
+            rmap
           );
         } else {
           const auto hit = xa_avl_get(nm, hmap);
           if (al_is_null(hit)) {
-            return xa_xao_reach_all(
+            return xa_xao_reach_all_ext(
               rem,
               hmap,
               tmap,
@@ -2454,7 +2537,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               al_cons(xa_avl_put(nm, true, vvis), vemit),
               tseen,
               mseen,
-              facc
+              facc,
+              xa_xao_ext_put_val(nm, ext),
+              rmap
             );
           } else {
             const auto tagf = al_tail(hit);
@@ -2475,7 +2560,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               const auto tseen1 = al_cons(tvis, xa_avl_put(fkey, true, temit));
               const auto facc1 = al_if(al_truthy(already), [&]() { return facc; }, [&]() { return al_cons(tagf, facc); });
               const auto hsyms = al_if(al_truthy(already), [&]() { return nullptr; }, [&]() { return xa_xao_tagged_extra_syms(hf, hmap); });
-              return xa_xao_reach_all(
+              return xa_xao_reach_all_ext(
                 xa_rev_prepend(hsyms, rem),
                 hmap,
                 tmap,
@@ -2483,7 +2568,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 vseen1,
                 tseen1,
                 mseen,
-                facc1
+                facc1,
+                ext,
+                rmap
               );
             } else {
               const auto already = (!(al_is_null(xa_avl_get(fkey, vemit))));
@@ -2506,7 +2593,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 }
               }();
               const auto hsyms = al_if(al_truthy(already), [&]() { return nullptr; }, [&]() { return xa_rev_prepend(xa_xao_tagged_extra_syms(hf, hmap), hsyms0); });
-              return xa_xao_reach_all(
+              return xa_xao_reach_all_ext(
                 xa_rev_prepend(hsyms, rem),
                 hmap,
                 tmap,
@@ -2514,7 +2601,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 vseen1,
                 tseen,
                 mseen,
-                facc1
+                facc1,
+                ext,
+                rmap
               );
             }
           }
@@ -2522,6 +2611,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }
   }
+}
+
+/// Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
+[[nodiscard]] AlVal xa_xao_reach_all(auto todo, auto hmap, auto tmap, auto mmap, auto vseen, auto tseen, auto mseen, auto facc) {
+  return al_head(xa_xao_reach_all_ext(
+    todo,
+    hmap,
+    tmap,
+    mmap,
+    vseen,
+    tseen,
+    mseen,
+    facc,
+    nullptr,
+    nullptr
+  ));
 }
 
 /// Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
@@ -3013,13 +3118,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto priv_raw = al_head(raw_pair);
   const auto pub_raw = al_tail(raw_pair);
   const auto rmaps = al_nth(int64_t{4}, p2);
-  const auto priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, nullptr, nullptr);
+  const auto mmap0 = xa_xao_index_mac_map(tmacs0, nullptr);
+  const auto priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, mmap0, nullptr, nullptr);
   if (al_is_null(tmacs0) && al_is_null(priv_ext_h)) {
     return nullptr;
   } else {
-    const auto mmap0 = xa_xao_index_mac_map(tmacs0, nullptr);
     const auto todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, nullptr);
-    const auto helpers0a = xa_xao_reach_all(
+    const auto helpers0a = al_head(xa_xao_reach_all_ext(
       todo0,
       hmap,
       tmap,
@@ -3027,8 +3132,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_cons(nullptr, nullptr),
       al_cons(nullptr, nullptr),
       nullptr,
-      nullptr
-    );
+      nullptr,
+      nullptr,
+      pub_rmap
+    ));
     const auto helpers0 = al_if(al_is_null(priv_ext_h), [&]() { return helpers0a; }, [&]() { return al_tail(xa_xao_dedup_tagged_helpers(xa_append_fast(helpers0a, priv_ext_h), nullptr, nullptr)); });
     const auto mgset = xa_xao_macgen_set(tmacs0, nullptr);
     if (al_is_null(mgset)) {
@@ -3045,7 +3152,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto tmacs1 = al_if(al_is_null(extra_tmacs), [&]() { return tmacs0; }, [&]() { return xa_append_fast(tmacs0, al_reverse(extra_tmacs)); });
       const auto mmap1 = xa_xao_index_mac_map(tmacs1, nullptr);
       const auto todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, tmap, nullptr));
-      const auto helpers1a = xa_xao_reach_all(
+      const auto helpers1a = al_head(xa_xao_reach_all_ext(
         todo1,
         hmap,
         tmap,
@@ -3053,8 +3160,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_cons(nullptr, nullptr),
         al_cons(nullptr, nullptr),
         nullptr,
-        nullptr
-      );
+        nullptr,
+        nullptr,
+        pub_rmap
+      ));
       const auto helpers1 = al_if(al_is_null(priv_ext_h), [&]() { return helpers1a; }, [&]() { return al_tail(xa_xao_dedup_tagged_helpers(xa_append_fast(helpers1a, priv_ext_h), nullptr, nullptr)); });
       const auto mg_seen = xa_xao_alias_names_set(mg_aliases, nullptr);
       const auto pal = xa_xao_collect_pub_aliases(helpers1, pub_raw, mg_seen, nullptr);

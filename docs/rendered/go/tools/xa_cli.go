@@ -535,6 +535,8 @@ func xacCheckOnlyConflictErr(opts XacOpts) any {
 		return "--check-only cannot be combined with --lib"
 	} else if alTruthy(alGet(opts, "strict-c-abi")) {
 		return "--check-only cannot be combined with --strict-c-abi"
+	} else if (!(alGet(opts, "a64-lse") == nil)) {
+		return alCat("--check-only cannot be combined with ", func() any { if alEqual(alGet(opts, "a64-lse"), "off") { return "--no-a64-lse" }; return "--a64-lse" }())
 	} else if (!(alGet(opts, "assemble") == nil)) {
 		return "--check-only cannot be combined with --assemble"
 	} else {
@@ -1354,6 +1356,10 @@ func xacMtConflictErr(opts XacOpts) any {
 		return alCons("jit", alCat("--jit-aln is not supported on ", tgt))
 	} else if ((!(ncFlag == nil)) && (!(mtFlag == nil))) {
 		return alCons("cli", alCat(mtFlag, " cannot be combined with ", ncFlag))
+	} else if ((!(alGet(opts, "assemble") == nil)) &&
+		(!alTruthy(xacHasActionAfterAssemble(opts))) &&
+		(!(mtFlag == nil))) {
+		return alCons("cli", alCat(mtFlag, " cannot be combined with --assemble"))
 	} else if ((!alTruthy(xacElfExeTargetP(opts))) && (!(alGet(opts, "bin") == nil))) {
 		return alCons("compile", alCat("--out-elf is not supported on ", tgt, " (", xacObjOnlyHint(opts), ")"))
 	} else if (alTruthy(wasm) && (!(xacLinkMode(opts) == nil))) {

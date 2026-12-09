@@ -551,12 +551,22 @@ func xaAcrParSpawnRoutines() any {
 												[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 24, alSym("srsp")},
 											},
 										},
-										[]any{alSym("xadd"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 56, 1},
 										[]any{alSym("call-void"), "rt_acr_tbl_insert", alSym("act")},
 										[]any{
 											alSym("let"),
 											[]any{[]any{alSym("wake_peer"), alSym("i64"), 0}, []any{alSym("need_wake"), alSym("i64"), 0}},
 											[]any{alSym("call-void"), "rt_spin_lock", alSym("w")},
+											[]any{
+												alSym("store"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), alSym("w")},
+												56,
+												[]any{
+													alSym("+"),
+													[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 56},
+													1,
+												},
+											},
 											[]any{alSym("call-void"), "rt_acr_runq_push_locked", alSym("w"), alSym("act")},
 											[]any{
 												alSym("if"),

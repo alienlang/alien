@@ -22,6 +22,7 @@
  *                                                      x = bf16(x + bf16(gate*y)); out = bf16(bf16(LN(x)*bf16(1+scale))+shift)
  *   FX_QKNORM_ROPE qkv ld qw kw cos sin Q K V T H S s0 eps
  *   FX_BHSD_TO_TOK O out ldo H S
+ *   FX_ATTN_TOK Q K V out ldo H S scale                D=128 FlashAttention-2 BHSD [H,S,128] -> strided token-major [S, ldo]
  *   FX_EW op a b y n bcast                             op 0 silu, 1 add (b broadcast every bcast), 2 copy
  *   FX_EULER lat v n sigma sigma_next
  *   FX_UNPACK lat out h w cp scale shift              packed latents -> padded NHWC, z = x / scale + shift
@@ -8343,6 +8344,11 @@ enum {
 
 #define RT_FLX_PLANS 160
 #define RT_FLX_CONV_SMEM (4 * 16384)
+#define RT_FLX_ATTN_SMEM (3 * 16384)
+
+static const char RT_FLUX_ATTN_PTX[] =
+#include "rt_cuda_flux_attn.ptx.h"
+;
 
 typedef struct {
     uint64_t used;
@@ -8356,7 +8362,9 @@ typedef struct {
 
 typedef struct {
     CUmodule mod;
+    CUmodule attn_mod;
     CUfunction fn[RT_FLX_NFN];
+    CUfunction attn_fn;
     RtFlxPlan plans[RT_FLX_PLANS];
     uint64_t clock;
     CUdeviceptr scratch; /* GroupNorm partials + stats, parity partials */
@@ -8431,6 +8439,7 @@ static void rt_flx_teardown(void *vst) {
         if (p->op) lt->op_destroy(p->op);
     }
     if (fx->scratch) st->cu.cuMemFree_v2(fx->scratch);
+    if (fx->attn_mod) st->cu.cuModuleUnload(fx->attn_mod);
     if (fx->mod) st->cu.cuModuleUnload(fx->mod);
     free(fx);
     st->cu.flux = NULL;
@@ -8478,6 +8487,16 @@ static bool rt_flx_ensure(RtState *st, char *errcode, char *errbuf, size_t errsz
         return false;
     }
     (void)set_attr(fx->fn[RT_FLX_CONV], 9, 100);
+    r = st->cu.cuModuleLoadDataEx(&fx->attn_mod, RT_FLUX_ATTN_PTX, 0, NULL, NULL);
+    if (r == CUDA_SUCCESS) r = st->cu.cuModuleGetFunction(&fx->attn_fn, fx->attn_mod, "fx_flash_fwd_tok_d128");
+    if (r != CUDA_SUCCESS || set_attr(fx->attn_fn, 8, RT_FLX_ATTN_SMEM) != CUDA_SUCCESS) {
+        if (fx->attn_mod) st->cu.cuModuleUnload(fx->attn_mod);
+        st->cu.cuModuleUnload(fx->mod);
+        free(fx);
+        RT_FLX_ERR("ERR_CUDA", "loading the FX D=128 FlashAttention PTX module failed: %d", r);
+        return false;
+    }
+    (void)set_attr(fx->attn_fn, 9, 100);
     st->cu.flux = fx;
     st->cu.flux_teardown = rt_flx_teardown;
     if (!st->cublaslt && !rt_cublaslt_init(st, errbuf, errsz)) {
@@ -8552,14 +8571,15 @@ static cublasStatus_t rt_flx_matmul(RtState *st, RtLtStreamWs *sw, const RtFlxPl
                       (void *)(uintptr_t)sw->workspace, ws, st->cu.stream);
 }
 
-/* Times one candidate (3 back-to-back runs after a warm run); INFINITY on any failure. */
+/* Times one candidate (5 back-to-back runs after 2 warm runs); INFINITY on any failure. */
 static float rt_flx_time_algo(RtState *st, RtLtStreamWs *sw, const RtFlxPlan *p, const RtLtHeuristic *h,
                              CUdeviceptr a, CUdeviceptr b, CUdeviceptr c) {
     CudaApi *cu = &st->cu;
     float ms = INFINITY;
-    if (rt_flx_matmul(st, sw, p, &h->algo, h->workspace_size, a, b, c) != CUBLAS_STATUS_SUCCESS ||
-        cu->cuEventRecord(cu->ev_start, cu->stream) != CUDA_SUCCESS) return INFINITY;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 2; ++i)
+        if (rt_flx_matmul(st, sw, p, &h->algo, h->workspace_size, a, b, c) != CUBLAS_STATUS_SUCCESS) return INFINITY;
+    if (cu->cuEventRecord(cu->ev_start, cu->stream) != CUDA_SUCCESS) return INFINITY;
+    for (int i = 0; i < 5; ++i)
         if (rt_flx_matmul(st, sw, p, &h->algo, h->workspace_size, a, b, c) != CUBLAS_STATUS_SUCCESS) return INFINITY;
     if (cu->cuEventRecord(cu->ev_stop, cu->stream) != CUDA_SUCCESS || cu->cuEventSynchronize(cu->ev_stop) != CUDA_SUCCESS ||
         cu->cuEventElapsedTime(&ms, cu->ev_start, cu->ev_stop) != CUDA_SUCCESS) return INFINITY;
@@ -8584,13 +8604,24 @@ static bool rt_flx_plan_make(RtState *st, RtLtStreamWs *sw, RtFlxPlan *key, CUde
                               key->wt ? (uint64_t)key->n : (uint64_t)key->k, key->ldb);
     if (s == CUBLAS_STATUS_SUCCESS) s = lt->layout_create(&key->lb, CUDA_R_16BF, (uint64_t)key->k, (uint64_t)key->m, key->lda);
     if (s == CUBLAS_STATUS_SUCCESS) s = lt->layout_create(&key->lc, cdt, (uint64_t)key->n, (uint64_t)key->m, key->ldc);
-    RtLtHeuristic cand[24];
+    RtLtHeuristic cand[48];
     int count = 0;
+    RtLtPreference pref = rt_gemm_fp32_reduction() ? lt->pref : (lt->pref16 ? lt->pref16 : lt->pref);
     if (s == CUBLAS_STATUS_SUCCESS)
-        s = lt->heuristic(lt->handle, key->op, key->la, key->lb, key->lc, key->lc, lt->pref, 24, cand, &count);
+        s = lt->heuristic(lt->handle, key->op, key->la, key->lb, key->lc, key->lc, pref, 48, cand, &count);
     int best = -1;
     float best_ms = INFINITY;
     bool tune = st->cu.has_batch_events && (double)key->m * key->n * key->k >= 1.0e8;
+    if (tune && s == CUBLAS_STATUS_SUCCESS) {
+        /* Ramp GPU clocks to steady boost before timing candidate 0 (avoids cold-clock bias after weight I/O). */
+        for (int i = 0; i < count; ++i) {
+            if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspace_size > RT_LT_WORKSPACE_BYTES) continue;
+            for (int w = 0; w < 12; ++w)
+                (void)rt_flx_matmul(st, sw, key, &cand[i].algo, cand[i].workspace_size, a, b, c);
+            (void)st->cu.cuStreamSynchronize(st->cu.stream);
+            break;
+        }
+    }
     for (int i = 0; s == CUBLAS_STATUS_SUCCESS && i < count; ++i) {
         if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspace_size > RT_LT_WORKSPACE_BYTES) continue;
         if (!tune) { best = i; break; }
@@ -9251,6 +9282,44 @@ static int rt_flx_save_png(RtState *st, char **a, char *errcode, char *errbuf, s
     return 1;
 }
 
+/* FX_ATTN_TOK Q K V out ldo H S scale  (BHSD Q/K/V [H,S,128] -> strided token-major out [S, ldo]) */
+static int rt_flx_attn_tok(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
+    int64_t d[3];
+    double sc = 0.0;
+    RtFlxPtr Q, K, V, Out;
+    uint64_t hs = 0, need_qkv = 0, need_out = 0;
+    if (!rt_flx_dims(a + 4, 3, d, 1, 16777215) || d[1] > 256 || (d[0] & 7) || d[0] < 128 * d[1] ||
+        !rt_flx_float(a[7], &sc) || !isfinite(sc) || !(sc > 0.0) || !((float)sc > 0.0f) ||
+        __builtin_mul_overflow((uint64_t)d[1], (uint64_t)d[2], &hs) ||
+        __builtin_mul_overflow(hs, 128u, &need_qkv) ||
+        __builtin_mul_overflow((uint64_t)(d[2] - 1), (uint64_t)d[0], &need_out) ||
+        __builtin_add_overflow(need_out, 128u * (uint64_t)d[1], &need_out) ||
+        !rt_flx_ptr(st, a[0], false, DT_BF16, need_qkv, &Q) ||
+        !rt_flx_ptr(st, a[1], false, DT_BF16, need_qkv, &K) ||
+        !rt_flx_ptr(st, a[2], false, DT_BF16, need_qkv, &V) ||
+        !rt_flx_ptr(st, a[3], false, DT_BF16, need_out, &Out) ||
+        Out.s == Q.s || Out.s == K.s || Out.s == V.s ||
+        ((rt_flx_dev(&Q) | rt_flx_dev(&K) | rt_flx_dev(&V)) & 15u) || (rt_flx_dev(&Out) & 3u)) {
+        RT_FLX_ERR("ERR_INVALID_ARG", "FX_ATTN_TOK expects Q K V out ldo(>=128*H,%%8) H(<=256) S scale(>0) (aligned, distinct)");
+        return -1;
+    }
+    RtFlxPtr all[4] = {Q, K, V, Out};
+    if (!rt_flx_capture(st, all, 4, errcode, errbuf, errsz)) return -1;
+    CUdeviceptr pq = rt_flx_dev(&Q), pk = rt_flx_dev(&K), pv = rt_flx_dev(&V), po = rt_flx_dev(&Out);
+    uint32_t uldo = (uint32_t)d[0], uS = (uint32_t)d[2];
+    float fsc = (float)sc;
+    void *params[] = {&pq, &pk, &pv, &po, &uldo, &uS, &fsc};
+    RtFlxState *fx = (RtFlxState *)st->cu.flux;
+    CUresult r = st->cu.cuLaunchKernel(fx->attn_fn, (unsigned)((d[2] + 63) / 64), (unsigned)d[1], 1u,
+                                       128u, 1u, 1u, RT_FLX_ATTN_SMEM, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        RT_FLX_ERR("ERR_CUDA", "FX_ATTN_TOK launch failed: %d", (int)r);
+        return -1;
+    }
+    st->cuda_launches++;
+    return 1;
+}
+
 /* Returns 1 handled OK, -1 handled error, 0 not an FX_ verb. */
 static int rt_cuda_flux_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t psz,
                                      char *errcode, char *errbuf, size_t errsz) {
@@ -9260,7 +9329,7 @@ static int rt_cuda_flux_try_dispatch(RtState *st, const char *verb, char **toks,
         {"FX_PREPARE", 0}, {"FX_GEMM", 12}, {"FX_LN_MOD", 12}, {"FX_QKNORM_ROPE", 14}, {"FX_BHSD_TO_TOK", 5},
         {"FX_EW", 6}, {"FX_EULER", 5}, {"FX_UNPACK", 7}, {"FX_GN", 10}, {"FX_CONV", 10}, {"FX_UPSAMPLE", 5},
         {"FX_SOFTMAX", 5}, {"FX_CONV_OUT", 8}, {"FX_WREORDER", 6}, {"FX_COMPARE", 3}, {"FX_TPROJ", 2},
-        {"FX_ROPE_TABLE", 5}, {"FX_SAVE_PNG", 4},
+        {"FX_ROPE_TABLE", 5}, {"FX_SAVE_PNG", 4}, {"FX_ATTN_TOK", 8},
     };
     int vi = -1;
     for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
@@ -9293,7 +9362,8 @@ static int rt_cuda_flux_try_dispatch(RtState *st, const char *verb, char **toks,
         case 14: return rt_flx_compare(st, a, payload, psz, errcode, errbuf, errsz);
         case 15: return rt_flx_tproj(st, a, errcode, errbuf, errsz);
         case 16: return rt_flx_rope_table(st, a, errcode, errbuf, errsz);
-        default: return rt_flx_save_png(st, a, errcode, errbuf, errsz);
+        case 17: return rt_flx_save_png(st, a, errcode, errbuf, errsz);
+        default: return rt_flx_attn_tok(st, a, errcode, errbuf, errsz);
     }
 }
 
