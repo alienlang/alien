@@ -61,7 +61,7 @@
 
   ;; Inline byte clamp to [0, 255] matching proved media_geom/clamp-u8 exactly.
   (defmacro clamp-u8-inl (v)
-    `(let ((__v ,v)) (if (fx< __v 0) 0 (if (fx> __v 255) 255 __v))))
+    `(let ((v# ,v)) (if (fx< v# 0) 0 (if (fx> v# 255) 255 v#))))
 
   ;; Computes libyuv portable C BT.601 limited R, G, B and writes 4 RGBA bytes into dst[di..di+4) via u8-vec-set-u32.
   (def- write-libyuv-px! ((dst !u8-vec) (di i64) (y i64) (u i64) (v i64)) -> !u8-vec
