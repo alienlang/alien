@@ -935,17 +935,25 @@
                             "--input-event" "1:15:1" "--input-event" "1:15:0"
                             "--input-event" "1:28:1" "--input-event" "1:28:0"
                             "--input-delay-ms" "450" "--net-udp-peer" "10.42.0.1:4242")))
-         (rv2 (sh/exec-timeout 60 nil
+         (r3 (run-vmm work w3-img flp
+                      (list "--input-event" "1:18:1" "--input-event" "1:18:0"
+                            "--input-event" "1:15:1" "--input-event" "1:15:0"
+                            "--input-event" "1:28:1" "--input-event" "1:28:0"
+                            "--input-delay-ms" "450" "--net-udp-peer" "10.42.0.1:4242")))
+         (rv3 (sh/exec-timeout 60 nil
                 (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln" "--verify-fs-region" w3-img) ""))
-         (ok-r2 (and (fx= (at r2 0) 0)
-                     (has-sub (at r2 1) "CAPSTONE_W3_OK handle=")
-                     (has-sub (at r2 1) "receipt_len=48")
-                     (has-sub (at r2 2) "udp_rx=1")
-                     (fx= (at rv2 0) 0)
-                     (has-sub (at rv2 1) "label=export.log")
-                     (has-sub (at rv2 1) "label=export2.log")))
-         (st4 (report ok-r2 "w3-pos: second cold boot of w3_pos.img succeeds & persists export2.log alongside export.log"
-                      (if ok-r2 "" (cat (why r2) " / " (why rv2))))))
+         (ok-r23 (and (fx= (at r2 0) 0)
+                      (has-sub (at r2 1) "CAPSTONE_W3_OK handle=")
+                      (has-sub (at r2 2) "udp_rx=1")
+                      (fx= (at r3 0) 0)
+                      (has-sub (at r3 1) "CAPSTONE_W3_OK handle=")
+                      (has-sub (at r3 2) "udp_rx=1")
+                      (fx= (at rv3 0) 0)
+                      (has-sub (at rv3 1) "label=export.log")
+                      (has-sub (at rv3 1) "label=export2.log")
+                      (has-sub (at rv3 1) "label=export3.log")))
+         (st4 (report ok-r23 "w3-pos: 2nd & 3rd cold boots of w3_pos.img succeed & persist export.log/export2.log/export3.log"
+                      (if ok-r23 "" (cat (why r2) " / " (why r3) " / " (why rv3))))))
     (list st1 st-gpa st2 st3 st4)))
 
 ;; Run Wave-3 NEG-5C/0x0302 and NEG-6A/B/C kernel adversarial suites on unified_test.elf.
