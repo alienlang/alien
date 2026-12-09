@@ -1007,7 +1007,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_to_f32_vec" ||
             nm == "rt_b_bytes_crc32c" ||
             nm == "rt_b_bytes_keccak_absorb" ||
-            nm == "rt_b_bytes_blake2b") {
+            nm == "rt_b_bytes_blake2b" ||
+            nm == "rt_b_bytes_modexp_ct") {
             return 3
         } else if (nm == "rt_b_bytes_find_byte_in" ||
             nm == "rt_b_bytes_xxh32" ||

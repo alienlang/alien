@@ -1250,7 +1250,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_to_f32_vec") ||
 			alEqual(nm, "rt_b_bytes_crc32c") ||
 			alEqual(nm, "rt_b_bytes_keccak_absorb") ||
-			alEqual(nm, "rt_b_bytes_blake2b")) {
+			alEqual(nm, "rt_b_bytes_blake2b") ||
+			alEqual(nm, "rt_b_bytes_modexp_ct")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_bytes_find_byte_in") ||
 			alEqual(nm, "rt_b_bytes_xxh32") ||

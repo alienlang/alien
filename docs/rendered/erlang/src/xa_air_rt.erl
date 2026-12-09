@@ -596,6 +596,11 @@ xa_air_rt_nogc_ext_p(Fnm) ->
         (Fnm =:= "rt_fe25519_ed_dbl_hw") orelse
         (Fnm =:= "rt_fe25519_ed_add_hw") orelse
         (Fnm =:= "rt_ecc_lookup_hw") orelse
+        (Fnm =:= "rt_modexp_hw_probe") orelse
+        (Fnm =:= "rt_mont_mul_hw") orelse
+        (Fnm =:= "rt_mont_sqr_hw") orelse
+        (Fnm =:= "rt_mont_gather_hw") orelse
+        (Fnm =:= "rt_mont_rmodn_hw") orelse
         (Fnm =:= "rt_ffi_bmi2_probe") orelse
         (Fnm =:= "rt_ffi_leb128_dec_bmi2") orelse
         (Fnm =:= "rt_ffi_leb128_enc_bmi2")).
@@ -640,15 +645,20 @@ xa_air_rt_default_sigs() ->
     M_35 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["i64"], M_34),
     M_36 = xa_sb_put("rt_fe25519_ed_add_hw", ["i64"], M_35),
     M_37 = xa_sb_put("rt_ecc_lookup_hw", ["i64"], M_36),
-    M_38 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], M_37),
-    M_39 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], M_38),
-    M_40 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], M_39),
-    M_41 = xa_sb_put("rt_b_xa_try", ["val"], M_40),
-    M_42 = xa_sb_put("rt_unwind_return", nil, M_41),
-    M_43 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_42),
-    M_44 = xa_sb_put("rt_restore_heap_regs", nil, M_43),
-    M_45 = xa_sb_put("xa_init_program", nil, M_44),
-    M_45.
+    M_38 = xa_sb_put("rt_modexp_hw_probe", ["i64"], M_37),
+    M_39 = xa_sb_put("rt_mont_mul_hw", ["i64"], M_38),
+    M_40 = xa_sb_put("rt_mont_sqr_hw", ["i64"], M_39),
+    M_41 = xa_sb_put("rt_mont_gather_hw", ["i64"], M_40),
+    M_42 = xa_sb_put("rt_mont_rmodn_hw", ["i64"], M_41),
+    M_43 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], M_42),
+    M_44 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], M_43),
+    M_45 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], M_44),
+    M_46 = xa_sb_put("rt_b_xa_try", ["val"], M_45),
+    M_47 = xa_sb_put("rt_unwind_return", nil, M_46),
+    M_48 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_47),
+    M_49 = xa_sb_put("rt_restore_heap_regs", nil, M_48),
+    M_50 = xa_sb_put("xa_init_program", nil, M_49),
+    M_50.
 
 %% Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 xa_air_rt_scan_mod_sigs(Forms, Sigs) ->

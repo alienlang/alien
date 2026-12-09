@@ -1673,7 +1673,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
         xa_air_rt_w1d_aead_data(),
         xa_append_fast(
           xa_air_rt_w1d_blake2b_data(),
-          xa_append_fast(xa_air_rt_w1d_sha1_data(), xa_air_rt_w1d_hmac_data())
+          xa_append_fast(
+            xa_air_rt_w1d_sha1_data(),
+            xa_append_fast(xa_air_rt_w1d_hmac_data(), xa_air_rt_w1d_modexp_data())
+          )
         )
       )
     )
@@ -15738,7 +15741,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   [[maybe_unused]] const auto _x_th_15 = xa_append_fast(xa_air_rt_w1d_aead_routines(), _x_th_14);
   [[maybe_unused]] const auto _x_th_16 = xa_append_fast(xa_air_rt_w1d_blake2b_routines(), _x_th_15);
   return xa_append_fast(
-    xa_append_fast(xa_air_rt_w1d_hmac_routines(), xa_air_rt_w1d_sha1_routines()),
+    xa_append_fast(
+      xa_air_rt_w1d_hmac_routines(),
+      xa_append_fast(xa_air_rt_w1d_sha1_routines(), xa_air_rt_w1d_modexp_routines())
+    ),
     _x_th_16
   );
 }

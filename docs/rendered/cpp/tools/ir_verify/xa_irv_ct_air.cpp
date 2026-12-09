@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 229 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -542,6 +542,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_hmac(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_blake2b(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_aead(XaiCfgMap c, std::string kind, std::string name, std::vector<AlVal> args, std::string site, std::string where);
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_modexp(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] AlVal xct_hash_ln(std::string name, auto a3);
 [[nodiscard]] int64_t xct_last_colon(std::string s, int64_t i);
 [[nodiscard]] AlVal xct_parse_idx_list(std::string s, int64_t i, int64_t acc, bool have, std::vector<AlVal> out, XctAmap ovr);
@@ -2126,6 +2127,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") ||
     al_equal(name, "rt_b_bytes_chacha20_poly1305_open")) {
     return "aead-open";
+  } else if (al_equal(name, "rt_b_bytes_modexp_ct")) {
+    return "modexp";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if (al_equal(name, "rt_alloc")) {
@@ -2249,6 +2252,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     return xct_rt_blake2b(c, name, args, site, where);
   } else if (al_equal(kind, "aead-ecb") || al_equal(kind, "aead-seal") || al_equal(kind, "aead-open")) {
     return xct_rt_aead(c, kind, name, args, site, where);
+  } else if (al_equal(kind, "modexp")) {
+    return xct_rt_modexp(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xct_rt_strcopy(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -2790,6 +2795,37 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     }
   }();
   return std::make_tuple(c3, ret);
+}
+
+/// CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+/// (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+/// linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_modexp(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
+  const auto a0 = xct_arg(args, int64_t{0});
+  const auto a1 = xct_arg(args, int64_t{1});
+  const auto a2 = xct_arg(args, int64_t{2});
+  const auto c1 = xct_need_pub(
+    xct_need_pub(
+      xct_need_pub(c, a0, al_cat("base pointer passed to ", name), where),
+      a1,
+      al_cat("exponent pointer passed to ", name),
+      where
+    ),
+    a2,
+    al_cat("modulus pointer passed to ", name),
+    where
+  );
+  const auto ids = al_append(xct_base_ids(a0), al_append(xct_base_ids(a1), xct_base_ids(a2)));
+  const auto [ms, mfx] = xct_rg_read_meta(c1, ids);
+  const auto [cs, cfx] = xct_rg_read_loop(c1, ids, int64_t{16}, nullptr, true);
+  return std::make_tuple(xct_rg_put(
+    al_if(al_truthy(ms), [&]() { return xct_viol(c1, al_cat(where, ": secret string length passed to ", name)); }, [&]() { return c1; }),
+    site,
+    nullptr,
+    cs,
+    nullptr,
+    "str"
+  ), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a2)));
 }
 
 /// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).

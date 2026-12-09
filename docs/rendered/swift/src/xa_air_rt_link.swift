@@ -150,9 +150,14 @@ func xaAirRtAddTrampLbls(_ m: Any?) -> Any? {
     let __th_37 = xaSbPut("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", nil, 3], __th_36)
     let __th_38 = xaSbPut("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", nil, 4], __th_37)
     let __th_39 = xaSbPut("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", nil, 5], __th_38)
-    let __th_40 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], __th_39)
-    let __th_41 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], __th_40)
-    return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], __th_41)
+    let __th_40 = xaSbPut("rt_modexp_hw_probe", ["rt_modexp_hw_probe", nil, 1], __th_39)
+    let __th_41 = xaSbPut("rt_mont_mul_hw", ["rt_mont_mul_hw", nil, 6], __th_40)
+    let __th_42 = xaSbPut("rt_mont_sqr_hw", ["rt_mont_sqr_hw", nil, 6], __th_41)
+    let __th_43 = xaSbPut("rt_mont_gather_hw", ["rt_mont_gather_hw", nil, 4], __th_42)
+    let __th_44 = xaSbPut("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", nil, 4], __th_43)
+    let __th_45 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], __th_44)
+    let __th_46 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], __th_45)
+    return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], __th_46)
 }
 
 /// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -197,6 +202,7 @@ func xaAirRtFullMergedFormsFor(_ target: Any?) -> Any? {
             xaAirRtW1nRoutines(),
             xaAirRtW1dRoutines(),
             xaAirRtW1dAeadNonx64Stubs(),
+            xaAirRtW1dModexpNonx64Stubs(),
             xaAirRtW1sRoutines(),
             xaAirRtW1fRoutines(),
             xaAirRtW1uRoutines(),
@@ -215,9 +221,9 @@ func xaAirRtFullMergedFormsFor(_ target: Any?) -> Any? {
             if xaAirRtTargetX64SysvP(target) != nil {
                 return f0
             } else if xaAirRtTargetA64HwAeadP(target) != nil {
-                return xaAppendFast(f0, xaAirRtW1dAeadA64Stubs())
+                return xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadA64Stubs()), xaAirRtW1dModexpNonx64Stubs())
             } else {
-                return xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs())
+                return xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()), xaAirRtW1dModexpNonx64Stubs())
             }
         }())
         if xaAirRtTargetX64SysvBmi2P(target) != nil {
@@ -726,6 +732,7 @@ private func xaAirRtBcloTableB(_ m1: Any?) -> Any? {
             ["bytes_hmac_sha256_mac", 2],
             ["bytes_blake2b", 3],
             ["bytes_blake2b_param", 5],
+            ["bytes_modexp_ct", 3],
             ["bytes_keccak_f1600", 1],
             ["bytes_keccak_absorb", 3],
             ["bytes_keccak_sponge", 4],
@@ -2293,6 +2300,11 @@ func xaAirRtJitSymsFrom(_ lmap: Any?) -> Any? {
         "rt_fe25519_ed_dbl_hw",
         "rt_fe25519_ed_add_hw",
         "rt_ecc_lookup_hw",
+        "rt_modexp_hw_probe",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
