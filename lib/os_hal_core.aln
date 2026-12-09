@@ -292,7 +292,8 @@
   ;; The registry: live boot and time, platform remapping facts, the power latch (the live request ticket), the
   ;; ticket counter, devices, groups, slots, live domain generations, installed entries, retirements, retired
   ;; physical vectors (phys dev index), live vector bindings (dev index phys), installed kernel NIC rings
-  ;; (slot-id slot-epoch iova len), IOVA mappings pinned until reset, DMA-frozen domain generations and wired records.
+  ;; (slot-id slot-epoch iova len), IOVA mappings and unacknowledged CPU aliases pinned until reset, DMA-frozen domain
+  ;; generations and wired records.
   (struct HalReg
     (boot i64) (now-ms i64) (ir-enabled i64) (cfi-blocked i64) (iommu-ok i64) (power-latch i64) (seq i64)
     (devs (map i64 HalDev)) (groups (map i64 HalGroup)) (slots (map i64 DevCapRecord)) (dom-gens (map i64 i64))
@@ -408,10 +409,14 @@
            (idp (devcaprecord-owner-gen c)) (idp (haldev-dev-id d)) (idp (devcaprecord-dev-epoch c))
            (idp (devcaprecord-slot-epoch c)) (fx= (devcaprecord-dev-class c) (haldev-class d))
            (inr (devcaprecord-op-mask c) 0 63) (inr (devcaprecord-flags c) 0 31) (inr (devcaprecord-win-index c) 0 5)
-           (natp (devcaprecord-win-off c)) (natp (devcaprecord-win-len c)) (inr (devcaprecord-irq-count c) 0 2048)
-           (natp (devcaprecord-iova-lo c)) (natp (devcaprecord-iova-hi c)) (natp (devcaprecord-lease-exp c))
+           (natp (devcaprecord-win-off c)) (natp (devcaprecord-win-len c))
+           (fx<= (devcaprecord-win-off c) (fx- 4503599627370495 (devcaprecord-win-len c)))
+           (inr (devcaprecord-irq-count c) 0 2048)
+           (natp (devcaprecord-iova-lo c)) (natp (devcaprecord-iova-hi c))
+           (fx<= (devcaprecord-iova-lo c) (devcaprecord-iova-hi c)) (natp (devcaprecord-lease-exp c))
            (fx= (fxand (devcaprecord-flags c) 1) 0)
-           (if (fx= (devcaprecord-parent-slot-id c) 0) (fx= (devcaprecord-depth c) 0)
+           (if (fx= (devcaprecord-parent-slot-id c) 0)
+             (and (fx= (devcaprecord-depth c) 0) (fx= (devcaprecord-parent-slot-epoch c) 0))
              (fx= (devcaprecord-depth c) (fx+ (devcaprecord-depth (hal-slot g (devcaprecord-parent-slot-id c))) 1))))))
 
   ;; V4c at minting (Sections 7.3, 7.7): the kernel holds slots at its fixed generation 1; any other holder is
@@ -898,6 +903,22 @@
           ((halretire-barrier (car rs)) (reserved-iovas (cdr rs) acc))
           (t (reserved-iovas (cdr rs) (append (halretire-iovas (car rs)) acc)))))
 
+  ;; True iff kind-3 alias e overlaps any alias in es of the same (target-dom, target-gen) address space.
+  (def- alias-list-clash-p ((es (list DevInstalled)) (e DevInstalled)) -> bool
+    (if (null es) nil
+      (let ((x (car es)))
+        (or (and (fx= (devinstalled-kind x) 3)
+                 (fx= (devinstalled-target-dom x) (devinstalled-target-dom e))
+                 (fx= (devinstalled-target-gen x) (devinstalled-target-gen e))
+                 (overlap-p (devinstalled-base x) (devinstalled-len x) (devinstalled-base e) (devinstalled-len e)))
+            (alias-list-clash-p (cdr es) e)))))
+
+  ;; True iff kind-3 alias e overlaps any pending retiring alias in rs of the same (target-dom, target-gen) address space.
+  (def- retiring-alias-clash-p ((rs (list HalRetire)) (e DevInstalled)) -> bool
+    (cond ((null rs) nil)
+          ((alias-list-clash-p (halretire-aliases (car rs)) e) t)
+          (t (retiring-alias-clash-p (cdr rs) e))))
+
   ;; The physical vector bound to vector index idx of device dev, 0 when unbound.
   (def- vbind-phys ((vs (list (vec i64))) (dev i64) (idx i64)) -> i64
     (cond ((null vs) 0)
@@ -943,6 +964,8 @@
             ((and (fx= k 1) (fx> (vbind-phys (halreg-vbinds g) (haldev-dev-id d) (installreq-base q)) 0)) "ERR_STATE")
             ((clash-p g (halreg-installed g) (halgroup-group-id gr) e) (if (fx>= k 2) "ERR_ARG" "ERR_STATE"))
             ((and (fx= k 2) (clash-p g (append (reserved-iovas (halreg-retiring g) nil) (halreg-lost g)) (halgroup-group-id gr) e))
+             "ERR_ARG")
+            ((and (fx= k 3) (or (retiring-alias-clash-p (halreg-retiring g) e) (alias-list-clash-p (halreg-lost g) e)))
              "ERR_ARG")
             (t ""))))
 
@@ -1112,10 +1135,11 @@
         (ok (halreg-with-retiring g rest) (list (act (ACT-RELEASE-FRAMES) (halretire-group r) sid ep 0)))
         (ok (halreg-with-retiring g (append rest (list r))) nil))))
 
-  ;; Drop record r: its frames stay pinned (lenders get lost) and its IOVA ranges stay reserved until reset.
+  ;; Drop record r: its frames stay pinned (lenders get lost), and its IOVA ranges and the VAs of CPU aliases whose
+  ;; shootdown it still awaited stay reserved until reset.
   (def- lose ((g HalReg) (r HalRetire)) -> HalRes
     (ok (halreg-with-lost (halreg-with-retiring g (drop-retire (halreg-retiring g) (halretire-slot-id r) (halretire-slot-epoch r)))
-                          (append (halreg-lost g) (halretire-iovas r)))
+                          (append (halreg-lost g) (append (halretire-iovas r) (halretire-aliases r))))
         (list (act (ACT-LOST) (halretire-group r) (halretire-slot-id r) (halretire-slot-epoch r) 0))))
 
   ;; Invalidate under InstallLock: revoke slot sid and its descendants, then sweep their installed authority
