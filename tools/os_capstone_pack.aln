@@ -1030,6 +1030,42 @@
                      (str nb-pri) "u, " (str nb-neg) "u, " (str ng-cnt) "u },\n")))
       (render-c5-summary-rows (cdr ids) p-net p-net-neg p-hal ui-rows (cat acc row)))))
 
+;; Resolve a host pattern in AOSN1 hostmap to its big-endian IPv4 u32 literal (0 if absent).
+(def- net-hostmap-ipv4 ((hmap (list nprof/NetHostMapEntry)) (host str)) -> i64
+  (cond
+    ((null hmap) 0)
+    ((equal (nprof/nethostmapentry-host (car hmap)) host)
+     (let ((addrs (nprof/nethostmapentry-addrs (car hmap))))
+       (if (or (null addrs) (fx< (len (nprof/netaddr-bytes (car addrs))) 4))
+         0
+         (let ((b (nprof/netaddr-bytes (car addrs))))
+           (fx+ (fx* (byte b 0) 16777216)
+                (fx+ (fx* (byte b 1) 65536)
+                     (fx+ (fx* (byte b 2) 256) (byte b 3))))))))
+    (t (net-hostmap-ipv4 (cdr hmap) host))))
+
+;; Render CAP_NET_GRANTS rows directly from validated AOSN1 NetGrantSpec and hostmap entries.
+(def- render-net-grant-rows ((gs (list nprof/NetGrantSpec)) (hmap (list nprof/NetHostMapEntry)) (acc str)) -> str
+  (if (null gs)
+    acc
+    (let* ((g (car gs))
+           (ip (net-hostmap-ipv4 hmap (nprof/netgrantspec-host-pattern g)))
+           (row (cat "  { " (str (nprof/netgrantspec-grant-id g)) "u, "
+                     (str (nprof/netgrantspec-dom-id g)) "u, "
+                     (str ip) "u, "
+                     (str (nprof/netgrantspec-port-min g)) "u, "
+                     (str (nprof/netgrantspec-max-conns g)) "u, "
+                     (str (nprof/netgrantspec-zone-mask g)) "u, "
+                     (str (nprof/netgrantspec-sink-mask g)) "u, "
+                     (str (nprof/netgrantspec-scheme-mask g)) "u, "
+                     (str (nprof/netgrantspec-op-mask g)) "u, "
+                     (str (nprof/netgrantspec-flags g)) "u, "
+                     (str (nprof/netgrantspec-tls-mode g)) "u, "
+                     (str (nprof/netgrantspec-max-req-bytes g)) "u, "
+                     (str (nprof/netgrantspec-ingress-cls g)) "u, "
+                     (str (nprof/netgrantspec-ingress-sinks g)) "u },\n")))
+      (render-net-grant-rows (cdr gs) hmap (cat acc row)))))
+
 ;; Render capstone_policy_tables.h with pinned keys, digests, peer MAC, and AOSI1 descriptor table.
 (def- render-policy-header ((d CapDigests) (anc CapAnchors)) -> str
   (let* ((rel (capanchors-rel anc))
@@ -1104,6 +1140,26 @@
       (render-c5-summary-rows '(3 6 14 40 46 13) p-net p-net-neg p-hal ui-rows "")
       "};\n"
       "#define CAP_POLICY_C5_SUMMARY_LEN 6u\n\n"
+      "struct cap_net_grant_row {\n"
+      "  uint32_t grant_id;\n"
+      "  uint32_t dom_id;\n"
+      "  uint32_t dest_ip;\n"
+      "  uint16_t dest_port;\n"
+      "  uint16_t max_conns;\n"
+      "  uint32_t cap_zones;\n"
+      "  uint32_t cap_sinks;\n"
+      "  uint32_t cap_schemes;\n"
+      "  uint32_t cap_ops;\n"
+      "  uint32_t cap_flags;\n"
+      "  uint32_t cap_tls;\n"
+      "  uint32_t max_req_bytes;\n"
+      "  uint32_t ingress_cls;\n"
+      "  uint32_t ingress_sinks;\n"
+      "};\n\n"
+      "static const struct cap_net_grant_row CAP_NET_GRANTS[] = {\n"
+      (render-net-grant-rows (nprof/netpolicy-grants p-net) (nprof/netpolicy-hostmap p-net) "")
+      "};\n"
+      "#define CAP_NET_GRANTS_LEN " (str (len (nprof/netpolicy-grants p-net))) "u\n\n"
       "#endif\n")))
 
 ;; Verify generated policy header agrees with cap-aosi1-policy and cap-domain-untrusted.
