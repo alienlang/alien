@@ -1363,6 +1363,378 @@
                  (err-with-token-p (acpi/acpi-parse-dmar dmar-ov-rmrr)))
          "r2-O-L2: DMAR SATC scopes, include-all scopes/order, dup DRHD base, size align & RMRR overlap")))
 
+;; Verify FDT hardening: 1-cell ranges 32-bit wrap, 3-cell root phys.hi, disabled/reusable reserved-memory &
+;; disabled /memory, non-matching interrupt-map entry validation, and PPI reserved flag bits.
+(def- test-fdt-r3-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (rstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")))
+         ;; 1-cell parent bus ranges overflow past 2^32 (0xFFFF0000 + 0x20000)
+         (ov32-dtb (build-dtb z16
+                     (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                       (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                         (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
+                           0 (u32be-str 1)) 15 (u32be-str 1))
+                         1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1))
+                         27 (u32s-be (vec 0 4294901760 131072)))
+                       1) "d") 34 (u32s-be (vec 4096 4096))) 2) 2) 2) 9)) rstr))
+         ;; 3-cell root with non-zero phys.hi on direct child reg
+         (hi3-dtb (build-dtb z16
+                    (strbuf-to-str (pu32be (pu32be (pu32be
+                      (pfdt-prop (pfdt-name (pu32be
+                        (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 160) 1) "")
+                          0 (u32be-str 3)) 15 (u32be-str 1))
+                        1) "dev") 34 (u32s-be (vec 1 0 4096 4096))) 2) 2) 9)) rstr))
+         (s1 (chk st (and (match (fdt/fdt-parse ov32-dtb)
+                            ((res/Ok tr)
+                             (let ((nd (res/option-unwrap-or (fdt/fdt-node-by-path tr "/soc/d") (at (fdt/fdttree-nodes tr) 0))))
+                               (err-with-token-p (fdt/fdt-node-reg-translated tr nd))))
+                            ((res/Err _e) nil))
+                          (match (fdt/fdt-parse hi3-dtb)
+                            ((res/Ok tr)
+                             (let ((nd (res/option-unwrap-or (fdt/fdt-node-by-path tr "/dev") (at (fdt/fdttree-nodes tr) 0))))
+                               (err-with-token-p (fdt/fdt-node-reg-translated tr nd))))
+                            ((res/Err _e) nil)))
+                  "r3: 1-cell ranges 32-bit overflow and 3-cell root non-zero phys.hi rejected"))
+         ;; /chosen boot-secrets inside disabled or reusable /reserved-memory child rejected; disabled /memory skipped
+         (mstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")
+                    (cstr "status") (cstr "reusable") (cstr "device_type") (cstr "alienos,boot-secrets")))
+         ;; Offsets: 0:#ac 15:#sc 27:ranges 34:reg 38:status 45:reusable 54:device_type 66:alienos,boot-secrets
+         (sec-val (strbuf-to-str (pu64be (pu64be (strbuf-new 16) 1073741824) 4096)))
+         (rm-dis-dtb (build-dtb z16
+                       (strbuf-to-str (pu32be (pu32be
+                         (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                           (pu32be (pu32be (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                             (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                               (pu32be (pfdt-prop (pfdt-name (pu32be
+                                 (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 448) 1) "")
+                                   0 (u32be-str 2)) 15 (u32be-str 2))
+                                 1) "chosen") 66 sec-val) 2)
+                               1) "reserved-memory") 0 (u32be-str 2)) 15 (u32be-str 2)) 27 "")
+                             1) "sec") 34 (u32s-be (vec 0 1073741824 0 65536))) 38 (cstr "disabled")) 2) 2)
+                           1) "memory@80000000") 54 (cstr "memory")) 38 (cstr "disabled"))
+                           34 (u32s-be (vec 0 2147483648 0 65536))) 2)
+                         2) 9)) mstr))
+         (rm-reu-dtb (build-dtb z16
+                       (strbuf-to-str (pu32be (pu32be
+                         (pu32be (pu32be (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                           (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                             (pu32be (pfdt-prop (pfdt-name (pu32be
+                               (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 384) 1) "")
+                                 0 (u32be-str 2)) 15 (u32be-str 2))
+                               1) "chosen") 66 sec-val) 2)
+                             1) "reserved-memory") 0 (u32be-str 2)) 15 (u32be-str 2)) 27 "")
+                           1) "sec") 34 (u32s-be (vec 0 1073741824 0 65536))) 45 "") 2) 2)
+                         2) 9)) mstr))
+         (s2 (chk s1 (and (match (fdt/fdt-parse rm-dis-dtb)
+                            ((res/Ok tr)
+                             (and (err-with-token-p (fdt/fdt-chosen tr))
+                                  (match (fdt/fdt-memory-ranges tr) ((res/Ok rs) (fx= (len rs) 0)) ((res/Err _e) nil))))
+                            ((res/Err _e) nil))
+                          (match (fdt/fdt-parse rm-reu-dtb)
+                            ((res/Ok tr) (err-with-token-p (fdt/fdt-chosen tr)))
+                            ((res/Err _e) nil)))
+                  "r3: disabled/reusable /reserved-memory rejected for boot-secrets & disabled /memory skipped"))
+         ;; Non-matching interrupt-map entry with invalid SPI #999 rejected; PPI reserved flag bits rejected
+         (istr (cat (cstr "compatible") (cstr "#interrupt-cells") (cstr "interrupt-controller")
+                    (cstr "phandle") (cstr "#address-cells") (cstr "interrupt-map-mask") (cstr "interrupt-map")))
+         ;; Offsets: 0:compatible 11:#interrupt-cells 28:interrupt-controller 49:phandle
+         ;; 57:#address-cells 72:interrupt-map-mask 91:interrupt-map
+         (imap-bad (build-dtb z16
+                     (strbuf-to-str (pu32be (pu32be
+                       (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                         (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                           (pfdt-name (pu32be (strbuf-new 320) 1) "")
+                           1) "pcie") 57 (u32be-str 3)) 11 (u32be-str 1))
+                           72 (u32s-be (vec 63488 0 0 7)))
+                           91 (u32s-be (vec 0 0 0 1 1 0 3 4 2048 0 0 2 1 0 999 4))) 2)
+                         1) "gic") 0 (cstr "arm,gic-v3")) 11 (u32be-str 3)) 28 "") 49 (u32be-str 1)) 2)
+                       2) 9)) istr)))
+    (chk s2 (and (match (fdt/fdt-parse imap-bad)
+                   ((res/Ok tr)
+                    (let ((nx (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie") (at (fdt/fdttree-nodes tr) 0))))
+                      (err-with-token-p (fdt/fdt-resolve-pci-intx tr nx (vec 0 0 0) 1))))
+                   ((res/Err _e) nil))
+                 (err-with-token-p (fdt/fdt-decode-gicv3-irq (vec 1 14 65540)))
+                 (err-with-token-p (fdt/fdt-decode-gicv3-irq (vec 1 14 20)))
+                 (res/ok-p (fdt/fdt-decode-gicv3-irq (vec 1 14 3844))))
+         "r3: non-matching bad interrupt-map entry and PPI reserved flag bits rejected")))
+
+;; Verify ACPI hardening: overlapping DRHD MMIO ranges, MADT MMIO address validation, aperture bounds,
+;; and FADT RESET_REG_SUP flag gating.
+(def- test-acpi-r3-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((dmar-hdr (strbuf-to-str (pzeros (pb (pb (strbuf-new 12) 38) 1) 10)))
+         ;; Overlapping DRHDs: 16 KiB at 0xFED90000 (sz-pow=2) + 4 KiB at 0xFED91000 (sz-pow=0), both orders
+         (drhd-16k (strbuf-to-str (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 0) 16) 0) 2) 0) 4275634176)))
+         (drhd-in (strbuf-to-str (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 0) 16) 0) 0) 0) 4275638272)))
+         (drhd-adj (strbuf-to-str (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 0) 16) 0) 0) 0) 4275650560)))
+         (dmar-ov1 (build-sdt "DMAR" 1 (cat dmar-hdr drhd-16k drhd-in)))
+         (dmar-ov2 (build-sdt "DMAR" 1 (cat dmar-hdr drhd-in drhd-16k)))
+         (dmar-ok (build-sdt "DMAR" 1 (cat dmar-hdr drhd-16k drhd-adj)))
+         (s1 (chk st (and (err-with-token-p (acpi/acpi-parse-dmar dmar-ov1))
+                          (err-with-token-p (acpi/acpi-parse-dmar dmar-ov2))
+                          (res/ok-p (acpi/acpi-parse-dmar dmar-ok)))
+                  "r3: overlapping DRHD MMIO ranges rejected (both orders); adjacent accepted"))
+         ;; MADT MMIO bounds: IOAPIC unaligned, GICD zero, GICR zero-len/unaligned, ITS unaligned
+         (mhdr (strbuf-to-str (pu32le (pu32le (strbuf-new 8) 4276092928) 1)))
+         (madt-bad-ioapic (build-sdt "APIC" 5 (cat mhdr (strbuf-to-str
+                            (pu32le (pu32le (pb (pb (pb (pb (strbuf-new 12) 1) 12) 2) 0) 4273995780) 0)))))
+         (madt-bad-gicd (build-sdt "APIC" 5 (cat mhdr (strbuf-to-str
+                          (pzeros (pb (pu32le (pu64le (pu32le (pu16le (pb (pb (strbuf-new 24) 12) 24) 0) 0) 0) 0) 3) 3)))))
+         (madt-bad-gicr (build-sdt "APIC" 5 (cat mhdr (strbuf-to-str
+                          (pu32le (pu64le (pu16le (pb (pb (strbuf-new 16) 14) 16) 0) 134873088) 0)))))
+         (madt-ok-gicr (build-sdt "APIC" 5 (cat mhdr (strbuf-to-str
+                         (pu32le (pu64le (pu16le (pb (pb (strbuf-new 16) 14) 16) 0) 134873088) 65536)))))
+         (madt-bad-its (build-sdt "APIC" 5 (cat mhdr (strbuf-to-str
+                         (pu32le (pu64le (pu32le (pu16le (pb (pb (strbuf-new 20) 15) 20) 0) 0) 135266305) 0)))))
+         (s2 (chk s1 (and (err-with-token-p (acpi/acpi-parse-madt madt-bad-ioapic))
+                          (err-with-token-p (acpi/acpi-parse-madt madt-bad-gicd))
+                          (err-with-token-p (acpi/acpi-parse-madt madt-bad-gicr))
+                          (res/ok-p (acpi/acpi-parse-madt madt-ok-gicr))
+                          (err-with-token-p (acpi/acpi-parse-madt madt-bad-its)))
+                  "r3: MADT IOAPIC/GICD/GICR/ITS MMIO address bounds enforced"))
+         ;; GAS zero-addr / negative aperture denied; FADT RESET_REG_SUP=0 omits reset-reg
+         (g-zero (acpi/make-acpigas 0 32 0 3 0))
+         (g-ok (acpi/make-acpigas 0 32 0 3 4096))
+         (ap-zero (vec (acpi/make-acpiaperture 0 0 65536)))
+         (ap-neg (vec (acpi/make-acpiaperture 0 -4096 65536)))
+         (f-norst (fix-checksum (set-byte (build-fadt 256 t) 113 0) 9 256)))
+    (chk s2 (and (not (acpi/acpi-gas-in-apertures-p g-zero ap-zero))
+                 (not (acpi/acpi-gas-in-apertures-p g-ok ap-neg))
+                 (match (acpi/acpi-parse-fadt f-norst)
+                   ((res/Ok f) (and (not (acpi/acpifadt-reset-reg-sup f))
+                                    (res/none-p (acpi/acpifadt-reset-reg f))
+                                    (fx= (acpi/acpifadt-reset-value f) 0)))
+                   ((res/Err _e) nil)))
+         "r3: zero-addr GAS/negative aperture denied and FADT RESET_REG_SUP=0 omits reset-reg")))
+
+;; Conditionally append a property to an FDT structure strbuf.
+(def- opt-pfdt-prop ((b !strbuf) (has-p bool) (noff i64) (val str)) -> !strbuf
+  (if has-p (pfdt-prop b noff val) b))
+
+;; Build a /chosen boot-secrets + /reserved-memory DTB with configurable parent/child status bytes.
+(def- mk-r3-sec-dtb ((rm-has bool) (rm-st str) (ch-has bool) (ch-st str)) -> str
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (mstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")
+                    (cstr "status") (cstr "alienos,boot-secrets")))
+         ;; Offsets: 0:#ac 15:#sc 27:ranges 34:reg 38:status 45:alienos,boot-secrets
+         (sec-val (strbuf-to-str (pu64be (pu64be (strbuf-new 16) 1073741824) 4096))))
+    (build-dtb z16
+      (strbuf-to-str
+        (pu32be (pu32be (pu32be (pu32be
+          (opt-pfdt-prop
+            (pfdt-prop (pfdt-name (pu32be
+              (opt-pfdt-prop
+                (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                  (pu32be (pfdt-prop (pfdt-name (pu32be
+                    (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 448) 1) "")
+                      0 (u32be-str 2)) 15 (u32be-str 2))
+                    1) "chosen") 45 sec-val) 2)
+                  1) "reserved-memory") 0 (u32be-str 2)) 15 (u32be-str 2)) 27 "")
+                rm-has 38 rm-st)
+              1) "sec") 34 (u32s-be (vec 0 1073741824 0 65536)))
+            ch-has 38 ch-st)
+          2) 2) 2) 9))
+      mstr)))
+
+;; Verify additional FDT r3 mutant-killing & MED-1/LOW-1 cases (1-cell child/root wrap, exact 2^32,
+;; nested 3-cell root, parent/child status aliases, malformed status, and non-okay status values).
+(def- test-fdt-r3-extra ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (rstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")
+                    (cstr "device_type") (cstr "status")))
+         ;; Offsets: 0:#ac 15:#sc 27:ranges 34:reg 38:device_type 50:status
+         ;; r02: 1-cell child wrap (0xFFFF0000 + 0x20000) under 2-cell root -> rejected
+         (r02-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 2)) 15 (u32be-str 2))
+                      1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1)) 27 (u32s-be (vec 4294901760 0 268435456 131072)))
+                    1) "d") 34 (u32s-be (vec 4294905856 4096))) 2) 2) 2) 9)) rstr))
+         ;; r03 / r16: exact 2^32 end on 1-cell child and 1-cell parent -> accepted
+         (r03-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
+                      1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1)) 27 (u32s-be (vec 4026531840 4026531840 268435456)))
+                    1) "d") 34 (u32s-be (vec 4294963200 4096))) 2) 2) 2) 9)) rstr))
+         (r16-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
+                      1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1)) 27 (u32s-be (vec 0 4294901760 65536)))
+                    1) "d") 34 (u32s-be (vec 61440 4096))) 2) 2) 2) 9)) rstr))
+         ;; r05 / r06 (MED-1): 1-cell root direct reg and /memory crossing 2^32 -> rejected
+         (r05-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
+                    (pfdt-prop (pfdt-name (pu32be
+                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 160) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
+                      1) "dev") 34 (u32s-be (vec 4294963200 8192))) 2) 2) 9)) rstr))
+         (r06-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
+                    (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 192) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
+                      1) "memory@c0000000") 38 (cstr "memory")) 34 (u32s-be (vec 3221225472 2147483648))) 2) 2) 9)) rstr))
+         ;; r08 / r10 (LOW-1): 3-cell root via nested identity bus or ranges bus -> rejected
+         (r08-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 3)) 15 (u32be-str 2))
+                      1) "bus") 0 (u32be-str 3)) 15 (u32be-str 2)) 27 "")
+                    1) "dev") 34 (u32s-be (vec 33554432 0 4096 0 4096))) 2) 2) 2) 9)) rstr))
+         (r10-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 3)) 15 (u32be-str 1))
+                      1) "bus") 0 (u32be-str 1)) 15 (u32be-str 1)) 27 (u32s-be (vec 0 1 0 0 65536)))
+                    1) "dev") 34 (u32s-be (vec 4096 256))) 2) 2) 2) 9)) rstr))
+         ;; n03: /memory with status="reserved" skipped
+         (n03-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
+                    (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 192) 1) "") 0 (u32be-str 2)) 15 (u32be-str 2))
+                      1) "memory@80000000") 38 (cstr "memory")) 34 (u32s-be (vec 0 2147483648 0 65536)))
+                      50 (cstr "reserved")) 2) 2) 9)) rstr))
+         (s1 (chk st (and (match (fdt/fdt-parse r02-dtb)
+                            ((res/Ok tr) (err-with-token-p (fdt/fdt-node-reg-translated tr
+                                           (res/option-unwrap-or (fdt/fdt-node-by-path tr "/soc/d") (at (fdt/fdttree-nodes tr) 0)))))
+                            ((res/Err _e) nil))
+                          (match (fdt/fdt-parse r03-dtb)
+                            ((res/Ok tr) (match (fdt/fdt-node-reg-translated tr
+                                           (res/option-unwrap-or (fdt/fdt-node-by-path tr "/soc/d") (at (fdt/fdttree-nodes tr) 0)))
+                                           ((res/Ok rs) (and (fx= (len rs) 1) (fx= (fdt/fdtrange-base (at rs 0)) 4294963200)))
+                                           ((res/Err _e) nil)))
+                            ((res/Err _e) nil))
+                          (match (fdt/fdt-parse r16-dtb)
+                            ((res/Ok tr) (match (fdt/fdt-node-reg-translated tr
+                                           (res/option-unwrap-or (fdt/fdt-node-by-path tr "/soc/d") (at (fdt/fdttree-nodes tr) 0)))
+                                           ((res/Ok rs) (and (fx= (len rs) 1) (fx= (fdt/fdtrange-base (at rs 0)) 4294963200)))
+                                           ((res/Err _e) nil)))
+                            ((res/Err _e) nil))
+                          (match (fdt/fdt-parse r05-dtb)
+                            ((res/Ok tr) (err-with-token-p (fdt/fdt-node-reg-translated tr
+                                           (res/option-unwrap-or (fdt/fdt-node-by-path tr "/dev") (at (fdt/fdttree-nodes tr) 0)))))
+                            ((res/Err _e) nil))
+                          (match (fdt/fdt-parse r06-dtb)
+                            ((res/Ok tr) (err-with-token-p (fdt/fdt-memory-ranges tr)))
+                            ((res/Err _e) nil))
+                          (match (fdt/fdt-parse r08-dtb)
+                            ((res/Ok tr) (err-with-token-p (fdt/fdt-node-reg-translated tr
+                                           (res/option-unwrap-or (fdt/fdt-node-by-path tr "/bus/dev") (at (fdt/fdttree-nodes tr) 0)))))
+                            ((res/Err _e) nil))
+                          (match (fdt/fdt-parse r10-dtb)
+                            ((res/Ok tr) (err-with-token-p (fdt/fdt-node-reg-translated tr
+                                           (res/option-unwrap-or (fdt/fdt-node-by-path tr "/bus/dev") (at (fdt/fdttree-nodes tr) 0)))))
+                            ((res/Err _e) nil)))
+                  "r3: 1-cell child/root wrap, exact 2^32 end, and nested 3-cell root checks")))
+    (chk s1 (and (match (fdt/fdt-parse (mk-r3-sec-dtb nil "" t (cstr "ok")))
+                   ((res/Ok tr) (res/ok-p (fdt/fdt-chosen tr))) ((res/Err _e) nil))
+                 (match (fdt/fdt-parse (mk-r3-sec-dtb t (cstr "ok") nil ""))
+                   ((res/Ok tr) (res/ok-p (fdt/fdt-chosen tr))) ((res/Err _e) nil))
+                 (match (fdt/fdt-parse (mk-r3-sec-dtb t (cstr "disabled") nil ""))
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-chosen tr))) ((res/Err _e) nil))
+                 (match (fdt/fdt-parse (mk-r3-sec-dtb nil "" t "okay"))
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-chosen tr))) ((res/Err _e) nil))
+                 (match (fdt/fdt-parse (mk-r3-sec-dtb nil "" t (cat (cstr "okay") (cstr "x"))))
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-chosen tr))) ((res/Err _e) nil))
+                 (match (fdt/fdt-parse (mk-r3-sec-dtb nil "" t (cstr "fail")))
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-chosen tr))) ((res/Err _e) nil))
+                 (match (fdt/fdt-parse (mk-r3-sec-dtb nil "" t (cstr "reserved")))
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-chosen tr))) ((res/Err _e) nil))
+                 (match (fdt/fdt-parse (mk-r3-sec-dtb nil "" t (cstr "")))
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-chosen tr))) ((res/Err _e) nil))
+                 (match (fdt/fdt-parse n03-dtb)
+                   ((res/Ok tr) (match (fdt/fdt-memory-ranges tr) ((res/Ok rs) (fx= (len rs) 0)) ((res/Err _e) nil)))
+                   ((res/Err _e) nil)))
+         "r3: /reserved-memory parent/child status ok-alias, malformed, fail/reserved/empty checks")))
+
+;; Build an interrupt-map DTB with two parent controllers (phandle 1 with #ac=2, phandle 2 configurable).
+(def- mk-imap-cache-dtb ((map-cells (vec i64)) (p2-compat str) (p2-ic i64) (p2-ctl bool)) -> str
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (istr (cat (cstr "compatible") (cstr "#interrupt-cells") (cstr "interrupt-controller")
+                    (cstr "phandle") (cstr "#address-cells") (cstr "interrupt-map-mask") (cstr "interrupt-map"))))
+    ;; Offsets: 0:compatible 11:#interrupt-cells 28:interrupt-controller 49:phandle
+    ;; 57:#address-cells 72:interrupt-map-mask 91:interrupt-map
+    (build-dtb z16
+      (strbuf-to-str (pu32be (pu32be
+        (pu32be (opt-pfdt-prop (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+          (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+            (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+              (pfdt-name (pu32be (strbuf-new 512) 1) "")
+              1) "pcie") 57 (u32be-str 3)) 11 (u32be-str 1))
+              72 (u32s-be (vec 63488 0 0 7))) 91 (u32s-be map-cells)) 2)
+            1) "gic") 0 (cstr "arm,gic-v3")) 11 (u32be-str 3)) 28 "") 49 (u32be-str 1)) 57 (u32be-str 2)) 2)
+          1) "gic2") 0 (cstr p2-compat)) 11 (u32be-str p2-ic)) 49 (u32be-str 2)) p2-ctl 28 "") 2)
+        2) 9)) istr)))
+
+;; Verify R281 LOW-1 interrupt-map parent cache hit/switch, #address-cells=2, truncation, and controller checks.
+(def- test-fdt-imap-cache ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((ok-dtb (mk-imap-cache-dtb
+                   (vec 0 0 0 1 1 0 0 0 3 4   0 0 0 2 1 0 0 0 4 4   2048 0 0 1 2 0 5 4)
+                   "arm,gic-v3" 3 t))
+         (trunc-dtb (mk-imap-cache-dtb
+                      (vec 0 0 0 1 1 0 0 0 3 4   0 0 0 2 1 0 0 0 4)
+                      "arm,gic-v3" 3 t))
+         (noctl-dtb (mk-imap-cache-dtb (vec 0 0 0 1 2 0 3 4) "arm,gic-v3" 3 nil))
+         (gicv2-dtb (mk-imap-cache-dtb (vec 0 0 0 1 2 0 3 4) "arm,gic-400" 3 t))
+         (gpio-dtb (mk-imap-cache-dtb (vec 0 0 0 1 2 0 3) "arm,pl061" 2 t))
+         (s1 (chk st (match (fdt/fdt-parse ok-dtb)
+                       ((res/Ok tr)
+                        (let ((nx (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie") (at (fdt/fdttree-nodes tr) 0))))
+                          (and (match (fdt/fdt-resolve-pci-intx tr nx (vec 0 0 0) 1) ((res/Ok q) (fx= (fdt/fdtirq-intid q) 35)) ((res/Err _e) nil))
+                               (match (fdt/fdt-resolve-pci-intx tr nx (vec 0 0 0) 2) ((res/Ok q) (fx= (fdt/fdtirq-intid q) 36)) ((res/Err _e) nil))
+                               (match (fdt/fdt-resolve-pci-intx tr nx (vec 2048 0 0) 1) ((res/Ok q) (fx= (fdt/fdtirq-intid q) 37)) ((res/Err _e) nil)))))
+                       ((res/Err _e) nil))
+                  "r3: interrupt-map parent cache hit (#ac=2, multi-pin mask) and parent switch")))
+    (chk s1 (and (match (fdt/fdt-parse trunc-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-resolve-pci-intx tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie") (at (fdt/fdttree-nodes tr) 0)) (vec 0 0 0) 1)))
+                   ((res/Err _e) nil))
+                 (match (fdt/fdt-parse noctl-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-resolve-pci-intx tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie") (at (fdt/fdttree-nodes tr) 0)) (vec 0 0 0) 1)))
+                   ((res/Err _e) nil))
+                 (match (fdt/fdt-parse gicv2-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-resolve-pci-intx tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie") (at (fdt/fdttree-nodes tr) 0)) (vec 0 0 0) 1)))
+                   ((res/Err _e) nil))
+                 (match (fdt/fdt-parse gpio-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-resolve-pci-intx tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie") (at (fdt/fdttree-nodes tr) 0)) (vec 0 0 0) 1)))
+                   ((res/Err _e) nil)))
+         "r3: interrupt-map cached-row truncation and non-controller/GICv2/GPIO parents rejected")))
+
+;; Build a minimal 80-byte MADT GICC (type 11) entry with given phys and gicr bases.
+(def- mk-r3-gicc ((phys i64) (gicr i64)) -> str
+  (strbuf-to-str (pzeros (pu64le (pu64le (pu32le (pu64le (pu64le (pu64le (pu64le (pu32le (pu32le (pu32le
+    (pu32le (pu32le (pu16le (pb (pb (strbuf-new 80) 11) 80) 0) 0) 0) 1) 0) 0)
+    0) phys) 0) 0) 0) gicr) 0) 4)))
+
+;; Verify additional ACPI r3 mutant-killing cases (MADT 2^52, LAPIC override, GICC zero/bounds,
+;; GICR alignment/end-at-2^52, and GAS space-id restriction).
+(def- test-acpi-r3-extra ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((mhdr (strbuf-to-str (pu32le (pu32le (strbuf-new 8) 4276092928) 1)))
+         (mhdr0 (strbuf-to-str (pu32le (pu32le (strbuf-new 8) 0) 0)))
+         (b52 4503599627370496)
+         (b52-4k 4503599627366400)
+         (gicd-ok (strbuf-to-str (pzeros (pb (pu32le (pu64le (pu32le (pu16le (pb (pb (strbuf-new 24) 12) 24) 0) 0) 134217728) 0) 3) 3)))
+         (gicd-b52 (strbuf-to-str (pzeros (pb (pu32le (pu64le (pu32le (pu16le (pb (pb (strbuf-new 24) 12) 24) 0) 0) b52) 0) 3) 3)))
+         (ovr-ok (strbuf-to-str (pu64le (pu16le (pb (pb (strbuf-new 12) 5) 12) 0) 4276092928)))
+         (ovr-z (strbuf-to-str (pu64le (pu16le (pb (pb (strbuf-new 12) 5) 12) 0) 0)))
+         (ovr-mis (strbuf-to-str (pu64le (pu16le (pb (pb (strbuf-new 12) 5) 12) 0) 4276094976)))
+         (ovr-b52 (strbuf-to-str (pu64le (pu16le (pb (pb (strbuf-new 12) 5) 12) 0) b52)))
+         (gicr-mislen (strbuf-to-str (pu32le (pu64le (pu16le (pb (pb (strbuf-new 16) 14) 16) 0) 134873088) 16121857)))
+         (gicr-past52 (strbuf-to-str (pu32le (pu64le (pu16le (pb (pb (strbuf-new 16) 14) 16) 0) b52-4k) 8192)))
+         (gicr-at52 (strbuf-to-str (pu32le (pu64le (pu16le (pb (pb (strbuf-new 16) 14) 16) 0) b52-4k) 4096)))
+         (s1 (chk st (and (res/ok-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr ovr-ok))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr ovr-z))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr ovr-mis))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr ovr-b52))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr0 gicd-b52))))
+                          (res/ok-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr0 (mk-r3-gicc 0 0) gicd-ok))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr0 (mk-r3-gicc 738390020 0) gicd-ok))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr0 (mk-r3-gicc 0 b52) gicd-ok))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr0 (mk-r3-gicc 72057594037927936 0) gicd-ok))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr0 gicd-ok gicr-mislen))))
+                          (err-with-token-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr0 gicd-ok gicr-past52))))
+                          (res/ok-p (acpi/acpi-parse-madt (build-sdt "APIC" 5 (cat mhdr0 gicd-ok gicr-at52)))))
+                  "r3: MADT LAPIC override, GICv3 zero-addr GICC accept, GICC/GICD/GICR 2^52 & align bounds"))
+         (g-sp2 (acpi/make-acpigas 2 32 0 3 4096))
+         (ap-sp2 (vec (acpi/make-acpiaperture 2 0 65536))))
+    (chk s1 (not (acpi/acpi-gas-in-apertures-p g-sp2 ap-sp2))
+         "r3: non-mem/io GAS space-id (PCI config space 2) rejected by acpi-gas-in-apertures-p")))
+
 ;; ---------------------------------------------------------------------------
 ;; 10. Arm64 GICv3, Generic Timer & PSCI deterministic model & fuzz tests
 ;; ---------------------------------------------------------------------------
@@ -2460,19 +2832,24 @@
          (s4 (test-fdt-regressions s3))
          (s5 (test-fdt-irq-and-std-regressions s4))
          (s6 (test-fdt-r2-regressions s5))
-         (s7 (test-acpi-c4 s6))
-         (s8 (test-acpi-tables s7))
-         (s9 (test-acpi-adversarial s8))
-         (s10 (test-acpi-regressions s9))
-         (s11 (test-acpi-r2-regressions s10))
-         (s12 (test-fuzz s11))
-         (s13 (test-gic-distributor s12))
-         (s14 (test-gic-redist-cpu-timer s13))
-         (s15 (test-psci s14))
-         (s16 (test-arm64-indeterminate-tags s15))
-         (s17 (test-arm64-totality s16))
-         (s18 (test-arm64-fuzz s17))
-         (passed (car s18))
-         (failed (cdr s18)))
+         (s7 (test-fdt-r3-regressions s6))
+         (s7b (test-fdt-r3-extra s7))
+         (s7c (test-fdt-imap-cache s7b))
+         (s8 (test-acpi-c4 s7c))
+         (s9 (test-acpi-tables s8))
+         (s10 (test-acpi-adversarial s9))
+         (s11 (test-acpi-regressions s10))
+         (s12 (test-acpi-r2-regressions s11))
+         (s13 (test-acpi-r3-regressions s12))
+         (s13b (test-acpi-r3-extra s13))
+         (s14 (test-fuzz s13b))
+         (s15 (test-gic-distributor s14))
+         (s16 (test-gic-redist-cpu-timer s15))
+         (s17 (test-psci s16))
+         (s18 (test-arm64-indeterminate-tags s17))
+         (s19 (test-arm64-totality s18))
+         (s20 (test-arm64-fuzz s19))
+         (passed (car s20))
+         (failed (cdr s20)))
     (print (cat "[ahal-5-platform] passed=" (str passed) " failed=" (str failed)))
     (if (fx= failed 0) 0 1)))
