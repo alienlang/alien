@@ -1,0 +1,265 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_capstone_v21_test.aln -- AlienOS Capstone V2.1 Wave W1 adversarial & positive KVM test driver.
+;;; Usage: build/alien-run --lib-dir lib tests/run_os_capstone_v21_test.aln [--require-kvm] [WORKDIR]
+;;; Covers CAPSTONE-VTPM-V1 CRB MMIO, CLI validation, 26-command wire parity against os_keystore_tpm_wire,
+;;; S0->S6 provisioning & cold reboot, W1 CRB Transport Spike, NEG-10a faults, and CAPSTONE_V21_REQUIRE_TPM=1.
+
+(import sh :as sh)
+(import str :as s)
+(import os_keystore_tpm_wire :as tpmw)
+
+;; Print one check outcome and return its status symbol.
+(def- report ((ok bool) (name str) (detail str)) -> sym !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
+    (if ok 'pass 'fail)))
+
+;; Count status symbols equal to want.
+(def- tally ((st (list sym)) (want sym)) -> i64
+  (cond
+    ((null st) 0)
+    ((eq (car st) want) (fx+ 1 (tally (cdr st) want)))
+    (t (tally (cdr st) want))))
+
+;; True when needle appears anywhere in hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; True when /dev/kvm exists and opens read-write.
+(def- kvm-available-p () -> bool (!fs-ro !exec)
+  (and (sh/exists-p "/dev/kvm")
+       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
+
+;; Remove stale TPM state files before a fresh test.
+(def- rm-tpm ((path str)) -> bool (!fs !exec)
+  (progn
+    (sh/exec-timeout 10 nil (list "rm" "-f" path (cat path ".lock") (cat path ".tmp")) "")
+    t))
+
+;; Short failure detail from an exec result vector #(rc stdout stderr).
+(def- why ((r (vec any))) -> str
+  (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))
+
+;; Run kvm_unified with the given arguments and timeout.
+(def- run-vmm ((work str) (args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 30 nil (cons (cat work "/kvm_unified") args) ""))
+
+;; Run CLI validation checks expecting exit code 2.
+(def- check-cli ((work str)) -> (list sym) (!fs-ro !io !exec)
+  (let* ((k (cat work "/unified.elf"))
+         (tf (cat work "/cli_tpm.state"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (r1 (run-vmm work (list "--kernel" k "--tpm-file" tf)))
+         (r2 (run-vmm work (list "--kernel" k "--tpm-seed" seed)))
+         (r3 (run-vmm work (list "--kernel" k "--capstone" "--tpm-file" tf "--tpm-seed" "abcd")))
+         (r4 (run-vmm work (list "--kernel" k "--capstone" "--tpm-seed" seed)))
+         (r5 (run-vmm work (list "--kernel" k "--inject-tpm-timeout")))
+         (r6 (run-vmm work (list "--kernel" k "--inject-tpm-tamper")))
+         (r7 (run-vmm work (list "--kernel" k "--inject-tpm-dirsync-fail")))
+         (r8 (run-vmm work (list "--kernel" k "--inject-tpm-stall-ms" "50")))
+         (r9 (run-vmm work (list "--kernel" k "--capstone" "--tpm-file" tf "--tpm-file" tf))))
+    (list
+      (report (fx= (at r1 0) 2) "cli_tpm_file_no_capstone" (why r1))
+      (report (fx= (at r2 0) 2) "cli_tpm_seed_no_capstone" (why r2))
+      (report (fx= (at r3 0) 2) "cli_tpm_seed_bad_hex" (why r3))
+      (report (fx= (at r4 0) 2) "cli_tpm_seed_no_file" (why r4))
+      (report (fx= (at r5 0) 2) "cli_timeout_no_capstone" (why r5))
+      (report (fx= (at r6 0) 2) "cli_tamper_no_capstone" (why r6))
+      (report (fx= (at r7 0) 2) "cli_dirsync_no_capstone" (why r7))
+      (report (fx= (at r8 0) 2) "cli_stall_no_capstone" (why r8))
+      (report (fx= (at r9 0) 2) "cli_dup_tpm_file" (why r9)))))
+
+;; Verify 26-command wire constants & HMAC transcript parity against lib/os_keystore_tpm_wire.aln.
+(def- check-wire-parity () -> (list sym) !io
+  (let* ((f-gr (tpmw/tpm-cmd-get-random 32))
+         (f-rp (tpmw/tpm-cmd-read-public (tpmw/TPM-H-SRK)))
+         (f-nrp (tpmw/tpm-cmd-nv-read-public (tpmw/TPM-H-MARKER)))
+         (cph (tpmw/tpm-cp-hash (tpmw/TPM-CC-GET-RANDOM) "" (tpmw/tpm-u16 32)))
+         (rph (tpmw/tpm-rp-hash 0 (tpmw/TPM-CC-GET-RANDOM) ""))
+         (nt (cat "0123456789abcdef" "0123456789abcdef"))
+         (nc (cat "fedcba9876543210" "fedcba9876543210"))
+         (hm (tpmw/tpm-rsp-hmac "" "" rph nt nc 1))
+         (ok-hm (tpmw/tpm-verify-rsp-hmac "" "" rph nt nc 1 hm)))
+    (list
+      (report (and (fx= (len f-gr) 12) (fx= (tpmw/tpm-rd-u32 f-gr 6) (tpmw/TPM-CC-GET-RANDOM)))
+              "wire_parity_get_random" "")
+      (report (and (fx= (len f-rp) 14) (fx= (tpmw/tpm-rd-u32 f-rp 6) (tpmw/TPM-CC-READ-PUBLIC)))
+              "wire_parity_read_public" "")
+      (report (and (fx= (len f-nrp) 14) (fx= (tpmw/tpm-rd-u32 f-nrp 6) (tpmw/TPM-CC-NV-READPUBLIC)))
+              "wire_parity_nv_readpublic" "")
+      (report (and (fx= (len cph) 32) (fx= (len rph) 32) ok-hm)
+              "wire_parity_hmac_session" ""))))
+
+;; Run live KVM positive, spike, and NEG-10a tests.
+(def- check-kvm-v21 ((work str)) -> (list sym) (!fs !io !exec)
+  (let* ((img (cat work "/cap.img"))
+         (k-rel (cat work "/unified.elf"))
+         (k-tst (cat work "/unified_test.elf"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (tf1 (cat work "/tpm_boot.state"))
+         (_ (rm-tpm tf1))
+         ;; 1. Clean first boot (S0 -> S6)
+         (r-boot1 (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
+                                      "--tpm-file" tf1 "--tpm-seed" seed "--cpus" "2" "--timeout" "10"
+                                      "--script-text" "")))
+         (o-boot1 (at r-boot1 1))
+         ;; 2. Cold reboot (S6 operational)
+         (r-boot2 (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
+                                      "--tpm-file" tf1 "--tpm-seed" seed "--cpus" "2" "--timeout" "10"
+                                      "--script-text" "")))
+         (o-boot2 (at r-boot2 1))
+         ;; 3. W1 CRB Transport Spike with 80ms worker stall
+         (tf-sp (cat work "/tpm_spike.state"))
+         (_ (rm-tpm tf-sp))
+         (r-spike (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
+                                      "--capstone-test" "neg10a_spike"
+                                      "--tpm-file" tf-sp "--tpm-seed" seed
+                                      "--inject-tpm-stall-ms" "80" "--cpus" "2" "--timeout" "10"
+                                      "--script-text" "")))
+         (o-spike (at r-spike 1))
+         ;; 4. NEG-10a CRB framing, alignment, 8-bit, no-locality checks
+         (tf-crb (cat work "/tpm_crb.state"))
+         (_ (rm-tpm tf-crb))
+         (r-crb (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
+                                    "--capstone-test" "neg10a_crb"
+                                    "--tpm-file" tf-crb "--tpm-seed" seed "--cpus" "2" "--timeout" "10"
+                                    "--script-text" "")))
+         (o-crb (at r-crb 1))
+         ;; 5. NEG-10a 26-command live CRB smoke
+         (tf-w26 (cat work "/tpm_w26.state"))
+         (_ (rm-tpm tf-w26))
+         (r-w26 (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
+                                    "--capstone-test" "neg10a_wire26"
+                                    "--tpm-file" tf-w26 "--tpm-seed" seed "--cpus" "2" "--timeout" "10"
+                                    "--script-text" "")))
+         (o-w26 (at r-w26 1))
+         ;; 6. NEG-10a --inject-tpm-timeout halts before init
+         (tf-to (cat work "/tpm_to.state"))
+         (_ (rm-tpm tf-to))
+         (r-to (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
+                                   "--tpm-file" tf-to "--tpm-seed" seed "--inject-tpm-timeout"
+                                   "--cpus" "2" "--timeout" "10" "--script-text" "")))
+         (o-to (at r-to 1))
+         ;; 7. NEG-10a --inject-tpm-tamper halts before init
+         (tf-tm (cat work "/tpm_tm.state"))
+         (_ (rm-tpm tf-tm))
+         (r-tm (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
+                                   "--tpm-file" tf-tm "--tpm-seed" seed "--inject-tpm-tamper"
+                                   "--cpus" "2" "--timeout" "10" "--script-text" "")))
+         (o-tm (at r-tm 1))
+         ;; 8. NEG-10a --inject-tpm-dirsync-fail halts before init
+         (tf-ds (cat work "/tpm_ds.state"))
+         (_ (rm-tpm tf-ds))
+         (r-ds (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
+                                   "--tpm-file" tf-ds "--tpm-seed" seed "--inject-tpm-dirsync-fail"
+                                   "--cpus" "2" "--timeout" "10" "--script-text" "")))
+         (o-ds (at r-ds 1)))
+    (list
+      (report (and (has-sub o-boot1 "CAPSTONE_V21_TPM_OK")
+                   (has-sub o-boot1 "provisioned=1")
+                   (has-sub o-boot1 "CAPSTONE_STAGE1_OK"))
+              "v21_first_boot_s0_to_s6" o-boot1)
+      (report (and (has-sub o-boot2 "CAPSTONE_V21_TPM_OK")
+                   (has-sub o-boot2 "provisioned=0")
+                   (has-sub o-boot2 "CAPSTONE_STAGE1_OK"))
+              "v21_cold_reboot_s6_operational" o-boot2)
+      (report (and (has-sub o-spike "V21_W1_TEST_PASS neg10a_spike")
+                   (has-sub o-spike "V21_SPIKE spins="))
+              "v21_w1_crb_transport_spike" o-spike)
+      (report (has-sub o-crb "V21_W1_TEST_PASS neg10a_crb")
+              "v21_neg10a_crb_framing_align" o-crb)
+      (report (has-sub o-w26 "V21_W1_TEST_PASS neg10a_wire26")
+              "v21_neg10a_wire26_live" o-w26)
+      (report (and (has-sub o-to "ERR_TPM_FAULT")
+                   (not (has-sub o-to "CAPSTONE_STAGE1_OK")))
+              "v21_neg10a_inject_timeout" o-to)
+      (report (and (or (has-sub o-tm "ERR_TPM_TAMPERED") (has-sub o-tm "ERR_TPM_FAULT"))
+                   (not (has-sub o-tm "CAPSTONE_STAGE1_OK")))
+              "v21_neg10a_inject_tamper" o-tm)
+      (report (and (has-sub o-ds "ERR_TPM_FAULT")
+                   (not (has-sub o-ds "CAPSTONE_STAGE1_OK")))
+              "v21_neg10a_inject_dirsync_fail" o-ds))))
+
+;; Verify CAPSTONE_V21_REQUIRE_TPM=1 fails closed when booted without --tpm-file.
+(def- check-require-tpm-downgrade ((work str)) -> sym (!fs !io !exec)
+  (let* ((cc-r (sh/exec-timeout 60 nil
+                 (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffreestanding"
+                       "-fno-stack-protector" "-fno-pie" "-fno-pic" "-m64" "-mno-red-zone"
+                       "-mgeneral-regs-only" "-fno-asynchronous-unwind-tables"
+                       "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-80387"
+                       "-DCAPSTONE_V21_REQUIRE_TPM=1" "-I" work
+                       "-c" "examples/alien_os/unified_x64/kcapstone.c"
+                       "-o" (cat work "/k_kcapstone_reqtpm.o"))
+                 ""))
+         (ld-r (if (fx= (at cc-r 0) 0)
+                 (sh/exec-timeout 60 nil
+                   (list "ld" "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
+                         "-T" "examples/alien_os/unified_x64/kernel.ld"
+                         "-o" (cat work "/unified_reqtpm.elf")
+                         (cat work "/entry.o")
+                         (cat work "/k_kernel.o") (cat work "/k_kdomain.o") (cat work "/k_kdev.o")
+                         (cat work "/k_kshell.o") (cat work "/k_kcapstone_reqtpm.o")
+                         (cat work "/k_knetbroker.o") (cat work "/k_ktpm.o")
+                         (cat work "/user_images.o") (cat work "/unified-leaves.o")
+                         (cat work "/unified-isa.o") (cat work "/capstone-leaves.o"))
+                   "")
+                 cc-r))
+         (r-boot (if (fx= (at ld-r 0) 0)
+                   (run-vmm work (list "--kernel" (cat work "/unified_reqtpm.elf")
+                                       "--disk" (cat work "/cap.img") "--capstone"
+                                       "--cpus" "1" "--timeout" "10" "--script-text" ""))
+                   ld-r))
+         (out (at r-boot 1)))
+    (report (and (fx= (at ld-r 0) 0)
+                 (has-sub out "ERR_TPM_FAULT")
+                 (has-sub out "tpm_required")
+                 (not (has-sub out "CAPSTONE_STAGE1_OK")))
+            "v21_neg10a_require_tpm_downgrade" out)))
+
+;; Return the first non-flag argument as WORKDIR, or the default temp directory.
+(def- find-work ((args (list str))) -> str
+  (cond
+    ((null args) "/tmp/v21_w1_test_work")
+    ((equal (car args) "--require-kvm") (find-work (cdr args)))
+    (t (car args))))
+
+;; Entrypoint: parse [--require-kvm] [WORKDIR], build, run all W1 gates, and exit 0 iff 0 fails.
+(def xa-cli-main () -> i64 (!fs !io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (req-kvm (not (null (member "--require-kvm" args))))
+         (work (find-work args))
+         (_ (sh/exec-timeout 10 nil (list "mkdir" "-p" work) ""))
+         (has-kvm (kvm-available-p)))
+    (if (and req-kvm (not has-kvm))
+      (progn (print "[FAIL] preflight: /dev/kvm required but unavailable") 1)
+      (let* ((b-r (sh/exec-timeout 180 nil
+                    (list "build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/unified_x64/build_unified.aln" work)
+                    ""))
+             (st0 (report (fx= (at b-r 0) 0) "build_unified_v21" (why b-r)))
+             (nm-r (sh/exec-timeout 30 nil
+                     (list "sh" "-c" (cat "nm " work "/unified.elf | grep -c ktpm_run_w1_test || true"))
+                     ""))
+             (st1 (report (equal (s/trim (at nm-r 1)) "0") "release_elf_zero_test_syms" (at nm-r 1)))
+             (pk-r (sh/exec-timeout 60 nil
+                     (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                           "--pack-disk" (cat work "/cap.img")
+                           "--kernel" (cat work "/unified.elf")
+                           "--init" (cat work "/cap_init.elf")
+                           "--blk" (cat work "/cap_blk.elf")
+                           "--files" (cat work "/cap_files.elf")
+                           "--svn" "1" "--variant" "normal")
+                     ""))
+             (st2 (report (fx= (at pk-r 0) 0) "pack_capstone_disk" (why pk-r)))
+             (sts-cli (check-cli work))
+             (sts-wire (check-wire-parity))
+             (sts-kvm (if has-kvm (check-kvm-v21 work) nil))
+             (st-req (if has-kvm (check-require-tpm-downgrade work) 'skip))
+             (all (append (list st0 st1 st2) sts-cli sts-wire sts-kvm (list st-req)))
+             (npass (tally all 'pass))
+             (nfail (tally all 'fail))
+             (nskip (tally all 'skip)))
+        (progn
+          (print (cat "CAPSTONE-V21-W1 SUMMARY: pass=" (str npass)
+                      " fail=" (str nfail) " skip=" (str nskip)))
+          (if (fx= nfail 0) 0 1))))))

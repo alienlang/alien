@@ -73,6 +73,11 @@
 #define CAP_ERR_NET_RESET 26u
 #define CAP_ERR_NET_TIMEOUT 27u
 #define CAP_ERR_NET_PROTO 28u
+#define CAP_ERR_TPM_FAULT 29u
+#define CAP_ERR_TPM_TAMPER 30u
+#define CAP_ERR_AOSK_STALE 31u
+#define CAP_ERR_PQ_SIG 32u
+#define CAP_ERR_KEY_SEALED 33u
 
 /* ---- Closed service opcode registry (Section 4.2) ---- */
 #define OP_BLK_PING 0x00ffu
