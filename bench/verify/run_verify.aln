@@ -3752,17 +3752,29 @@
              "  (def inl-head-count " "  (def inl-head-base " "  (def inl-head-ok-p "
              "  (def inl-word-ok-p ")))
 
-;; alien-lean roots of MediaExtracted: the 19 pure integer PNG geometry, Adam7, and Paeth roots in lib/png_geom.aln.
+;; alien-lean roots of MediaExtracted: 19 PNG geometry/Adam7/Paeth roots in lib/png_geom.aln plus 32 camera/frame/YUV/LUT
+;; geometry roots in lib/media_geom.aln.
 (def rv-media-roots ()
   (cat "png_geom/valid-ct-bd?,png_geom/raw-channels,png_geom/raw-row-bytes,png_geom/filter-bpp,"
        "png_geom/png-expected-bytes,png_geom/a7-x0,png_geom/a7-y0,png_geom/a7-dx,png_geom/a7-dy,"
        "png_geom/a7-kx,png_geom/a7-ky,png_geom/a7-pass-w,png_geom/a7-pass-h,png_geom/a7-dst-x,"
        "png_geom/a7-dst-y,png_geom/a7-scatter-offset,png_geom/a7-pass-row-start,png_geom/a7-pixel-step,"
-       "png_geom/paeth"))
+       "png_geom/paeth,"
+       "media_geom/check-dims-code,media_geom/check-dims-bytes,media_geom/check-frame-dims,"
+       "media_geom/bilinear-x0,media_geom/bilinear-x1,media_geom/bilinear-w1,media_geom/bilinear-w0,"
+       "media_geom/bilinear-h-q8,media_geom/bilinear-v-u8,media_geom/area-tap-start,media_geom/area-tap-end,"
+       "media_geom/area-overlap,media_geom/area-h-q8,media_geom/area-v-u8,"
+       "media_geom/plane-row-span,media_geom/plane-total-span,media_geom/plane-row-offset,"
+       "media_geom/plane-in-bounds?,media_geom/spans-disjoint?,"
+       "media_geom/clamp-u8,media_geom/yuv-ref-r,media_geom/yuv-ref-g,media_geom/yuv-ref-b,"
+       "media_geom/lut-pos,media_geom/lut-idx,media_geom/lut-frac,"
+       "media_geom/lut-tet-w0,media_geom/lut-tet-w1,media_geom/lut-tet-w2,media_geom/lut-tet-w3,"
+       "media_geom/lut-tet-interp,media_geom/premul-u8"))
 
-;; Extract pure mobile-media geometry and predictor roots directly from lib/png_geom.aln (whole module, no slicing).
+;; Extract pure mobile-media geometry and predictor roots directly from lib/png_geom.aln and lib/media_geom.aln.
 (def rv-media-extraction ()
-  (vec "MediaExtracted" 'extracted "bench/verify/media/MediaExtracted.lean" "lib/png_geom.aln" (rv-media-roots)))
+  (vec "MediaExtracted" 'extracted "bench/verify/media/MediaExtracted.lean"
+       "lib/png_geom.aln,lib/media_geom.aln" (rv-media-roots)))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)
@@ -3790,12 +3802,27 @@
         (rv-crypto-slice-sources root entry (cdr paths)
           (cat acc (rv-crypto-slice (s/split-lines (cdr rd)) (at entry 5) nil nil)))))))
 
-;; The source file alien --expand-macros reads for entry: the module itself, or its sliced declarations written
-;; to work-dir (a sliced entry may name several comma-separated sources, sliced and joined in order). Returns
-;; ('ok . path) or ('err . msg).
+;; Concatenates whole comma-separated pure module sources in order without declaration slicing.
+(def rv-crypto-concat-sources (root entry paths acc) (!fs-ro !exec !try)
+  (if (null paths)
+    (cons 'ok acc)
+    (let ((rd (rv-read-nonlink-file (sh/path-join root (car paths)))))
+      (if (not (car rd))
+        (cons 'err (cat (at entry 0) ": cannot read " (car paths) ": " (cdr rd)))
+        (rv-crypto-concat-sources root entry (cdr paths) (cat acc (cdr rd) "\n"))))))
+
+;; The source file alien --expand-macros reads for entry: the module itself, whole concatenated modules, or its sliced
+;; declarations written to work-dir. Returns ('ok . path) or ('err . msg).
 (def rv-crypto-source (root entry work-dir) (!fs !exec !try)
   (if (not (fx> (len entry) 5))
-    (cons 'ok (sh/path-join root (at entry 3)))
+    (if (not (s/contains (at entry 3) ","))
+      (cons 'ok (sh/path-join root (at entry 3)))
+      (let* ((rd (rv-crypto-concat-sources root entry (s/split-char (at entry 3) ",") ""))
+             (out (sh/path-join work-dir (cat (at entry 0) ".concat.aln"))))
+        (if (not (eq (car rd) 'ok))
+          rd
+          (let ((w (rv-try-write-file out (cdr rd))))
+            (if (car w) (cons 'ok out) (cons 'err (cat (at entry 0) ": " (cdr w))))))))
     (let* ((rd (rv-crypto-slice-sources root entry (s/split-char (at entry 3) ",") ""))
            (out (sh/path-join work-dir (cat (at entry 0) ".slice.aln"))))
       (cond
@@ -8830,14 +8857,21 @@
          (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
     (if (eq (car rq1) 'ok) (rv-check-media-contract raw root) rq1)))
 
-;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P3).
+;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P8).
 (def rv-media-required-theorems ()
   (rv-prefix-names "MediaProofs."
     (list "p1_plain" "p1_adam7" "p1_invalid_pair" "p1_dims_out_of_range" "p1_interlace_other"
           "p1_valid_ct_bd_iff" "p1_regression_edges"
           "p2_adam7_pixel_unique_pass" "p2_adam7_coords_in_bounds" "p2_adam7_scatter_bounds"
           "p2_adam7_row_step_eq" "p2_adam7_scatter_injective"
-          "p3_paeth_eq_spec" "p3_paeth_in_u8" "p3_paeth_row0_sub" "p3_paeth_col0_up")))
+          "p3_paeth_eq_spec" "p3_paeth_in_u8" "p3_paeth_row0_sub" "p3_paeth_col0_up"
+          "p4_check_dims_code_ok_iff" "p4_check_dims_bytes_spec" "p4_check_frame_dims_ok_iff"
+          "p5_bilinear_taps_and_weights" "p5_bilinear_accum_bounds"
+          "p5_area_taps_and_overlap_bounds" "p5_area_overlap_sum" "p5_area_accum_bounds"
+          "p6_plane_row_in_bounds" "p6_plane_row_span_eq" "p6_spans_disjoint_sound"
+          "p7_yuv_ref_in_u8" "p7_yuv_ref_r_within_one" "p7_yuv_ref_g_within_one" "p7_yuv_ref_b_within_one"
+          "p8_lut_pos_idx_frac_bounds" "p8_lut_tet_weights_sum" "p8_lut_identity_exact"
+          "p8_lut_affine_within_one" "p8_premul_u8_exact")))
 
 ;; The mandatory public theorem names of the proof module named label (nil when it has none).
 (def rv-required-theorems (label)
