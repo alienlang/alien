@@ -87,7 +87,11 @@ static inline int am_ctx_fail(AmExecCtx *ctx, int err) {
     return err;
 }
 
-static inline int am_ctx_charge_work(AmExecCtx *ctx, int64_t units) {
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+int am_ctx_charge_work(AmExecCtx *ctx, int64_t units);
+AmObjHdr *am_val_obj(const AmExecCtx *ctx, AmVal v, AmValTag tag);
+#else
+AM_OUT_LINK int am_ctx_charge_work(AmExecCtx *ctx, int64_t units) {
     if (units < 0) units = 0;
     if (ctx->work < units) {
         ctx->work = 0;
@@ -96,6 +100,7 @@ static inline int am_ctx_charge_work(AmExecCtx *ctx, int64_t units) {
     ctx->work -= units;
     return AM_OK;
 }
+#endif
 
 static inline const AmArena *am_ctx_space_of(const AmExecCtx *ctx, const void *p) {
     uint32_t n = ctx->nspaces;
@@ -113,7 +118,8 @@ static inline const AmArena *am_ctx_space_of(const AmExecCtx *ctx, const void *p
 
 /* Resolves v to its provenance-checked header or NULL.
  * Fuses space lookup with header/payload bounds using one unsigned offset. */
-static inline AmObjHdr *am_val_obj(const AmExecCtx *ctx, AmVal v, AmValTag tag) {
+#if !defined(AM_WASM_OUTLINE_HELPERS) || defined(AM_WASM_OUTLINE_IMPL)
+AM_OUT_LINK AmObjHdr *am_val_obj(const AmExecCtx *ctx, AmVal v, AmValTag tag) {
     if (am_val_tag(v) != tag) return NULL;
     void *p = am_val_raw_ptr(v); /* & ~7U guarantees 8-byte alignment */
     const AmArena *s = am_ctx_space_of(ctx, p);
@@ -132,6 +138,7 @@ static inline AmObjHdr *am_val_obj(const AmExecCtx *ctx, AmVal v, AmValTag tag) 
     if (tag == AM_TAG_VNODE && h->payload_len < sizeof(AmVNodeObj) - 8U) return NULL;
     return h;
 }
+#endif
 
 static inline const uint8_t *am_str_bytes(const AmObjHdr *h) {
     return (const uint8_t *)h + 8;
@@ -150,8 +157,13 @@ static inline AmVal *am_struct_fields(AmStructObj *s) {
 }
 
 /* Typed convenience accessors (NULL / false on any provenance mismatch). */
-static inline bool am_val_get_str(const AmExecCtx *ctx, AmVal v,
-                                  const uint8_t **bytes, uint32_t *len) {
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+bool am_val_get_str(const AmExecCtx *ctx, AmVal v, const uint8_t **bytes, uint32_t *len);
+bool am_val_get_vec(const AmExecCtx *ctx, AmVal v, AmVal **elems, uint32_t *count);
+bool am_val_get_i64(AmVal v, int64_t *out);
+#else
+AM_OUT_LINK bool am_val_get_str(const AmExecCtx *ctx, AmVal v,
+                                const uint8_t **bytes, uint32_t *len) {
     AmObjHdr *h = am_val_obj(ctx, v, AM_TAG_STR);
     if (h == NULL) return false;
     *bytes = am_str_bytes(h);
@@ -159,7 +171,7 @@ static inline bool am_val_get_str(const AmExecCtx *ctx, AmVal v,
     return true;
 }
 
-static inline bool am_val_get_vec(const AmExecCtx *ctx, AmVal v, AmVal **elems, uint32_t *count) {
+AM_OUT_LINK bool am_val_get_vec(const AmExecCtx *ctx, AmVal v, AmVal **elems, uint32_t *count) {
     AmObjHdr *h = am_val_obj(ctx, v, AM_TAG_VEC);
     if (h == NULL) return false;
     *elems = am_vec_elems(h);
@@ -167,13 +179,14 @@ static inline bool am_val_get_vec(const AmExecCtx *ctx, AmVal v, AmVal **elems, 
     return true;
 }
 
-static inline bool am_val_get_i64(AmVal v, int64_t *out) {
+AM_OUT_LINK bool am_val_get_i64(AmVal v, int64_t *out) {
     if (!am_val_is_fixnum(v)) return false;
     int64_t x = am_val_to_i59(v);
     if (!am_i_mob_in_range(x)) return false;
     *out = x;
     return true;
 }
+#endif
 
 /* Portable two's-complement bit ops on I_MOB values (zero impl-defined casts). */
 static inline int64_t am_u64_to_i64(uint64_t u) {
