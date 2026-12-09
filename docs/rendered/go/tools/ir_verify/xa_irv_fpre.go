@@ -2133,14 +2133,22 @@ func xavFpKnownStubP(nm string) bool {
 		alEqual(nm, "rt_w2s_unwind_try_jit") ||
 		alEqual(nm, "rt_thr_pthread_start") ||
 		alEqual(nm, "rt_sha256_blocks_shani") ||
+		alEqual(nm, "rt_sha1_blocks_shani") ||
 		alEqual(nm, "rt_aead_hw_probe") ||
 		alEqual(nm, "rt_aead_aes128_ecb_hw") ||
 		alEqual(nm, "rt_aead_aes128_gcm_hw") ||
 		alEqual(nm, "rt_aead_aes256_gcm_hw") ||
+		alEqual(nm, "rt_adler32_hw") ||
+		alEqual(nm, "rt_aead_aes256_gcm_siv_hw") ||
+		alEqual(nm, "rt_cg3_probe") ||
+		alEqual(nm, "rt_crc32_ieee_hw") ||
+		alEqual(nm, "rt_media_hw_probe") ||
 		alEqual(nm, "rt_aead_chacha20_avx2") ||
+		alEqual(nm, "rt_aead_chacha20_avx512") ||
 		alEqual(nm, "rt_aead_poly1305_x64") ||
 		alEqual(nm, "rt_sha512_hw_probe") ||
 		alEqual(nm, "rt_sha512_blocks_hw") ||
+		alEqual(nm, "rt_sha512_blocks_avx512") ||
 		alEqual(nm, "rt_pqc_hw_probe") ||
 		alEqual(nm, "rt_keccak1x_hw") ||
 		alEqual(nm, "rt_keccak4x_hw") ||
@@ -3315,6 +3323,7 @@ func xavFpCptrProp(dst int64, cm map[any]any, csts []any, wl []any) struct{ Head
 func xavFpRtIcallOkP(nm string) bool {
 	return (alEqual(nm, "rt_b_sys_time_ns") ||
 		alEqual(nm, "rt_b_sys_wall_seconds") ||
+		alEqual(nm, "rt_pal_vdso_gettime_raw") ||
 		alEqual(nm, "rt_w2p_pmap_chunk_entry") ||
 		alEqual(nm, "rt_w2p_apply1_entry") ||
 		alEqual(nm, "rt_w2p_pfold_chunk_entry") ||
