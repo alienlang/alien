@@ -1037,6 +1037,55 @@ static _Noreturn void w3_test_neg9_smp(void) {
     poweroff(0);
 }
 
+/* ---- Mode 192: CAP-B3 Crash-Reclaim-Respawn Recovery Latency Benchmark (4-vCPU KVM) ---- */
+static _Noreturn void w3_bench_b3(void) {
+    unsigned init_s = 0, disp_s = 0;
+    int blk_s = -1, nic_s = -1, files_s = -1;
+    w3_boot_core_svcs(&init_s, &blk_s, &nic_s, &files_s, &disp_s);
+    unsigned ap1_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+    u64 ap1_gen = doms[ap1_s].dom_gen;
+
+    /* Warm healthy IPC between alien-pic (g1) and files (3) before fault injection. */
+    static const char probe_name[] = "export.log";
+    u8 sreq[22];
+    p64(sreq, 0, 3ull);
+    w2_p16(sreq, 8, 10u);
+    w2_p16(sreq, 10, 0u);
+    memcpy(sreq + 12, probe_name, 10);
+    u32 err = 0;
+    if (w3_rpc_env(ap1_s, CAP_EP_FILES, DOM_FILES, OP_FS_STAT, 0, sreq, sizeof sreq, 9801ull, 0, &err, 0, 0, 3000) < 0 ||
+        (err != CAP_ERR_OK && err != CAP_ERR_ENOENT))
+        test_fail("bench_b3_warm", (i64)err);
+
+    /* Timed cut: #PF fault trap -> Cut-1 + Cut-2 quiescence reaper (tlb_shoot/tlb_wait + as_destroy_capstone +
+     * fpu_scrub) -> init respawn (g2 > g1) -> first healthy IPC reply from files (3). */
+    u64 t0_ns = clock_ns();
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    cut1_end_locked(ap1_s, END_FAULT, -1);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    while (capstone_reaper_step()) {
+    }
+    unsigned ap2_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+    u64 ap2_gen = doms[ap2_s].dom_gen;
+    if (ap2_gen <= ap1_gen) test_fail("bench_b3_gen", -1);
+    err = 0;
+    if (w3_rpc_env(ap2_s, CAP_EP_FILES, DOM_FILES, OP_FS_STAT, 0, sreq, sizeof sreq, 9802ull, 0, &err, 0, 0, 3000) < 0 ||
+        (err != CAP_ERR_OK && err != CAP_ERR_ENOENT))
+        test_fail("bench_b3_reply", (i64)err);
+    u64 t1_ns = clock_ns();
+
+    if (!dom_is_live_slot((unsigned)files_s) || !dom_is_live_slot(disp_s)) test_fail("bench_b3_svcs", -1);
+    u64 rec_ns = t1_ns >= t0_ns ? (t1_ns - t0_ns) : 0ull;
+    test_stop_smp_timer();
+    print("CAP_B3_GUEST recovery_us=");
+    num(rec_ns / 1000ull);
+    kv("recovery_ns", rec_ns);
+    kv("g1", ap1_gen);
+    kv("g2", ap2_gen);
+    print("\n");
+    poweroff(0);
+}
+
 static _Noreturn void capstone_run_w3_test(u64 mode) {
     if (mode == 154) w3_test_neg5c_net();
     if (mode == 161) w3_test_neg6_ssrf();
@@ -1046,5 +1095,6 @@ static _Noreturn void capstone_run_w3_test(u64 mode) {
     if (mode == 179) w3_test_neg7_txhold();
     if (mode == 184) w3_test_neg8_nic();
     if (mode == 191) w3_test_neg9_smp();
+    if (mode == 192) w3_bench_b3();
     test_fail("unknown_w3_mode", (i64)mode);
 }
