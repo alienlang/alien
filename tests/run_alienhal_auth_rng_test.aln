@@ -127,13 +127,25 @@
   (let* ((k (car st)) (v1 (cr/hmac-sha512 k (cdr st))))
     (res/Ok (cons (cons k v1) (sub v1 0 16)))))
 
-;; Build a test-only qualified RngDrbgOps adapter for unit testing os_rng.
+;; Test-only serialized commit-delivery hook executing gate with ev inside one critical section.
+(def- mk-commit-ev ((ev rng/RngLatchEvent))
+    -> (fn (str (fn (rng/RngLatchEvent) (res/Result str str)))
+           (pair rng/RngLatchEvent (res/Result str str)))
+  (lambda ((out str) (gate (fn (rng/RngLatchEvent) (res/Result str str))))
+    (cons ev (funcall gate ev))))
+
+;; Build a test-only qualified RngDrbgOps adapter whose commit-delivery observes ev inside one lock.
+(def- mk-test-drbg-ev ((ev rng/RngLatchEvent)) -> rng/RngDrbgOps
+  (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-gen test-drbg-zero (mk-commit-ev ev)))
+
+;; Build a test-only qualified RngDrbgOps adapter for normal unit testing of os_rng.
 (def- mk-test-drbg () -> rng/RngDrbgOps
-  (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-gen test-drbg-zero))
+  (mk-test-drbg-ev (rng/LatchUnchanged)))
 
 ;; Build a test-only buggy RngDrbgOps whose generate returns wrong length (16 B).
 (def- mk-short-drbg () -> rng/RngDrbgOps
-  (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed short-drbg-gen test-drbg-zero))
+  (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed short-drbg-gen test-drbg-zero
+                       (mk-commit-ev (rng/LatchUnchanged))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Roughtime draft-12 independent golden transcript & dynamic builder tests
@@ -532,15 +544,6 @@
       (ck "rng-apt-impl-177-passes" apt-i1-healthy)
       (ck "rng-apt-impl-178-trips" apt-i2-tripped))))
 
-;; Identity live-latch probe for normal rng-state-release calls.
-(def- probe-id () -> rng/RngLatchEvent (rng/LatchUnchanged))
-
-;; Live-latch probe simulating a concurrent source-3 health failure during DRBG generate.
-(def- probe-fail-src3 () -> rng/RngLatchEvent (rng/LatchMarkUnhealthy 3))
-
-;; Live-latch probe simulating a concurrent restore-gen bump during DRBG generate.
-(def- probe-bump-gen () -> rng/RngLatchEvent (rng/LatchSetRestoreGen (rng/make-rnggen128 10 20 30 41)))
-
 ;; Helper confirming Alien statically rejects a snippet under --caps none.
 (def- compile-must-fail ((tag-lbl str) (code str)) -> bool (!io !fs !exec)
   (let* ((dir (sh/mktemp-dir (cat "fixer-" tag-lbl)))
@@ -555,12 +558,11 @@
 (def- probe-rng-opacity-and-affine () -> (list (pair str bool)) (!io !fs !exec)
   (let ((double-use
           (cat "(import result :as res)\n(import os_rng :as rng)\n"
-               "(def- pid () -> rng/RngLatchEvent (rng/LatchUnchanged))\n"
                "(def main () -> i64\n"
                "  (let* ((g (rng/make-rnggen128 1 2 3 4))\n"
                "         ((st rng/RngState) (rng/rng-state-open 1 g t nil 100 nil (rng/rng-drbg-unwired)))\n"
-               "         ((st1 rng/RngState) (rng/rng-state-release st 1 16 1000 4096 pid))\n"
-               "         ((st2 rng/RngState) (rng/rng-state-release st 1 16 1000 4096 pid)))\n"
+               "         ((st1 rng/RngState) (rng/rng-state-release st 1 16 1000 4096))\n"
+               "         ((st2 rng/RngState) (rng/rng-state-release st 1 16 1000 4096)))\n"
                "    (if (fx= (rng/rng-state-seed-bits st1) (rng/rng-state-seed-bits st2)) 0 1)))\n"))
         (no-init "(import os_rng :as rng)\n(def main () -> i64 (let ((f rng/rng-state-init)) (if (null f) 1 0)))\n")
         (no-broker "(import os_rng :as rng)\n(def main () -> i64 (let ((f rng/rng-state-broker)) (if (null f) 1 0)))\n")
@@ -579,6 +581,57 @@
          ((s1 rng/RngState) (rng/rng-state-ingest-sample s0 3 1 (mk32 22))))
     (rng/rng-state-reseed s1 "")))
 
+;; Regressions for runtime RngState stringification opacity, malformed LatchSetRestoreGen fail-closed,
+;; and serialized commit-delivery fault/tamper/bypass rejection.
+(def- test-rng-opacity-and-commit-regress ((g0 rng/RngGen128) (all-sp (list rng/RngSourceSpec)))
+    -> (list (pair str bool))
+  (let* ((canary-inst (lambda ((ikm str) (pers str)) (res/Ok (cons "CANARY-DRBG-STATE-99" ikm))))
+         (canary-drbg (rng/make-rngdrbgops t canary-inst test-drbg-reseed test-drbg-gen test-drbg-zero
+                                           (mk-commit-ev (rng/LatchUnchanged))))
+         ((sc0 rng/RngState) (open-rng 1 g0 t nil 100 all-sp canary-drbg))
+         ((sc1 rng/RngState) (rng/rng-state-ingest-sample sc0 3 1 "CANARY-SAMPLE-88-0123456789abcde"))
+         ((sc2 rng/RngState) (rng/rng-state-reseed sc1 ""))
+         (printed (str sc2))
+         (no-drbg-leak (fx< (string-find printed "CANARY-DRBG-STATE-99" 0) 0))
+         (no-smp-leak (fx< (string-find printed "CANARY-SAMPLE-88" 0) 0))
+         (opaque-repr (equal printed "#(#<fn>)"))
+         ;; Malformed LatchSetRestoreGen (limb = 2^32) MUST fail closed (ERR_ARG) and zeroize DRBG!
+         (bad-gen-ev (rng/LatchSetRestoreGen (rng/make-rnggen128 10 20 30 4294967296)))
+         (bad-gen-bypass (lambda ((out str) (gate (fn (rng/RngLatchEvent) (res/Result str str))))
+                           (cons bad-gen-ev (res/Ok out))))
+         (bad-gen-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-gen test-drbg-zero
+                                            bad-gen-bypass))
+         ((sm0 rng/RngState) (open-seeded-rng g0 all-sp bad-gen-drbg))
+         ((sm1 rng/RngState) (rng/rng-state-release sm0 5 32 1000 4096))
+         (mal-tok (ht/dev-outcome-token (rng/rng-state-outcome sm1)))
+         (mal-zeroed (and (not (rng/rng-state-drbg-init-p sm1)) (rng/rng-state-needs-reseed-p sm1)))
+         ;; Buggy commit-delivery that tampers with delivered bytes fails closed ERR_DEV_FAULT + zeroizes!
+         (tamper-commit (lambda ((out str) (gate (fn (rng/RngLatchEvent) (res/Result str str))))
+                          (cons (rng/LatchUnchanged) (res/Ok (mk32 17)))))
+         (tamper-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-gen test-drbg-zero
+                                           tamper-commit))
+         ((st0 rng/RngState) (open-seeded-rng g0 all-sp tamper-drbg))
+         ((st1 rng/RngState) (rng/rng-state-release st0 5 32 1000 4096))
+         (tamp-tok (ht/dev-outcome-token (rng/rng-state-outcome st1)))
+         (tamp-zeroed (and (not (rng/rng-state-drbg-init-p st1)) (rng/rng-state-needs-reseed-p st1)))
+         ;; Failing commit-delivery (e.g. lock timeout/fault) fails closed and zeroizes DRBG!
+         (fail-commit (lambda ((out str) (gate (fn (rng/RngLatchEvent) (res/Result str str))))
+                        (cons (rng/LatchUnchanged) (res/Err "ERR_DEV_TIMEOUT"))))
+         (fail-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-gen test-drbg-zero
+                                         fail-commit))
+         ((sf0 rng/RngState) (open-seeded-rng g0 all-sp fail-drbg))
+         ((sf1 rng/RngState) (rng/rng-state-release sf0 5 32 1000 4096))
+         (fail-tok (ht/dev-outcome-token (rng/rng-state-outcome sf1)))
+         (fail-zeroed (and (not (rng/rng-state-drbg-init-p sf1)) (rng/rng-state-needs-reseed-p sf1))))
+    (list
+      (ck "rng-state-str-does-not-leak-drbg-or-samples" (and no-drbg-leak no-smp-leak opaque-repr))
+      (ck "rng-malformed-restore-gen-event-fails-closed-and-zeroizes"
+          (and (equal mal-tok "ERR_ARG") mal-zeroed))
+      (ck "rng-tampered-commit-delivery-fails-closed-and-zeroizes"
+          (and (equal tamp-tok "ERR_DEV_FAULT") tamp-zeroed))
+      (ck "rng-aborted-commit-delivery-fails-closed-and-zeroizes"
+          (and (equal fail-tok "ERR_DEV_TIMEOUT") fail-zeroed)))))
+
 ;; Section 3b: Independence classes, D5 DRBG unwired fail-closed, length check, opaque affine release & races.
 (def- test-rng-accounting-and-release () -> (list (pair str bool)) (!io !fs !exec)
   (let* ((g0 (rng/make-rnggen128 10 20 30 40)) (g1 (rng/make-rnggen128 10 20 30 41))
@@ -595,7 +648,7 @@
          ((su1 rng/RngState) (rng/rng-state-ingest-sample su0 3 1 (mk32 5)))
          ((su2 rng/RngState) (rng/rng-state-reseed su1 ""))
          (u-rs-tok (ht/dev-outcome-token (rng/rng-state-outcome su2)))
-         ((su3 rng/RngState) (rng/rng-state-release su2 5 32 1000 4096 probe-id))
+         ((su3 rng/RngState) (rng/rng-state-release su2 5 32 1000 4096))
          (u-rel-tok (ht/dev-outcome-token (rng/rng-state-outcome su3)))
          ;; Same-class max (64b < 256b) refuses release
          ((sc0 rng/RngState) (open-rng 1 g0 t nil 100 all-sp drbg))
@@ -603,30 +656,30 @@
          ((sc2 rng/RngState) (rng/rng-state-ingest-sample sc1 2 1 (mk8 12)))
          ((sc3 rng/RngState) (rng/rng-state-reseed sc2 ""))
          (same-bits (rng/rng-state-seed-bits sc3))
-         ((sc4 rng/RngState) (rng/rng-state-release sc3 5 32 1000 4096 probe-id))
+         ((sc4 rng/RngState) (rng/rng-state-release sc3 5 32 1000 4096))
          (under-tag (ht/dev-outcome-tag (rng/rng-state-outcome sc4)))
          ;; Distinct-class 256b releases, ratchets, enforces quota and max bytes
          ((sr0 rng/RngState) (open-seeded-rng g0 all-sp drbg))
          (ok-bits (rng/rng-state-seed-bits sr0))
-         ((sr1 rng/RngState) (rng/rng-state-release sr0 5 32 1000 4096 probe-id))
+         ((sr1 rng/RngState) (rng/rng-state-release sr0 5 32 1000 4096))
          (out1 (match (ht/dev-outcome-value (rng/rng-state-outcome sr1)) ((ht/DvBytes s) s) (_ "")))
-         ((sr2 rng/RngState) (rng/rng-state-release sr1 5 32 1000 4096 probe-id))
+         ((sr2 rng/RngState) (rng/rng-state-release sr1 5 32 1000 4096))
          (out2 (match (ht/dev-outcome-value (rng/rng-state-outcome sr2)) ((ht/DvBytes s) s) (_ "")))
-         ((sr3 rng/RngState) (rng/rng-state-release sr2 5 4096 1000 4096 probe-id))
+         ((sr3 rng/RngState) (rng/rng-state-release sr2 5 4096 1000 4096))
          (quota-tok (ht/dev-outcome-token (rng/rng-state-outcome sr3)))
-         ((sr4 rng/RngState) (rng/rng-state-release sr3 5 65537 1000 100000 probe-id))
+         ((sr4 rng/RngState) (rng/rng-state-release sr3 5 65537 1000 100000))
          (big-tok (ht/dev-outcome-token (rng/rng-state-outcome sr4)))
          ;; Short-length DRBG: fails closed ERR_DEV_FAULT and zeroizes DRBG!
          ((ssh0 rng/RngState) (open-seeded-rng g0 all-sp (mk-short-drbg)))
-         ((ssh1 rng/RngState) (rng/rng-state-release ssh0 5 32 1000 4096 probe-id))
+         ((ssh1 rng/RngState) (rng/rng-state-release ssh0 5 32 1000 4096))
          (short-tok (ht/dev-outcome-token (rng/rng-state-outcome ssh1)))
          (short-zeroed (and (not (rng/rng-state-drbg-init-p ssh1)) (rng/rng-state-needs-reseed-p ssh1)))
-         ;; Live-latch races DURING generate abort copy-out and zeroize DRBG!
-         ((sg0 rng/RngState) (open-seeded-rng g0 all-sp drbg))
-         ((sg1 rng/RngState) (rng/rng-state-release sg0 5 32 1000 4096 probe-bump-gen))
+         ;; Live-latch races observed inside commit-delivery abort copy-out and zeroize DRBG!
+         ((sg0 rng/RngState) (open-seeded-rng g0 all-sp (mk-test-drbg-ev (rng/LatchSetRestoreGen g1))))
+         ((sg1 rng/RngState) (rng/rng-state-release sg0 5 32 1000 4096))
          (gen-race-tag (ht/dev-outcome-tag (rng/rng-state-outcome sg1)))
-         ((sh0 rng/RngState) (open-seeded-rng g0 all-sp drbg))
-         ((sh1 rng/RngState) (rng/rng-state-release sh0 5 32 1000 4096 probe-fail-src3))
+         ((sh0 rng/RngState) (open-seeded-rng g0 all-sp (mk-test-drbg-ev (rng/LatchMarkUnhealthy 3))))
+         ((sh1 rng/RngState) (rng/rng-state-release sh0 5 32 1000 4096))
          (hlth-race-tag (ht/dev-outcome-tag (rng/rng-state-outcome sh1)))
          (hlth-race-init (rng/rng-state-drbg-init-p sh1))
          ;; Pre-restore pending samples dropped on restore-gen change; non-D4g stays disabled after restore!
@@ -637,7 +690,7 @@
          (stale-tok (ht/dev-outcome-token (rng/rng-state-outcome snd3)))
          ((snd4 rng/RngState) (rng/rng-state-ingest-sample snd3 3 2 (mk32 45)))
          ((snd5 rng/RngState) (rng/rng-state-reseed snd4 ""))
-         ((snd6 rng/RngState) (rng/rng-state-release snd5 5 32 1000 4096 probe-id))
+         ((snd6 rng/RngState) (rng/rng-state-release snd5 5 32 1000 4096))
          (nd-tag (ht/dev-outcome-tag (rng/rng-state-outcome snd6)))
          ;; Seed spec binding checks
          ((ss0 rng/RngState) (open-rng 1 g0 t nil 100 all-sp drbg))
@@ -670,7 +723,8 @@
         (ck "rng-seed-apis-require-matching-spec"
             (and (equal s1-bad-tok "ERR_ARG") (fx= s1-ok-tag 0) (fx= s1-dup-tag 1)
                  (fx= bs-ok-tag 0) (fx= bs-post-tag 1) (equal rst-pre-tok "ERR_STATE"))))
-      (probe-rng-opacity-and-affine))))
+      (append (test-rng-opacity-and-commit-regress g0 all-sp)
+              (probe-rng-opacity-and-affine)))))
 
 ;; Section 3c: D4g post-restore recovery: failed insufficient batch does NOT consume RESTORE-SEED, and
 ;; after successful D4g restore reseed, a 2nd ordinary physical-source reseed in the same gen succeeds!
@@ -705,7 +759,7 @@
          ((s-rs2 rng/RngState) (rng/rng-state-reseed s-p2 ""))
          (rs2-bits (rng/rng-state-seed-bits s-rs2))
          (rs2-need (rng/rng-state-needs-reseed-p s-rs2))
-         ((s-rel2 rng/RngState) (rng/rng-state-release s-rs2 5 32 2000 4096 probe-id))
+         ((s-rel2 rng/RngState) (rng/rng-state-release s-rs2 5 32 2000 4096))
          (phys2-tag (ht/dev-outcome-tag (rng/rng-state-outcome s-rel2))))
     (list
       (ck "rng-d4g-1b-restore-seed-capped-8b" (fx= rst-1b-bits 8))
@@ -929,11 +983,13 @@
        "         (nv (cr/hmac-sha512 nk v1)) (out (if (fx<= n 64) (sub v1 0 n) v1)))\n"
        "    (res/Ok (cons (cons nk nv) out))))\n"
        "(def- drbg-zero ((st any)) -> any (cons \"\" \"\"))\n"
-       "(def- probe-id () -> rng/RngLatchEvent (rng/LatchUnchanged))\n"
+       "(def- drbg-commit ((out str) (gate (fn (rng/RngLatchEvent) (res/Result str str))))\n"
+       "    -> (pair rng/RngLatchEvent (res/Result str str))\n"
+       "  (cons (rng/LatchUnchanged) (funcall gate (rng/LatchUnchanged))))\n"
        "(def- open-st () -> rng/RngState\n"
        "  (let ((g0 (rng/make-rnggen128 1 2 3 4))\n"
        "        (sp (rng/make-rngsourcespec 7 (rng/RNG-SRC-HOST-CSPRNG) 7 256 2 0 0 t nil))\n"
-       "        (ops (rng/make-rngdrbgops t drbg-inst drbg-reseed drbg-gen drbg-zero)))\n"
+       "        (ops (rng/make-rngdrbgops t drbg-inst drbg-reseed drbg-gen drbg-zero drbg-commit)))\n"
        "    (rng/rng-state-open 1 g0 nil nil 100 (list sp) ops)))\n"
        "(def- replay ((st rng/RngState) (evs (list any))) -> rng/RngState\n"
        "  (if (null evs) st\n"
@@ -942,7 +998,7 @@
        "        (let* (((s1 rng/RngState) (rng/rng-state-ingest-sample st 7 (nth 1 ev) (nth 2 ev)))\n"
        "               (ok1 (fx= (ht/dev-outcome-tag (rng/rng-state-outcome s1)) 0)))\n"
        "          (replay (if ok1 (rng/rng-state-reseed s1 \"\") s1) (cdr evs)))\n"
-       "        (replay (rng/rng-state-release st 1 (nth 1 ev) (nth 2 ev) 65536 probe-id) (cdr evs))))))\n"
+       "        (replay (rng/rng-state-release st 1 (nth 1 ev) (nth 2 ev) 65536) (cdr evs))))))\n"
        "(def hal-rng-init () -> i64 !ffi (progn (ffi-state-set (cons 1 nil)) 0))\n"
        "(def hal-rng-ingest ((sample-seq i64) (in-ptr any) (in-len i64)) -> i64 !ffi\n"
        "  (let ((log (ffi-state-get)))\n"
@@ -965,7 +1021,7 @@
        "      -1\n"
        "      (let* ((rev-prev (cdr log))\n"
        "             ((st0 rng/RngState) (replay (open-st) (reverse rev-prev)))\n"
-       "             ((st1 rng/RngState) (rng/rng-state-release st0 1 n-bytes now-ms 65536 probe-id))\n"
+       "             ((st1 rng/RngState) (rng/rng-state-release st0 1 n-bytes now-ms 65536))\n"
        "             (out (rng/rng-state-outcome st1)))\n"
        "        (progn (ffi-state-set (cons 1 (cons (list 2 n-bytes now-ms) rev-prev)))\n"
        "               (if (not (fx= (ht/dev-outcome-tag out) 0)) -2\n"
