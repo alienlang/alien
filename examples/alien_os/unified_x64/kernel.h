@@ -244,6 +244,7 @@ int dev_inp_ok(void);
 void cmd_gpuinput(void);
 i64 blk_kernel_read(u64 sector, u64 bytes);
 i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms);
+i64 blk_kernel_rw4k_timeout(u64 sector, u8 *buf4k, int is_write, u64 timeout_ms);
 i64 dev_io(unsigned d, u64 obj, u64 op, u64 arg, u64 phys);
 i64 irq_register(unsigned which, unsigned d);
 i64 irq_ack(unsigned which, unsigned d);
