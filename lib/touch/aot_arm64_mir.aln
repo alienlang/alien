@@ -315,18 +315,20 @@
         ((em/LowErr c m) (em/LowErr c m))
         ((em/LowOk s1) (lower-branch-falsy-and (cdr es) env s1 false-lbl)))))
 
-  ;; Emit fast branch-if-not-equal against a constant fixnum v.
+  ;; Emit fast branch-if-not-equal against a constant fixnum v (exact 1-unit work charge).
   (def- emit-eq-const-falsy ((e fe/MirExpr) (v i64) (env (list (pair str em/VarLoc)))
                              (st em/FnEmit) (false-lbl i64)) -> em/LowRes
     (match (lower-expr e env st nil)
       ((em/LowErr c m) (em/LowErr c m))
       ((em/LowOk s1)
-       (if (and (>= v 0) (<= v 511))
-         (em/LowOk (em/emit-bcond (em/emit-w s1 (enc/ins-cmp-imm 0 (* v 8))) (enc/cc-ne) false-lbl))
-         (let ((s2 (em/emit-fixnum s1 9 v)))
-           (em/LowOk (em/emit-bcond (em/emit-w s2 (enc/ins-cmp-reg 0 9)) (enc/cc-ne) false-lbl)))))))
+       (let ((s1w (em/emit-charge-work1 s1)))
+         (if (and (>= v 0) (<= v 511))
+           (em/LowOk (em/emit-bcond (em/emit-w s1w (enc/ins-cmp-imm 0 (* v 8))) (enc/cc-ne) false-lbl))
+           (let ((s2 (em/emit-fixnum s1w 9 v)))
+             (em/LowOk (em/emit-bcond (em/emit-w s2 (enc/ins-cmp-reg 0 9)) (enc/cc-ne) false-lbl))))))))
 
-  ;; Fast fused branch for (= l r): skips boxing & C call on fixnum/bool/nil/identity.
+  ;; Fast fused branch for (= l r): constant-fixnum path charges 1 work unit inline;
+  ;; general path delegates to leaf-metered STUB-VAL-EQ (12-insn ARM64 leaf for immediates/identity).
   (def- lower-branch-eq-falsy ((l fe/MirExpr) (r fe/MirExpr)
                                (env (list (pair str em/VarLoc)))
                                (st em/FnEmit) (false-lbl i64)) -> em/LowRes
@@ -339,17 +341,9 @@
           (match (lower-pair-x1-x0 l r env st)
             ((em/LowErr c m) (em/LowErr c m))
             ((em/LowOk s1)
-             (let* ((r1 (em/alloc-lbl s1)) (s2 (car r1)) (eq-ok (cdr r1))
-                    (s3 (em/emit-w s2 (enc/ins-cmp-reg 1 0)))
-                    (s4 (em/emit-bcond s3 (enc/cc-eq) eq-ok))
-                    ;; If both are fixnum (or either is fixnum/bool/nil), unequal bits => false.
-                    (s5 (em/emit-w s4 (enc/ins-orr-reg 9 1 0)))
-                    (s6 (em/emit-w s5 (enc/ins-tst-7 9)))
-                    (s7 (em/emit-bcond s6 (enc/cc-eq) false-lbl))
-                    (s11 (em/emit-call-fn s7 (stubs/STUB-VAL-EQ)))
-                    (s12 (em/emit-err-check s11))
-                    (s13 (em/emit-cbz s12 0 nil false-lbl)))
-               (em/LowOk (em/bind-lbl s13 eq-ok))))))))))
+             (let* ((s2 (em/emit-call-fn s1 (stubs/STUB-VAL-EQ)))
+                    (s3 (em/emit-err-check s2)))
+               (em/LowOk (em/emit-cbz s3 0 nil false-lbl))))))))))
 
   ;; Prove the tail arm cannot reach its join. The last emitted opcode alone
   ;; is insufficient: another branch may land just after it.
@@ -439,14 +433,15 @@
          ((em/LowErr c m) (em/LowErr c m))
          ((em/LowOk s1) (lower-progn (cdr es) env s1 in-tail))))))
 
-  ;; Lower MECase with scrutinee held in x0 across all comparisons (zero reloads!).
+  ;; Lower MECase with scrutinee held in x0 across all comparisons, charging 1 work unit per attempted test.
   (def- emit-case-key-tests ((keys (list i64)) (arm-lbl i64) (st em/FnEmit)) -> em/FnEmit
     (if (null keys)
       st
       (let* ((k (car keys))
+             (s0 (em/emit-charge-work1 st))
              (s1 (if (and (>= k 0) (<= k 511))
-                   (em/emit-w st (enc/ins-cmp-imm 0 (* k 8)))
-                   (em/emit-w (em/emit-fixnum st 9 k) (enc/ins-cmp-reg 0 9))))
+                   (em/emit-w s0 (enc/ins-cmp-imm 0 (* k 8)))
+                   (em/emit-w (em/emit-fixnum s0 9 k) (enc/ins-cmp-reg 0 9))))
              (s2 (em/emit-bcond s1 (enc/cc-eq) arm-lbl)))
         (emit-case-key-tests (cdr keys) arm-lbl s2))))
 
@@ -492,7 +487,7 @@
                 ((em/LowOk s7) (em/LowOk (em/bind-lbl s7 end-lbl)))))))))))
 
   ;; Lower MEMatch keeping tag in x0 during dispatch and obj in a register if free.
-  ;; Arms with type-idx < 0 are unconditional wildcard / single-var bindings.
+  ;; Arms with type-idx < 0 are unconditional wildcard / single-var bindings (0 work charged).
   (def- emit-match-dispatch ((arms (list fe/MirMatchArm)) (lbls (list i64)) (st em/FnEmit)) -> em/FnEmit
     (if (null arms)
       st
@@ -501,7 +496,8 @@
         (if (< tidx 0)
           (em/emit-b st (car lbls))
           (let* ((want (opt/runtime-struct-tag tidx (fe/mirmatcharm-ctor-id a)))
-                 (s1 (em/emit-imm64 st 9 want))
+                 (s0 (em/emit-charge-work1 st))
+                 (s1 (em/emit-imm64 s0 9 want))
                  (s2 (em/emit-w s1 (enc/ins-cmp-reg 0 9)))
                  (s3 (em/emit-bcond s2 (enc/cc-eq) (car lbls))))
             (emit-match-dispatch (cdr arms) (cdr lbls) s3))))))
@@ -613,24 +609,9 @@
                     (t (enc/ins-eor-reg 0 1 0)))))
       (em/emit-w s3 w)))
 
-  ;; Inline fast `=` (x1 == x0 or both fixnums -> no C call; else am_rt_val_eq).
+  ;; Boxed `=` delegates to leaf-metered STUB-VAL-EQ (exact 1-unit work charge, 12-insn leaf fast path).
   (def- emit-inline-val-eq ((st em/FnEmit)) -> em/FnEmit
-    (let* ((r1 (em/alloc-lbl st)) (s1 (car r1)) (eq-true (cdr r1))
-           (r2 (em/alloc-lbl s1)) (s2 (car r2)) (eq-false (cdr r2))
-           (r3 (em/alloc-lbl s2)) (s3 (car r3)) (eq-done (cdr r3))
-           (s4 (em/emit-w s3 (enc/ins-cmp-reg 1 0)))
-           (s5 (em/emit-bcond s4 (enc/cc-eq) eq-true))
-           (s6 (em/emit-w s5 (enc/ins-orr-reg 9 1 0)))
-           (s7 (em/emit-w s6 (enc/ins-tst-7 9)))
-           (s8 (em/emit-bcond s7 (enc/cc-eq) eq-false))
-           (s12 (em/emit-call-fn s8 (stubs/STUB-VAL-EQ)))
-           (s13 (em/emit-err-check s12))
-           (s14 (em/emit-bool-box s13))
-           (s15 (em/emit-b s14 eq-done))
-           (s16 (em/emit-w (em/bind-lbl s15 eq-true) (enc/ins-movz 0 17 0)))
-           (s17 (em/emit-b s16 eq-done))
-           (s18 (em/emit-w (em/bind-lbl s17 eq-false) (enc/ins-movz 0 9 0))))
-      (em/bind-lbl s18 eq-done)))
+    (em/emit-bool-box (em/emit-err-check (em/emit-call-fn st (stubs/STUB-VAL-EQ)))))
 
   ;; Fast power-of-2 multiply (x * 2^k, 1<=k<=4): LSL + exact 59-bit overflow check, zero MUL!
   (def- emit-inline-mul-pow2 ((st em/FnEmit) (k i64)) -> em/FnEmit
@@ -1306,7 +1287,7 @@
            (init-cf (if no-tbz 16 0))
            ;; Labels 0..11 reserved; dynamic labels start at 12.
            ;; Label 0 = self-tail fuel backedge falling straight into label 9 (1 branch/iter).
-           (st0 (em/make-fnemit nil 0 base-widx 12 (map) nil nil nil stack-np stack-np pmask pmask init-cf np mp))
+           (st0 (em/make-fnemit nil 0 base-widx 13 (map) nil nil nil stack-np stack-np pmask pmask init-cf np mp))
            (st1 (if has-tail
                   (let* ((t0 (em/bind-lbl st0 0))
                          (t1 (em/emit-w t0 (enc/ins-ldr-x 9 19 11)))
@@ -1365,18 +1346,20 @@
                   (lbls0 (em/merge-shifted-labels (em/fnemit-labels st-body) pro-len (em/fnemit-labels e9)))
                   (all-lfix (append (em/fnemit-lfix p16)
                                     (append (em/shift-lfix (em/fnemit-lfix st-body) pro-len nil)
-                                            (em/fnemit-lfix e9))))
-                  (pm (em/build-lfix-map all-lfix lbls0 (map)))
-                  (raw-words (append (reverse (em/fnemit-words-rev p16))
-                                     (append (reverse (em/fnemit-words-rev st-body))
-                                             (reverse (em/fnemit-words-rev e9)))))
-                  (patched (em/apply-patches raw-words 0 pm nil))
-                  (rel-all (em/shift-trelocs (em/fnemit-trelocs p16) (* base-widx 4)
-                             (em/shift-trelocs (em/fnemit-trelocs st-body) (* (+ base-widx pro-len) 4)
-                               (em/shift-trelocs (em/fnemit-trelocs e9) (* base-widx 4) nil))))
-                  (fc-all (em/shift-fcalls (em/fnemit-fcalls st-body) (+ base-widx pro-len)
-                                        (em/shift-fcalls (em/fnemit-fcalls e9) base-widx nil))))
-             (res/Ok (em/make-chunkout patched fc-all rel-all (em/fnemit-pool e9)))))))))
+                                            (em/fnemit-lfix e9)))))
+             (match (em/build-lfix-map-checked all-lfix lbls0 (map))
+               ((res/Err msg) (res/Err (cons (p/AM-ERR-VERIFY) msg)))
+               ((res/Ok pm)
+                (let* ((raw-words (append (reverse (em/fnemit-words-rev p16))
+                                          (append (reverse (em/fnemit-words-rev st-body))
+                                                  (reverse (em/fnemit-words-rev e9)))))
+                       (patched (em/apply-patches raw-words 0 pm nil))
+                       (rel-all (em/shift-trelocs (em/fnemit-trelocs p16) (* base-widx 4)
+                                  (em/shift-trelocs (em/fnemit-trelocs st-body) (* (+ base-widx pro-len) 4)
+                                    (em/shift-trelocs (em/fnemit-trelocs e9) (* base-widx 4) nil))))
+                       (fc-all (em/shift-fcalls (em/fnemit-fcalls st-body) (+ base-widx pro-len)
+                                             (em/shift-fcalls (em/fnemit-fcalls e9) base-widx nil))))
+                  (res/Ok (em/make-chunkout patched fc-all rel-all (em/fnemit-pool e9))))))))))))
 
   (def- compile-mir-fn ((f fe/MirFn) (base-widx i64) (mp em/ModPool)) -> (res/Result em/ChunkOut (pair i64 str))
     (compile-mir-fn-mode f base-widx mp nil))
@@ -1485,21 +1468,23 @@
                 (all-tr (append tr0 (append (em/chunkout-trelocs ch-init)
                                     (append (em/chunkout-trelocs ch-upd)
                                     (append (em/chunkout-trelocs ch-view)
-                                    (append (em/chunkout-trelocs ch-rrow) (em/chunkout-trelocs ch-mig)))))))
-                (fcm (em/build-fcall-map all-fc fn-offs (map)))
-                (all-chunks (append fn-chunks
-                                    (append (em/stubemitout-chunks se)
-                                            (list (em/chunkout-words ch-init)
-                                                  (em/chunkout-words ch-upd)
-                                                  (em/chunkout-words ch-view)
-                                                  (em/chunkout-words ch-rrow)
-                                                  (em/chunkout-words ch-mig)
-                                                  getter-ws))))
-                (text-bytes (enc/emit-chunks-to-bytes all-chunks w-end fcm)))
-           (res/Ok (em/make-compiledmodule text-bytes
-                                        off-init off-upd off-view off-rrow off-mig off-getter
-                                        has-rrow has-mig
-                                        cstrs kvecs
-                                        (reverse (em/modpool-ext-rev mp-final))
-                                        all-tr)))))))
+                                    (append (em/chunkout-trelocs ch-rrow) (em/chunkout-trelocs ch-mig))))))))
+           (match (em/build-fcall-map-checked all-fc fn-offs (map))
+             ((res/Err msg) (res/Err (cons (p/AM-ERR-VERIFY) msg)))
+             ((res/Ok fcm)
+              (let* ((all-chunks (append fn-chunks
+                                         (append (em/stubemitout-chunks se)
+                                                 (list (em/chunkout-words ch-init)
+                                                       (em/chunkout-words ch-upd)
+                                                       (em/chunkout-words ch-view)
+                                                       (em/chunkout-words ch-rrow)
+                                                       (em/chunkout-words ch-mig)
+                                                       getter-ws))))
+                     (text-bytes (enc/emit-chunks-to-bytes all-chunks w-end fcm)))
+                (res/Ok (em/make-compiledmodule text-bytes
+                                                off-init off-upd off-view off-rrow off-mig off-getter
+                                                has-rrow has-mig
+                                                cstrs kvecs
+                                                (reverse (em/modpool-ext-rev mp-final))
+                                                all-tr))))))))))
 )
