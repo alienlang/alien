@@ -1,0 +1,240 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_msl_8gpu_ep8_moe_train_oss.aln
+;;; MSL-8: Full-Node 8x A100-40GB Expert-Parallel (EP=8, 128 Experts Top-8,
+;;; 16 Local Experts/GPU) Differentiable Sparse MoE Training Benchmark
+;;; (Qwen3-30B-A3B Architecture).
+;;;
+;;; Uses ml.ep8_moe_train (W4A16 frozen base + FP32/BF16 LoRA r=16 + trainable
+;;; router + QK-Norm + RoPE + FA2 + variable-length NCCL All-to-All dispatch &
+;;; combine in fwd+bwd + Switch aux loss + DeepSeek aux-free bias + global L2
+;;; clip + fused AdamW).
+;;;
+;;; Usage:
+;;;   ALIEN_ML_RT_BIN=/path/to/alien-ml-rt ./bench/ml/bench_msl_8gpu_ep8_moe_train_oss.aln \
+;;;     --out-json /tmp/msl8_aln.json [--trials 3] [--warmup 3] [--steps 3] [--port 26910]
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.qwen3_serve :as q3)
+(import ml.llama3_serve :as l3)
+(import ml.ep8_moe_train :as ep8)
+
+;; Unwraps (ok . v) or aborts with labelled context.
+(def- must ((label str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "MSL8 [" label "]: " (str (cdr r))))))
+
+;; Reads --flag value from argv with fallback.
+(def- opt-str ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (cadr args))
+        (t (opt-str (cdr args) flag dflt))))
+
+;; Reads integer --flag from argv with fallback.
+(def- opt-int ((args (list str)) (flag str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict (opt-str args flag (str dflt)))))
+    (if (null v) dflt v)))
+
+;; Monotonic clock in milliseconds.
+(def- now-ms () -> f64 !io
+  (f64/ (f64 (sys-time-ns)) 1000000.0))
+
+;; Formats f64 to 4 decimal places.
+(def- f4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ sc 10000)) (fr (fxmod sc 10000))
+         (fs (cond ((fx< fr 10) (cat "000" (str fr)))
+                   ((fx< fr 100) (cat "00" (str fr)))
+                   ((fx< fr 1000) (cat "0" (str fr)))
+                   (t (str fr)))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Insertion sort for f64 lists.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Inserts x into sorted f64 list ys.
+(def- ins-f64 ((x f64) (ys (list f64))) -> (list f64)
+  (cond ((null ys) (list x))
+        ((not (f64> x (car ys))) (cons x ys))
+        (t (cons (car ys) (ins-f64 x (cdr ys))))))
+
+;; Median of an f64 list.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((sv (sort-f64 xs nil)) (n (length sv)))
+    (nth (fx/ n 2) sv)))
+
+;; Formats f64 list as JSON array.
+(def- json-f64-list ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (json-f64-list (cdr xs) (cons (f4 (car xs)) acc))))
+
+;; Resolves the runtime daemon binary path from env or local build.
+(def- resolve-rt ((args (list str))) -> str (!io !fs !fs-ro !exec !try)
+  (let ((c0 (opt-str args "--rt" ""))
+        (e1 (sh/getenv "ALIEN_ML_RT_BIN"))
+        (e2 (sh/getenv "ALIEN_ML_RT")))
+    (cond ((fx> (len c0) 0) c0)
+          ((and (stringp e1) (fx> (len e1) 0)) e1)
+          ((and (stringp e2) (fx> (len e2) 0)) e2)
+          (t (must "rt-build" (rt/rt-build-daemon "." nil))))))
+
+;; Builds deterministic synthetic token IDs in [1, v-1].
+(def- synth-ids ((i i64) (end i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i end)
+    (reverse acc)
+    (let ((tok (fx+ 1 (fxmod (fx+ (fx* i 97) seed) (fx- v 1)))))
+      (synth-ids (fx+ i 1) end v seed (cons tok acc)))))
+
+;; Returns the 6 full-node Qwen3-30B-A3B EP=8 benchmark cells: (name nl batch seq).
+(def- bench-cells () -> (list (list any))
+  (list (list "qwen3_30b_ep8_l8_b2_s512" 8 2 512)
+        (list "qwen3_30b_ep8_l16_b2_s512" 16 2 512)
+        (list "qwen3_30b_ep8_l24_b4_s512" 24 4 512)
+        (list "qwen3_30b_ep8_l24_b2_s1024" 24 2 1024)
+        (list "qwen3_30b_ep8_l48_b2_s512" 48 2 512)
+        (list "qwen3_30b_ep8_l48_b4_s512" 48 4 512)))
+
+;; Builds the Qwen3-30B-A3B architecture config for nl layers (E=128, top-8, D=2048, I=768).
+(def- cell-model-cfg ((nl i64)) -> q3/Q3Config
+  (q3/make-q3config nl 2048 32 4 128 6144 768 128 8 t 151936 1000000.0 0.000001 nil))
+
+;; Builds the matched rank-16 QLoRA + Switch aux + DeepSeek aux-free training config.
+(def- cell-train-cfg () -> ep8/Ep8TrainCfg
+  (ep8/make-ep8traincfg 16 2.0 0.0002 0.9 0.999 0.00000001 0.01 1.0 512 0.001 0.001 0.5 t t))
+
+;; Runs n timed trials on an already-warmed trainer, collecting (reps-ms comm-ms vram-gib loss).
+(def- run-trials! ((sess rt/RtSession) (tr ep8/Ep8Trainer) (steps i64) (rem i64)
+                   (reps (list f64)) (comms (list f64)) (vram-max f64) (last-loss f64))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx<= rem 0)
+    (list (reverse reps) (reverse comms) vram-max last-loss)
+    (let* ((res (must "bench trial" (ep8/ep8-bench-steps! sess tr 0 steps 0.0002)))
+           (wall (nth 0 res)) (loss (nth 1 res)) (vram-b (nth 3 res)) (a2a-ms (nth 4 res))
+           (vgib (f64/ (f64 vram-b) 1073741824.0))
+           (nmax (if (f64> vgib vram-max) vgib vram-max)))
+      (run-trials! sess tr steps (fx- rem 1) (cons wall reps) (cons a2a-ms comms) nmax loss))))
+
+;; Executes one benchmark cell on rank r of world w and returns JSON entry (rank 0) or "".
+(def- run-cell-worker! ((sess rt/RtSession) (dist ep8/Ep8Dist) (cell (list any))
+                        (trials i64) (warmup i64) (steps i64))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((cname (nth 0 cell)) (nl (nth 1 cell)) (batch (nth 2 cell)) (seq (nth 3 cell))
+         (rank (ep8/ep8dist-rank dist)) (world (ep8/ep8dist-world dist))
+         (c (cell-model-cfg nl)) (tcfg (cell-train-cfg))
+         (ntok (fx* batch seq)) (glob-toks (fx* world ntok))
+         (_trim0 (l3/l3-call! sess "L3_TRIM_POOL"))
+         (t-cold0 (now-ms))
+         (m (must (cat "init " cname) (ep8/ep8-init-synthetic! sess c tcfg dist 20261208)))
+         (tr0 (must (cat "tr " cname) (ep8/ep8-trainer-new! sess m batch seq)))
+         (toks (synth-ids (fx* rank ntok) (fx* (fx+ rank 1) ntok) 151936 99991 nil))
+         (tgts (synth-ids (fx+ 1 (fx* rank ntok)) (fx+ 1 (fx* (fx+ rank 1) ntok)) 151936 99991 nil))
+         (tr (ep8/ep8-set-batch! sess tr0 toks tgts))
+         (_w (must (cat "warmup " cname) (ep8/ep8-bench-steps! sess tr warmup 0 0.0002)))
+         (cold-s (f64/ (f64- (now-ms) t-cold0) 1000.0))
+         (tres (run-trials! sess tr steps trials nil nil 0.0 0.0))
+         (reps (nth 0 tres)) (comms (nth 1 tres)) (vram-gib (nth 2 tres)) (loss (nth 3 tres))
+         (med-ms (median-f64 reps)) (med-comm (median-f64 comms))
+         (tps (f64/ (f64* (f64 glob-toks) 1000.0) med-ms))
+         (comm-pct (if (f64> med-ms 0.0) (f64/ (f64* med-comm 100.0) med-ms) 0.0))
+         (exp-w4-gib (f64/ (f64 (ep8/ep8model-expert-weight-bytes m)) 1073741824.0))
+         (train-p (ep8/ep8model-trainable-params m)))
+    (ep8/ep8-trainer-free! sess tr)
+    (ep8/ep8-model-free! sess m)
+    (ep8/ep8-check-clean! sess)
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (if (fx= rank 0)
+      (progn
+        (print-err (cat "  [ALIEN EP=" (str world) "] " cname ": med=" (f4 med-ms) " ms/step (" (f4 tps)
+                        " tok/s) vram=" (f4 vram-gib) " GiB comm=" (f4 comm-pct) "% cold=" (f4 cold-s) "s"))
+        (cat "{\"cell\":\"" cname "\",\"n_layers\":" (str nl) ",\"n_experts\":128,\"top_k\":8"
+             ",\"dim\":2048,\"moe_inter\":768,\"n_heads\":32,\"n_kv_heads\":4,\"head_dim\":128,\"vocab\":151936"
+             ",\"lora_rank\":16,\"ep_world\":" (str world) ",\"batch_micro\":" (str batch)
+             ",\"batch_global\":" (str (fx* world batch)) ",\"seq_len\":" (str seq)
+             ",\"global_tokens_per_step\":" (str glob-toks)
+             ",\"ms_per_step\":" (f4 med-ms) ",\"reps_ms\":" (json-f64-list reps nil)
+             ",\"tok_per_s\":" (f4 tps) ",\"vram_peak_gib\":" (f4 vram-gib)
+             ",\"comm_ms\":" (f4 med-comm) ",\"comm_pct\":" (f4 comm-pct)
+             ",\"cold_start_s\":" (f4 cold-s) ",\"expert_w4_gib_per_gpu\":" (f4 exp-w4-gib)
+             ",\"trainable_params_per_gpu\":" (str train-p) ",\"last_loss\":" (f4 loss) "}"))
+      "")))
+
+;; Loops over all requested cells sequentially inside one 8-GPU NCCL session.
+(def- run-cells-go! ((sess rt/RtSession) (dist ep8/Ep8Dist) (cells (list (list any)))
+                     (filter-cell str) (trials i64) (warmup i64) (steps i64) (acc (list str)))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null cells)
+    (reverse acc)
+    (let* ((cell (car cells)) (cname (nth 0 cell)))
+      (if (and (fx> (len filter-cell) 0) (not (equal filter-cell cname)))
+        (run-cells-go! sess dist (cdr cells) filter-cell trials warmup steps acc)
+        (let ((entry (run-cell-worker! sess dist cell trials warmup steps)))
+          (run-cells-go! sess dist (cdr cells) filter-cell trials warmup steps
+                         (if (fx> (len entry) 0) (cons entry acc) acc)))))))
+
+;; Worker process for rank r of world w.
+(def- worker-main! ((args (list str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-rt args))
+         (rank (opt-int args "--rank" 0))
+         (world (opt-int args "--world" 8))
+         (port (opt-int args "--port" 26910))
+         (trials (opt-int args "--trials" 3))
+         (warmup (opt-int args "--warmup" 3))
+         (steps (opt-int args "--steps" 3))
+         (filter-cell (opt-str args "--cell" ""))
+         (out-json (opt-str args "--out-json" ""))
+         (sess (must "start rt" (rt/rt-start-device rt-bin "cuda" rank)))
+         (pg (if (fx> world 1)
+               (must "dist init" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port
+                                                  "msl8-ep8-moe" 240000))
+               -1))
+         (dist (ep8/make-ep8dist pg rank world))
+         (entries (run-cells-go! sess dist (bench-cells) filter-cell trials warmup steps nil)))
+    (if (fx> world 1) (must "dist destroy" (rt/rt-dist-destroy sess pg)) nil)
+    (ep8/ep8-check-clean! sess)
+    (let* ((info (must "info" (rt/rt-info sess)))
+           (ah (s/parse-int-strict (map-get-or info "active_handles" "0"))))
+      (must "stop rt" (rt/rt-stop sess))
+      (if (and (fx= rank 0) (fx> (len out-json) 0))
+        (sh/write-atomic out-json
+          (cat "{\"world\":" (str world) ",\"trials\":" (str trials)
+               ",\"warmup\":" (str warmup) ",\"steps_per_trial\":" (str steps)
+               ",\"active_handles\":" (str (if (null ah) 0 ah))
+               ",\"cells\":[" (string-join entries ",") "]}")
+          420)
+        nil)
+      0)))
+
+;; Spawns W worker processes forwarding CLI args plus --role worker --rank r.
+(def- spawn-workers! ((self str) (raw-args (list str)) (w i64) (r i64) (acc (list any)))
+  -> (list any) (!io !exec !try)
+  (if (fx>= r w)
+    (reverse acc)
+    (spawn-workers! self raw-args w (fx+ r 1)
+                    (cons (proc-spawn (append (list self)
+                                              (append raw-args (list "--role" "worker" "--rank" (str r)))))
+                          acc))))
+
+;; Waits for all spawned worker handles and fails closed on any non-zero exit.
+(def- wait-workers! ((ps (list any)) (r i64)) -> i64 (!io !exec !try)
+  (if (null ps)
+    0
+    (let ((rc (proc-wait (car ps))))
+      (if (fx= rc 0)
+        (wait-workers! (cdr ps) (fx+ r 1))
+        (error (cat "MSL8 worker rank " (str r) " exited " (str rc)))))))
+
+;; CLI entrypoint: spawns 8 EP=8 worker processes (or executes worker role directly).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (self (car argv))
+         (args (cdr argv))
+         (role (opt-str args "--role" "coord"))
+         (world (opt-int args "--world" 8)))
+    (cond
+      ((equal role "worker") (worker-main! args))
+      ((not (sh/exists-p "/dev/nvidiactl"))
+       (progn (print-err "[SKIP] bench_msl_8gpu_ep8_moe_train_oss: no /dev/nvidiactl") 0))
+      (t (wait-workers! (spawn-workers! self args world 0 nil) 0)))))
