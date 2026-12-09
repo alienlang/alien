@@ -29,6 +29,8 @@
 (import browser.js_compile :as jc)
 (import browser.legacy_html :as lh)
 (import browser.decode :as dec)
+(import browser.pdf_view :as pv)
+(import browser.web_v10 :as w10)
 (import browser.bipc :as bp)
 (import browser.net_cache :as nc)
 (import browser.sec_url :as u)
@@ -991,6 +993,200 @@
                    "net-cache-pool-key-rejects-ctl-and-bad-origin" p)))
     p))
 
+;; Decodes an even-length lowercase hex string into raw bytes for codec regression fixtures.
+(def- reg-hex-nib ((b i64)) -> i64
+  (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Converts a lowercase hex string into raw bytes.
+(def- reg-unhex ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (reg-unhex s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (reg-hex-nib (byte s i)) 4) (reg-hex-nib (byte s (fx+ i 1))))))))
+
+;; Builds a multi-page PDF sharing a 2,000-reference /Annots array across 32 pages (64,000 raw links).
+(def- make-annot-amp-pdf () -> str
+  (let* ((annots (cat "[" (rep-str "5 0 R " 2000 (strbuf-new 12000)) "]"))
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (o2 (cat "2 0 obj\n<< /Type /Pages /Kids [" (make-kid-refs 6 38 "") "] /Count 32 >>\nendobj\n"))
+         (o4 (cat "4 0 obj\n" annots "\nendobj\n"))
+         (o5 "5 0 obj\n<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /URI /URI (https://example.com/ok) >> >>\nendobj\n")
+         (pages-str (make-annot-pages 6 38 ""))
+         (body (cat "%PDF-1.5\n" o1 o2 o4 o5 pages-str))
+         (xoff (len body))
+         (off1 9) (off2 (fx+ off1 (len o1))) (off4 (fx+ off2 (len o2))) (off5 (fx+ off4 (len o4)))
+         (p0-off (fx+ off5 (len o5)))
+         (pg-len (len "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 4 0 R >>\nendobj\n")))
+    (cat body "xref\n0 38\n0000000000 65535 f \n"
+         (fmt-xref-off off1) (fmt-xref-off off2) "0000000000 65535 f \n"
+         (fmt-xref-off off4) (fmt-xref-off off5)
+         (make-page-xrefs 6 38 p0-off pg-len "")
+         "trailer\n<< /Size 38 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+
+;; Formats a 10-digit xref entry line.
+(def- fmt-xref-off ((off i64)) -> str
+  (let ((s (str off)))
+    (cat (rep-str "0" (fx- 10 (len s)) (strbuf-new 10)) s " 00000 n \n")))
+
+;; Builds space-separated indirect page refs from i to end-1.
+(def- make-kid-refs ((i i64) (end i64) (acc str)) -> str
+  (if (fx>= i end) acc (make-kid-refs (fx+ i 1) end (cat acc (str i) " 0 R "))))
+
+;; Builds page object bodies from i to end-1 sharing /Annots 4 0 R.
+(def- make-annot-pages ((i i64) (end i64) (acc str)) -> str
+  (if (fx>= i end)
+    acc
+    (make-annot-pages (fx+ i 1) end
+                      (cat acc (str i) " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 4 0 R >>\nendobj\n"))))
+
+;; Builds xref lines for pages i..end-1, accounting for 1-digit vs 2-digit object numbers.
+(def- make-page-xrefs ((i i64) (end i64) (off i64) (len1 i64) (acc str)) -> str
+  (if (fx>= i end)
+    acc
+    (let ((sz (if (fx< i 10) len1 (fx+ len1 1))))
+      (make-page-xrefs (fx+ i 1) end (fx+ off sz) len1 (cat acc (fmt-xref-off off))))))
+
+;; Builds a 4-page PDF with 80 non-link widget annotations + 16 URI links per page (384 entries, 64 links total).
+(def- make-mixed-annots-pdf () -> str
+  (let* ((w "<< /Type /Annot /Subtype /Widget >> ")
+         (lk "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (https://example.com/p) >> >> ")
+         (arr (cat "[" (rep-str w 80 (strbuf-new 3200)) (rep-str lk 16 (strbuf-new 1500)) "]"))
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (o2 "2 0 obj\n<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R 7 0 R] /Count 4 >>\nendobj\n")
+         (o3 (cat "3 0 obj\n" arr "\nendobj\n"))
+         (o4 "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (o5 "5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (o6 "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (o7 "7 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (b0 (cat "%PDF-1.5\n" o1 o2 o3 o4 o5 o6 o7))
+         (xoff (len b0))
+         (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))) (p4 (fx+ p3 (len o3)))
+         (p5 (fx+ p4 (len o4))) (p6 (fx+ p5 (len o5))) (p7 (fx+ p6 (len o6))))
+    (cat b0 "xref\n0 8\n0000000000 65535 f \n"
+         (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3) (fmt-xref-off p4)
+         (fmt-xref-off p5) (fmt-xref-off p6) (fmt-xref-off p7)
+         "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+
+;; Builds a 2-page PDF whose pages share one /Annots array of 200 direct links (400 visits, 256-link document ceiling).
+(def- make-shared-200-links-2p-pdf () -> str
+  (let* ((lk "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (https://example.com/s) >> >> ")
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (o2 "2 0 obj\n<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 >>\nendobj\n")
+         (o3 (cat "3 0 obj\n[" (rep-str lk 200 (strbuf-new 17400)) "]\nendobj\n"))
+         (o4 "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (o5 "5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (b0 (cat "%PDF-1.5\n" o1 o2 o3 o4 o5))
+         (xoff (len b0))
+         (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))) (p4 (fx+ p3 (len o3))) (p5 (fx+ p4 (len o4))))
+    (cat b0 "xref\n0 6\n0000000000 65535 f \n"
+         (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3) (fmt-xref-off p4) (fmt-xref-off p5)
+         "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+
+;; Builds a 1-page PDF with 300 direct link dictionaries to verify the 256-link retention ceiling.
+(def- make-direct-300-links-pdf () -> str
+  (let* ((lk "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (https://example.com/d) >> >> ")
+         (arr (cat "[" (rep-str lk 300 (strbuf-new 26000)) "]"))
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (o2 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+         (o3 (cat "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots " arr " >>\nendobj\n"))
+         (b0 (cat "%PDF-1.5\n" o1 o2 o3))
+         (xoff (len b0))
+         (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))))
+    (cat b0 "xref\n0 4\n0000000000 65535 f \n"
+         (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3)
+         "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+
+;; Group 21: V10/V10.1 codec hardening (Zstd multi-frame & empty-block budget, PDF /Annots cap, FLAC wasted-bits wrap).
+(def test-v10-codec-hardening ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. Zstd multi-frame sequence/frame cap + empty Huffman-block DoS rejected as ERR_DECOMPRESS_BOMB,
+         ;;    while valid frequently-flushed non-empty blocks decode cleanly.
+         (z-wire (reg-unhex "28b52ffd000044000008610154010008012d0000086201fc01" 0 50 (strbuf-new 25)))
+         (z-ok2 (match (dec/decode-zstd-body (cat z-wire z-wire) 65536)
+                  ((res/Ok s) (equal s "aaaaaaaaaaaabbbbbbbbbbbbaaaaaaaaaaaabbbbbbbbbbbb"))
+                  ((res/Err _) nil)))
+         (z-flush-blk (cat (reg-unhex "200000" 0 6 (strbuf-new 3)) "tok\n"))
+         (z-flush-last (cat (reg-unhex "210000" 0 6 (strbuf-new 3)) "tok\n"))
+         (z-flush-frame (cat (reg-unhex "28b52ffd0000" 0 12 (strbuf-new 6)) (rep-str z-flush-blk 299 (strbuf-new 2200)) z-flush-last))
+         (z-flush-ok (match (dec/decode-zstd-body z-flush-frame 65536)
+                       ((res/Ok s) (equal s (rep-str "tok\n" 300 (strbuf-new 1200))))
+                       ((res/Err _) nil)))
+         (z-many-frames (match (dec/decode-zstd-body (rep-str z-wire 70 (strbuf-new 2048)) 65536)
+                          ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                          ((res/Ok _) nil)))
+         (z-emp-blk (reg-unhex "3c000002c00080100100" 0 20 (strbuf-new 10)))
+         (z-emp-last (reg-unhex "3d000002c00080100100" 0 20 (strbuf-new 10)))
+         (z-emp-frame (cat (reg-unhex "28b52ffd0000" 0 12 (strbuf-new 6)) (rep-str z-emp-blk 70 (strbuf-new 1024)) z-emp-last))
+         (z-emp-rej (match (dec/decode-zstd-body z-emp-frame 65536)
+                      ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                      ((res/Ok _) nil)))
+         (p (check (and z-ok2 z-flush-ok z-many-frames z-emp-rej) "v10-zstd-multiframe-and-empty-block-budget" p0))
+         ;; 2. PDF shared /Annots link-amplification (64,000 raw links across 32 pages) strictly capped & deduplicated,
+         ;;    overlong >8 KiB URI rejected & clipped, and direct >32,768-element /Annots array rejected cleanly.
+         (pdf-amp (make-annot-amp-pdf))
+         (pdf-ok (match (pv/pdf-open-and-lower pdf-amp (u/make-urlpolicy t nil nil 524288) lims)
+                   ((res/Ok doc) (and (fx= (pv/pdfviewdoc-pages-rendered doc) 32)
+                                      (fx<= (len (pv/pdfviewdoc-safe-links doc)) 256)))
+                   ((res/Err _) nil)))
+         (big-uri-pdf (let* ((big-u (cat "https://example.com/" (rep-str "a" 10000 (strbuf-new 10000))))
+                             (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+                             (o2 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+                             (o3 "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R 4 0 R] >>\nendobj\n")
+                             (o4 (cat "4 0 obj\n<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /URI /URI (" big-u ") >> >>\nendobj\n"))
+                             (b0 (cat "%PDF-1.5\n" o1 o2 o3 o4))
+                             (xoff (len b0))
+                             (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))) (p4 (fx+ p3 (len o3))))
+                        (cat b0 "xref\n0 5\n0000000000 65535 f \n"
+                             (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3) (fmt-xref-off p4)
+                             "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+         (pdf-uri-cap (match (pv/pdf-open-and-lower big-uri-pdf (u/make-urlpolicy t nil nil 524288) lims)
+                        ((res/Ok doc) (and (null (pv/pdfviewdoc-safe-links doc))
+                                           (fx= (len (pv/pdfviewdoc-blocked-links doc)) 1)
+                                           (fx<= (len (car (pv/pdfviewdoc-blocked-links doc))) 260)))
+                        ((res/Err _) nil)))
+         (huge-arr-pdf (let* ((arr (cat "[" (rep-str "0 " 33000 (strbuf-new 66000)) "]"))
+                              (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+                              (o2 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+                              (o3 (cat "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots " arr " >>\nendobj\n"))
+                              (b0 (cat "%PDF-1.5\n" o1 o2 o3))
+                              (xoff (len b0))
+                              (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))))
+                         (cat b0 "xref\n0 4\n0000000000 65535 f \n"
+                              (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3)
+                              "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+         (pdf-arr-cap (match (pv/pdf-open-and-lower huge-arr-pdf (u/make-urlpolicy t nil nil 524288) lims)
+                        ((res/Err e) (fx>= (string-find e "container exceeds element limit" 0) 0))
+                        ((res/Ok _) nil)))
+         (pdf-split-ok (match (pv/pdf-open-and-lower (make-mixed-annots-pdf) (u/make-urlpolicy t nil nil 524288) lims)
+                         ((res/Ok doc) (fx= (len (pv/pdfviewdoc-safe-links doc)) 64))
+                         ((res/Err _) nil)))
+         (pdf-links-cap (match (pv/pdf-open-and-lower (make-direct-300-links-pdf) (u/make-urlpolicy t nil nil 524288) lims)
+                          ((res/Ok doc) (fx= (len (pv/pdfviewdoc-safe-links doc)) 256))
+                          ((res/Err _) nil)))
+         (pdf-links-doc (match (pv/pdf-open-and-lower (make-shared-200-links-2p-pdf) (u/make-urlpolicy t nil nil 524288) lims)
+                          ((res/Ok doc) (fx= (len (pv/pdfviewdoc-safe-links doc)) 256))
+                          ((res/Err _) nil)))
+         (p (check (and pdf-ok pdf-uri-cap pdf-arr-cap pdf-split-ok pdf-links-cap pdf-links-doc) "v10-pdf-view-annots-amplification-capped" p))
+         ;; 3. FLAC 32-bit wasted=31 61-bit shift-left wraparound rejected fail-closed by web_v10,
+         ;;    and unfinalized piped RF64 silence returns ok=true with 0 frames.
+         (flac-wrap (reg-unhex
+                      (cat "664c614380000022001000100000000000000ac441f0000000103b5d3c7d207e37dceeedd301e35e2e58"
+                           "fff8690e000f4d1100000002879fffffffe0000000400000008000000100000002000000040000000800"
+                           "00001000000020000000400000008000000100000002000000040000000800000000c03c")
+                      0 240 (strbuf-new 120)))
+         (fl-rej-pcm (match (w10/web-decode-audio-wav-pcm flac-wrap)
+                       ((res/Err e) (fx>= (string-find e "ERR_AUDIO_FLAC" 0) 0))
+                       ((res/Ok _) nil)))
+         (fl-rej-json (fx>= (string-find (w10/web-decode-audio-wav-json flac-wrap) "\"ok\":false" 0) 0))
+         (rf64-pipe (cat (reg-unhex "52463634ffffffff57415645647336341c000000" 0 40 (strbuf-new 20))
+                         (rep-str (bytes-byte 0) 28 (strbuf-new 28))
+                         (reg-unhex "666d7420100000000100020080bb000000ee02000400100064617461ffffffff" 0 64 (strbuf-new 32))
+                         (rep-str (bytes-byte 0) 4096 (strbuf-new 4096))))
+         (rf64-pipe-json (w10/web-decode-audio-wav-json rf64-pipe))
+         (rf64-pipe-ok (and (fx>= (string-find rf64-pipe-json "\"ok\":true" 0) 0)
+                            (fx>= (string-find rf64-pipe-json "\"frames\":0" 0) 0)))
+         (p (check (and fl-rej-pcm fl-rej-json rf64-pipe-ok) "v10-flac-wasted-shift-wrap-rejected" p)))
+    p))
+
 ;; Group 20: 2D blit overflow-free bounds, midpoint cap preservation, negative-stride vline, and TileGrid guards.
 (def test-blit2d-overflow-and-bounds ((p0 i64)) -> i64 (!io !try)
   (let* ((bg1 (pb/make-solid-span 1024 4278190335))
@@ -1044,7 +1240,7 @@
          (p11 (test-r73-css-url-pass p10))
          (p12 (test-r73-css-ff p11))
          (p13 (test-r75-paint p12))
-         (p14 (test-r75-js-f64 p13))
+         (p14 (test-v10-codec-hardening (test-r75-js-f64 p13)))
          (p16 (test-r116-pool-keys (test-r116-bipc p14)))
          (p18 (test-v8-js-hardening (test-v8-bounds-and-layout p16)))
          (p19 (test-net-cache-edge-cases p18))
