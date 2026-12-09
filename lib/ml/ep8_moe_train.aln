@@ -44,7 +44,8 @@
           ep8-prepare! ep8-comm-stats! ep8-load-moe-shard-w4! ep8-w4-quant-synth! ep8-auxfree-bias-upd!
           ep8-load-dir! ep8-load! ep8-init-synthetic! ep8-model-free!
           ep8-trainer-new! ep8-trainer-free! ep8-set-batch! ep8-set-batch-masked!
-          ep8-set-comm-ckpt! ep8-step! ep8-eval-loss! ep8-bench-steps!
+          ep8-set-comm-ckpt! ep8-comm-ckpt-layers-ok-p ep8-comm-ckpt-budget-ok-p
+          ep8-step! ep8-eval-loss! ep8-bench-steps!
           ep8-save-adapter! ep8-load-adapter! ep8-zero-adapter!
           ep8-dump-params! ep8-generate! ep8-check-clean!)
 
@@ -815,16 +816,27 @@
            (raw-per-l (fx+ (fx+ (fx* 4 (fx* tk d)) (fx* 4 (fx* m ne))) (fx* 12 tk))))
       (fx/ (fx* 5 (fx* nl raw-per-l)) 4)))
 
+  ;; True when layer count nl fits the per-layer comm-checkpoint plan table (1..64).
+  (def ep8-comm-ckpt-layers-ok-p ((nl i64)) -> bool
+    (and (fx> nl 0) (fx<= nl 64)))
+
+  ;; True when comm-checkpointing fits the layer limit and 40% free-VRAM cap (8.5 GiB ceiling).
+  (def ep8-comm-ckpt-budget-ok-p ((c q3/Q3Config) (batch i64) (seq i64) (vtot-loc i64) (vfree-loc i64)) -> bool
+    (if (not (ep8-comm-ckpt-layers-ok-p (q3/q3config-n-layers c)))
+      nil
+      (let ((cap (if (fx> vtot-loc 0) (min2 9126805504 (fx/ (fx* (max2 0 vfree-loc) 40) 100)) 9126805504)))
+        (fx<= (comm-ckpt-est-bytes c batch seq) cap))))
+
   ;; Queries local free VRAM and synchronizes lockstep comm-checkpoint eligibility across all EP ranks.
   (def- resolve-comm-ckpt! ((sess rt/RtSession) (model Ep8Model) (batch i64) (seq i64)) -> bool (!io !fs-ro !net !try)
     (let* ((c (ep8model-cfg model)) (nl (q3/q3config-n-layers c))
            (dist (ep8model-dist model)) (w (ep8dist-world dist)))
-      (if (or (fx<= nl 0) (fx> nl 64))
+      (if (not (ep8-comm-ckpt-layers-ok-p nl))
         nil
         (let* ((info (must "vram info" (rt/rt-info sess)))
+               (vtot-loc (s/parse-int-strict (map-get-or info "vram_total" "0")))
                (vfree-loc (s/parse-int-strict (map-get-or info "vram_free" "0")))
-               (cap (if (fx> vfree-loc 0) (min2 9126805504 (fx/ (fx* vfree-loc 40) 100)) 9126805504))
-               (loc-ok (fx<= (comm-ckpt-est-bytes c batch seq) cap)))
+               (loc-ok (ep8-comm-ckpt-budget-ok-p c batch seq vtot-loc vfree-loc)))
           (if (fx> w 1)
             (let* ((vh (fill! sess "f32" 1 (if loc-ok 1.0 0.0)))
                    (_ar (must "ar vfree" (rt/rt-dist-allreduce-into sess (ep8dist-pg-id dist) 990002 "sum" vh vh)))
@@ -833,9 +845,10 @@
               (f64> sv (f64- (f64 w) 0.5)))
             loc-ok)))))
 
-  ;; True when selective MoE comm-checkpointing is enabled for this trainer.
+  ;; True when selective MoE comm-checkpointing is enabled and layer count fits RT_EP8T_MAX_PLANS (64).
   (def- use-comm-ckpt-p ((tr Ep8Trainer)) -> bool
-    (ep8trainer-comm-ckpt tr))
+    (and (ep8trainer-comm-ckpt tr)
+         (ep8-comm-ckpt-layers-ok-p (q3/q3config-n-layers (ep8model-cfg (ep8trainer-model tr))))))
 
   ;; Invokes EP8T_MOE_EP_FWD for one layer; returns t if comm-checkpoint succeeded (or cache-bwd != 2).
   (def- moe-layer-fwd! ((sess rt/RtSession) (m Ep8Model) (ly Ep8Layer) (buf (map str i64))
@@ -1046,6 +1059,7 @@
              (cbwd (if want-cc 2 0))
              (ok-cc (block-fwd! sess tr (car ls) (nth l (ep8trainer-bounds tr)) (nth (fx+ l 1) (ep8trainer-bounds tr))
                                 (fx+ seq-base (fx* l 4)) pslot cbwd aux-slot (get buf "gcnt-tmp"))))
+        (if (and want-cc (not ok-cc)) (ep8-rpc! sess "EP8T_RELEASE_CACHES") nil)
         (must "save aux" (xf/xf-cast! sess aux-slot (xf/xf-at (get buf "aux-per-l") l) 1))
         (must "save gcnt" (cg/cg-copy-into! sess (get buf "gcnt-tmp") (get buf "gcnt-last")))
         (if (fx> (len (s/trim (str gcnt-slot))) 0)

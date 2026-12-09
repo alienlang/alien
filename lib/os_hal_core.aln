@@ -35,8 +35,9 @@
     ACT-UNBIND-VECTOR ACT-UNMAP-IOVA ACT-UNMAP-ALIAS ACT-CLEAR-BME ACT-ABORT-CONTEXT ACT-CLASS-RESET
     ACT-DEFERRED-EOI ACT-RELEASE-FRAMES ACT-LOST ACT-STOP-DRIVER ACT-FENCED-ACK ACT-ENABLE-CONTEXT ACT-EOI
     ACT-RESERVED ACT-BIND-VECTOR ACT-IOTLB-INVALIDATE ACT-CONFIG-READBACK ACT-CLASS-SHUTDOWN
-    HalAct make-halact halact-p halact-kind halact-group halact-a halact-b halact-c
+    HalAct make-halact halact-p halact-kind halact-group halact-a halact-b halact-c halact-d
     HalDev make-haldev haldev-p haldev-dev-id haldev-class haldev-group haldev-dev-epoch
+    haldev-msix-win haldev-msix-lo haldev-msix-hi
     HalGroup make-halgroup halgroup-p halgroup-group-id halgroup-state halgroup-gen halgroup-dom halgroup-owner
     halgroup-cause halgroup-causes halgroup-claims halgroup-reservations halgroup-withheld halgroup-cleared
     halgroup-phase halgroup-clean
@@ -58,7 +59,7 @@
     halreg-with-iommu-ok
     HalRes make-halres halres-p halres-reg halres-ok halres-code halres-acts
     hal-reg-empty hal-reg-with-now hal-group hal-dev hal-slot hal-dom-gen
-    hal-add-device hal-attach hal-add-slot hal-reserve hal-reserve-done hal-begin-drain
+    hal-add-device hal-set-dev-msix hal-attach hal-add-slot hal-reserve hal-reserve-done hal-begin-drain
     hal-enter-quarantine hal-mark-fenced-fault hal-planned-fence hal-irq-handler hal-teardown-fence
     hal-teardown-readback-done
     hal-teardown-shutdown-done hal-teardown-irq-cleared hal-teardown-complete
@@ -247,7 +248,7 @@
   (def ACT-EOI () -> i64 19)
   ;; Action: a reservation was admitted (a ticket, b attachment generation).
   (def ACT-RESERVED () -> i64 20)
-  ;; Action: program the remapping entry of vector index b of slot a with fresh physical vector c.
+  ;; Action: program the remapping entry of vector index b of slot a with fresh physical vector c and delivery mode d (1=MSI/MSI-X, 0=INTx).
   (def ACT-BIND-VECTOR () -> i64 21)
   ;; Action: issue the group's IOTLB invalidation and its wait descriptor under ticket a.
   (def ACT-IOTLB-INVALIDATE () -> i64 22)
@@ -256,11 +257,12 @@
   ;; Action: the class's normal shutdown (NVMe CC.SHN = 01b, xHCI halt, flash idle).
   (def ACT-CLASS-SHUTDOWN () -> i64 24)
 
-  ;; One kernel action for the effect adapter.
-  (struct HalAct (kind i64) (group i64) (a i64) (b i64) (c i64))
+  ;; One kernel action for the effect adapter (d carries action-specific mode, e.g. is-msi for ACT-BIND-VECTOR).
+  (struct HalAct (kind i64) (group i64) (a i64) (b i64) (c i64) (d i64))
 
-  ;; A discovered device: its class (Section 4.1), isolation group and device epoch.
-  (struct HalDev (dev-id i64) (class i64) (group i64) (dev-epoch i64))
+  ;; A discovered device: its class (Section 4.1), isolation group, device epoch, and optional kernel-held
+  ;; MSI-X table/PBA page hull (msix-win = -1 when no MSI-X table is registered).
+  (struct HalDev (dev-id i64) (class i64) (group i64) (dev-epoch i64) (msix-win i64) (msix-lo i64) (msix-hi i64))
 
   ;; One isolation group: state, attachment generation, driver domain, fence owner and causes, installer claims,
   ;; the live reservation tickets, the withheld-EOI word, the teardown phase (PH-*) and whether a planned fence
@@ -325,9 +327,9 @@
   (def- no ((g HalReg) (code str)) -> HalRes
     (make-halres g nil (hal-token code) nil))
 
-  ;; Action shorthand.
+  ;; Action shorthand (mode field d defaults to 0).
   (def- act ((k i64) (grp i64) (a i64) (b i64) (c i64)) -> HalAct
-    (make-halact k grp a b c))
+    (make-halact k grp a b c 0))
 
   ;; Empty registry for boot boot at now-ms with the platform's remapping and IOMMU facts (0/1); the kernel
   ;; domain 1 is live at generation 1.
@@ -349,7 +351,7 @@
 
   ;; Device dev, or a device of id 0 when absent.
   (def hal-dev ((g HalReg) (dev i64)) -> HalDev
-    (get-or (halreg-devs g) dev (make-haldev 0 0 0 0)))
+    (get-or (halreg-devs g) dev (make-haldev 0 0 0 0 -1 0 0)))
 
   ;; Placeholder slot for absent keys.
   (def- no-slot () -> DevCapRecord
@@ -375,9 +377,23 @@
   (def hal-add-device ((g HalReg) (dev i64) (class i64) (grp i64)) -> HalRes
     (cond ((not (and (idp dev) (inr class 1 20) (idp grp))) (no g "ERR_ARG"))
           ((has (halreg-devs g) dev) (no g "ERR_STATE"))
-          (t (let* ((g1 (halreg-with-devs g (put (halreg-devs g) dev (make-haldev dev class grp 1))))
+          (t (let* ((g1 (halreg-with-devs g (put (halreg-devs g) dev (make-haldev dev class grp 1 -1 0 0))))
                     (g2 (if (has (halreg-groups g) grp) g1 (put-group g1 (fresh-group grp (GS-DETACHED) 0 0)))))
                (ok g2 nil)))))
+
+  ;; Record kernel-discovered MSI-X page hull [lo, hi) on BAR window win (0..5) for registered device dev,
+  ;; or clear it with win = -1, lo = 0, hi = 0; enforced by Root 3 MMIO install regardless of caller hints.
+  (def hal-set-dev-msix ((g HalReg) (dev i64) (win i64) (lo i64) (hi i64)) -> HalRes
+    (let* ((d (hal-dev g dev))
+           (clr (and (fx= win -1) (fx= lo 0) (fx= hi 0)))
+           (rng (and (inr win 0 5) (natp lo) (inr hi 4096 4503599627370495) (fx< lo hi)
+                     (fx= (fxand lo 4095) 0) (fx= (fxand hi 4095) 0))))
+      (cond ((not (fx= (haldev-dev-id d) dev)) (no g "ERR_ARG"))
+            ((not (or clr rng)) (no g "ERR_ARG"))
+            (t (ok (halreg-with-devs g
+                     (put (halreg-devs g) dev
+                          (make-haldev dev (haldev-class d) (haldev-group d) (haldev-dev-epoch d) win lo hi)))
+                   nil)))))
 
   ;; Attach a DETACHED group to driver domain dom at generation dom-gen (refused while a power transition is
   ;; latched); its attachment generation becomes 1. Domain 1 is the kernel (kernel-resident drivers) at its fixed
@@ -826,17 +842,22 @@
                     (fx= (fxand (devcaprecord-op-mask c) 4) 4)
                     (life-ok g c dom gen (installreq-slot-epoch q)) (page-run-ok (installreq-base q) (installreq-len q)))))))
 
-  ;; Root 3 for an MMIO mapping.
+  ;; Root 3 for an MMIO mapping; when kernel-held HalDev records an MSI-X page hull on this window,
+  ;; fail closed if caller omits or narrows it, and enforce exclusion against the full hull.
   (def- mmio-ok ((g HalReg) (c DevCapRecord) (q InstallReq)) -> bool
-    (let ((d (hal-dev g (devcaprecord-dev-id c))))
-      (acc/os-dev-mmio-map-ok (if (devcaprecord-active c) 1 0) (if (chain-ok g c) 1 0) (devcaprecord-boot-id c)
-                              (halreg-boot g) (devcaprecord-owner-dom c) (installreq-caller-dom q)
-                              (devcaprecord-owner-gen c) (installreq-caller-gen q) (devcaprecord-dev-epoch c)
-                              (haldev-dev-epoch d) (installreq-slot-epoch q) (devcaprecord-slot-epoch c)
-                              (halreg-now-ms g) (devcaprecord-lease-exp c) (quarantined-bit (slot-group g c))
-                              (devcaprecord-cap-kind c) (devcaprecord-op-mask c) (installreq-perm q)
-                              (devcaprecord-win-off c) (devcaprecord-win-len c) (installreq-base q) (installreq-len q)
-                              (installreq-msix-lo q) (installreq-msix-hi q))))
+    (let* ((d (hal-dev g (devcaprecord-dev-id c)))
+           (dlo (haldev-msix-lo d)) (dhi (haldev-msix-hi d))
+           (has-d (and (fx= (haldev-msix-win d) (devcaprecord-win-index c)) (fx< dlo dhi)))
+           (qlo (installreq-msix-lo q)) (qhi (installreq-msix-hi q)))
+      (and (or (not has-d) (and (fx< qlo qhi) (fx<= qlo dlo) (fx>= qhi dhi)))
+           (acc/os-dev-mmio-map-ok (if (devcaprecord-active c) 1 0) (if (chain-ok g c) 1 0) (devcaprecord-boot-id c)
+                                   (halreg-boot g) (devcaprecord-owner-dom c) (installreq-caller-dom q)
+                                   (devcaprecord-owner-gen c) (installreq-caller-gen q) (devcaprecord-dev-epoch c)
+                                   (haldev-dev-epoch d) (installreq-slot-epoch q) (devcaprecord-slot-epoch c)
+                                   (halreg-now-ms g) (devcaprecord-lease-exp c) (quarantined-bit (slot-group g c))
+                                   (devcaprecord-cap-kind c) (devcaprecord-op-mask c) (installreq-perm q)
+                                   (devcaprecord-win-off c) (devcaprecord-win-len c) (installreq-base q) (installreq-len q)
+                                   qlo qhi))))
 
   ;; Root 4 for binding one vector.
   (def- irq-ok ((g HalReg) (c DevCapRecord) (q InstallReq)) -> bool
@@ -1000,7 +1021,10 @@
                                      (halreg-with-rings g2 (cons (vec (installreq-slot-id q) (installreq-slot-epoch q) (installreq-base q) (installreq-len q)) (halreg-rings g2))))
                                     (t g2))))
                      (ok (put-group g3 (halgroup-with-claims gr (fx+ (halgroup-claims gr) 1)))
-                         (if (fx= k 1) (list (act (ACT-BIND-VECTOR) (halgroup-group-id gr) (installreq-slot-id q) (installreq-base q) ph)) nil)))))))))
+                         (if (fx= k 1)
+                           (list (make-halact (ACT-BIND-VECTOR) (halgroup-group-id gr) (installreq-slot-id q)
+                                              (installreq-base q) ph (installreq-is-msi q)))
+                           nil)))))))))
 
   ;; Drop the installer's claim on group grp; an installer that finds the group no longer RUNNING masks the
   ;; vector it just bound itself (is-vector with slot sid, vector index v).

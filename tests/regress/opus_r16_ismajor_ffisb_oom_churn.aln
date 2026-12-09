@@ -91,7 +91,7 @@
 ;; Entry point: the control probe's limit, then the OOM probe's failed request and finished churn above it.
 (def main () (!io !fs-ro !exec !try)
   (let* ((pfx (oc-prefix (car (sys-argv))))
-         (cmin (oc-ctl-min pfx 400000)))
+         (cmin (oc-ctl-min pfx 100000)))
     (if (null cmin)
       (list 'control-never-fit)
       (let* ((r1 (oc-oom pfx (+ cmin 100000)))
