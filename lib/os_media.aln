@@ -1651,10 +1651,11 @@
          (res/Err "ERR_ARG: invalid speaker flush state"))
         (t
          (let* ((ok (fx= ack-state (SPEAKER-FLUSH-FLUSHED)))
+                (was-q (uispeakerstate-quarantined spk))
                 (spk1 (make-uispeakerstate
                         (uispeakerstate-gen spk) (uispeakerstate-incarnation spk)
-                        (uispeakerstate-confined-qualified spk) (not ok)
-                        (if ok 0 (uispeakerstate-active-period-id spk))
+                        (uispeakerstate-confined-qualified spk) (or was-q (not ok))
+                        (if (and ok (not was-q)) 0 (uispeakerstate-active-period-id spk))
                         0 0 (uispeakerstate-next-cmd-id spk)
                         (uispeakerstate-queues spk) (uispeakerstate-offsets spk)
                         (uispeakerstate-last-dom spk) (uispeakerstate-last-sound-ms spk))))
