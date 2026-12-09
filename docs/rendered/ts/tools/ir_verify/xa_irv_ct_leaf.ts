@@ -744,6 +744,8 @@ export function xclStep(st: unknown, ins: unknown, av: unknown): unknown {
       return xclFinish(st, ins, xclNorm(gv), av, ((gv === 2n) ? cons("bit scan of a secret operand", e0) : e0));
     } else if ((op === 16n)) {
       return xclFinish(st, ins, ((xclK(gv) === 1n) ? xclPv(al_at(ins, 9n)) : xclNorm(gv)), av, e0);
+    } else if ((op === 17n)) {
+      return xclFinish(st, ins, xclNorm(gv), av, ((xclRv(st, al_at(ins, 9n)) === 2n) ? cons("secret variable shift count", e0) : e0));
     } else {
       return xclFinish(st, ins, xclAdd2V(xclRv(st, head(al_at(ins, 3n))), xclRv(st, nth(1n, al_at(ins, 3n)))), av, e0);
     }
@@ -1171,7 +1173,16 @@ export function xclX64EccLeaves(): unknown {
     "rt_p256_mont_mul_hw",
     "rt_p256_mont_sq_hw",
     "rt_p256_add_hw",
-    "rt_p256_sub_hw"
+    "rt_p256_sub_hw",
+    "rt_p256_dbl_hw",
+    "rt_p256_madd_hw",
+    "rt_fe25519_ed_dbl_hw",
+    "rt_fe25519_ed_add_hw",
+    "rt_ecc_lookup_hw",
+    "rt_mont_mul_hw",
+    "rt_mont_sqr_hw",
+    "rt_mont_gather_hw",
+    "rt_mont_rmodn_hw"
   ];
 }
 
@@ -1194,6 +1205,7 @@ export function xclPolicy(arch: string, name: string): unknown {
         ["rt_sha512_blocks_hw", 2n, 0n],
         ["rt_keccak1x_hw", 2n, 0n],
         ["rt_sha256_blocks_shani", 2n, 0n],
+        ["rt_sha1_blocks_shani", 2n, 0n],
         ["rt_ntt_a64", 2n, 0n],
         ["rt_pqmul_a64", 2n, 0n]
       ]
@@ -1210,10 +1222,12 @@ export function xclPolicy(arch: string, name: string): unknown {
         ["rt_keccak4x_hw", 2n, 0n],
         ["rt_ntt_avx2", 2n, 4n],
         ["rt_pqmul_avx2", 2n, 2n],
-        ["rt_sha256_blocks_shani", 2n, 0n]
+        ["rt_sha256_blocks_shani", 2n, 0n],
+        ["rt_sha1_blocks_shani", 2n, 0n]
       ]
   );
-  if ((al_equal(arch, "x86-64") && al_equal(name, "rt_ecc_hw_probe"))) {
+  if ((al_equal(arch, "x86-64") &&
+    (al_equal(name, "rt_ecc_hw_probe") || al_equal(name, "rt_modexp_hw_probe")))) {
     return [0n, 0n];
   } else if ((al_equal(arch, "x86-64") && al_truthy(member(name, xclX64EccLeaves())))) {
     return [3n, 0n];
@@ -1252,6 +1266,7 @@ export function xclKnownLeaves(arch: string): unknown {
       "rt_sha512_blocks_hw",
       "rt_keccak1x_hw",
       "rt_sha256_blocks_shani",
+      "rt_sha1_blocks_shani",
       "rt_ntt_a64",
       "rt_pqmul_a64"
     ];
@@ -1271,7 +1286,9 @@ export function xclKnownLeaves(arch: string): unknown {
         "rt_ntt_avx2",
         "rt_pqmul_avx2",
         "rt_sha256_blocks_shani",
-        "rt_ecc_hw_probe"
+        "rt_sha1_blocks_shani",
+        "rt_ecc_hw_probe",
+        "rt_modexp_hw_probe"
       ],
       xclX64EccLeaves()
     );
@@ -1363,7 +1380,11 @@ export function xclAudit(code: string, p: bigint, size: bigint, addr: bigint, ar
   const pk = al_at(pol, 0n);
   const av = xclAv(arch, pk);
   const ctxk = (al_equal(arch, "aarch64") ? 0n : 7n);
-  const st0 = xclInitSt(al_at(av, 0n), ((pk === 1n) ? [cons(ctxk, 3n)] : null));
+  const initRegs = ((pk === 1n) ? [cons(ctxk, 3n)] : ((al_equal(arch, "x86-64") &&
+    (al_equal(sym_2, "rt_p256_madd_hw") ||
+      al_equal(sym_2, "rt_fe25519_ed_add_hw") ||
+      al_equal(sym_2, "rt_mont_gather_hw"))) ? [cons(2n, 2n)] : ((al_equal(arch, "x86-64") && al_equal(sym_2, "rt_ecc_lookup_hw")) ? [cons(8n, 2n)] : null)));
+  const st0 = xclInitSt(al_at(av, 0n), initRegs);
   const extra = ((al_len(pol) > 2n) ? al_at(pol, 2n) : null);
   const strictCc = al_eq(extra, sym("strict-cc"));
   const ccSig = (
@@ -1745,7 +1766,12 @@ export function xclX86Grp2(code: string, p0: bigint, q: bigint, end: bigint, pf:
     if ((al_wrap((p0 + n)) > end)) {
       return xclBad(0n, "truncated");
     } else {
-      return xclEop(n, 0n, mr, [ek], (al_truthy(byte) ? 1n : xclOw(pf, rex)), true, true, [80n], ((b >= 210n) ? [1n, 80n] : [80n]), "shift");
+      const ins = xclEop(n, ((b >= 210n) ? 17n : 0n), mr, [ek], (al_truthy(byte) ? 1n : xclOw(pf, rex)), true, true, [80n], ((b >= 210n) ? [1n, 80n] : [80n]), "shift");
+      if ((b >= 210n)) {
+        return vecSet(ins, 9n, 1n);
+      } else {
+        return ins;
+      }
     }
   }
 }
@@ -2124,7 +2150,7 @@ export function xclX86Adx(code: string, p0: bigint, q: bigint, end: bigint, pf: 
   }
 }
 
-/** Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2). */
+/** Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2). */
 export function xclX860f38(code: string, p0: bigint, q: bigint, end: bigint, pf: bigint, rex: bigint): unknown {
   if ((q >= end)) {
     return xclBad(0n, "truncated");
@@ -2138,6 +2164,8 @@ export function xclX860f38(code: string, p0: bigint, q: bigint, end: bigint, pf:
       return xclXop(code, p0, q, end, rex, 1n, 16n, 0n, "aesimc", null, null, null);
     } else if (((pf === 1n) && (b === 23n))) {
       return xclXop(code, p0, q, end, rex, 3n, 16n, 0n, "ptest", null, null, null);
+    } else if (((pf === 0n) && ((b === 200n) || (b === 201n) || (b === 202n)))) {
+      return xclXop(code, p0, q, end, rex, 0n, 16n, 0n, "sha1", null, null, null);
     } else if (((pf === 0n) && (b === 203n))) {
       return xclXop(code, p0, q, end, rex, 0n, 16n, 0n, "sha256rnds2", null, null, [16n]);
     } else if (((pf === 0n) && ((b === 204n) || (b === 205n)))) {
@@ -2148,7 +2176,7 @@ export function xclX860f38(code: string, p0: bigint, q: bigint, end: bigint, pf:
   }
 }
 
-/** Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw). */
+/** Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4). */
 export function xclX860f3a(code: string, p0: bigint, q: bigint, end: bigint, pf: bigint, rex: bigint): unknown {
   if ((q >= end)) {
     return xclBad(0n, "truncated");
@@ -2158,6 +2186,8 @@ export function xclX860f3a(code: string, p0: bigint, q: bigint, end: bigint, pf:
       return xclXop(code, p0, q, end, rex, 0n, 16n, 1n, "sse3a", null, null, null);
     } else if (((pf === 1n) && (b === 223n))) {
       return xclXop(code, p0, q, end, rex, 1n, 16n, 1n, "aeskeygenassist", null, null, null);
+    } else if (((pf === 0n) && (b === 204n))) {
+      return xclXop(code, p0, q, end, rex, 0n, 16n, 1n, "sha1rnds4", null, null, null);
     } else {
       return xclBad(al_wrap((al_wrap((q - p0)) + 1n)), ("unknown opcode 0x0f 0x3a 0x" + xclHex(b)));
     }

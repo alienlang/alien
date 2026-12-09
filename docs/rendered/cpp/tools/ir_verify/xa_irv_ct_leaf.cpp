@@ -1404,6 +1404,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
         av,
         e0
       );
+    } else if (op == int64_t{17}) {
+      return xcl_finish(
+        st,
+        ins,
+        xcl_norm(gv),
+        av,
+        al_if((xcl_rv(st, al_at_c<9>(ins)) == int64_t{2}), [&]() { return al_cons("secret variable shift count", e0); }, [&]() { return e0; })
+      );
     } else {
       return xcl_finish(
         st,
@@ -1938,7 +1946,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
     "rt_p256_mont_mul_hw",
     "rt_p256_mont_sq_hw",
     "rt_p256_add_hw",
-    "rt_p256_sub_hw"
+    "rt_p256_sub_hw",
+    "rt_p256_dbl_hw",
+    "rt_p256_madd_hw",
+    "rt_fe25519_ed_dbl_hw",
+    "rt_fe25519_ed_add_hw",
+    "rt_ecc_lookup_hw",
+    "rt_mont_mul_hw",
+    "rt_mont_sqr_hw",
+    "rt_mont_gather_hw",
+    "rt_mont_rmodn_hw"
   );
 }
 
@@ -1964,6 +1981,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         sexp("rt_sha512_blocks_hw", int64_t{2}, int64_t{0}),
         sexp("rt_keccak1x_hw", int64_t{2}, int64_t{0}),
         sexp("rt_sha256_blocks_shani", int64_t{2}, int64_t{0}),
+        sexp("rt_sha1_blocks_shani", int64_t{2}, int64_t{0}),
         sexp("rt_ntt_a64", int64_t{2}, int64_t{0}),
         sexp("rt_pqmul_a64", int64_t{2}, int64_t{0})
       );
@@ -1981,11 +1999,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
         sexp("rt_keccak4x_hw", int64_t{2}, int64_t{0}),
         sexp("rt_ntt_avx2", int64_t{2}, int64_t{4}),
         sexp("rt_pqmul_avx2", int64_t{2}, int64_t{2}),
-        sexp("rt_sha256_blocks_shani", int64_t{2}, int64_t{0})
+        sexp("rt_sha256_blocks_shani", int64_t{2}, int64_t{0}),
+        sexp("rt_sha1_blocks_shani", int64_t{2}, int64_t{0})
       );
     }
   }();
-  if (al_equal(arch, "x86-64") && al_equal(name, "rt_ecc_hw_probe")) {
+  if (al_equal(arch, "x86-64") &&
+    (al_equal(name, "rt_ecc_hw_probe") || al_equal(name, "rt_modexp_hw_probe"))) {
     return std::vector<AlVal>{int64_t{0}, int64_t{0}};
   } else if (al_equal(arch, "x86-64") && al_truthy(al_member(name, xcl_x64_ecc_leaves()))) {
     return std::vector<AlVal>{int64_t{3}, int64_t{0}};
@@ -2024,6 +2044,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       "rt_sha512_blocks_hw",
       "rt_keccak1x_hw",
       "rt_sha256_blocks_shani",
+      "rt_sha1_blocks_shani",
       "rt_ntt_a64",
       "rt_pqmul_a64"
     );
@@ -2043,7 +2064,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
         "rt_ntt_avx2",
         "rt_pqmul_avx2",
         "rt_sha256_blocks_shani",
-        "rt_ecc_hw_probe"
+        "rt_sha1_blocks_shani",
+        "rt_ecc_hw_probe",
+        "rt_modexp_hw_probe"
       ),
       xcl_x64_ecc_leaves()
     );
@@ -2168,10 +2191,21 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto pk = al_at_c<0>(pol);
   const auto av = xcl_av(arch, pk);
   const auto ctxk = (al_equal(arch, "aarch64") ? int64_t{0} : int64_t{7});
-  const auto st0 = xcl_init_st(
-    al_at_c<0>(av),
-    al_if((pk == int64_t{1}), [&]() { return al_list(al_cons(ctxk, int64_t{3})); }, [&]() { return nullptr; })
-  );
+  const auto init_regs = [&]() -> AlVal {
+    if (pk == int64_t{1}) {
+      return al_list(al_cons(ctxk, int64_t{3}));
+    } else if (al_equal(arch, "x86-64") &&
+      (al_equal(sym, "rt_p256_madd_hw") ||
+        al_equal(sym, "rt_fe25519_ed_add_hw") ||
+        al_equal(sym, "rt_mont_gather_hw"))) {
+      return al_list(al_cons(int64_t{2}, int64_t{2}));
+    } else if (al_equal(arch, "x86-64") && al_equal(sym, "rt_ecc_lookup_hw")) {
+      return al_list(al_cons(int64_t{8}, int64_t{2}));
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto st0 = xcl_init_st(al_at_c<0>(av), init_regs);
   const auto extra = al_if((al_len(pol) > int64_t{2}), [&]() { return al_at_c<2>(pol); }, [&]() { return nullptr; });
   const auto strict_cc = al_eq(extra, al_sym("strict-cc"));
   const auto cc_sig = al_if(al_truthy(strict_cc), [&]() { return xcl_unhex("ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa", int64_t{0}, nullptr); }, [&]() { return nullptr; });
@@ -2781,9 +2815,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (al_fx_add(p0, n) > end) {
       return xcl_bad(int64_t{0}, "truncated");
     } else {
-      return xcl_eop(
+      const auto ins = xcl_eop(
         n,
-        int64_t{0},
+        ((b >= int64_t{210}) ? int64_t{17} : int64_t{0}),
         mr,
         al_list(ek),
         al_if(al_truthy(byte), [&]() { return int64_t{1}; }, [&]() { return xcl_ow(pf, rex); }),
@@ -2793,6 +2827,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
         al_if((b >= int64_t{210}), [&]() { return al_list(int64_t{1}, int64_t{80}); }, [&]() { return al_list(int64_t{80}); }),
         "shift"
       );
+      if (b >= int64_t{210}) {
+        return al_vec_set(ins, int64_t{9}, int64_t{1});
+      } else {
+        return ins;
+      }
     }
   }
 }
@@ -3561,7 +3600,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+/// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 [[nodiscard]] AlVal xcl_x86_0f38(std::string code, int64_t p0, int64_t q, int64_t end, int64_t pf, int64_t rex) {
   if (q >= end) {
     return xcl_bad(int64_t{0}, "truncated");
@@ -3626,6 +3665,21 @@ inline std::string al_read_file(const std::string&) { return {}; }
         false,
         nullptr
       );
+    } else if ((pf == int64_t{0}) && ((b == int64_t{200}) || (b == int64_t{201}) || (b == int64_t{202}))) {
+      return xcl_xop(
+        code,
+        p0,
+        q,
+        end,
+        rex,
+        int64_t{0},
+        int64_t{16},
+        int64_t{0},
+        "sha1",
+        false,
+        false,
+        nullptr
+      );
     } else if ((pf == int64_t{0}) && (b == int64_t{203})) {
       return xcl_xop(
         code,
@@ -3665,7 +3719,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw).
+/// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
 [[nodiscard]] AlVal xcl_x86_0f3a(std::string code, int64_t p0, int64_t q, int64_t end, int64_t pf, int64_t rex) {
   if (q >= end) {
     return xcl_bad(int64_t{0}, "truncated");
@@ -3697,6 +3751,21 @@ inline std::string al_read_file(const std::string&) { return {}; }
         int64_t{16},
         int64_t{1},
         "aeskeygenassist",
+        false,
+        false,
+        nullptr
+      );
+    } else if ((pf == int64_t{0}) && (b == int64_t{204})) {
+      return xcl_xop(
+        code,
+        p0,
+        q,
+        end,
+        rex,
+        int64_t{0},
+        int64_t{16},
+        int64_t{1},
+        "sha1rnds4",
         false,
         false,
         nullptr
