@@ -464,7 +464,8 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
 /// `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
 /// or 0 otherwise.
 [[nodiscard]] int64_t xav_t2_fn_in_bytes(auto fent, auto lmod) {
-  if (al_is_null(lmod) || (!(al_is_pair(fent) && (xav_list_len(fent) == int64_t{7})))) {
+  const auto raw_lmod = xav_a64_csp_raw_lmod(lmod);
+  if (al_is_null(raw_lmod) || (!(al_is_pair(fent) && (xav_list_len(fent) == int64_t{7})))) {
     return int64_t{0};
   } else {
     const auto t2 = xav_t2_find_section(al_nth(int64_t{6}, fent));

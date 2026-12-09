@@ -26,7 +26,8 @@
 (def- pure-suites () -> (list str)
   (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
         "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"
-        "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln" "wasm_audit_test.aln" "w2_nodes_test.aln"))
+        "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln" "wasm_audit_test.aln" "w2_nodes_test.aln"
+        "xfade_feedback_test.aln"))
 
 ;; Effectful suites (toolchain audits, differential oracles, web worklet gate, and Linux RT harness).
 (def- effect-suites () -> (list str)

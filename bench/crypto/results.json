@@ -1,7 +1,7 @@
 {
   "meta": {
     "host_cpu": "AMD EPYC Genoa x86-64",
-    "cpu_pin": 7,
+    "cpu_pin": 140,
     "rounds": 5,
     "openssl_version": "OpenSSL 3.5.9",
     "go_version": "Go 1.27.3",
@@ -10,21 +10,21 @@
     "status": "new and still hardening; internally verified (Lean 4 + OpenSSL diff + CT taint), not yet externally audited or FIPS 140-3 validated"
   },
   "workloads": {
-    "mlkem768_encaps": {"unit": "ops/s", "alien": 67549, "openssl": 29418, "go": 14696},
-    "mlkem768_decaps": {"unit": "ops/s", "alien": 42317, "openssl": 19483, "go": 14901},
-    "mlkem768_keygen": {"unit": "ops/s", "alien": 35646, "openssl": 20073, "go": 15092},
-    "mldsa65_verify": {"unit": "ops/s", "alien": 16692, "openssl": 5442, "go": 4789},
-    "mldsa65_sign": {"unit": "ops/s", "alien": 1823, "openssl": 1011, "go": 1385},
-    "aes128gcm_16k": {"unit": "MB/s", "alien": 5999, "openssl": 7454, "go": 2289},
-    "aes256gcm_16k": {"unit": "MB/s", "alien": 5436, "openssl": 6525, "go": 2125},
-    "chacha20poly1305_16k": {"unit": "MB/s", "alien": 1195, "openssl": 1632, "go": null},
-    "sha256_64k": {"unit": "MB/s", "alien": 1447, "openssl": 1446, "go": 1445},
-    "sha512_64k": {"unit": "MB/s", "alien": 642, "openssl": 831, "go": 717},
-    "sha3_256_16k": {"unit": "MB/s", "alien": 384, "openssl": 433, "go": 314},
-    "x25519": {"unit": "ops/s", "alien": 16211, "openssl": 15087, "go": 11342},
-    "ed25519_sign": {"unit": "ops/s", "alien": 36867, "openssl": 30507, "go": 46679},
-    "ed25519_verify": {"unit": "ops/s", "alien": 15281, "openssl": 11495, "go": 19684},
-    "p256_sign": {"unit": "ops/s", "alien": 28868, "openssl": 42171, "go": 37319},
-    "p256_verify": {"unit": "ops/s", "alien": 10404, "openssl": 17049, "go": 14665}
+    "mlkem768_encaps": {"unit": "ops/s", "alien": 67099, "openssl": 29472, "go": 14741},
+    "mlkem768_decaps": {"unit": "ops/s", "alien": 42801, "openssl": 19508, "go": 14925},
+    "mlkem768_keygen": {"unit": "ops/s", "alien": 35530, "openssl": 20063, "go": 15026},
+    "mldsa65_verify": {"unit": "ops/s", "alien": 17186, "openssl": 5442, "go": 4788},
+    "mldsa65_sign": {"unit": "ops/s", "alien": 1821, "openssl": 1011, "go": 1386},
+    "aes128gcm_16k": {"unit": "MB/s", "alien": 5989, "openssl": 7501, "go": 2356},
+    "aes256gcm_16k": {"unit": "MB/s", "alien": 5392, "openssl": 6553, "go": 2136},
+    "chacha20poly1305_16k": {"unit": "MB/s", "alien": 1457, "openssl": 1643, "go": null},
+    "sha256_64k": {"unit": "MB/s", "alien": 1445, "openssl": 1447, "go": 1443},
+    "sha512_64k": {"unit": "MB/s", "alien": 824, "openssl": 838, "go": 718},
+    "sha3_256_16k": {"unit": "MB/s", "alien": 383, "openssl": 431, "go": 314},
+    "x25519": {"unit": "ops/s", "alien": 16532, "openssl": 15064, "go": 11325},
+    "ed25519_sign": {"unit": "ops/s", "alien": 65672, "openssl": 30788, "go": 46573},
+    "ed25519_verify": {"unit": "ops/s", "alien": 23049, "openssl": 11396, "go": 19718},
+    "p256_sign": {"unit": "ops/s", "alien": 45290, "openssl": 42034, "go": 37132},
+    "p256_verify": {"unit": "ops/s", "alien": 17295, "openssl": 16997, "go": 14629}
   }
 }
