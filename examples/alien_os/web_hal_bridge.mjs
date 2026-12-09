@@ -266,3 +266,46 @@ export function createWebHalBridge(opts = {}) {
     triggerLifecycle,
   };
 }
+
+/**
+ * Bind an instantiated Alien Wasm32 os_rng broker module's exports to WebHalBridge hooks.
+ * Expects Wasm exports: memory, alien_wasm_alloc, alien_wasm_free, hal_rng_ingest, hal_rng_release.
+ */
+export function createWasmRngHooks(wasmExports, getNowMs = () => Date.now()) {
+  if (!wasmExports || !wasmExports.memory || typeof wasmExports.alien_wasm_alloc !== "function"
+      || typeof wasmExports.alien_wasm_free !== "function"
+      || typeof wasmExports.hal_rng_ingest !== "function"
+      || typeof wasmExports.hal_rng_release !== "function") {
+    throw new TypeError("HAL createWasmRngHooks: missing required Wasm os_rng exports");
+  }
+  function onEntropySample(sample) {
+    const n = assertSafeHalInt(sample.bytes.length, "wasm.ingest.len");
+    const seq = assertSafeHalInt(sample.sampleSeq, "wasm.ingest.seq");
+    const ptr = wasmExports.alien_wasm_alloc(n);
+    try {
+      new Uint8Array(wasmExports.memory.buffer, ptr, n).set(sample.bytes);
+      const rc = Number(wasmExports.hal_rng_ingest(BigInt(seq), ptr, BigInt(n)));
+      if (rc < 0) {
+        throw new Error(`HAL Wasm os_rng ingest failed: rc=${rc}`);
+      }
+      return rc;
+    } finally {
+      wasmExports.alien_wasm_free(ptr, n);
+    }
+  }
+  function releaseGate(n) {
+    assertSafeHalInt(n, "wasm.release.n");
+    const nowMs = assertSafeHalInt(Math.floor(getNowMs()), "wasm.release.nowMs");
+    const ptr = wasmExports.alien_wasm_alloc(n);
+    try {
+      const rc = Number(wasmExports.hal_rng_release(BigInt(n), BigInt(nowMs), ptr, BigInt(n)));
+      if (rc !== n) {
+        return null;
+      }
+      return new Uint8Array(wasmExports.memory.buffer, ptr, n).slice();
+    } finally {
+      wasmExports.alien_wasm_free(ptr, n);
+    }
+  }
+  return { onEntropySample, releaseGate };
+}
