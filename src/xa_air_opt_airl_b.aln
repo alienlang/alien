@@ -2743,9 +2743,9 @@
 ;; merge when edges changed, pruning, DCE, and alloc coalescing, then on `-O2` (`loop-opt`) functions cold-path f64
 ;; box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 ;; invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
-;; straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-;; in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
-;; and last revalidates (or demotes) `wproof` sites on the result.
+;; straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
+;; FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
+;; W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 (def xa-air-opt-l-fn (fn0)
   (let* ((f0 (xa-air-opt-l-fminmax-fn
                (xa-air-opt-l-str-bypass-fn
@@ -2756,7 +2756,7 @@
                       (not (fx= (vec-len (xa-air-fn-blocks f1)) (vec-len (xa-air-fn-blocks f0)))))
                (xa-air-opt-l-fn-core f1)
                f1)))
-    (xa-air-wproof-l-check (xa-air-opt-pwf-fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-unroll-scan-fn f2)))))))))
+    (xa-air-wproof-l-check (xa-air-opt-lv-id-tramp-fn (xa-air-opt-pwf-fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-unroll-scan-fn f2))))))))))
 
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
