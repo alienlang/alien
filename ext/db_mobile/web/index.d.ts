@@ -5,16 +5,21 @@
 
 export type DbErrorCode =
   | 'bad-argument'
+  | 'schema-error'
   | 'not-found'
   | 'exists'
   | 'locked'
   | 'database-corrupt'
   | 'persist-failed'
+  | 'persist-backlog'
   | 'durability-unavailable'
   | 'durability-degraded'
   | 'capacity-exceeded'
   | 'storage-full'
   | 'maintenance-required'
+  | 'invalid-state'
+  | 'limit-exceeded'
+  | 'internal-error'
   | 'unknown-outcome'
   | 'unsupported-platform'
   | 'unsupported-profile'
@@ -88,6 +93,10 @@ export interface StructSpec {
   available?: boolean;
 }
 
+export interface PlatformSupportOptions {
+  allowInsecureTestHost?: boolean;
+}
+
 export interface CreateOptions {
   name: string;
   tables: TableSchema[];
@@ -101,6 +110,10 @@ export interface CreateOptions {
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
   workerUrl?: string | URL;
+  dedicatedWorker?: boolean;
+  allowInsecureTestHost?: boolean;
+  port?: MessagePort;
+  env?: Record<string, unknown>;
   host?: unknown;
 }
 
@@ -113,11 +126,19 @@ export interface OpenOptions {
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
   workerUrl?: string | URL;
+  dedicatedWorker?: boolean;
+  allowInsecureTestHost?: boolean;
+  port?: MessagePort;
+  env?: Record<string, unknown>;
   host?: unknown;
 }
 
 export interface DestroyOptions {
   workerUrl?: string | URL;
+  dedicatedWorker?: boolean;
+  allowInsecureTestHost?: boolean;
+  port?: MessagePort;
+  env?: Record<string, unknown>;
   host?: unknown;
 }
 
@@ -277,9 +298,14 @@ export const ADMP_WASM_TOTAL_CAP: number;
 
 export function assertI61(value: bigint, label?: string): bigint;
 export function assertU60(value: bigint, label?: string): bigint;
-export function checkPlatformSupport(env?: Record<string, unknown>): PlatformSupportResult;
+export function checkPlatformSupport(
+  env?: Record<string, unknown>,
+  options?: PlatformSupportOptions,
+): PlatformSupportResult;
+export function disposeSharedWorker(): void;
 
 export class AlienDBMobile {
+  readonly dbId: string;
   readonly name: string;
   readonly profile: ProfileName;
   readonly readOnly: boolean;
@@ -287,13 +313,18 @@ export class AlienDBMobile {
   readonly persisted: boolean;
   readonly closed: boolean;
 
-  static checkPlatformSupport(env?: Record<string, unknown>): PlatformSupportResult;
+  static checkPlatformSupport(
+    env?: Record<string, unknown>,
+    options?: PlatformSupportOptions,
+  ): PlatformSupportResult;
+  static disposeSharedWorker(): void;
   static create(options: CreateOptions): Promise<{ created: true; editionId: string; persisted: boolean }>;
   static open(options: OpenOptions): Promise<AlienDBMobile>;
   static destroy(name: string, options?: DestroyOptions): Promise<void>;
 
   newId(): Promise<bigint>;
   write(ops: WriteOp[], options?: WriteOptions): Promise<WriteResult>;
+  flush(): Promise<{ flushedLsn: bigint }>;
   get(tableId: bigint, pk: bigint): Promise<DbRow | null>;
   query(spec: QuerySpec): Promise<QueryResult>;
   search(req: SearchRequest): Promise<SearchResult>;
