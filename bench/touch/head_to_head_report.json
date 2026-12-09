@@ -677,9 +677,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 252,
+    "theorems_verified": 277,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "252/252 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "277/277 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
@@ -1149,6 +1149,74 @@
       "lean4_public_theorems_verified": 252,
       "lean4_total_theorems_verified": 260,
       "split_host_audit": "Opus (4 iOS headers CLEAN) + Gemini (am_jni_v2_prim.h CLEAN) + defensive overlayGet guard in AlienReconcilerSupport.java"
+    }
+  },
+  "wave18_leaf_arm64_web_bundle_studio_v5_maturation_and_lean277": {
+    "wave18a_leaf_arm64_core_luts_and_wasm32_let_prop": {
+      "core_c_opts": [
+        "am_protocol.h O(1) 30-entry prop default/valid LUTs",
+        "am_vm.c cold noinline mk_vnode_oom_slow & profile range hoist",
+        "am_layout.c ctz64 keep_mask fast path"
+      ],
+      "new_leaf_arm64_stubs": [
+        "STUB-MK-VNODE (argc==2 152B)",
+        "STUB-MK-EFFECT (kind 1..5 24B)",
+        "STUB-STR-BYTE-LEN (-19)",
+        "STUB-STRUCT-TAG-OF (-20)"
+      ],
+      "apple_silicon_alienpic22_direct_arm64_pinch_p50_us": 10.29,
+      "apple_silicon_alienpic22_direct_arm64_pinch_p99_us": 12.75,
+      "apple_silicon_alienpic22_clang_o2_pinch_p50_us": 11.33,
+      "apple_silicon_alienpic22_clang_o2_pinch_p99_us": 15.21,
+      "speedup_vs_clang_o2_pinch_p50": 1.101,
+      "speedup_vs_clang_o2_pinch_p99": 1.193,
+      "speedup_vs_rn_v8_pinch_p50": 2.18,
+      "speedup_vs_rn_v8_pinch_p99": 10.35,
+      "apple_silicon_alienpic22_direct_arm64_scroll_p50_us": 9.71,
+      "apple_silicon_alienpic22_clang_o2_scroll_p50_us": 10.83,
+      "speedup_vs_clang_o2_scroll_p50": 1.115,
+      "release_vm_wasm_raw_bytes": 95973,
+      "release_vm_wasm_gz9_bytes": 43788,
+      "aot_core_wasm_raw_bytes": 75402,
+      "aot_core_wasm_gz9_bytes": 33728,
+      "wasm32_aot_adversarial_parity_cases": 38
+    },
+    "wave18b_web_consolidation_and_size_gate": {
+      "consolidated_core_js_file": "alien_touch_web.mjs",
+      "consolidated_core_js_gz9_bytes": 22395,
+      "http_module_fetches_eliminated": 6,
+      "cold_ui_shell_gz9_bytes": 77959,
+      "shell_glue_gz9_bytes": 6136,
+      "size_budget_gate_files_audited_zero_bloat": 63,
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave18c_studio_v5_all_4_pillars": {
+      "db_mobile_sync": "2-device Phone<->Tablet requester/responder Merkle sync (SyncManager + sync-respond, 4 rows, HLC LWW PK2=950, identical 120-bit root)",
+      "audio_rt_w2": "adsp_w6_comp_lim 32-frame lookahead stereo dB compressor + brickwall peak limiter (48 kHz/128f, +6 dBFS clamped <= 1.01f)",
+      "ml_mobile_track5": "ampk_verify_hash streaming XXH64 integrity (AMPK_OK intact, fail-closed on 1-bit tamper) + Q8_0/A8_32 classification",
+      "core_bloat_bytes": 0
+    },
+    "wave18d_maturation_3provider_audit": {
+      "providers": [
+        "Opus 4.6",
+        "GPT-5.5",
+        "Gemini 3.1 Pro"
+      ],
+      "packs_audited": 6,
+      "fixes_landed": [
+        "touch_cli.aln replay ml<0 AMMR guard",
+        "fe.aln mirtype-same? MEIf schema unification",
+        "am_vm.c mk_vnode_oom_slow explicit rt_err(AM_ERR_OOM)"
+      ],
+      "clean_packs": [
+        "am_codec.c+am_anim.c+am_ambp_stream.c",
+        "touch_dev_daemon+posix+inc_compile",
+        "AlienPicNativeViews.swift+AlienPicActivity.java"
+      ]
+    },
+    "wave18e_lean277_and_docs_sync": {
+      "lean4_public_theorems_verified": 277,
+      "lean4_total_theorems_verified": 285
     }
   }
 }
