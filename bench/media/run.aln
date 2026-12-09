@@ -760,10 +760,10 @@
 (def- arm-argv ((am Arms) (arm str) (mode str) (file str) (reps str) (geom (list str)) (out str)) -> (list str)
   (let ((o (if (equal out "0") nil (list out))))
     (cond
-      ((equal arm "alien")
+      ((s/starts-with arm "alien")
        (list (arms-alien am) "--call" "main" "--args"
              (str (cond ((equal mode "enc-png") (list mode file reps (nth 0 geom) (nth 1 geom) (nth 2 geom) out))
-                        ((equal mode "enc-webp") (list mode file reps (nth 0 geom) (nth 1 geom) out "0"))
+                        ((equal mode "enc-webp") (list mode file reps (nth 0 geom) (nth 1 geom) out (if (equal arm "alien-p6") "6" "0")))
                         (t (list mode file reps out "0" "0" "0"))))))
       ((equal arm "wuffs") (append (list (arms-wuffs am) file reps) o))
       ((s/starts-with arm "libyuv-") (list (arms-yuv am) "time" (nth 0 geom) file reps (if (equal arm "libyuv-fresh") "fresh" "reused")))
@@ -823,7 +823,7 @@
 (def- arm-produce ((am Arms) (arm str) (mode str) (file str) (reps str) (geom (list str)) (out str)) -> (list str) (!fs !exec !try !fs-ro)
   (let* ((wants (and (fx> (len out) 0) (not (equal out "0"))))
          (cleared (if wants (fresh-path out) t))
-         (env (if (equal arm "alien") nil (arms-env am)))
+         (env (if (s/starts-with arm "alien") nil (arms-env am)))
          (rec (if cleared (step-env "." env (capped (arm-argv am arm mode file reps geom out) (pairp env))) "")))
     (list rec (cond ((not cleared) (cat "could not remove the earlier " (base-name out) " before running " arm " " mode))
                     ((and wants (not (sh/file-p out))) (cat arm " " mode " exited 0 without writing " (base-name out)))
@@ -862,6 +862,8 @@
          (run-arm am "libpng" "enc-png" f "1" geom (o "ec.png"))
          (same (cat "Alien PNG decoded by libpng " (nth 0 row)) (o "xa") f
                (rec-field (run-arm am "libpng" "dec-png" (o "ea.png") "1" nil (o "xa")) "meta") raw-meta)
+         (same (cat "Alien PNG decoded by Wuffs " (nth 0 row)) (o "xw") f
+               (rec-field (run-arm am "wuffs" "dec-png" (o "ea.png") "1" nil (o "xw")) "meta") raw-meta)
          (same (cat "libpng PNG decoded by Alien " (nth 0 row)) (o "xc") f
                (rec-field (run-arm am "alien" "dec-png" (o "ec.png") "1" nil (o "xc")) "meta") raw-meta)))
       ((equal g "vp8l-decode")
@@ -871,10 +873,13 @@
          (same (cat "manifest geometry " (nth 0 row)) (o "wc") (o "wc") mc (nth 3 row))))
       (t (progn
            (run-arm am "alien" "enc-webp" f "1" geom (o "va.webp"))
+           (run-arm am "alien-p6" "enc-webp" f "1" geom (o "va6.webp"))
            (run-arm am "libwebp-p0" "enc-webp" f "1" geom (o "v0.webp"))
            (run-arm am "libwebp-p6" "enc-webp" f "1" geom (o "v6.webp"))
-           (same (cat "Alien VP8L decoded by libwebp " (nth 0 row)) (o "ya") f
+           (same (cat "Alien VP8L p0 decoded by libwebp " (nth 0 row)) (o "ya") f
                  (rec-field (run-arm am "libwebp" "dec-webp" (o "va.webp") "1" nil (o "ya")) "meta") raw-meta)
+           (same (cat "Alien VP8L p6 decoded by libwebp " (nth 0 row)) (o "ya6") f
+                 (rec-field (run-arm am "libwebp" "dec-webp" (o "va6.webp") "1" nil (o "ya6")) "meta") raw-meta)
            (same (cat "libwebp preset 0 decoded by Alien " (nth 0 row)) (o "y0") f
                  (rec-field (run-arm am "alien" "dec-webp" (o "v0.webp") "1" nil (o "y0")) "meta") raw-meta)
            (same (cat "libwebp preset 6 decoded by Alien " (nth 0 row)) (o "y6") f
@@ -1256,7 +1261,7 @@
   (cond ((equal g "png-decode") (list "alien" "libpng" "wuffs")) ((equal g "png-encode") (list "alien" "libpng"))
         ((equal g "vp8l-decode") (list "alien" "libwebp")) ((equal g "report") (list "alien" "libpng"))
         ((equal g "vp8-decode") (list "libwebp")) ((equal g "camera") (list "libyuv-reused" "libyuv-fresh"))
-        (t (list "alien" "libwebp-p0" "libwebp-p6"))))
+        (t (list "alien" "alien-p6" "libwebp-p0" "libwebp-p6"))))
 
 ;; Reference-only rows (design Sections 2 and 10.2 W1): VP8 lossy decode until W8 and the camera stages until W5. They
 ;; have no Alien arm or oracle yet, never enter a gate or an aggregate, and are timed only for the record.
