@@ -1380,15 +1380,25 @@
            (equal lbl "rt_b_error")
            (equal lbl "rt_unwind_return"))))
 
+;; True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*` where
+;; `<objpfx>` is `std_` or `o<hex>[_<digits>]_`). Never matches user `xfn:`/`xclo:` labels.
+(def- xa-acr-p-jtbl-lbl-p (s)
+  (and (stringp s)
+       (or (xa-acr-p-starts-with-p s "xjtbl_")
+           (xa-acr-p-starts-with-p s "std_xjtbl_")
+           (and (> (len s) 15) (fx= (char-code-at s 0) 111)
+                (let ((p (string-find s "_xjtbl_" 8)))
+                  (and (>= p 9) (not (xa-acr-p-starts-with-p s "xfn:")) (not (xa-acr-p-starts-with-p s "xclo:"))))))))
+
 ;; Update jump-table register tracking state across one non-terminating instruction using a strict
 ;; whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 (def- xa-acr-cfg-step-jtbl (op ins jst)
   (cond
-    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* table base load and preserve its table label.
+    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* / <objpfx>xjtbl_* table base load and preserve its table label.
     ((fx= op 15)
      (let ((r (nth 1 ins))
            (lbl (nth 2 ins)))
-       (if (and (stringp lbl) (xa-acr-p-starts-with-p lbl "xjtbl_")) (list 'lea r lbl) nil)))
+       (if (xa-acr-p-jtbl-lbl-p lbl) (list 'lea r lbl) nil)))
     ;; (44 dst base idx): mov-rx64 loading target address from [base + idx*8].
     ((fx= op 44)
      (let ((dst (nth 1 ins))
@@ -1631,7 +1641,7 @@
       (cond
         ((and (fx= op 47) (pairp (cdr it)) (stringp (nth 1 it)))
          (xa-acr-extract-jtbls (cdr cur) stop-tail (cons (nth 1 it) tgts) acc))
-        ((and (fx= op 0) (pairp (cdr it)) (stringp (nth 1 it)) (xa-acr-p-starts-with-p (nth 1 it) "xjtbl_"))
+        ((and (fx= op 0) (pairp (cdr it)) (xa-acr-p-jtbl-lbl-p (nth 1 it)))
          (xa-acr-extract-jtbls (cdr cur) stop-tail nil (xa-sb-put (nth 1 it) tgts acc)))
         (t
          (xa-acr-extract-jtbls (cdr cur) stop-tail nil acc))))))
