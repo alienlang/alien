@@ -1,29 +1,19 @@
 /* AMPK PLAN and MEMPLAN structural validation (Sections 6.1 to 6.3, Appendix A.5 and A.6). Every count comes from
  * the accepted prefix, whose caps keep every product below 2^48. The order of the checks is part of the contract
  * with lib/ml_mobile/ampk_plan_check.aln: for a package with one defect both report the same AMPK_CHK_* id. */
+#include "ampk_internal.h"
 #include "ampk_plan.h"
-
-static int reject(ampk_diag *d, uint32_t check, uint64_t where) {
-    d->check = check;
-    d->where = where;
-    return AMPK_ERR_FORMAT;
-}
-
-/* A u32 field of the META fixed prefix. */
-static uint32_t meta32(const ampk_prefix_info *pi, uint32_t off) {
-    return ampk_le32(pi->meta + off);
-}
 
 /* The PLAN header: counts equal to META's, the reserved word zero and the exact length (which the prefix check
  * also requires of the descriptor, so a section shorter or longer than its descriptor fails here). */
 static int check_plan_header(const uint8_t *p, uint64_t len, const ampk_prefix_info *pi, ampk_diag *d) {
-    if (len < 16) return reject(d, AMPK_CHK_PLAN_HEADER, 16);
+    if (len < 16) return ampk_reject(d, AMPK_CHK_PLAN_HEADER, 16);
     uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), no = ampk_le32(p + AMPK_P_OPS), nv = ampk_le32(p + AMPK_P_VIEWS);
-    if (np != meta32(pi, AMPK_M_PROGRAM_COUNT)) return reject(d, AMPK_CHK_PLAN_HEADER, AMPK_P_PROGRAMS);
-    if (no != meta32(pi, AMPK_M_OP_COUNT)) return reject(d, AMPK_CHK_PLAN_HEADER, AMPK_P_OPS);
-    if (nv != meta32(pi, AMPK_M_VIEW_COUNT)) return reject(d, AMPK_CHK_PLAN_HEADER, AMPK_P_VIEWS);
-    if (ampk_le32(p + AMPK_P_RESERVED) != 0) return reject(d, AMPK_CHK_PLAN_HEADER, AMPK_P_RESERVED);
-    if (len != 16u + 16u * (uint64_t)np + 32u * (uint64_t)nv + 64u * (uint64_t)no) return reject(d, AMPK_CHK_PLAN_HEADER, 16);
+    if (np != ampk_meta32(pi, AMPK_M_PROGRAM_COUNT)) return ampk_reject(d, AMPK_CHK_PLAN_HEADER, AMPK_P_PROGRAMS);
+    if (no != ampk_meta32(pi, AMPK_M_OP_COUNT)) return ampk_reject(d, AMPK_CHK_PLAN_HEADER, AMPK_P_OPS);
+    if (nv != ampk_meta32(pi, AMPK_M_VIEW_COUNT)) return ampk_reject(d, AMPK_CHK_PLAN_HEADER, AMPK_P_VIEWS);
+    if (ampk_le32(p + AMPK_P_RESERVED) != 0) return ampk_reject(d, AMPK_CHK_PLAN_HEADER, AMPK_P_RESERVED);
+    if (len != 16u + 16u * (uint64_t)np + 32u * (uint64_t)nv + 64u * (uint64_t)no) return ampk_reject(d, AMPK_CHK_PLAN_HEADER, 16);
     return AMPK_OK;
 }
 
@@ -48,22 +38,22 @@ static int check_programs(const uint8_t *p, const ampk_prefix_info *pi, ampk_dia
         const uint8_t *e = p + 16 + 16u * i;
         uint32_t k = ampk_le32(e + AMPK_PG_KIND), first = ampk_le32(e + AMPK_PG_FIRST), count = ampk_le32(e + AMPK_PG_COUNT);
         if (k < AMPK_PROG_STEP || k > AMPK_PROG_IMAGE_ENCODE || ampk_le32(e + AMPK_PG_RESERVED) != 0 || count == 0) {
-            return reject(d, AMPK_CHK_PROGRAM, i);
+            return ampk_reject(d, AMPK_CHK_PROGRAM, i);
         }
-        if (first > no || count > no - first) return reject(d, AMPK_CHK_PROGRAM_COVER, i);
+        if (first > no || count > no - first) return ampk_reject(d, AMPK_CHK_PROGRAM_COVER, i);
         for (uint32_t j = 0; j < i; j++) {
             const uint8_t *f = p + 16 + 16u * j;
             uint32_t f0 = ampk_le32(f + AMPK_PG_FIRST), fc = ampk_le32(f + AMPK_PG_COUNT);
-            if (first < f0 + fc && f0 < first + count) return reject(d, AMPK_CHK_PROGRAM_COVER, i);
+            if (first < f0 + fc && f0 < first + count) return ampk_reject(d, AMPK_CHK_PROGRAM_COVER, i);
         }
-        if ((seen & (1u << (k - 1))) != 0) return reject(d, AMPK_CHK_PROGRAM_SET, k);
+        if ((seen & (1u << (k - 1))) != 0) return ampk_reject(d, AMPK_CHK_PROGRAM_SET, k);
         seen |= 1u << (k - 1);
         total += count;
     }
-    if (total != no) return reject(d, AMPK_CHK_PROGRAM_COVER, np);
-    uint32_t want = kind_programs(meta32(pi, AMPK_M_MODEL_KIND));
+    if (total != no) return ampk_reject(d, AMPK_CHK_PROGRAM_COVER, np);
+    uint32_t want = kind_programs(ampk_meta32(pi, AMPK_M_MODEL_KIND));
     for (uint32_t k = 1; k <= 4; k++) {
-        if (((seen ^ want) & (1u << (k - 1))) != 0) return reject(d, AMPK_CHK_PROGRAM_SET, k);
+        if (((seen ^ want) & (1u << (k - 1))) != 0) return ampk_reject(d, AMPK_CHK_PROGRAM_SET, k);
     }
     return AMPK_OK;
 }
@@ -71,11 +61,10 @@ static int check_programs(const uint8_t *p, const ampk_prefix_info *pi, ampk_dia
 /* The logical row count (dimensions 1 to 3) and, for layout 0, the row size in bytes of tensor id. */
 static void tensor_rows(const uint8_t *ts, uint32_t id, uint64_t *rows, uint64_t *row_bytes) {
     const uint8_t *e = ts + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * id;
-    uint32_t dt = ampk_le16(e + 4);
-    uint64_t elems = dt == AMPK_DT_F32 || dt == AMPK_DT_F16 ? 1 : (dt == AMPK_DT_Q4_0 || dt == AMPK_DT_Q8_0 ? 32 : 256);
-    uint64_t bytes = dt == AMPK_DT_F32 ? 4 : dt == AMPK_DT_F16 ? 2 : dt == AMPK_DT_Q4_0 ? 18 : dt == AMPK_DT_Q8_0 ? 34 : dt == AMPK_DT_Q4_K ? 144 : 210;
+    uint32_t elems = 1, bytes = 1;
+    ampk_block_geometry(ampk_le16(e + 4), &elems, &bytes);
     *rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24) * ampk_le32(e + 28);
-    *row_bytes = ampk_le32(e + 16) / elems * bytes;
+    *row_bytes = (uint64_t)(ampk_le32(e + 16) / elems) * bytes;
 }
 
 /* The byte geometry of view v (Section 6.2): a buffer view has 1 <= row bytes <= stride and an offset below 2^48;
@@ -97,21 +86,21 @@ static int view_bytes_ok(const uint8_t *v, const uint8_t *ts, int tensor, uint32
  * package with a STEP program, tensor views in constant mode); and the byte geometry of view_bytes_ok. */
 static int check_views(const uint8_t *p, const uint8_t *ts, const ampk_prefix_info *pi, ampk_diag *d) {
     uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), nv = ampk_le32(p + AMPK_P_VIEWS);
-    uint32_t nt = ampk_le32(ts), nbuf = meta32(pi, AMPK_M_BUFFER_COUNT);
-    int has_step = (kind_programs(meta32(pi, AMPK_M_MODEL_KIND)) & 1u) != 0;
+    uint32_t nt = ampk_le32(ts), nbuf = ampk_meta32(pi, AMPK_M_BUFFER_COUNT);
+    int has_step = (kind_programs(ampk_meta32(pi, AMPK_M_MODEL_KIND)) & 1u) != 0;
     const uint8_t *v0 = p + 16 + 16u * np;
     for (uint32_t i = 0; i < nv; i++) {
         const uint8_t *v = v0 + 32u * i;
         uint32_t target = ampk_le32(v + AMPK_V_TARGET), mode = ampk_le32(v + AMPK_V_MODE), rows = ampk_le32(v + AMPK_V_ROWS);
-        if (ampk_le32(v + AMPK_V_RESERVED) != 0 || mode > AMPK_ROWS_ONE) return reject(d, AMPK_CHK_VIEW, i);
+        if (ampk_le32(v + AMPK_V_RESERVED) != 0 || mode > AMPK_ROWS_ONE) return ampk_reject(d, AMPK_CHK_VIEW, i);
         int tensor = (target & AMPK_VIEW_TENSOR) != 0;
         uint32_t id = target & ~AMPK_VIEW_TENSOR;
-        if (tensor ? id >= nt : id >= nbuf) return reject(d, AMPK_CHK_VIEW_TARGET, i);
+        if (tensor ? id >= nt : id >= nbuf) return ampk_reject(d, AMPK_CHK_VIEW_TARGET, i);
         if ((mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0) || (mode == AMPK_ROWS_N && !has_step) ||
             (tensor && mode != AMPK_ROWS_CONST)) {
-            return reject(d, AMPK_CHK_VIEW_ROWS, i);
+            return ampk_reject(d, AMPK_CHK_VIEW_ROWS, i);
         }
-        if (!view_bytes_ok(v, ts, tensor, id, rows)) return reject(d, AMPK_CHK_VIEW_BYTES, i);
+        if (!view_bytes_ok(v, ts, tensor, id, rows)) return ampk_reject(d, AMPK_CHK_VIEW_BYTES, i);
     }
     return AMPK_OK;
 }
@@ -138,13 +127,13 @@ static int check_op_records(const uint8_t *p, ampk_diag *d) {
         uint32_t opcode = ampk_le16(o + AMPK_O_OPCODE), n = o[AMPK_O_OPERANDS];
         if (opcode < AMPK_OP_EMBED || opcode > AMPK_OP_MAX || n > AMPK_OP_SLOTS || o[AMPK_O_RESERVED8] != 0 ||
             ampk_le16(o + AMPK_O_RESERVED16) != 0) {
-            return reject(d, AMPK_CHK_OP_RECORD, i);
+            return ampk_reject(d, AMPK_CHK_OP_RECORD, i);
         }
         uint32_t kind = op_program(p, i);
         for (uint32_t s = 0; s < n; s++) {
             uint32_t vid = ampk_le32(o + AMPK_O_VIEWS + 4u * s);
-            if (vid >= nv) return reject(d, AMPK_CHK_OP_RECORD, i);
-            if (kind != AMPK_PROG_STEP && ampk_le32(v0 + 32u * vid + AMPK_V_MODE) == AMPK_ROWS_N) return reject(d, AMPK_CHK_VIEW_ROWS, vid);
+            if (vid >= nv) return ampk_reject(d, AMPK_CHK_OP_RECORD, i);
+            if (kind != AMPK_PROG_STEP && ampk_le32(v0 + 32u * vid + AMPK_V_MODE) == AMPK_ROWS_N) return ampk_reject(d, AMPK_CHK_VIEW_ROWS, vid);
         }
     }
     return AMPK_OK;
@@ -153,13 +142,13 @@ static int check_op_records(const uint8_t *p, ampk_diag *d) {
 /* The MEMPLAN header: the static region and the counts equal to META's, reserved zero and the exact length (as
  * for PLAN, this also catches a section unlike its descriptor). */
 static int check_memplan_header(const uint8_t *m, uint64_t len, const ampk_prefix_info *pi, ampk_diag *d) {
-    if (len < 16) return reject(d, AMPK_CHK_MEMPLAN_HEADER, 16);
+    if (len < 16) return ampk_reject(d, AMPK_CHK_MEMPLAN_HEADER, 16);
     uint32_t nb = ampk_le16(m + AMPK_MP_BUFFERS), nr = ampk_le16(m + AMPK_MP_ROLES);
-    if (ampk_le64(m + AMPK_MP_REGION) != ampk_le64(pi->meta + AMPK_M_STATIC_REGION)) return reject(d, AMPK_CHK_MEMPLAN_HEADER, AMPK_MP_REGION);
-    if (nb != meta32(pi, AMPK_M_BUFFER_COUNT)) return reject(d, AMPK_CHK_MEMPLAN_HEADER, AMPK_MP_BUFFERS);
-    if (nr != meta32(pi, AMPK_M_ROLE_COUNT)) return reject(d, AMPK_CHK_MEMPLAN_HEADER, AMPK_MP_ROLES);
-    if (ampk_le32(m + AMPK_MP_RESERVED) != 0) return reject(d, AMPK_CHK_MEMPLAN_HEADER, AMPK_MP_RESERVED);
-    if (len != 16u + 32u * (uint64_t)nb + 8u * (uint64_t)nr) return reject(d, AMPK_CHK_MEMPLAN_HEADER, 16);
+    if (ampk_le64(m + AMPK_MP_REGION) != ampk_le64(pi->meta + AMPK_M_STATIC_REGION)) return ampk_reject(d, AMPK_CHK_MEMPLAN_HEADER, AMPK_MP_REGION);
+    if (nb != ampk_meta32(pi, AMPK_M_BUFFER_COUNT)) return ampk_reject(d, AMPK_CHK_MEMPLAN_HEADER, AMPK_MP_BUFFERS);
+    if (nr != ampk_meta32(pi, AMPK_M_ROLE_COUNT)) return ampk_reject(d, AMPK_CHK_MEMPLAN_HEADER, AMPK_MP_ROLES);
+    if (ampk_le32(m + AMPK_MP_RESERVED) != 0) return ampk_reject(d, AMPK_CHK_MEMPLAN_HEADER, AMPK_MP_RESERVED);
+    if (len != 16u + 32u * (uint64_t)nb + 8u * (uint64_t)nr) return ampk_reject(d, AMPK_CHK_MEMPLAN_HEADER, 16);
     return AMPK_OK;
 }
 
@@ -173,13 +162,13 @@ static int check_buffers(const uint8_t *m, ampk_diag *d) {
         const uint8_t *b = m + 16 + 32u * i;
         uint32_t align = ampk_le32(b + AMPK_B_ALIGN);
         uint64_t off = ampk_le64(b + AMPK_B_OFFSET), size = ampk_le64(b + AMPK_B_SIZE);
-        if (ampk_le32(b + AMPK_B_ID) != i) return reject(d, AMPK_CHK_BUFFER_ID, i);
+        if (ampk_le32(b + AMPK_B_ID) != i) return ampk_reject(d, AMPK_CHK_BUFFER_ID, i);
         if ((ampk_le32(b + AMPK_B_FLAGS) & ~AMPK_BUF_PERSISTENT) != 0 || ampk_le32(b + AMPK_B_RESERVED) != 0) {
-            return reject(d, AMPK_CHK_BUFFER_FLAGS, i);
+            return ampk_reject(d, AMPK_CHK_BUFFER_FLAGS, i);
         }
-        if (align < AMPK_BUF_ALIGN_MIN || align > AMPK_BUF_ALIGN_MAX) return reject(d, AMPK_CHK_BUFFER_ALIGN, i);
+        if (align < AMPK_BUF_ALIGN_MIN || align > AMPK_BUF_ALIGN_MAX) return ampk_reject(d, AMPK_CHK_BUFFER_ALIGN, i);
         if (size > region || off > region - size || (off & (((uint64_t)1 << align) - 1)) != 0) {
-            return reject(d, AMPK_CHK_BUFFER_PLACE, i);
+            return ampk_reject(d, AMPK_CHK_BUFFER_PLACE, i);
         }
     }
     return AMPK_OK;
@@ -204,21 +193,21 @@ static uint32_t kind_roles(uint32_t kind, int has_tok) {
 
 /* The exact size of a role over META (Appendix A.6). */
 static uint64_t role_size(uint32_t role, const ampk_prefix_info *pi) {
-    uint64_t vocab = meta32(pi, AMPK_M_VOCAB), head = meta32(pi, AMPK_M_HEAD_DIM);
-    uint64_t kv_row = meta32(pi, AMPK_M_KV_FORMAT) == AMPK_DT_Q8_0 ? 34u * head / 32u : 2u * head;
-    uint64_t image = meta32(pi, AMPK_M_IMAGE_SIZE);
+    uint64_t vocab = ampk_meta32(pi, AMPK_M_VOCAB), head = ampk_meta32(pi, AMPK_M_HEAD_DIM);
+    uint64_t kv_row = ampk_meta32(pi, AMPK_M_KV_FORMAT) == AMPK_DT_Q8_0 ? 34u * head / 32u : 2u * head;
+    uint64_t image = ampk_meta32(pi, AMPK_M_IMAGE_SIZE);
     switch (role) {
-        case AMPK_ROLE_TOKENS_IN: return 4u * (uint64_t)meta32(pi, AMPK_M_P);
-        case AMPK_ROLE_PCM_IN: return 4u * (uint64_t)meta32(pi, AMPK_M_AUDIO_WINDOW);
+        case AMPK_ROLE_TOKENS_IN: return 4u * (uint64_t)ampk_meta32(pi, AMPK_M_P);
+        case AMPK_ROLE_PCM_IN: return 4u * (uint64_t)ampk_meta32(pi, AMPK_M_AUDIO_WINDOW);
         case AMPK_ROLE_RGB_IN: return 3u * image * image;
         case AMPK_ROLE_LOGITS_OUT: return 4u * vocab;
-        case AMPK_ROLE_EMBEDDING_OUT: return 4u * (uint64_t)meta32(pi, AMPK_M_EMBEDDING_OUT);
+        case AMPK_ROLE_EMBEDDING_OUT: return 4u * (uint64_t)ampk_meta32(pi, AMPK_M_EMBEDDING_OUT);
         case AMPK_ROLE_VAD_PROB_OUT: return 4u;
-        case AMPK_ROLE_TOKEN_HISTORY: return 4u * (uint64_t)meta32(pi, AMPK_M_T_MAX);
+        case AMPK_ROLE_TOKEN_HISTORY: return 4u * (uint64_t)ampk_meta32(pi, AMPK_M_T_MAX);
         case AMPK_ROLE_ENCODER_KV:
-            return 2u * (uint64_t)meta32(pi, AMPK_M_LAYERS) * meta32(pi, AMPK_M_KV_HEADS) * meta32(pi, AMPK_M_T_SRC) * kv_row;
+            return 2u * (uint64_t)ampk_meta32(pi, AMPK_M_LAYERS) * ampk_meta32(pi, AMPK_M_KV_HEADS) * ampk_meta32(pi, AMPK_M_T_SRC) * kv_row;
         case AMPK_ROLE_VAD_STATE:
-        case AMPK_ROLE_VAD_STAGE: return 4u * (uint64_t)meta32(pi, AMPK_M_VAD_STATE);
+        case AMPK_ROLE_VAD_STAGE: return 4u * (uint64_t)ampk_meta32(pi, AMPK_M_VAD_STATE);
         case AMPK_ROLE_SAMPLER_SCRATCH: return 12u * vocab + (vocab + 7u) / 8u;
         case AMPK_ROLE_TOKENIZER_SCRATCH: return AMPK_TOKENIZER_SCRATCH_BYTES;
         case AMPK_ROLE_LOGIT_MASK: return (vocab + 7u) / 8u;
@@ -231,27 +220,27 @@ static uint64_t role_size(uint32_t role, const ampk_prefix_info *pi) {
  * exactly for the bound buffers, and every role the kind requires present. */
 static int check_roles(const uint8_t *m, const ampk_prefix_info *pi, ampk_diag *d) {
     uint32_t nb = ampk_le16(m + AMPK_MP_BUFFERS), nr = ampk_le16(m + AMPK_MP_ROLES), seen = 0;
-    uint32_t want = kind_roles(meta32(pi, AMPK_M_MODEL_KIND), pi->idx[AMPK_SEC_TOKENIZER] >= 0);
+    uint32_t want = kind_roles(ampk_meta32(pi, AMPK_M_MODEL_KIND), pi->idx[AMPK_SEC_TOKENIZER] >= 0);
     uint8_t bound[AMPK_BUFFER_COUNT_MAX / 8] = {0};
     for (uint32_t j = 0; j < nr; j++) {
         const uint8_t *r = m + 16 + 32u * nb + 8u * j;
         uint32_t role = ampk_le16(r + AMPK_R_ROLE), buf = ampk_le32(r + AMPK_R_BUFFER);
         if (role < AMPK_ROLE_TOKENS_IN || role > AMPK_ROLE_MAX || ampk_le16(r + AMPK_R_RESERVED) != 0 || buf >= nb) {
-            return reject(d, AMPK_CHK_ROLE_ENTRY, j);
+            return ampk_reject(d, AMPK_CHK_ROLE_ENTRY, j);
         }
-        if ((want & (1u << role)) == 0) return reject(d, AMPK_CHK_ROLE_SET, role);
-        if ((seen & (1u << role)) != 0) return reject(d, AMPK_CHK_ROLE_DUPLICATE, j);
-        if ((bound[buf / 8] & (1u << (buf % 8))) != 0) return reject(d, AMPK_CHK_ROLE_SHARED, j);
+        if ((want & (1u << role)) == 0) return ampk_reject(d, AMPK_CHK_ROLE_SET, role);
+        if ((seen & (1u << role)) != 0) return ampk_reject(d, AMPK_CHK_ROLE_DUPLICATE, j);
+        if ((bound[buf / 8] & (1u << (buf % 8))) != 0) return ampk_reject(d, AMPK_CHK_ROLE_SHARED, j);
         seen |= 1u << role;
         bound[buf / 8] |= (uint8_t)(1u << (buf % 8));
-        if (ampk_le64(m + 16 + 32u * buf + AMPK_B_SIZE) != role_size(role, pi)) return reject(d, AMPK_CHK_ROLE_SIZE, j);
+        if (ampk_le64(m + 16 + 32u * buf + AMPK_B_SIZE) != role_size(role, pi)) return ampk_reject(d, AMPK_CHK_ROLE_SIZE, j);
     }
     for (uint32_t i = 0; i < nb; i++) {
         uint32_t persistent = ampk_le32(m + 16 + 32u * i + AMPK_B_FLAGS) & AMPK_BUF_PERSISTENT;
-        if (persistent != ((bound[i / 8] >> (i % 8)) & 1u)) return reject(d, AMPK_CHK_ROLE_PERSISTENT, i);
+        if (persistent != ((bound[i / 8] >> (i % 8)) & 1u)) return ampk_reject(d, AMPK_CHK_ROLE_PERSISTENT, i);
     }
     for (uint32_t role = AMPK_ROLE_TOKENS_IN; role <= AMPK_ROLE_MAX; role++) {
-        if ((want & ~seen & (1u << role)) != 0) return reject(d, AMPK_CHK_ROLE_SET, role);
+        if ((want & ~seen & (1u << role)) != 0) return ampk_reject(d, AMPK_CHK_ROLE_SET, role);
     }
     return AMPK_OK;
 }
@@ -261,7 +250,7 @@ int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *me
     d->check = AMPK_CHK_OK;
     d->where = 0;
     if (pi->idx[AMPK_SEC_TENSORS] < 0 || pi->idx[AMPK_SEC_PLAN] < 0 || pi->idx[AMPK_SEC_MEMPLAN] < 0 || tensors_len < 16 ||
-        meta32(pi, AMPK_M_BUFFER_COUNT) > AMPK_BUFFER_COUNT_MAX ||
+        ampk_meta32(pi, AMPK_M_BUFFER_COUNT) > AMPK_BUFFER_COUNT_MAX ||
         tensors_len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size ||
         tensors_len != 16u + 64u * (uint64_t)ampk_le32(tensors) + 16u * (uint64_t)ampk_le32(tensors + 4)) {
         return AMPK_ERR_ARG; /* not an accepted prefix and TENSORS section */

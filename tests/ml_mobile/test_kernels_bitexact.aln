@@ -10,6 +10,7 @@
 (import san_probe :as sp)
 (import str :as s)
 (import ml_mobile.ref_numerics :as rn)
+(import mlm_test_common :as tc)
 
 ;; One xorshift32 step on a 32-bit state.
 (def- xs32 ((s i64)) -> i64
@@ -463,67 +464,10 @@
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
-(def- inputs-of ((g str)) -> (list str)
-  (group-files g (suite-inputs)))
+(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 
 ;; The one file of a single-file group; a group with any other count is an error.
-(def- input-of ((g str)) -> str
-  (let ((fs (inputs-of g)))
-    (if (and (pairp fs) (null (cdr fs))) (car fs) (error (cat "input group " (cat g " must list exactly one file"))))))
-
-;; Look a group up in the table.
-(def- group-files ((g str) (t0 (list (pair str (list str))))) -> (list str)
-  (cond
-    ((null t0) (error (cat "unknown input group " g)))
-    ((equal (car (car t0)) g) (cdr (car t0)))
-    (t (group-files g (cdr t0)))))
-
-;; Checks return their failure count plus one skip mark per [SKIP] line they print, so the summary counts what
-;; really skipped (failure counts stay far below 2^20).
-(def- skip-mark () -> i64 1048576)
-
-;; Print one [SKIP] line and return one skip mark.
-(def- skip ((msg str)) -> i64 !io
-  (progn (print (cat "[SKIP] " msg)) (skip-mark)))
-
-;; The host's (uname -s . uname -m).
-(def- host-os-arch () -> (pair str str) (!io !exec)
-  (cons (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-
-;; The native architecture flags of a unit on this host, as the Makefile's MLM_ISA and MLM_ISA_DOTPROD give
-;; them (test_kernel_builds.aln pins those values): none off AArch64, -march=armv8-a or
-;; -march=armv8.2-a+dotprod on AArch64, plus -mcpu=generic on Apple.
-(def- host-isa ((dotprod bool)) -> (list str) (!io !exec)
-  (let* ((h (host-os-arch))
-         (march (if dotprod "-march=armv8.2-a+dotprod" "-march=armv8-a")))
-    (cond
-      ((equal (cdr h) "aarch64") (list march))
-      ((equal (cdr h) "arm64") (list "-mcpu=generic" march))
-      (t nil))))
-
-;; DotProd on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when the probe is
-;; unavailable (Apple: /usr/sbin/sysctl hw.optional.arm.FEAT_DotProd, by absolute path because bare names
-;; resolve only in /usr/bin, /bin and /usr/local/bin; Linux: the asimddp flag of /proc/cpuinfo).
-(def- host-dotprod () -> i64 (!io !fs-ro !exec)
-  (let ((h (host-os-arch)))
-    (cond
-      ((equal (cdr h) "aarch64")
-       (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " asimddp") 1 0) -1))
-      ((equal (cdr h) "arm64")
-       (if (not (sh/exec-p "/usr/sbin/sysctl"))
-         -1
-         (let ((r (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "")))
-           (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
-      (t 0))))
-
-;; The tiers a native harness runs on this host: scalar everywhere; on AArch64 also neon, and dotprod when
-;; host-dotprod reports DotProd.
-(def- native-tiers () -> (list str) (!io !fs-ro !exec)
-  (let ((h (host-os-arch)))
-    (cond
-      ((not (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) (list "scalar"))
-      ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
-      (t (list "scalar" "neon")))))
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
 ;; The baseline executor units every harness links (the AArch64 tier units compile to nothing elsewhere).
 (def- kernel-srcs () -> (list str)
@@ -534,19 +478,16 @@
 (def- harness-srcs () -> (list str)
   (append (kernel-srcs) (inputs-of "harness-hosted")))
 
-;; The warning and floating-point flags every build uses (Section 5.1).
-(def- base-flags () -> (list str)
-  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Iext/ml_mobile"))
-
 ;; Build the hosted harness with cc and extra flags into bin: the compile result #(rc out err). The FP wrapper
 ;; adds -frounding-math and the DotProd unit its own architecture flags, as the Makefile builds them.
-(def- build-harness ((cc str) (extra (list str)) (dir str) (bin str)) -> (vec any) (!io !exec)
+(def- build-harness ((cc str) (extra (list str)) (dir str) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((obj (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
-         (base (append (base-flags) (append (host-isa nil) extra)))
+         (flags (tc/base-flags))
+         (base (append flags (append (tc/host-isa nil) extra)))
          (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj))) ""))
          (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cc (append (base-flags) (append (host-isa t) (append extra (list "-c"
+               (sh/exec-cmd (cons cc (append flags (append (tc/host-isa t) (append extra (list "-c"
                                              "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "")
                c1)))
     (if (fx= (at c2 0) 0)
@@ -576,9 +517,9 @@
 (def- run-matrix ((name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (let ((cc (sh/sys-which name)))
     (cond
-      ((null cc) (skip (cat "bit-exact kernels " (cat name (cat ": " (cat name " not found"))))))
+      ((null cc) (tc/skip (cat "bit-exact kernels " (cat name (cat ": " (cat name " not found"))))))
       ((and (equal name "gcc") (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang"))
-       (skip "bit-exact kernels gcc: gcc is clang here (Apple), already covered by the clang matrix"))
+       (tc/skip "bit-exact kernels gcc: gcc is clang here (Apple), already covered by the clang matrix"))
       (t (run-opts cc name opts dir vec-path)))))
 
 ;; One native build per optimization level, run for every tier this host's CPU supports.
@@ -588,7 +529,7 @@
     (let* ((tag (cat name (car opts)))
            (bin (cat dir (cat "/harness-" tag)))
            (c (build-harness cc (list (car opts)) dir bin)))
-      (fx+ (run-native-tiers tag c bin vec-path (native-tiers)) (run-opts cc name (cdr opts) dir vec-path)))))
+      (fx+ (run-native-tiers tag c bin vec-path (tc/native-tiers)) (run-opts cc name (cdr opts) dir vec-path)))))
 
 ;; Run one native harness for each tier.
 (def- run-native-tiers ((tag str) (c (vec any)) (bin str) (vec-path (pair str str)) (tiers (list str))) -> i64 (!io !exec)
@@ -601,22 +542,22 @@
 (def- run-sanitized ((dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
     (if (not (eq (car san) 'ok))
-      (skip (cat "bit-exact kernels ASan+UBSan: " (str (cdr san))))
+      (tc/skip (cat "bit-exact kernels ASan+UBSan: " (str (cdr san))))
       (let ((bin (cat dir "/harness-asan-ubsan")))
         (run-native-tiers "ASan+UBSan"
                           (build-harness (cdr san) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer"
                                                          "-fno-sanitize-recover=all") dir bin)
-                          bin vec-path (native-tiers))))))
+                          bin vec-path (tc/native-tiers))))))
 
 ;; Run the harness once with trapping UBSan, which needs no sanitizer runtime, when clang is present.
 (def- run-ubsan-trap ((dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")))
     (if (null cl)
-      (skip "bit-exact kernels trapping UBSan: clang not found")
+      (tc/skip "bit-exact kernels trapping UBSan: clang not found")
       (let ((bin (cat dir "/harness-ubsan-trap")))
         (run-native-tiers "trapping UBSan"
                           (build-harness cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir bin)
-                          bin vec-path (native-tiers))))))
+                          bin vec-path (tc/native-tiers))))))
 
 ;; Malformed vector files with the reason each must be rejected (harness exit status 2).
 (def- bad-vectors () -> (list (pair str str))
@@ -656,31 +597,26 @@
       ((fx= (at r 0) 2) (print "[PASS] harness rejects a file with embedded NUL bytes") 0)
       (t (print-err (cat "[FAIL] harness accepted embedded NUL bytes (rc=" (cat (str (at r 0)) ")"))) 1))))
 
-;; The linker clang uses for freestanding AArch64 builds: $LLD, else ld.lld on PATH, else nil.
-(def- find-lld () -> (? str) (!fs-ro !exec)
-  (let ((env (sh/getenv "LLD")))
-    (if (and (stringp env) (sh/exec-p env)) env (sh/which "ld.lld"))))
-
 ;; Compile one AArch64 unit with its own architecture flag into obj: the result #(rc out err).
-(def- a64-obj ((cl str) (march str) (extra (list str)) (flags (list str)) (src str) (obj str)) -> (vec any) (!io !exec)
-  (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" march "-ffreestanding" "-fno-stack-protector")
-                                                     (append flags (append extra (list "-c" src "-o" obj)))))) ""))
+(def- a64-obj ((cl str) (march str) (extra (list str)) (flags (list str)) (src str) (obj str)) -> (vec any) (!io !fs-ro !exec)
+  (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=aarch64-linux-gnu" march "-ffreestanding" "-fno-stack-protector")
+                                                        (append flags (append extra (list "-c" src "-o" obj)))))) ""))
 
 ;; Build the freestanding AArch64 harness at opt (static, no libc; qemu runs it): the compile result. The
 ;; FP wrapper adds -frounding-math and the DotProd unit its own -march, as in Section 7.1.
-(def- build-a64 ((cl str) (lld str) (opt str) (bin str)) -> (vec any) (!io !exec)
+(def- build-a64 ((cl str) (lld str) (opt str) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (build-a64-with cl lld (list opt) bin))
 
 ;; build-a64 with extra compile flags (an optimization level first, then for example trapping UBSan, which
 ;; needs no runtime in a freestanding build).
-(def- build-a64-with ((cl str) (lld str) (flags (list str)) (bin str)) -> (vec any) (!io !exec)
+(def- build-a64-with ((cl str) (lld str) (flags (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((fenv (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
          (c1 (a64-obj cl "-march=armv8-a" (list "-frounding-math") flags "ext/ml_mobile/ampk_fenv.c" fenv))
          (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_dotprod.c" dp) c1)))
     (if (not (fx= (at c2 0) 0))
       c2
-      (sh/exec-cmd (cons cl (append (base-flags) (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
+      (sh/exec-cmd (cons cl (append (tc/base-flags) (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                                     "-fno-stack-protector") (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld))))
                                     (append (kernel-srcs) (append (inputs-of "harness-nolibc") (list dp fenv "-o" bin))))))
                    ""))))
@@ -700,11 +636,11 @@
 ;; more at -O2 with a hostile caller environment, and at -O2 on the named CPU models (scalar and NEON on
 ;; cortex-a53, DotProd on cortex-a76), where an instruction outside a tier's features traps; or SKIP lines.
 (def- run-aarch64 ((opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (qemu (sh/find-qemu-aarch64)))
+  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
-      ((null cl) (skip "bit-exact kernels AArch64: clang not found"))
-      ((null lld) (skip "bit-exact kernels AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
-      ((null qemu) (skip "bit-exact kernels AArch64: qemu-aarch64 not found"))
+      ((null cl) (tc/skip "bit-exact kernels AArch64: clang not found"))
+      ((null lld) (tc/skip "bit-exact kernels AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
+      ((null qemu) (tc/skip "bit-exact kernels AArch64: qemu-aarch64 not found"))
       (t (let ((bin (cat dir "/harness-a64-O2")))
            (fx+ (fx+ (run-a64-opts cl lld qemu opts dir vec-path)
                      (run-a64-tiers "clang-O2, hostile caller environment" (vec 0 "" "") (list qemu "-cpu" "max" bin) vec-path
@@ -719,7 +655,7 @@
                                     vec-path (list "dotprod") nil))))))))
 
 ;; One AArch64 build and qemu run per optimization level.
-(def- run-a64-opts ((cl str) (lld str) (qemu str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !exec)
+(def- run-a64-opts ((cl str) (lld str) (qemu str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (if (null opts)
     0
     (let ((bin (cat dir (cat "/harness-a64" (car opts)))))
@@ -741,41 +677,15 @@
 (def- run-archive-vectors ((dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((mk (sh/which "make")) (cc (resolve-cc)) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
     (cond
-      ((or (null mk) (null cc) (null cl)) (skip "bit-exact kernels through libampk.a: make or a C compiler not found"))
+      ((or (null mk) (null cc) (null cl)) (tc/skip "bit-exact kernels through libampk.a: make or a C compiler not found"))
       (t (let* ((lib-dir (cat dir "/archive"))
                 (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") ""))
                 (bin (cat dir "/harness-archive"))
                 (c (if (fx= (at b 0) 0)
-                     (sh/exec-cmd (cons cl (append (base-flags) (append (list "-O2") (append (host-isa nil) (append (inputs-of "harness-hosted")
+                     (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append (tc/host-isa nil) (append (inputs-of "harness-hosted")
                                                                                                          (list (cat lib-dir "/libampk.a") "-o" bin)))))) "")
                      b)))
-           (run-native-tiers "through libampk.a" c bin vec-path (native-tiers)))))))
-
-;; A clang that targets wasm32: $WASM_CC, else clang on PATH, else the system clang, each proven by compiling an
-;; empty unit for wasm32-unknown-unknown (Apple's clang has no WebAssembly target); nil when none does.
-(def- find-wasm-clang ((dir str)) -> (? str) (!io !fs !fs-ro !exec)
-  (let* ((env (sh/getenv "WASM_CC"))
-         (cands (append (if (and (stringp env) (sh/exec-p env)) (list env) nil)
-                        (append (opt-list (sh/which "clang")) (opt-list (sh/sys-which "clang")))))
-         (probe (cat dir "/wasm-probe.c")))
-    (write-file probe "int ampk_wasm_probe;\n")
-    (first-wasm-clang cands probe (cat probe ".o"))))
-
-;; A one-element list of a present path, else nil.
-(def- opt-list ((p (? str))) -> (list str)
-  (if (null p) nil (list p)))
-
-;; The first candidate that compiles the probe for wasm32.
-(def- first-wasm-clang ((cands (list str)) (probe str) (obj str)) -> (? str) (!io !exec)
-  (cond
-    ((null cands) nil)
-    ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj) "") 0) 0) (car cands))
-    (t (first-wasm-clang (cdr cands) probe obj))))
-
-;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
-(def- find-wasm-ld () -> (? str) (!fs-ro !exec)
-  (let ((env (sh/getenv "WASM_LD")))
-    (if (and (stringp env) (sh/exec-p env)) env (sh/which "wasm-ld"))))
+           (run-native-tiers "through libampk.a" c bin vec-path (tc/native-tiers)))))))
 
 ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
 (def- wasm-srcs () -> (list str)
@@ -783,16 +693,16 @@
                                 (inputs-of "harness-wasm"))))
 
 ;; Compile each source for wasm32 at opt into dir; returns (objects . first failing result or nil).
-(def- wasm-objs ((cl str) (opt str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !exec)
+(def- wasm-objs ((cl str) (opt str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
   (if (null srcs)
     (cons (reverse acc) nil)
     (let* ((o (cat dir (cat "/w" (cat opt (cat "-" (cat (sh/basename (car srcs)) ".o"))))))
-           (c (sh/exec-cmd (cons cl (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt "-c"
-                                                               (car srcs) "-o" o))) "")))
+           (c (sh/exec-cmd (cons cl (append (tc/base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt "-c"
+                                                                  (car srcs) "-o" o))) "")))
       (if (fx= (at c 0) 0) (wasm-objs cl opt (cdr srcs) dir (cons o acc)) (cons nil c)))))
 
 ;; Build the wasm32 harness at opt (every kernel exported, so all of them link): the compile result.
-(def- build-wasm ((cl str) (ld str) (opt str) (dir str) (wasm str)) -> (vec any) (!io !exec)
+(def- build-wasm ((cl str) (ld str) (opt str) (dir str) (wasm str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((objs (wasm-objs cl opt (wasm-srcs) dir nil))
          (err (cdr objs)))
     (if (not (null err))
@@ -805,16 +715,16 @@
 
 ;; The scalar tier compiled to wasm32 over every vector record, under node and under bun, at each level.
 (def- run-wasm ((opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (find-wasm-clang dir)) (ld (find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+  (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (skip "bit-exact kernels wasm32: no clang that targets wasm32 (set WASM_CC)"))
-      ((null ld) (skip "bit-exact kernels wasm32: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
-      (t (fx+ (fx+ (if (null nd) (skip "bit-exact kernels wasm32 under node: node not found") 0)
-                   (if (null bn) (skip "bit-exact kernels wasm32 under bun: bun not found") 0))
+      ((null cl) (tc/skip "bit-exact kernels wasm32: no clang that targets wasm32 (set WASM_CC)"))
+      ((null ld) (tc/skip "bit-exact kernels wasm32: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
+      (t (fx+ (fx+ (if (null nd) (tc/skip "bit-exact kernels wasm32 under node: node not found") 0)
+                   (if (null bn) (tc/skip "bit-exact kernels wasm32 under bun: bun not found") 0))
               (run-wasm-opts cl ld (append (if (null nd) nil (list nd)) (if (null bn) nil (list bn))) opts dir vec-path))))))
 
 ;; One wasm32 build per level, run under every available engine.
-(def- run-wasm-opts ((cl str) (ld str) (engines (list str)) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !exec)
+(def- run-wasm-opts ((cl str) (ld str) (engines (list str)) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (if (null opts)
     0
     (let* ((wasm (cat dir (cat "/harness" (cat (car opts) ".wasm"))))
@@ -837,14 +747,14 @@
 ;; native tier; on an AArch64 host whose CPU lacks DotProd, the native DotProd runs are an explicit skip.
 (def- run-hostile-native ((dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc")))
-        (tiers (native-tiers)))
+        (tiers (tc/native-tiers)))
     (fx+ (cond
            ((not (has-tier tiers "neon")) 0)
-           ((fx= (host-dotprod) -1) (skip "bit-exact kernels, dotprod tier natively: the DotProd probe is unavailable"))
-           ((fx= (host-dotprod) 0) (skip "bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)"))
+           ((fx= (tc/host-dotprod) -1) (tc/skip "bit-exact kernels, dotprod tier natively: the DotProd probe is unavailable"))
+           ((fx= (tc/host-dotprod) 0) (tc/skip "bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)"))
            (t 0))
          (if (null cc)
-           (skip "bit-exact kernels, hostile caller environment: no C compiler (clang, gcc) found")
+           (tc/skip "bit-exact kernels, hostile caller environment: no C compiler (clang, gcc) found")
            (run-hostile-tiers (sh/basename cc) (cat dir (cat "/harness-" (cat (sh/basename cc) "-O2"))) vec-path tiers)))))
 
 ;; True when tier t is in the list.
@@ -878,7 +788,7 @@
          (native (fx+ (run-matrix "clang" opts dir vec-path) (run-matrix "gcc" opts dir vec-path)))
          (cc (or (sh/sys-which "clang") (sh/sys-which "gcc")))
          (neg (if (null cc)
-                (skip "harness negative cases: no C compiler (clang, gcc) found")
+                (tc/skip "harness negative cases: no C compiler (clang, gcc) found")
                 (let ((hb (cat dir (cat "/harness-" (cat (sh/basename cc) "-O2")))))
                   (fx+ (run-negatives hb dir (bad-vectors) 0) (run-nul-negative hb dir)))))
          (fails (fx+ (fx+ ref-fails native)
@@ -886,11 +796,11 @@
                           (fx+ (fx+ (fx+ (run-sanitized dir vec-path) (run-archive-vectors dir vec-path)) (run-wasm opts dir vec-path))
                                (fx+ (run-ubsan-trap dir vec-path) (run-aarch64 opts dir vec-path)))))))
     (cond
-      ((not (fx= (fxand fails 1048575) 0))
-       (print-err (cat "[FAIL] bit-exact kernels: " (cat (str (fxand fails 1048575)) " check(s) failed")))
+      ((not (fx= (tc/fails-of fails) 0))
+       (print-err (cat "[FAIL] bit-exact kernels: " (cat (str (tc/fails-of fails)) " check(s) failed")))
        1)
-      ((fx> (fxshr fails 20) 0)
+      ((fx> (tc/skips-of fails) 0)
        (print (cat "[PASS-WITH-SKIPS] bit-exact kernels: every executed build matches the Alien reference ("
-                   (cat (str (fxshr fails 20)) " skipped checks above are NOT verified)")))
+                   (cat (str (tc/skips-of fails)) " skipped checks above are NOT verified)")))
        0)
       (t (print "[PASS] bit-exact kernels: every build matches the Alien reference, 0 skipped") 0))))
