@@ -476,13 +476,14 @@
       (let ((add (match (car ops) ((ht/WaitEvent _ us) us) ((ht/DelayUs us) us) (_ 0))))
         (sum-wait-us (cdr ops) (fx+ acc add)))))
 
-  ;; Continue an active inner SPI transfer, enforcing outer max-read-us deadline before emitting inner waits.
+  ;; Continue an active inner SPI transfer, reserving current frame wire time against outer max-read-us.
   (def- cont-inner ((st ht/DrvState) (ws (vec i64)) (r ht/DrvStep)) -> ht/DrvStep
     (let* ((st2 (ht/drvstep-state r)) (iws (ht/drvstate-words st2))
            (alen (at ws 22)) (fbuf (sub (ht/drvstate-bytes st) 0 alen))
            (wus (sum-wait-us (ht/drvstep-ops r) 0))
+           (fw (if (fx= (at ws 0) 3) (frame-wire-us ws (at iws 19)) 0))
            (e2 (if (fx= (at ws 0) 3) (fx+ (at ws 27) wus) (at ws 27))))
-      (if (and (fx= (at ws 0) 3) (fx> wus 0) (fx< (ht/drvstate-phase st2) 18) (fx>= e2 (at ws 26)))
+      (if (and (fx= (at ws 0) 3) (fx> wus 0) (fx< (ht/drvstate-phase st2) 18) (fx>= (fx+ e2 fw) (at ws 26)))
         (let ((r2 (spi/spi-step st2 (ht/EvTimeout 0))))
           (if (ht/drvstep-done r2)
             (read-fail st (ht/drvstep-out r2))

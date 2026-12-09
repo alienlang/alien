@@ -231,23 +231,23 @@
   (def spinand-ecc-refresh-pages ((diag i64)) -> i64
     (fxand (fxshr diag 12) 1023))
 
-  ;; Decode erase-block index of the worst corrected page from a read-range outcome diagnostic word.
+  ;; Decode erase-block index of the worst corrected page (14 bits [35:22]) from a read-range diag word.
   (def spinand-ecc-worst-eblk ((diag i64)) -> i64
-    (fxand (fxshr diag 22) 16777215))
+    (fxand (fxshr diag 22) 16383))
 
-  ;; Decode relative erase-block bitmask (bits 0..3 from start block) of blocks with ECC corrections.
+  ;; Decode relative erase-block bitmask (bits [37:36], 0..3 from start block) of blocks with ECC corrections.
   (def spinand-ecc-blk-mask ((diag i64)) -> i64
-    (fxand (fxshr diag 46) 15))
+    (fxand (fxshr diag 36) 3))
 
-  ;; Decode per-block count of corrected/refresh pages in relative erase block rel (0 or 1; 0..63).
+  ;; Decode per-block count of corrected/refresh pages in relative erase block rel (0 or 1; 10 bits, 0..1023).
   (def spinand-ecc-blk-pages ((diag i64) (rel i64)) -> i64
-    (cond ((fx= rel 0) (fxand (fxshr diag 51) 63))
-          ((fx= rel 1) (fxand (fxshr diag 57) 63))
+    (cond ((fx= rel 0) (fxand (fxshr diag 39) 1023))
+          ((fx= rel 1) (fxand (fxshr diag 49) 1023))
           (t 0)))
 
-  ;; True iff diag carries an exact vendor bitflip count (false when SR3 reports class bands only).
+  ;; True iff diag carries an exact vendor bitflip count (bit 38; false when SR3 reports class bands only).
   (def spinand-ecc-count-exact-p ((diag i64)) -> bool
-    (not (fx= (fxand (fxshr diag 50) 1) 0)))
+    (not (fx= (fxand (fxshr diag 38) 1) 0)))
 
   ;; Required volatile config 0xB0 bitmask for part (always ECC_EN plus optional BUF bit).
   (def- req-cfg-mask ((part SpinandPart)) -> i64
@@ -503,14 +503,15 @@
       (let ((add (match (car ops) ((ht/WaitEvent _ us) us) ((ht/DelayUs us) us) (_ 0))))
         (sum-wait-us (cdr ops) (fx+ acc add)))))
 
-  ;; Continue an active inner SPI transfer, enforcing outer max-read-us deadline before emitting inner waits.
+  ;; Continue an active inner SPI transfer, reserving current frame wire time against outer max-read-us.
   (def- cont-inner ((st ht/DrvState) (ws (vec i64)) (r ht/DrvStep)) -> ht/DrvStep
     (let* ((st2 (ht/drvstep-state r)) (iws (ht/drvstate-words st2))
            (alen (at ws 22)) (fbuf (sub (ht/drvstate-bytes st) 0 alen))
            (op (at ws 0)) (wus (sum-wait-us (ht/drvstep-ops r) 0))
+           (fw (if (or (fx= op 3) (fx= op 5)) (frame-wire-us ws (at iws 19)) 0))
            (g2 (if (fx= op 3) (fx+ (at ws 29) wus) (at ws 29)))
            (h2 (if (fx= op 5) (fx+ (at ws 30) wus) (at ws 30)))
-           (over (or (and (fx= op 3) (fx>= g2 (at ws 28))) (and (fx= op 5) (fx>= h2 (at ws 29))))))
+           (over (or (and (fx= op 3) (fx>= (fx+ g2 fw) (at ws 28))) (and (fx= op 5) (fx>= (fx+ h2 fw) (at ws 29))))))
       (if (and over (fx> wus 0) (fx< (ht/drvstate-phase st2) 18))
         (let ((r2 (spi/spi-step st2 (ht/EvTimeout 0))))
           (if (ht/drvstep-done r2)
@@ -709,23 +710,23 @@
                 (read-fail st o)
                 (page-done st ws ph (spi-rx-bytes o)))))))))
 
-  ;; Accumulate per-page ECC class ec (0..2) with per-erase-block counts (bits [56:51]=blk0, [62:57]=blk1):
-  ;; bits [1:0]=worst-class, [11:2]=corr-pages, [21:12]=refresh-pages, [45:22]=worst-eblk, [49:46]=blk-mask, [50]=0.
+  ;; Accumulate per-page ECC class ec (0..2) strictly inside positive 61-bit fixnum bits [58:0]:
+  ;; [1:0]=class, [11:2]=corr, [21:12]=refresh, [35:22]=worst-eblk, [37:36]=blk-mask, [38]=0, [48:39]=blk0, [58:49]=blk1.
   (def- accum-ecc ((acc i64) (ec i64) (eblk i64) (start-eblk i64)) -> i64
     (let* ((w0 (spinand-ecc-class acc)) (c0 (spinand-ecc-corr-pages acc))
            (r0 (spinand-ecc-refresh-pages acc)) (eb0 (spinand-ecc-worst-eblk acc))
            (bm0 (spinand-ecc-blk-mask acc)) (b0 (spinand-ecc-blk-pages acc 0))
            (b1 (spinand-ecc-blk-pages acc 1))
            (w1 (if (fx> ec w0) ec w0))
-           (eb1 (if (fx> ec w0) (fxand eblk 16777215) eb0))
+           (eb1 (if (fx> ec w0) (fxand eblk 16383) eb0))
            (c1 (if (and (fx= ec 1) (fx< c0 1023)) (fx+ c0 1) c0))
            (r1 (if (and (fx= ec 2) (fx< r0 1023)) (fx+ r0 1) r0))
            (rel (fx- eblk start-eblk))
-           (bm1 (if (and (fx>= ec 1) (fx>= rel 0) (fx< rel 4)) (fxor bm0 (fxshl 1 rel)) bm0))
-           (nb0 (if (and (fx>= ec 1) (fx= rel 0) (fx< b0 63)) (fx+ b0 1) b0))
-           (nb1 (if (and (fx>= ec 1) (fx= rel 1) (fx< b1 63)) (fx+ b1 1) b1)))
+           (bm1 (if (and (fx>= ec 1) (fx>= rel 0) (fx< rel 2)) (fxor bm0 (fxshl 1 rel)) bm0))
+           (nb0 (if (and (fx>= ec 1) (fx= rel 0) (fx< b0 1023)) (fx+ b0 1) b0))
+           (nb1 (if (and (fx>= ec 1) (fx= rel 1) (fx< b1 1023)) (fx+ b1 1) b1)))
       (fxor w1 (fxor (fxshl c1 2) (fxor (fxshl r1 12)
-            (fxor (fxshl eb1 22) (fxor (fxshl bm1 46) (fxor (fxshl nb0 51) (fxshl nb1 57)))))))))
+            (fxor (fxshl eb1 22) (fxor (fxshl bm1 36) (fxor (fxshl nb0 39) (fxshl nb1 49)))))))))
 
   ;; Handle completed sub-SPI frame during multi-page range read (op 5) with live 0xB0 check & per-block ECC summary.
   ;; Words [23]=page [24]=col [25]=rem [26]=pg [27]=ek-pb [28]=wecc [29]=dl [30]=el [31]=ppe [32]=start-eblk [34]=ch
