@@ -103,6 +103,10 @@
     (u8-vec-set t)
     (u8-vec-find t)
     (u8-vec-sum t)
+    (crc32-ieee-str t)
+    (crc32-ieee-u8-vec t)
+    (adler32-update t)
+    (adler32-combine t)
     (else nil)))
 
 ;; Return true if a symbol starts with '!' (capability tag or linear type sigil).

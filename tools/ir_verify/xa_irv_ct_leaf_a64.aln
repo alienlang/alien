@@ -129,7 +129,11 @@
      (let ((o (xcl-ab w 10 6)))
        (cond
          ((or (fx= o 2) (fx= o 3)) (xcl-bad 4 (if (fx= o 2) "udiv (variable-latency divide)" "sdiv (variable-latency divide)")))
-         ((or (and (fx>= o 8) (fx<= o 11)) (and (fx>= o 16) (fx<= o 23))) (xcl-a4 (xcl-az rd) (xav-append-fast (xcl-az rn) (xcl-az rm)) "shiftv/crc32"))
+         ((and (fx>= o 8) (fx<= o 11))
+          (if (fx= rm 31)
+            (xcl-a4 (xcl-az rd) (xcl-az rn) "shiftv")
+            (vec-set (xcl-ins 4 17 (xcl-az rd) (xav-append-fast (xcl-az rn) (list rm)) nil -1 "shiftv") 9 rm)))
+         ((and (fx>= o 16) (fx<= o 23)) (xcl-a4 (xcl-az rd) (xav-append-fast (xcl-az rn) (xcl-az rm)) "crc32"))
          (t (xcl-bad 4 "unmodeled 2-source")))))
     ((fx= (fxand w 1608515584) 1522532352)
      (let ((o (xcl-ab w 10 6)))
@@ -391,7 +395,12 @@
     (list "x86-64" "66eb00 c3" nil "operand-size prefixed")
     (list "x86-64" "66c3" nil "operand-size prefixed")
     (list "x86-64" "f3c3" t "")
-    (list "x86-64" "31c9 480f8500000000 c3" t "")))
+    (list "x86-64" "31c9 480f8500000000 c3" t "")
+    ;; Variable shifts by a secret count (x86-64 shl r, cl; AArch64 lslv xd, xn, xm) must fail closed.
+    (list "x86-64" "488b0f 48d3e0 c3" nil "secret variable shift count")
+    (list "x86-64" "b903000000 488b07 48d3e0 c3" t "")
+    (list "aarch64" "020040f9 2020c29a c0035fd6" nil "secret variable shift count")
+    (list "aarch64" "010040f9 620080d2 2020c29a c0035fd6" t "")))
 
 ;; True when some message of errs contains needle.
 (def xcl-errs-has (errs (needle str)) -> bool
