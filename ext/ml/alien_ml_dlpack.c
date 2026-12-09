@@ -376,6 +376,7 @@ static void dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg
         reg_h[i] = 0;
     }
     pl->cg_captured = true;
+    pl->cg_tf32 = st->tf32;
     pl->cg_captures++;
     bool any_bound = false;
     for (int i = 0; i < pl->cg_n_in; ++i) any_bound = any_bound || pl->cg_in_bound[i];
@@ -579,6 +580,15 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         (void)dlp_switch_stream(st, saved_stream);
         *fallback_eager = !st->poisoned;
         return st->poisoned ? ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED capture scratch overflow") : RT_FFI_OK;
+    }
+
+    ec[0] = '\0'; eb[0] = '\0';
+    if (!rt_plan_flush_adamw_descs(st, pl, ec, eb, sizeof(eb))) {
+        (void)rt_plan_cg_destroy(st, pl);
+        pl->cg_disabled = true;
+        (void)dlp_switch_stream(st, saved_stream);
+        return ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_CUDA,
+                        "ERR_CUDA %s", eb[0] ? eb : "ADAMW_MULTI_STEP descriptor flush failed");
     }
 
     eb[0] = '\0';
@@ -1112,9 +1122,10 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *handle, int64_t pla
     CUstream caller_stream = (CUstream)(uintptr_t)cu_stream;
     /* Enable CUDA Graph capture automatically for DLPack pointer plans unless explicitly opted out. */
     if (!pl->cgraph_enable && !pl->cg_disabled && !(run_flags & RT_DLPACK_RUN_NO_CGRAPH) &&
+        st->plan_cgraph_mode >= 0 &&
         st->is_cuda && st->cu.loaded && rt_cgraph_plan_supported(st) && rt_plan_is_cgraph_safe(pl)) {
         const char *en = getenv("ALIEN_ML_PLAN_CGRAPH");
-        if (!(en && en[0] == '0' && en[1] == '\0')) {
+        if (st->plan_cgraph_mode > 0 || !(en && en[0] == '0' && en[1] == '\0')) {
             pl->cgraph_enable = true;
             const char *ben = getenv("ALIEN_ML_PLAN_CG_BIND");
             pl->cg_bind_enable = !(ben && ben[0] == '0' && ben[1] == '\0');
@@ -1125,7 +1136,8 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *handle, int64_t pla
     }
     /* CR11-W5: RT_DLPACK_RUN_CG_PATCH opts this plan into zero-copy pointer patching; a graph captured
      * without a patch table is dropped so the next capture builds one. */
-    if ((run_flags & RT_DLPACK_RUN_CG_PATCH) && !pl->cg_patch_enable && st->is_cuda) {
+    if ((run_flags & RT_DLPACK_RUN_CG_PATCH) && !pl->cg_patch_enable &&
+        !pl->has_adamw_multi_in_ref && st->is_cuda) {
         if ((pl->cg_exec || pl->cg_captured) && !rt_plan_cg_destroy(st, pl))
             return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED join before patch enable failed"));
         const char *ren = getenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
@@ -1133,10 +1145,11 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *handle, int64_t pla
         pl->cg_patch_release = !(ren && strcmp(ren, "0") == 0);
     }
     bool use_cg = st->is_cuda && st->cu.loaded && pl->cgraph_enable && !pl->cg_disabled &&
+                  st->plan_cgraph_mode >= 0 &&
                   !(run_flags & RT_DLPACK_RUN_NO_CGRAPH) && rt_cgraph_plan_supported(st) &&
                   pl->n_ops <= RT_MAX_POOL && !rt_plan_input_aliases_update(st, pl, in_ptrs, n_in);
     if (use_cg) {
-        bool sig_ok = rt_plan_cg_sig_match(pl, in_ptrs, n_in);
+        bool sig_ok = rt_plan_cg_sig_match(st, pl, in_ptrs, n_in);
         bool bind_cap = rt_plan_cg_bind_moves(st, pl, in_ptrs, n_in) && sig_ok;
         bool fallback = false;
         if (sig_ok && pl->cg_captured && rt_plan_ref_handles_live(st, pl) &&

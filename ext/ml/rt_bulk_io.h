@@ -2369,8 +2369,8 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     if (!rt_parse_u64(ptoks[1], &ni) || ni > RT_PLAN_MAX_IO || ni != (uint64_t)pl->n_inputs ||
         nptoks != 2 + (int)ni)
         return false;
-    if (pl->has_paged_append || !pl->cgraph_enable || pl->cg_disabled || !pl->cg_captured ||
-        pl->cg_bind_pending || pl->cg_n_out <= 0 || (unsigned)pl->cg_n_out > RT_BULK_COUNT)
+    if (pl->has_paged_append || !pl->cgraph_enable || st->plan_cgraph_mode < 0 || pl->cg_disabled ||
+        !pl->cg_captured || pl->cg_bind_pending || pl->cg_n_out <= 0 || (unsigned)pl->cg_n_out > RT_BULK_COUNT)
         return false;
     static RtSlot *in_slots[RT_PLAN_MAX_IO];
     for (uint64_t i = 0; i < ni; ++i) {
@@ -2379,7 +2379,7 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
         if (!in_slots[i]->is_cuda || in_slots[i]->is_mmap) return false;
         if (pl->cg_in_bound[i] && in_slots[i]->dev_ptr != pl->cg_in_ptrs[i]) return false;
     }
-    if (!rt_plan_cg_sig_match(pl, in_slots, (int)ni) || !rt_plan_ref_handles_live(st, pl) ||
+    if (!rt_plan_cg_sig_match(st, pl, in_slots, (int)ni) || !rt_plan_ref_handles_live(st, pl) ||
         rt_plan_input_aliases_update(st, pl, in_slots, (int)ni))
         return false;
     static RtBulkBatch ob;
