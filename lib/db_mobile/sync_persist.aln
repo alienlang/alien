@@ -8,7 +8,10 @@
     SyncPersistErr SpBadArg SpBadPayload
     GroupFramePayload make-groupframepayload groupframepayload-group-id
     SyncMergeFrame make-syncmergeframe syncmergeframe-pt-ms syncmergeframe-admw-bytes syncmergeframe-rows
+    RegCkptPayload make-regckptpayload regckptpayload-bind-kind regckptpayload-group-id
+    regckptpayload-hlc regckptpayload-rows
     adgp-encode adgp-decode adsm-encode adsm-decode adsm-extract-admw
+    adrg-encode adrg-decode sync-restore-from-adrg
     sync-has-key-p sync-diff-write-ops sync-extract-changed-rows)
 
   (import result :as res)
@@ -37,6 +40,13 @@
   (struct SyncMergeFrame
     (pt-ms i64)
     (admw-bytes str)
+    (rows (list (pair i64 sy/SyncRow))))
+
+  ;; Decoded ADRG v1 register checkpoint payload: bind-kind (0=unbound, 1=pending, 2=confirmed), group-id, HLC, rows.
+  (struct RegCkptPayload
+    (bind-kind i64)
+    (group-id i64)
+    (hlc i64)
     (rows (list (pair i64 sy/SyncRow))))
 
   ;; Read u60 from an 8-byte LE lane at off; returns -1 if top 4 bits are non-zero.
@@ -82,34 +92,36 @@
         ((sy/ReqPush tid rs) (items-to-pairs (cdr its) (push-rows-loop tid rs acc)))
         (_ (res/Err (SpBadPayload))))))
 
+  ;; Encode (tid . SyncRow) pairs as an ADMC request payload (empty string if no rows).
+  (def- encode-rows-admc ((rows (list (pair i64 sy/SyncRow))) (schema-fp str)) -> (res/Result str SyncPersistErr)
+    (let ((items (pairs-to-push-items rows nil)))
+      (if (null items)
+        (res/Ok "")
+        (let ((hdr (sy/make-syncmsghdr (sy/SYNC-PROTO-VERSION) 1 schema-fp 1 1)))
+          (match (syc/admc-encode-req (sy/make-syncreq hdr items))
+            ((res/Err _) (res/Err (SpBadPayload)))
+            ((res/Ok b) (res/Ok b)))))))
+
   ;; Encode ADSM v1 payload for ADML-OP-SYNC-MERGE:
   ;; "ADSM"(4) ver:u32(4) pt-ms:u64(8) admw-len:u32(4) admc-len:u32(4) admw-bytes(admw-len) admc-req-bytes(admc-len).
   (def adsm-encode ((pt-ms i64) (admw-bytes str) (rows (list (pair i64 sy/SyncRow))) (schema-fp str))
       -> (res/Result str SyncPersistErr)
-    (cond
-      ((or (fx< pt-ms 0) (fx> pt-ms (dbt/DB-U60-MAX)) (not (fx= (len schema-fp) 32))) (res/Err (SpBadArg)))
-      (t
-       (let* ((items (pairs-to-push-items rows nil))
-              (admc-r (if (null items)
-                        (res/Ok "")
-                        (let ((hdr (sy/make-syncmsghdr (sy/SYNC-PROTO-VERSION) 1 schema-fp 1 1)))
-                          (match (syc/admc-encode-req (sy/make-syncreq hdr items))
-                            ((res/Err _) (res/Err (SpBadPayload)))
-                            ((res/Ok b) (res/Ok b)))))))
-         (match admc-r
-           ((res/Err e) (res/Err e))
-           ((res/Ok admc-b)
-            (let* ((al (len admw-bytes))
-                   (cl (len admc-b))
-                   (tot (fx+ 24 (fx+ al cl))))
-              (if (fx> tot 3670000)
-                (res/Err (SpBadArg))
-                (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) "ADSM") (ADSM-VERSION)))
-                       ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! s0 pt-ms) al) cl))
-                       ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 admw-bytes) admc-b)))
-                  (res/Ok (strbuf-to-str s2)))))))))))
+    (if (or (fx< pt-ms 0) (fx> pt-ms (dbt/DB-U60-MAX)) (not (fx= (len schema-fp) 32)))
+      (res/Err (SpBadArg))
+      (match (encode-rows-admc rows schema-fp)
+        ((res/Err e) (res/Err e))
+        ((res/Ok admc-b)
+         (let* ((al (len admw-bytes))
+                (cl (len admc-b))
+                (tot (fx+ 24 (fx+ al cl))))
+           (if (fx> tot 3670000)
+             (res/Err (SpBadArg))
+             (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) "ADSM") (ADSM-VERSION)))
+                    ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! s0 pt-ms) al) cl))
+                    ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 admw-bytes) admc-b)))
+               (res/Ok (strbuf-to-str s2)))))))))
 
-  ;; Extract only the embedded ADMW v1 byte slice from an ADSM v1 payload (zero sync decoding needed by Engine replay).
+  ;; Extract only the embedded ADMW v1 byte slice from an ADSM v1 payload.
   (def adsm-extract-admw ((raw str)) -> (res/Result str SyncPersistErr)
     (let ((n (len raw)))
       (cond
@@ -131,8 +143,7 @@
         (t (let ((pt (u60-at raw 8)) (al (bytes-u32-at raw 16)) (cl (bytes-u32-at raw 20)))
              (if (or (fx< pt 0) (not (fx= (fx+ 24 (fx+ al cl)) n)))
                (res/Err (SpBadPayload))
-               (let ((admw-b (sub raw 24 (fx+ 24 al)))
-                     (admc-b (sub raw (fx+ 24 al) n)))
+               (let ((admw-b (sub raw 24 (fx+ 24 al))) (admc-b (sub raw (fx+ 24 al) n)))
                  (if (fx= cl 0)
                    (res/Ok (make-syncmergeframe pt admw-b nil))
                    (match (syc/admc-decode-req admc-b)
@@ -141,6 +152,112 @@
                       (match (items-to-pairs (sy/syncreq-items req) nil)
                         ((res/Err e) (res/Err e))
                         ((res/Ok ps) (res/Ok (make-syncmergeframe pt admw-b ps))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; ADRG v1 Register Checkpoint Codec (SEG-KIND-REGISTERS: Group Binding, HLC, All Live & Tombstone Registers)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Collect all cell SyncRows in one table sorted by PK.
+  (def- all-cell-rows ((tid i64) (pks (list i64)) (m (map i64 rg/CellRow)) (acc (list (pair i64 sy/SyncRow))))
+      -> (list (pair i64 sy/SyncRow))
+    (if (null pks) acc (all-cell-rows tid (cdr pks) m (cons (cons tid (sy/SyncRowCell (get m (car pks)))) acc))))
+
+  ;; Collect all row-granularity SyncRows in one table sorted by PK.
+  (def- all-gran-rows ((tid i64) (pks (list i64)) (m (map i64 rg/RowGranRow)) (acc (list (pair i64 sy/SyncRow))))
+      -> (list (pair i64 sy/SyncRow))
+    (if (null pks) acc (all-gran-rows tid (cdr pks) m (cons (cons tid (sy/SyncRowGran (get m (car pks)))) acc))))
+
+  ;; Collect every live and tombstone SyncRow across all synced tables of rep.
+  (def- collect-all-sync-rows ((tids (list i64)) (tbls (map i64 sy/SyncTable)) (acc (list (pair i64 sy/SyncRow))))
+      -> (list (pair i64 sy/SyncRow))
+    (if (null tids)
+      (reverse acc)
+      (let* ((tid (car tids))
+             (st (get tbls tid))
+             (a1 (all-cell-rows tid (cd/sort-i64 (map-keys (sy/synctable-cell-rows st)) nil)
+                                (sy/synctable-cell-rows st) acc))
+             (a2 (all-gran-rows tid (cd/sort-i64 (map-keys (sy/synctable-row-rows st)) nil)
+                                (sy/synctable-row-rows st) a1)))
+        (collect-all-sync-rows (cdr tids) tbls a2))))
+
+  ;; Encode ADRG v1 checkpoint payload for a SyncReplica:
+  ;; "ADRG"(4) ver:u32(4) bind-kind:u8(1) pad(3) admc-len:u32(4) group-id:u64(8) hlc:u64(8) admc-bytes.
+  (def adrg-encode ((rep sy/SyncReplica)) -> (res/Result str SyncPersistErr)
+    (let* ((bk (match (sy/syncreplica-bind rep)
+                 ((sy/BindUnbound) 0) ((sy/BindPending _) 1) ((sy/BindConfirmed _) 2)))
+           (gid (match (sy/syncreplica-bind rep)
+                  ((sy/BindUnbound) 0) ((sy/BindPending g) g) ((sy/BindConfirmed g) g)))
+           (rows (collect-all-sync-rows (sy/syncreplica-table-ids rep) (sy/syncreplica-tables rep) nil)))
+      (match (rg/hlc-pack (sy/syncreplica-hlc rep))
+        ((res/Err _) (res/Err (SpBadPayload)))
+        ((res/Ok hlc)
+         (match (encode-rows-admc rows (sy/syncreplica-schema-fp rep))
+           ((res/Err e) (res/Err e))
+           ((res/Ok admc-b)
+            (let* ((cl (len admc-b))
+                   (tot (fx+ 32 cl))
+                   ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) "ADRG") (ADRG-VERSION)))
+                   ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                                                                         (strbuf-push-byte! s0 bk) 0) 0) 0))
+                   ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! s1 cl) gid) hlc))
+                   ((s3 !strbuf) (strbuf-push-str! s2 admc-b)))
+              (res/Ok (strbuf-to-str s3)))))))))
+
+  ;; Decode and validate ADRG v1 register checkpoint payload.
+  (def adrg-decode ((raw str)) -> (res/Result RegCkptPayload SyncPersistErr)
+    (let ((n (len raw)))
+      (cond
+        ((fx< n 32) (res/Err (SpBadPayload)))
+        ((not (string-eq-at raw 0 "ADRG")) (res/Err (SpBadPayload)))
+        ((not (fx= (bytes-u32-at raw 4) (ADRG-VERSION))) (res/Err (SpBadPayload)))
+        (t (let ((bk (char-code-at raw 8)) (cl (bytes-u32-at raw 12))
+                 (gid (u60-at raw 16)) (hlc (u60-at raw 24)))
+             (cond
+               ((or (fx< bk 0) (fx> bk 2) (fx< gid 0) (fx< hlc 0) (not (fx= (fx+ 32 cl) n)))
+                (res/Err (SpBadPayload)))
+               ((and (fx= bk 0) (not (fx= gid 0))) (res/Err (SpBadPayload)))
+               ((and (fx> bk 0) (fx< gid 1)) (res/Err (SpBadPayload)))
+               ((fx= cl 0) (res/Ok (make-regckptpayload bk gid hlc nil)))
+               (t
+                (match (syc/admc-decode-req (sub raw 32 n))
+                  ((res/Err _) (res/Err (SpBadPayload)))
+                  ((res/Ok req)
+                   (match (items-to-pairs (sy/syncreq-items req) nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok ps) (res/Ok (make-regckptpayload bk gid hlc ps)))))))))))))
+
+  ;; Merge restored SyncRow pairs from ADRG into rep0 (preserving exact versions, tombstones, and HLC).
+  (def- restore-rows-loop ((rep sy/SyncReplica) (ps (list (pair i64 sy/SyncRow))) (pt i64))
+      -> (res/Result sy/SyncReplica SyncPersistErr)
+    (if (null ps)
+      (res/Ok rep)
+      (let ((p (car ps)))
+        (match (sy/sync-replica-merge-rows rep (car p) (list (cdr p)) pt)
+          ((res/Err _) (res/Err (SpBadPayload)))
+          ((res/Ok mr) (restore-rows-loop (sy/syncmergeresult-replica mr) (cdr ps) pt))))))
+
+  ;; Restore group binding, HLC, and all live/tombstone registers from ADRG onto an empty SyncReplica rep0.
+  (def sync-restore-from-adrg ((rep0 sy/SyncReplica) (rcp RegCkptPayload) (confirm-pending bool))
+      -> (res/Result sy/SyncReplica SyncPersistErr)
+    (match (rg/hlc-unpack (regckptpayload-hlc rcp))
+      ((res/Err _) (res/Err (SpBadPayload)))
+      ((res/Ok h0)
+       (let* ((bk (regckptpayload-bind-kind rcp))
+              (gid (regckptpayload-group-id rcp))
+              (pt (rg/hlc-ms h0))
+              (rep-b (cond
+                       ((fx= bk 0) (res/Ok rep0))
+                       (t (match (sy/sync-join-group rep0 gid)
+                            ((res/Err _) (res/Err (SpBadPayload)))
+                            ((res/Ok r1)
+                             (if (or (fx= bk 2) confirm-pending)
+                               (match (sy/sync-confirm-group r1)
+                                 ((res/Err _) (res/Err (SpBadPayload)))
+                                 ((res/Ok r2) (res/Ok r2)))
+                               (res/Ok r1))))))))
+         (match rep-b
+           ((res/Err e) (res/Err e))
+           ((res/Ok r1) (restore-rows-loop r1 (regckptpayload-rows rcp) pt)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Synced Key Presence (Including Tombstones) & Snapshot Diff Helpers
