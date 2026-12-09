@@ -132,6 +132,7 @@ struct dom {
     u64 dom_gen, ready_ver, active_syscalls;
     u32 dom_hwm, dom_fhwm, dom_sinks_ceil;
     int inp_wait;
+    u8 inp_restarted;
     u64 inp_deadline_ns;
     u8 ring32[528];
     u64 move_pa[16];
