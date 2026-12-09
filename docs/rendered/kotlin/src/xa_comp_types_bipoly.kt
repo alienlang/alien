@@ -216,9 +216,9 @@ private fun xaGtypEvalBiPolyCons(hn: Any?, argc: Any?, args_orig: Any?, arg_vals
 // `cons` arm helper: keeps the `(list E)` shape when consing onto a known list (filling `E`'s bottoms from the head,
 // and strict-joining typed pids when compatible), and otherwise synthesizes `(pair A B)`.
 private fun xaGtypEvalBiConsArm(args_orig: Any?, arg_vals: Any?, state: Any?, dyn: Any?): Any? {
-    val ta0 = xaGtypDeref(nth(0L, arg_vals), dyn.first)
+    val ta0 = xaGtypDerefRaw(nth(0L, arg_vals), dyn.first)
     val ta = xaGtypStripVecTp(ta0)
-    val tb = xaGtypDeref(nth(1L, arg_vals), dyn.first)
+    val tb = xaGtypDerefRaw(nth(1L, arg_vals), dyn.first)
     when {
         (xaGtypLitNilP(nth(1L, args_orig)) != null || tb == "nil") -> {
             when {
@@ -233,23 +233,29 @@ private fun xaGtypEvalBiConsArm(args_orig: Any?, arg_vals: Any?, state: Any?, dy
         (pairp(tb) && tb.first == "g" && nth(1L, tb) == "list" && xaListLen(nth(2L, tb)) == 1L) -> {
             val eb = xaGtypDeref((nth(2L, tb)).first, dyn.first)
             val sp = state[10]
-            if (sp != null &&
-                (xaGtypTypeHasTypedPidP(ta, dyn.first) != null || xaGtypTypeHasTypedPidP(eb, dyn.first) != null) &&
-                (xaGtypCompatOne(ta0, xaGtypBotExp(ta, (nth(2L, tb)).first, dyn.first), dyn)).first != null) {
-                val jr = xaGtypJoinList(listOf(ta, eb), dyn, true)
-                if (jr.first == null || jr.first == "__het__") {
+            when {
+                xaGtypJaWashP(ta, (nth(2L, tb)).first, dyn.first) != null -> {
                     return Pair(listOf("g", "pair", listOf(ta, tb)), dyn)
-                } else {
-                    return Pair(listOf("g", "list", listOf(jr.first)), jr.second)
                 }
-            } else {
-                val ur = xaGtypCompatOne(ta0, xaGtypBotExp(ta, (nth(2L, tb)).first, dyn.first), dyn)
-                if (ur.first != null) {
-                    val dyn1 = ur.second
-                    val rt = xaGtypResolveEval(tb, dyn1.first, null)
-                    return Pair(if (xaGtypLitBotP(rt) != null) listOf("g", "list", listOf(xaGtypBotKeep(ta, (nth(2L, rt)).first, dyn1.first))) else rt, dyn1)
-                } else {
-                    return Pair(listOf("g", "pair", listOf(ta, tb)), dyn)
+                (sp != null &&
+                    (xaGtypTypeHasTypedPidP(ta, dyn.first) != null || xaGtypTypeHasTypedPidP(eb, dyn.first) != null) &&
+                    (xaGtypCompatOne(ta0, xaGtypBotExp(ta, (nth(2L, tb)).first, dyn.first), dyn)).first != null) -> {
+                    val jr = xaGtypJoinList(listOf(ta, eb), dyn, true)
+                    if (jr.first == null || jr.first == "__het__") {
+                        return Pair(listOf("g", "pair", listOf(ta, tb)), dyn)
+                    } else {
+                        return Pair(listOf("g", "list", listOf(jr.first)), jr.second)
+                    }
+                }
+                else -> {
+                    val ur = xaGtypCompatOne(ta0, xaGtypBotExp(ta, (nth(2L, tb)).first, dyn.first), dyn)
+                    if (ur.first != null) {
+                        val dyn1 = ur.second
+                        val rt = xaGtypResolveEval(tb, dyn1.first, null)
+                        return Pair(if (xaGtypLitBotP(rt) != null) listOf("g", "list", listOf(xaGtypBotKeep(ta, (nth(2L, rt)).first, dyn1.first))) else rt, dyn1)
+                    } else {
+                        return Pair(listOf("g", "pair", listOf(ta, tb)), dyn)
+                    }
                 }
             }
         }
@@ -1041,6 +1047,15 @@ fun xaGtypFreshUvsCont(`val`: Any?, tmap: Any?, uvmap: Any?, kstk: Any?, gid: An
                     gid
                 )
             }
+            kind == 11L -> {
+                val ndone = Pair(`val`, nth(1L, fr))
+                val todo = nth(2L, fr)
+                if (todo == null) {
+                    return xaGtypFreshUvsCont(xaGtypMkJa(reverse(ndone)), tmap, uvmap, rem, gid)
+                } else {
+                    return xaGtypFreshUvsEval(todo.first, tmap, uvmap, Pair(listOf(11L, ndone, todo.second), rem), gid)
+                }
+            }
             else -> {
                 return xaGtypFreshUvsCont(xaGtypMkOpt(`val`), tmap, uvmap, rem, gid)
             }
@@ -1094,6 +1109,10 @@ fun xaGtypFreshUvsEval(tp: Any?, tmap: Any?, uvmap: Any?, kstk: Any?, gid: Any?)
                 Pair(listOf(9L, null, ms.second, xaNthSafe(2L, tp)), kstk),
                 gid
             )
+        }
+        (xaGtypJaP(tp) != null && pairp(nth(1L, tp))) -> {
+            val ms = nth(1L, tp)
+            return xaGtypFreshUvsEval(ms.first, tmap, uvmap, Pair(listOf(11L, null, ms.second), kstk), gid)
         }
         (pairp(tp) && tp.first == "?") -> {
             return xaGtypFreshUvsEval(nth(1L, tp), tmap, uvmap, Pair(listOf(6L), kstk), gid)
@@ -1234,6 +1253,15 @@ fun xaGtypInstPolyCont(`val`: Any?, min_gid: Any?, uvmap: Any?, kstk: Any?, gid:
                     gid
                 )
             }
+            kind == 11L -> {
+                val ndone = Pair(`val`, nth(1L, fr))
+                val todo = nth(2L, fr)
+                if (todo == null) {
+                    return xaGtypInstPolyCont(xaGtypMkJa(reverse(ndone)), min_gid, uvmap, rem, gid)
+                } else {
+                    return xaGtypInstPolyEval(todo.first, min_gid, uvmap, Pair(listOf(11L, ndone, todo.second), rem), gid)
+                }
+            }
             else -> {
                 return xaGtypInstPolyCont(xaGtypMkOpt(`val`), min_gid, uvmap, rem, gid)
             }
@@ -1284,6 +1312,10 @@ fun xaGtypInstPolyEval(tp: Any?, min_gid: Any?, uvmap: Any?, kstk: Any?, gid: An
                 gid
             )
         }
+        (xaGtypJaP(tp) != null && pairp(nth(1L, tp))) -> {
+            val ms = nth(1L, tp)
+            return xaGtypInstPolyEval(ms.first, min_gid, uvmap, Pair(listOf(11L, null, ms.second), kstk), gid)
+        }
         (pairp(tp) && tp.first == "?") -> {
             return xaGtypInstPolyEval(nth(1L, tp), min_gid, uvmap, Pair(listOf(6L), kstk), gid)
         }
@@ -1327,7 +1359,7 @@ fun xaGtypHasUvGeP(stk: Any?, min_gid: Any?, subst: Any?): Any? {
     if (stk == null) {
         return null
     } else {
-        val t0 = xaGtypDeref(stk.first, subst)
+        val t0 = xaGtypDerefRaw(stk.first, subst)
         val rem = stk.second
         when {
             (pairp(t0) && t0.first == "uv") -> {
@@ -1344,6 +1376,9 @@ fun xaGtypHasUvGeP(stk: Any?, min_gid: Any?, subst: Any?): Any? {
                 return xaGtypHasUvGeP(xaRevPrepend(nth(1L, t0), rem), min_gid, subst)
             }
             xaGtypOrP(t0) != null -> {
+                return xaGtypHasUvGeP(xaRevPrepend(nth(1L, t0), rem), min_gid, subst)
+            }
+            (xaGtypJaP(t0) != null && pairp(nth(1L, t0))) -> {
                 return xaGtypHasUvGeP(xaRevPrepend(nth(1L, t0), rem), min_gid, subst)
             }
             (pairp(t0) && t0.first == "?") -> {

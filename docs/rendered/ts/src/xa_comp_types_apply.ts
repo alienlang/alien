@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 70 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -121,10 +121,12 @@ function xaGtypApplyMapFold(hn: unknown, args_orig: unknown, arg_vals: unknown, 
     return cons(tret, dyn4);
   } else if (al_equal(tret, "__err__")) {
     return cons(tinit, dyn4);
-  } else if ((tinit === null)) {
-    return cons(xaGtypFoldUnkJoin(tret, head(dyn4)), dyn4);
-  } else if ((tret === null)) {
-    return cons(xaGtypFoldUnkJoin(tinit, head(dyn4)), dyn4);
+  } else if (((tinit === null) || al_truthy(xaGtypEaP(tinit)) || al_truthy(xaGtypJaP(tinit)))) {
+    return cons(xaGtypFoldUnkJoin(tinit, tret, head(dyn4)), dyn4);
+  } else if (((tret === null) || al_truthy(xaGtypEaP(tret)) || al_truthy(xaGtypJaP(tret)))) {
+    return cons(xaGtypFoldUnkJoin(tret, tinit, head(dyn4)), dyn4);
+  } else if (al_truthy(xaGtypJaWashP(tinit, tret, head(dyn4)))) {
+    return xaGtypJoin2Strict(tinit, tret, dyn4, al_vec_ref(state, 10n));
   } else {
     const ur = xaGtypUnifyOne(tinit, tret, dyn4);
     if (al_truthy(head(ur))) {
@@ -247,10 +249,12 @@ export function xaGtypEvalHoBiCore(hn: unknown, argc: unknown, args_orig: unknow
       return cons(tret, dyn4);
     } else if (al_equal(tret, "__err__")) {
       return cons(tinit, dyn4);
-    } else if ((tinit === null)) {
-      return cons(xaGtypFoldUnkJoin(tret, head(dyn4)), dyn4);
-    } else if ((tret === null)) {
-      return cons(xaGtypFoldUnkJoin(tinit, head(dyn4)), dyn4);
+    } else if (((tinit === null) || al_truthy(xaGtypEaP(tinit)) || al_truthy(xaGtypJaP(tinit)))) {
+      return cons(xaGtypFoldUnkJoin(tinit, tret, head(dyn4)), dyn4);
+    } else if (((tret === null) || al_truthy(xaGtypEaP(tret)) || al_truthy(xaGtypJaP(tret)))) {
+      return cons(xaGtypFoldUnkJoin(tret, tinit, head(dyn4)), dyn4);
+    } else if (al_truthy(xaGtypJaWashP(tinit, tret, head(dyn4)))) {
+      return xaGtypJoin2Strict(tinit, tret, dyn4, al_vec_ref(state, 10n));
     } else {
       const ur = xaGtypUnifyOne(tinit, tret, dyn4);
       if (al_truthy(head(ur))) {
@@ -533,7 +537,7 @@ export function xaGtypProbeBody(fn: unknown, funs: unknown, ft2: unknown, st0: u
   const ptypes = xaGtypRawList(rawps, ptmap, st0, null);
   const env0 = xaGtypEnvBindParams(nth(2n, frec), ptypes, cons(null, null));
   const state = xaGtypMakeState(fn, funs, ft2, st0, (msets.get(fn) ?? null), grtbl, true, sktmap, wlim);
-  const d0 = xaGtypInitDyn(st0, wlim, w);
+  const d0 = xaGtypWithFn(fn, xaGtypInitDyn(st0, wlim, w));
   const er = xaGtypEval(
     xaTypLastExpr(body),
     env0,
@@ -1683,6 +1687,171 @@ export function xaGtypCondLocalNeverNilP(test: unknown, env: unknown, state: unk
 }
 
 /**
+ * Pushes the paired structural children of `a` and `b` so `xa-gtyp-ja-wash-loop` detects any join-synthesized `"ja"`
+ * paired against a negative-obligation member at top level or inside a compound type (including het-vec vs tuple).
+ */
+// local
+function xaGtypJaWashPush(a: unknown, b: unknown, rem: unknown, subst: unknown): unknown {
+  if ((pairp(a) && al_equal(head(a), "?") && pairp(b) && al_equal(head(b), "?"))) {
+    return cons(cons(nth(1n, a), nth(1n, b)), rem);
+  } else if ((pairp(a) && al_equal(head(a), "?"))) {
+    return cons(cons(nth(1n, a), b), rem);
+  } else if ((pairp(b) && al_equal(head(b), "?"))) {
+    return cons(cons(a, nth(1n, b)), rem);
+  } else if ((pairp(a) && al_equal(head(a), "u"))) {
+    return cons(cons(nth(1n, a), b), cons(cons(nth(2n, a), b), rem));
+  } else if ((pairp(b) && al_equal(head(b), "u"))) {
+    return cons(cons(a, nth(1n, b)), cons(cons(a, nth(2n, b)), rem));
+  } else if (((pairp(a) === null) || (pairp(b) === null))) {
+    return rem;
+  } else if ((al_truthy(xaGtrecTermP(a)) && al_truthy(xaGtrecTermP(b)))) {
+    return xaGtrecClaimPairs(a, b, rem);
+  } else if ((al_equal(head(a), "values") &&
+    al_equal(head(b), "values") &&
+    al_equal(xaListLen(nth(1n, a)), xaListLen(nth(1n, b))))) {
+    return xaGtypPushPairs(nth(1n, a), nth(1n, b), rem);
+  } else if (((al_equal(head(a), "g") || al_equal(head(a), "m")) &&
+    (al_equal(head(b), "g") || al_equal(head(b), "m")) &&
+    al_equal(nth(1n, a), nth(1n, b)) &&
+    al_equal(xaListLen(nth(2n, a)), xaListLen(nth(2n, b))))) {
+    return xaGtypPushPairs(nth(2n, a), nth(2n, b), rem);
+  } else if ((al_equal(head(a), "g") &&
+    al_equal(head(b), "g") &&
+    al_equal(nth(1n, a), "list") &&
+    al_equal(xaListLen(nth(2n, a)), 1n) &&
+    al_equal(nth(1n, b), "pair") &&
+    al_equal(xaListLen(nth(2n, b)), 2n))) {
+    const r1 = cons(cons(head(nth(2n, a)), head(nth(2n, b))), rem);
+    if (al_equal(xaGtypDeref(nth(1n, nth(2n, b)), subst), "nil")) {
+      return r1;
+    } else {
+      return cons(cons(a, nth(1n, nth(2n, b))), r1);
+    }
+  } else if ((al_equal(head(a), "g") &&
+    al_equal(head(b), "g") &&
+    al_equal(nth(1n, a), "pair") &&
+    al_equal(xaListLen(nth(2n, a)), 2n) &&
+    al_equal(nth(1n, b), "list") &&
+    al_equal(xaListLen(nth(2n, b)), 1n))) {
+    const r1 = cons(cons(head(nth(2n, a)), head(nth(2n, b))), rem);
+    if (al_equal(xaGtypDeref(nth(1n, nth(2n, a)), subst), "nil")) {
+      return r1;
+    } else {
+      return cons(cons(nth(1n, nth(2n, a)), b), r1);
+    }
+  } else if ((al_equal(head(a), "fn") &&
+    al_equal(head(b), "fn") &&
+    al_equal(xaListLen(nth(1n, a)), xaListLen(nth(1n, b))))) {
+    return cons(cons(nth(2n, a), nth(2n, b)), rem);
+  } else if ((al_truthy(xaGtypHetVecSlotsP(a)) &&
+    al_truthy(xaGtypHetVecSlotsP(b)) &&
+    al_equal(xaListLen(nth(2n, a)), xaListLen(nth(2n, b))))) {
+    return xaGtypPushPairs(nth(2n, a), nth(2n, b), rem);
+  } else if ((al_truthy(xaGtypHetVecSlotsP(a)) &&
+    al_equal(head(b), "g") &&
+    al_equal(nth(1n, b), "tuple") &&
+    al_equal(xaListLen(nth(2n, a)), xaListLen(nth(2n, b))))) {
+    return xaGtypPushPairs(nth(2n, a), nth(2n, b), rem);
+  } else if ((al_truthy(xaGtypHetVecSlotsP(b)) &&
+    al_equal(head(a), "g") &&
+    al_equal(nth(1n, a), "tuple") &&
+    al_equal(xaListLen(nth(2n, a)), xaListLen(nth(2n, b))))) {
+    return xaGtypPushPairs(nth(2n, a), nth(2n, b), rem);
+  } else if ((al_equal(head(a), "g") &&
+    al_equal(nth(1n, a), "vec") &&
+    pairp(xaNthSafe(3n, a)) &&
+    al_equal(head(b), "g") &&
+    al_equal(nth(1n, b), "tuple") &&
+    al_equal(xaListLen(nth(3n, a)), xaListLen(nth(2n, b))))) {
+    return xaGtypPushPairs(nth(3n, a), nth(2n, b), rem);
+  } else if ((al_equal(head(b), "g") &&
+    al_equal(nth(1n, b), "vec") &&
+    pairp(xaNthSafe(3n, b)) &&
+    al_equal(head(a), "g") &&
+    al_equal(nth(1n, a), "tuple") &&
+    al_equal(xaListLen(nth(3n, b)), xaListLen(nth(2n, a))))) {
+    return xaGtypPushPairs(nth(2n, a), nth(3n, b), rem);
+  } else {
+    return rem;
+  }
+}
+
+/**
+ * Worklist worker of `xa-gtyp-ja-wash-p`: true when some paired slot puts a non-explicit `any` (`nil` or `("ja" ...)`)
+ * against a type owing a negative effect obligation, so unification must not silently wash that slot; fails closed on overflow.
+ */
+// local
+function xaGtypJaWashLoop(stk: unknown, subst: unknown, n: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const pr = head(stk);
+    const a = xaGtypDerefRaw(head(pr), subst);
+    const b = xaGtypDerefRaw(tail(pr), subst);
+    const rem = tail(stk);
+    if ((n > (4n * xaGtypSizeLim()))) {
+      return true;
+    } else if ((al_truthy(xaGtypEaP(a)) ||
+      al_truthy(xaGtypEaP(b)) ||
+      al_equal(a, "__err__") ||
+      al_equal(b, "__err__"))) {
+      return xaGtypJaWashLoop(rem, subst, (n + 1n));
+    } else if (((pairp(a) && al_equal(head(a), "eff")) || (pairp(b) && al_equal(head(b), "eff")))) {
+      return xaGtypJaWashLoop(rem, subst, (n + 1n));
+    } else if ((((a === null) || al_truthy(xaGtypJaP(a))) && al_truthy(xaGtypEffClaimNegP(b, subst)))) {
+      return true;
+    } else if ((((b === null) || al_truthy(xaGtypJaP(b))) && al_truthy(xaGtypEffClaimNegP(a, subst)))) {
+      return true;
+    } else if (((a === null) || (b === null) || al_truthy(xaGtypJaP(a)) || al_truthy(xaGtypJaP(b)))) {
+      return xaGtypJaWashLoop(rem, subst, (n + 1n));
+    } else {
+      return xaGtypJaWashLoop(xaGtypJaWashPush(a, b, rem, subst), subst, (n + 1n));
+    }
+  }
+}
+
+/**
+ * True when unifying `t1` and `t2` would silently wash a non-explicit `any` (`nil` or `("ja" ...)`) slot into a
+ * negative-obligation member at top level or inside a compound type.
+ */
+export function xaGtypJaWashP(t1: unknown, t2: unknown, subst: unknown): unknown {
+  return (
+    al_truthy((
+      pairp(t1)
+        ? true
+        : (
+          pairp(t2)
+            ? true
+            : al_or(
+              (stringp(t1) ? xaTypIsStructP(t1) : null),
+              () => (stringp(t2) ? xaTypIsStructP(t2) : null)
+            )
+        )
+    ))
+      ? xaGtypJaWashLoop([cons(t1, t2)], subst, 0n)
+      : null
+  );
+}
+
+/**
+ * Finalizes a non-exhaustive `cond`/`case` join `acc`: keeps `(? acc)` when `acc` owes a negative effect obligation so
+ * the implicit `nil` fallthrough never widens the obligation away, preserves explicit `("ea")` and join-synthesized
+ * provenance `("ja" ...)` for concrete or `"ja"` accumulators, and keeps inferred `nil` for `nil`/`"__err__"`.
+ */
+export function xaGtypJoinNonexh(acc: unknown, subst: unknown): unknown {
+  const d = xaGtypDerefRaw(acc, subst);
+  if (al_truthy(xaGtypEaP(d))) {
+    return ["ea"];
+  } else if (((d === null) || al_equal(d, "__err__"))) {
+    return null;
+  } else if (al_truthy(xaGtypEffClaimNegP(d, subst))) {
+    return xaGtypJoinNilWith(d, true);
+  } else {
+    return xaGtypMkJa([d, "nil"]);
+  }
+}
+
+/**
  * Evaluates each reachable `cond` test before refining the environments for its body and fallthrough; `exh` records
  * that a never-`nil` local test already closed the fallthrough, and `tacc` holds pre-joined test-only clause types.
  */
@@ -1698,13 +1867,13 @@ export function xaGtypEvalCond(cls: unknown, env: unknown, arms: unknown, tacc: 
 
 /**
  * Joins the reachable `cond` bodies after the last reachable test, seeding the accumulator with pre-joined
- * test-only clause types `tacc`; a non-exhaustive `cond` falls through to `nil` (widened to `any`).
+ * test-only clause types `tacc`; a non-exhaustive `cond` finalizes via `xa-gtyp-join-nonexh`.
  */
 export function xaGtypJoinCondArms(arms: unknown, tacc: unknown, exhaustive: unknown, env: unknown, kstk: unknown, state: unknown, dyn: unknown): unknown {
   const items = reverse(arms);
   if ((items === null)) {
     return xaGtypCont(
-      ((al_truthy(exhaustive) && (!(al_equal(tacc, "__err__")))) ? tacc : null),
+      (al_equal(tacc, "__err__") ? null : (al_truthy(exhaustive) ? tacc : xaGtypJoinNonexh(tacc, head(dyn)))),
       env,
       kstk,
       state,

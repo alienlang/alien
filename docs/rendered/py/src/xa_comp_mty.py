@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -140,9 +140,11 @@ def xa_mty_nom_classes(nm, st0):
     else:
         return ["S"]
 
-# Classes a base-type string occupies.
+# Classes a base-type string occupies (`"__unk__"` is an opaque unknown value of any runtime class).
 def xa_mty_base_classes(m, st0):
-    if al_truthy(xa_nt_code_p(m)):
+    if al_equal(m, "__unk__"):
+        return ["ANY"]
+    elif al_truthy(xa_nt_code_p(m)):
         return xa_mty_nt_classes(xa_nt_code_name(m), st0)
     elif al_truthy(xa_str_in(m, "i64", "fixnum")):
         return ["FIX"]
@@ -340,17 +342,17 @@ def xa_mty_pfx_p(s, pfx):
 # `(__xa_refined T)` because refinement aliases are erased to their base before this point.
 def xa_mty_ty_term(rawt, cx):
     if al_equal(xa_mpat_hn(rawt), "__xa_refined"):
-        return cons(xa_gtyp_raw_eval(nth(1, rawt), nth(2, cx), nth(1, cx), None), True)
+        return cons(xa_gtyp_deref(xa_gtyp_raw_eval(nth(1, rawt), nth(2, cx), nth(1, cx), None), None), True)
     else:
-        return cons(xa_gtyp_raw_eval(rawt, nth(2, cx), nth(1, cx), None), None)
+        return cons(xa_gtyp_deref(xa_gtyp_raw_eval(rawt, nth(2, cx), nth(1, cx), None), None), None)
 
 # True when member `m` is statically a subtype of `tm`. `any` is never a subtype of a narrower type, and neither is a
 # member with an `any` hole (`(vec any)`, `(fn (any) i64)`) unless it equals `tm`: gradual unification would accept
 # it, but the runtime test checks no element, so the pattern would launder `any` into the narrower type.
 def xa_mty_sub_p(m, tm, cx):
-    if (tm is None):
+    if ((tm is None) or al_truthy(xa_gtyp_ea_p(tm))):
         return True
-    elif (m is None):
+    elif ((m is None) or al_truthy(xa_gtyp_ea_p(m)) or al_equal(m, "__unk__")):
         return None
     elif al_equal(m, tm):
         return True
@@ -368,7 +370,9 @@ def xa_mty_holes_p(stk, subst, n):
     else:
         d = xa_gtyp_deref(head(stk), subst)
         rem = tail(stk)
-        if (pairp(d) and
+        if ((n > 0) and (d is None)):
+            return True
+        elif (pairp(d) and
             al_truthy(xa_str_in(head(d), "g", "h", "m")) and
             pairp(tail(d)) and
             pairp(tail(tail(d)))):
@@ -1116,7 +1120,7 @@ def xa_mty_adm_hint(m, nt, cx):
         return " (a newtype is erased to its base representation, so no runtime test tells them apart)"
     elif al_truthy(xa_mty_rigid_p(m)):
         return " (its values may have any representation, so no runtime test tells them apart)"
-    elif (m is None):
+    elif ((m is None) or al_equal(m, "__unk__")):
         return " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)"
     else:
         return (" (match " + (xa_mty_fmt(m, cx) + " first or test the elements)"))
@@ -1205,9 +1209,10 @@ def xa_mty_nom_forge_p(s, m, cls, cx):
 # plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
 # newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
 # checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
-# `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
-# when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
-# would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+# `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` / `"__unk__"`
+# value when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`), when `m` is `"__unk__"` on a boxed nominal,
+# or under `--strict-types` when a boxed nominal pattern would type a declared field (`xa-mty-payload-p`). Unboxed raw
+# structs are exempt for both `any` and `"__unk__"` because their module-qualified raw tag cannot be forged by a vector.
 def xa_mty_forge_p(nm, v, m, cls, cx):
     nt = xa_mty_open_adt(("struct:" + nm), cx)
     if al_equal(cls, "VEC"):
@@ -1223,12 +1228,20 @@ def xa_mty_forge_p(nm, v, m, cls, cx):
     elif al_equal(cls, "ANY"):
         return al_or(
             xa_mty_rigid_p(m),
-            lambda: al_or(
-                xa_gtyp_eff_cast_bad_p(nt, nth(0, cx)),
-                lambda: (
-                    (xa_mty_payload_p(nm, v, cx) if al_truthy(xa_gtyp_subst_strict_p(nth(0, cx))) else None)
-                    if (m is None)
-                    else None
+            lambda: (
+                True
+                if (al_equal(m, "__unk__") and (xa_mty_raw_struct_p(nm, cx) is None))
+                else al_or(
+                    xa_gtyp_eff_cast_bad_p(nt, nth(0, cx)),
+                    lambda: (
+                        (
+                            (xa_mty_payload_p(nm, v, cx) if al_truthy(xa_gtyp_subst_strict_p(nth(0, cx))) else None)
+                            if (xa_mty_raw_struct_p(nm, cx) is None)
+                            else None
+                        )
+                        if (m is None)
+                        else None
+                    )
                 )
             )
         )
@@ -1384,7 +1397,7 @@ def xa_mty_slot_ok_p(s, f, cx):
         lambda: (
             (
                 al_bool((not (head(xa_gtyp_unify_one(s, f, nth(3, cx))) is None)))
-                if al_truthy((True if (s is None) else xa_mty_holes_p([s], nth(0, cx), 0)))
+                if al_truthy((True if (xa_gtyp_deref(s, nth(0, cx)) is None) else xa_mty_holes_p([s], nth(0, cx), 0)))
                 else None
             )
             if (xa_gtyp_subst_strict_p(nth(0, cx)) is None)
@@ -1532,6 +1545,120 @@ def xa_mty_chk_nom_member(t0, nm, cx):
     else:
         return xa_mty_err(cx, ("a " + (nm + (" variant pattern cannot be decided against " + (xa_mty_fmt(t0, cx) + (": " + (xa_mty_fmt(m, cx) + (" passes the same runtime test" + xa_mty_adm_hint(m, True, cx)))))))))
 
+# Resolves an ADT discriminant integer `tagk` to `(adt-name . variant-name)` via `st0`, or nil when unknown.
+def xa_mty_tag_var_info(tagk, st0):
+    dt = xa_sb_get_val(("datatag:" + str(tagk)), st0)
+    if (stringp(dt) and al_truthy(xa_typ_is_struct_p(dt))):
+        adt = al_sub(dt, 7, al_len(dt))
+        dhit = xa_sb_get_val(("data:" + adt), st0)
+        tm = xa_sb_get_val((" ?typmeta:" + adt), st0)
+        if (pairp(dhit) and numberp(head(dhit)) and pairp(tm) and pairp(nth(2, tm))):
+            idx = (tagk - head(dhit))
+            rvs = nth(2, tm)
+            if ((idx >= 0) and (idx < xa_list_len(rvs))):
+                v = nth(idx, rvs)
+                return cons(adt, string_downcase(str((head(v) if pairp(v) else v))))
+            else:
+                return None
+        else:
+            return None
+    else:
+        return None
+
+# Runs `xa-mty-chk-nom-adm` for a legacy struct/variant pattern when local `vnm` contains opaque `"__unk__"`.
+def xa_mty_chk_legacy_unk_nom(vnm, sum_2, pat, env, state, dyn):
+    hit = xa_avl_get(vnm, head(env))
+    if (hit is None):
+        return True
+    else:
+        st = xa_gtyp_deref(tail(hit), head(dyn))
+        ms = xa_mty_members(st, head(dyn))
+        if (xa_mpat_member_equal_p("__unk__", ms) is None):
+            return True
+        else:
+            cx = xa_mty_cx(state, dyn)
+            atoms = xa_mty_atoms(ms, 0, nth(1, cx), None)
+            return xa_mty_chk_nom_adm(sum_2, pat, atoms, ms, st, cx)
+
+# Admissibility check for a legacy `match` boxed-struct or ADT-variant header `and`-test against `"__unk__"`,
+# emitting the clean typed-match diagnostic before the lowered `vec-len`/`vec-ref` checks run.
+def xa_mty_chk_legacy_and(expr, env, state, dyn):
+    spr = xa_struct_match_test_pair(expr)
+    if (not (spr is None)):
+        return xa_mty_chk_legacy_unk_nom(head(spr), ["struct", tail(spr), True], string_to_symbol(tail(spr)), env, state, dyn)
+    elif (al_equal(xa_list_len(tail(expr)), 2) and
+        pairp(nth(1, expr)) and
+        al_equal(xa_list_len(tail(nth(1, expr))), 1) and
+        symbolp(nth(1, nth(1, expr))) and
+        pairp(nth(2, expr)) and
+        symbolp(head(nth(2, expr))) and
+        al_equal(str(head(nth(2, expr))), "and") and
+        al_equal(xa_list_len(tail(nth(2, expr))), 2)):
+        p2b = nth(2, nth(2, expr))
+        if (pairp(p2b) and
+            symbolp(head(p2b)) and
+            al_equal(str(head(p2b)), "__xa_b_eq") and
+            al_equal(xa_list_len(tail(p2b)), 2) and
+            numberp(nth(2, p2b))):
+            vi = xa_mty_tag_var_info(nth(2, p2b), state[3])
+            if (vi is None):
+                return True
+            else:
+                return xa_mty_chk_legacy_unk_nom(str(nth(1, nth(1, expr))), ["var", head(vi), tail(vi), True], string_to_symbol(tail(vi)), env, state, dyn)
+        else:
+            return True
+    else:
+        return True
+
+# Tail-recursive arm loop for `xa-mty-chk-legacy-case` checking each numeric ADT tag clause against `"__unk__"`.
+def xa_mty_chk_legacy_case_arms(cls, atoms, ms, st, cx):
+    if (cls is None):
+        return True
+    else:
+        cl = head(cls)
+        ks = (head(cl) if pairp(cl) else None)
+        if (pairp(ks) and (tail(ks) is None) and numberp(head(ks))):
+            vi = xa_mty_tag_var_info(head(ks), nth(1, cx))
+            _c = (
+                True
+                if (vi is None)
+                else xa_mty_chk_nom_adm(["var", head(vi), tail(vi), True], string_to_symbol(tail(vi)), atoms, ms, st, cx)
+            )
+            return xa_mty_chk_legacy_case_arms(tail(cls), atoms, ms, st, cx)
+        else:
+            return xa_mty_chk_legacy_case_arms(tail(cls), atoms, ms, st, cx)
+
+# Admissibility check for a legacy `match` ADT jump-table `case` against `"__unk__"`, emitting the clean typed-match
+# diagnostic before the lowered `vec-len`/`vec-ref` tag probe runs.
+def xa_mty_chk_legacy_case(scrut, cls, env, state, dyn):
+    if (pairp(scrut) and
+        al_equal(head(scrut), sym("if")) and
+        al_equal(xa_list_len(tail(scrut)), 3) and
+        al_equal(nth(3, scrut), -1)):
+        vref = nth(2, scrut)
+        if (pairp(vref) and
+            symbolp(head(vref)) and
+            al_equal(str(head(vref)), "__xa_b_vec-ref") and
+            al_equal(xa_list_len(tail(vref)), 2) and
+            symbolp(nth(1, vref)) and
+            al_equal(nth(2, vref), 0)):
+            hit = xa_avl_get(str(nth(1, vref)), head(env))
+            if (hit is None):
+                return True
+            else:
+                st = xa_gtyp_deref(tail(hit), head(dyn))
+                ms = xa_mty_members(st, head(dyn))
+                if (xa_mpat_member_equal_p("__unk__", ms) is None):
+                    return True
+                else:
+                    cx = xa_mty_cx(state, dyn)
+                    atoms = xa_mty_atoms(ms, 0, nth(1, cx), None)
+                    return xa_mty_chk_legacy_case_arms(cls, atoms, ms, st, cx)
+        else:
+            return True
+    else:
+        return True
+
 # Analysis context from the checker state and the current `dyn`.
 def xa_mty_cx(state, dyn):
     return [head(dyn), state[3], state[7], dyn, state[0]]
@@ -1598,7 +1725,8 @@ def xa_mty_join_fold(ts, dyn, bail_p):
         r = xa_gtyp_join2(head(ts), nth(1, ts), dyn)
         if (al_truthy(bail_p) and
             pairp(tail(tail(ts))) and
-            ((head(r) is None) or al_truthy(xa_mty_loose_p(head(r), head(tail(r)))))):
+            ((xa_gtyp_deref(head(r), head(tail(r))) is None) or
+                al_truthy(xa_mty_loose_p(head(r), head(tail(r)))))):
             return cons(None, tail(r))
         else:
             return xa_mty_join_fold(cons(head(r), tail(tail(ts))), tail(r), bail_p)
@@ -1611,7 +1739,7 @@ def xa_mty_join_fold(ts, dyn, bail_p):
 def xa_mty_join_lossy_p(r, ts, subst):
     if al_truthy(xa_mty_any_cand_p(ts, subst)):
         return None
-    elif (r is None):
+    elif (xa_gtyp_deref(r, subst) is None):
         return True
     elif (xa_mty_loose_p(r, subst) is None):
         return None
@@ -1691,7 +1819,7 @@ def xa_mty_clip(idxs, ms, term, cx, acc):
 # `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
 # (message 18) and a value owing a negative effect obligation would lose it; both are refused.
 def xa_mty_chk_widen(m, term, cx):
-    if (m is None):
+    if ((m is None) or al_truthy(xa_gtyp_ea_p(m))):
         return term
     else:
         _nt = xa_nt_gchk_refined_in(m, term, nth(1, cx), nth(0, cx))
