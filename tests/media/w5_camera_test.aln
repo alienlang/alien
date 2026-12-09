@@ -549,14 +549,35 @@
                              12 120) 13 200) 14 40)    ;; fg > fr > fb
                              16 40) 17 200) 18 120)    ;; fg > fb > fr
                              20 40) 21 120) 22 200))   ;; fb > fg > fr
-                    (out (mlut/lut-apply-buf! tlut (u8-vec-copy-str (u8-vec-make 24 0) 0 (bytes-from-tvec pts 0 24)) 0 24 6 1 4))
+                    ;; Vary alpha across all 6 RGBA pixels to verify alpha preservation in lut-row4!
+                    (pts-a (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set pts 3 11) 7 44) 11 99) 15 155) 19 201) 23 250))
+                    (out (mlut/lut-apply-buf! tlut (u8-vec-copy-str (u8-vec-make 24 0) 0 (bytes-from-tvec pts-a 0 24)) 0 24 6 1 4))
+                    ;; Also run the exact same 6-tetrahedra oracle on packed rgb8 (ch=3 -> lut-row! / lut-pixel!)
+                    (pts3 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                           (u8-vec-set (u8-vec-set (u8-vec-make 18 0)
+                             0 200) 1 120) 2 40)
+                             3 200) 4 40) 5 120)
+                             6 120) 7 40) 8 200)
+                             9 120) 10 200) 11 40)
+                             12 40) 13 200) 14 120)
+                             15 40) 16 120) 17 200))
+                    (out3 (mlut/lut-apply-buf! tlut (u8-vec-copy-str (u8-vec-make 18 0) 0 (bytes-from-tvec pts3 0 18)) 0 18 6 1 3))
                     ;; Expected: (50, 60, 40), (50, 20, 120), (30, 20, 200), (30, 100, 40), (10, 100, 120), (10, 60, 200)
-                    (ok6 (and (fx= (u8-vec-ref out 0) 50) (fx= (u8-vec-ref out 1) 60) (fx= (u8-vec-ref out 2) 40)
-                              (fx= (u8-vec-ref out 4) 50) (fx= (u8-vec-ref out 5) 20) (fx= (u8-vec-ref out 6) 120)
-                              (fx= (u8-vec-ref out 8) 30) (fx= (u8-vec-ref out 9) 20) (fx= (u8-vec-ref out 10) 200)
-                              (fx= (u8-vec-ref out 12) 30) (fx= (u8-vec-ref out 13) 100) (fx= (u8-vec-ref out 14) 40)
-                              (fx= (u8-vec-ref out 16) 10) (fx= (u8-vec-ref out 17) 100) (fx= (u8-vec-ref out 18) 120)
-                              (fx= (u8-vec-ref out 20) 10) (fx= (u8-vec-ref out 21) 60) (fx= (u8-vec-ref out 22) 200))))
+                    (ok6 (and (fx= (u8-vec-ref out 0) 50) (fx= (u8-vec-ref out 1) 60) (fx= (u8-vec-ref out 2) 40) (fx= (u8-vec-ref out 3) 11)
+                              (fx= (u8-vec-ref out 4) 50) (fx= (u8-vec-ref out 5) 20) (fx= (u8-vec-ref out 6) 120) (fx= (u8-vec-ref out 7) 44)
+                              (fx= (u8-vec-ref out 8) 30) (fx= (u8-vec-ref out 9) 20) (fx= (u8-vec-ref out 10) 200) (fx= (u8-vec-ref out 11) 99)
+                              (fx= (u8-vec-ref out 12) 30) (fx= (u8-vec-ref out 13) 100) (fx= (u8-vec-ref out 14) 40) (fx= (u8-vec-ref out 15) 155)
+                              (fx= (u8-vec-ref out 16) 10) (fx= (u8-vec-ref out 17) 100) (fx= (u8-vec-ref out 18) 120) (fx= (u8-vec-ref out 19) 201)
+                              (fx= (u8-vec-ref out 20) 10) (fx= (u8-vec-ref out 21) 60) (fx= (u8-vec-ref out 22) 200) (fx= (u8-vec-ref out 23) 250)
+                              (fx= (u8-vec-ref out3 0) 50) (fx= (u8-vec-ref out3 1) 60) (fx= (u8-vec-ref out3 2) 40)
+                              (fx= (u8-vec-ref out3 3) 50) (fx= (u8-vec-ref out3 4) 20) (fx= (u8-vec-ref out3 5) 120)
+                              (fx= (u8-vec-ref out3 6) 30) (fx= (u8-vec-ref out3 7) 20) (fx= (u8-vec-ref out3 8) 200)
+                              (fx= (u8-vec-ref out3 9) 30) (fx= (u8-vec-ref out3 10) 100) (fx= (u8-vec-ref out3 11) 40)
+                              (fx= (u8-vec-ref out3 12) 10) (fx= (u8-vec-ref out3 13) 100) (fx= (u8-vec-ref out3 14) 120)
+                              (fx= (u8-vec-ref out3 15) 10) (fx= (u8-vec-ref out3 16) 60) (fx= (u8-vec-ref out3 17) 200))))
                (chk ok6 "lut-6tetrahedra-oracle" e0)))))
          ;; Exact .cube 44-slot tests + domain & grammar rejections
          (cube-txt
