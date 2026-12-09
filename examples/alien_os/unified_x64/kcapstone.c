@@ -2,6 +2,8 @@
  * FloorPort anti-rollback, Dekker SYS_SVC_READY, IpcDesc32 + ReplyTicket IPC with lazy U_MOVE,
  * and Two-Cut SMP Quiescence Reaper. */
 #include "kcapstone.h"
+#include "ktpm.h"
+#include "kkeystore.h"
 #include "capstone_policy_tables.h"
 
 #define CAP_SLOT_A_SECTOR 16ull
@@ -535,7 +537,10 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     if (dom_id != DOM_INIT && !transitive_deps_ready(dom_id, 0)) return AOS_ESTALE;
 
     const struct cap_svc_desc *sd = find_svc_desc(dom_id);
-    u32 capmask = dom_id == DOM_INIT ? ((1u << CAP_CONSOLE) | (1u << CAP_SPAWN) | (1u << CAP_FLOOR)) : (sd ? sd->cap_mask : 0);
+    const struct boot_info_cap *bi_sp = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
+    u32 init_caps = (1u << CAP_CONSOLE) | (1u << CAP_SPAWN) |
+                    ((bi_sp->flags & G_BOOT_INFO_FLAG_TPM) ? 0u : (1u << CAP_FLOOR));
+    u32 capmask = dom_id == DOM_INIT ? init_caps : (sd ? sd->cap_mask : 0);
 
     int slot = -1;
     u64 rf = spin_lock_irqsave(&sched_lock);
@@ -842,10 +847,11 @@ void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
 }
 
 int capstone_reaper_step(void) {
+    int ks_did = kkeystore_reap_step();
     u64 qrf = spin_lock_irqsave(&g_reaper_lock);
     if (g_reaper_head == g_reaper_tail) {
         spin_unlock_irqrestore(&g_reaper_lock, qrf);
-        return 0;
+        return ks_did;
     }
     struct reaper_item it = g_reaper_q[g_reaper_head];
     g_reaper_head = (g_reaper_head + 1u) % CAP_REAPER_Q_CAP;
@@ -2430,6 +2436,13 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     case SYS_FLOOR_OP: sys_floor_op(d, f); break;
     case SYS_DOMAIN_SPAWN_CERT: f[F_RAX] = (u64)sys_spawn_cert(d, f[F_RDI], f[F_RSI]); break;
     case SYS_SVC_READY: f[F_RAX] = (u64)sys_svc_ready(d, f[F_RDI], f[F_RSI]); break;
+    case SYS_KEYSTORE_OP: {
+        u64 rdx_out = BOOT_ERR_CLEAN;
+        f[F_RAX] = (u64)kkeystore_syscall(d, doms[d].dom_id, doms[d].dom_gen,
+                                          f[F_RDI], f[F_RSI], f[F_RDX], f[F_R10], f[F_R8], f[F_R9], &rdx_out);
+        f[F_RDX] = rdx_out;
+        break;
+    }
     default: f[F_RAX] = (u64)AOS_ENOSYS; break;
     }
 
@@ -2457,8 +2470,22 @@ _Noreturn void capstone_boot_stage1(void) {
     static const u8 bi_magic[8] = {'A', 'O', 'S', 'B', 'I', '1', 0, 0};
     if (!mem_eq(bi->magic, bi_magic, 8) || bi->version != 1 || !(bi->flags & G_BOOT_INFO_FLAG_CAPSTONE))
         boot_err("ERR_CORRUPT", "boot_info");
-    if (floor_rd32(FLOOR_REG_MAGIC) != FLOOR_MAGIC_LE) boot_err("ERR_CORRUPT", "floor_mmio");
-    g_floor_svn = floor_rd32(FLOOR_REG_CUR_SVN);
+#if defined(CAPSTONE_V21_REQUIRE_TPM) && CAPSTONE_V21_REQUIRE_TPM
+    if (!(bi->flags & G_BOOT_INFO_FLAG_TPM)) boot_err("ERR_TPM_FAULT", "tpm_required");
+#endif
+    if (bi->flags & G_BOOT_INFO_FLAG_TPM) {
+        g_floor_svn = 0;
+#ifdef CAPSTONE_W1_TESTS
+        if (bi->test_mode >= 201 && bi->test_mode <= 206) {
+            u8 dummy_h[32];
+            memset(dummy_h, 0, 32);
+            ktpm_run_w1_test(bi->test_mode, dummy_h, 1);
+        }
+#endif
+    } else {
+        if (floor_rd32(FLOOR_REG_MAGIC) != FLOOR_MAGIC_LE) boot_err("ERR_CORRUPT", "floor_mmio");
+        g_floor_svn = floor_rd32(FLOOR_REG_CUR_SVN);
+    }
 
     /* 2. Read Region 0 (dual-mirror AOSC at sectors 0..15) into non-DMA buffer:
      *    check cap_aosc_valid on both mirrors FIRST, select highest valid bcb_seq,
@@ -2568,6 +2595,21 @@ _Noreturn void capstone_boot_stage1(void) {
 
     if (!is_zero32(d_tpkg) || !is_zero32(d_nrec)) boot_err("ERR_CORRUPT", "non_rotation");
 
+    if (bi->flags & G_BOOT_INFO_FLAG_TPM) {
+#ifdef CAPSTONE_W1_TESTS
+        if (bi->test_mode == 2106ull) boot_err("ERR_PQ_SIG", "inject_pq_reject");
+#endif
+        const char *tpm_err = "ERR_TPM_FAULT", *tpm_reason = "tpm_init";
+        if (ktpm_stage1_init(aosu1_hash, rel_svn, (bi->flags & G_BOOT_INFO_FLAG_PQ_STAGE1) ? 1u : 0u,
+                             &tpm_err, &tpm_reason) != 0)
+            boot_err(tpm_err, tpm_reason);
+        g_floor_svn = g_tpm_effective_svn;
+        kkeystore_init_root(rel_svn);
+#ifdef CAPSTONE_W1_TESTS
+        if (bi->test_mode >= 2100ull && bi->test_mode <= 2105ull)
+            kkeystore_run_v21_test(bi->test_mode - 2000ull, rel_svn);
+#endif
+    }
     if (rel_svn < g_floor_svn) boot_err("ERR_ROLLBACK", "svn_below_floor");
     u64 ba_args[18] = {
         n_valid, CAP_THR_RELEASE, 0, 0, 0,
@@ -2716,7 +2758,7 @@ _Noreturn void capstone_boot_stage1(void) {
         capstone_run_w2_test(bi->test_mode);
     if (bi->test_mode >= 132 && bi->test_mode <= 183) capstone_run_w1_test(bi->test_mode);
 #else
-    if (bi->test_mode >= 132 && bi->test_mode <= 199) boot_err("ERR_NOSYS", "test_mode_disabled");
+    if (bi->test_mode >= 132 && bi->test_mode <= 299) boot_err("ERR_NOSYS", "test_mode_disabled");
 #endif
 
     /* 9. Spawn init (dom_id = 2) from verified non-DMA snapshot and run SMP scheduler + Cut-2 reaper! */

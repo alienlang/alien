@@ -247,7 +247,7 @@
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/unified_x64/test_capstone_leaves.aln") ""))
          (st2 (report (and (fx= (at r2 0) 0) (has-sub (at r2 1) "CAPSTONE-LEAVES-DIFF: passed=309 failed=0"))
-                      "offline: test_capstone_leaves.aln (56/56 x64+a64 MIR + 309/309 differential)"
+                      "offline: test_capstone_leaves.aln (60/60 x64+a64 MIR + 309/309 differential)"
                       (if (fx= (at r2 0) 0) "" (why r2)))))
     (list st1 st2)))
 
@@ -294,8 +294,8 @@
          (mout (at rmir 1))
          (mir-ok (and (fx= (at rmir 0) 0)
                       (has-sub mout "MIR-GATE PASS x64=60/60 a64=60/60 isa=6/6 exports=66/66 parity=ok")
-                      (has-sub mout "CAPSTONE-GATE PASS capstone=56/56 parity=ok")))
-         (st2 (report mir-ok "build: --check-mir verifies legacy (60/60+6/6) AND Capstone (56/56 + wrapper parity)"
+                      (has-sub mout "CAPSTONE-GATE PASS capstone=60/60 parity=ok")))
+         (st2 (report mir-ok "build: --check-mir verifies legacy (60/60+6/6) AND Capstone (60/60 + wrapper parity)"
                       (if mir-ok "" (why rmir)))))
     (list st1 st1b st2)))
 
