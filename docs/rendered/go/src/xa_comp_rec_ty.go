@@ -1050,7 +1050,7 @@ func xaGtrecJoin(d1 any, d2 any, dyn any, strictP any) any {
 		),
 		alHead(dyn),
 	)) {
-		return alCons(xaGtypMkOr([]any{d1, d2}), dyn)
+		return alCons(xaGtypMkOrIn([]any{d1, d2}, alHead(dyn)), dyn)
 	} else if (alEqual(d1, "map") || alEqual(d2, "map")) {
 		return alCons("map", dyn)
 	} else if ((pairp(d1) &&
@@ -1061,7 +1061,7 @@ func xaGtrecJoin(d1 any, d2 any, dyn any, strictP any) any {
 			alEqual(nth(1, d2), "map"))) {
 		return alCons("map", dyn)
 	} else if (alTruthy(xaGtypOrP(d1)) || alTruthy(xaGtypOrP(d2))) {
-		return alCons(xaGtypMkOr([]any{d1, d2}), dyn)
+		return alCons(xaGtypMkOrIn([]any{d1, d2}, alHead(dyn)), dyn)
 	} else {
 		return alCons(nil, dyn)
 	}
@@ -1335,7 +1335,9 @@ func xaGtrecOpGetOr(fv any, kt any, dt any, state any, dyn any) any {
 		f := xaGtrecField(fs, k)
 		ft := nth(2, f)
 		fit := func() any { if alEqual(dd, "nil") { return dyn }; return xaGtrecFits(dt, ft, dyn) }()
-		if ((fit == nil) && (xaGtrecFRigidP(fv) == nil) && (xaGtypEffCastBadP(ft, alHead(dyn)) == nil)) {
+		if ((nth(1, f) == nil) && alTruthy(xaGtypJaWashP(dt, ft, alHead(dyn)))) {
+			return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, nil)
+		} else if ((fit == nil) && (xaGtrecFRigidP(fv) == nil) && (xaGtypEffCastBadP(ft, alHead(dyn)) == nil)) {
 			return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, nil)
 		} else if (fit == nil) {
 			return xaGtrecErr(

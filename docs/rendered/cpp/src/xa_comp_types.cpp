@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 189 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3517,6 +3517,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_gtyp_mk_opt_k(auto t0, auto inf) {
   if (al_is_null(t0)) {
     return nullptr;
+  } else if (al_truthy(xa_gtyp_ea_p(t0))) {
+    return al_list("ea");
+  } else if (al_truthy(xa_gtyp_ja_p(t0))) {
+    return xa_gtyp_mk_ja(al_list(t0, "nil"));
   } else if (al_equal(t0, "__err__")) {
     return "nil";
   } else if (al_equal(t0, "bool") || al_equal(t0, "list") || al_equal(t0, "nil")) {
@@ -3557,17 +3561,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds one member to a closed-union accumulator `(reversed-members . nullable-flag)`, flattening nested
-/// `("or" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom and duplicates; a gradual `any`
-/// member poisons the whole union, recorded as the `'any` accumulator.
+/// `("or" ...)` and join-synthesized `("ja" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom
+/// and duplicates; explicit `("ea")` yields `'ea`, inferred `nil` yields `'any`, and an overflowing `"ja"` yields `'over`.
 [[nodiscard]] AlVal xa_gtyp_or_add(auto m, auto acc) {
-  if (al_eq(acc, al_sym("any"))) {
+  if (al_eq(acc, al_sym("ea"))) {
+    return acc;
+  } else if (al_truthy(xa_gtyp_ea_p(m))) {
+    return al_sym("ea");
+  } else if (al_eq(acc, al_sym("any"))) {
     return acc;
   } else if (al_is_null(m)) {
     return al_sym("any");
+  } else if (al_eq(acc, al_sym("over"))) {
+    return acc;
   } else if (al_equal(m, "__err__")) {
     return acc;
   } else if (al_equal(m, "nil")) {
     return al_cons(al_head(acc), true);
+  } else if (al_truthy(xa_gtyp_ja_p(m))) {
+    if (al_eq(al_nth(int64_t{1}, m), al_sym("over"))) {
+      return al_sym("over");
+    } else {
+      return xa_gtyp_or_add_list(al_nth(int64_t{1}, m), acc);
+    }
   } else if (al_is_pair(m) && al_equal(al_head(m), "?")) {
     return xa_gtyp_or_add(al_nth(int64_t{1}, m), al_cons(al_head(acc), true));
   } else if (al_is_pair(m) && al_equal(al_head(m), "or")) {
@@ -3624,26 +3640,47 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return int64_t{32};
 }
 
-/// Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
-/// `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
-[[nodiscard]] AlVal xa_gtyp_mk_or_k(auto ms, auto inf) {
+/// Raises the closed-union member-budget diagnostic, naming the enclosing function when `subst` records `" ?fn"`.
+[[nodiscard]] AlVal xa_gtyp_or_budget_err(auto subst) {
+  const auto fn = al_if(al_is_null(subst), [&]() { return nullptr; }, [&]() { return al_get(subst, " ?fn"); });
+  throw std::runtime_error(al_str(al_if(al_is_str(fn), [&]() { return al_cat("Type error in ", al_cat(fn, ": closed union exceeds the member type budget")); }, [&]() { return "Type error: closed union exceeds the member type budget"; })));
+}
+
+/// Constructs the canonical closed-union type of `ms` under `subst`, carrying optional `'inf` provenance and naming
+/// the enclosing function on member-budget overflow.
+[[nodiscard]] AlVal xa_gtyp_mk_or_k_in(auto ms, auto inf, auto subst) {
   const auto acc = xa_gtyp_or_add_list(ms, al_cons(nullptr, nullptr));
-  if (al_eq(acc, al_sym("any"))) {
+  if (al_eq(acc, al_sym("ea"))) {
+    return al_list("ea");
+  } else if (al_eq(acc, al_sym("any"))) {
     return nullptr;
+  } else if (al_eq(acc, al_sym("over"))) {
+    return xa_gtyp_or_budget_err(subst);
   } else {
     const auto rs = al_reverse(al_head(acc));
     if (xa_list_len(rs) > xa_gtyp_or_lim()) {
-      throw std::runtime_error(al_str("Type error: closed union exceeds the member type budget"));
+      return xa_gtyp_or_budget_err(subst);
     } else {
       return xa_gtyp_mk_or_fin_k(rs, al_tail(acc), inf);
     }
   }
 }
 
+/// Constructs the canonical closed-union type of `ms` under `subst` (naming the enclosing function on budget overflow).
+[[nodiscard]] AlVal xa_gtyp_mk_or_in(auto ms, auto subst) {
+  return xa_gtyp_mk_or_k_in(ms, nullptr, subst);
+}
+
+/// Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
+/// `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
+[[nodiscard]] AlVal xa_gtyp_mk_or_k(auto ms, auto inf) {
+  return xa_gtyp_mk_or_k_in(ms, inf, nullptr);
+}
+
 /// Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
 /// `"nil"` members hoisted into a surrounding `("?" ...)`.
 [[nodiscard]] AlVal xa_gtyp_mk_or(auto ms) {
-  return xa_gtyp_mk_or_k(ms, nullptr);
+  return xa_gtyp_mk_or_k_in(ms, nullptr, nullptr);
 }
 
 /// Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
@@ -4070,12 +4107,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_gtyp_raw_cont(xa_gtyp_norm_base(ubase), tmap, st0, kstk);
     }
   } else if (al_is_str(rawt)) {
-    return xa_gtyp_raw_cont(xa_gtyp_norm_base(rawt), tmap, st0, kstk);
+    return xa_gtyp_raw_cont(
+      al_if(al_equal(rawt, "any"), [&]() { return al_list("ea"); }, [&]() { return xa_gtyp_norm_base(rawt); }),
+      tmap,
+      st0,
+      kstk
+    );
   } else if (al_is_sym(rawt)) {
     const auto low = al_string_downcase(al_str(rawt));
     const auto thit = xa_avl_get(low, tmap);
     if (!al_is_null(thit)) {
       return xa_gtyp_raw_cont(al_tail(thit), tmap, st0, kstk);
+    } else if (al_equal(low, "any")) {
+      return xa_gtyp_raw_cont(al_list("ea"), tmap, st0, kstk);
     } else {
       const auto alltp = xa_sb_get_val(" ?all_tparams", st0);
       if (al_is_null(xa_sb_has_p(low, alltp))) {
@@ -4798,15 +4842,39 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Follows unification-variable chains without a presence pair; a stored nil still means `any`.
-[[nodiscard]] AlVal xa_gtyp_deref(auto tp, auto subst) {
+/// Follows unification-variable chains without stripping join-synthesized `("ja" ...)` provenance; stored nil is `any`.
+[[nodiscard]] AlVal xa_gtyp_deref_raw(auto tp, auto subst) {
   if (al_truthy(subst) && al_is_pair(tp) && al_equal(al_head(tp), "uv")) {
     const auto key = xa_gtyp_uv_key(al_nth(int64_t{1}, tp));
     const auto val = al_get(subst, key);
     if (al_truthy(val)) {
-      return xa_gtyp_deref(val, subst);
+      return xa_gtyp_deref_raw(val, subst);
     } else if (al_has(subst, key)) {
       return nullptr;
+    } else {
+      return tp;
+    }
+  } else {
+    return tp;
+  }
+}
+
+/// Follows unification-variable chains without a presence pair; stored nil, explicit `("ea")`, and join-synthesized
+/// `("ja" ...)` all mean `any`.
+[[nodiscard]] AlVal xa_gtyp_deref(auto tp, auto subst) {
+  if (al_is_pair(tp)) {
+    if (al_equal(al_head(tp), "ja") || al_equal(al_head(tp), "ea")) {
+      return nullptr;
+    } else if (al_truthy(subst) && al_equal(al_head(tp), "uv")) {
+      const auto key = xa_gtyp_uv_key(al_nth(int64_t{1}, tp));
+      const auto val = al_get(subst, key);
+      if (al_truthy(val)) {
+        return xa_gtyp_deref(val, subst);
+      } else if (al_has(subst, key)) {
+        return nullptr;
+      } else {
+        return tp;
+      }
     } else {
       return tp;
     }
@@ -4821,13 +4889,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return int64_t{4096};
 }
 
-/// Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error.
-[[nodiscard]] AlVal xa_gtyp_size_chk(auto n, auto lim) {
+/// Rejects a generic type operation whose node count `n` passed `lim`, naming the enclosing function recorded in `subst`.
+[[nodiscard]] AlVal xa_gtyp_size_chk_in(auto n, auto lim, auto subst) {
   if (n > lim) {
-    throw std::runtime_error(al_str("Type error: inferred type exceeds the type size budget"));
+    const auto fn = al_if(al_is_null(subst), [&]() { return nullptr; }, [&]() { return al_get(subst, " ?fn"); });
+    throw std::runtime_error(al_str(al_if(al_is_str(fn), [&]() { return al_cat("Type error: inferred type exceeds the type size budget (in ", al_cat(fn, ")")); }, [&]() { return "Type error: inferred type exceeds the type size budget"; })));
   } else {
     return true;
   }
+}
+
+/// Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error.
+[[nodiscard]] AlVal xa_gtyp_size_chk(auto n, auto lim) {
+  return xa_gtyp_size_chk_in(n, lim, nullptr);
 }
 
 /// Module-wide generic inference work budget: 200000 charged type nodes in Tier-1 sandbox compiles (a typed program
@@ -4845,7 +4919,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_is_null(stk) || (n > lim)) {
     return n;
   } else {
-    const auto t0 = xa_gtyp_deref(al_head(stk), subst);
+    const auto t0 = xa_gtyp_deref_raw(al_head(stk), subst);
     const auto rem = al_tail(stk);
     if (al_is_pair(t0) && (al_equal(al_head(t0), "g") || al_equal(al_head(t0), "m"))) {
       const auto s1 = xa_rev_prepend(al_nth(int64_t{2}, t0), rem);
@@ -4923,7 +4997,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
-/// of `dyn` (ids only stay monotone) whenever `state` carries a budget, failing once the clock passes it.
+/// of `dyn` whenever `state` carries a budget, failing once the clock passes it.
 [[nodiscard]] AlVal xa_gtyp_charge(auto val, auto wlim, auto dyn) {
   const auto w = (al_tail(dyn) + xa_gtyp_size_n(al_list(val), al_head(dyn), int64_t{0}, xa_gtyp_size_lim()));
   if (w > wlim) {
@@ -4943,10 +5017,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`.
+/// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
+/// independent local budget so join provenance never inflates an enclosing type's size budget.
 [[nodiscard]] AlVal xa_gtyp_resolve_ev(auto tp, auto subst, auto kstk, auto n) {
-  const auto d = xa_gtyp_deref(tp, subst);
-  [[maybe_unused]] const auto _c = xa_gtyp_size_chk(n, xa_gtyp_size_lim());
+  const auto d = xa_gtyp_deref_raw(tp, subst);
+  [[maybe_unused]] const auto _c = xa_gtyp_size_chk_in(n, xa_gtyp_size_lim(), subst);
   if (al_is_pair(d) &&
     (al_equal(al_head(d), "g") || al_equal(al_head(d), "m")) &&
     al_is_pair(al_nth(int64_t{2}, d))) {
@@ -4982,6 +5057,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       subst,
       al_cons(al_list(int64_t{9}, nullptr, al_tail(ms), xa_nth_safe(int64_t{2}, d)), kstk),
       (n + int64_t{1})
+    );
+  } else if (al_truthy(xa_gtyp_ja_p(d)) && al_is_pair(al_nth(int64_t{1}, d))) {
+    const auto ms = al_nth(int64_t{1}, d);
+    return xa_gtyp_resolve_ev(
+      al_head(ms),
+      subst,
+      al_cons(al_list(int64_t{11}, nullptr, al_tail(ms), (n + int64_t{1})), kstk),
+      int64_t{0}
     );
   } else if (al_is_pair(d) && al_equal(al_head(d), "?")) {
     return xa_gtyp_resolve_ev(
@@ -5187,7 +5270,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto todo = al_nth(int64_t{2}, fr);
       const auto inf = al_nth(int64_t{3}, fr);
       if (al_is_null(todo)) {
-        return xa_gtyp_resolve_cont(xa_gtyp_mk_or_k(al_reverse(ndone), inf), subst, rem, n);
+        return xa_gtyp_resolve_cont(xa_gtyp_mk_or_k_in(al_reverse(ndone), inf, subst), subst, rem, n);
       } else {
         return xa_gtyp_resolve_ev(
           al_head(todo),
@@ -5218,6 +5301,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         rem,
         n
       );
+    } else if (al_equal(kind, int64_t{11})) {
+      const auto ndone = al_cons(val, al_nth(int64_t{1}, fr));
+      const auto todo = al_nth(int64_t{2}, fr);
+      if (al_is_null(todo)) {
+        return xa_gtyp_resolve_cont(
+          xa_gtyp_mk_ja(al_reverse(ndone)),
+          subst,
+          rem,
+          al_nth(int64_t{3}, fr)
+        );
+      } else {
+        return xa_gtyp_resolve_ev(
+          al_head(todo),
+          subst,
+          al_cons(al_list(int64_t{11}, ndone, al_tail(todo), al_nth(int64_t{3}, fr)), rem),
+          n
+        );
+      }
     } else {
       const auto ndone = al_cons(val, al_nth(int64_t{2}, fr));
       const auto todo = al_nth(int64_t{3}, fr);
@@ -5273,6 +5374,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto n1 = al_fx_add(n, int64_t{1});
     if (al_is_null(d)) {
       return xa_gtyp_fmt_cont_n("any", subst, kstk, n1);
+    } else if (al_equal(d, "__unk__")) {
+      return xa_gtyp_fmt_cont_n("unknown", subst, kstk, n1);
     } else if (al_equal(d, "__het__")) {
       return xa_gtyp_fmt_cont_n("mixed", subst, kstk, n1);
     } else if (al_equal(d, "__err__")) {
