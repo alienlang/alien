@@ -3035,6 +3035,14 @@ func xrtMtMlJobs(cfg any) any {
 			300,
 		),
 		xrtCmdJob(
+			"a64-neon-autovec",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/a64_neon_autovec_test.aln", nil),
+			env,
+			wd,
+			300,
+		),
+		xrtCmdJob(
 			"r1-u8-vec-word-copy-fill",
 			"",
 			xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", nil),
