@@ -10,7 +10,7 @@
 
 (module ml_mobile.rt
   (export rt-open rt-close rt-prefill rt-append rt-sample rt-decode rt-sample-bits rt-decode-bits
-          rt-reset rt-vocab rt-logit-bits rt-token-bytes rt-last-error)
+          rt-reset rt-vocab rt-logit-bits rt-token-bytes rt-tokenize rt-last-error)
 
   (extern-c c-open "ampk_ffi_open"
             ((path c-str) (wmode u32) (max-ctx u32) (threads u32) (ceil u64) (no-avail u32)) -> i32)
@@ -30,6 +30,8 @@
   (extern-c c-logit-bits "ampk_ffi_logit_bits" ((h i32) (idx i32)) -> i64)
   (extern-c c-tok-len "ampk_ffi_token_len" ((h i32) (tok i32)) -> i32)
   (extern-c c-tok-byte "ampk_ffi_token_byte" ((h i32) (tok i32) (idx i32)) -> i32)
+  (extern-c c-tokenize-utf8 "ampk_ffi_tokenize_utf8" ((h i32) (text c-str) (n i32) (flags u32)) -> i32)
+  (extern-c c-tok-out "ampk_ffi_tok_out" ((h i32) (idx i32)) -> i32)
   (extern-c c-set-arg-err "ampk_ffi_set_arg_err" () -> i32)
   (extern-c c-last-err "ampk_ffi_last_err" () -> i32)
   (extern-c c-last-err-len "ampk_ffi_last_err_len" () -> i32)
@@ -139,6 +141,26 @@
       (bytes-concat (reverse acc))
       (let ((b (c-tok-byte h tok i)))
         (if (fx< b 0) nil (collect-tok-bytes h tok (fx+ i 1) n (cons (bytes-byte b) acc))))))
+
+  ;; True when string s contains an interior NUL byte (0).
+  (def- has-nul-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul-p s (fx+ i 1) n))))
+
+  ;; Collect n token ids from ampk_ffi_tok_out into a list.
+  (def- collect-tok-ids ((h i64) (i i64) (n i64) (acc (list i64))) -> (? (list i64)) !ffi
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((id (c-tok-out h i)))
+        (if (fx< id 0) nil (collect-tok-ids h (fx+ i 1) n (cons id acc))))))
+
+  ;; Tokenize a NUL-free UTF-8 string into token ids (parse-special enables AMPK_TOK_PARSE_SPECIAL);
+  ;; returns nil on error (inspect rt-last-error).
+  (def rt-tokenize ((h i64) (text str) (parse-special bool)) -> (? (list i64)) !ffi
+    (let ((nbytes (len text)))
+      (if (and (pos-i31-ok h) (fx<= nbytes 65536) (not (has-nul-p text 0 nbytes)))
+        (let ((nt (c-tokenize-utf8 h text nbytes (if parse-special 1 0))))
+          (if (fx< nt 0) nil (collect-tok-ids h 0 nt nil)))
+        (progn (c-set-arg-err) nil))))
 
   ;; Gather thread-local error message bytes via fixnum-only FFI (zero raw pointers).
   (def- collect-err-bytes ((i i64) (n i64) (acc (list str))) -> str !ffi
