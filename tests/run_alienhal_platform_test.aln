@@ -1782,40 +1782,38 @@
                           (res/err-p dt-oob)
                           (fx>= (length (pci/pci-reg-table)) 14))
                   "pci: ECAM MCFG vs DT origin normalization, bounds & register table"))
-         ;; Paired 64-bit BAR sizing BusOps (header-aware, verified readbacks on SimPciFabric) + 16-bit I/O BAR
-         (sops (pci/pci-bar-size-ops 0 4096 (pci/PCI-HDR-TYPE-0) 0 7 4026531844 0 t))
-         (sops-br-bad (pci/pci-bar-size-ops 0 4096 (pci/PCI-HDR-TYPE-1) 2 7 4026531840 0 nil))
+         ;; Staged BAR probe transducer (sole public BAR probe path): runs end-to-end on SimPciFabric AND
+         ;; aborts with zero unsafe follow-on writes on cmd-disable, lo-BAR-restore, or hi-BAR-restore failure!
          (cfg-sz (simp/sim-pci-make-cfg 32902 4096 65792 0 nil 7 (vec 4026531844 0 0 0 0 0)))
          (dev-sz (simp/make-simpcidev 0 1 0 0 cfg-sz (vec 4294901760 4294967295 0 0 0 0)
                                       (vec 4026531844 0 0 0 0 0) (vec 0 0 0 0 0 0) 64 t 0 nil 0 nil nil 0 0 0 nil))
          (fab-sz (simp/sim-pci-add-dev (simp/sim-pci-fabric-empty) dev-sz))
-         (sz-evs (cdr (simp/sim-pci-run-ops fab-sz (simp/sim-pci-key 0 1 0 0) (res/ok-val sops))))
-         (sz-vok (pci/pci-verify-bar-size-readbacks sz-evs 7 4026531844 0 t))
-         (sz-vbad (pci/pci-verify-bar-size-readbacks sz-evs 7 4026531840 0 t))
-         ;; Staged BAR probe transducer: runs end-to-end on SimPciFabric AND aborts before 0xFFFFFFFF if cmd disable fails!
+         (bst-br-bad (pci/pci-bar-size-begin 0 4096 (pci/PCI-HDR-TYPE-1) 2 7 4026531840 0 nil))
          (bst0 (res/ok-val (pci/pci-bar-size-begin 0 4096 (pci/PCI-HDR-TYPE-0) 0 7 4026531844 0 t)))
          (brun-ok (simp/sim-pci-run-transducer fab-sz (simp/sim-pci-key 0 1 0 0) bst0 pci/pci-bar-size-step 20))
-         (bst-fail (pci/pci-bar-size-step (ht/drvstate-with-phase bst0 1) (ht/EvRead 0 3 0)))
+         (bst-fail-dis (pci/pci-bar-size-step (ht/drvstate-with-phase bst0 1) (ht/EvRead 0 3 0)))
+         (bst-fail-lo (pci/pci-bar-size-step (ht/drvstate-with-phase bst0 4) (ht/EvRead 4 12345 0)))
+         (bst-fail-hi (pci/pci-bar-size-step (ht/drvstate-with-phase bst0 5) (ht/EvRead 5 99999 0)))
          (b32 (pci/pci-decode-bar 0 4026531840 0 4294950912 0))
          (b64 (pci/pci-decode-bar 0 4026531844 1 4294901760 4294967295))
          (bio32 (pci/pci-decode-bar 2 49153 0 4294967281 0))
          (bio16 (pci/pci-decode-bar 2 49153 0 65521 0))
          (b-hi (pci/pci-decode-bar 0 4 1048576 4294963200 4294967295))
-         (s2 (chk s1 (and (match sops ((res/Ok ops) (and (ht/bus-ops-valid-p ops) (fx= (length ops) 13))) (_ nil))
-                          (res/err-p sops-br-bad)
-                          (match sz-vok ((res/Ok p) (and (fx= (car p) 4294901760) (fx= (cdr p) 4294967295))) (_ nil))
-                          (res/err-p sz-vbad)
+         (s2 (chk s1 (and (res/err-p bst-br-bad)
                           (ht/drvstep-done (cdr brun-ok))
                           (fx= (ht/dev-outcome-tag (ht/drvstep-out (cdr brun-ok))) 0)
-                          (ht/drvstep-done bst-fail)
-                          (null (ht/drvstep-ops bst-fail))
-                          (equal (ht/dev-outcome-token (ht/drvstep-out bst-fail)) "ERR_DEV_FAULT")
+                          (ht/drvstep-done bst-fail-dis) (null (ht/drvstep-ops bst-fail-dis))
+                          (equal (ht/dev-outcome-token (ht/drvstep-out bst-fail-dis)) "ERR_DEV_FAULT")
+                          (ht/drvstep-done bst-fail-lo) (null (ht/drvstep-ops bst-fail-lo))
+                          (equal (ht/dev-outcome-token (ht/drvstep-out bst-fail-lo)) "ERR_DEV_FAULT")
+                          (ht/drvstep-done bst-fail-hi) (null (ht/drvstep-ops bst-fail-hi))
+                          (equal (ht/dev-outcome-token (ht/drvstep-out bst-fail-hi)) "ERR_DEV_FAULT")
                           (match b32 ((res/Ok b) (and (fx= (pci/pcibar-base b) 4026531840) (fx= (pci/pcibar-size b) 16384))) (_ nil))
                           (match b64 ((res/Ok b) (and (pci/pcibar-is-64 b) (fx= (pci/pcibar-size b) 65536))) (_ nil))
                           (match bio32 ((res/Ok b) (and (pci/pcibar-is-io b) (fx= (pci/pcibar-size b) 16))) (_ nil))
                           (match bio16 ((res/Ok b) (and (pci/pcibar-is-io b) (fx= (pci/pcibar-size b) 16))) (_ nil))
                           (res/err-p b-hi))
-                  "pci: staged/header-aware BAR probe, verified readbacks, 32/64/16-bit-IO decode & >= 2^52"))
+                  "pci: staged readback-gated BAR probe (disable/lo/hi fault abort), 32/64/16b-IO decode & >= 2^52"))
          ;; Effective 4 KiB page BAR validation + overlapping I/O BAR refusal
          (hw (list (pci/make-pcirange 4026531840 16777216)))
          (ram (list (pci/make-pcirange 0 2147483648)))
@@ -2028,32 +2026,38 @@
          (r1 (hc/halres-reg (hc/hal-add-device r0 b-ep 1 g-ep)))
          (r2 (hc/halres-reg (hc/hal-attach r1 g-ep 40 1)))
          (saved-bars (vec 4026531840 0 0 0 0 0))
-         ;; pci-flr-begin & pci-sbr-begin MUST fail when group is RUNNING, QUARANTINING, PH-ENABLING,
-         ;; or saved-bars is empty/mismatched!
-         (flr-run-ref (pci/pci-flr-begin r2 gs funcs b-ep 0 4096 saved-bars 5))
-         (sbr-run-ref (pci/pci-sbr-begin r2 gs funcs b-br 0 4096 0))
+         (ecam-w (pci/make-pciecamwindow (pci/PCI-ORIGIN-MCFG) 0 3758096384 0 3))
+         (ecam-seg1 (pci/make-pciecamwindow (pci/PCI-ORIGIN-MCFG) 1 3758096384 0 3))
+         ;; pci-flr-begin & pci-sbr-begin derive fn-off from PciEcamWindow and enforce GS-FENCED + saved-bars!
+         (flr-run-ref (pci/pci-flr-begin r2 gs funcs b-ep 0 ecam-w saved-bars 5))
+         (sbr-run-ref (pci/pci-sbr-begin r2 gs funcs b-br 0 ecam-w 0))
          (r-q (hc/halres-reg (hc/hal-enter-quarantine r2 g-ep 1 (hc/CAUSE-DEVICE-FATAL))))
-         (flr-q-ref (pci/pci-flr-begin r-q gs funcs b-ep 0 4096 saved-bars 5))
+         (flr-q-ref (pci/pci-flr-begin r-q gs funcs b-ep 0 ecam-w saved-bars 5))
          (r-f (fence-group-in-reg r-q g-ep))
          (r-en (hc/halres-reg (hc/hal-respawn r-f g-ep 2)))
-         (flr-en-ref (pci/pci-flr-begin r-en gs funcs b-ep 0 4096 saved-bars 5))
-         (flr-empty-bars (pci/pci-flr-begin r-f gs funcs b-ep 0 4096 (vec) 5))
-         (flr-bad-bars (pci/pci-flr-begin r-f gs funcs b-ep 0 4096 (vec 123456 0 0 0 0 0) 5))
-         (flr-st-ok (res/ok-val (pci/pci-flr-begin r-f gs funcs b-ep 0 4096 saved-bars 5)))
-         (sbr-st-ok (res/ok-val (pci/pci-sbr-begin r-f gs funcs b-br 0 4096 0)))
-         ;; End-to-end normal FLR on SimPciFabric: preserves DevCtl (0x0010), keeps Command decode OFF!
+         (flr-en-ref (pci/pci-flr-begin r-en gs funcs b-ep 0 ecam-w saved-bars 5))
+         (flr-empty-bars (pci/pci-flr-begin r-f gs funcs b-ep 0 ecam-w (vec) 5))
+         (flr-bad-bars (pci/pci-flr-begin r-f gs funcs b-ep 0 ecam-w (vec 123456 0 0 0 0 0) 5))
+         (flr-unimpl-nz (pci/pci-flr-begin r-f gs funcs b-ep 0 ecam-w (vec 4026531840 99 0 0 0 0) 5))
+         (flr-bad-seg (pci/pci-flr-begin r-f gs funcs b-ep 0 ecam-seg1 saved-bars 5))
+         (flr-st-ok (res/ok-val (pci/pci-flr-begin r-f gs funcs b-ep 0 ecam-w saved-bars 5)))
+         (sbr-st-ok (res/ok-val (pci/pci-sbr-begin r-f gs funcs b-br 0 ecam-w 0)))
+         ;; End-to-end normal FLR on SimPciFabric: preserves DevCtl (0x0010), verifies Command-off before BARs!
          (cfg0 (simp/sim-pci-make-cfg 32902 4096 65792 0 nil 7 saved-bars))
          (cfg (simp/sim-pci-set-u16 cfg0 72 16))
          (dev-ok (simp/make-simpcidev 0 1 0 0 cfg (vec 4294950912 0 0 0 0 0) saved-bars
                                       (vec 0 0 0 0 0 0) 64 t 2 nil 0 nil nil 0 0 0 nil))
          (k-ep (simp/sim-pci-key 0 1 0 0))
          (fab-ok (simp/sim-pci-add-dev (simp/sim-pci-fabric-empty) dev-ok))
-         (flr-run-ok (simp/sim-pci-run-transducer fab-ok k-ep flr-st-ok pci/pci-flr-step 30))
-         ;; Post-reset revalidation succeeds -> pci-post-reset-enable-decode-ops restores MEM/IO (3) with BME=0!
+         (flr-run-ok (simp/sim-pci-run-transducer fab-ok k-ep flr-st-ok pci/pci-flr-step 35))
+         ;; Phase 12 Command-off verification MUST abort BEFORE writing any BAR if Command failed to clear!
+         (flr-cmd-stuck (pci/pci-flr-step (ht/drvstate-with-phase flr-st-ok 12) (ht/EvRead 27 3 0)))
+         ;; Post-reset revalidation returns target-bound PciRevalReceipt; wrong target-func MUST be rejected!
          (hw (list (pci/make-pcirange 4026531840 16777216)))
          (old-bs (vec (pci/make-pcibar 0 4026531840 16384 nil nil nil)))
-         (reval-ok (pci/pci-post-reset-revalidate-bars r-f g-ep 9 (cdr flr-run-ok) old-bs old-bs hw nil nil))
-         (en-ops-ok (pci/pci-post-reset-enable-decode-ops 0 4096 7 g-ep reval-ok))
+         (reval-ok (pci/pci-post-reset-revalidate-bars r-f g-ep 9 ep-fn (cdr flr-run-ok) old-bs old-bs hw nil nil))
+         (en-ops-ok (pci/pci-post-reset-enable-decode-ops 0 ecam-w ep-fn reval-ok))
+         (en-ops-wrong-fn (pci/pci-post-reset-enable-decode-ops 0 ecam-w (at funcs 0) reval-ok))
          (fab-en (car (simp/sim-pci-run-ops (car flr-run-ok) k-ep (res/ok-val en-ops-ok))))
          ;; End-to-end SBR on SimPciFabric verifying typed readback tags 30/31 and delays
          (br-cfg (simp/sim-pci-make-cfg 32902 4097 394240 1 nil 7 (vec 0 0 0 0 0 0)))
@@ -2066,23 +2070,25 @@
          (dev-mv (simp/make-simpcidev 0 1 0 0 cfg (vec 4294950912 0 0 0 0 0) saved-bars
                                       (vec 0 0 0 0 0 0) 64 t 1 t 4026597376 nil nil 0 0 0 nil))
          (fab-mv (simp/sim-pci-add-dev (simp/sim-pci-fabric-empty) dev-mv))
-         (flr-run-mv (simp/sim-pci-run-transducer fab-mv k-ep flr-st-ok pci/pci-flr-step 30))
+         (flr-run-mv (simp/sim-pci-run-transducer fab-mv k-ep flr-st-ok pci/pci-flr-step 35))
          (cmd-after-mv (simp/sim-pci-read (car flr-run-mv) k-ep 4 2))
          (bar0-after-mv (simp/sim-pci-read (car flr-run-mv) k-ep 16 4))
          (new-bs (vec (pci/make-pcibar 0 bar0-after-mv 16384 nil nil nil)))
-         (q-res (pci/pci-post-reset-revalidate-bars r2 g-ep 9 (cdr flr-run-mv) old-bs new-bs hw nil nil))
-         (en-ops-ref (pci/pci-post-reset-enable-decode-ops 0 4096 7 g-ep q-res))
-         (q-fail-step (pci/pci-post-reset-revalidate-bars r2 g-ep 9 (cdr flr-run-mv) old-bs old-bs hw nil nil))
+         (q-rcpt (pci/pci-post-reset-revalidate-bars r2 g-ep 9 ep-fn (cdr flr-run-mv) old-bs new-bs hw nil nil))
+         (en-ops-ref (pci/pci-post-reset-enable-decode-ops 0 ecam-w ep-fn q-rcpt))
+         (q-fail-rcpt (pci/pci-post-reset-revalidate-bars r2 g-ep 9 ep-fn (cdr flr-run-mv) old-bs old-bs hw nil nil))
          (sbr-to (pci/pci-sbr-step sbr-st-ok (ht/EvTimeout 1)))
          (flr-bad-p2 (pci/pci-flr-step (ht/drvstate-with-phase flr-st-ok 2) (ht/EvRead 20 0 0))))
     (chk st (and (res/err-p flr-run-ref) (res/err-p sbr-run-ref) (res/err-p flr-q-ref) (res/err-p flr-en-ref)
-                 (res/err-p flr-empty-bars) (res/err-p flr-bad-bars)
+                 (res/err-p flr-empty-bars) (res/err-p flr-bad-bars) (res/err-p flr-unimpl-nz) (res/err-p flr-bad-seg)
+                 (ht/drvstep-done flr-cmd-stuck) (null (ht/drvstep-ops flr-cmd-stuck))
                  (ht/drvstep-done (cdr flr-run-ok))
                  (fx= (ht/dev-outcome-tag (ht/drvstep-out (cdr flr-run-ok))) 0)
                  (fx= (simp/sim-pci-read (car flr-run-ok) k-ep 16 4) 4026531840)
                  ;; Command decode MUST be OFF (0) right after FLR, then MEM/IO=3 (BME=0) after revalidation!
                  (fx= (simp/sim-pci-read (car flr-run-ok) k-ep 4 2) 0)
                  (fx= (simp/sim-pci-read fab-en k-ep 4 2) 3)
+                 (res/err-p en-ops-wrong-fn)
                  (fx= (simp/sim-pci-read (car flr-run-ok) k-ep 72 2) 16)
                  (ht/drvstep-done (cdr sbr-run-ok))
                  (fx= (ht/dev-outcome-tag (ht/drvstep-out (cdr sbr-run-ok))) 0)
@@ -2090,49 +2096,87 @@
                  (fx= (ht/dev-outcome-tag (ht/drvstep-out (cdr flr-run-mv))) 3)
                  (fx= (fxand cmd-after-mv 7) 0)
                  (fx= bar0-after-mv 4026597376)
-                 (hc/halres-ok q-res) (res/err-p en-ops-ref)
-                 (fx= (hc/halgroup-cause (hc/hal-group (hc/halres-reg q-res) g-ep)) (hc/CAUSE-BAR-MOVED))
-                 (fx= (hc/halgroup-cause (hc/hal-group (hc/halres-reg q-fail-step) g-ep)) (hc/CAUSE-BAR-MOVED))
+                 (not (pci/pcirevalreceipt-ok q-rcpt)) (res/err-p en-ops-ref)
+                 (fx= (hc/halgroup-cause (hc/hal-group (hc/halres-reg (pci/pcirevalreceipt-hal q-rcpt)) g-ep))
+                      (hc/CAUSE-BAR-MOVED))
+                 (fx= (hc/halgroup-cause (hc/hal-group (hc/halres-reg (pci/pcirevalreceipt-hal q-fail-rcpt)) g-ep))
+                      (hc/CAUSE-BAR-MOVED))
                  (ht/drvstep-done sbr-to) (equal (ht/dev-outcome-token (ht/drvstep-out sbr-to)) "ERR_DEV_TIMEOUT")
                  (ht/drvstep-done flr-bad-p2) (equal (ht/dev-outcome-token (ht/drvstep-out flr-bad-p2)) "ERR_STATE"))
-         "pci: HalReg-bound FLR/SBR, saved-bars check, decode-off-until-reval, BME=0 & moving-BAR quarantine")))
+         "pci: ECAM-derived FLR/SBR, Command-off verify, target-bound reval receipt & moving-BAR quarantine")))
 
 ;; ---------------------------------------------------------------------------
 ;; 11. Intel VT-d & Arm SMMUv3 End-to-End BusOp Execution, Takeover, Multi-Page Unmap & Faults
 ;; ---------------------------------------------------------------------------
 
-;; Helper: construct standard VT-d IommuCaps.
+;; Helper: construct standard VT-d IommuCaps with discovered CAP.FRO=0x200 (512), NFR=16.
 (def- mk-vtd-caps ((drd bool) (dwd bool) (max-doms i64)) -> iom/IommuCaps
-  (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 t t t t drd dwd nil nil 0 nil t nil max-doms nil))
+  (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 t t t t drd dwd nil nil 0 nil t nil max-doms nil 512 16))
 
 ;; Helper: construct standard SMMUv3 IommuCaps.
 (def- mk-smmu-caps ((sidsize i64) (el2 bool) (sync-q bool) (two-lvl bool) (max-doms i64) (p0 bool)) -> iom/IommuCaps
-  (iom/make-iommucaps (iom/IOMMU-SMMUV3) t 48 48 t nil nil nil nil nil t el2 sidsize sync-q t two-lvl max-doms p0))
+  (iom/make-iommucaps (iom/IOMMU-SMMUV3) t 48 48 t nil nil nil nil nil t el2 sidsize sync-q t two-lvl max-doms p0 0 0))
 
-;; Helper: build a verified VT-d bring-up receipt directly from SimVtd programmed registers & readbacks.
-(def- mk-vtd-rcpt ((u iom/IommuUnit) (v simp/SimVtd) (inh-ver bool)) -> iom/IommuBringupReceipt
-  (let* ((rt (simp/simvtd-rtaddr v))
-         (iqa (simp/simvtd-iqa v))
-         (irta (fx- (simp/simvtd-irta v) (fxand (simp/simvtd-irta v) 4095)))
-         (sp (simp/simvtd-status-paddr v))
-         (qt-slots (fx/ (simp/simvtd-iqt v) 16))
-         (pdig (iom/iommu-plan-digest (iom/iommuunit-unit-id u) (iom/IOMMU-VTD) rt iqa irta sp qt-slots
-                                      (simp/simvtd-status-data v))))
+;; Helper: default kernel-owned hardware-table pool [4 KiB .. 512 KiB) for tests.
+(def- mk-tpool () -> (list iom/IommuRange)
+  (list (iom/make-iommurange 4096 520192)))
+
+;; Helper: build a verified VT-d bring-up receipt directly from SimVtdRun programmed registers & BusOp count.
+(def- mk-vtd-rcpt ((u iom/IommuUnit) (run simp/SimVtdRun) (inh-ver bool)) -> iom/IommuBringupReceipt
+  (let ((v (simp/simvtdrun-vtd run)))
     (iom/make-iommubringupreceipt (iom/iommuunit-unit-id u) (iom/IOMMU-VTD) (iom/iommuunit-inv-seq u)
-      pdig sp (simp/simvtd-gsts v) (simp/simvtd-pmen v) (simp/simvtd-iqh v) (simp/simvtd-iqt v)
-      (simp/simvtd-status-data v) inh-ver)))
+      (iom/iommuunit-plan-digest u) (simp/simvtd-status-paddr v) (simp/simvtd-gsts v) (simp/simvtd-pmen v)
+      (simp/simvtd-iqh v) (simp/simvtd-iqt v) (simp/simvtd-status-data v) inh-ver
+      (simp/simvtdrun-bus-ops-count run))))
 
-;; Helper: build a verified SMMUv3 bring-up receipt directly from SimSmmu programmed registers & readbacks.
-(def- mk-smmu-rcpt ((u iom/IommuUnit) (s simp/SimSmmu) (inh-ver bool)) -> iom/IommuBringupReceipt
-  (let* ((stb (simp/simsmmu-strtab-base s))
-         (cqb (fx- (simp/simsmmu-cmdq-base s) (fxand (simp/simsmmu-cmdq-base s) 4095)))
-         (eqb (fx- (simp/simsmmu-eventq-base s) (fxand (simp/simsmmu-eventq-base s) 4095)))
-         (sp (iom/iommuunit-status-paddr u))
-         (pdig (iom/iommu-plan-digest (iom/iommuunit-unit-id u) (iom/IOMMU-SMMUV3) stb cqb eqb sp
-                                      (simp/simsmmu-cmdq-prod s) (simp/simsmmu-sync-count s))))
+;; Helper: build a verified SMMUv3 bring-up receipt directly from SimSmmuRun programmed registers & BusOp count.
+(def- mk-smmu-rcpt ((u iom/IommuUnit) (run simp/SimSmmuRun) (inh-ver bool)) -> iom/IommuBringupReceipt
+  (let ((s (simp/simsmmurun-smmu run)))
     (iom/make-iommubringupreceipt (iom/iommuunit-unit-id u) (iom/IOMMU-SMMUV3) (iom/iommuunit-inv-seq u)
-      pdig sp (simp/simsmmu-cr0ack s) (simp/simsmmu-gbpa s) (simp/simsmmu-cmdq-cons s) (simp/simsmmu-cmdq-prod s)
-      (simp/simsmmu-sync-count s) inh-ver)))
+      (iom/iommuunit-plan-digest u) (iom/iommuunit-status-paddr u) (simp/simsmmu-cr0ack s) (simp/simsmmu-gbpa s)
+      (simp/simsmmu-cmdq-cons s) (simp/simsmmu-cmdq-prod s) (simp/simsmmu-cmdq-cons s) inh-ver
+      (simp/simsmmurun-bus-ops-count run))))
+
+;; Helper: apply VT-d logical table ops (IopInstallPte, IopClearPte, IopSetContext, IopRemoveRmrr) to SimVtd
+;; and return (v' . table-cleared-p) so plan execution tests real hardware table state!
+(def- apply-vtd-ops ((v simp/SimVtd) (ops (list iom/IommuOp)) (clr bool)) -> (pair simp/SimVtd bool)
+  (if (null ops)
+    (cons v clr)
+    (match (car ops)
+      ((iom/IopInstallPte _ dom iova phys l pm)
+       (apply-vtd-ops (simp/sim-vtd-map-page v dom iova phys l pm) (cdr ops) clr))
+      ((iom/IopClearPte _ dom iova l)
+       (apply-vtd-ops (simp/sim-vtd-unmap-page v dom iova l) (cdr ops) t))
+      ((iom/IopSetContext _ rid dom)
+       (apply-vtd-ops (simp/sim-vtd-set-context v rid dom) (cdr ops) (or clr (fx= dom 0))))
+      ((iom/IopRemoveRmrr _ rid)
+       (apply-vtd-ops (simp/sim-vtd-remove-rmrr v rid) (cdr ops) clr))
+      (_ (apply-vtd-ops v (cdr ops) clr)))))
+
+;; Helper: execute a VT-d IommuPlan (logical table mutations followed by BusOps) on SimVtd!
+(def- exec-vtd-plan ((v simp/SimVtd) (pl iom/IommuPlan)) -> (pair simp/SimVtdRun bool)
+  (let* ((pr (apply-vtd-ops v (iom/iommuplan-ops pl) nil))
+         (run (simp/sim-vtd-run-bus-ops (car pr) (iom/iommuplan-bus-ops pl))))
+    (cons run (cdr pr))))
+
+;; Helper: apply SMMUv3 logical table ops (IopInstallPte, IopClearPte, IopSmmuSetSte) to SimSmmu.
+(def- apply-smmu-ops ((s simp/SimSmmu) (ops (list iom/IommuOp)) (clr bool)) -> (pair simp/SimSmmu bool)
+  (if (null ops)
+    (cons s clr)
+    (match (car ops)
+      ((iom/IopInstallPte _ dom iova phys l pm)
+       (apply-smmu-ops (simp/sim-smmu-map-s2 s dom iova phys l pm) (cdr ops) clr))
+      ((iom/IopClearPte _ dom iova l)
+       (apply-smmu-ops (simp/sim-smmu-unmap-s2 s dom iova l) (cdr ops) t))
+      ((iom/IopSmmuSetSte _ sid vmid)
+       (apply-smmu-ops (simp/sim-smmu-set-ste s sid vmid) (cdr ops) (or clr (fx= vmid 0))))
+      (_ (apply-smmu-ops s (cdr ops) clr)))))
+
+;; Helper: execute an SMMUv3 IommuPlan (logical table mutations followed by BusOps) on SimSmmu!
+(def- exec-smmu-plan ((s simp/SimSmmu) (pl iom/IommuPlan)) -> (pair simp/SimSmmuRun bool)
+  (let* ((pr (apply-smmu-ops s (iom/iommuplan-ops pl) nil))
+         (run (simp/sim-smmu-run-bus-ops (car pr) (iom/iommuplan-bus-ops pl))))
+    (cons run (cdr pr))))
 
 ;; Helper: single-group (group-iommu . group-rids) maps for unit uid, group gid, and RID list rids.
 (def- mk-iso-maps ((uid i64) (gid i64) (rids (list i64))) -> (pair (map i64 i64) (map i64 (list i64)))
@@ -2148,93 +2192,108 @@
 ;; RID/domain-ID bounds, and real 128-bit FRCD consumption + fatal FSTS admission disable.
 (def- test-iommu-vtd-bringup-and-takeover ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((caps-ok (mk-vtd-caps t t 256))
-         (caps-no-coh (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 nil t t t t t nil nil 0 nil t nil 256 nil))
+         (caps-no-coh (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 nil t t t t t nil nil 0 nil t nil 256 nil 512 16))
          (caps-bigdom (mk-vtd-caps t t 70000))
          (fw (list (iom/make-iommurange 2046820352 131072)))
-         ;; Allocatable RAM starts at 1 MiB (1048576); kernel-owned IOMMU tables live below 1 MiB!
          (ram (list (iom/make-iommurange 1048576 2045771776)))
+         (tp (mk-tpool))
          (rmrr-usb (iom/make-iommurmrr 0 2046820352 2046885887 (list 160) t))
          (rmrr-other (iom/make-iommurmrr 0 2046885888 2046951423 (list 168) nil))
-         ;; Overlapping table/status-paddr OR table inside allocatable RAM MUST be rejected!
-         (cold-ov (iom/iommu-vtd-cold-bringup 1 0 caps-ok nil fw ram 4096 8192 12288 4096))
-         (cold-inram (iom/iommu-vtd-cold-bringup 1 0 caps-ok nil fw ram 1048576 8192 12288 16384))
-         (cold-ok (iom/iommu-vtd-cold-bringup 1 0 caps-ok (list rmrr-usb rmrr-other) fw ram 4096 8192 12288 16384))
+         ;; Overlapping table/status-paddr, table in RAM, or table outside table-pool MUST be rejected!
+         (cold-ov (iom/iommu-vtd-cold-bringup 1 0 caps-ok nil fw ram tp 4096 8192 12288 4096))
+         (cold-inram (iom/iommu-vtd-cold-bringup 1 0 caps-ok nil fw ram tp 1048576 8192 12288 16384))
+         (cold-outpool (iom/iommu-vtd-cold-bringup 1 0 caps-ok nil fw ram tp 524288 8192 12288 16384))
+         (cold-ok (iom/iommu-vtd-cold-bringup 1 0 caps-ok (list rmrr-usb rmrr-other) fw ram tp 4096 8192 12288 16384))
          (pl-cold (res/ok-val cold-ok))
          (u-unacked (iom/iommuplan-unit pl-cold))
          (iso1 (mk-iso-maps 1 1 (list 256)))
          (att-pre-ack (iom/iommu-attach-group u-unacked 1 0 (car iso1) (cdr iso1)))
-         (run-cold (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops pl-cold)))
+         (v-init (simp/simvtd-with-expected-status-paddr (simp/sim-vtd-cold t t) 16384))
+         (run-cold (simp/sim-vtd-run-bus-ops v-init (iom/iommuplan-bus-ops pl-cold)))
          (v-cold (simp/simvtdrun-vtd run-cold))
-         ;; Receipt checks: forged q-head=q-tail=0, wrong unit-id, wrong wait-status, or replay across plans MUST fail!
-         (rcpt-good (mk-vtd-rcpt u-unacked v-cold t))
+         (nb (simp/simvtdrun-bus-ops-count run-cold))
+         ;; Receipt checks: forged q=0, wrong uid/wait/bus-ops-count, replay across plans, double-ack MUST fail!
+         (rcpt-good (mk-vtd-rcpt u-unacked run-cold t))
          (rcpt-forged0 (iom/make-iommubringupreceipt 1 (iom/IOMMU-VTD) 2 (iom/iommuunit-plan-digest u-unacked)
-                         16384 (simp/simvtd-gsts v-cold) 0 0 0 2 t))
+                         16384 (simp/simvtd-gsts v-cold) 0 0 0 2 t nb))
          (rcpt-bad-uid (iom/make-iommubringupreceipt 99 (iom/IOMMU-VTD) 2 (iom/iommuunit-plan-digest u-unacked)
-                         16384 (simp/simvtd-gsts v-cold) 0 80 80 2 t))
+                         16384 (simp/simvtd-gsts v-cold) 0 80 80 2 t nb))
          (rcpt-bad-wait (iom/make-iommubringupreceipt 1 (iom/IOMMU-VTD) 2 (iom/iommuunit-plan-digest u-unacked)
-                          16384 (simp/simvtd-gsts v-cold) 0 80 80 1 t))
-         (pl-cold2 (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 caps-ok nil fw ram 32768 36864 40960 45056)))
+                          16384 (simp/simvtd-gsts v-cold) 0 80 80 1 t nb))
+         (rcpt-bad-cnt (iom/make-iommubringupreceipt 1 (iom/IOMMU-VTD) 2 (iom/iommuunit-plan-digest u-unacked)
+                         16384 (simp/simvtd-gsts v-cold) 0 80 80 2 t 0))
+         (pl-cold2 (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 caps-ok nil fw ram tp 32768 36864 40960 45056)))
          (replay-fail (iom/iommu-ack-bringup (iom/iommuplan-unit pl-cold2) rcpt-good))
          (u-cold (res/ok-val (iom/iommu-ack-bringup u-unacked rcpt-good)))
-         ;; SimVtd MUST reject an INV_WAIT descriptor targeting rtaddr (0x1000) with ERR_RIGHTS!
+         (double-ack (iom/iommu-ack-bringup u-cold rcpt-good))
+         ;; SimVtd MUST reject INV_WAIT targeting wrong status-paddr (4096 or 20480) with ERR_RIGHTS!
          (bad-wait-run (simp/sim-vtd-run-bus-ops v-cold
-                         (list (ht/MmioWr 1 80 8 101 9) (ht/MmioWr 1 88 8 4096 0)
-                               (ht/MmioWr 0 (iom/VTD-REG-IQT) 8 96 0))))
+                         (list (ht/MmioWr 1 80 8 101 9) (ht/MmioWr 1 88 8 20480 0)
+                               (ht/Fence (ht/FENCE-WRITE)) (ht/MmioWr 0 (iom/VTD-REG-IQT) 8 96 0))))
          (s1 (chk st (and (res/err-p (iom/iommu-attach-gate caps-no-coh))
                           (res/err-p (iom/iommu-attach-gate caps-bigdom))
-                          (res/err-p cold-ov) (res/err-p cold-inram) (not (iom/iommuunit-enabled u-unacked))
+                          (res/err-p cold-ov) (res/err-p cold-inram) (res/err-p cold-outpool)
+                          (not (iom/iommuunit-enabled u-unacked))
                           (res/err-p att-pre-ack) (simp/simvtdrun-ok run-cold)
                           (fx= (simp/simvtd-status-paddr v-cold) 16384)
                           (fx= (simp/simvtd-status-data v-cold) 2)
                           (res/err-p (iom/iommu-ack-bringup u-unacked rcpt-forged0))
                           (res/err-p (iom/iommu-ack-bringup u-unacked rcpt-bad-uid))
                           (res/err-p (iom/iommu-ack-bringup u-unacked rcpt-bad-wait))
-                          (res/err-p replay-fail)
+                          (res/err-p (iom/iommu-ack-bringup u-unacked rcpt-bad-cnt))
+                          (res/err-p replay-fail) (res/err-p double-ack)
                           (not (simp/simvtdrun-ok bad-wait-run))
                           (iom/iommuunit-enabled u-cold))
-                  "iommu: VT-d cold BusOps, RAM-disjoint tables, plan-bound receipt & anti-replay"))
-         ;; Inherited TES+IRES+QIES takeover: IopReleaseInheritedTables (12) MUST come AFTER IopEnableIr (9)!
+                  "iommu: VT-d cold BusOps, owned table-pool, single-use BusOp-bound receipt & anti-replay"))
+         ;; Inherited takeover: reclaim ops refused BEFORE ack, emitted ONLY AFTER iommu-ack-bringup!
          (gsts-tiq (fxor (iom/VTD-GCMD-TE) (fxor (iom/VTD-GCMD-IRE) (iom/VTD-GCMD-QIE))))
          (inh-tiq (iom/make-vtdinherited gsts-tiq nil t t 3))
-         (tk-res (iom/iommu-vtd-inherited-takeover 1 0 caps-ok inh-tiq (list rmrr-usb) fw ram 16384 20480 24576 28672))
+         (tk-res (iom/iommu-vtd-inherited-takeover 1 0 caps-ok inh-tiq (list rmrr-usb) fw ram tp 16384 20480 24576 28672))
          (pl-tk (res/ok-val tk-res))
+         (recl-pre (iom/iommu-vtd-reclaim-inherited-ops (iom/iommuplan-unit pl-tk) t))
          (run-tk (simp/sim-vtd-run-bus-ops (simp/sim-vtd-inherited t t t t 3) (iom/iommuplan-bus-ops pl-tk)))
-         (v-tk (simp/simvtdrun-vtd run-tk))
-         ;; Inherited takeover receipt MUST fail when inherited-verified = nil!
-         (tk-ack-unver (iom/iommu-ack-bringup (iom/iommuplan-unit pl-tk) (mk-vtd-rcpt (iom/iommuplan-unit pl-tk) v-tk nil)))
-         (tk-ack-ok (iom/iommu-ack-bringup (iom/iommuplan-unit pl-tk) (mk-vtd-rcpt (iom/iommuplan-unit pl-tk) v-tk t)))
+         (tk-ack-unver (iom/iommu-ack-bringup (iom/iommuplan-unit pl-tk) (mk-vtd-rcpt (iom/iommuplan-unit pl-tk) run-tk nil)))
+         (tk-ack-ok (iom/iommu-ack-bringup (iom/iommuplan-unit pl-tk) (mk-vtd-rcpt (iom/iommuplan-unit pl-tk) run-tk t)))
+         (recl-post (iom/iommu-vtd-reclaim-inherited-ops (res/ok-val tk-ack-ok) t))
          (bad-ire-run (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t)
                         (list (ht/MmioWr 0 (iom/VTD-REG-GCMD) 4 (iom/VTD-GCMD-IRE) 0))))
          (s2 (chk s1 (and (simp/simvtdrun-ok run-tk) (not (simp/simvtdrun-ok bad-ire-run))
-                          (res/err-p tk-ack-unver) (res/ok-p tk-ack-ok)
+                          (res/err-p recl-pre) (res/err-p tk-ack-unver) (res/ok-p tk-ack-ok)
+                          (match recl-post ((res/Ok ops) (fx= (length ops) 1)) (_ nil))
                           (iop-before-p (iom/iommuplan-ops pl-tk) 8 25 nil)
-                          (iop-before-p (iom/iommuplan-ops pl-tk) 25 6 nil)
-                          (iop-before-p (iom/iommuplan-ops pl-tk) 9 12 nil))
-                  "iommu: VT-d inherited takeover order (release after SIRTP+IEC+IRE) & receipt verify"))
-         ;; Segment-scoped RMRR removal bound to (unit-id, seg, rid, wait-status)
-         (rem-no-ack (iom/iommu-vtd-remove-rmrr u-cold 0 160 nil))
-         (rem-nonusb (iom/iommu-vtd-remove-rmrr u-cold 0 168 t))
-         (rem-wrong-seg (iom/iommu-vtd-remove-rmrr u-cold 1 160 t))
-         (rem-usb (res/ok-val (iom/iommu-vtd-remove-rmrr u-cold 0 160 t)))
+                          (iop-before-p (iom/iommuplan-ops pl-tk) 25 6 nil))
+                  "iommu: VT-d inherited takeover order, post-ack reclaim gating & receipt verify"))
+         ;; Segment-scoped RMRR removal bound to verified UsbHandoffReceipt + live SimVtd identity-map check!
+         (ho-bad (iom/make-usbhandoffreceipt 0 160 nil t t))
+         (ho-ok (iom/make-usbhandoffreceipt 0 160 t t t))
+         (ho-nonusb (iom/make-usbhandoffreceipt 0 168 t t t))
+         (rem-no-ack (iom/iommu-vtd-remove-rmrr u-cold 0 160 ho-bad))
+         (rem-nonusb (iom/iommu-vtd-remove-rmrr u-cold 0 168 ho-nonusb))
+         (rem-wrong-seg (iom/iommu-vtd-remove-rmrr u-cold 1 160 ho-ok))
+         (rem-usb (res/ok-val (iom/iommu-vtd-remove-rmrr u-cold 0 160 ho-ok)))
          (u-rem-pend (iom/iommuplan-unit rem-usb))
-         (rem-run (simp/sim-vtd-run-bus-ops v-cold (iom/iommuplan-bus-ops rem-usb)))
+         (v-with-rmrr (simp/sim-vtd-set-rmrr v-cold 160 2046820352 2046885887))
+         (rmrr-before (fx= (cdr (simp/sim-vtd-dma-probe v-with-rmrr 160 2046820352 t)) 2046820352))
+         (rem-ex (exec-vtd-plan v-with-rmrr rem-usb))
+         (rem-run (car rem-ex))
          (v-rem (simp/simvtdrun-vtd rem-run))
+         (rmrr-after (fx= (cdr (simp/sim-vtd-dma-probe v-rem 160 2046820352 t)) -1))
          (rem-tk (iom/iommuunit-inv-seq u-rem-pend))
          (still-blocked (not (iom/iommu-can-attach-requester-p u-rem-pend 0 160)))
          (ack-wrong-wait (iom/iommu-ack-rmrr-removal u-rem-pend 1 0 160 rem-tk
-                           (simp/simvtd-iqh v-rem) (simp/simvtd-iqt v-rem) 0 t))
+                           (simp/simvtd-iqh v-rem) (simp/simvtd-iqt v-rem) 0 (cdr rem-ex)))
          (ack-no-ctx (iom/iommu-ack-rmrr-removal u-rem-pend 1 0 160 rem-tk
                        (simp/simvtd-iqh v-rem) (simp/simvtd-iqt v-rem) (simp/simvtd-status-data v-rem) nil))
-         (ack-bad-q (iom/iommu-ack-rmrr-removal u-rem-pend 1 0 160 rem-tk 0 0 (simp/simvtd-status-data v-rem) t))
+         (ack-bad-q (iom/iommu-ack-rmrr-removal u-rem-pend 1 0 160 rem-tk 0 0 (simp/simvtd-status-data v-rem) (cdr rem-ex)))
          (u-rem-done (res/ok-val (iom/iommu-ack-rmrr-removal u-rem-pend 1 0 160 rem-tk
                                   (simp/simvtd-iqh v-rem) (simp/simvtd-iqt v-rem)
-                                  (simp/simvtd-status-data v-rem) t)))
+                                  (simp/simvtd-status-data v-rem) (cdr rem-ex))))
          ;; Attach checks: wrong IOMMU unit, wrong segment, out-of-range RID rejected; valid group succeeds
          (iso-bad-u (mk-iso-maps 9 1 (list 160)))
          (iso-bad-rid (mk-iso-maps 1 1 (list 65536)))
          (iso-ok (mk-iso-maps 1 1 (list 160)))
          (att-ok (res/ok-val (iom/iommu-attach-group u-rem-done 1 0 (car iso-ok) (cdr iso-ok))))
-         ;; Real 128-bit VT-d FRCD consumption (RW1C clear on SimVtd) + fatal FSTS (IQE=16) admission disable
+         ;; Real 128-bit VT-d FRCD consumption (CAP-derived FRCD + RW1C mask) + fatal FSTS admission disable
          (r0 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 1 100 1 1 1) 10 1 1)) 1 40 1)))
          (v-f (car (simp/sim-vtd-dma-probe v-rem 160 16777216 t)))
          (cf (iom/iommu-vtd-consume-fault (iom/iommuplan-unit att-ok) r0 512
@@ -2243,7 +2302,7 @@
          (v-clr-run (simp/sim-vtd-run-bus-ops v-f (iom/iommufaultres-bus-ops cf)))
          (cf-fatal (iom/iommu-vtd-consume-fault (iom/iommuplan-unit att-ok) r0 512 0 0 0 0 16 7)))
     (chk s2 (and (res/err-p rem-no-ack) (res/err-p rem-nonusb) (res/err-p rem-wrong-seg)
-                 (simp/simvtdrun-ok rem-run) still-blocked
+                 (simp/simvtdrun-ok rem-run) rmrr-before rmrr-after still-blocked
                  (res/err-p ack-wrong-wait) (res/err-p ack-no-ctx) (res/err-p ack-bad-q)
                  (iom/iommu-can-attach-requester-p u-rem-done 0 160)
                  (res/err-p (iom/iommu-attach-group u-rem-done 1 1 (car iso-ok) (cdr iso-ok)))
@@ -2252,7 +2311,7 @@
                  (simp/simvtdrun-ok v-clr-run)
                  (fx= (fxand (simp/simvtd-frcd-w3 (simp/simvtdrun-vtd v-clr-run)) 2147483648) 0)
                  (iom/iommuunit-admit-disabled (iom/iommufaultres-unit cf-fatal)))
-         "iommu: RMRR exec-verified ack, PciIsoGroups attach binding, VT-d FRCD consumption & fatal FSTS")))
+         "iommu: UsbHandoffReceipt RMRR removal, live identity-map clear, attach binding & VT-d FRCD")))
 
 ;; Verify Arm SMMUv3 STRTAB_BASE_CFG, real stream-table byte footprints, CFGI_ALL RANGE=31,
 ;; CS=SIG_NONE CMD_SYNC, Page-1 EVENTQ, IopClearPte before TLBI, multi-page unmap, Event Queue
@@ -2261,25 +2320,25 @@
   (let* ((caps-lin (mk-smmu-caps 10 t t nil 256 nil))
          (caps-2lv (mk-smmu-caps 16 nil t t 256 nil))
          (caps-no2lv (mk-smmu-caps 16 nil t nil 256 nil))
-         ;; Real footprints: linear sidsize=10 is 64 KiB (65536), 2-level sidsize=16 L1 is 8 KiB (8192)!
          (sram (list (iom/make-iommurange 1048576 1048576)))
-         (lin-ov (iom/iommu-smmu-bringup 2 0 caps-lin t sram 65536 69632 131072 135168 1 2))
-         (lin-ram (iom/iommu-smmu-bringup 2 0 caps-lin t sram 1048576 131072 135168 139264 1 2))
-         (two-ov (iom/iommu-smmu-bringup 3 0 caps-2lv nil sram 8192 12288 16384 20480 1 2))
-         (pl-lin (res/ok-val (iom/iommu-smmu-bringup 2 0 caps-lin t sram 65536 131072 135168 139264 1 2)))
-         (pl-2lv (res/ok-val (iom/iommu-smmu-bringup 3 0 caps-2lv nil sram 8192 16384 20480 24576 1 2)))
+         (tp (mk-tpool))
+         (lin-ov (iom/iommu-smmu-bringup 2 0 caps-lin t sram tp 65536 69632 131072 135168 1 2))
+         (lin-ram (iom/iommu-smmu-bringup 2 0 caps-lin t sram tp 1048576 131072 135168 139264 1 2))
+         (two-ov (iom/iommu-smmu-bringup 3 0 caps-2lv nil sram tp 8192 12288 16384 20480 1 2))
+         (pl-lin (res/ok-val (iom/iommu-smmu-bringup 2 0 caps-lin t sram tp 65536 131072 135168 139264 1 2)))
+         (pl-2lv (res/ok-val (iom/iommu-smmu-bringup 3 0 caps-2lv nil sram tp 8192 16384 20480 24576 1 2)))
          (run-lin (simp/sim-smmu-run-bus-ops (simp/sim-smmu-inherited 10 t) (iom/iommuplan-bus-ops pl-lin)))
          (run-2lv (simp/sim-smmu-run-bus-ops (simp/sim-smmu-cold 16 t) (iom/iommuplan-bus-ops pl-2lv)))
          (sm-lin (simp/simsmmurun-smmu run-lin))
          ;; Negative controls: CFGI_ALL with RANGE=0 rejected; CMD_SYNC with CS=SIG_IRQ (1) rejected!
          (bad-cfgi (simp/sim-smmu-run-bus-ops sm-lin
-                     (list (ht/MmioWr 1 64 8 4 0) (ht/MmioWr 1 72 8 0 0) (ht/MmioWr 0 152 4 5 0))))
+                     (list (ht/MmioWr 1 64 8 4 0) (ht/MmioWr 1 72 8 0 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioWr 0 152 4 5 0))))
          (bad-sync (simp/sim-smmu-run-bus-ops sm-lin
-                     (list (ht/MmioWr 1 64 8 4166 0) (ht/MmioWr 1 72 8 1 0) (ht/MmioWr 0 152 4 5 0))))
+                     (list (ht/MmioWr 1 64 8 4166 0) (ht/MmioWr 1 72 8 1 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioWr 0 152 4 5 0))))
          (bad-cfg (simp/sim-smmu-run-bus-ops (simp/sim-smmu-cold 16 t)
                     (list (ht/MmioWr 0 (iom/SMMU-REG-STRTAB-BASE-CFG) 4 (fxor (fxshl 1 16) 16) 0))))
          (u-sm0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit pl-lin)
-                              (mk-smmu-rcpt (iom/iommuplan-unit pl-lin) sm-lin t))))
+                              (mk-smmu-rcpt (iom/iommuplan-unit pl-lin) run-lin t))))
          (s1 (chk st (and (fx= (iom/iommu-smmu-strtab-cfg 10 nil) 10)
                           (fx= (iom/iommu-smmu-strtab-cfg 16 t) 65936)
                           (fx= (iom/iommu-smmu-strtab-bytes 10 nil) 65536)
@@ -2289,8 +2348,8 @@
                           (simp/simsmmurun-ok run-lin) (simp/simsmmurun-ok run-2lv)
                           (not (simp/simsmmurun-ok bad-cfgi)) (not (simp/simsmmurun-ok bad-sync))
                           (not (simp/simsmmurun-ok bad-cfg)) (iom/iommuunit-enabled u-sm0))
-                  "iommu: SMMUv3 real footprints, RAM-disjoint tables, CFGI_ALL RANGE=31, CS=SIG_NONE & ack"))
-         ;; Out-of-range SID rejected; valid group attach; HalReg-bound map + multi-page unmap with IopClearPte
+                  "iommu: SMMUv3 real footprints, owned table-pool, CFGI_ALL RANGE=31, CS=SIG_NONE & ack"))
+         ;; Out-of-range SID rejected; valid group attach; HalReg-bound map + multi-page unmap via exec-smmu-plan!
          (iso-bad (mk-iso-maps 2 3 (list 1024)))
          (iso-ok (mk-iso-maps 2 3 (list 5)))
          (att-pl (res/ok-val (iom/iommu-attach-group u-sm0 3 0 (car iso-ok) (cdr iso-ok))))
@@ -2304,12 +2363,13 @@
          (u-sm2 (iom/iommuplan-unit (car mp-pr)))
          (r4 (hc/halres-reg (cdr mp-pr)))
          (un-pl (res/ok-val (iom/iommu-unmap u-sm2 r4 3 65536 65536 0)))
-         ;; IopClearPte (27) MUST appear strictly BEFORE CMD_TLBI (22)!
          (clr-first (iop-before-p (iom/iommuplan-ops un-pl) 27 22 nil))
-         (sm-att (simp/simsmmurun-smmu (simp/sim-smmu-run-bus-ops sm-lin (iom/iommuplan-bus-ops att-pl))))
-         (sm-u (simp/sim-smmu-unmap-s2 (simp/sim-smmu-map-s2 (simp/sim-smmu-set-ste sm-att 5 1) 1 65536 1048576 65536 3) 1 65536 65536))
-         (sm-bug (simp/sim-smmu-cmd sm-u (iom/SMMU-CMD-TLBI-S2-IPA) 0 1 65536))
-         (sm-fixed (simp/simsmmurun-smmu (simp/sim-smmu-run-bus-ops sm-u (iom/iommuplan-bus-ops un-pl))))
+         (sm-att (simp/simsmmurun-smmu (car (exec-smmu-plan sm-lin att-pl))))
+         (sm-mp (simp/simsmmurun-smmu (car (exec-smmu-plan sm-att (car mp-pr)))))
+         (sm-u-only (simp/sim-smmu-unmap-s2 sm-mp 1 65536 65536))
+         (sm-bug (simp/sim-smmu-cmd sm-u-only (iom/SMMU-CMD-TLBI-S2-IPA) 0 1 65536))
+         (sm-ex (exec-smmu-plan sm-mp un-pl))
+         (sm-fixed (simp/simsmmurun-smmu (car sm-ex)))
          ;; Event Queue decode (checks w3[7] S2 flag!) + consumption checking PROD!=CONS + GERROR
          (sm-ev (car (simp/sim-smmu-dma-probe sm-fixed 5 69632 t)))
          (ev-raw (car (simp/simsmmu-events sm-ev)))
@@ -2322,7 +2382,7 @@
          (gf (iom/iommu-smmu-handle-gerror u-sm1 r4 (simp/simsmmu-gerror sm-err) (simp/simsmmu-gerrorn sm-err) 7))
          (sm-gack (simp/simsmmurun-smmu (simp/sim-smmu-run-bus-ops sm-err (iom/iommufaultres-bus-ops gf)))))
     (chk s1 (and (res/err-p (iom/iommu-attach-group u-sm0 3 0 (car iso-bad) (cdr iso-bad)))
-                 clr-first (fx= (hc/hal-installed-count r4) 1)
+                 clr-first (cdr sm-ex) (fx= (hc/hal-installed-count r4) 1)
                  (fx= (cdr (simp/sim-smmu-dma-probe sm-bug 5 69632 t)) 1052672)
                  (fx= (cdr (simp/sim-smmu-dma-probe sm-fixed 5 65536 t)) -1)
                  (fx= (cdr (simp/sim-smmu-dma-probe sm-fixed 5 69632 t)) -1)
@@ -2331,19 +2391,21 @@
                  (fx= (simp/simsmmu-eventq-cons sm-econs) 1)
                  (iom/iommuunit-admit-disabled (iom/iommufaultres-unit gf))
                  (fx= (fxxor (simp/simsmmu-gerror sm-gack) (simp/simsmmu-gerrorn sm-gack)) 0))
-         "iommu: SMMUv3 IopClearPte, multi-page unmap, EventQ S2-flag/PROD!=CONS & GERROR")))
+         "iommu: SMMUv3 exec-smmu-plan IopClearPte, multi-page unmap, EventQ S2-flag & GERROR")))
 
 ;; Verify rogue BME-ignoring DMA drain, HalReg-derived frozen-domain & stale-epoch refusal in iommu-map,
 ;; PendingInv bound to exact HalRetire ticket + strict in-order completion, and bounce-path refusal.
 (def- test-iommu-rogue-bounce-and-timeout ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((caps-qual (mk-vtd-caps t t 256))
-         (pl-q (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 caps-qual nil nil nil 4096 8192 12288 16384)))
-         (v-q0 (simp/simvtdrun-vtd (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops pl-q))))
-         (uq0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit pl-q) (mk-vtd-rcpt (iom/iommuplan-unit pl-q) v-q0 t))))
+         (tp (mk-tpool))
+         (pl-q (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 caps-qual nil nil nil tp 4096 8192 12288 16384)))
+         (r-q0 (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops pl-q)))
+         (v-q0 (simp/simvtdrun-vtd r-q0))
+         (uq0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit pl-q) (mk-vtd-rcpt (iom/iommuplan-unit pl-q) r-q0 t))))
          (iso1 (mk-iso-maps 1 1 (list 256)))
          (att-q (res/ok-val (iom/iommu-attach-group uq0 1 0 (car iso1) (cdr iso1))))
          (uq1 (iom/iommuplan-unit att-q))
-         (v-q1 (simp/simvtdrun-vtd (simp/sim-vtd-run-bus-ops v-q0 (iom/iommuplan-bus-ops att-q))))
+         (v-q1 (simp/simvtdrun-vtd (car (exec-vtd-plan v-q0 att-q))))
          ;; HalReg setup with two DMA slots (100 for IOVA A=65536, 101 for IOVA B=69632)
          (r0 (hc/hal-reg-empty 1 100 1 1 1))
          (r2 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device r0 10 1 1)) 1 40 1)))
@@ -2378,32 +2440,37 @@
          (uq3 (iom/iommuplan-unit un-b))
          (seq-b (iom/iommuunit-inv-seq uq3))
          ;; Out-of-order completion of B while A is still pending MUST fail with ERR_STATE!
-         (ooo-b (iom/iommu-inv-complete uq3 r5b 1 seq-b seq-b nil))
-         ;; Run unmap A BusOps on SimVtd with an in-flight rogue DMA write!
-         (v-m (simp/sim-vtd-map-page (simp/sim-vtd-set-context v-q1 256 1) 1 65536 1048576 4096 3))
-         (v-q (simp/sim-vtd-unmap-page (simp/sim-vtd-queue-inflight-dma v-m 256 65536 t) 1 65536 4096))
-         (v-run (simp/sim-vtd-run-bus-ops v-q (iom/iommuplan-bus-ops un-a)))
+         (ooo-b (iom/iommu-inv-complete uq3 r5b 1 seq-b seq-b t nil))
+         ;; Execute map A + rogue DMA + unmap A via exec-vtd-plan!
+         (v-m (simp/simvtdrun-vtd (car (exec-vtd-plan v-q1 (car mp-a)))))
+         (v-q (simp/sim-vtd-queue-inflight-dma v-m 256 65536 t))
+         (v-ex (exec-vtd-plan v-q un-a))
+         (v-run (car v-ex))
          (del-safe (simp/sim-vtd-deliver-inflight (simp/sim-vtd-mark-frame-freed (simp/simvtdrun-vtd v-run) 1048576 4096)))
-         ;; Early poll (observed=0, timed-out=nil) MUST return ERR_AGAIN without wedging; retry succeeds!
-         (early-a (iom/iommu-inv-complete uq3 r5b 1 seq-a 0 nil))
-         (ok-a (res/ok-val (iom/iommu-inv-complete uq3 r5b 1 seq-a (simp/simvtd-status-data (simp/simvtdrun-vtd v-run)) nil)))
+         ;; Early poll returns ERR_AGAIN; unexecuted table-clear returns ERR_STATE; genuine succeeds!
+         (early-a (iom/iommu-inv-complete uq3 r5b 1 seq-a 0 t nil))
+         (noclr-a (iom/iommu-inv-complete uq3 r5b 1 seq-a (simp/simvtd-status-data (simp/simvtdrun-vtd v-run)) nil nil))
+         (ok-a (res/ok-val (iom/iommu-inv-complete uq3 r5b 1 seq-a
+                            (simp/simvtd-status-data (simp/simvtdrun-vtd v-run)) (cdr v-ex) nil)))
          ;; True timeout (timed-out=t) on B emits ACT-LOST and leaves frames pinned without wedging!
-         (to-b (res/ok-val (iom/iommu-inv-complete (car ok-a) (hc/halres-reg (cdr ok-a)) 1 seq-b 0 t)))
+         (to-b (res/ok-val (iom/iommu-inv-complete (car ok-a) (hc/halres-reg (cdr ok-a)) 1 seq-b 0 nil t)))
          (s1 (chk st (and (res/err-p map-frz) (res/err-p map-stale) (res/err-p map-tbl) (res/err-p map-badpf)
                           (res/err-p rev-b) (res/err-p bad-htk)
                           (iop-before-p (iom/iommuplan-ops un-a) 27 7 nil)
-                          (res/err-p ooo-b) (simp/simvtdrun-ok v-run) (cdr del-safe)
+                          (res/err-p ooo-b) (simp/simvtdrun-ok v-run) (cdr v-ex) (cdr del-safe)
                           (match early-a ((res/Err e) (equal e "ERR_AGAIN")) (_ nil))
+                          (res/err-p noclr-a)
                           (has-halact-p (hc/halres-acts (cdr ok-a)) (hc/ACT-RELEASE-FRAMES))
                           (fx= (length (hc/halreg-retiring (hc/halres-reg (cdr ok-a)))) 1)
                           (has-halact-p (hc/halres-acts (cdr to-b)) (hc/ACT-LOST))
-                          (null (iom/iommuunit-pending-invs (car to-b))))
-                  "iommu: PinnedFrame binding, cumulative barrier order, ERR_AGAIN non-wedge & timeout"))
+                          (null (iom/iommuunit-pending-invs (car to-b)))
+                          (fx= (iom/iommuunit-q-inflight (car to-b)) 0))
+                  "iommu: PinnedFrame binding, exec-vtd-plan, table-cleared check, ERR_AGAIN & timeout"))
          ;; Bounce-path refusal of dev_dma_lend (frame-kind=2) and repeated unmap when DRD/DWD missing
          (caps-b (mk-vtd-caps nil nil 256))
-         (pl-b (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 caps-b nil nil nil 4096 8192 12288 16384)))
-         (vb0 (simp/simvtdrun-vtd (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold nil nil) (iom/iommuplan-bus-ops pl-b))))
-         (ub0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit pl-b) (mk-vtd-rcpt (iom/iommuplan-unit pl-b) vb0 t))))
+         (pl-b (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 caps-b nil nil nil tp 4096 8192 12288 16384)))
+         (rb0 (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold nil nil) (iom/iommuplan-bus-ops pl-b)))
+         (ub0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit pl-b) (mk-vtd-rcpt (iom/iommuplan-unit pl-b) rb0 t))))
          (ub1 (iom/iommuplan-unit (res/ok-val (iom/iommu-attach-group ub0 1 0 (car iso1) (cdr iso1)))))
          (lend-ref (iom/iommu-map ub1 r3 100 1 40 1 1 65536 4096 3 (mk-pf 1048576 4096 2 1 40 10 100) 0 63))
          (priv-ok (iom/iommu-map ub1 r3 100 1 40 1 1 65536 4096 3 pf-a 0 63))
@@ -2411,8 +2478,63 @@
     (chk s1 (and (iom/iommuunit-bounce-mode ub1) (res/err-p lend-ref) (res/ok-p priv-ok) (res/err-p unmap-ref))
          "iommu: bounce-path refusal of dev_dma_lend & repeated unmap")))
 
-;; Deterministic multi-step fuzz loop using high LCG bits across PCI ACS/BARs/caps/grants, VT-d & SMMUv3
-;; BusOp execution on real simulators (120 iterations, zero tautologies).
+;; Helper: VT-d multi-mapping retirement fuzz leg varying submission, shared/distinct ticket, FIFO overwrite & timeout!
+(def- fuzz-vtd-retire-leg ((h3 i64) (r3 hc/HalReg)) -> bool
+  (let* ((drd (fx= (fxand h3 1) 1)) (dwd (fx= (fxand h3 2) 2))
+         (same-tk (fx= (fxand (fxshr h3 2) 1) 1)) (do-to (fx= (fxand (fxshr h3 3) 1) 1))
+         (vcaps (mk-vtd-caps drd dwd 256)) (tp (mk-tpool))
+         (vpl (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 vcaps nil nil nil tp 4096 8192 12288 16384)))
+         (vrun (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold drd dwd) (iom/iommuplan-bus-ops vpl)))
+         (vu0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit vpl) (mk-vtd-rcpt (iom/iommuplan-unit vpl) vrun t))))
+         (viso (mk-iso-maps 1 1 (list 256)))
+         (vatt (res/ok-val (iom/iommu-attach-group vu0 1 0 (car viso) (cdr viso))))
+         (vu1 (iom/iommuplan-unit vatt))
+         (v1 (simp/simvtdrun-vtd (car (exec-vtd-plan (simp/simvtdrun-vtd vrun) vatt))))
+         (lend-r (iom/iommu-map vu1 r3 100 1 40 1 1 65536 4096 3 (mk-pf 1048576 4096 2 1 40 10 100) 0 63)))
+    (and (simp/simvtdrun-ok vrun) (equal (res/ok-p lend-r) (and drd dwd))
+         (if (not (and drd dwd))
+           t
+           (let* ((m1 (res/ok-val lend-r))
+                  (r4a (hc/halres-reg (hc/hal-install-finish (hc/halres-reg (cdr m1)) 1 nil 100 0)))
+                  (sl2 (hc/make-devcaprecord 101 3 0 0 0 1 40 1 10 1 1 1 7 12 0 0 0 0 65536 262144 0 t))
+                  (r4b (if same-tk r4a (hc/halres-reg (hc/hal-add-slot r4a sl2))))
+                  (sid2 (if same-tk 100 101))
+                  (m2 (res/ok-val (iom/iommu-map (iom/iommuplan-unit (car m1)) r4b sid2 1 40 1 1 69632 4096 3
+                                                 (mk-pf 1052672 4096 0 40 40 10 sid2) 0 63)))
+                  (r4c (hc/halres-reg (hc/hal-install-finish (hc/halres-reg (cdr m2)) 1 nil sid2 0)))
+                  (rr1 (hc/halres-reg (hc/hal-revoke-slot r4c 100)))
+                  (h1 (hc/halretire-ticket (car (hc/halreg-retiring rr1))))
+                  (rr2 (if same-tk rr1 (hc/halres-reg (hc/hal-revoke-slot rr1 101))))
+                  (h2 (if same-tk h1 (hc/halretire-ticket (car (reverse (hc/halreg-retiring rr2))))))
+                  (u1 (res/ok-val (iom/iommu-unmap (iom/iommuplan-unit (car m2)) rr2 1 65536 4096 h1)))
+                  (sq1 (iom/iommuunit-inv-seq (iom/iommuplan-unit u1)))
+                  (u2 (res/ok-val (iom/iommu-unmap (iom/iommuplan-unit u1) rr2 1 69632 4096 h2)))
+                  (sq2 (iom/iommuunit-inv-seq (iom/iommuplan-unit u2)))
+                  ;; Execute both unmaps on SimVtd so single status word holds sq2 (>= sq1)!
+                  (ex1 (exec-vtd-plan v1 u1))
+                  (ex2 (exec-vtd-plan (simp/simvtdrun-vtd (car ex1)) u2))
+                  (obs (simp/simvtd-status-data (simp/simvtdrun-vtd (car ex2))))
+                  (c1 (res/ok-val (iom/iommu-inv-complete (iom/iommuplan-unit u2) rr2 1 sq1 obs (cdr ex1) do-to))))
+             (cond
+               ((and do-to same-tk)
+                ;; Shared-ticket timeout drops BOTH PendingInvs and emits ACT-LOST without wedging!
+                (and (has-halact-p (hc/halres-acts (cdr c1)) (hc/ACT-LOST))
+                     (null (iom/iommuunit-pending-invs (car c1)))
+                     (fx= (iom/iommuunit-q-inflight (car c1)) 0)))
+               (do-to
+                ;; Distinct-ticket timeout on h1 leaves h2 completable!
+                (let ((c2 (res/ok-val (iom/iommu-inv-complete (car c1) (hc/halres-reg (cdr c1)) 1 sq2 obs (cdr ex2) nil))))
+                  (and (has-halact-p (hc/halres-acts (cdr c1)) (hc/ACT-LOST))
+                       (has-halact-p (hc/halres-acts (cdr c2)) (hc/ACT-RELEASE-FRAMES))
+                       (fx= (iom/iommuunit-q-inflight (car c2)) 0))))
+               (t
+                (let ((c2 (res/ok-val (iom/iommu-inv-complete (car c1) (hc/halres-reg (cdr c1)) 1 sq2 obs (cdr ex2) nil))))
+                  (and (equal (has-halact-p (hc/halres-acts (cdr c1)) (hc/ACT-RELEASE-FRAMES)) (not same-tk))
+                       (has-halact-p (hc/halres-acts (cdr c2)) (hc/ACT-RELEASE-FRAMES))
+                       (fx= (iom/iommuunit-q-inflight (car c2)) 0))))))))))
+
+;; Deterministic multi-step fuzz loop using high LCG bits across PCI ACS/BARs/caps/grants, VT-d
+;; multi-mapping retirement ordering & SMMUv3 BusOp execution on real simulators (120 iterations).
 (def- fuzz-pci-iommu-loop ((i i64) (seed i64) (st (pair i64 i64))) -> (pair i64 i64) !io
   (if (fx>= i 120)
     st
@@ -2431,7 +2553,6 @@
            (bsz (fxshl 4096 (fxand h1 3)))
            (bmask (fxxor (fx- bsz 1) 4294967295))
            (bdec (pci/pci-decode-bar 0 4026531840 0 bmask 0))
-           ;; Fuzz capability walks (valid vs cyclic) & MSI-X hull bounds
            (cap-off (fx+ 64 (fx* (fxand h1 7) 8)))
            (c-base (simp/sim-pci-make-cfg 32902 1 65792 0 nil 7 (vec 4026531840 0 0 0 0 0)))
            (c-vld (simp/sim-pci-add-cap c-base cap-off (pci/PCI-CAP-MSI) 0 (strbuf-to-str (pu16le (strbuf-new 2) 256))))
@@ -2448,14 +2569,15 @@
            (pages (fx+ 1 (fxmod (fxshr h2 5) 20)))
            (mlen (fx* pages 4096))
            (scaps (mk-smmu-caps sid (fx= (fxand h2 1) 1) t t 256 nil))
-           (spl (res/ok-val (iom/iommu-smmu-bringup 2 0 scaps t nil 1048576 2097152 2101248 2105344 1 2)))
+           (stp (list (iom/make-iommurange 1048576 2097152)))
+           (spl (res/ok-val (iom/iommu-smmu-bringup 2 0 scaps t nil stp 1048576 2097152 2101248 2105344 1 2)))
            (srun (simp/sim-smmu-run-bus-ops (simp/sim-smmu-inherited sid t) (iom/iommuplan-bus-ops spl)))
            (sm1 (simp/simsmmurun-smmu srun))
            (su0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit spl)
-                              (mk-smmu-rcpt (iom/iommuplan-unit spl) sm1 t))))
+                              (mk-smmu-rcpt (iom/iommuplan-unit spl) srun t))))
            (siso (mk-iso-maps 2 1 (list 3)))
            (satt (res/ok-val (iom/iommu-attach-group su0 1 0 (car siso) (cdr siso))))
-           (sm1a (simp/simsmmurun-smmu (simp/sim-smmu-run-bus-ops sm1 (iom/iommuplan-bus-ops satt))))
+           (sm1a (simp/simsmmurun-smmu (car (exec-smmu-plan sm1 satt))))
            (r0 (hc/hal-reg-empty 1 100 1 1 1))
            (r2 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device r0 10 1 1)) 1 40 1)))
            (sl (hc/make-devcaprecord 100 3 0 0 0 1 40 1 10 1 1 1 7 12 0 0 0 0 65536 262144 0 t))
@@ -2463,34 +2585,13 @@
            (pf-sm (mk-pf 4194304 mlen 0 40 40 10 100))
            (smp (res/ok-val (iom/iommu-map (iom/iommuplan-unit satt) r3 100 1 40 1 1 65536 mlen 3 pf-sm 0 63)))
            (sun (res/ok-val (iom/iommu-unmap (iom/iommuplan-unit (car smp)) (hc/halres-reg (cdr smp)) 1 65536 mlen 0)))
-           (sm-m (simp/sim-smmu-unmap-s2 (simp/sim-smmu-map-s2 (simp/sim-smmu-set-ste sm1a 3 1) 1 65536 4194304 mlen 3) 1 65536 mlen))
-           (sm-f (simp/simsmmurun-smmu (simp/sim-smmu-run-bus-ops sm-m (iom/iommuplan-bus-ops sun))))
+           (sm-m (simp/simsmmurun-smmu (car (exec-smmu-plan sm1a (car smp)))))
+           (sm-f (simp/simsmmurun-smmu (car (exec-smmu-plan sm-m sun))))
            (smmu-inv (and (simp/simsmmurun-ok srun)
                           (fx= (cdr (simp/sim-smmu-dma-probe sm-f 3 65536 t)) -1)
                           (fx= (cdr (simp/sim-smmu-dma-probe sm-f 3 (fx+ 65536 (fx* (fx- pages 1) 4096)) t)) -1)))
-           ;; 3. VT-d bounce-mode vs qualified bring-up + map/unmap/retirement fuzz
-           (drd (fx= (fxand h3 1) 1))
-           (dwd (fx= (fxand h3 2) 2))
-           (vcaps (mk-vtd-caps drd dwd 256))
-           (vpl (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 vcaps nil nil nil 4096 8192 12288 16384)))
-           (vrun (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold drd dwd) (iom/iommuplan-bus-ops vpl)))
-           (vu0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit vpl)
-                              (mk-vtd-rcpt (iom/iommuplan-unit vpl) (simp/simvtdrun-vtd vrun) t))))
-           (viso (mk-iso-maps 1 1 (list 256)))
-           (vu1 (iom/iommuplan-unit (res/ok-val (iom/iommu-attach-group vu0 1 0 (car viso) (cdr viso)))))
-           (lend-r (iom/iommu-map vu1 r3 100 1 40 1 1 65536 4096 3 (mk-pf 1048576 4096 2 1 40 10 100) 0 63))
-           (vtd-inv (and (simp/simvtdrun-ok vrun) (equal (res/ok-p lend-r) (and drd dwd))
-                         (if (and drd dwd)
-                           (let* ((vm (res/ok-val lend-r))
-                                  (rf (hc/halres-reg (hc/hal-install-finish (hc/halres-reg (cdr vm)) 1 nil 100 0)))
-                                  (rr (hc/halres-reg (hc/hal-revoke-slot rf 100)))
-                                  (htk (hc/halretire-ticket (car (hc/halreg-retiring rr))))
-                                  (vu (res/ok-val (iom/iommu-unmap (iom/iommuplan-unit (car vm)) rr 1 65536 4096 htk)))
-                                  (seq (iom/iommuunit-inv-seq (iom/iommuplan-unit vu)))
-                                  (ea (iom/iommu-inv-complete (iom/iommuplan-unit vu) rr 1 seq 0 nil))
-                                  (ok (iom/iommu-inv-complete (iom/iommuplan-unit vu) rr 1 seq seq nil)))
-                             (and (res/err-p ea) (res/ok-p ok)))
-                           t))))
+           ;; 3. VT-d bounce-mode vs multi-mapping retirement fuzz leg
+           (vtd-inv (fuzz-vtd-retire-leg h3 r3)))
       (fuzz-pci-iommu-loop (fx+ i 1) s3
         (if (and pci-inv smmu-inv vtd-inv)
           (cons (fx+ (car st) 1) (cdr st))
@@ -2501,9 +2602,11 @@
 (def- test-iommu-extra-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* (;; 1. Domain-ID exhaustion (max-doms = 2 -> dom 1 succeeds, second group returns ERR_NOSPC)
          (caps-2 (mk-vtd-caps t t 2))
-         (pl-2 (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 caps-2 nil nil nil 4096 8192 12288 16384)))
-         (v-2 (simp/simvtdrun-vtd (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops pl-2))))
-         (u-2 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit pl-2) (mk-vtd-rcpt (iom/iommuplan-unit pl-2) v-2 t))))
+         (tp (mk-tpool))
+         (pl-2 (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 caps-2 nil nil nil tp 4096 8192 12288 16384)))
+         (r-2 (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops pl-2)))
+         (v-2 (simp/simvtdrun-vtd r-2))
+         (u-2 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit pl-2) (mk-vtd-rcpt (iom/iommuplan-unit pl-2) r-2 t))))
          (iso-a (mk-iso-maps 1 1 (list 16)))
          (iso-b (mk-iso-maps 1 2 (list 24)))
          (u-2a (iom/iommuplan-unit (res/ok-val (iom/iommu-attach-group u-2 1 0 (car iso-a) (cdr iso-a)))))
@@ -2515,10 +2618,9 @@
          ;; 3. SMMUv3 page0-only plan fails on standard 2-page SimSmmu, succeeds on page0-only SimSmmu;
          ;;    unhandled BusOp MUST fail with ERR_NOSYS!
          (caps-p0 (mk-smmu-caps 10 nil t nil 256 t))
-         (pl-p0 (res/ok-val (iom/iommu-smmu-bringup 2 0 caps-p0 t nil 65536 131072 135168 139264 1 2)))
+         (pl-p0 (res/ok-val (iom/iommu-smmu-bringup 2 0 caps-p0 t nil tp 65536 131072 135168 139264 1 2)))
          (run-p0-on-std (simp/sim-smmu-run-bus-ops (simp/sim-smmu-inherited 10 t) (iom/iommuplan-bus-ops pl-p0)))
-         (sm-p0 (simp/make-simsmmu 10 t 1 1 0 0 0 0 0 4096 10 8192 0 0 12288 5 5 t nil
-                                   (map) (map) (map) nil nil nil 0 (map) nil nil nil nil nil))
+         (sm-p0 (simp/simsmmu-with-page0-only (simp/sim-smmu-inherited 10 t) t))
          (run-p0-ok (simp/sim-smmu-run-bus-ops sm-p0 (iom/iommuplan-bus-ops pl-p0)))
          (sm-p0-end (simp/simsmmurun-smmu run-p0-ok))
          (bad-sop (simp/sim-smmu-run-bus-ops sm-p0-end (list (ht/FwCall 1 1 0 0 0 1))))
@@ -2542,9 +2644,11 @@
 (def- test-r3-adversarial-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* (;; 1. Multi-mapping single HalRetire ticket
          (vc (mk-vtd-caps t t 256))
-         (vpl (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 vc nil nil nil 4096 8192 12288 16384)))
-         (vv0 (simp/simvtdrun-vtd (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops vpl))))
-         (vu0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit vpl) (mk-vtd-rcpt (iom/iommuplan-unit vpl) vv0 t))))
+         (tp (mk-tpool))
+         (vpl (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 vc nil nil nil tp 4096 8192 12288 16384)))
+         (vr0 (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops vpl)))
+         (vv0 (simp/simvtdrun-vtd vr0))
+         (vu0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit vpl) (mk-vtd-rcpt (iom/iommuplan-unit vpl) vr0 t))))
          ;; End-to-end PciIsoGroups -> iommu-attach-group
          (topo (res/ok-val (pci/pci-build-isolation-groups
                              (vec (mk-pfunc 0 1 0 1 0 29 29 nil 0 0 1 1 1)
@@ -2569,17 +2673,18 @@
          (sq1 (iom/iommuunit-inv-seq (iom/iommuplan-unit u-un1)))
          (u-un2 (res/ok-val (iom/iommu-unmap (iom/iommuplan-unit u-un1) r-rev g-ep 69632 4096 htk)))
          (sq2 (iom/iommuunit-inv-seq (iom/iommuplan-unit u-un2)))
-         (c1 (res/ok-val (iom/iommu-inv-complete (iom/iommuplan-unit u-un2) r-rev g-ep sq1 sq1 nil)))
-         (c2 (res/ok-val (iom/iommu-inv-complete (car c1) (hc/halres-reg (cdr c1)) g-ep sq2 sq2 nil)))
+         (c1 (res/ok-val (iom/iommu-inv-complete (iom/iommuplan-unit u-un2) r-rev g-ep sq1 sq1 t nil)))
+         (c2 (res/ok-val (iom/iommu-inv-complete (car c1) (hc/halres-reg (cdr c1)) g-ep sq2 sq2 t nil)))
          ;; 2. Dual-RMRR on same RID: removing USB RMRR keeps non-USB RMRR active
          (fw2 (list (iom/make-iommurange 2046820352 131072)))
          (rm-u (iom/make-iommurmrr 0 2046820352 2046885887 (list 160) t))
          (rm-n (iom/make-iommurmrr 0 2046885888 2046951423 (list 160) nil))
-         (vp2 (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 vc (list rm-u rm-n) fw2 nil 4096 8192 12288 16384)))
-         (vv2 (simp/simvtdrun-vtd (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops vp2))))
-         (vu2 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit vp2) (mk-vtd-rcpt (iom/iommuplan-unit vp2) vv2 t))))
-         (rm-p (res/ok-val (iom/iommu-vtd-remove-rmrr vu2 0 160 t)))
-         (vv2r (simp/simvtdrun-vtd (simp/sim-vtd-run-bus-ops vv2 (iom/iommuplan-bus-ops rm-p))))
+         (vp2 (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 vc (list rm-u rm-n) fw2 nil tp 4096 8192 12288 16384)))
+         (vr2 (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops vp2)))
+         (vv2 (simp/simvtdrun-vtd vr2))
+         (vu2 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit vp2) (mk-vtd-rcpt (iom/iommuplan-unit vp2) vr2 t))))
+         (rm-p (res/ok-val (iom/iommu-vtd-remove-rmrr vu2 0 160 (iom/make-usbhandoffreceipt 0 160 t t t))))
+         (vv2r (simp/simvtdrun-vtd (car (exec-vtd-plan vv2 rm-p))))
          (vu2d (res/ok-val (iom/iommu-ack-rmrr-removal (iom/iommuplan-unit rm-p) 1 0 160
                              (iom/iommuunit-inv-seq (iom/iommuplan-unit rm-p))
                              (simp/simvtd-iqh vv2r) (simp/simvtd-iqt vv2r) (simp/simvtd-status-data vv2r) t)))
@@ -2592,14 +2697,15 @@
                   "r3: multi-mapping HalRetire deferral, PciIsoGroups->attach & dual-RMRR exact strip"))
          ;; 3. SMMU attach/abort ring parity: 254 RIDs rejected, 253 RIDs attach + abort succeeds
          (sc (mk-smmu-caps 10 t t nil 256 nil))
-         (spl (res/ok-val (iom/iommu-smmu-bringup 2 0 sc t nil 65536 131072 135168 139264 1 2)))
-         (sm0 (simp/simsmmurun-smmu (simp/sim-smmu-run-bus-ops (simp/sim-smmu-inherited 10 t) (iom/iommuplan-bus-ops spl))))
-         (su0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit spl) (mk-smmu-rcpt (iom/iommuplan-unit spl) sm0 t))))
+         (spl (res/ok-val (iom/iommu-smmu-bringup 2 0 sc t nil tp 65536 131072 135168 139264 1 2)))
+         (sr0 (simp/sim-smmu-run-bus-ops (simp/sim-smmu-inherited 10 t) (iom/iommuplan-bus-ops spl)))
+         (sm0 (simp/simsmmurun-smmu sr0))
+         (su0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit spl) (mk-smmu-rcpt (iom/iommuplan-unit spl) sr0 t))))
          (iso254 (mk-iso-maps 2 1 (mk-rid-list 254 nil)))
          (iso253 (mk-iso-maps 2 1 (mk-rid-list 253 nil)))
          (att254 (iom/iommu-attach-group su0 1 0 (car iso254) (cdr iso254)))
          (att253 (res/ok-val (iom/iommu-attach-group su0 1 0 (car iso253) (cdr iso253))))
-         (ab253 (iom/iommu-abort-group (iom/iommuplan-unit att253) 1 0))
+         (ab253 (iom/iommu-abort-group (iom/iommuplan-unit att253) r2 1 0))
          ;; 4. Fault overflow/refill-race/empty-queue + SimVtd ctx-cache & unknown MMIO read
          (cf-pfo (iom/iommu-vtd-consume-fault vu1 r2 512 0 0 0 0 1 7))
          (cf-badfrcd (iom/iommu-vtd-consume-fault vu1 r2 16 0 0 0 0 0 7))
@@ -2612,7 +2718,6 @@
          (v-unk-rd (simp/sim-vtd-run-bus-ops vv0 (list (ht/MmioRd 0 999 4 1))))
          (s-unk-rd (simp/sim-smmu-run-bus-ops sm0 (list (ht/MmioRd 0 999 4 1)))))
     (chk s1 (and (res/err-p att254) (res/ok-p ab253)
-                 ;; PFO=1 quarantines group & emits FSTS write + Fence ONLY (no FRCD.F clear when fbit=0!)
                  (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg (iom/iommufaultres-hal cf-pfo)) g-ep)) (hc/GS-QUARANTINING))
                  (fx= (length (iom/iommufaultres-bus-ops cf-pfo)) 2)
                  (not (hc/halres-ok (iom/iommufaultres-hal cf-badfrcd)))
@@ -2621,6 +2726,126 @@
                  ctx-stale ctx-flushed
                  (not (simp/simvtdrun-ok v-unk-rd)) (not (simp/simsmmurun-ok s-unk-rd)))
          "r3: SMMU 253/254 parity, PFO/refill-race, EventQ empty/overflow, SimVtd ctx-cache & strict reads")))
+
+;; Helper: map & unmap n distinct 4 KiB pages on group-id without completing invalidations to fill q-inflight.
+(def- fill-ring-unmaps ((u iom/IommuUnit) (r hc/HalReg) (gid i64) (i i64) (n i64)) -> (res/Result iom/IommuUnit str)
+  (if (fx>= i n)
+    (res/Ok u)
+    (let* ((iova (fx+ 131072 (fx* i 4096))) (phys (fx+ 2097152 (fx* i 4096)))
+           (mp (iom/iommu-map u r 100 1 40 1 gid iova 4096 3 (mk-pf phys 4096 0 40 40 10 100) 0 63)))
+      (match mp
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((un (iom/iommu-unmap (iom/iommuplan-unit (car pr)) (hc/halres-reg (cdr pr)) gid iova 4096 0)))
+           (match un
+             ((res/Err e) (res/Err e))
+             ((res/Ok upl) (fill-ring-unmaps (iom/iommuplan-unit upl) (hc/halres-reg (cdr pr)) gid (fx+ i 1) n)))))))))
+
+;; Round-4 IOMMU regressions: ticket-0 retiring-IOVA & abort-group(0) refusal, shared-ticket
+;; timeout non-wedging + monotonic FIFO status overwrite, live ring occupancy overflow
+;; guard, RMRR/CR1-CR2 plan-digest sensitivity, and CAP.FRO/NFR & FSTS RW1C mask.
+(def- test-r4-iommu-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((vc (mk-vtd-caps t t 256)) (tp (mk-tpool))
+         (vpl (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 vc nil nil nil tp 4096 8192 12288 16384)))
+         (vr0 (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops vpl)))
+         (vu0 (res/ok-val (iom/iommu-ack-bringup (iom/iommuplan-unit vpl) (mk-vtd-rcpt (iom/iommuplan-unit vpl) vr0 t))))
+         (iso (mk-iso-maps 1 1 (list 256)))
+         (vu1 (iom/iommuplan-unit (res/ok-val (iom/iommu-attach-group vu0 1 0 (car iso) (cdr iso)))))
+         (r0 (hc/hal-reg-empty 1 100 1 1 1))
+         (r2 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device r0 10 1 1)) 1 40 1)))
+         (sl (hc/make-devcaprecord 100 3 0 0 0 1 40 1 10 1 1 1 7 12 0 0 0 0 65536 262144 0 t))
+         (r3 (hc/halres-reg (hc/hal-add-slot r2 sl)))
+         (m1 (res/ok-val (iom/iommu-map vu1 r3 100 1 40 1 1 65536 4096 3 (mk-pf 1048576 4096 0 40 40 10 100) 0 63)))
+         (r3a (hc/halres-reg (hc/hal-install-finish (hc/halres-reg (cdr m1)) 1 nil 100 0)))
+         (m2 (res/ok-val (iom/iommu-map (iom/iommuplan-unit (car m1)) r3a 100 1 40 1 1 69632 4096 3
+                                        (mk-pf 1052672 4096 0 40 40 10 100) 0 63)))
+         (r3b (hc/halres-reg (hc/hal-install-finish (hc/halres-reg (cdr m2)) 1 nil 100 0)))
+         (r-rev (hc/halres-reg (hc/hal-revoke-slot r3b 100)))
+         (htk (hc/halretire-ticket (car (hc/halreg-retiring r-rev))))
+         (u-un1 (res/ok-val (iom/iommu-unmap (iom/iommuplan-unit (car m2)) r-rev 1 65536 4096 htk)))
+         ;; unmap(A2, 0) and abort-group(..., 0) MUST be refused while HalRetire htk is live!
+         (un2-tk0 (iom/iommu-unmap (iom/iommuplan-unit u-un1) r-rev 1 69632 4096 0))
+         (ab-tk0 (iom/iommu-abort-group (iom/iommuplan-unit u-un1) r-rev 1 0))
+         ;; Shared-ticket timeout drops BOTH PendingInvs & never wedges!
+         (u-un2 (res/ok-val (iom/iommu-unmap (iom/iommuplan-unit u-un1) r-rev 1 69632 4096 htk)))
+         (sq1 (iom/iommuunit-inv-seq (iom/iommuplan-unit u-un1)))
+         (sq2 (iom/iommuunit-inv-seq (iom/iommuplan-unit u-un2)))
+         (to-shared (res/ok-val (iom/iommu-inv-complete (iom/iommuplan-unit u-un2) r-rev 1 sq1 0 nil t)))
+         ;; Monotonic FIFO status overwrite: observed=sq2 completes sq1; forged future sq2+1 fails!
+         (fifo-ok (iom/iommu-inv-complete (iom/iommuplan-unit u-un2) r-rev 1 sq1 sq2 t nil))
+         (forged-fut (iom/iommu-inv-complete (iom/iommuplan-unit u-un2) r-rev 1 sq1 (fx+ sq2 1) t nil))
+         ;; Live ring occupancy cap: 127 unmaps = 254 slots succeed; 128th (256 > 255) fails ERR_NOSPC!
+         (sl-big (hc/make-devcaprecord 100 3 0 0 0 1 40 1 10 1 1 1 7 12 0 0 0 0 65536 2097152 0 t))
+         (r-big (hc/halres-reg (hc/hal-add-slot r2 sl-big)))
+         (u-254 (res/ok-val (fill-ring-unmaps vu1 r-big 1 0 127)))
+         (un-ovf (fill-ring-unmaps u-254 r-big 1 127 128))
+         ;; Different CR1/CR2 changes SMMU plan digest; OOB FRCD rejected & FSTS masked to 0x7F!
+         (sc (mk-smmu-caps 10 t t nil 256 nil))
+         (sp-a (res/ok-val (iom/iommu-smmu-bringup 2 0 sc t nil tp 65536 131072 135168 139264 1 2)))
+         (sp-b (res/ok-val (iom/iommu-smmu-bringup 2 0 sc t nil tp 65536 131072 135168 139264 9 2)))
+         ;; FRCD layout is base=512, nfr=16 -> max valid offset is 512 + 15*16 = 752; 768 MUST fail!
+         (cf-oob (iom/iommu-vtd-consume-fault vu1 r2 768 0 0 0 0 0 7))
+         (cf-mask (iom/iommu-vtd-consume-fault vu1 r2 512 0 0 0 0 65282 7))
+         (fsts-wr (car (iom/iommufaultres-bus-ops cf-mask)))
+         ;; Loan with owner == holder rejected by iommu-map!
+         (bad-loan (iom/iommu-map vu1 r3 100 1 40 1 1 65536 4096 3 (mk-pf 1048576 4096 2 40 40 10 100) 0 63)))
+    (chk st (and (res/err-p un2-tk0) (res/err-p ab-tk0)
+                 (has-halact-p (hc/halres-acts (cdr to-shared)) (hc/ACT-LOST))
+                 (null (iom/iommuunit-pending-invs (car to-shared)))
+                 (fx= (iom/iommuunit-q-inflight (car to-shared)) 0)
+                 (res/ok-p fifo-ok) (res/err-p forged-fut)
+                 (res/err-p un-ovf)
+                 (not (fx= (iom/iommuunit-plan-digest (iom/iommuplan-unit sp-a))
+                           (iom/iommuunit-plan-digest (iom/iommuplan-unit sp-b))))
+                 (not (hc/halres-ok (iom/iommufaultres-hal cf-oob)))
+                 (match fsts-wr ((ht/MmioWr _ _ _ lo _) (fx= lo 2)) (_ nil))
+                 (res/err-p bad-loan))
+         "r4: ticket-0 guard, shared-ticket timeout, FIFO status, ring occupancy, CR1/2 digest, FRCD/FSTS & loan")))
+
+;; Round-4 PCI & simulator regressions: ambiguous bridge/root topologies,
+;; uncovered/unregistered Root 3/4 refusal, and strict Fence-before-doorbell & WaitEvent order.
+(def- test-r4-pci-sim-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* (;; Root bus inside bridge [1,1] AND overlapping sibling bridges [2,2] MUST fail!
+         (b-br1 (pci/pci-bdf-pack 0 0 2 0))
+         (amb-root (pci/pci-build-isolation-groups-with-roots
+                     (vec (mk-pfunc 0 2 0 1 0 0 0 nil 0 0 1 1 1)
+                          (mk-pfunc 1 0 0 0 b-br1 0 0 nil 0 0 1 0 0)
+                          (mk-pfunc 1 1 0 0 0 0 0 nil 0 0 1 0 0))
+                     (list 0 1)))
+         (amb-sib (pci/pci-build-isolation-groups
+                    (vec (mk-pfunc 0 1 0 1 0 29 29 nil 0 0 1 2 2)
+                         (mk-pfunc 0 2 0 1 0 0 0 nil 0 0 1 2 2))))
+         ;; Uncovered function (iommu-unit=0) refused in pci-mmio-map-check & pci-irq-check!
+         (bdf-u (pci/pci-bdf-pack 0 1 0 0))
+         (r0 (hc/hal-reg-empty 1 100 1 1 1))
+         (r2 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device r0 bdf-u 1 1)) 1 40 1)))
+         (sl-m (hc/make-devcaprecord 101 0 0 0 0 1 40 1 bdf-u 1 1 1 3 0 0 0 32768 0 0 0 0 t))
+         (sl-i (hc/make-devcaprecord 102 2 0 0 0 1 40 1 bdf-u 1 1 1 8 20 0 0 0 4 0 0 0 t))
+         (r3 (hc/halres-reg (hc/hal-add-slot (hc/halres-reg (hc/hal-add-slot r2 sl-m)) sl-i)))
+         (f-uncov (pci/make-pcifunc 0 1 0 0 32902 4096 65792 0 nil 7 0 0 0 nil 0 0 0 nil
+                    (vec (pci/make-pcibar 0 4026531840 32768 nil nil nil))
+                    (pci/make-pcicaps 64 t 0 0 0 80 nil 0 (pci/make-pcimsixinfo nil 0 0 0 0 0) 0 0 0)))
+         (mmio-uncov (pci/pci-mmio-map-check r3 101 1 40 1 3 0 4096 f-uncov 0))
+         (irq-uncov (pci/pci-irq-check r3 102 1 40 1 0 t f-uncov))
+         ;; Missing Fence before IQT/CMDQ_PROD doorbell AND stray WaitEvent MUST fail on simulators!
+         (vc (mk-vtd-caps t t 256)) (tp (mk-tpool))
+         (vpl (res/ok-val (iom/iommu-vtd-cold-bringup 1 0 vc nil nil nil tp 4096 8192 12288 16384)))
+         (v-live (simp/simvtdrun-vtd (simp/sim-vtd-run-bus-ops (simp/sim-vtd-cold t t) (iom/iommuplan-bus-ops vpl))))
+         (v-nofence (simp/sim-vtd-run-bus-ops v-live
+                      (list (ht/MmioWr 1 80 8 101 3) (ht/MmioWr 1 88 8 16384 0)
+                            (ht/MmioWr 0 (iom/VTD-REG-IQT) 8 96 0))))
+         (v-stray-w (simp/sim-vtd-run-bus-ops v-live (list (ht/WaitEvent (ht/WAIT-POLL) 1000))))
+         (sc (mk-smmu-caps 10 t t nil 256 nil))
+         (spl (res/ok-val (iom/iommu-smmu-bringup 2 0 sc t nil tp 65536 131072 135168 139264 1 2)))
+         (s-live (simp/simsmmurun-smmu (simp/sim-smmu-run-bus-ops (simp/sim-smmu-inherited 10 t) (iom/iommuplan-bus-ops spl))))
+         (s-nofence (simp/sim-smmu-run-bus-ops s-live
+                      (list (ht/MmioWr 1 64 8 70 0) (ht/MmioWr 1 72 8 0 0) (ht/MmioWr 0 152 4 5 0))))
+         (s-stray-w (simp/sim-smmu-run-bus-ops s-live (list (ht/WaitEvent (ht/WAIT-POLL) 1000)))))
+    (chk st (and (res/err-p amb-root) (res/err-p amb-sib)
+                 (res/err-p mmio-uncov) (not (hc/halres-ok irq-uncov))
+                 (not (simp/simvtdrun-ok v-nofence)) (not (simp/simvtdrun-ok v-stray-w))
+                 (not (simp/simsmmurun-ok s-nofence)) (not (simp/simsmmurun-ok s-stray-w)))
+         "r4: ambiguous PCI topology rejection, uncovered Root 3/4 refusal & strict simulator Fence/Wait order")))
 
 ;; Run deterministic multi-step fuzz across PCI isolation groups & SimVtd/SimSmmu BusOp runs.
 (def- test-pci-iommu-fuzz ((st (pair i64 i64))) -> (pair i64 i64) !io
@@ -2659,8 +2884,10 @@
          (s21 (test-iommu-rogue-bounce-and-timeout s20))
          (s22 (test-iommu-extra-regressions s21))
          (s23 (test-r3-adversarial-regressions s22))
-         (s24 (test-pci-iommu-fuzz s23))
-         (passed (car s24))
-         (failed (cdr s24)))
+         (s24 (test-r4-iommu-regressions s23))
+         (s25 (test-r4-pci-sim-regressions s24))
+         (s26 (test-pci-iommu-fuzz s25))
+         (passed (car s26))
+         (failed (cdr s26)))
     (print (cat "[ahal-5-platform] passed=" (str passed) " failed=" (str failed)))
     (if (fx= failed 0) 0 1)))
