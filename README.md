@@ -518,7 +518,8 @@ fun view(s: State): Any? {
   - **1.05x-3.70x** faster Llama-3 8B inference on 4xA100 TP2/TP4
   - **1.005x** on 16-layer DP4 FSDP training on 4xA100
   - Parity-verified GPT pre-training faster than PyTorch 2.17 (**1.007x**) and JAX 0.12.1 (**1.057x**; BF16 parity in progress, [results](bench/ml/results_a100_train.json))
-- **Multimodal & tabular A100 GPU kernels (0 PyTorch wins):**
+- **RecSys, multimodal & tabular A100 GPU kernels:**
+  - Fused RecSys (A100-40GB vs best-of-6 PyTorch; [results](bench/ml/results_a100_recsys.json), `43/43` parity): **4.97x** Sparse MoE v2 `BF16` (**3.37x** `F16`), **1.21x** 4-layer Jagged HSTU, **1.06x-1.99x** `B=4096` DLRM, and **8.90x-12.83x** sparse-Adagrad DLRM train (`17` wins, `8` ties, `18` PyTorch wins)
   - Multimodal (`BF16` vs PyTorch `torch.compile`; [results](bench/ml/results_a100_multimodal_oss.json)): Whisper Large v3 (`1.55B`, **11.6x-22.7x**), Qwen3-VL-8B ViT (**1.14x-1.76x**), and Flux.1-Schnell (`12B`, **1.04x-1.17x**)
   - Fused GPU `PLE` & atom indicators (A100-40GB, `B=4096`; [results](bench/ml/results_a100_tabular.json)): **3.36x** (`FP32`, `153.7 us`), **7.44x** (`BF16`, `115.6 us`), and **6.99x** (`BF16` + atoms, `125.3 us`) faster than PyTorch 2.8 Eager
   - `Flash-NODE` & `NODE` oblivious decision trees (A100-40GB, 1 CUDA Graph; [results](bench/ml/results_a100_tabular.json)): **3.77x-6.36x** faster per step (`622.9-1,150.9 us` vs `3,964-4,598 us` PyTorch 2.8 Eager)
