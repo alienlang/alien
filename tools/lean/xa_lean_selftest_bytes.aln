@@ -34,7 +34,8 @@
     "(def adl-u8 ((st i64) (v u8-vec) (off i64) (n i64)) -> i64 (adler32-update st v off n))\n"
     "(def adl-cmb ((a1 i64) (a2 i64) (n2 i64)) -> i64 (adler32-combine a1 a2 n2))\n"
     "(def u8-rd ((v u8-vec) (o i64)) -> i64 (+ (u8-vec-u16-at v o) (+ (u8-vec-u32-at v o) (u8-vec-u56-at v o))))\n"
-    "(def u8-wr ((v u8-vec)) -> u8-vec (u8-vec-fill (u8-vec-copy (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 v 0 -1) 2 305419896) 1 -1) 2 v 0 4) 6 2 -86))\n"))
+    "(def u8-wr ((v u8-vec)) -> u8-vec (u8-vec-fill (u8-vec-copy (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 v 0 -1) 2 305419896) 1 -1) 2 v 0 4) 6 2 -86))\n"
+    "(def u8-eq ((a u8-vec) (b u8-vec) (n i64)) -> bool (u8-vec-eq-range a 0 b 0 n))\n"))
 
 ;; Runtime word model of `rt_b_fxmulhi` and its proof of exact agreement with the prelude's `aFxMulHiInt`.
 (def- xal-st-bytes-fxmulhi-thms () -> str
@@ -159,7 +160,13 @@
     "    BytesTest.aU8VecFill (.u8vec [1, 2, 3, 4]) (.int 1) (.int 2) (.int (-86)) = .u8vec [1, 170, 170, 4] ∧\n"
     "    BytesTest.aU8VecFill (.u8vec [1, 2]) (.int 2) (.int 0) (.str \"x\") = .err \"not-num\" ∧\n"
     "    BytesTest.u8_rd (.u8vec [1, 0, 0, 0, 0, 0, 0]) (.int 0) = .int 3 ∧\n"
-    "    BytesTest.u8_wr (.u8vec [10, 20, 30, 40, 50, 60, 70, 80]) = .u8vec [255, 255, 10, 20, 30, 40, 170, 170] := by\n"
+    "    BytesTest.u8_wr (.u8vec [10, 20, 30, 40, 50, 60, 70, 80]) = .u8vec [255, 255, 10, 20, 30, 40, 170, 170] ∧\n"
+    "    BytesTest.u8_eq (.u8vec [1, 2, 3, 4]) (.u8vec [1, 2, 3, 9]) (.int 3) = BytesTest.aTrue ∧\n"
+    "    BytesTest.u8_eq (.u8vec [1, 2, 3, 4]) (.u8vec [1, 2, 3, 9]) (.int 4) = .nil ∧\n"
+    "    BytesTest.aU8VecEqRange (.u8vec [1, 2]) (.int 2) (.u8vec [9]) (.int 1) (.int 0) = BytesTest.aTrue ∧\n"
+    "    BytesTest.aU8VecEqRange (.u8vec [1, 2]) (.int (-1)) (.u8vec [1, 2]) (.int 0) (.int 0) = .err \"oob\" ∧\n"
+    "    BytesTest.aU8VecEqRange (.u8vec [1, 2]) (.int 0) (.u8vec [1, 2]) (.int 0) (.int 3) = .err \"oob\" ∧\n"
+    "    BytesTest.aU8VecEqRange (.str \"ab\") (.int 0) (.u8vec [97, 98]) (.int 0) (.int 2) = .err \"type\" := by\n"
     "  model_decide\n"))
 
 ;; Theorem names of the suite, each followed by a `#print axioms` audit line.
