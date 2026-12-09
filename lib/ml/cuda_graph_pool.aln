@@ -1,0 +1,631 @@
+;;; lib/ml/cuda_graph_pool.aln -- Zero-sync shape-bucketed CUDA Graph pool for dynamic-shape RecSys
+;;;
+;;; Combines ml.graph_bucket's pure bucketing + deterministic LRU policy with live GPU plan/graph
+;;; lifecycle management (pure functional state threading, zero mutable cells):
+;;;   * Generic GraphPool (graph-pool-create, graph-pool-get-or-compile!, graph-pool-run!,
+;;;     graph-pool-evict-all!, graph-pool-stats, graph-pool-free!) with post-success LRU eviction
+;;;     cleanup and rollback-on-miss-failure (zero GPU handle or graph leaks on any error path)
+;;;   * JaggedHstuPool adapter over ml.cuda_jagged_plan (jagged-hstu-stack-compile! + in-place
+;;;     jagged-hstu-stack-update-cu! for same-bucket varying cu_seqlens with zero recompile)
+;;;   * DenseRecSysPool inference adapter over ml.recsys_auto_exec (DCN-V2, Swish-LN, MMoE/PLE,
+;;;     Wukong-FM, Sparse MoE; train=t rejected fail-closed) with tail-row zero-padding & unpadding
+
+(module ml.cuda_graph_pool
+  (import str :as s)
+  (import ml.graph_bucket :as gb)
+  (import ml.runtime :as rt)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_jagged_attn :as ja)
+  (import ml.cuda_jagged_plan :as jp)
+  (import ml.plan_jagged_wire :as pw)
+  (import ml.recsys_auto_graph :as rag)
+  (import ml.recsys_auto_exec :as rae)
+  (export GraphPool make-graphpool graphpool-p
+          graphpool-name graphpool-policies graphpool-cache
+          graph-pool-create graph-pool-get-or-compile! graph-pool-run!
+          graph-pool-evict-all! graph-pool-stats graph-pool-free!
+          JaggedHstuPoolEntry make-jaggedhstupoolentry jaggedhstupoolentry-p
+          jaggedhstupoolentry-stack jaggedhstupoolentry-x-buf jaggedhstupoolentry-cu-buf
+          jaggedhstupoolentry-cap-total-l jaggedhstupoolentry-cap-b-cnt
+          JaggedHstuPool make-jaggedhstupool jaggedhstupool-p
+          jaggedhstupool-pool jaggedhstupool-base-cfg jaggedhstupool-kcache
+          jagged-hstu-pool-create jagged-hstu-pool-run! jagged-hstu-pool-run-f32v!
+          jagged-hstu-pool-replay-step! jagged-hstu-pool-stats jagged-hstu-pool-free!
+          DenseRecSysPool make-denserecsyspool denserecsyspool-p
+          denserecsyspool-pool denserecsyspool-arch
+          dense-recsys-pool-create dense-recsys-pool-run-handles! dense-recsys-pool-run!
+          dense-recsys-pool-stats dense-recsys-pool-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Generic Shape-Bucketed CUDA-Graph Pool
+  ;; ---------------------------------------------------------------------------
+
+  ;; Immutable pool state pairing per-dimension bucketing policies with a deterministic LRU GraphCache.
+  (struct GraphPool
+    (name str)
+    (policies (list gb/BucketPolicy))
+    (cache gb/GraphCache))
+
+  ;; Validates every BucketPolicy in ps, returning "" if all are valid or the first error message.
+  (def- policies-error ((ps (list gb/BucketPolicy)) (idx i64)) -> str
+    (cond
+      ((and (null ps) (fx= idx 0)) "policies must be non-empty")
+      ((null ps) "")
+      (t
+       (let ((e (gb/bucket-policy-error (car ps))))
+         (if (not (equal e ""))
+           (cat "policy[" (str idx) "]: " e)
+           (policies-error (cdr ps) (fx+ idx 1)))))))
+
+  ;; Creates a validated GraphPool with per-dimension bucketing policies and LRU capacity max-entries.
+  (def graph-pool-create ((name str) (policies (list gb/BucketPolicy)) (max-entries i64)) -> (pair sym any)
+    (let ((pe (policies-error policies 0)))
+      (cond
+        ((equal name "") (cons 'err "graph-pool-create: name must be non-empty"))
+        ((not (equal pe "")) (cons 'err (cat "graph-pool-create: " pe)))
+        (t
+         (let ((rc (gb/cache-create max-entries)))
+           (if (eq (car rc) 'err)
+             rc
+             (cons 'ok (make-graphpool name policies (cdr rc)))))))))
+
+  ;; Updates pool's cache field while preserving name and policies.
+  (def- pool-with-cache ((pool GraphPool) (c gb/GraphCache)) -> GraphPool
+    (make-graphpool (graphpool-name pool) (graphpool-policies pool) c))
+
+  ;; Looks up key in pool; on MISS compiles via compile-fn, evicts + frees LRU victim if full (rollback-safe).
+  ;; Returns (ok . (new-pool . handle)) or (err . msg) with zero leaked handles on compile failure.
+  (def (graph-pool-get-or-compile! !e) ((pool GraphPool) (key str)
+                                        (compile-fn (fn (str) (pair sym any) !e))
+                                        (free-fn (fn (any) (pair sym any) !e))) -> (pair sym any) !e
+    (let ((lu (gb/cache-lookup (graphpool-cache pool) key)))
+      (if (eq (at lu 0) 'hit)
+        (cons 'ok (cons (pool-with-cache pool (at lu 2)) (at lu 1)))
+        (let* ((c1 (at lu 2))
+               (rc (funcall compile-fn key)))
+          (if (eq (car rc) 'err)
+            rc
+            (let* ((handle (cdr rc))
+                   (ins (gb/cache-insert c1 key handle)))
+              (if (eq (car ins) 'err)
+                (let ((_rb (funcall free-fn handle)))
+                  ins)
+                (let* ((pair-res (cdr ins))
+                       (c2 (at pair-res 0))
+                       (evicted (at pair-res 1))
+                       (np (pool-with-cache pool c2)))
+                  (if (not (null evicted))
+                    (let ((_fr (funcall free-fn (gb/cacheentry-val evicted))))
+                      (cons 'ok (cons np handle)))
+                    (cons 'ok (cons np handle)))))))))))
+
+  ;; Commits a newly compiled handle into c1 after compile+run succeed, freeing any LRU victim.
+  (def- (commit-new-handle! !e) ((pool GraphPool) (c1 gb/GraphCache) (key str) (h any) (val any)
+                                 (free-fn (fn (any) (pair sym any) !e))) -> (pair sym any) !e
+    (let ((ins (gb/cache-insert c1 key h)))
+      (if (eq (car ins) 'err)
+        (let ((_rb (funcall free-fn h))) ins)
+        (let* ((pair-res (cdr ins))
+               (c2 (at pair-res 0))
+               (evicted (at pair-res 1))
+               (np (pool-with-cache pool c2)))
+          (if (not (null evicted))
+            (let ((_fr (funcall free-fn (gb/cacheentry-val evicted))))
+              (cons 'ok (cons np val)))
+            (cons 'ok (cons np val)))))))
+
+  ;; Buckets dims, fetches or compiles the cached plan/graph, and executes run-fn on (handle bdims).
+  ;; Rollback-safe: on a miss, never pre-evicts and frees the new handle if run-fn or insert fails.
+  ;; Returns (ok . (new-pool . run-value)) or (err . msg).
+  (def (graph-pool-run! !e) ((pool GraphPool) (dims (list i64))
+                             (compile-fn (fn ((list i64) str) (pair sym any) !e))
+                             (run-fn (fn (any (list i64)) (pair sym any) !e))
+                             (free-fn (fn (any) (pair sym any) !e))) -> (pair sym any) !e
+    (let ((rb (gb/bucket-for-shape (graphpool-policies pool) dims)))
+      (if (eq (car rb) 'err)
+        rb
+        (let* ((bdims (cdr rb))
+               (key (gb/bucket-key-str (graphpool-name pool) bdims))
+               (lu (gb/cache-lookup (graphpool-cache pool) key)))
+          (if (eq (at lu 0) 'hit)
+            (let* ((h (at lu 1))
+                   (np (pool-with-cache pool (at lu 2)))
+                   (rr (funcall run-fn h bdims)))
+              (if (eq (car rr) 'err) rr (cons 'ok (cons np (cdr rr)))))
+            (let* ((c1 (at lu 2))
+                   (rc (funcall compile-fn bdims key)))
+              (if (eq (car rc) 'err)
+                rc
+                (let* ((h (cdr rc))
+                       (rr (funcall run-fn h bdims)))
+                  (if (eq (car rr) 'err)
+                    (let ((_rb (funcall free-fn h))) rr)
+                    (commit-new-handle! pool c1 key h (cdr rr) free-fn))))))))))
+
+  ;; Best-effort loop freeing every evicted entry, returning the first error if any else (ok . freed-count).
+  (def- (free-entries-loop! !e) ((es (list gb/CacheEntry)) (free-fn (fn (any) (pair sym any) !e))
+                                 (cnt i64) (first-err any)) -> (pair sym any) !e
+    (if (null es)
+      (if (null first-err) (cons 'ok cnt) first-err)
+      (let* ((r (funcall free-fn (gb/cacheentry-val (car es))))
+             (ne (if (and (null first-err) (eq (car r) 'err)) r first-err)))
+        (free-entries-loop! (cdr es) free-fn (fx+ cnt 1) ne))))
+
+  ;; Evicts every cached entry in pool and immediately frees all handles via free-fn.
+  ;; Returns (ok . (cleared-pool . freed-count)) or (err . msg).
+  (def (graph-pool-evict-all! !e) ((pool GraphPool) (free-fn (fn (any) (pair sym any) !e))) -> (pair sym any) !e
+    (let* ((cl (gb/cache-clear (graphpool-cache pool)))
+           (np (pool-with-cache pool (at cl 1)))
+           (rf (free-entries-loop! (at cl 0) free-fn 0 nil)))
+      (if (eq (car rf) 'err) rf (cons 'ok (cons np (cdr rf))))))
+
+  ;; Returns current CacheStats snapshot (hits, misses, evictions, live size, max-entries).
+  (def graph-pool-stats ((pool GraphPool)) -> gb/CacheStats
+    (gb/cache-stats (graphpool-cache pool)))
+
+  ;; Releases all cached GPU handles owned by pool, returning (ok . (cleared-pool . freed-count)) or (err . msg).
+  (def (graph-pool-free! !e) ((pool GraphPool) (free-fn (fn (any) (pair sym any) !e))) -> (pair sym any) !e
+    (graph-pool-evict-all! pool free-fn))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared GPU upload / download / free helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Uploads a packed f32-vec as a device tensor of dtype dt ('f32, 'bf16, or 'f16).
+  (def- upload-f32v-dt! ((sess rt/RtSession) (dt sym) (fv f32-vec)) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((eq dt 'bf16) (rt/rt-upload-bf16 sess fv))
+      ((eq dt 'f16) (rt/rt-upload-f16 sess fv))
+      ((eq dt 'f32) (rt/rt-upload-f32 sess fv))
+      (t (cons 'err (cat "cuda-graph-pool: unsupported dtype " (str dt))))))
+
+  ;; Uploads a host f64 list as a device tensor of dtype dt ('f32, 'bf16, or 'f16).
+  (def- upload-f64-dt! ((sess rt/RtSession) (dt sym) (vals (list f64))) -> (pair sym any) (!io !fs !net !try)
+    (upload-f32v-dt! sess dt (f32-vec-from-list vals)))
+
+  ;; Downloads a device tensor of dtype dt to a packed f32-vec.
+  (def- download-f32v-dt! ((sess rt/RtSession) (dt sym) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (cond
+      ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+      ((eq dt 'f16) (rt/rt-download-f16 sess h))
+      ((eq dt 'f32) (rt/rt-download-f32 sess h))
+      (t (cons 'err (cat "cuda-graph-pool: unsupported dtype " (str dt))))))
+
+  ;; Converts an f32-vec to a list of f64.
+  (def- f32v->list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc) (f32v->list v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
+
+  ;; Downloads a device tensor of dtype dt to a host f64 list.
+  (def- download-f64-dt! ((sess rt/RtSession) (dt sym) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((r (cond
+               ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+               ((eq dt 'f16) (rt/rt-download-f16 sess h))
+               ((eq dt 'f32) (rt/rt-download-f32 sess h))
+               (t (cons 'err (cat "cuda-graph-pool: unsupported dtype " (str dt)))))))
+      (if (eq (car r) 'err)
+        r
+        (let ((fv (cdr r)))
+          (cons 'ok (f32v->list fv 0 (f32-vec-len fv) nil))))))
+
+  ;; Frees a list of positive device handles (best-effort cleanup).
+  (def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs)
+      t
+      (let ((_r (if (fx> (car hs) 0) (rt/rt-free sess (car hs)) nil)))
+        (free-hs! sess (cdr hs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. RecSys Jagged HSTU Shape-Bucketed CUDA-Graph Pool Adapter
+  ;; ---------------------------------------------------------------------------
+
+  ;; One cached bucket entry for a captured JaggedHstuStack + persistent x/cu input slots.
+  (struct JaggedHstuPoolEntry
+    (stack jp/JaggedHstuStack)
+    (x-buf i64)
+    (cu-buf i64)
+    (cap-total-l i64)
+    (cap-b-cnt i64))
+
+  ;; Shape-bucketed CUDA-Graph pool for variable-length Jagged HSTU stacks.
+  (struct JaggedHstuPool
+    (pool GraphPool)
+    (base-cfg pw/JaggedHstuCfg)
+    (weights (list jp/JaggedHstuLayerWeights))
+    (kcache any))
+
+  ;; Clones base-cfg with a new bucketed total-l.
+  (def- hstu-cfg-with-total-l ((cfg pw/JaggedHstuCfg) (total-l i64)) -> pw/JaggedHstuCfg
+    (pw/make-jaggedhstucfg (pw/jaggedhstucfg-dt cfg) total-l
+                           (pw/jaggedhstucfg-num-heads cfg) (pw/jaggedhstucfg-head-dim cfg)
+                           (pw/jaggedhstucfg-num-layers cfg) (pw/jaggedhstucfg-max-seq-len cfg)
+                           (pw/jaggedhstucfg-causal cfg) (pw/jaggedhstucfg-pos-bias-len cfg)
+                           (pw/jaggedhstucfg-eps cfg) (pw/jaggedhstucfg-has-qkvu-bias cfg)
+                           (pw/jaggedhstucfg-has-o-bias cfg)))
+
+  ;; Creates a validated JaggedHstuPool bucketing (total-l, b-cnt) over base-cfg and shared layer weights.
+  (def jagged-hstu-pool-create ((name str) (total-l-pol gb/BucketPolicy) (b-cnt-pol gb/BucketPolicy)
+                                (max-entries i64) (base-cfg pw/JaggedHstuCfg)
+                                (weights (list jp/JaggedHstuLayerWeights))) -> (pair sym any)
+    (let ((rp (graph-pool-create name (list total-l-pol b-cnt-pol) max-entries)))
+      (if (eq (car rp) 'err)
+        rp
+        (cons 'ok (make-jaggedhstupool (cdr rp) base-cfg weights nil)))))
+
+  ;; Releases a single JaggedHstuPoolEntry (CUDA Graph + LT_GEMM plan + persistent x/cu slots).
+  (def- free-jagged-entry! ((sess rt/RtSession) (ent any)) -> (pair sym any) (!io !net !try)
+    (let* ((r1 (jp/jagged-hstu-stack-free! sess (jaggedhstupoolentry-stack ent)))
+           (_f (free-hs! sess (list (jaggedhstupoolentry-x-buf ent) (jaggedhstupoolentry-cu-buf ent)))))
+      r1))
+
+  ;; Compiles a new JaggedHstuPoolEntry for (cap-total-l, cap-b-cnt), returning (ok . (entry . kcache1)).
+  ;; Zero-initializes x-buf before warmup/capture so compute-sanitizer initcheck sees zero uninitialized reads.
+  (def- compile-jagged-entry! ((sess rt/RtSession) (jpool JaggedHstuPool)
+                               (cap-total-l i64) (cap-b-cnt i64) (init-lens (list i64)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((cfg (hstu-cfg-with-total-l (jaggedhstupool-base-cfg jpool) cap-total-l))
+           (dm (pw/jagged-hstu-d-model cfg))
+           (dt (pw/jaggedhstucfg-dt cfg))
+           (rx (upload-f32v-dt! sess dt (f32-vec-make (fx* cap-total-l dm) 0.0))))
+      (if (eq (car rx) 'err)
+        rx
+        (let* ((x-buf (cdr rx))
+               (rcu (ja/ja-upload-cu! sess init-lens)))
+          (if (eq (car rcu) 'err)
+            (let ((_fx (rt/rt-free sess x-buf))) rcu)
+            (let* ((cu-buf (cdr rcu))
+                   (rs (jp/jagged-hstu-stack-compile! sess cfg (jaggedhstupool-weights jpool)
+                                                      x-buf cu-buf (jaggedhstupool-kcache jpool))))
+              (if (eq (car rs) 'err)
+                (let ((_fb (free-hs! sess (list x-buf cu-buf)))) rs)
+                (cons 'ok (cons (make-jaggedhstupoolentry (car (cdr rs)) x-buf cu-buf cap-total-l cap-b-cnt)
+                                (cdr (cdr rs)))))))))))
+
+  ;; Sum of an i64 list.
+  (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Resolves bucketed (act-l cap-l cap-b pad-lens) for a dynamic jagged batch.
+  (def- resolve-jagged-bucket ((jpool JaggedHstuPool) (lens (list i64))) -> (pair sym any)
+    (let* ((ps (graphpool-policies (jaggedhstupool-pool jpool)))
+           (max-sl (pw/jaggedhstucfg-max-seq-len (jaggedhstupool-base-cfg jpool)))
+           (act-l (sum-i64 lens 0))
+           (rl (gb/bucket-for-size (at ps 0) act-l)))
+      (if (eq (car rl) 'err)
+        rl
+        (let* ((cap-l (cdr rl))
+               (rmb (gb/bucket-min-jagged-b-cnt lens cap-l max-sl)))
+          (if (eq (car rmb) 'err)
+            rmb
+            (let ((rb (gb/bucket-for-size (at ps 1) (cdr rmb))))
+              (if (eq (car rb) 'err)
+                rb
+                (let* ((cap-b (cdr rb))
+                       (rpl (gb/bucket-pad-jagged-lens lens cap-l cap-b max-sl)))
+                  (if (eq (car rpl) 'err)
+                    rpl
+                    (cons 'ok (list act-l cap-l cap-b (cdr rpl))))))))))))
+
+  ;; Copies x-h into ent's input slot, updates cu_seqlens, replays ent, and runs post-fn.
+  ;; Frees x-h when owns-x is true on both success and failure.
+  (def- jagged-run-entry! ((sess rt/RtSession) (ent JaggedHstuPoolEntry)
+                           (get-x-fn (fn () (pair sym any) (!io !fs !fs-ro !net !try)))
+                           (pad-lens (list i64)) (do-sync bool) (repeat i64)
+                           (post-fn (fn (JaggedHstuPoolEntry) (pair sym any) (!io !fs-ro !net !try))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((rx (funcall get-x-fn)))
+      (if (eq (car rx) 'err)
+        rx
+        (let* ((x-h (car (cdr rx)))
+               (owns-x (cdr (cdr rx)))
+               (rcp (cg/cg-copy-into! sess x-h (jaggedhstupoolentry-x-buf ent))))
+          (if (eq (car rcp) 'err)
+            (let ((_fx (if owns-x (rt/rt-free sess x-h) nil))) rcp)
+            (let ((rcu (jp/jagged-hstu-stack-update-cu! sess (jaggedhstupoolentry-stack ent) pad-lens)))
+              (if (eq (car rcu) 'err)
+                (let ((_fx (if owns-x (rt/rt-free sess x-h) nil))) rcu)
+                (let* ((rr (jp/jagged-hstu-stack-run! sess (jaggedhstupoolentry-stack ent) do-sync repeat))
+                       (_fx (if owns-x (rt/rt-free sess x-h) nil)))
+                  (if (eq (car rr) 'err)
+                    rr
+                    (funcall post-fn ent))))))))))
+
+  ;; Transparently refreshes a stale cached entry (ERR_STALE_HANDLE) by compiling and running the
+  ;; replacement BEFORE freeing the old entry, rolling back cleanly if any refresh step fails.
+  (def- jagged-refresh-stale! ((sess rt/RtSession) (jpool JaggedHstuPool) (c-hit gb/GraphCache)
+                               (key str) (old-ent JaggedHstuPoolEntry)
+                               (cap-l i64) (cap-b i64) (pad-lens (list i64))
+                               (get-x-fn (fn () (pair sym any) (!io !fs !fs-ro !net !try)))
+                               (do-sync bool) (repeat i64)
+                               (post-fn (fn (JaggedHstuPoolEntry) (pair sym any) (!io !fs-ro !net !try))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((rc (compile-jagged-entry! sess jpool cap-l cap-b pad-lens)))
+      (if (eq (car rc) 'err)
+        rc
+        (let* ((ent2 (car (cdr rc)))
+               (kc2 (cdr (cdr rc)))
+               (rr2 (jagged-run-entry! sess ent2 get-x-fn pad-lens do-sync repeat post-fn)))
+          (if (eq (car rr2) 'err)
+            (let ((_rb (free-jagged-entry! sess ent2))) rr2)
+            (let ((ins (gb/cache-insert c-hit key ent2)))
+              (if (eq (car ins) 'err)
+                (let ((_rb (free-jagged-entry! sess ent2))) ins)
+                (let* ((pair-res (cdr ins))
+                       (c2 (at pair-res 0))
+                       (evicted (at pair-res 1))
+                       (_fo (if (not (null evicted))
+                              (free-jagged-entry! sess (gb/cacheentry-val evicted))
+                              (free-jagged-entry! sess old-ent)))
+                       (nj2 (make-jaggedhstupool (pool-with-cache (jaggedhstupool-pool jpool) c2)
+                                                 (jaggedhstupool-base-cfg jpool)
+                                                 (jaggedhstupool-weights jpool) kc2)))
+                  (cons 'ok (cons nj2 (cdr rr2)))))))))))
+
+  ;; Executes one JaggedHstuPool bucket with zero pre-eviction and full rollback on any failure.
+  ;; On miss, compiles + runs + post-processes BEFORE inserting/evicting; on failure frees the new entry.
+  (def- jagged-exec-bucket! ((sess rt/RtSession) (jpool JaggedHstuPool)
+                             (cap-l i64) (cap-b i64) (pad-lens (list i64))
+                             (get-x-fn (fn () (pair sym any) (!io !fs !fs-ro !net !try)))
+                             (do-sync bool) (repeat i64)
+                             (post-fn (fn (JaggedHstuPoolEntry) (pair sym any) (!io !fs-ro !net !try))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((pool (jaggedhstupool-pool jpool))
+           (key (gb/bucket-key-str (graphpool-name pool) (list cap-l cap-b)))
+           (lu (gb/cache-lookup (graphpool-cache pool) key)))
+      (if (eq (at lu 0) 'hit)
+        (let* ((ent (at lu 1))
+               (c-hit (at lu 2))
+               (rr (jagged-run-entry! sess ent get-x-fn pad-lens do-sync repeat post-fn)))
+          (cond
+            ((eq (car rr) 'ok)
+             (cons 'ok (cons (make-jaggedhstupool (pool-with-cache pool c-hit)
+                                                  (jaggedhstupool-base-cfg jpool)
+                                                  (jaggedhstupool-weights jpool)
+                                                  (jaggedhstupool-kcache jpool))
+                             (cdr rr))))
+            ((s/contains (str (cdr rr)) "ERR_STALE_HANDLE")
+             (jagged-refresh-stale! sess jpool c-hit key ent cap-l cap-b pad-lens get-x-fn do-sync repeat post-fn))
+            (t rr)))
+        (let* ((c1 (at lu 2))
+               (rc (compile-jagged-entry! sess jpool cap-l cap-b pad-lens)))
+          (if (eq (car rc) 'err)
+            rc
+            (let* ((ent (car (cdr rc)))
+                   (kc1 (cdr (cdr rc)))
+                   (rr (jagged-run-entry! sess ent get-x-fn pad-lens do-sync repeat post-fn)))
+              (if (eq (car rr) 'err)
+                (let ((_rb (free-jagged-entry! sess ent))) rr)
+                (let ((ins (gb/cache-insert c1 key ent)))
+                  (if (eq (car ins) 'err)
+                    (let ((_rb (free-jagged-entry! sess ent))) ins)
+                    (let* ((pair-res (cdr ins))
+                           (c2 (at pair-res 0))
+                           (evicted (at pair-res 1))
+                           (_fv (if (not (null evicted))
+                                  (free-jagged-entry! sess (gb/cacheentry-val evicted))
+                                  nil))
+                           (nj (make-jaggedhstupool (pool-with-cache pool c2)
+                                                    (jaggedhstupool-base-cfg jpool)
+                                                    (jaggedhstupool-weights jpool) kc1)))
+                      (cons 'ok (cons nj (cdr rr)))))))))))))
+
+  ;; Runs one dynamic-shape Jagged HSTU batch on a packed f32-vec with zero cons overhead.
+  ;; Returns (ok . (new-jpool . unpadded-f32-vec)) or (err . msg) with zero handle/graph leaks on error.
+  (def jagged-hstu-pool-run-f32v! ((sess rt/RtSession) (jpool JaggedHstuPool)
+                                   (x-vec f32-vec) (lens (list i64)) (do-sync bool))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((rb (resolve-jagged-bucket jpool lens)))
+      (if (eq (car rb) 'err)
+        rb
+        (let* ((act-l (at (cdr rb) 0))
+               (cap-l (at (cdr rb) 1))
+               (cap-b (at (cdr rb) 2))
+               (pad-lens (at (cdr rb) 3))
+               (cfg0 (jaggedhstupool-base-cfg jpool))
+               (dt (pw/jaggedhstucfg-dt cfg0))
+               (dm (pw/jagged-hstu-d-model cfg0))
+               (rsl (gb/make-bucket-slice-checked act-l cap-l dm)))
+          (if (eq (car rsl) 'err)
+            rsl
+            (let* ((sl (cdr rsl))
+                   (rpad (gb/bucket-slice-pad-f32v sl x-vec)))
+              (if (eq (car rpad) 'err)
+                rpad
+                (let ((padded (cdr rpad)))
+                  (jagged-exec-bucket!
+                    sess jpool cap-l cap-b pad-lens
+                    (lambda ()
+                      (let ((ru (upload-f32v-dt! sess dt padded)))
+                        (if (eq (car ru) 'err) ru (cons 'ok (cons (cdr ru) t)))))
+                    do-sync 1
+                    (lambda ((ent JaggedHstuPoolEntry))
+                      (let ((rd (download-f32v-dt! sess dt
+                                                   (jp/jaggedhstustack-x-out (jaggedhstupoolentry-stack ent)))))
+                        (if (eq (car rd) 'err) rd (gb/bucket-slice-unpad-f32v sl (cdr rd))))))))))))))
+
+  ;; Runs one dynamic-shape Jagged HSTU batch through jpool with zero-padding, in-place cu_seqlens update,
+  ;; CUDA-Graph replay, and exact unpadded output slicing. Returns (ok . (new-jpool . unpadded-f64-list)).
+  (def jagged-hstu-pool-run! ((sess rt/RtSession) (jpool JaggedHstuPool)
+                              (x-vals (list f64)) (lens (list i64)) (do-sync bool))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((rb (resolve-jagged-bucket jpool lens)))
+      (if (eq (car rb) 'err)
+        rb
+        (let* ((act-l (at (cdr rb) 0))
+               (cap-l (at (cdr rb) 1))
+               (cap-b (at (cdr rb) 2))
+               (pad-lens (at (cdr rb) 3))
+               (cfg0 (jaggedhstupool-base-cfg jpool))
+               (dt (pw/jaggedhstucfg-dt cfg0))
+               (dm (pw/jagged-hstu-d-model cfg0))
+               (rsl (gb/make-bucket-slice-checked act-l cap-l dm)))
+          (if (eq (car rsl) 'err)
+            rsl
+            (let* ((sl (cdr rsl))
+                   (rpad (gb/bucket-slice-pad-f64 sl x-vals)))
+              (if (eq (car rpad) 'err)
+                rpad
+                (let ((padded (cdr rpad)))
+                  (jagged-exec-bucket!
+                    sess jpool cap-l cap-b pad-lens
+                    (lambda ()
+                      (let ((ru (upload-f64-dt! sess dt padded)))
+                        (if (eq (car ru) 'err) ru (cons 'ok (cons (cdr ru) t)))))
+                    do-sync 1
+                    (lambda ((ent JaggedHstuPoolEntry))
+                      (let ((rd (download-f64-dt! sess dt
+                                                  (jp/jaggedhstustack-x-out (jaggedhstupoolentry-stack ent)))))
+                        (if (eq (car rd) 'err) rd (gb/bucket-slice-unpad-f64 sl (cdr rd))))))))))))))
+
+  ;; Fast device-handle replay step for benchmarking steady-state pooled hit latency without host packing.
+  ;; Returns (ok . (new-jpool . out-handle)) or (err . msg) with zero leaks on error.
+  (def jagged-hstu-pool-replay-step! ((sess rt/RtSession) (jpool JaggedHstuPool)
+                                      (x-pad-h i64) (pad-lens (list i64))
+                                      (cap-l i64) (cap-b i64) (do-sync bool) (repeat i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (jagged-exec-bucket!
+      sess jpool cap-l cap-b pad-lens
+      (lambda () (cons 'ok (cons x-pad-h nil)))
+      do-sync repeat
+      (lambda ((ent JaggedHstuPoolEntry))
+        (cons 'ok (jp/jaggedhstustack-x-out (jaggedhstupoolentry-stack ent))))))
+
+  ;; Returns current CacheStats for jpool.
+  (def jagged-hstu-pool-stats ((jpool JaggedHstuPool)) -> gb/CacheStats
+    (graph-pool-stats (jaggedhstupool-pool jpool)))
+
+  ;; Frees all cached JaggedHstuStack graphs, plans, and persistent device slots in jpool.
+  (def jagged-hstu-pool-free! ((sess rt/RtSession) (jpool JaggedHstuPool)) -> (pair sym any) (!io !net !try)
+    (let ((rf (graph-pool-free! (jaggedhstupool-pool jpool)
+                                (lambda ((ent any)) (free-jagged-entry! sess ent)))))
+      (if (eq (car rf) 'err)
+        rf
+        (cons 'ok (cons (make-jaggedhstupool (car (cdr rf)) (jaggedhstupool-base-cfg jpool)
+                                             (jaggedhstupool-weights jpool) (jaggedhstupool-kcache jpool))
+                        (cdr (cdr rf)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. RecSys Dense Auto-Exec Shape-Bucketed Inference Pool Adapter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shape-bucketed CUDA-Graph inference pool over ml.recsys_auto_exec for variable-batch dense RecSys blocks.
+  (struct DenseRecSysPool
+    (pool GraphPool)
+    (arch str)
+    (block-builder (fn (i64) rag/RecSysBlockSpec)))
+
+  ;; Validates that a block spec is an inference block (train=nil); padded tail rows cannot be safely
+  ;; batch-reduced during training without per-op masking.
+  (def- check-dense-infer-spec ((ctx str) (spec any)) -> str
+    (cond
+      ((not (rag/recsysblockspec-p spec))
+       (cat ctx ": block-builder must return a RecSysBlockSpec"))
+      ((rag/recsysblockspec-train spec)
+       (cat ctx ": training blocks (train=t) are not supported in DenseRecSysPool because padded tail rows "
+            "would pollute batch-reduced losses and gradients; use inference blocks (train=nil)"))
+      (t "")))
+
+  ;; Creates a validated inference-only DenseRecSysPool bucketing batch size via batch-pol.
+  ;; Fails closed if block-builder produces a training block (train=t).
+  (def dense-recsys-pool-create ((name str) (batch-pol gb/BucketPolicy) (max-entries i64)
+                                 (arch str) (block-builder (fn (i64) rag/RecSysBlockSpec))) -> (pair sym any)
+    (let ((rp (graph-pool-create name (list batch-pol) max-entries)))
+      (if (eq (car rp) 'err)
+        rp
+        (let* ((probe (funcall block-builder (gb/bucketpolicy-min-size batch-pol)))
+               (se (check-dense-infer-spec "dense-recsys-pool-create" probe)))
+          (if (not (equal se ""))
+            (cons 'err se)
+            (cons 'ok (make-denserecsyspool (cdr rp) arch block-builder)))))))
+
+  ;; Compiles one inference RecSysBlockSpec for cap-b, rejecting train=t fail-closed.
+  (def- dense-compile-checked! ((sess rt/RtSession) (dpool DenseRecSysPool) (cap-b i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((spec (funcall (denserecsyspool-block-builder dpool) cap-b))
+           (se (check-dense-infer-spec "dense-recsys-pool" spec)))
+      (if (not (equal se ""))
+        (cons 'err se)
+        (rae/recsys-auto-compile-arch! sess spec (denserecsyspool-arch dpool)))))
+
+  ;; Runs a pooled dense RecSys inference block on already-padded device handles (supports any output
+  ;; layout, including task-major [T, cap-rows] MMoE/PLE logits). Rollback-safe on any error.
+  ;; Returns (ok . (new-dpool . out-handles)) or (err . msg).
+  (def dense-recsys-pool-run-handles! ((sess rt/RtSession) (dpool DenseRecSysPool)
+                                       (actual-rows i64) (cap-in-hs (list i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rr (graph-pool-run!
+                (denserecsyspool-pool dpool) (list actual-rows)
+                (lambda ((bdims (list i64)) (_k str))
+                  (dense-compile-checked! sess dpool (car bdims)))
+                (lambda ((h any) (_bdims (list i64)))
+                  (rae/recsys-auto-run! sess h cap-in-hs))
+                (lambda ((h any))
+                  (rae/recsys-auto-free! sess h)))))
+      (if (eq (car rr) 'err)
+        rr
+        (cons 'ok (cons (make-denserecsyspool (car (cdr rr)) (denserecsyspool-arch dpool)
+                                              (denserecsyspool-block-builder dpool))
+                        (cdr (cdr rr)))))))
+
+  ;; Runs a variable-batch dense RecSys inference block with [cap-rows, out-cols] batch-major output
+  ;; (e.g. DCN-V2 or Swish-LN), zero-padding inputs and extracting the exact unpadded prefix.
+  ;; Rollback-safe across compile, run, download, and unpad (zero handle leaks on any error).
+  ;; Returns (ok . (new-dpool . unpadded-f64-list)) or (err . msg).
+  (def dense-recsys-pool-run! ((sess rt/RtSession) (dpool DenseRecSysPool) (dt sym)
+                               (actual-rows i64) (in-cols i64) (out-cols i64)
+                               (x-vals (list f64)) (extra-in-hs (list i64)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((pol (car (graphpool-policies (denserecsyspool-pool dpool))))
+           (rb (gb/bucket-for-size pol actual-rows)))
+      (if (eq (car rb) 'err)
+        rb
+        (let* ((cap-rows (cdr rb))
+               (rsl-in (gb/make-bucket-slice-checked actual-rows cap-rows in-cols))
+               (rsl-out (gb/make-bucket-slice-checked actual-rows cap-rows out-cols)))
+          (cond
+            ((eq (car rsl-in) 'err) rsl-in)
+            ((eq (car rsl-out) 'err) rsl-out)
+            (t
+             (let* ((sl-out (cdr rsl-out))
+                    (rpad (gb/bucket-slice-pad-f64 (cdr rsl-in) x-vals)))
+               (if (eq (car rpad) 'err)
+                 rpad
+                 (let ((ru (upload-f64-dt! sess dt (cdr rpad))))
+                   (if (eq (car ru) 'err)
+                     ru
+                     (let* ((hx (cdr ru))
+                            (rr (graph-pool-run!
+                                  (denserecsyspool-pool dpool) (list actual-rows)
+                                  (lambda ((bdims (list i64)) (_k str))
+                                    (dense-compile-checked! sess dpool (car bdims)))
+                                  (lambda ((h any) (_bdims (list i64)))
+                                    (let ((ro (rae/recsys-auto-run! sess h (cons hx extra-in-hs))))
+                                      (if (eq (car ro) 'err)
+                                        ro
+                                        (let* ((out-hs (cdr ro))
+                                               (rd (download-f64-dt! sess dt (car out-hs)))
+                                               (_fo (free-hs! sess out-hs)))
+                                          (if (eq (car rd) 'err)
+                                            rd
+                                            (gb/bucket-slice-unpad-f64 sl-out (cdr rd)))))))
+                                  (lambda ((h any))
+                                    (rae/recsys-auto-free! sess h))))
+                            (_fx (rt/rt-free sess hx)))
+                       (if (eq (car rr) 'err)
+                         rr
+                         (cons 'ok (cons (make-denserecsyspool (car (cdr rr)) (denserecsyspool-arch dpool)
+                                                               (denserecsyspool-block-builder dpool))
+                                         (cdr (cdr rr))))))))))))))))
+
+  ;; Returns current CacheStats for dpool.
+  (def dense-recsys-pool-stats ((dpool DenseRecSysPool)) -> gb/CacheStats
+    (graph-pool-stats (denserecsyspool-pool dpool)))
+
+  ;; Frees all cached RecSysAutoHandles owned by dpool, returning (ok . (cleared-dpool . freed-count)).
+  (def dense-recsys-pool-free! ((sess rt/RtSession) (dpool DenseRecSysPool)) -> (pair sym any) (!io !net !try)
+    (let ((rf (graph-pool-free! (denserecsyspool-pool dpool)
+                                (lambda ((h any)) (rae/recsys-auto-free! sess h)))))
+      (if (eq (car rf) 'err)
+        rf
+        (cons 'ok (cons (make-denserecsyspool (car (cdr rf)) (denserecsyspool-arch dpool)
+                                              (denserecsyspool-block-builder dpool))
+                        (cdr (cdr rf))))))))
