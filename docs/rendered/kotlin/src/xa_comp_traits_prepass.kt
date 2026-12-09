@@ -2422,7 +2422,8 @@ fun xaOpRequiredCap(hname0: Any?): Any? {
                         nm == "sys-lstat" ||
                         nm == "sys-readlink" ||
                         nm == "sys-getcwd" ||
-                        nm == "sys-random-bytes") -> {
+                        nm == "sys-random-bytes" ||
+                        nm == "secret-slot-random") -> {
                         return "fs-ro"
                     }
                     (nm == "sys-mkdir" || nm == "sys-rename" || nm == "sys-unlink") -> {
@@ -3245,6 +3246,12 @@ fun xaStaticFixExprP(expr: Any?, pfix: Any?, funs: Any?): Any? {
                             "bytes-find-byte",
                             "bytes-crc32c",
                             "bytes-find-html-special",
+                            "crc32c-str",
+                            "crc32c-u8-vec",
+                            "crc32-ieee-str",
+                            "crc32-ieee-u8-vec",
+                            "adler32-update",
+                            "adler32-combine",
                             "slice-len",
                             "slice-ref",
                             "f64-vec-len",

@@ -1102,13 +1102,15 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_aes256_gcm_seal") or
         al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") or
         al_equal(name, "rt_b_bytes_aes256_gcm_seal_iv") or
-        al_equal(name, "rt_b_bytes_chacha20_poly1305_seal")):
+        al_equal(name, "rt_b_bytes_chacha20_poly1305_seal") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_siv_seal")):
         return "aead-seal"
     elif (al_equal(name, "rt_b_bytes_aes128_gcm_open") or
         al_equal(name, "rt_b_bytes_aes256_gcm_open") or
         al_equal(name, "rt_b_bytes_aes128_gcm_open_iv") or
         al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") or
-        al_equal(name, "rt_b_bytes_chacha20_poly1305_open")):
+        al_equal(name, "rt_b_bytes_chacha20_poly1305_open") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_siv_open")):
         return "aead-open"
     elif al_equal(name, "rt_b_bytes_modexp_ct"):
         return "modexp"

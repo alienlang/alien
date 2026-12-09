@@ -742,8 +742,13 @@
       (store i64 ctx 56 (if (== isdec 0) (+ outp ilen) (+ inp ilen)))
       (store i64 ctx 64 isdec)
       (store i64 ctx 72 (ptr->i64 otk))
-      (store i64 ctx 80 (call "rt_w1d_aead_hw_flags"))
-      (let ((rc i64 (call "rt_aead_chacha20_avx2" (ptr->i64 ctx))))
+      (let ((fl i64 (call "rt_w1d_aead_hw_flags"))
+            (rc i64 -1))
+        (store i64 ctx 80 fl)
+        (if (!= (and fl 16) 0)
+          (set! rc (call "rt_aead_chacha20_avx512" (ptr->i64 ctx))))
+        (if (< rc 0)
+          (set! rc (call "rt_aead_chacha20_avx2" (ptr->i64 ctx))))
         (store i64 otk 0 0) (store i64 otk 8 0) (store i64 otk 16 0) (store i64 otk 24 0)
         (store i64 otk 32 0) (store i64 otk 40 0) (store i64 otk 48 0) (store i64 otk 56 0)
         (ret rc)))
@@ -1818,12 +1823,15 @@
           (store i64 p 0 v)
           (ret v))))
 
-    ;; Compress `n` consecutive 128-byte blocks at `blk` into `st` (hardware leaf when available).
+    ;; Compress `n` consecutive 128-byte blocks at `blk` into `st` (AVX-512VL 4-word leaf, else BMI2/A64 HW leaf).
     (routine "rt_w1d_sha512_blocks" ((st ptr) (blk i64) (n i64)) -> ()
       (attrs noguard)
       (let ((kp ptr (i64->ptr (val->i64 (data "rt_d_sha512_k"))))
+            (fl i64 (call "rt_w1d_sha512_hw_flags"))
             (i i64 0))
-        (if (and (> n 0) (!= (and (call "rt_w1d_sha512_hw_flags") 2) 0))
+        (if (and (> n 0) (!= (and fl 4) 0))
+          (if (== (call "rt_sha512_blocks_avx512" (ptr->i64 st) blk n (ptr->i64 kp)) 1) (set! i n)))
+        (if (and (< i n) (!= (and fl 2) 0))
           (if (== (call "rt_sha512_blocks_hw" (ptr->i64 st) blk n (ptr->i64 kp)) 1) (set! i n)))
         (while (< i n)
           (call-void "rt_w1d_sha512_block_sw" st (+ blk (shl i 7)) kp)
@@ -2904,9 +2912,10 @@
                 (xa-append-fast (xa-air-rt-w1d-ecc-straus)
                   (xa-append-fast (xa-air-rt-w1d-ecc-dispatch) (xa-air-rt-w1d-ecc-vm-entry)))))))))))
 
-;; Portable stubs for the 21 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+;; Portable stubs for the 24 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 (def xa-air-rt-w1d-aead-nonx64-stubs ()
-  '(
+  (xa-append-fast (xa-air-rt-w1d-simd-x64-stubs)
+    '(
     (routine "rt_sha512_hw_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 1))
     (routine "rt_sha512_blocks_hw" ((st i64) (blk i64) (n i64) (kp i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_aead_hw_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 1))
@@ -2933,13 +2942,14 @@
     (routine "rt_fe25519_ed_dbl_hw" ((pp i64) (cnt i64) (wt i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_fe25519_ed_add_hw" ((pp i64) (qp i64) (neg i64) (fl i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_ecc_lookup_hw" ((dp i64) (tp i64) (c i64) (e i64) (k i64)) -> (i64) (attrs noguard) (ret 0))
-  ))
+  )))
 
 ;; Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
 ;; hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
 ;; with the builtins that call them).
 (def xa-air-rt-w1d-aead-a64-stubs ()
-  '(
+  (xa-append-fast (xa-air-rt-w1d-simd-x64-stubs)
+    '(
     (routine "rt_sha512_hw_probe" ((dummy i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 1))
     (routine "rt_sha512_blocks_hw" ((st i64) (blk i64) (n i64) (kp i64)) -> (i64)
       (attrs noguard noinline a64-aead-hw)
@@ -2969,18 +2979,13 @@
     (routine "rt_fe25519_ed_dbl_hw" ((pp i64) (cnt i64) (wt i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_fe25519_ed_add_hw" ((pp i64) (qp i64) (neg i64) (fl i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_ecc_lookup_hw" ((dp i64) (tp i64) (c i64) (e i64) (k i64)) -> (i64) (attrs noguard) (ret 0))
-  ))
+  )))
 
 ;; Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.
 (def xa-air-rt-w1d-aead-routines ()
-  (xa-append-fast (xa-air-rt-w1d-aead-aes-sw)
-    (xa-append-fast (xa-air-rt-w1d-aead-ghash-sw)
-      (xa-append-fast (xa-air-rt-w1d-aead-gcm-sw)
-        (xa-append-fast (xa-air-rt-w1d-aead-chacha-sw)
-          (xa-append-fast (xa-air-rt-w1d-aead-poly1305)
-            (xa-append-fast (xa-air-rt-w1d-aead-aes-dispatch)
-              (xa-append-fast (xa-air-rt-w1d-aead-aes-builtins)
-                (xa-append-fast (xa-air-rt-w1d-aead-cc-builtins)
-                  (xa-append-fast (xa-air-rt-w1d-keccak-routines)
-                    (xa-append-fast (xa-air-rt-w1d-pq-ntt-routines)
-                      (xa-append-fast (xa-air-rt-w1d-sha512-routines) (xa-air-rt-w1d-ecc-routines)))))))))))))
+  (xa-append-fast (xa-air-rt-w1d-aead-aes-sw) (xa-append-fast (xa-air-rt-w1d-aead-ghash-sw)
+    (xa-append-fast (xa-air-rt-w1d-aead-gcm-sw) (xa-append-fast (xa-air-rt-w1d-aead-chacha-sw)
+      (xa-append-fast (xa-air-rt-w1d-aead-poly1305) (xa-append-fast (xa-air-rt-w1d-aead-aes-dispatch)
+        (xa-append-fast (xa-air-rt-w1d-aead-aes-builtins) (xa-append-fast (xa-air-rt-w1d-aead-cc-builtins)
+          (xa-append-fast (xa-air-rt-w1d-keccak-routines) (xa-append-fast (xa-air-rt-w1d-pq-ntt-routines)
+            (xa-append-fast (xa-air-rt-w1d-sha512-routines) (xa-air-rt-w1d-ecc-routines)))))))))))))

@@ -1260,13 +1260,15 @@ func xctRtKind(_ name: String) -> Any? {
         name == "rt_b_bytes_aes256_gcm_seal" ||
         name == "rt_b_bytes_aes128_gcm_seal_iv" ||
         name == "rt_b_bytes_aes256_gcm_seal_iv" ||
-        name == "rt_b_bytes_chacha20_poly1305_seal") {
+        name == "rt_b_bytes_chacha20_poly1305_seal" ||
+        name == "rt_b_bytes_aes256_gcm_siv_seal") {
         return "aead-seal"
     } else if (name == "rt_b_bytes_aes128_gcm_open" ||
         name == "rt_b_bytes_aes256_gcm_open" ||
         name == "rt_b_bytes_aes128_gcm_open_iv" ||
         name == "rt_b_bytes_aes256_gcm_open_iv" ||
-        name == "rt_b_bytes_chacha20_poly1305_open") {
+        name == "rt_b_bytes_chacha20_poly1305_open" ||
+        name == "rt_b_bytes_aes256_gcm_siv_open") {
         return "aead-open"
     } else if name == "rt_b_bytes_modexp_ct" {
         return "modexp"

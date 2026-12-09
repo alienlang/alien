@@ -579,12 +579,20 @@
            ((w3 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! w2 l-eo) 2 24) l-efr))
            ((w4 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! w3 l-efr) l-segs) (we/OP-I32-NE)) 1))
            ((w5 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! w4 l-eo) 2 28) l-usz))
-           ;; Guard against hostile/corrupt usz == 0 so ev_idx strictly advances every iteration.
+           ;; Guard against hostile/corrupt usz == 0 or usz > staged - ev_idx so ev_idx advances safely without OOB/wrap.
            ((w5b !strbuf) (we/sb-lset!
                             (we/sb-select!
                               (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-i32-c! w5 1) l-usz) l-usz) (we/OP-I32-EQZ)))
                             l-usz))
-           ((w6 !strbuf) (we/sb-lset! (we/sb-i32-ld16u! (we/sb-lget! w5b l-eo) 1 0) l-kd))
+           ((w5c !strbuf) (we/sb-lset!
+                            (we/sb-op! (we/sb-lget! (we/sb-lget! w5b l-staged) l-evidx) (we/OP-I32-SUB))
+                            l-j))
+           ((w5d !strbuf) (we/sb-lset!
+                            (we/sb-select!
+                              (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! w5c l-j) l-usz) l-usz) l-j)
+                                         (we/OP-I32-GT-U)))
+                            l-usz))
+           ((w6 !strbuf) (we/sb-lset! (we/sb-i32-ld16u! (we/sb-lget! w5d l-eo) 1 0) l-kd))
            ((w7 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! w6 l-eo) 2 4) l-tg))
            ((w8 !strbuf) (we/sb-lset! (we/sb-f64-ld! (we/sb-lget! w7 l-eo) 3 16) l-val))
            ;; kd == 1: single param
@@ -644,7 +652,7 @@
            (pl1 (cdr p6))
            (sc (ex/pool-scr pl1))
            ;; header + frames checks
-           ((s0 !strbuf) (we/sb-if! (we/sb-op! (wrt/emit-check-slab! (strbuf-new 2048) p wml) (we/OP-I32-EQZ)) (we/WT-VOID)))
+           ((s0 !strbuf) (we/sb-if! (we/sb-op! (wrt/emit-check-slab! (strbuf-new 4096) p wml) (we/OP-I32-EQZ)) (we/WT-VOID)))
            ((s1 !strbuf) (we/sb-end! (we/sb-ret! (we/sb-i32-c! s0 (sc/ADSP-ERR-SLAB)))))
            ((s2 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s1 0) mf) (we/OP-I32-GT-U)) (we/WT-VOID)))
            ((s3 !strbuf) (we/sb-end! (we/sb-ret! (we/sb-i32-c! (wrt/emit-bump-stat! s2 p wml (sc/STAT-REJECTED-CALLS) -1 1)

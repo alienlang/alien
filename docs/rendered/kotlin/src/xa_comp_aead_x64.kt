@@ -2906,6 +2906,7 @@ private fun xaRtSha512ProbeOnto(acc: Any?): Any? {
     return xaAsm(
         acc,
         label("rt_sha512_hw_probe"),
+        xorRr(11L, 11L),
         movRrip(8L, "rt_cli_envp"),
         cmpRi(8L, 0L),
         jcc("e", ".Lshap_cpuid"),
@@ -2939,14 +2940,24 @@ private fun xaRtSha512ProbeOnto(acc: Any?): Any? {
         label(".Lshap_env_hit"),
         movzxRm8(0L, 9L, 0L),
         cmpRi(0L, 49L),
-        jcc("ne", ".Lshap_env_lp"),
+        jcc("ne", ".Lshap_env_chk2"),
         movzxRm8(0L, 9L, 1L),
         cmpRi(0L, 0L),
         jcc("ne", ".Lshap_env_lp"),
         addRi(4L, 24L),
         movRi(0L, 1L),
         ret(),
+        label(".Lshap_env_chk2"),
+        cmpRi(0L, 50L),
+        jcc("ne", ".Lshap_env_lp"),
+        movzxRm8(0L, 9L, 1L),
+        cmpRi(0L, 0L),
+        jcc("ne", ".Lshap_env_lp"),
+        movRi(11L, 1L),
+        jmp(".Lshap_env_done"),
         label(".Lshap_env_none"),
+        xorRr(11L, 11L),
+        label(".Lshap_env_done"),
         addRi(4L, 24L),
         label(".Lshap_cpuid"),
         push(3L),
@@ -2959,6 +2970,7 @@ private fun xaRtSha512ProbeOnto(acc: Any?): Any? {
         jcc("ne", ".Lshap_done"),
         xorRr(1L, 1L),
         xgetbv(),
+        movRr(10L, 0L),
         andRi(0L, 6L),
         cmpRi(0L, 6L),
         jcc("ne", ".Lshap_done"),
@@ -2970,10 +2982,21 @@ private fun xaRtSha512ProbeOnto(acc: Any?): Any? {
         movRi(0L, 7L),
         xorRr(1L, 1L),
         cpuid(),
+        movRr(9L, 3L),
         andRi(3L, 264L),
         cmpRi(3L, 264L),
         jcc("ne", ".Lshap_done"),
         movRi(8L, 3L),
+        testRr(11L, 11L),
+        jcc("ne", ".Lshap_done"),
+        andRi(10L, 230L),
+        cmpRi(10L, 230L),
+        jcc("ne", ".Lshap_done"),
+        movRi(0L, 3221291040L),
+        andRr(9L, 0L),
+        cmpRr(9L, 0L),
+        jcc("ne", ".Lshap_done"),
+        movRi(8L, 7L),
         label(".Lshap_done"),
         pop(3L),
         movRr(0L, 8L),
@@ -4093,6 +4116,13 @@ fun xaRtAeadNeededP(rtNames: Any?): Any? {
         (xaSbHasP("rt_b_bytes_aes256_gcm_open_iv", rtNames)) != null ||
         (xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames)) != null ||
         (xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames)) != null ||
+        (xaSbHasP("rt_b_bytes_aes256_gcm_siv_seal", rtNames)) != null ||
+        (xaSbHasP("rt_b_bytes_aes256_gcm_siv_open", rtNames)) != null ||
+        (xaSbHasP("rt_b_secret_slot_aead_seal", rtNames)) != null ||
+        (xaSbHasP("rt_b_secret_slot_aead_open", rtNames)) != null ||
+        (xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames)) != null ||
+        (xaSbHasP("rt_b_secret_slot_hmac_into", rtNames)) != null ||
+        (xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames)) != null ||
         (xaSbHasP("rt_b_bytes_sha512", rtNames)) != null ||
         (xaSbHasP("rt_b_bytes_sha384", rtNames)) != null ||
         (xaSbHasP("rt_w1d_pqc_hw_flags", rtNames)) != null)
@@ -4100,22 +4130,25 @@ fun xaRtAeadNeededP(rtNames: Any?): Any? {
 
 // Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 fun xaRtAeadX64Ir(): Any? {
-    return reverse(
-        run {
-            val __th_1 = null
-            val __th_2 = xaRtAeadProbeOnto(__th_1)
-            val __th_3 = xaRtAeadEcbOnto(__th_2)
-            val __th_4 = xaRtAeadGcm128Onto(__th_3)
-            val __th_5 = xaRtAeadGcm256Onto(__th_4)
-            val __th_6 = xaRtAeadChacha20Onto(__th_5)
-            val __th_7 = xaRtSha512ProbeOnto(__th_6)
-            val __th_8 = xaRtSha512BlocksOnto(__th_7)
-            val __th_9 = xaRtPqcProbeOnto(__th_8)
-            val __th_10 = xaRtKeccak1xOnto(__th_9)
-            val __th_11 = xaRtKeccak4xOnto(__th_10)
-            val __th_12 = xaRtNttAvx2Onto(__th_11)
-            xaRtPqmulAvx2Onto(__th_12)
-        }
+    return xaAppendFast(
+        reverse(
+            run {
+                val __th_1 = null
+                val __th_2 = xaRtAeadProbeOnto(__th_1)
+                val __th_3 = xaRtAeadEcbOnto(__th_2)
+                val __th_4 = xaRtAeadGcm128Onto(__th_3)
+                val __th_5 = xaRtAeadGcm256Onto(__th_4)
+                val __th_6 = xaRtAeadChacha20Onto(__th_5)
+                val __th_7 = xaRtSha512ProbeOnto(__th_6)
+                val __th_8 = xaRtSha512BlocksOnto(__th_7)
+                val __th_9 = xaRtPqcProbeOnto(__th_8)
+                val __th_10 = xaRtKeccak1xOnto(__th_9)
+                val __th_11 = xaRtKeccak4xOnto(__th_10)
+                val __th_12 = xaRtNttAvx2Onto(__th_11)
+                xaRtPqmulAvx2Onto(__th_12)
+            }
+        ),
+        xaRtAeadSimdX64Ir()
     )
 }
 

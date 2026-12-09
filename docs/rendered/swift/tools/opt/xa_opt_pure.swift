@@ -191,6 +191,14 @@ func xaoPureOpP(_ sym: Any?) -> Any? {
         return true
     case "u8-vec-sum":
         return true
+    case "crc32-ieee-str":
+        return true
+    case "crc32-ieee-u8-vec":
+        return true
+    case "adler32-update":
+        return true
+    case "adler32-combine":
+        return true
     default:
         return nil
     }
