@@ -115,11 +115,11 @@
             (dt (fx- (sys-time-ns) t0)))
        (bench-native-comp100 d3 src strip 0 (fx- k 1) (cons dt acc))))))
 
-;; Sample strip render + full bytewise self-check at 1280x36 in nanoseconds.
+;; Sample strip render + full bytewise self-check at 1280x40 in nanoseconds.
 (def- bench-native-strip ((fb paint/UiFramebuffer) (st disp/UiStrip) (k i64) (acc (list i64))) -> (list i64) !io
   (if (fx<= k 0) (sort-i64 acc)
     (let* ((t0 (sys-time-ns))
-           (_ok (paint/os-paint-strip-verify fb 36 st "12:00"))
+           (_ok (paint/os-paint-strip-verify fb 40 st "12:00"))
            (dt (fx- (sys-time-ns) t0)))
       (bench-native-strip fb st (fx- k 1) (cons dt acc)))))
 
@@ -187,9 +187,9 @@
                      (list (disp/os-display-strip-slot 0 "AlienPic") (disp/os-display-strip-idle-slot 1)
                            (disp/os-display-strip-idle-slot 2) (disp/os-display-strip-idle-slot 3))
                      (vec 6 1 1 2)))
-         (ref-strip (paint/os-paint-strip-scratch 1280 36 st-strip "12:00"))
+         (ref-strip (paint/os-paint-strip-scratch 1280 40 st-strip "12:00"))
          ((fb-px0 !u8-vec) (u8-vec-make (fx* (fx* 1280 800) 4) 17))
-         ((fb-px1 !u8-vec) (u8-vec-blit-2d fb-px0 0 (fx* 1280 4) ref-strip 0 (fx* 1280 4) (fx* 1280 4) 36))
+         ((fb-px1 !u8-vec) (u8-vec-blit-2d fb-px0 0 (fx* 1280 4) ref-strip 0 (fx* 1280 4) (fx* 1280 4) 40))
          (fb-strip (paint/make-uiframebuffer 1280 800 fb-px1))
          ;; Run native x86-64 -O2 samples
          (_w1 (root6-batch 0 10000 0))

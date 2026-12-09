@@ -100,17 +100,17 @@
                (list (disp/os-display-strip-slot 0 "AlienPic") (disp/os-display-strip-idle-slot 1)
                      (disp/os-display-strip-idle-slot 2) (disp/os-display-strip-idle-slot 3))
                (vec 6 1 1 2)))
-         (ref (paint/os-paint-strip-scratch 1280 36 st "12:00"))
+         (ref (paint/os-paint-strip-scratch 1280 40 st "12:00"))
          (fb (paint/os-paint-fb-new 1280 800 (paint/os-paint-rgba 13 17 23)))
          ((px !u8-vec) (u8-vec-make (fx* (fx* 1280 800) 4) 17))
-         ((px1 !u8-vec) (u8-vec-blit-2d px 0 (fx* 1280 4) ref 0 (fx* 1280 4) (fx* 1280 4) 36))
+         ((px1 !u8-vec) (u8-vec-blit-2d px 0 (fx* 1280 4) ref 0 (fx* 1280 4) (fx* 1280 4) 40))
          (fb1 (paint/make-uiframebuffer 1280 800 px1)))
     (strip-loop fb1 st 0 n 0)))
 
 ;; Loop helper for bench-strip (renders scratch strip and runs full bytewise self-check).
 (def- strip-loop ((fb paint/UiFramebuffer) (st disp/UiStrip) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc
-    (let ((ok (paint/os-paint-strip-verify fb 36 st "12:00")))
+    (let ((ok (paint/os-paint-strip-verify fb 40 st "12:00")))
       (strip-loop fb st (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
 
 ;; Export 7: Shutter-to-still 1280x720 RGB PNG encode via png_enc (level 1 fast filter).
