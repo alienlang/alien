@@ -1,0 +1,311 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_a100_8b_grpo_oss_parity_test.aln -- MSL GRPO/DPO Parity
+;;;
+;;; Certifies single-GPU DPO + GRPO RL post-training with real numerical parity:
+;;;   1. Pure-host f64 GRPO group-relative advantage normalization parity
+;;;   2. Pure-host f64 DPO pair-weight API parity (calling rl/rl-dpo-pair-weights!)
+;;;   3. 2-layer live GPU 2-step DPO: actual downloaded L2(delta_LoRA_B) > 1e-6,
+;;;      non-NaN f64-finite-p loss, and step-2 post-init non-trivial margin
+;;;   4. 2-layer live GPU GRPO: live rl-rollout-generate! tokens in [0, V) +
+;;;      actual downloaded L2(delta_LoRA_B) > 1e-6 + finite loss
+;;;   5. active_handles == 0 at exit (zero leak)
+;;;   6. Fail-closed results JSON schema, medians, speedups, and script SHA-256
+;;;
+;;; Requires 1 CUDA GPU. Prints [SKIP] and exits 0 on CPU-only hosts.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_qlora :as ql)
+(import ml.llama3_rl_posttrain :as rl)
+(import ml.math_pure :as mp)
+
+;; Unwraps (ok . v) or fails with context label.
+(def- must ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok) (cdr res)
+    (error (cat "FAIL [" label "]: " (str (cdr res))))))
+
+;; Asserts cond-v is true, raising label otherwise.
+(def- check! ((label str) (cond-v bool)) -> bool
+  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
+
+;; Reads --flag value from argv list.
+(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag dflt))))
+
+;; Parses i64 from string with default.
+(def- parse-i64 ((st str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
+
+;; Returns active_handles count from the daemon.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1))
+
+;; Absolute value of f64.
+(def- f64abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Computes L2 norm of (a - b) across all elements of two f32-vecs.
+(def- l2-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) (f64sqrt acc)
+    (let ((d (f64- (f64 (at a i)) (f64 (at b i)))))
+      (l2-diff a b (fx+ i 1) n (f64+ acc (f64* d d))))))
+
+;; Fills a mutable f32-vec from an f64 list.
+(def- fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v
+    (let (((v1 !f32-vec) (put v i (car xs))))
+      (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Returns the first trainable QloraProj handle of layer 0.
+(def- first-lora-b ((model ql/QloraModel)) -> i64
+  (let* ((l0 (nth 0 (ql/qloramodel-layers model)))
+         (p0 (nth 0 (ql/qloralayer-projs l0))))
+    (ql/qloraproj-b p0)))
+
+;; Generates deterministic synthetic token IDs.
+(def- synth-tokens ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc
+    (synth-tokens (fx- n 1) (cons (fx+ 10 (fxmod n 200)) acc))))
+
+;; Verifies every token id in a flat list lies in [0, vocab).
+(def- check-tokens-range! ((toks (list i64)) (vocab i64)) -> bool
+  (if (null toks) t
+    (let ((id (car toks)))
+      (check! "rollout token in [0, V)" (and (fx>= id 0) (fx< id vocab)))
+      (check-tokens-range! (cdr toks) vocab))))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Pure-host f64 GRPO advantage normalization
+;; ---------------------------------------------------------------------------
+
+;; Verifies rl/rl-grpo-advantages against pure-host f64 reference.
+(def- test-grpo-advantages! () -> bool !io
+  (print-err "  Test GRPO advantage normalization (f64 parity)...")
+  (let* ((rewards (list 1.0 0.25 (f64- 0.0 0.5) 0.75))
+         (advs (rl/rl-grpo-advantages rewards 4))
+         (mean 0.375)
+         (var (f64/ (f64+ (f64+ (f64* 0.625 0.625) (f64* 0.125 0.125))
+                          (f64+ (f64* 0.875 0.875) (f64* 0.375 0.375))) 4.0))
+         (denom (f64+ (f64sqrt var) 0.000001))
+         (ref0 (f64/ (f64- 1.0 mean) denom))
+         (ref1 (f64/ (f64- 0.25 mean) denom))
+         (ref2 (f64/ (f64- (f64- 0.0 0.5) mean) denom))
+         (ref3 (f64/ (f64- 0.75 mean) denom)))
+    (check! "adv[0] parity" (f64< (f64abs (f64- (nth 0 advs) ref0)) 0.00001))
+    (check! "adv[1] parity" (f64< (f64abs (f64- (nth 1 advs) ref1)) 0.00001))
+    (check! "adv[2] parity" (f64< (f64abs (f64- (nth 2 advs) ref2)) 0.00001))
+    (check! "adv[3] parity" (f64< (f64abs (f64- (nth 3 advs) ref3)) 0.00001))
+    (print-err "  GRPO advantages f64 parity OK (err < 1e-5)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: Pure-host f64 DPO pair-weight API parity (calls rl/rl-dpo-pair-weights!)
+;; ---------------------------------------------------------------------------
+
+;; Verifies rl/rl-dpo-pair-weights loss, rewards, margin, acc, and per-token weights.
+(def- test-dpo-pair-weights! () -> bool !io
+  (print-err "  Test rl/rl-dpo-pair-weights API (f64 parity)...")
+  ;; 2 pairs (4 rows) x seq=3; index 0 in each row is masked (-100)
+  (let* ((lpt-xs (list -9.0 -0.5 -0.3  -9.0 -1.2 -0.8
+                       -9.0 -0.4 -0.6  -9.0 -0.2 -0.3))
+         (lpr-xs (list -9.0 -0.9 -0.6  -9.0 -1.0 -0.7
+                       -9.0 -0.5 -0.4  -9.0 -0.4 -0.5))
+         (tgts (list -100 5 6  -100 7 8  -100 9 10  -100 11 12))
+         ((v-pt !f32-vec) (fill-f32 lpt-xs (f32-vec-make 12 0.0) 0))
+         ((v-pr !f32-vec) (fill-f32 lpr-xs (f32-vec-make 12 0.0) 0))
+         (beta 0.2)
+         (res (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 2 beta))
+         ;; Pair 0: dw=(0.4+0.3)=0.7, dl=(-0.2-0.1)=-0.3 -> rw=0.14, rl=-0.06, u0=0.20 (acc=1)
+         ;; Pair 1: dw=(0.1-0.2)=-0.1, dl=(0.2+0.2)=0.4 -> rw=-0.02, rl=0.08, u1=-0.10 (acc=0)
+         (u0 0.20) (u1 -0.10)
+         (sig0 (f64/ 1.0 (f64+ 1.0 (mp/exp u0))))
+         (sig1 (f64/ 1.0 (f64+ 1.0 (mp/exp u1))))
+         (ref-loss (f64/ (f64+ (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 u0))))
+                               (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 u1))))) 2.0))
+         (ref-rw 0.06) (ref-rl 0.01) (ref-marg 0.05) (ref-acc 0.5)
+         (wv (nth 5 res))
+         (exp-w0 (f64* (f64/ beta 2.0) sig0))
+         (exp-w1 (f64* (f64/ beta 2.0) sig1)))
+    (check! "DPO loss parity" (f64< (f64abs (f64- (nth 0 res) ref-loss)) 0.0001))
+    (check! "DPO reward_chosen parity" (f64< (f64abs (f64- (nth 1 res) ref-rw)) 0.0001))
+    (check! "DPO reward_rejected parity" (f64< (f64abs (f64- (nth 2 res) ref-rl)) 0.0001))
+    (check! "DPO margin parity" (f64< (f64abs (f64- (nth 3 res) ref-marg)) 0.0001))
+    (check! "DPO accuracy parity" (f64< (f64abs (f64- (nth 4 res) ref-acc)) 0.0001))
+    (check! "DPO mask w[0]==0" (f64< (f64abs (f64 (at wv 0))) 0.000001))
+    (check! "DPO chosen w[1]" (f64< (f64abs (f64- (f64 (at wv 1)) exp-w0)) 0.0001))
+    (check! "DPO rejected w[4]" (f64< (f64abs (f64+ (f64 (at wv 4)) exp-w0)) 0.0001))
+    (check! "DPO pair1 chosen w[7]" (f64< (f64abs (f64- (f64 (at wv 7)) exp-w1)) 0.0001))
+    (check! "DPO pair1 rejected w[10]" (f64< (f64abs (f64+ (f64 (at wv 10)) exp-w1)) 0.0001))
+    (print-err (cat "  rl-dpo-pair-weights f64 parity OK (loss=" (str (nth 0 res)) ")"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 3+4: Live GPU 2-step DPO & GRPO (real rollout + downloaded LoRA L2 delta)
+;; ---------------------------------------------------------------------------
+
+;; Returns a 2-layer Llama-3 config preserving head_dim=128 and K%128==0 for fast sanitizer parity.
+(def- test-cfg () -> l3/L3Config
+  (l3/make-l3config 2 512 4 2 128 1024 1024 500000.0 0.00001))
+
+;; Tests 2-layer 2-step DPO: real downloaded L2(delta_B) > 1e-6 & post-init step-2 margin.
+(def- test-dpo-step! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (print-err "  Test 2-layer 2-step DPO (downloaded LoRA delta + post-init loss)...")
+  (let* ((cfg (test-cfg))
+         (qcfg (ql/qlora-config-default))
+         (model (must "dpo-init" (ql/qlora-init-synthetic! sess cfg nil qcfg 42)))
+         (eng (must "dpo-eng" (rl/rl-engine-new! sess model 4 16 nil)))
+         (toks (synth-tokens 64 nil))
+         (tgts (synth-tokens 64 nil))
+         (hb (first-lora-b model))
+         (b0 (must "dl b0" (rt/rt-download-f32 sess hb)))
+         (st1 (must "dpo-s1" (rl/rl-dpo-step! sess eng toks tgts 0.2 0.01)))
+         (loss1 (get st1 "loss"))
+         (b1 (must "dl b1" (rt/rt-download-f32 sess hb)))
+         (delta1 (l2-diff b0 b1 0 (len b0) 0.0))
+         (st2 (must "dpo-s2" (rl/rl-dpo-step! sess eng toks tgts 0.2 0.01)))
+         (loss2 (get st2 "loss")))
+    (check! "DPO loss1 finite" (num/f64-finite-p loss1))
+    (check! "DPO loss2 finite" (num/f64-finite-p loss2))
+    (check! "DPO loss1 near ln(2)" (f64< (f64abs (f64- loss1 0.6931471805599453)) 0.01))
+    (check! "DPO real L2(delta_B) > 1e-6" (f64> delta1 0.000001))
+    (check! "DPO step-2 changed loss" (f64> (f64abs (f64- loss2 loss1)) 0.00001))
+    (rl/rl-engine-free! sess eng)
+    (ql/qlora-model-free! sess model)
+    (print-err (cat "  DPO 2-step OK (loss1=" (str loss1) " loss2=" (str loss2)
+                    " L2_delta_B=" (str delta1) ")"))
+    t))
+
+;; Tests 2-layer GRPO: live rl-rollout-generate! + downloaded L2(delta_B) > 1e-6.
+(def- test-grpo-step! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (print-err "  Test 2-layer GRPO (live rollout + downloaded LoRA delta)...")
+  (let* ((cfg (test-cfg))
+         (v (l3/l3config-vocab cfg))
+         (qcfg (ql/qlora-config-default))
+         (model (must "grpo-init" (ql/qlora-init-synthetic! sess cfg nil qcfg 99)))
+         (ro (must "grpo-ro" (rl/rl-rollout-new! sess model 2 2 48 t)))
+         (prompts (list (list 11 12 13 14 15 16 17 18) (list 21 22 23 24 25 26 27 28)))
+         (gen (must "grpo-gen" (rl/rl-rollout-generate! sess ro prompts 8 0.8 0.95 0 7)))
+         (comps (car gen))
+         (pk (rl/rl-pack-rollout-batch prompts comps 2 16 1))
+         (eng (must "grpo-eng" (rl/rl-engine-new! sess model 4 16 nil)))
+         (rewards (list 1.0 0.25 (f64- 0.0 0.5) 0.75))
+         (advs (rl/rl-expand-seq-adv (rl/rl-grpo-advantages rewards 2) 16))
+         (hb (first-lora-b model))
+         (b0 (must "dl gb0" (rt/rt-download-f32 sess hb)))
+         (st (must "grpo-step" (rl/rl-grpo-step! sess eng (car pk) (cdr pk) advs 0.2 0.04 1 0.01)))
+         (loss (get st "loss"))
+         (b1 (must "dl gb1" (rt/rt-download-f32 sess hb)))
+         (delta (l2-diff b0 b1 0 (len b0) 0.0)))
+    (check! "GRPO rollout produced 4 completions" (fx= (length comps) 4))
+    (check-tokens-range! (nth 0 comps) v)
+    (check! "GRPO loss finite" (num/f64-finite-p loss))
+    (check! "GRPO real L2(delta_B) > 1e-6" (f64> delta 0.000001))
+    (rl/rl-engine-free! sess eng)
+    (rl/rl-rollout-free! sess ro)
+    (ql/qlora-model-free! sess model)
+    (print-err (cat "  GRPO rollout+step OK (loss=" (str loss) " L2_delta_B=" (str delta) ")"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 5: Fail-closed JSON schema, medians, speedups & script SHA-256
+;; ---------------------------------------------------------------------------
+
+;; Computes median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Verifies one script's SHA-256 (fail-closed).
+(def- verify-sha! ((sha-map any) (key str) (path str)) -> bool (!io !fs-ro !exec !try)
+  (let ((expected (get-or sha-map key nil)))
+    (check! (cat "script_sha256 present for " key) (not (null expected)))
+    (let* ((res (sh/exec-cmd (list "sha256sum" path) nil))
+           (actual (s/trim (car (s/split-char (at res 1) 32)))))
+      (check! (cat "script_sha256 match for " key) (equal actual expected)))))
+
+;; Verifies one cell's reps_ms length, median equality, and speedup math.
+(def- verify-cell! ((res-map any) (key str)) -> bool
+  (let* ((cell (sj/jget-map res-map key (map)))
+         (am (sj/jget-map cell "alien_ml" (map)))
+         (pm (sj/jget-map cell "pytorch" (map)))
+         (ar (sj/jget-vec am "reps_ms" (vec)))
+         (pr (sj/jget-vec pm "reps_ms" (vec)))
+         (a-rep (sj/jget-f64 am "total_step_ms" -1.0))
+         (p-rep (sj/jget-f64 pm "total_step_ms" -1.0))
+         (sp (sj/jget-f64 cell "speedup_vs_pt" -1.0)))
+    (check! (cat key " alien reps_ms len==3") (fx= (len ar) 3))
+    (check! (cat key " pt reps_ms len==3") (fx= (len pr) 3))
+    (let ((a-med (med3 (f64 (at ar 0)) (f64 (at ar 1)) (f64 (at ar 2))))
+          (p-med (med3 (f64 (at pr 0)) (f64 (at pr 1)) (f64 (at pr 2)))))
+      (check! (cat key " alien reported==median") (f64< (f64abs (f64- a-rep a-med)) 0.001))
+      (check! (cat key " pt reported==median") (f64< (f64abs (f64- p-rep p-med)) 0.001))
+      (check! (cat key " speedup_vs_pt matches")
+        (f64< (f64abs (f64- sp (f64/ p-med a-med))) 0.02)))))
+
+;; Fail-closed verification of results_msl_a100_8b_grpo_oss.json.
+(def- test-json! () -> bool (!io !fs-ro !exec !try)
+  (let ((path "bench/ml/results_msl_a100_8b_grpo_oss.json"))
+    (check! "results JSON must exist" (sh/exists-p path))
+    (let* ((content (sh/read-file-or path ""))
+           (dec (must "json-decode" (sj/decode content)))
+           (meta (sj/jget-map dec "meta" (map)))
+           (sha (sj/jget-map meta "script_sha256" (map)))
+           (results (sj/jget-map dec "results" (map)))
+           (summary (sj/jget-map dec "summary" (map))))
+      (verify-sha! sha "bench_msl_a100_8b_grpo_oss.aln"
+        "bench/ml/bench_msl_a100_8b_grpo_oss.aln")
+      (verify-sha! sha "bench_msl_a100_8b_grpo_oss.py"
+        "bench/ml/bench_msl_a100_8b_grpo_oss.py")
+      (verify-sha! sha "m15_msl_a100_8b_grpo_oss_parity_test.aln"
+        "tests/ml/m15_msl_a100_8b_grpo_oss_parity_test.aln")
+      (verify-cell! results "dpo_8b_b4_s256")
+      (verify-cell! results "dpo_8b_b4_s512")
+      (verify-cell! results "grpo_8b_p2_g8_gen64")
+      (verify-cell! results "grpo_8b_p4_g8_gen128")
+      (verify-cell! results "grpo_8b_p4_g16_gen128")
+      (check! "summary total_cells==5" (fx= (sj/jget-int summary "total_cells" 0) 5))
+      (print-err "  Fail-closed JSON schema + medians + SHA-256 OK")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Fast early CUDA check.
+(def- cuda-host-p () -> bool !fs-ro
+  (sh/exists-p "/dev/nvidiactl"))
+
+;; Entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (if (not (cuda-host-p))
+    (progn (print-err "[SKIP] m15_msl_a100_8b_grpo: no CUDA device") 0)
+    (let* ((args (cdr (sys-argv)))
+           (rt-flag (cli-get args "--rt" ""))
+           (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+           (rt-bin (cond
+                     ((fx> (len rt-flag) 0) rt-flag)
+                     ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)
+                     (t (str (must "build" (rt/rt-build-daemon "." nil))))))
+           (sess (must "start" (rt/rt-start-device rt-bin "cuda" 0)))
+           (_fa (must "fa" (rt/rt-rpc sess "FLASH_ATTN_PREPARE"))))
+      (print-err "m15 MSL A100 8B GRPO/DPO parity test")
+      (test-grpo-advantages!)
+      (test-dpo-pair-weights!)
+      (test-dpo-step! sess)
+      (test-grpo-step! sess)
+      (test-json!)
+      (let ((ah (active-handles! sess)))
+        (rt/rt-stop sess)
+        (check! "active_handles == 0" (fx= ah 0))
+        (print-err "PASS m15_msl_a100_8b_grpo_oss_parity_test")
+        0))))

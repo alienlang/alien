@@ -212,10 +212,10 @@
   ;; Decoded HEALTH reply.
   (struct DanHealth (primary bool) (gid i64) (lo i64) (hi i64) (flo i64) (fhi i64) (seq i64) (kv i64) (intents i64) (docs i64))
 
-  ;; Client session: routing mode, seed ports, routing view, port -> fd sessions, client id, txid counter and the
-  ;; number of pipelined replies still owed per port (asynchronous 2PC secondary commits).
+  ;; Client session: routing mode, seed ports, routing view, port -> fd sessions, client id, txid counter, per-session
+  ;; nonce and the number of pipelined replies still owed per port (asynchronous 2PC secondary commits).
   (struct DanSess (hash bool) (seeds (list i64)) (routes (list DanRoute)) (conns (map i64 i64)) (id i64) (ctr i64)
-    (pend (map i64 i64)) (used (map i64 i64)))
+    (nonce i64) (pend (map i64 i64)) (used (map i64 i64)))
 
   ;; Synthetic status: the request was never sent (safe to retry).
   (def- NOT-SENT () -> i64 254)
@@ -225,19 +225,22 @@
 
   ;; Copy of s with new connections.
   (def- with-conns ((s DanSess) (c (map i64 i64))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) c (dansess-id s) (dansess-ctr s) (dansess-pend s) (dansess-used s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) c (dansess-id s) (dansess-ctr s) (dansess-nonce s) (dansess-pend s) (dansess-used s)))
 
   ;; Copy of s with new owed-reply counts.
   (def- with-pend ((s DanSess) (p (map i64 i64))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) p (dansess-used s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-nonce s) p (dansess-used s)))
 
   ;; Copy of s with a new routing view.
   (def- with-routes ((s DanSess) (rs (list DanRoute))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) rs (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-pend s) (dansess-used s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) rs (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-nonce s) (dansess-pend s) (dansess-used s)))
 
-  ;; Open a session for client id (0 < id < 2^22) and discover the routing view.
+  ;; Open a session for client id (0 < id < 2^22) with a per-session nonce and discover the routing view.
   (def dist-alnr-session ((seeds (list i64)) (hash bool) (id i64)) -> DanSess !io
-    (dist-alnr-refresh (make-dansess hash seeds nil (map) id 0 (map) (map))))
+    (if (or (fx<= id 0) (fx>= id 4194304))
+      (error "dist-alnr-session: client id out of range")
+      (let ((nonce (fxand (dbt/crc32c (cat (str id) ":" (str (net/acr-monotonic-ns)))) 4294967295)))
+        (dist-alnr-refresh (make-dansess hash seeds nil (map) id 0 nonce (map) (map))))))
 
   ;; Close every TCP session of s after collecting any owed pipelined replies (so queued commits are processed first).
   (def dist-alnr-close ((s DanSess)) -> bool !io
@@ -312,7 +315,7 @@
   ;; Copy of s recording a reply just received (or a pipelined request just written) on port: for the next 2 ms
   ;; conn-for skips its liveness probe and call-port may pipeline behind owed replies.
   (def- touch ((s DanSess) (port i64)) -> DanSess !io
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-pend s)
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-nonce s) (dansess-pend s)
       (put (dansess-used s) port (net/acr-monotonic-ns))))
 
   ;; True when port was touched within the last 2 ms.
@@ -494,11 +497,14 @@
   (def- tx-call ((s DanSess) (r DanRoute) (op i64) (body str)) -> (pair DanSess i64) !io
     (let ((c (call-port s (danroute-port r) op body))) (cons (car c) (byte (cdr c) 0))))
 
-  ;; Next transaction id of the session (client id in the high bits).
+  ;; Next transaction id of the session (client id in high bits, counter mixed with per-session nonce in low 32 bits).
   (def- next-txid ((s DanSess)) -> (pair DanSess i64)
-    (cons (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (fx+ (dansess-ctr s) 1)
-            (dansess-pend s) (dansess-used s))
-      (fx+ (fx* (dansess-id s) 4294967296) (fx+ (dansess-ctr s) 1))))
+    (let ((c (fx+ (dansess-ctr s) 1)))
+      (if (fx>= c 4294967296)
+        (error "next-txid: session transaction counter exhausted")
+        (cons (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) c
+                (dansess-nonce s) (dansess-pend s) (dansess-used s))
+          (fx+ (fx* (dansess-id s) 4294967296) (fxxor c (dansess-nonce s)))))))
 
   ;; Raw PREPARE of writes (key, expected version, new value) on group gid; returns the status (test hook for
   ;; deliberately left prepares that simulate a coordinator crash between the phases).

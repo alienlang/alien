@@ -239,7 +239,7 @@
 ;;;   binfmt   {binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/binfmt_r83_lookup_time.aln, < 1 s), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
 ;;;   bpe      bpe, bpe_pretok and wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
 ;;;            and optional live tiktoken parity in every mode (Python selected through ALIEN_PYTHON_BIN).
-;;;   audio_rt Pure zero-capability audio_rt compiler, exact binary32/64 evaluator, scheduler, C11 backend, graph/lower, voice allocator, and manifest suites (--strict-types --caps none -O2).
+;;;   audio_rt Pure zero-capability audio_rt compiler, exact binary32/64 evaluator, scheduler, C11 and wasm32 backends, graph/lower, voice allocator, and manifest suites (--strict-types --caps none -O2).
 ;;;   audio    wav, flac, flac_enc and audio: zero-caps strict compile, the pure suite
 ;;;         (tests/audio_test.aln) in every mode and AArch64 -O2 under qemu-aarch64, the hostile-input and mutation
 ;;;         gate (tests/audio_hostile_test.aln: crafted WAV/FLAC bombs and every truncation in < 2 ms each, then
@@ -2484,7 +2484,7 @@
     (run-audio-rt-list repo-dir alien
       (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
             "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"
-            "voice_alloc_test.aln" "manifest_test.aln")
+            "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln")
       tally)))
 
 ;; Section dw: the AlienDW M1a-W12 suite (its file and lock tests need the default capabilities), the round-54,

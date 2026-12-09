@@ -136,12 +136,16 @@
          (s0 (ok-snap (db/db-create-table (db/db-empty-snap "wide-db")
                (dt/make-tableschema 1 "Wide" 1 "c0" (wide-cols 0 4097 nil) nil 'off))))
          (s1 (ok-snap (db/db-snap-put s0 1 (dt/make-dbrow 1 (vec-make 4097 (dt/DbInt 1))))))
-         ((wide !i64-vec) (dense/dense-from-snap s1 1)))
+         ((wide !i64-vec) (dense/dense-from-snap s1 1))
+         ((huge1 !i64-vec) (dense/dense-new 0 67108865 1))
+         ((huge2 !i64-vec) (dense/dense-new 0 100000 1000)))
     (and (chk "dense-new rejects key range past DB-I61-MAX" (fx= (dense/dense-ncols ov) 0))
          (chk "dense-new accepts exact DB-I61-MAX upper edge" (fx= (dense/dense-ncols ok-edge) 2))
          (chk "negative lo does not wrap DB-I61-MAX into range"
               (and neg-has-min (not neg-has-max) (fx= neg-ver 0)))
-         (chk "dense-from-snap rejects >4096 cols without OOB crash" (fx= (dense/dense-ncols wide) 0)))))
+         (chk "dense-from-snap rejects >4096 cols without OOB crash" (fx= (dense/dense-ncols wide) 0))
+         (chk "dense-new rejects >67108864 total words (1-col)" (fx= (dense/dense-ncols huge1) 0))
+         (chk "dense-new rejects >67108864 total words (multi-col)" (fx= (dense/dense-ncols huge2) 0)))))
 
 ;; Run every group and print one summary line.
 (def main () -> i64 (!io !try)

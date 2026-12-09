@@ -186,23 +186,19 @@
       ((fx> (len acc) 1024) (res/Err "ERR_CORRUPT: fdt: too many mem_rsvmap entries"))
       ((fx> 16 (fx- limit pos)) (res/Err "ERR_CORRUPT: fdt: unterminated mem_rsvmap"))
       (t
-       (match (read-u64-be blob pos)
-         ((res/Err e) (res/Err e))
+       (match (read-u64-be blob pos) ((res/Err e) (res/Err e))
          ((res/Ok addr)
-          (match (read-u64-be blob (fx+ pos 8))
-            ((res/Err e) (res/Err e))
+          (match (read-u64-be blob (fx+ pos 8)) ((res/Err e) (res/Err e))
             ((res/Ok sz)
              (let ((next (fx+ pos 16)))
                (cond
                  ((and (fx= addr 0) (fx= sz 0)) (res/Ok (cons acc next)))
                  ((fx= sz 0) (res/Err "ERR_CORRUPT: fdt: mem_rsvmap entry has zero size"))
                  (t
-                  (match (add-bounded addr sz (MAX-I64))
-                    ((res/Err e) (res/Err e))
+                  (match (add-bounded addr sz (MAX-I64)) ((res/Err e) (res/Err e))
                     ((res/Ok _end)
                      (let ((r (make-fdtrange addr sz)))
-                       (if (range-overlaps-any-p r acc 0)
-                         (res/Err "ERR_CORRUPT: fdt: overlapping mem_rsvmap entries")
+                       (if (range-overlaps-any-p r acc 0) (res/Err "ERR_CORRUPT: fdt: overlapping mem_rsvmap entries")
                          (parse-rsvmap blob next limit (vec-push acc r))))))))))))))))
 
   ;; -- 4. Structure block token parser --
@@ -218,8 +214,7 @@
         ((fx>= (pvec-len (parsestate-nodes st)) 4096) (res/Err "ERR_CORRUPT: fdt: node limit exceeded"))
         (t
          (let ((nul (find-nul blob name-start s-end)))
-           (if (fx< nul 0)
-             (res/Err "ERR_CORRUPT: fdt: unterminated node name")
+           (if (fx< nul 0) (res/Err "ERR_CORRUPT: fdt: unterminated node name")
              (let* ((name (sub blob name-start nul)) (next-pos (align4 (fx+ nul 1))))
                (cond
                  ((fx> next-pos s-end) (res/Err "ERR_CORRUPT: fdt: node name padding past struct block"))
@@ -232,15 +227,12 @@
                          (pp (if (fx< pid 0) "" (fdtnode-path (pvec-ref nodes pid))))
                          (path (cond ((fx< pid 0) "/") ((equal pp "/") (cat "/" name)) (t (cat pp "/" name))))
                          (by-path (parsestate-by-path st)))
-                    (if (has by-path path)
-                      (res/Err "ERR_CORRUPT: fdt: duplicate node path")
+                    (if (has by-path path) (res/Err "ERR_CORRUPT: fdt: duplicate node path")
                       (let* ((nd (make-fdtnode nid pid name path 2 1 nil nil 0 nil 0 0 (vec) (vec)))
                              (nodes1 (pvec-push nodes nd))
-                             (nodes2 (if (fx< pid 0)
-                                       nodes1
+                             (nodes2 (if (fx< pid 0) nodes1
                                        (let ((p (pvec-ref nodes1 pid)))
-                                         (pvec-set nodes1 pid
-                                           (node-set-vecs p (fdtnode-props p) (vec-push (fdtnode-children p) nid)))))))
+                                         (pvec-set nodes1 pid (node-set-vecs p (fdtnode-props p) (vec-push (fdtnode-children p) nid)))))))
                         (res/Ok (make-parsestate next-pos new-depth t nil (parsestate-prop-count st)
                                   (cons nid stk) (cons (map) (parsestate-prop-seen st)) nodes2
                                   (put by-path path nid) (parsestate-by-phandle st)))))))))))))))
@@ -248,40 +240,43 @@
   ;; Apply metadata property (#address-cells, #size-cells, #interrupt-cells, phandle, interrupt-parent).
   (def- apply-node-meta ((nd FdtNode) (pname str) (pval str) (by-ph (map i64 i64)))
         -> (res/Result (pair FdtNode (map i64 i64)) str)
-    (let ((ac (fdtnode-addr-cells nd)) (sc (fdtnode-size-cells nd))
-          (hac (fdtnode-has-addr-cells nd)) (hsc (fdtnode-has-size-cells nd))
-          (ic (fdtnode-irq-cells nd)) (hic (fdtnode-has-irq-cells nd))
-          (ph0 (fdtnode-phandle nd)) (ip0 (fdtnode-irq-parent nd)) (n (len pval)))
-      (cond
-        ((equal pname "#address-cells")
-         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #address-cells must be 4 bytes")
-           (let ((v (read-u32-be pval 0)))
-             (if (fx> v (FDT-MAX-CELLS)) (res/Err "ERR_CORRUPT: fdt: #address-cells exceeds 4")
-               (res/Ok (cons (node-set-meta nd v sc t hsc ic hic ph0 ip0) by-ph))))))
-        ((equal pname "#size-cells")
-         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #size-cells must be 4 bytes")
-           (let ((v (read-u32-be pval 0)))
-             (if (fx> v (FDT-MAX-CELLS)) (res/Err "ERR_CORRUPT: fdt: #size-cells exceeds 4")
-               (res/Ok (cons (node-set-meta nd ac v hac t ic hic ph0 ip0) by-ph))))))
-        ((equal pname "#interrupt-cells")
-         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #interrupt-cells must be 4 bytes")
-           (let ((v (read-u32-be pval 0)))
-             (if (or (fx= v 0) (fx> v (FDT-MAX-CELLS))) (res/Err "ERR_CORRUPT: fdt: #interrupt-cells out of range 1..4")
-               (res/Ok (cons (node-set-meta nd ac sc hac hsc v t ph0 ip0) by-ph))))))
-        ((or (equal pname "phandle") (equal pname "linux,phandle"))
-         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: phandle must be 4 bytes")
-           (let ((ph (read-u32-be pval 0)))
-             (cond
-               ((or (fx= ph 0) (fx= ph 4294967295)) (res/Err "ERR_CORRUPT: fdt: invalid phandle value"))
-               ((and (fx> ph0 0) (not (fx= ph0 ph))) (res/Err "ERR_CORRUPT: fdt: conflicting phandle"))
-               ((and (has by-ph ph) (not (fx= (get by-ph ph) (fdtnode-id nd)))) (res/Err "ERR_CORRUPT: fdt: duplicate phandle"))
-               (t (res/Ok (cons (node-set-meta nd ac sc hac hsc ic hic ph ip0) (put by-ph ph (fdtnode-id nd)))))))))
-        ((equal pname "interrupt-parent")
-         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: interrupt-parent must be 4 bytes")
-           (let ((ph (read-u32-be pval 0)))
-             (if (or (fx= ph 0) (fx= ph 4294967295)) (res/Err "ERR_CORRUPT: fdt: invalid interrupt-parent phandle")
-               (res/Ok (cons (node-set-meta nd ac sc hac hsc ic hic ph0 ph) by-ph))))))
-        (t (res/Ok (cons nd by-ph))))))
+    (let ((b0 (byte pname 0)))
+      (if (and (not (fx= b0 35)) (not (fx= b0 112)) (not (fx= b0 108)) (not (fx= b0 105)))
+        (res/Ok (cons nd by-ph))
+        (let ((ac (fdtnode-addr-cells nd)) (sc (fdtnode-size-cells nd))
+              (hac (fdtnode-has-addr-cells nd)) (hsc (fdtnode-has-size-cells nd))
+              (ic (fdtnode-irq-cells nd)) (hic (fdtnode-has-irq-cells nd))
+              (ph0 (fdtnode-phandle nd)) (ip0 (fdtnode-irq-parent nd)) (n (len pval)))
+          (cond
+            ((equal pname "#address-cells")
+             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #address-cells must be 4 bytes")
+               (let ((v (read-u32-be pval 0)))
+                 (if (fx> v (FDT-MAX-CELLS)) (res/Err "ERR_CORRUPT: fdt: #address-cells exceeds 4")
+                   (res/Ok (cons (node-set-meta nd v sc t hsc ic hic ph0 ip0) by-ph))))))
+            ((equal pname "#size-cells")
+             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #size-cells must be 4 bytes")
+               (let ((v (read-u32-be pval 0)))
+                 (if (fx> v (FDT-MAX-CELLS)) (res/Err "ERR_CORRUPT: fdt: #size-cells exceeds 4")
+                   (res/Ok (cons (node-set-meta nd ac v hac t ic hic ph0 ip0) by-ph))))))
+            ((equal pname "#interrupt-cells")
+             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #interrupt-cells must be 4 bytes")
+               (let ((v (read-u32-be pval 0)))
+                 (if (or (fx= v 0) (fx> v (FDT-MAX-CELLS))) (res/Err "ERR_CORRUPT: fdt: #interrupt-cells out of range 1..4")
+                   (res/Ok (cons (node-set-meta nd ac sc hac hsc v t ph0 ip0) by-ph))))))
+            ((or (equal pname "phandle") (equal pname "linux,phandle"))
+             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: phandle must be 4 bytes")
+               (let ((ph (read-u32-be pval 0)))
+                 (cond
+                   ((or (fx= ph 0) (fx= ph 4294967295)) (res/Err "ERR_CORRUPT: fdt: invalid phandle value"))
+                   ((and (fx> ph0 0) (not (fx= ph0 ph))) (res/Err "ERR_CORRUPT: fdt: conflicting phandle"))
+                   ((and (has by-ph ph) (not (fx= (get by-ph ph) (fdtnode-id nd)))) (res/Err "ERR_CORRUPT: fdt: duplicate phandle"))
+                   (t (res/Ok (cons (node-set-meta nd ac sc hac hsc ic hic ph ip0) (put by-ph ph (fdtnode-id nd)))))))))
+            ((equal pname "interrupt-parent")
+             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: interrupt-parent must be 4 bytes")
+               (let ((ph (read-u32-be pval 0)))
+                 (if (or (fx= ph 0) (fx= ph 4294967295)) (res/Err "ERR_CORRUPT: fdt: invalid interrupt-parent phandle")
+                   (res/Ok (cons (node-set-meta nd ac sc hac hsc ic hic ph0 ph) by-ph))))))
+            (t (res/Ok (cons nd by-ph))))))))
 
   ;; Handle FDT_PROP: validate property count, order, uniqueness, string-table name, payload bounds and metadata.
   (def- step-prop ((blob str) (h FdtHeader) (st ParseState)) -> (res/Result ParseState str)
@@ -312,15 +307,12 @@
                           (nid (car stk)) (nodes (parsestate-nodes st)) (nd (pvec-ref nodes nid))
                           (pseen (parsestate-prop-seen st)) (cur-seen (car pseen)))
                      (cond
-                       ((fx> (len (fdtnode-children nd)) 0)
-                        (res/Err "ERR_CORRUPT: fdt: property after subnode"))
-                       ((has cur-seen pname)
-                        (res/Err "ERR_CORRUPT: fdt: duplicate property name"))
+                       ((fx> (len (fdtnode-children nd)) 0) (res/Err "ERR_CORRUPT: fdt: property after subnode"))
+                       ((has cur-seen pname) (res/Err "ERR_CORRUPT: fdt: duplicate property name"))
                        (t
                         (let ((nd1 (node-set-vecs nd (vec-push (fdtnode-props nd) (make-fdtprop pname pval))
                                      (fdtnode-children nd))))
-                          (match (apply-node-meta nd1 pname pval (parsestate-by-phandle st))
-                            ((res/Err e) (res/Err e))
+                          (match (apply-node-meta nd1 pname pval (parsestate-by-phandle st)) ((res/Err e) (res/Err e))
                             ((res/Ok pr)
                              (res/Ok (make-parsestate next-pos (parsestate-depth st) (parsestate-seen-root st) nil
                                        pcount stk (cons (put cur-seen pname t) (cdr pseen))
@@ -343,9 +335,7 @@
                   (parsestate-prop-count st) (parsestate-stack st) (parsestate-prop-seen st)
                   (parsestate-nodes st) (parsestate-by-path st) (parsestate-by-phandle st))))
              ((fx= tok (FDT-BEGIN-NODE))
-              (match (step-begin-node blob h st)
-                ((res/Err e) (res/Err e))
-                ((res/Ok st1) (walk-struct blob h st1))))
+              (match (step-begin-node blob h st) ((res/Err e) (res/Err e)) ((res/Ok st1) (walk-struct blob h st1))))
              ((fx= tok (FDT-END-NODE))
               (if (or (fx<= (parsestate-depth st) 0) (null (parsestate-stack st)))
                 (res/Err "ERR_CORRUPT: fdt: unmatched FDT_END_NODE")
@@ -354,9 +344,7 @@
                     (parsestate-prop-count st) (cdr (parsestate-stack st)) (cdr (parsestate-prop-seen st))
                     (parsestate-nodes st) (parsestate-by-path st) (parsestate-by-phandle st)))))
              ((fx= tok (FDT-PROP))
-              (match (step-prop blob h st)
-                ((res/Err e) (res/Err e))
-                ((res/Ok st1) (walk-struct blob h st1))))
+              (match (step-prop blob h st) ((res/Err e) (res/Err e)) ((res/Ok st1) (walk-struct blob h st1))))
              ((fx= tok (FDT-END))
               (cond
                 ((not (parsestate-seen-root st)) (res/Err "ERR_CORRUPT: fdt: FDT_END before root node"))
@@ -368,20 +356,16 @@
 
   ;; Verify that every interrupt-parent phandle in the tree resolves to an existing node.
   (def- validate-phandles ((nodes (vec FdtNode)) (by-ph (map i64 i64)) (i i64)) -> (res/Result bool str)
-    (if (fx>= i (len nodes))
-      (res/Ok t)
+    (if (fx>= i (len nodes)) (res/Ok t)
       (let ((ip (fdtnode-irq-parent (at nodes i))))
-        (if (and (fx> ip 0) (not (has by-ph ip)))
-          (res/Err "ERR_CORRUPT: fdt: dangling interrupt-parent phandle")
+        (if (and (fx> ip 0) (not (has by-ph ip))) (res/Err "ERR_CORRUPT: fdt: dangling interrupt-parent phandle")
           (validate-phandles nodes by-ph (fx+ i 1))))))
 
   ;; Parse and validate a complete DTB byte string into an indexed FdtTree.
   (def fdt-parse ((blob str)) -> (res/Result FdtTree str)
-    (match (fdt-parse-header blob)
-      ((res/Err e) (res/Err e))
+    (match (fdt-parse-header blob) ((res/Err e) (res/Err e))
       ((res/Ok h)
-       (match (parse-rsvmap blob (fdtheader-off-mem-rsvmap h) (fdtheader-off-dt-struct h) (vec))
-         ((res/Err e) (res/Err e))
+       (match (parse-rsvmap blob (fdtheader-off-mem-rsvmap h) (fdtheader-off-dt-struct h) (vec)) ((res/Err e) (res/Err e))
          ((res/Ok rsv-pair)
           (let* ((r-lo (fdtheader-off-mem-rsvmap h)) (rsv-end (cdr rsv-pair))
                  (s-lo (fdtheader-off-dt-struct h)) (s-hi (fx+ s-lo (fdtheader-size-dt-struct h)))
@@ -393,12 +377,10 @@
               ((not (ranges-disjoint-p s-lo s-hi t-lo t-hi)) (res/Err "ERR_CORRUPT: fdt: struct overlaps strings"))
               (t
                (let ((init (make-parsestate s-lo 0 nil nil 0 nil nil (pvec-empty) (map) (map))))
-                 (match (walk-struct blob h init)
-                   ((res/Err e) (res/Err e))
+                 (match (walk-struct blob h init) ((res/Err e) (res/Err e))
                    ((res/Ok st)
                     (let ((nodes (pvec-to-vec (parsestate-nodes st) 0 (vec))))
-                      (match (validate-phandles nodes (parsestate-by-phandle st) 0)
-                        ((res/Err e) (res/Err e))
+                      (match (validate-phandles nodes (parsestate-by-phandle st) 0) ((res/Err e) (res/Err e))
                         ((res/Ok _ok2)
                          (res/Ok (make-fdttree h (car rsv-pair) nodes
                                    (parsestate-by-path st) (parsestate-by-phandle st)
@@ -494,8 +476,7 @@
       ((fx= count 1) (res/Ok (at cells off)))
       ((fx= count 2)
        (let ((hi (at cells off)) (lo (at cells (fx+ off 1))))
-         (if (fx>= hi 268435456)
-           (res/Err "ERR_CORRUPT: fdt: 2-cell value overflows 60-bit fixnum")
+         (if (fx>= hi 268435456) (res/Err "ERR_CORRUPT: fdt: 2-cell value overflows 60-bit fixnum")
            (res/Ok (fxor (fxshl hi 32) lo)))))
       ((fx= count 3)
        (let ((c0 (at cells off)) (hi (at cells (fx+ off 1))) (lo (at cells (fx+ off 2))))
@@ -523,8 +504,7 @@
               (stride (fx+ ac sc)))
          (if (fx= stride 0)
            (if (fx= (len raw) 0) (res/Ok (vec)) (res/Err "ERR_CORRUPT: fdt: reg with zero cell stride"))
-           (match (fdt-prop-u32-vec raw)
-             ((res/Err e) (res/Err e))
+           (match (fdt-prop-u32-vec raw) ((res/Err e) (res/Err e))
              ((res/Ok cells)
               (if (not (fx= (fxmod (len cells) stride) 0))
                 (res/Err "ERR_CORRUPT: fdt: reg length not aligned to parent cells")
@@ -533,17 +513,13 @@
   ;; Loop decoding (phys.hi or -1, FdtRange) pairs from reg cells.
   (def- decode-reg-loop ((cells (vec i64)) (pos i64) (ac i64) (sc i64) (acc (vec (pair i64 FdtRange))))
         -> (res/Result (vec (pair i64 FdtRange)) str)
-    (if (fx>= pos (len cells))
-      (res/Ok acc)
+    (if (fx>= pos (len cells)) (res/Ok acc)
       (let ((hi (if (fx= ac 3) (at cells pos) -1)))
-        (match (cells-to-u64 cells pos ac (fx= ac 3))
-          ((res/Err e) (res/Err e))
+        (match (cells-to-u64 cells pos ac (fx= ac 3)) ((res/Err e) (res/Err e))
           ((res/Ok base)
-           (match (cells-to-u64 cells (fx+ pos ac) sc nil)
-             ((res/Err e) (res/Err e))
+           (match (cells-to-u64 cells (fx+ pos ac) sc nil) ((res/Err e) (res/Err e))
              ((res/Ok sz)
-              (match (add-bounded base sz (MAX-I64))
-                ((res/Err e) (res/Err e))
+              (match (add-bounded base sz (if (fx= ac 1) 4294967296 (MAX-I64))) ((res/Err e) (res/Err e))
                 ((res/Ok _end)
                  (decode-reg-loop cells (fx+ pos (fx+ ac sc)) ac sc
                    (vec-push acc (cons hi (make-fdtrange base sz)))))))))))))
@@ -554,24 +530,18 @@
 
   ;; Decode raw reg entries for non-PCI buses (strips phys.hi; use fdt-node-reg-tagged on 3-cell PCI buses).
   (def fdt-node-reg ((tree FdtTree) (nd FdtNode)) -> (res/Result (vec FdtRange) str)
-    (match (fdt-node-reg-tagged tree nd)
-      ((res/Err e) (res/Err e))
-      ((res/Ok xs) (res/Ok (untag-ranges xs 0 (vec))))))
+    (match (fdt-node-reg-tagged tree nd) ((res/Err e) (res/Err e)) ((res/Ok xs) (res/Ok (untag-ranges xs 0 (vec))))))
 
   ;; True when a (space, range) child window overlaps any prior window in the same address space.
   (def- tagged-overlaps-p ((sp i64) (lo i64) (hi i64) (seen (vec (pair i64 FdtRange))) (i i64)) -> bool
-    (if (fx>= i (len seen))
-      nil
+    (if (fx>= i (len seen)) nil
       (let* ((e (at seen i)) (r (cdr e)) (eb (fdtrange-base r)) (ee (fx+ eb (fdtrange-size r))))
-        (if (and (fx= (car e) sp) (not (ranges-disjoint-p lo hi eb ee)))
-          t
-          (tagged-overlaps-p sp lo hi seen (fx+ i 1))))))
+        (if (and (fx= (car e) sp) (not (ranges-disjoint-p lo hi eb ee))) t (tagged-overlaps-p sp lo hi seen (fx+ i 1))))))
 
   ;; Translate one range through a single bus node's ranges property, returning (next-pci-space . range).
   (def- translate-one-bus ((bus FdtNode) (grand FdtNode) (space i64) (rng FdtRange))
         -> (res/Result (pair i64 FdtRange) str)
-    (match (add-bounded (fdtrange-base rng) (fdtrange-size rng) (MAX-I64))
-      ((res/Err e) (res/Err e))
+    (match (add-bounded (fdtrange-base rng) (fdtrange-size rng) (MAX-I64)) ((res/Err e) (res/Err e))
       ((res/Ok rend)
        (match (fdt-node-prop bus "ranges")
          ((res/None) (res/Err "ERR_CORRUPT: fdt: parent bus has no ranges property"))
@@ -586,10 +556,8 @@
                  (res/Err "ERR_CORRUPT: fdt: range exceeds 1-cell parent address space"))
                 (t (res/Ok (cons (if (fx= pac 3) space -1) rng))))
               (let ((stride (fx+ (fx+ cac pac) csc)))
-                (if (fx= stride 0)
-                  (res/Err "ERR_CORRUPT: fdt: ranges with zero stride")
-                  (match (fdt-prop-u32-vec raw)
-                    ((res/Err e) (res/Err e))
+                (if (fx= stride 0) (res/Err "ERR_CORRUPT: fdt: ranges with zero stride")
+                  (match (fdt-prop-u32-vec raw) ((res/Err e) (res/Err e))
                     ((res/Ok cells)
                      (if (not (fx= (fxmod (len cells) stride) 0))
                        (res/Err "ERR_CORRUPT: fdt: ranges length not aligned to cell stride")
@@ -600,93 +568,78 @@
                      (rng FdtRange) (rend i64) (seen (vec (pair i64 FdtRange)))
                      (hit (res/Option (pair i64 FdtRange)))) -> (res/Result (pair i64 FdtRange) str)
     (if (fx>= pos (len cells))
-      (match hit
-        ((res/None) (res/Err "ERR_CORRUPT: fdt: address not covered by parent ranges"))
-        ((res/Some r) (res/Ok r)))
+      (match hit ((res/None) (res/Err "ERR_CORRUPT: fdt: address not covered by parent ranges")) ((res/Some r) (res/Ok r)))
       (let* ((c0 (at cells pos)) (esp (if (fx= cac 3) (fxand (fxshr c0 24) 3) -1))
              (psp (if (fx= pac 3) (fxand (fxshr (at cells (fx+ pos cac)) 24) 3) -1))
              (next (fx+ pos (fx+ (fx+ cac pac) csc))))
-        (match (cells-to-u64 cells pos cac (fx= cac 3))
-          ((res/Err e) (res/Err e))
+        (match (cells-to-u64 cells pos cac (fx= cac 3)) ((res/Err e) (res/Err e))
           ((res/Ok cbase)
-           (match (cells-to-u64 cells (fx+ pos cac) pac (fx= pac 3))
-             ((res/Err e) (res/Err e))
+           (match (cells-to-u64 cells (fx+ pos cac) pac (fx= pac 3)) ((res/Err e) (res/Err e))
              ((res/Ok pbase)
-              (match (cells-to-u64 cells (fx+ pos (fx+ cac pac)) csc nil)
-                ((res/Err e) (res/Err e))
+              (match (cells-to-u64 cells (fx+ pos (fx+ cac pac)) csc nil) ((res/Err e) (res/Err e))
                 ((res/Ok rlen)
-                 (if (fx<= rlen 0)
-                   (res/Err "ERR_CORRUPT: fdt: ranges entry has zero length")
-                   (match (add-bounded cbase rlen (MAX-I64))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok cend)
-                      (match (add-bounded pbase rlen (MAX-I64))
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok _pend)
-                         (if (tagged-overlaps-p esp cbase cend seen 0)
-                           (res/Err "ERR_CORRUPT: fdt: overlapping ranges child windows")
-                           (let* ((seen1 (vec-push seen (cons esp (make-fdtrange cbase rlen))))
-                                  (sp-ok (if (fx= cac 3) (if (fx< space 0) (fx= c0 0) (fx= esp space)) t))
-                                  (base (fdtrange-base rng)) (sz (fdtrange-size rng)))
-                             (if (and sp-ok (fx>= base cbase) (fx< base cend) (fx<= rend cend))
-                               (if (res/some-p hit)
-                                 (res/Err "ERR_CORRUPT: fdt: ambiguous ranges match")
-                                 (match (add-bounded pbase (fx- base cbase) (MAX-I64))
-                                   ((res/Err e) (res/Err e))
-                                   ((res/Ok tbase)
-                                    (match (add-bounded tbase sz (MAX-I64))
-                                      ((res/Err e) (res/Err e))
-                                      ((res/Ok _tend)
-                                       (scan-ranges cells next cac pac csc space rng rend seen1
-                                         (res/Some (cons psp (make-fdtrange tbase sz)))))))))
-                               (scan-ranges cells next cac pac csc space rng rend seen1 hit))))))))))))))))))
+                 (if (fx<= rlen 0) (res/Err "ERR_CORRUPT: fdt: ranges entry has zero length")
+                   (let ((clim (if (fx= cac 1) 4294967296 (MAX-I64))) (plim (if (fx= pac 1) 4294967296 (MAX-I64))))
+                     (match (add-bounded cbase rlen clim) ((res/Err e) (res/Err e))
+                       ((res/Ok cend)
+                        (match (add-bounded pbase rlen plim) ((res/Err e) (res/Err e))
+                          ((res/Ok _pend)
+                           (if (tagged-overlaps-p esp cbase cend seen 0) (res/Err "ERR_CORRUPT: fdt: overlapping ranges child windows")
+                             (let* ((seen1 (vec-push seen (cons esp (make-fdtrange cbase rlen))))
+                                    (sp-ok (if (fx= cac 3) (if (fx< space 0) (fx= c0 0) (fx= esp space)) t))
+                                    (base (fdtrange-base rng)) (sz (fdtrange-size rng)))
+                               (if (and sp-ok (fx>= base cbase) (fx< base cend) (fx<= rend cend))
+                                 (if (res/some-p hit) (res/Err "ERR_CORRUPT: fdt: ambiguous ranges match")
+                                   (match (add-bounded pbase (fx- base cbase) plim) ((res/Err e) (res/Err e))
+                                     ((res/Ok tbase)
+                                      (match (add-bounded tbase sz plim) ((res/Err e) (res/Err e))
+                                        ((res/Ok _tend)
+                                         (scan-ranges cells next cac pac csc space rng rend seen1
+                                           (res/Some (cons psp (make-fdtrange tbase sz)))))))))
+                                 (scan-ranges cells next cac pac csc space rng rend seen1 hit)))))))))))))))))))
 
   ;; Translate a child-bus range of node nd up through all ancestor ranges properties to root space.
   (def fdt-translate-addr ((tree FdtTree) (nd FdtNode) (rng FdtRange)) -> (res/Result FdtRange str)
-    (match (add-bounded (fdtrange-base rng) (fdtrange-size rng) (MAX-I64))
-      ((res/Err e) (res/Err e))
+    (match (add-bounded (fdtrange-base rng) (fdtrange-size rng) (MAX-I64)) ((res/Err e) (res/Err e))
       ((res/Ok _end) (translate-up (fdttree-nodes tree) (fdtnode-parent nd) -1 rng))))
 
   ;; Translate a 3-cell PCI child range with explicit PCI space code (0=cfg, 1=IO, 2=mem32, 3=mem64).
   (def fdt-translate-pci-addr ((tree FdtTree) (nd FdtNode) (space i64) (rng FdtRange)) -> (res/Result FdtRange str)
     (if (or (fx< space 0) (fx> space 3))
       (res/Err "ERR_ARG: fdt: PCI space code must be 0..3")
-      (match (add-bounded (fdtrange-base rng) (fdtrange-size rng) (MAX-I64))
-        ((res/Err e) (res/Err e))
+      (match (add-bounded (fdtrange-base rng) (fdtrange-size rng) (MAX-I64)) ((res/Err e) (res/Err e))
         ((res/Ok _end) (translate-up (fdttree-nodes tree) (fdtnode-parent nd) space rng)))))
 
   ;; Recursive upward walk for fdt-translate-addr and fdt-translate-pci-addr.
   (def- translate-up ((nodes (vec FdtNode)) (bus-id i64) (space i64) (rng FdtRange)) -> (res/Result FdtRange str)
     (if (fx<= bus-id 0)
-      (res/Ok rng)
+      (if (fx= (fdtnode-addr-cells (at nodes 0)) 3) (res/Err "ERR_CORRUPT: fdt: 3-cell root address space unsupported") (res/Ok rng))
       (let* ((bus (at nodes bus-id)) (gid (fdtnode-parent bus)))
-        (if (fx< gid 0)
-          (res/Ok rng)
-          (match (translate-one-bus bus (at nodes gid) space rng)
-            ((res/Err e) (res/Err e))
+        (if (fx< gid 0) (res/Ok rng)
+          (match (translate-one-bus bus (at nodes gid) space rng) ((res/Err e) (res/Err e))
             ((res/Ok next-pr) (translate-up nodes gid (car next-pr) (cdr next-pr))))))))
 
   ;; Decode and translate every reg entry of node nd into root physical addresses.
   (def fdt-node-reg-translated ((tree FdtTree) (nd FdtNode)) -> (res/Result (vec FdtRange) str)
-    (match (fdt-node-reg-tagged tree nd)
-      ((res/Err e) (res/Err e))
-      ((res/Ok raw-regs) (translate-reg-list tree nd raw-regs 0 (vec)))))
+    (match (fdt-node-reg-tagged tree nd) ((res/Err e) (res/Err e)) ((res/Ok raw-regs) (translate-reg-list tree nd raw-regs 0 (vec)))))
 
   ;; Translate a vector of tagged raw reg entries.
   (def- translate-reg-list ((tree FdtTree) (nd FdtNode) (rs (vec (pair i64 FdtRange))) (i i64) (acc (vec FdtRange)))
         -> (res/Result (vec FdtRange) str)
-    (if (fx>= i (len rs))
-      (res/Ok acc)
-      (let* ((e (at rs i)) (hi (car e)) (sp (if (fx< hi 0) -1 (fxand (fxshr hi 24) 3))))
-        (match (translate-up (fdttree-nodes tree) (fdtnode-parent nd) sp (cdr e))
-          ((res/Err e2) (res/Err e2))
-          ((res/Ok tr) (translate-reg-list tree nd rs (fx+ i 1) (vec-push acc tr)))))))
+    (if (fx>= i (len rs)) (res/Ok acc)
+      (let* ((e (at rs i)) (hi (car e)) (pid (fdtnode-parent nd)) (sp (if (fx< hi 0) -1 (fxand (fxshr hi 24) 3))))
+        (if (and (fx<= pid 0) (fx> hi 0))
+          (res/Err "ERR_CORRUPT: fdt: non-zero 3-cell address at root bus")
+          (match (translate-up (fdttree-nodes tree) pid sp (cdr e)) ((res/Err e2) (res/Err e2))
+            ((res/Ok tr) (translate-reg-list tree nd rs (fx+ i 1) (vec-push acc tr))))))))
 
   ;; True when range r lies completely within at least one permitted aperture.
   (def- range-in-apertures-p ((r FdtRange) (aps (vec FdtRange)) (i i64)) -> bool
-    (if (fx>= i (len aps)) nil
-      (let* ((a (at aps i)) (rb (fdtrange-base r)) (rs (fdtrange-size r)) (ab (fdtrange-base a)) (as (fdtrange-size a)))
-        (if (and (fx>= rb ab) (fx>= as rs) (fx<= (fx- rb ab) (fx- as rs))) t (range-in-apertures-p r aps (fx+ i 1))))))
+    (let ((rb (fdtrange-base r)) (rs (fdtrange-size r)))
+      (if (or (fx< rb 0) (fx<= rs 0) (fx>= i (len aps))) nil
+        (let* ((a (at aps i)) (ab (fdtrange-base a)) (as (fdtrange-size a)))
+          (if (and (fx>= ab 0) (fx> as 0) (fx>= rb ab) (fx>= as rs) (fx<= (fx- rb ab) (fx- as rs)))
+            t (range-in-apertures-p r aps (fx+ i 1)))))))
 
   ;; True when range r overlaps any range in rs[i..).
   (def- range-overlaps-any-p ((r FdtRange) (rs (vec FdtRange)) (i i64)) -> bool
@@ -701,8 +654,7 @@
 
   ;; Loop checking aperture containment and pairwise non-overlap.
   (def- check-apertures-loop ((rs (vec FdtRange)) (aps (vec FdtRange)) (i i64)) -> (res/Result bool str)
-    (if (fx>= i (len rs))
-      (res/Ok t)
+    (if (fx>= i (len rs)) (res/Ok t)
       (let* ((r (at rs i)) (base (fdtrange-base r)) (sz (fdtrange-size r)))
         (cond
           ((or (fx<= sz 0) (fx< base 0) (fx> base (MAX-PHYS)) (fx> sz (fx- (fx+ (MAX-PHYS) 1) base)))
@@ -725,28 +677,57 @@
          (fdt-effective-irq-parent tree (at (fdttree-nodes tree) (fdtnode-parent nd))))
         (t (res/Err "ERR_CORRUPT: fdt: no interrupt-parent in ancestry")))))
 
+  ;; Validate GICv3 three-cell specifier at cells[off..off+3), returning "" when valid or an error string.
+  (def- gicv3-at-err ((cells (vec i64)) (off i64)) -> str
+    (let ((kind (at cells off)) (num (at cells (fx+ off 1))) (flags (at cells (fx+ off 2))))
+      (cond
+        ((fx= kind 0)
+         (cond
+           ((or (fx< num 0) (fx> num 987)) "ERR_CORRUPT: fdt: GICv3 SPI number out of range")
+           ((not (or (fx= flags 1) (fx= flags 4))) "ERR_CORRUPT: fdt: invalid GICv3 SPI trigger flags")
+           (t "")))
+        ((fx= kind 1)
+         (let ((tr (fxand flags 15)))
+           (cond
+             ((or (fx< num 0) (fx> num 15)) "ERR_CORRUPT: fdt: GICv3 PPI number out of range")
+             ((or (fx< flags 0) (fx> flags 65535) (not (fx= (fxand flags 240) 0))
+                  (not (or (fx= tr 1) (fx= tr 2) (fx= tr 4) (fx= tr 8))))
+              "ERR_CORRUPT: fdt: invalid GICv3 PPI trigger flags")
+             (t ""))))
+        (t "ERR_CORRUPT: fdt: unsupported GICv3 interrupt type"))))
+
   ;; Decode a GICv3 three-cell specifier: SPI n -> INTID 32 + n, PPI n -> INTID 16 + n.
   (def fdt-decode-gicv3-irq ((cells (vec i64))) -> (res/Result (pair i64 i64) str)
-    (if (not (fx= (len cells) 3))
-      (res/Err "ERR_CORRUPT: fdt: GICv3 specifier must have 3 cells")
-      (let ((kind (at cells 0)) (num (at cells 1)) (flags (at cells 2)) (tr (fxand (at cells 2) 15)))
-        (cond
-          ((fx= kind 0)
-           (cond
-             ((or (fx< num 0) (fx> num 987)) (res/Err "ERR_CORRUPT: fdt: GICv3 SPI number out of range"))
-             ((not (or (fx= flags 1) (fx= flags 4))) (res/Err "ERR_CORRUPT: fdt: invalid GICv3 SPI trigger flags"))
-             (t (res/Ok (cons (fx+ 32 num) flags)))))
-          ((fx= kind 1)
-           (cond
-             ((or (fx< num 0) (fx> num 15)) (res/Err "ERR_CORRUPT: fdt: GICv3 PPI number out of range"))
-             ((not (or (fx= tr 1) (fx= tr 2) (fx= tr 4) (fx= tr 8)))
-              (res/Err "ERR_CORRUPT: fdt: invalid GICv3 PPI trigger flags"))
-             (t (res/Ok (cons (fx+ 16 num) flags)))))
-          (t (res/Err "ERR_CORRUPT: fdt: unsupported GICv3 interrupt type"))))))
+    (if (not (fx= (len cells) 3)) (res/Err "ERR_CORRUPT: fdt: GICv3 specifier must have 3 cells")
+      (let ((err (gicv3-at-err cells 0)))
+        (if (not (fx= (len err) 0)) (res/Err err)
+          (res/Ok (cons (fx+ (if (fx= (at cells 0) 0) 32 16) (at cells 1)) (at cells 2)))))))
 
   ;; Slice cells[off..off+count) into a fresh vector.
   (def- slice-cells ((cells (vec i64)) (off i64) (count i64) (i i64) (acc (vec i64))) -> (vec i64)
     (if (fx>= i count) acc (slice-cells cells off count (fx+ i 1) (vec-push acc (at cells (fx+ off i))))))
+
+  ;; Check that parent is a GICv3 interrupt controller taking 3-cell specifiers.
+  (def- irq-ctl-check ((parent FdtNode) (pic i64)) -> (res/Result bool str)
+    (cond
+      ((res/none-p (fdt-node-prop parent "interrupt-controller"))
+       (res/Err "ERR_CORRUPT: fdt: interrupt parent missing interrupt-controller property"))
+      ((or (not (fx= pic 3)) (not (fdt-node-compatible-p parent "arm,gic-v3")))
+       (res/Err "ERR_CORRUPT: fdt: unsupported interrupt controller or specifier length"))
+      (t (res/Ok t))))
+
+  ;; Look up and validate an interrupt-map parent controller phandle against cell bounds.
+  (def- check-irq-parent ((tree FdtTree) (ph i64) (ph-off i64) (n i64)) -> (res/Result FdtNode str)
+    (match (fdt-node-by-phandle tree ph)
+      ((res/None) (res/Err "ERR_CORRUPT: fdt: dangling interrupt-map phandle"))
+      ((res/Some parent)
+       (if (not (fdtnode-has-irq-cells parent))
+         (res/Err "ERR_CORRUPT: fdt: interrupt-map parent missing #interrupt-cells")
+         (let* ((pac (if (fdtnode-has-addr-cells parent) (fdtnode-addr-cells parent) 0))
+                (pic (fdtnode-irq-cells parent)))
+           (if (fx> (fx+ (fx+ ph-off (fx+ 1 pac)) pic) n)
+             (res/Err "ERR_CORRUPT: fdt: truncated interrupt-map parent specifier")
+             (match (irq-ctl-check parent pic) ((res/Err e) (res/Err e)) ((res/Ok _c) (res/Ok parent)))))))))
 
   ;; Build an FdtIrq from a validated interrupt-controller parent and GICv3 3-cell specifier.
   (def- make-decoded-irq ((parent FdtNode) (spec (vec i64))) -> (res/Result FdtIrq str)
@@ -756,8 +737,7 @@
       ((or (not (fx= (len spec) 3)) (not (fdt-node-compatible-p parent "arm,gic-v3")))
        (res/Err "ERR_CORRUPT: fdt: unsupported interrupt controller or specifier length"))
       (t
-       (match (fdt-decode-gicv3-irq spec)
-         ((res/Err e) (res/Err e))
+       (match (fdt-decode-gicv3-irq spec) ((res/Err e) (res/Err e))
          ((res/Ok p) (res/Ok (make-fdtirq (fdtnode-id parent) (fdtnode-phandle parent) spec (car p) (cdr p))))))))
 
   ;; Decode all entries of a node's interrupts property using its effective interrupt-parent.
@@ -765,8 +745,7 @@
     (match (fdt-node-prop nd "interrupts")
       ((res/None) (res/Ok (vec)))
       ((res/Some raw)
-       (match (fdt-effective-irq-parent tree nd)
-         ((res/Err e) (res/Err e))
+       (match (fdt-effective-irq-parent tree nd) ((res/Err e) (res/Err e))
          ((res/Ok parent)
           (cond
             ((not (fdtnode-has-irq-cells parent))
@@ -776,8 +755,7 @@
              (res/Err "ERR_CORRUPT: fdt: interrupt-parent is not a controller or nexus"))
             (t
              (let ((ic (fdtnode-irq-cells parent)))
-               (match (fdt-prop-u32-vec raw)
-                 ((res/Err e) (res/Err e))
+               (match (fdt-prop-u32-vec raw) ((res/Err e) (res/Err e))
                  ((res/Ok cells)
                   (if (not (fx= (fxmod (len cells) ic) 0))
                     (res/Err "ERR_CORRUPT: fdt: interrupts length not multiple of #interrupt-cells")
@@ -786,18 +764,16 @@
   ;; Loop decoding interrupt specifiers from cells.
   (def- decode-irqs-loop ((parent FdtNode) (cells (vec i64)) (pos i64) (ic i64) (acc (vec FdtIrq)))
         -> (res/Result (vec FdtIrq) str)
-    (if (fx>= pos (len cells))
-      (res/Ok acc)
-      (match (make-decoded-irq parent (slice-cells cells pos ic 0 (vec)))
-        ((res/Err e) (res/Err e))
+    (if (fx>= pos (len cells)) (res/Ok acc)
+      (match (make-decoded-irq parent (slice-cells cells pos ic 0 (vec))) ((res/Err e) (res/Err e))
         ((res/Ok irq) (decode-irqs-loop parent cells (fx+ pos ic) ic (vec-push acc irq))))))
 
   ;; Check whether masked child specifier matches entry at pos.
   (def- irq-map-match-p ((cells (vec i64)) (pos i64) (mask (vec i64)) (query (vec i64)) (i i64)) -> bool
-    (cond
-      ((fx>= i (len query)) t)
-      ((not (fx= (fxand (at cells (fx+ pos i)) (at mask i)) (fxand (at query i) (at mask i)))) nil)
-      (t (irq-map-match-p cells pos mask query (fx+ i 1)))))
+    (if (fx>= i (len query)) t
+      (let ((m (at mask i)))
+        (if (not (fx= (fxand (at cells (fx+ pos i)) m) (fxand (at query i) m))) nil
+          (irq-map-match-p cells pos mask query (fx+ i 1))))))
 
   ;; Resolve a PCI INTx (pin 1..4) and unit address through a nexus node's interrupt-map.
   (def fdt-resolve-pci-intx ((tree FdtTree) (nexus FdtNode) (unit-addr (vec i64)) (intx i64))
@@ -815,55 +791,58 @@
             (match (fdt-node-prop nexus "interrupt-map")
               ((res/None) (res/Err "ERR_CORRUPT: fdt: missing interrupt-map"))
               ((res/Some iraw)
-               (match (fdt-prop-u32-vec mraw)
-                 ((res/Err e) (res/Err e))
+               (match (fdt-prop-u32-vec mraw) ((res/Err e) (res/Err e))
                  ((res/Ok mask)
                   (if (not (fx= (len mask) (fx+ cac 1)))
                     (res/Err "ERR_CORRUPT: fdt: interrupt-map-mask cell count mismatch")
-                    (match (fdt-prop-u32-vec iraw)
-                      ((res/Err e) (res/Err e))
+                    (match (fdt-prop-u32-vec iraw) ((res/Err e) (res/Err e))
                       ((res/Ok icells)
-                       (walk-irq-map tree icells 0 mask (vec-push unit-addr intx) (fx+ cac 1) (res/None)))))))))))))))
+                       (walk-irq-map tree icells 0 mask (vec-push unit-addr intx) (fx+ cac 1) -1 nexus 0 0 (res/None)))))))))))))))
 
   ;; Walk all variable-length interrupt-map entries, validating every entry and rejecting duplicates.
   (def- walk-irq-map ((tree FdtTree) (cells (vec i64)) (pos i64) (mask (vec i64)) (query (vec i64))
-                      (qlen i64) (found (res/Option FdtIrq))) -> (res/Result FdtIrq str)
+                      (qlen i64) (vph i64) (vparent FdtNode) (vpac i64) (vpic i64)
+                      (found (res/Option FdtIrq))) -> (res/Result FdtIrq str)
     (let ((n (len cells)))
       (cond
         ((fx= pos n)
-         (match found
-           ((res/None) (res/Err "ERR_CORRUPT: fdt: no matching interrupt-map entry"))
-           ((res/Some irq) (res/Ok irq))))
+         (match found ((res/None) (res/Err "ERR_CORRUPT: fdt: no matching interrupt-map entry")) ((res/Some irq) (res/Ok irq))))
         ((fx> (fx+ qlen 1) (fx- n pos)) (res/Err "ERR_CORRUPT: fdt: truncated interrupt-map entry"))
         (t
          (let ((ph (at cells (fx+ pos qlen))))
-           (match (fdt-node-by-phandle tree ph)
-             ((res/None) (res/Err "ERR_CORRUPT: fdt: dangling interrupt-map phandle"))
-             ((res/Some parent)
-              (if (not (fdtnode-has-irq-cells parent))
-                (res/Err "ERR_CORRUPT: fdt: interrupt-map parent missing #interrupt-cells")
-                (let* ((pac (if (fdtnode-has-addr-cells parent) (fdtnode-addr-cells parent) 0))
-                       (pic (fdtnode-irq-cells parent))
-                       (spec-off (fx+ (fx+ pos qlen) (fx+ 1 pac)))
-                       (next-pos (fx+ spec-off pic)))
-                  (cond
-                    ((fx> next-pos n) (res/Err "ERR_CORRUPT: fdt: truncated interrupt-map parent specifier"))
-                    ((irq-map-match-p cells pos mask query 0)
-                     (if (res/some-p found)
-                       (res/Err "ERR_CORRUPT: fdt: duplicate matching interrupt-map entry")
-                       (match (make-decoded-irq parent (slice-cells cells spec-off pic 0 (vec)))
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok irq) (walk-irq-map tree cells next-pos mask query qlen (res/Some irq))))))
-                    (t (walk-irq-map tree cells next-pos mask query qlen found))))))))))))
+           (if (fx= ph vph)
+             (let* ((spec-off (fx+ (fx+ pos qlen) (fx+ 1 vpac)))
+                    (next-pos (fx+ spec-off vpic)))
+               (if (fx> next-pos n) (res/Err "ERR_CORRUPT: fdt: truncated interrupt-map parent specifier")
+                 (let ((err (gicv3-at-err cells spec-off)))
+                   (cond
+                     ((not (fx= (len err) 0)) (res/Err err))
+                     ((irq-map-match-p cells pos mask query 0)
+                      (if (res/some-p found) (res/Err "ERR_CORRUPT: fdt: duplicate matching interrupt-map entry")
+                        (let ((intid (fx+ (if (fx= (at cells spec-off) 0) 32 16) (at cells (fx+ spec-off 1)))))
+                          (walk-irq-map tree cells next-pos mask query qlen vph vparent vpac vpic
+                            (res/Some (make-fdtirq (fdtnode-id vparent) (fdtnode-phandle vparent)
+                                        (slice-cells cells spec-off vpic 0 (vec)) intid (at cells (fx+ spec-off 2))))))))
+                     (t (walk-irq-map tree cells next-pos mask query qlen vph vparent vpac vpic found))))))
+             (match (check-irq-parent tree ph (fx+ pos qlen) n) ((res/Err e) (res/Err e))
+               ((res/Ok parent)
+                (walk-irq-map tree cells pos mask query qlen ph parent
+                  (if (fdtnode-has-addr-cells parent) (fdtnode-addr-cells parent) 0)
+                  (fdtnode-irq-cells parent) found)))))))))
 
   ;; -- 8. Standard accessors: /memory, /chosen, /psci --
 
-  ;; True when a node represents physical memory (device_type = "memory" or path "/memory").
+  ;; True when a node has no status property or status is "okay" / "ok".
+  (def- node-enabled-p ((nd FdtNode)) -> bool
+    (match (fdt-node-prop nd "status") ((res/None) t)
+      ((res/Some raw) (match (fdt-prop-str raw) ((res/Err _e) nil) ((res/Ok s) (or (equal s "okay") (equal s "ok")))))))
+
+  ;; True when a node represents active physical memory (device_type = "memory" or path "/memory").
   (def- memory-node-p ((nd FdtNode)) -> bool
-    (if (equal (fdtnode-path nd) "/memory") t
-      (match (fdt-node-prop nd "device_type")
-        ((res/None) nil)
-        ((res/Some raw) (match (fdt-prop-str raw) ((res/Err _e) nil) ((res/Ok s) (equal s "memory")))))))
+    (and (or (equal (fdtnode-path nd) "/memory")
+             (match (fdt-node-prop nd "device_type") ((res/None) nil)
+               ((res/Some raw) (match (fdt-prop-str raw) ((res/Err _e) nil) ((res/Ok s) (equal s "memory"))))))
+         (node-enabled-p nd)))
 
   ;; Append all elements of src onto dst.
   (def- append-ranges ((dst (vec FdtRange)) (src (vec FdtRange)) (i i64)) -> (vec FdtRange)
@@ -879,8 +858,7 @@
     (if (fx>= i (len nodes)) (res/Ok acc)
       (let ((nd (at nodes i)))
         (if (memory-node-p nd)
-          (match (fdt-node-reg-translated tree nd)
-            ((res/Err e) (res/Err e))
+          (match (fdt-node-reg-translated tree nd) ((res/Err e) (res/Err e))
             ((res/Ok rs) (collect-mem-loop tree nodes (fx+ i 1) (append-ranges acc rs 0))))
           (collect-mem-loop tree nodes (fx+ i 1) acc)))))
 
@@ -892,13 +870,10 @@
 
   ;; Decode /chosen alienos,boot-secrets as a 16-byte (u64 base, u64 size) physical range.
   (def- decode-boot-secrets ((raw str)) -> (res/Result FdtRange str)
-    (if (not (fx= (len raw) 16))
-      (res/Err "ERR_CORRUPT: fdt: alienos,boot-secrets must be 16 bytes (base, size)")
-      (match (read-u64-be raw 0)
-        ((res/Err e) (res/Err e))
+    (if (not (fx= (len raw) 16)) (res/Err "ERR_CORRUPT: fdt: alienos,boot-secrets must be 16 bytes (base, size)")
+      (match (read-u64-be raw 0) ((res/Err e) (res/Err e))
         ((res/Ok base)
-         (match (read-u64-be raw 8)
-           ((res/Err e) (res/Err e))
+         (match (read-u64-be raw 8) ((res/Err e) (res/Err e))
            ((res/Ok sz)
             (cond
               ((or (fx= base 0) (fx= sz 0)) (res/Err "ERR_CORRUPT: fdt: alienos,boot-secrets zero base or size"))
@@ -906,23 +881,22 @@
                (res/Err "ERR_CORRUPT: fdt: alienos,boot-secrets outside 52-bit physical space"))
               (t (res/Ok (make-fdtrange base sz))))))))))
 
-  ;; True when range r lies inside a /reserved-memory child node's translated reg.
+  ;; True when range r lies inside an active, non-reusable /reserved-memory child node's translated reg.
   (def- in-reserved-node-p ((tree FdtTree) (r FdtRange) (kids (vec i64)) (i i64)) -> bool
     (if (fx>= i (len kids)) nil
-      (match (fdt-node-reg-translated tree (at (fdttree-nodes tree) (at kids i)))
-        ((res/Ok rs) (if (range-in-apertures-p r rs 0) t (in-reserved-node-p tree r kids (fx+ i 1))))
-        ((res/Err _e) (in-reserved-node-p tree r kids (fx+ i 1))))))
+      (let ((ch (at (fdttree-nodes tree) (at kids i))))
+        (if (and (node-enabled-p ch) (res/none-p (fdt-node-prop ch "reusable"))
+                 (match (fdt-node-reg-translated tree ch) ((res/Ok rs) (range-in-apertures-p r rs 0)) ((res/Err _e) nil)))
+          t (in-reserved-node-p tree r kids (fx+ i 1))))))
 
   ;; Decode /chosen properties including stdout-path, bootargs, rng-seed, alienos,boot-handoff and boot-secrets.
   (def fdt-chosen ((tree FdtTree)) -> (res/Result FdtChosen str)
     (match (fdt-node-by-path tree "/chosen")
       ((res/None) (res/Err "ERR_CORRUPT: fdt: missing /chosen node"))
       ((res/Some nd)
-       (match (opt-str-prop nd "stdout-path")
-         ((res/Err e) (res/Err e))
+       (match (opt-str-prop nd "stdout-path") ((res/Err e) (res/Err e))
          ((res/Ok stdout-p)
-          (match (opt-str-prop nd "bootargs")
-            ((res/Err e) (res/Err e))
+          (match (opt-str-prop nd "bootargs") ((res/Err e) (res/Err e))
             ((res/Ok bootargs)
              (let ((seed (fdt-node-prop nd "rng-seed"))
                    (handoff-opt (fdt-node-prop nd "alienos,boot-handoff")))
@@ -937,13 +911,12 @@
                   (match (fdt-node-prop nd "alienos,boot-secrets")
                     ((res/None) (res/Ok (make-fdtchosen stdout-p bootargs seed handoff-opt (res/None))))
                     ((res/Some raw)
-                     (match (decode-boot-secrets raw)
-                       ((res/Err e) (res/Err e))
+                     (match (decode-boot-secrets raw) ((res/Err e) (res/Err e))
                        ((res/Ok rng)
                         (let ((in-rsv (if (range-in-apertures-p rng (fdttree-rsvmap tree) 0) t
                                         (match (fdt-node-by-path tree "/reserved-memory")
                                           ((res/None) nil)
-                                          ((res/Some rm) (in-reserved-node-p tree rng (fdtnode-children rm) 0))))))
+                                          ((res/Some rm) (if (node-enabled-p rm) (in-reserved-node-p tree rng (fdtnode-children rm) 0) nil))))))
                           (if (not in-rsv)
                             (res/Err "ERR_CORRUPT: fdt: alienos,boot-secrets not in reserved memory")
                             (res/Ok (make-fdtchosen stdout-p bootargs seed handoff-opt (res/Some rng)))))))))))))))))))
@@ -959,28 +932,22 @@
     (match (fdt-node-by-path tree "/psci")
       ((res/None) (res/Err "ERR_CORRUPT: fdt: missing /psci node"))
       ((res/Some nd)
-       (match (fdt-node-compatible nd)
-         ((res/Err e) (res/Err e))
+       (match (fdt-node-compatible nd) ((res/Err e) (res/Err e))
          ((res/Ok compats)
           (if (not (or (str-vec-has-p compats "arm,psci-0.2" 0) (str-vec-has-p compats "arm,psci-1.0" 0)))
             (res/Err "ERR_CORRUPT: fdt: /psci requires arm,psci-0.2 or arm,psci-1.0")
             (match (fdt-node-prop nd "method")
               ((res/None) (res/Err "ERR_CORRUPT: fdt: /psci missing method"))
               ((res/Some mraw)
-               (match (fdt-prop-str mraw)
-                 ((res/Err e) (res/Err e))
+               (match (fdt-prop-str mraw) ((res/Err e) (res/Err e))
                  ((res/Ok meth)
                   (if (not (or (equal meth "smc") (equal meth "hvc")))
                     (res/Err "ERR_CORRUPT: fdt: /psci method must be smc or hvc")
-                    (match (opt-u32-prop nd "cpu_suspend")
-                      ((res/Err e) (res/Err e))
+                    (match (opt-u32-prop nd "cpu_suspend") ((res/Err e) (res/Err e))
                       ((res/Ok cs)
-                       (match (opt-u32-prop nd "cpu_off")
-                         ((res/Err e) (res/Err e))
+                       (match (opt-u32-prop nd "cpu_off") ((res/Err e) (res/Err e))
                          ((res/Ok coff)
-                          (match (opt-u32-prop nd "cpu_on")
-                            ((res/Err e) (res/Err e))
+                          (match (opt-u32-prop nd "cpu_on") ((res/Err e) (res/Err e))
                             ((res/Ok con)
-                             (match (opt-u32-prop nd "migrate")
-                               ((res/Err e) (res/Err e))
+                             (match (opt-u32-prop nd "migrate") ((res/Err e) (res/Err e))
                                ((res/Ok mig) (res/Ok (make-fdtpsci compats meth cs coff con mig))))))))))))))))))))))

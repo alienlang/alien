@@ -577,7 +577,13 @@
          (check (r/err-p (st/db-snap-get got-snap 1 3)) "WAL deleted row 3 absent")
          (check (fx= (len got-hash) (len ref-hash)) "hash secondary index cardinality parity")
          (check (equal got-rng ref-rng) "ordered secondary index range scan parity")
-         (check (r/err-p (benc/backup-enc-snap-restore blob key 43)) "anti-rollback on snap restore"))))
+         (check (r/err-p (benc/backup-enc-snap-restore blob key 43)) "anti-rollback on snap restore")
+         ;; L3 regression: seal a valid ADBB bundle (LSN 0) under a mismatched outer ADBE header base-lsn (999)
+         ;; -> backup-enc-snap-restore MUST fail closed on base-lsn != inner ADBB bundle LSN!
+         (let* ((plain (at (str-ok (benc/backup-enc-open blob key 42)) 0))
+                (mismatched (str-ok (benc/backup-enc-seal-opts plain key salt 42 999 256))))
+           (check (r/err-p (benc/backup-enc-snap-restore mismatched key 42))
+                  "L3: outer header base-lsn mismatch against inner ADBB bundle LSN must fail closed")))))
 
 ;; Measure 1 MiB backup_enc seal + open throughput for reporting.
 (def- bench-backup-throughput () -> str !io

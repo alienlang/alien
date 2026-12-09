@@ -381,7 +381,9 @@ private fun xaAirRtW1dBlake2bDrivers(): Any? {
                     )
                 ),
                 listOf("memcpy", listOf("i64->ptr", listOf("+", "oo", 16L)), "st", "olen"),
-                listOf("call-void", "rt_w1d_aead_zero_buf", "scr", 192L)
+                listOf("call-void", "rt_w1d_aead_zero_buf", "scr", 192L),
+                listOf("call-void", "rt_w1d_blake2b_compress", "st", listOf("ptr->i64", "blk"), 0L, 0L, 0L),
+                listOf("call-void", "rt_w1d_aead_zero_buf", "st", 64L)
             )
         ),
         listOf(

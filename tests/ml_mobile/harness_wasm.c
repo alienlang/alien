@@ -89,6 +89,14 @@ void *hx_guarded_lead(size_t bytes) {
     return 0;
 }
 
+void *hx_alloc_untyped(size_t bytes) {
+    size_t pages = (bytes + 65535u) / 65536u;
+    if (pages == 0u) pages = 1u;
+    size_t prev = __builtin_wasm_memory_grow(0, pages);
+    if (prev == (size_t)-1) return 0;
+    return (void *)(prev * 65536u);
+}
+
 unsigned long hx_getauxval(unsigned long type) {
     (void)type;
     return 0;

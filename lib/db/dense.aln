@@ -48,9 +48,10 @@
          (error "dense-ref: key or column out of range"))))
 
   ;; Allocate a zero-filled table for keys lo .. lo + nrows - 1, or an invalid 4-word table for a bad shape.
-  ;; Shapes are capped at 4,096 columns and 2^32 rows, and lo + nrows - 1 must not exceed DB-I61-MAX.
+  ;; Shapes are capped at 4,096 columns, 67,108,864 total words (512 MiB), and lo + nrows - 1 <= DB-I61-MAX.
   (def dense-new ((lo i64) (nrows i64) (ncols i64)) -> !i64-vec
-    (if (or (fx< nrows 0) (fx> nrows 4294967296) (fx< ncols 1) (fx> ncols 4096)
+    (if (or (fx< nrows 0) (fx< ncols 1) (fx> ncols 4096)
+            (fx> nrows (fx/ 67108864 ncols))
             (and (fx> nrows 0) (fx> lo (fx- (dt/DB-I61-MAX) (fx- nrows 1)))))
       (i64-vec-make 4 0)
       (let* (((s0 !i64-vec) (i64-vec-make (fx+ 4 (fx* nrows ncols)) 0))

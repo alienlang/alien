@@ -378,6 +378,7 @@ Limits today and test coverage:
   - `max-conns` bounds in-flight handler calls rather than QUIC connections, and bodies far above the limit are reset with `H3_EXCESSIVE_LOAD` instead of answered with `413`.
 - **Test client & suite:** the client helpers (`h3-client-connect` with a raw Ed25519 key pin, `h3-client-req`, `h3-client-get`, `h3-client-close`) are for tests and benchmarks. The [HTTP/3 suite](../tests/web/h3_server_test.aln) covers small-frame streaming and live loopback requests, including 24 multiplexed streams with a crashing sibling.
 - **Frame budget:** only empty DATA and ignored extension frames count toward the 8,192-frame limit; nonempty DATA remains subject to byte caps. [`acr-h3-request-cap-result`](../lib/acr_h3.aln) reports `Err 'frame-budget` separately and cancels only the affected stream (the optional-response client API returns `nil` on failure).
+  - With dynamic QPACK, interim response, final response, and trailer field sections decode under the request deadline; a parse cut short reports `Err 'timeout'`.
 
 ## Production Batteries: Auth, Uploads and Observability
 
