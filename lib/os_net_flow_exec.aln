@@ -228,13 +228,21 @@
                    (fex1 (with-slot-locators fex (put (flowexecstate-slot-locators fex) picker-slot gb))))
               (list st fex1 (abi/FsOwned t sid))))))))
 
+  ;; True iff any cursor in cm still references picker-slot.
+  (def- slot-has-cursor-loop ((ks (list str)) (cm (map str FlowExportCursor)) (picker-slot i64)) -> bool
+    (cond
+      ((null ks) nil)
+      ((fx= (flowexportcursor-picker-slot (get cm (car ks))) picker-slot) t)
+      (t (slot-has-cursor-loop (cdr ks) cm picker-slot))))
+
   ;; Retire pending (resv-id == 0) cursor for (op-id, op-gen) and its picker-slot GuardBinding on
-  ;; failed preflight/open so normal refusals never retain orphaned cursors or locators.
+  ;; failed preflight/open, preserving slot-locators whenever another cursor still uses picker-slot.
   (def- retire-pending-op ((fex FlowExecState) (op-id i64) (op-gen i64) (picker-slot i64)) -> FlowExecState
     (let* ((k (os-net-flow-exec-op-key op-id op-gen))
            (cm (flowexecstate-cursors fex))
            (cm1 (if (and (has cm k) (fx= (flowexportcursor-resv-id (get cm k)) 0)) (del cm k) cm))
-           (sl1 (del (flowexecstate-slot-locators fex) picker-slot)))
+           (slm (flowexecstate-slot-locators fex))
+           (sl1 (if (slot-has-cursor-loop (map-keys cm1) cm1 picker-slot) slm (del slm picker-slot))))
       (with-slot-locators (with-cursors fex cm1 (flowexecstate-resv-op-keys fex)) sl1)))
 
   ;; F1b: re-validate cap binding, refuse replay against a live open reservation, run
@@ -470,7 +478,9 @@
            (let* ((k (os-net-flow-exec-op-key op-id op-gen))
                   (cm1 (del (flowexecstate-cursors fex) k))
                   (rm1 (del (flowexecstate-resv-op-keys fex) stream-id))
-                  (sl1 (del (flowexecstate-slot-locators fex) (flowexportcursor-picker-slot cur))))
+                  (pslot (flowexportcursor-picker-slot cur))
+                  (slm (flowexecstate-slot-locators fex))
+                  (sl1 (if (slot-has-cursor-loop (map-keys cm1) cm1 pslot) slm (del slm pslot))))
              (list st1 (with-slot-locators (with-cursors fex cm1 rm1) sl1) (abi/FsClosed))))))))
 
   ;; Latch AlienFS quarantine on FsStore via os-fs-quarantine-latch; won is true iff neither
