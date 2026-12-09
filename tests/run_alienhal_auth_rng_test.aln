@@ -117,8 +117,8 @@
 (def- test-drbg-zero ((st any)) -> any
   (cons "" ""))
 
-;; Wipe a D5-owned u8-vec buffer by overwriting every byte with 0.
-(def- wipe-u8-buf ((buf u8-vec) (i i64) (n i64)) -> u8-vec
+;; Wipe a D5-owned affine !u8-vec buffer in place by overwriting every byte with 0.
+(def- wipe-u8-buf ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n) buf
     (wipe-u8-buf (u8-vec-set buf i 0) (fx+ i 1) n)))
 
@@ -133,33 +133,37 @@
   (if (fx>= i n) (strbuf-to-str sb)
     (u8-buf-to-str buf (fx+ i 1) n (strbuf-push-byte! sb (at buf i)))))
 
-;; Test-only phase-1 D5 tx-begin: generates uncommitted output directly into a wipeable !u8-vec
-;; (zero output str allocated before gate approval) and reports observed live latch event ev.
+;; Test-only phase-1 D5 tx-begin: prepares next DRBG state and generation seed (zero shared output
+;; buffer or output str allocated before gate approval) and reports observed live latch event ev.
 (def- mk-tx-begin-ev ((ev rng/RngLatchEvent) (len-fn (fn (i64) i64)))
     -> (fn (any i64) rng/RngTxBeginRes)
   (lambda ((st any) (n i64))
     (let* ((k (car st)) (v (cdr st)) (rn (funcall len-fn n))
            (s0 (fxxor (state-seed-i31 k 0 17) (state-seed-i31 v 0 53)))
-           ((buf !u8-vec) (fill-u8-from-seed (u8-vec-make rn 0) 0 rn s0))
            (v1 (cr/hmac-sha512 k v))
            (nk (cr/hmac-sha512 k (cat v1 (bytes-byte 0))))
            (nv (cr/hmac-sha512 nk v1)))
-      (rng/RngTxReady ev (cons (cons nk nv) (cons buf rn))))))
+      (rng/RngTxReady ev (cons (cons nk nv) (cons s0 rn))))))
 
-;; Test-only phase-2 D5 tx-finish: copies out to str only on Some permit; wipes the uncommitted
-;; u8-vec buffer to all zeros on None and verifies every byte is 0.
+;; Test-only phase-2 D5 tx-finish: generates into an affine !u8-vec, copies out to str only on
+;; Some permit, and wipes the original !u8-vec allocation in place to all zeros on both paths.
 (def- test-tx-finish ((tx-h any) (permit-opt (res/Option rng/RngReleasePermit))) -> rng/RngTxFinishRes
-  (let* ((nst (car tx-h)) (buf (car (cdr tx-h))) (rn (cdr (cdr tx-h))))
+  (let* ((nst (car tx-h)) (s0 (car (cdr tx-h))) (rn (cdr (cdr tx-h))))
     (match permit-opt
       ((res/None)
-       (let* ((wbuf (wipe-u8-buf buf 0 rn))
+       (let* (((buf !u8-vec) (fill-u8-from-seed (u8-vec-make rn 0) 0 rn s0))
+              ((wbuf !u8-vec) (wipe-u8-buf buf 0 rn))
               (wiped (u8-buf-zero-p wbuf 0 rn)))
          (if wiped
            (rng/RngTxAborted (cons "WIPED-OUT" 1))
            (rng/RngTxAborted (test-drbg-zero nst)))))
       ((res/Some permit)
-       (let ((out (u8-buf-to-str buf 0 rn (strbuf-new rn))))
-         (rng/RngTxCommitted permit nst out))))))
+       (let* (((buf !u8-vec) (fill-u8-from-seed (u8-vec-make rn 0) 0 rn s0))
+              (out (u8-buf-to-str buf 0 rn (strbuf-new rn)))
+              ((wbuf !u8-vec) (wipe-u8-buf buf 0 rn)))
+         (if (u8-buf-zero-p wbuf 0 rn)
+           (rng/RngTxCommitted permit nst out)
+           (rng/RngTxAborted (test-drbg-zero nst))))))))
 
 ;; Build a test-only qualified RngDrbgOps adapter whose tx-begin observes ev inside one lock.
 (def- mk-test-drbg-ev ((ev rng/RngLatchEvent)) -> rng/RngDrbgOps
