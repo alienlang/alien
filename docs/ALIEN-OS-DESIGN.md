@@ -54,33 +54,44 @@ Building a POSIX-style monolithic kernel in high-level Alien would fight the lan
 
 ## 2. Three-Layer AlienOS Architecture
 
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-arch-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-arch.svg">
-    <img src="assets/alien-os-arch.svg" alt="AlienOS Three-Layer Capability-Actor Microkernel Architecture" width="460">
-  </picture>
-</p>
+**AlienOS 3-Layer Capability-Actor Microkernel** (`x86-64` · `AArch64` · `Wasm32` · zero `libc`):
 
-```text
-+-----------------------------------------------------------------------------+
-| Layer 2 (Future, Optional): Verified-MIR SIPs inside Shared Trust Domains   |
-|   - Gated on closed alien-ir-verify TCB + sound --strict-types/effects      |
-|   - In-address-space linear !T channel handoff (no cross-AS TLB shootdown)  |
-+-----------------------------------------------------------------------------+
-| Layer 1: Hardware-Isolated Domains (MMU + IOMMU Enforced) Running ACR       |
-|   - Domain = 1 hardware MMU/IOMMU address space hosting >=1 ACR actor(s)    |
-|   - Services: Init/Supervisor, UART, Timer, RamFS/AlienDB, Net, Shell, UI   |
-|   - Cross-domain transport: Layer-0 IPC rings + AlienOS PAL (~15 syscalls)  |
-|   - Zero-copy linear !u8-vec / !dma-buf page transfer (with TLB/IOMMU sync) |
-+-----------------------------------------------------------------------------+
-| Layer 0: Tiny Bare-Metal Alien-S Microkernel (~10-25 KLOC, zero GC)         |
-|   - Boot, physical frame bitmap allocator, MMU/IOMMU tables, IRQ/Timer      |
-|   - Per-CPU trap/context switch (x64 swapgs / AArch64 TPIDR_EL0 & TPIDR_EL1)|
-|   - Object + Capability tables (64-bit monotonic epochs, attenuation)       |
-|   - Pinned non-GC DMA slabs + bounded IPC descriptor rings                  |
-+-----------------------------------------------------------------------------+
-```
+<blockquote>
+
+**`LAYER 2` · Verified-MIR SIPs (Future, Optional)**
+
+- **Trust boundary:** Shared trust domains gated on a closed `alien-ir-verify` TCB and sound `--strict-types` / effect checking.
+- **Fast path:** Optional in-address-space linear `!T` channel handoff with zero copies and no cross-address-space TLB shootdown.
+
+</blockquote>
+
+<blockquote>
+
+**`LAYER 1` · Hardware-Isolated MMU + IOMMU Domains (ACR)**
+
+- **Isolation:** One hardware MMU/IOMMU address space per domain hosting one or more ACR green actors.
+- **Services:** Init & Supervisor (`cap` / restart), Drivers (`UART`, Timer, `Net`), Storage (`RamFS`, `AlienDB`), and Shell & UI (`os`, `touch`).
+- **Transport:** Cross-domain Layer-0 IPC descriptor rings over the AlienOS PAL (`~15` syscalls) with zero-copy linear `!u8-vec` / `!dma-buf` page transfer (TLB + IOMMU sync).
+
+</blockquote>
+
+<blockquote>
+
+**`LAYER 0` · Bare-Metal Typed `Alien-S` Microkernel (`~10-25 KLOC`, Zero GC)**
+
+- **Core primitives:** Unboxed 64-bit scalars with static bounds checks, boot, physical frame bitmap allocator, MMU/IOMMU page tables, and IRQ/Timer handling.
+- **Context & capabilities:** Per-CPU trap/context switch (`x86-64` `swapgs` / `AArch64` `TPIDR_EL0` & `TPIDR_EL1`), object & capability tables (`64`-bit monotonic epochs, attenuation), pinned non-GC DMA slabs, and bounded IPC descriptor rings.
+
+</blockquote>
+
+<blockquote>
+
+**`VERIFICATION & WASM32` · Hardening & Browser Kernel**
+
+- **Verification & safety:** `alien-ir-verify` (`xjtbl` bounds + `call.rt` allowlist & provenance), Lean 4 proofs, static `!io`/`!ffi` capabilities, and deterministic `Stage-2 == Stage-3` builds.
+- **Wasm32 browser kernel:** Same microkernel model compiled to `wasm32-web` (zero-server browser & Node.js) through `AIR-H -> AIR-L -> x86-64 / AArch64 / Wasm32`.
+
+</blockquote>
 
 ### 2.1 Layer 0: Tiny Bare-Metal `Alien-S` Microkernel
 - Written in **Typed `Alien-S`** plus minimal target-specific ISA/trap shims (`iretq`/`eret`, `cr3`/`ttbr`, `swapgs` on x86-64 / `TPIDR_EL0` & `TPIDR_EL1` on AArch64, port/MSR access).
@@ -321,15 +332,34 @@ Modular pure-Alien (`--caps none` functional core, Wave R0 compliant, `<= 2,000`
 
 ### 6.1 Modular File Plan (`max-waivers 0` in `tools/size_ratchet.sexp`)
 
-| Component | Files | Cap | Current / Target LOC |
-|---|---|---|---|
-| Design & Docs | `docs/ALIEN-OS-DESIGN.md`, `docs/ALIEN-S.md`, `docs/internals.md` | N/A | Synced `#L` links, zero em dashes, zero Meta strings |
-| Typed Alien-S (S1) | `src/xa_air_rt_expand.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_a64_abi.aln` | 3,000 LOC / 150 fn | `xa_air_rt_expand.aln`: 839 -> ~1,250; `xa_air_rt.aln`: 2,381 -> ~2,470; `xa_air_rt_link.aln`: +~5; `xa_be_a64_abi.aln`: +~5 |
-| MIR Verifier (V1) | `tools/ir_verify/xa_irv_mir_policy.aln` (NEW), `tools/ir_verify/xa_irv_tests_policy.aln` (NEW), minimal hooks in `xa_irv_mir.aln`, `xa_irv_mir_step.aln`, `xa_irv_selftest.aln`, `src/xa_comp_mod_mprelude.aln`, `Makefile` (`IR_VERIFY_MODULES`) | 3,000 LOC / 150 fn | New shards <= 700 LOC each; surgical hooks avoid peer merge conflicts |
-| Native Alien-S OS Tests | `tests/alien_s_os_selftest.aln`, `tests/run_alien_s_os_selftest.aln`, `tests/alien_s_typed_selftest.aln` | 3,000 / 2,000 LOC | Runs on x86-64 AND AArch64 (`qemu-aarch64`) |
-| S1 Differential Fuzz | `tests/alien_s_s1_fuzz_test.aln`, `tests/run_alien_s_s1_fuzz.aln`, `tests/alien_s_s1_fuzz_ref.c` | 3,000 LOC | o0/opt/fast-RA ELFs on x86-64 AND AArch64 vs a C oracle (`gcc -O2` + `clang` ASan/UBSan) |
-| S2/P1c Differential Fuzz | `tests/alien_s_s2_p1c_fuzz.aln`, `tests/run_alien_s_s2_p1c_fuzz.aln` | 3,000 LOC | 2,048 generated leaves x 16 inputs, o0/opt/fast/peep ELFs on x86-64 AND AArch64 vs generated `gcc -O2` and ASan/UBSan C oracles; strict MMIO access counts, transitive sync call effects, `S2P1C_MUTANT` mutation-score mode |
-| AlienOS Prototype + Wasm Demo | `examples/alien_os/{os_kernel,os_shell,os_wasm,build_os_wasm,test_os_native,test_os_wasm}.aln`, `examples/alien_os/web/{index.html,os_demo.mjs,os_demo.css}` | 2,000 LOC / 150 fn | Pure `--caps none` core; thin `!ffi` Wasm adapter; Alien-First test driver |
+- **Design & Docs**
+  - **Files:** `docs/ALIEN-OS-DESIGN.md`, `docs/ALIEN-S.md`, `docs/internals.md`
+  - **Cap:** N/A
+  - **Current / Target LOC:** Synced `#L` links, zero em dashes, zero Meta strings
+- **Typed Alien-S (S1)**
+  - **Files:** `src/xa_air_rt_expand.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_a64_abi.aln`
+  - **Cap:** 3,000 LOC / 150 fn
+  - **Current / Target LOC:** `xa_air_rt_expand.aln`: 839 -> ~1,250; `xa_air_rt.aln`: 2,381 -> ~2,470; `xa_air_rt_link.aln`: +~5; `xa_be_a64_abi.aln`: +~5
+- **MIR Verifier (V1)**
+  - **Files:** `tools/ir_verify/xa_irv_mir_policy.aln` (NEW), `tools/ir_verify/xa_irv_tests_policy.aln` (NEW), minimal hooks in `xa_irv_mir.aln`, `xa_irv_mir_step.aln`, `xa_irv_selftest.aln`, `src/xa_comp_mod_mprelude.aln`, `Makefile` (`IR_VERIFY_MODULES`)
+  - **Cap:** 3,000 LOC / 150 fn
+  - **Current / Target LOC:** New shards <= 700 LOC each; surgical hooks avoid peer merge conflicts
+- **Native Alien-S OS Tests**
+  - **Files:** `tests/alien_s_os_selftest.aln`, `tests/run_alien_s_os_selftest.aln`, `tests/alien_s_typed_selftest.aln`
+  - **Cap:** 3,000 / 2,000 LOC
+  - **Current / Target LOC:** Runs on x86-64 AND AArch64 (`qemu-aarch64`)
+- **S1 Differential Fuzz**
+  - **Files:** `tests/alien_s_s1_fuzz_test.aln`, `tests/run_alien_s_s1_fuzz.aln`, `tests/alien_s_s1_fuzz_ref.c`
+  - **Cap:** 3,000 LOC
+  - **Current / Target LOC:** o0/opt/fast-RA ELFs on x86-64 AND AArch64 vs a C oracle (`gcc -O2` + `clang` ASan/UBSan)
+- **S2/P1c Differential Fuzz**
+  - **Files:** `tests/alien_s_s2_p1c_fuzz.aln`, `tests/run_alien_s_s2_p1c_fuzz.aln`
+  - **Cap:** 3,000 LOC
+  - **Current / Target LOC:** 2,048 generated leaves x 16 inputs, o0/opt/fast/peep ELFs on x86-64 AND AArch64 vs generated `gcc -O2` and ASan/UBSan C oracles; strict MMIO access counts, transitive sync call effects, `S2P1C_MUTANT` mutation-score mode
+- **AlienOS Prototype + Wasm Demo**
+  - **Files:** `examples/alien_os/{os_kernel,os_shell,os_wasm,build_os_wasm,test_os_native,test_os_wasm}.aln`, `examples/alien_os/web/{index.html,os_demo.mjs,os_demo.css}`
+  - **Cap:** 2,000 LOC / 150 fn
+  - **Current / Target LOC:** Pure `--caps none` core; thin `!ffi` Wasm adapter; Alien-First test driver
 
 ### 6.2 Mandatory Verification Gates
 1. **Exact fixed point & templates**: `make -B assemble && NO_CACHE=1 make compiler` (Stage-2 == Stage-3 byte-identical) + `make templates && make NO_CACHE=1 templates-check` + `NO_CACHE=1 make tools`.
@@ -344,12 +374,14 @@ Modular pure-Alien (`--caps none` functional core, Wave R0 compliant, `<= 2,000`
 
 ## 7. Open Risks & Mitigations
 
-| Risk | Mitigation |
-|---|---|
-| `call.rt` allowlist false-rejects an obscure legitimate `rt_*` routine in `-O2` or ACR MIR | Derive allowlist from all `rt_*` literals in `src/xa_air_lower*.aln`, `src/xa_be_x64*.aln`, and `src/xa_acr_pass.aln` AND sweep every dumpable repo `.aln` file (`-O1`, `-O2`, `air-m4b`) confirming 0 regressions |
-| `xa-be-x64-switch-masked-p` emits an unmodeled instruction before `xjtbl_*` (e.g. spill/reload or `movsx`) | Sweep every `xjtbl_*` function in the repo corpus; if any masked switch lacks a provable `ubnds[idx] <= span`, either model that exact safe pattern or tighten `xa-be-x64-switch-masked-p` so backend and verifier agree |
-| `call-leaf` on AArch64 acquires `safepoint-p = t` if lowered as plain `call` | Lower `call-leaf` as `call.rt` with `(nogc t)` and zero GC effects, and assert `safepoint-p = nil` on both x86-64 and AArch64 in self-tests |
-| Peer merges in `tools/ir_verify/` (`alien crypto` CT-taint, `alien perf` op 183) cause rebase conflicts | Isolate V1 policy & tests in new files `xa_irv_mir_policy.aln` and `xa_irv_tests_policy.aln` with minimal hooks in existing files, and rebase onto latest `origin/main` before merging |
+- **`call.rt` allowlist false-rejects an obscure legitimate `rt_*` routine in `-O2` or ACR MIR**
+  - **Mitigation:** Derive allowlist from all `rt_*` literals in `src/xa_air_lower*.aln`, `src/xa_be_x64*.aln`, and `src/xa_acr_pass.aln` AND sweep every dumpable repo `.aln` file (`-O1`, `-O2`, `air-m4b`) confirming 0 regressions.
+- **`xa-be-x64-switch-masked-p` emits an unmodeled instruction before `xjtbl_*` (e.g. spill/reload or `movsx`)**
+  - **Mitigation:** Sweep every `xjtbl_*` function in the repo corpus; if any masked switch lacks a provable `ubnds[idx] <= span`, either model that exact safe pattern or tighten `xa-be-x64-switch-masked-p` so backend and verifier agree.
+- **`call-leaf` on AArch64 acquires `safepoint-p = t` if lowered as plain `call`**
+  - **Mitigation:** Lower `call-leaf` as `call.rt` with `(nogc t)` and zero GC effects, and assert `safepoint-p = nil` on both x86-64 and AArch64 in self-tests.
+- **Peer merges in `tools/ir_verify/` (`alien crypto` CT-taint, `alien perf` op 183) cause rebase conflicts**
+  - **Mitigation:** Isolate V1 policy & tests in new files `xa_irv_mir_policy.aln` and `xa_irv_tests_policy.aln` with minimal hooks in existing files, and rebase onto latest `origin/main` before merging.
 
 ---
 
