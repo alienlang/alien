@@ -92,15 +92,34 @@
     `(or (fx<= ,w 0) (fx<= ,h 0) (fx> ,w 16384) (fx> ,h 16384)
          (fx< (u8-vec-len ,buf) (fxshl (fx* ,w ,h) 2))))
 
-  ;; Fill an entire w x h RGBA framebuffer with an opaque solid color using 64 KiB chunks.
+  ;; Pack 0xRRGGBBAA into little-endian u32 word matching framebuffer byte order [R, G, B, A].
+  (def- rgba-to-u32le ((rgba i64)) -> i64
+    (fxor (fxand (fxshr rgba 24) 255)
+          (fxor (fxshl (fxand (fxshr rgba 16) 255) 8)
+                (fxor (fxshl (fxand (fxshr rgba 8) 255) 16)
+                      (fxshl (fxand rgba 255) 24)))))
+
+  ;; Exponentially double a seeded prefix of `have` bytes at `base` inside `buf` until `want` bytes are filled (0 allocs).
+  (def- fill-double-u8! ((buf !u8-vec) (base i64) (have i64) (want i64)) -> !u8-vec
+    (if (fx>= have want)
+      buf
+      (let* ((rem (fx- want have))
+             (step (if (fx< have rem) have rem))
+             ((b1 !u8-vec) (u8-vec-copy buf (fx+ base have) buf base step)))
+        (fill-double-u8! b1 base (fx+ have step) want))))
+
+  ;; Fill contiguous byte span [base, base + nbytes) in place with RGBA pixel word (0 heap allocs).
+  (def- fill-span-u8! ((buf !u8-vec) (base i64) (nbytes i64) (rgba i64)) -> !u8-vec
+    (if (fx< nbytes 4)
+      buf
+      (let (((b1 !u8-vec) (u8-vec-set-u32 buf base (rgba-to-u32le rgba))))
+        (fill-double-u8! b1 base 4 nbytes))))
+
+  ;; Fill an entire w x h RGBA framebuffer with an opaque solid color in place (0 heap allocs, ERMS/doubling).
   (def fill-full-buf-opaque! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
     (if (buf-bad? buf w h)
       buf
-      (let* ((total (fxshl (fx* w h) 2))
-             (cpx (if (fx< (fx* w h) 16384) (fx* w h) 16384))
-             (chunk (make-rgba-span cpx (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
-                      (fxand (fxshr rgba 8) 255) 255)))
-        (bulk-copy-chunks! buf 0 total chunk (len chunk)))))
+      (fill-span-u8! buf 0 (fxshl (fx* w h) 2) (fxor (fxand rgba (fx- -1 255)) 255))))
 
   ;; Single-call opaque 2D rectangle row fill via `u8-vec-copy-str-2d`.
   (def fill-rect-rows-copy! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (span str)) -> !u8-vec
