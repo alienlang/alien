@@ -326,7 +326,7 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 - **Fixed-arity heterogeneous tuples:** `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard)
 - **Multiple return values:** `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`)
 - **Parameterized futures & typed actors:** `future` (gradual), `(future T)`, `pid` (gradual), `(pid M)`
-- **Packed SIMD vectors:** [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-11)
+- **Packed SIMD vectors:** [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-19)
 - **Length-indexed vectors:** `(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` (statically known element count `N`)
 - **Effect-parameterized declarations:** `(struct (Name tp ... !e) ...)`, `(data (Name tp ... !e) ...)`, `(type (Name tp ... !e) Target)`, applied as `(Name arg ... !io)`
 - **Traits & constrained generics:** `(trait (Name a ...) [:super ...] [(:type Assoc ...)] ...)`, `(impl (Name T1 ...) ...)`, `(impl ((a Trait) ...) (Name P1 ...) ...)`, constrained headers `(def (f (a Trait) ... [:where (Convert a b) (= (Elem c) i64)]) ...)`
