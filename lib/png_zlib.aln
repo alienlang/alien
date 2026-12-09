@@ -5,7 +5,8 @@
 
 (module png_zlib
   (export PngInflated PngInfStr PngInfChunks
-          crc32-range adler32-update-u8 zlib-inflate-png zlib-inflate-png-slices)
+          crc32-range adler32-update-u8 zlib-inflate-png zlib-inflate-png-slices
+          png-zlib-check-selftest)
   (import result :as res)
   (import deflate :as z)
 
@@ -542,16 +543,34 @@
            ((HErr m) (InfCFail m))
            ((HOk dt) (infc-codes src si pos bb bc pg cx done olen adler lim lt dt fin)))))))
 
-  ;; Packs non-empty (start . end) IDAT slice pairs into flat (starts . ends) i64-vecs for zero-copy streaming.
-  (def- pack-slices ((xs (list (pair i64 i64))) (i i64) (st !i64-vec) (en !i64-vec)) -> (pair i64-vec i64-vec)
+  ;; Validates every (start . end) slice against slen, checks sum == tot-idat without overflow by decrementing rem,
+  ;; and returns the count of non-empty slices.
+  (def- validate-slices ((xs (list (pair i64 i64))) (slen i64) (rem i64) (ne i64)) -> (res/Result i64 str)
+    (if (null xs)
+      (if (fx= rem 0) (res/Ok ne) (res/Err "png: IDAT total mismatch"))
+      (let* ((sl (car xs))
+             (a (car sl))
+             (b (cdr sl)))
+        (if (or (fx< a 0) (fx< b a) (fx> b slen))
+          (res/Err "png: invalid IDAT range")
+          (let ((d (fx- b a)))
+            (if (fx> d rem)
+              (res/Err "png: IDAT total mismatch")
+              (validate-slices (cdr xs) slen (fx- rem d) (if (fx> d 0) (fx+ ne 1) ne))))))))
+
+  ;; Packs only non-empty (start . end) IDAT slice pairs into flat (starts . ends) i64-vecs for zero-copy streaming.
+  (def- pack-nonempty-slices ((xs (list (pair i64 i64))) (i i64) (st !i64-vec) (en !i64-vec)) -> (pair i64-vec i64-vec)
     (if (null xs)
       (cons st en)
-      (let ((sl (car xs)))
-        (pack-slices (cdr xs) (fx+ i 1) (i64-vec-set st i (car sl)) (i64-vec-set en i (cdr sl))))))
+      (let* ((sl (car xs)) (a (car sl)) (b (cdr sl)))
+        (if (fx> b a)
+          (pack-nonempty-slices (cdr xs) (fx+ i 1) (i64-vec-set st i a) (i64-vec-set en i b))
+          (pack-nonempty-slices (cdr xs) i st en)))))
 
-  ;; Counts elements in a slice list.
-  (def- list-cnt ((xs (list (pair i64 i64))) (acc i64)) -> i64
-    (if (null xs) acc (list-cnt (cdr xs) (fx+ acc 1))))
+  ;; Returns the first non-empty (start . end) slice from a validated slice list with at least one non-empty slice.
+  (def- first-nonempty-slice ((xs (list (pair i64 i64)))) -> (pair i64 i64)
+    (let ((sl (car xs)))
+      (if (fx> (cdr sl) (car sl)) sl (first-nonempty-slice (cdr xs)))))
 
   ;; True iff any unread bytes remain in slices at or after (si, pos).
   (def- slices-more? ((cx CCtx) (si i64) (pos i64)) -> bool
@@ -560,74 +579,134 @@
            (or (fx< pos (i64-vec-ref (cctx-ends cx) si))
                (fx< (fx+ si 1) ns)))))
 
-  ;; Appends all (start . end) IDAT slices (combined length <= 64 MiB) into affine strbuf sb.
+  ;; Appends all non-empty (start . end) IDAT slices into affine strbuf sb.
   (def- join-slices ((sb !strbuf) (src str) (xs (list (pair i64 i64)))) -> str
     (if (null xs)
       (strbuf-to-str sb)
-      (let ((sl (car xs)))
-        (join-slices (strbuf-push-slice! sb src (car sl) (cdr sl)) src (cdr xs)))))
+      (let* ((sl (car xs)) (a (car sl)) (b (cdr sl)))
+        (if (fx> b a)
+          (join-slices (strbuf-push-slice! sb src a b) src (cdr xs))
+          (join-slices sb src (cdr xs))))))
 
-  ;; Zero-copy 32 KiB u8-vec chunked zlib inflate across arbitrary IDAT slices (supports >64 MiB IDAT and >64 MiB output).
-  (def- zlib-inflate-slices-large ((src str) (slices (list (pair i64 i64)))
-                                   (expected i64)) -> (res/Result PngInflated str)
-    (let ((ns (list-cnt slices 0)))
-      (if (fx<= ns 0)
-        (res/Err "zlib: truncated header")
-        (let* ((se (pack-slices slices 0 (i64-vec-make ns 0) (i64-vec-make ns 0)))
-               (cx0 (make-cctx (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) (car se) (cdr se) ns))
-               (p0 (i64-vec-ref (car se) 0)))
-          (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx0 0 p0 0 0)
-            (if (fx< c1 16)
-              (res/Err "zlib: truncated header")
-              (let ((cmf (fxand b1 255))
-                    (flg (fxand (fxshr b1 8) 255)))
-                (cond
-                  ((not (fx= (fxand cmf 15) 8)) (res/Err "zlib: unsupported compression method"))
-                  ((fx> (fxshr cmf 4) 7) (res/Err "zlib: invalid window size"))
-                  ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (res/Err "zlib: header check failed"))
-                  ((fx= (fxand flg 32) 32) (res/Err "zlib: preset dictionary not supported"))
-                  (t (let ((cap (if (fx> expected 2147483648) 2147483648 expected)))
-                       (match (infc-block src s1 p1 (fxshr b1 16) (fx- c1 16) (u8-vec-make 32768 0) cx0 nil 0 1 cap)
-                         ((InfCFail m) (res/Err m))
-                         ((InfCDone olen chunks ad s2 p2 b2 c2)
-                          (let* ((drop (fxand c2 7))
-                                 (ba (fxshr b2 drop))
-                                 (ca (fx- c2 drop)))
-                            (bind ((s3 i64) (p3 i64) (b3 i64) (c3 i64)) (refill-s src cx0 s2 p2 ba ca)
-                              (if (fx< c3 32)
-                                (res/Err "zlib: truncated adler-32 trailer")
-                                (let ((want-ad (fxor (fxor (fxshl (fxand b3 255) 24) (fxshl (fxand (fxshr b3 8) 255) 16))
-                                                     (fxor (fxshl (fxand (fxshr b3 16) 255) 8) (fxand (fxshr b3 24) 255)))))
-                                  (cond
-                                    ((not (fx= want-ad ad)) (res/Err "zlib: adler-32 mismatch"))
-                                    ((or (fx> (fx- c3 32) 0) (slices-more? cx0 s3 p3))
-                                     (res/Err "zlib: trailing data after stream"))
-                                    ((not (fx= olen expected)) (res/Err "png: decompressed scanline byte count mismatch"))
-                                    (t (res/Ok (PngInfChunks olen chunks))))))))))))))))))))
+  ;; Zero-copy 32 KiB u8-vec chunked zlib inflate across validated non-empty IDAT slices with explicit packed-span cap.
+  (def- zlib-inflate-slices-large-with ((src str) (slices (list (pair i64 i64))) (ne i64)
+                                        (expected i64) (span-cap i64)) -> (res/Result PngInflated str)
+    (cond
+      ((fx<= ne 0) (res/Err "png: empty IDAT stream"))
+      ((fx> ne span-cap) (res/Err "png: IDAT packed-span limit exceeded"))
+      (t
+       (let* ((se (pack-nonempty-slices slices 0 (i64-vec-make ne 0) (i64-vec-make ne 0)))
+              (cx0 (make-cctx (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) (car se) (cdr se) ne))
+              (p0 (i64-vec-ref (car se) 0)))
+         (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx0 0 p0 0 0)
+           (if (fx< c1 16)
+             (res/Err "zlib: truncated header")
+             (let ((cmf (fxand b1 255))
+                   (flg (fxand (fxshr b1 8) 255)))
+               (cond
+                 ((not (fx= (fxand cmf 15) 8)) (res/Err "zlib: unsupported compression method"))
+                 ((fx> (fxshr cmf 4) 7) (res/Err "zlib: invalid window size"))
+                 ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (res/Err "zlib: header check failed"))
+                 ((fx= (fxand flg 32) 32) (res/Err "zlib: preset dictionary not supported"))
+                 (t (let ((cap (if (fx> expected 2147483648) 2147483648 expected)))
+                      (match (infc-block src s1 p1 (fxshr b1 16) (fx- c1 16) (u8-vec-make 32768 0) cx0 nil 0 1 cap)
+                        ((InfCFail m) (res/Err m))
+                        ((InfCDone olen chunks ad s2 p2 b2 c2)
+                         (let* ((drop (fxand c2 7))
+                                (ba (fxshr b2 drop))
+                                (ca (fx- c2 drop)))
+                           (bind ((s3 i64) (p3 i64) (b3 i64) (c3 i64)) (refill-s src cx0 s2 p2 ba ca)
+                             (if (fx< c3 32)
+                               (res/Err "zlib: truncated adler-32 trailer")
+                               (let ((want-ad (fxor (fxor (fxshl (fxand b3 255) 24) (fxshl (fxand (fxshr b3 8) 255) 16))
+                                                    (fxor (fxshl (fxand (fxshr b3 16) 255) 8) (fxand (fxshr b3 24) 255)))))
+                                 (cond
+                                   ((not (fx= want-ad ad)) (res/Err "zlib: adler-32 mismatch"))
+                                   ((or (fx> (fx- c3 32) 0) (slices-more? cx0 s3 p3))
+                                    (res/Err "zlib: trailing data after stream"))
+                                   ((not (fx= olen expected)) (res/Err "png: decompressed scanline byte count mismatch"))
+                                   (t (res/Ok (PngInfChunks olen chunks))))))))))))))))))))
+
+  ;; Parameterized IDAT slice inflater (enforces range/total/expected checks before routing and packed-span cap on large path).
+  (def- zlib-inflate-png-slices-with ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
+                                      (expected i64) (one-shot-cap i64) (span-cap i64)) -> (res/Result PngInflated str)
+    (cond
+      ((fx<= expected 0) (res/Err "png: non-positive expected size"))
+      ((fx< tot-idat 0) (res/Err "png: IDAT total mismatch"))
+      (t
+       (match (validate-slices slices (len src) tot-idat 0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ne)
+          (cond
+            ((fx= ne 0) (res/Err "png: empty IDAT stream"))
+            ((and (fx<= expected one-shot-cap) (fx<= tot-idat one-shot-cap))
+             (let ((zdata (if (fx= ne 1)
+                            (let ((sl (first-nonempty-slice slices)))
+                              (if (and (fx= (car sl) 0) (fx= (cdr sl) (len src))) src (sub src (car sl) (cdr sl))))
+                            (join-slices (strbuf-new tot-idat) src slices))))
+               (match (z/zlib-decompress-limit zdata expected)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok raw)
+                  (if (not (fx= (len raw) expected))
+                    (res/Err "png: decompressed scanline byte count mismatch")
+                    (res/Ok (PngInfStr raw)))))))
+            (t (zlib-inflate-slices-large-with src slices ne expected span-cap))))))))
 
   ;; Inflates single or multi-IDAT PNG zlib stream across slice spans bounded strictly by expected bytes.
   ;; Uses fast deflate/zlib-decompress-limit when both combined IDAT and expected output fit in <= 64 MiB;
   ;; streams directly across slices via 32 KiB u8-vec chunked inflate when either exceeds 64 MiB.
   (def zlib-inflate-png-slices ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                 (expected i64)) -> (res/Result PngInflated str)
-    (cond
-      ((null slices) (res/Err "png: empty IDAT stream"))
-      ((and (fx<= expected 67108864) (fx<= tot-idat 67108864))
-       (let ((zdata (if (null (cdr slices))
-                      (let ((sl (car slices)))
-                        (if (and (fx= (car sl) 0) (fx= (cdr sl) (len src))) src (sub src (car sl) (cdr sl))))
-                      (join-slices (strbuf-new tot-idat) src slices))))
-         (match (z/zlib-decompress-limit zdata expected)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw)
-            (if (not (fx= (len raw) expected))
-              (res/Err "png: decompressed scanline byte count mismatch")
-              (res/Ok (PngInfStr raw)))))))
-      (t (zlib-inflate-slices-large src slices expected))))
+    (zlib-inflate-png-slices-with src slices tot-idat expected 67108864 33554432))
 
   ;; Inflates a single-range PNG IDAT zlib stream src[start..end) bounded strictly by expected bytes.
   (def zlib-inflate-png ((src str) (start i64) (end i64) (expected i64)) -> (res/Result PngInflated str)
-    (let ((slen (len src)))
-      (if (or (fx< start 0) (fx< end start) (fx> end slen))
-        (res/Err "zlib: invalid input range")
-        (zlib-inflate-png-slices src (list (cons start end)) (fx- end start) expected)))))
+    (zlib-inflate-png-slices src (list (cons start end)) (if (fx>= end start) (fx- end start) 0) expected))
+
+  ;; Reassembles inflated chunks into a flat string for small self-check verification.
+  (def- chunks-to-str ((chunks (vec u8-vec)) (ci i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= ci n)
+      (strbuf-to-str sb)
+      (let ((pg (vec-ref chunks ci)))
+        (chunks-to-str chunks (fx+ ci 1) n (strbuf-push-str! sb (bytes-from-tvec pg 0 (u8-vec-len pg)))))))
+
+  ;; Verifies a PngInflated value matches expected raw string and expected variant (want-chunks).
+  (def- selftest-match? ((inf PngInflated) (want str) (want-chunks bool)) -> bool
+    (match inf
+      ((PngInfStr raw) (and (not want-chunks) (equal raw want)))
+      ((PngInfChunks olen chunks)
+       (and want-chunks (fx= olen (len want))
+            (equal (chunks-to-str chunks 0 (vec-len chunks) (strbuf-new olen)) want)))))
+
+  ;; Reduced-ceiling self-check for packed-span limit guard and one-shot/large routing boundaries (Sections 4.2 & 7.2).
+  (def png-zlib-check-selftest () -> (res/Result i64 str)
+    (let* ((payload "hello-world-png-zlib-routing-check")
+           (plen (len payload))
+           (zbytes (z/zlib-compress payload))
+           (zlen (len zbytes))
+           (c1 (fx/ zlen 3))
+           (c2 (fx* c1 2))
+           ;; 3 non-empty spans + 6 empty spans (> span-cap 4 total, <= 4 non-empty): must decode on large path.
+           (sp-empty (list (cons 0 0) (cons 0 c1) (cons c1 c1) (cons c1 c1) (cons c1 c2)
+                           (cons c2 c2) (cons c2 c2) (cons c2 zlen) (cons zlen zlen)))
+           ;; 5 non-empty spans (> span-cap 4 non-empty): must fail on large path, succeed on one-shot path.
+           (sp-five (list (cons 0 2) (cons 2 4) (cons 4 6) (cons 6 8) (cons 8 zlen)))
+           ;; Routing boundary: one-shot-cap = max(plen, zlen) -> flat; one-shot-cap = plen - 1 -> chunked.
+           (bcap (if (fx> plen zlen) plen zlen))
+           (r1 (zlib-inflate-png-slices-with zbytes sp-empty zlen plen 4 4))
+           (r2 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 4 4))
+           (r3 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 65536 4))
+           (r4 (zlib-inflate-png-slices-with zbytes (list (cons 0 zlen)) zlen plen bcap 4))
+           (r5 (zlib-inflate-png-slices-with zbytes (list (cons 0 zlen)) zlen plen (fx- plen 1) 4)))
+      (cond
+        ((not (match r1 ((res/Ok v) (selftest-match? v payload t)) ((res/Err _) nil)))
+         (res/Err "selftest: empty-padded spans within packed-span cap failed"))
+        ((not (match r2 ((res/Ok _) nil) ((res/Err e) (equal e "png: IDAT packed-span limit exceeded"))))
+         (res/Err "selftest: over-cap non-empty spans did not return packed-span limit error"))
+        ((not (match r3 ((res/Ok v) (selftest-match? v payload nil)) ((res/Err _) nil)))
+         (res/Err "selftest: over-cap spans on one-shot route failed"))
+        ((not (match r4 ((res/Ok v) (selftest-match? v payload nil)) ((res/Err _) nil)))
+         (res/Err "selftest: at-threshold route did not return flat PngInfStr"))
+        ((not (match r5 ((res/Ok v) (selftest-match? v payload t)) ((res/Err _) nil)))
+         (res/Err "selftest: over-threshold route did not return PngInfChunks"))
+        (t (res/Ok 5))))))

@@ -1,0 +1,118 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness and MediaProofs.lean
+;;; required-theorem static audit without invoking Lean (design Section 8.1).
+(import sh :as sh)
+(import str :as s)
+
+;; Required public theorem stems matching rv-media-required-theorems in bench/verify/run_verify.aln.
+(def- required-stems () -> (list str)
+  (list "p1_plain" "p1_adam7" "p1_invalid_pair" "p1_dims_out_of_range" "p1_interlace_other"
+        "p1_valid_ct_bd_iff" "p1_regression_edges"
+        "p2_adam7_pixel_unique_pass" "p2_adam7_coords_in_bounds" "p2_adam7_scatter_bounds"
+        "p2_adam7_row_step_eq" "p2_adam7_scatter_injective"
+        "p3_paeth_eq_spec" "p3_paeth_in_u8" "p3_paeth_row0_sub" "p3_paeth_col0_up"))
+
+;; True iff lines contains an exact line starting with prefix followed by whitespace, colon, or end of line.
+(def- has-decl-line? ((lines (list str)) (pfx str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) pfx)
+     (let ((n (len pfx)) (ln (car lines)))
+       (if (or (fx= (len ln) n)
+               (let ((b (byte ln n))) (or (fx= b 32) (fx= b 9) (fx= b 58) (fx= b 40) (fx= b 123))))
+         t
+         (has-decl-line? (cdr lines) pfx))))
+    (t (has-decl-line? (cdr lines) pfx))))
+
+;; Checks that every required stem appears as a public theorem and as an exact #print axioms audit line.
+(def- check-required-stems ((lines (list str)) (stems (list str)) (missing (list str))) -> (list str)
+  (if (null stems)
+    (reverse missing)
+    (let* ((nm (car stems))
+           (ok-thm (has-decl-line? lines (cat "theorem " nm)))
+           (ok-ax (has-decl-line? lines (cat "#print axioms " nm))))
+      (check-required-stems lines (cdr stems)
+        (if (and ok-thm ok-ax) missing (cons nm missing))))))
+
+;; Checks that bench/verify/run_verify.aln lists the same required theorem stems as this checker.
+(def- check-rv-sync ((rv-text str) (stems (list str))) -> (list str)
+  (if (null stems)
+    nil
+    (let ((nm (car stems)))
+      (if (s/contains rv-text (cat "\"" nm "\""))
+        (check-rv-sync rv-text (cdr stems))
+        (cons nm (check-rv-sync rv-text (cdr stems)))))))
+
+;; Checks that shipped callers invoke every extracted png_geom root required by Section 8.1.
+(def- check-caller-links ((pf str) (pu str) (pn str)) -> (list str)
+  (let ((checks (list (list "lib/png_filter.aln:import png_geom" (s/contains pf "(import png_geom :as pg)"))
+                      (list "lib/png_filter.aln:pg/png-expected-bytes" (s/contains pf "(pg/png-expected-bytes "))
+                      (list "lib/png_filter.aln:pg/a7-pass-w" (s/contains pf "(pg/a7-pass-w "))
+                      (list "lib/png_filter.aln:pg/a7-pass-h" (s/contains pf "(pg/a7-pass-h "))
+                      (list "lib/png_filter.aln:pg/a7-pass-row-start" (s/contains pf "(pg/a7-pass-row-start "))
+                      (list "lib/png_filter.aln:pg/a7-pixel-step" (s/contains pf "(pg/a7-pixel-step "))
+                      (list "lib/png_filter.aln:pg/a7-dst-y" (s/contains pf "(pg/a7-dst-y "))
+                      (list "lib/png_filter.aln:pg/paeth" (s/contains pf "(pg/paeth "))
+                      (list "lib/png_unfilter.aln:import png_geom" (s/contains pu "(import png_geom :as pg)"))
+                      (list "lib/png_unfilter.aln:pg/paeth" (s/contains pu "(pg/paeth "))
+                      (list "lib/png.aln:import png_geom" (s/contains pn "(import png_geom :as pg)"))
+                      (list "lib/png.aln:pg/valid-ct-bd?" (s/contains pn "(pg/valid-ct-bd? ")))))
+    (missing-checks checks nil)))
+
+;; Collects labels of failed caller checks.
+(def- missing-checks ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (missing-checks (cdr xs) (if (nth 1 (car xs)) acc (cons (nth 0 (car xs)) acc)))))
+
+;; Verifies extraction parity, static Lean gate, required theorems, and shipped caller connections.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (runner (sh/abs-path "build/alien-run"))
+         (lean-ext (sh/abs-path "build/alien-lean"))
+         (proofs-path "bench/verify/media/MediaProofs.lean")
+         (rv-path "bench/verify/run_verify.aln"))
+    (cond
+      ((not (or (null args) (equal args (list "--check"))))
+       (progn (print-err "usage: check-media-extraction.aln [--check] (regenerate with ./bench/verify/run_verify.aln --media-extract)") 2))
+      ((not (sh/exec-p runner))
+       (progn (print-err "[FAIL] media extraction: build/alien-run not found") 1))
+      ((not (sh/exec-p lean-ext))
+       (progn (print-err "[FAIL] media extraction: build/alien-lean not found") 1))
+      ((not (sh/file-p proofs-path))
+       (progn (print-err (cat "[FAIL] media extraction: missing " proofs-path)) 1))
+      (t
+       (let ((r1 (sh/exec-cmd
+                   (list runner "--lib-dir" "lib" rv-path "--check-crypto-extraction" "MediaExtracted") "")))
+         (if (not (fx= (at r1 0) 0))
+           (progn
+             (if (fx> (len (at r1 1)) 0) (print (at r1 1)) nil)
+             (if (fx> (len (at r1 2)) 0) (print-err (at r1 2)) nil)
+             (at r1 0))
+           (let ((r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" proofs-path) "")))
+             (if (not (fx= (at r2 0) 0))
+               (progn
+                 (if (fx> (len (at r2 1)) 0) (print (at r2 1)) nil)
+                 (if (fx> (len (at r2 2)) 0) (print-err (at r2 2)) nil)
+                 (at r2 0))
+               (let* ((stems (required-stems))
+                      (lines (s/split-lines (read-file proofs-path)))
+                      (miss (check-required-stems lines stems nil))
+                      (rv-miss (check-rv-sync (read-file rv-path) stems))
+                      (caller-miss (check-caller-links (read-file "lib/png_filter.aln")
+                                                       (read-file "lib/png_unfilter.aln")
+                                                       (read-file "lib/png.aln"))))
+                 (cond
+                   ((not (null miss))
+                    (progn (print-err (cat "[FAIL] MediaProofs.lean missing required theorem(s) or #print axioms: "
+                                           (string-join miss ", "))) 1))
+                   ((not (null rv-miss))
+                    (progn (print-err (cat "[FAIL] run_verify.aln missing media theorem stem(s): "
+                                           (string-join rv-miss ", "))) 1))
+                   ((not (null caller-miss))
+                    (progn (print-err (cat "[FAIL] shipped caller link(s) missing: "
+                                           (string-join caller-miss ", "))) 1))
+                   (t
+                    (progn
+                      (print (cat "MEDIA_EXTRACTION_OK theorems=" (str (length stems))))
+                      0))))))))))))
