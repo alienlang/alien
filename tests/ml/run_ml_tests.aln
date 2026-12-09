@@ -1942,6 +1942,8 @@
         nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m22_cuda_node_tree_test" "tests/ml/m22_cuda_node_tree_test.aln"
         nil "main" "M22_CUDA_NODE_TREE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m25_cuda_listwise_attn_test" "tests/ml/m25_cuda_listwise_attn_test.aln"
+        nil "main" "M25_CUDA_LISTWISE_ATTN_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
         nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln"
@@ -1950,6 +1952,8 @@
         nil "main" "M23_CUDA_PLE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m24_cuda_recsys_cross_test" "tests/ml/m24_cuda_recsys_cross_test.aln"
         nil "main" "M24_CUDA_RECSYS_CROSS_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m27_cuda_recsys_loss_test" "tests/ml/m27_cuda_recsys_loss_test.aln"
+        nil "main" "M27_CUDA_RECSYS_LOSS_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_jagged_hstu_perf_test" "tests/ml/m13_cr17_jagged_hstu_perf_test.aln"
         nil "main" "M13_CR17_JAGGED_HSTU_PERF_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_seq_sweep2_test" "tests/ml/m13_cr17_seq_sweep2_test.aln"
