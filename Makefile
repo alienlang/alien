@@ -968,7 +968,7 @@ test-touch: build/alien-compiler build/alien build/alien-run
 # Run the mobile media suite: golden vectors, PNG and VP8L presubmit fuzz tiers, extraction freshness, and the wasm32 build check
 # (fast tier by default; MEDIA_TIER=full runs the 100,000-mutant tier and adds -O1, -O1 GC64K, and AArch64 under qemu-aarch64).
 test-media: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/media/run_media_tests.aln "$$TD"
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; WFLAG="--require-wasm-rt"; [ "$${MEDIA_WASM_OPT:-0}" = "1" ] && WFLAG=""; build/alien-run --lib-dir lib tests/media/run_media_tests.aln $$WFLAG "$$TD"
 
 # Run the mobile media benchmark: pinned C arms, parity, and timed rounds (MEDIA_BENCH_DIR, MEDIA_BENCH_ROUNDS,
 # MEDIA_BENCH_CPU; see bench/media/README.md for the oracle job and chart regeneration).
@@ -1317,7 +1317,10 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
-	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln
+	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
+	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
+	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
+	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; fi
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
@@ -1383,6 +1386,10 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_nvme.aln --bin "$$tmp/os_hal_nvme.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_dev.aln --bin "$$tmp/os_hal_sim_dev.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_xhci.aln --bin "$$tmp/os_hal_xhci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_hid.aln --bin "$$tmp/os_hal_hid.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sensor.aln --bin "$$tmp/os_hal_sensor.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
