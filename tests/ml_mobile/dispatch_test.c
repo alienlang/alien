@@ -36,13 +36,16 @@ static int check_tables(void) {
     int bad = 0;
     const ampk_tier *s = &ampk_tier_scalar;
     bad += s->quant_a8_32 != ampk_quant_a8_32_scalar || s->dot_q8_0 != ampk_dot_q8_0_a8_32_scalar ||
-           s->dot_q4_0 != ampk_dot_q4_0_a8_32_scalar || s->dot_f32 != ampk_dot_f32_scalar;
+           s->dot_q4_0 != ampk_dot_q4_0_a8_32_scalar || s->dot_q8_0_l1 != ampk_dot_q8_0_l1_a8_32_scalar ||
+           s->dot_q4_0_l1 != ampk_dot_q4_0_l1_a8_32_scalar || s->dot_f32 != ampk_dot_f32_scalar;
 #if defined(__aarch64__)
     const ampk_tier *n = &ampk_tier_neon, *d = &ampk_tier_dotprod;
     bad += n->quant_a8_32 != ampk_quant_a8_32_neon || n->dot_q8_0 != ampk_dot_q8_0_a8_32_neon ||
-           n->dot_q4_0 != ampk_dot_q4_0_a8_32_neon || n->dot_f32 != ampk_dot_f32_neon;
+           n->dot_q4_0 != ampk_dot_q4_0_a8_32_neon || n->dot_q8_0_l1 != ampk_dot_q8_0_l1_a8_32_neon ||
+           n->dot_q4_0_l1 != ampk_dot_q4_0_l1_a8_32_neon || n->dot_f32 != ampk_dot_f32_neon;
     bad += d->quant_a8_32 != ampk_quant_a8_32_dotprod || d->dot_q8_0 != ampk_dot_q8_0_a8_32_dotprod ||
-           d->dot_q4_0 != ampk_dot_q4_0_a8_32_dotprod || d->dot_f32 != ampk_dot_f32_dotprod;
+           d->dot_q4_0 != ampk_dot_q4_0_a8_32_dotprod || d->dot_q8_0_l1 != ampk_dot_q8_0_l1_a8_32_dotprod ||
+           d->dot_q4_0_l1 != ampk_dot_q4_0_l1_a8_32_dotprod || d->dot_f32 != ampk_dot_f32_dotprod;
 #endif
     if (bad != 0) hx_puts(2, "[FAIL] dispatch: a tier table entry points at another tier's function\n");
     return bad;
