@@ -1298,25 +1298,30 @@
   ;; Target- and generation-bound post-reset BAR revalidation receipt required by pci-post-reset-enable-decode-ops.
   (struct PciRevalReceipt (hal hc/HalRes) (group-id i64) (target-bdf i64) (gen i64) (saved-cmd i64) (ok bool))
 
-  ;; Re-validate reset completion (target & live fence-gen match) and BAR placement against V3 rules;
-  ;; returns a target+gen-bound PciRevalReceipt, or quarantines with CAUSE-BAR-MOVED on any mismatch.
+  ;; Re-validate reset completion (target & live fence-gen match) and BARs; returns valid receipt, ERR_STALE on
+  ;; stale/mismatched reset step, ERR_DEV_FAULT on moved BAR/fault while fenced, or quarantines if live.
   (def pci-post-reset-revalidate-bars ((reg hc/HalReg) (group-id i64) (detector i64) (target-func PciFunc)
                                        (reset-step ht/DrvStep) (old-bars (vec PciBar)) (new-bars (vec PciBar))
                                        (host-windows (list PciRange)) (ram-ranges (list PciRange))
                                        (kernel-apertures (list PciRange))) -> PciRevalReceipt
-    (let* ((tbdf (func-bdf target-func)) (dev (hc/hal-dev reg tbdf))
-           (gr (hc/hal-group reg group-id)) (lgen (hc/halgroup-gen gr))
-           (dev-ok (and (fx= (hc/haldev-dev-id dev) tbdf) (fx= (hc/haldev-group dev) group-id)
-                        (fx= (hc/halgroup-state gr) (hc/GS-FENCED))
-                        (not (fx= (hc/halgroup-phase gr) (hc/PH-ENABLING)))))
-           (rok (and (ht/drvstep-done reset-step) (fx= (ht/dev-outcome-tag (ht/drvstep-out reset-step)) 0)
-                     (reset-step-matches-p reset-step target-func group-id lgen)))
-           (vok (match (pci-validate-bars new-bars host-windows ram-ranges kernel-apertures)
-                  ((res/Ok b) b) ((res/Err _) nil))))
-      (if (and dev-ok rok vok (bars-unchanged-p old-bars new-bars 0))
+    (let* ((tbdf (func-bdf target-func)) (dev (hc/hal-dev reg tbdf)) (gr (hc/hal-group reg group-id))
+           (st (hc/halgroup-state gr)) (ph (hc/halgroup-phase gr)) (lgen (hc/halgroup-gen gr))
+           (id-ok (and (fx= (hc/haldev-dev-id dev) tbdf) (fx= (hc/haldev-group dev) group-id)))
+           (fenced-ok (and (fx= st (hc/GS-FENCED)) (not (fx= ph (hc/PH-ENABLING)))))
+           (can-q (or (fx= st (hc/GS-RUNNING)) (fx= st (hc/GS-DRAINING)) (and (fx= st (hc/GS-FENCED)) (fx= ph (hc/PH-ENABLING)))))
+           (step-ok (and (ht/drvstep-done reset-step) (fx= (ht/dev-outcome-tag (ht/drvstep-out reset-step)) 0)))
+           (step-m (reset-step-matches-p reset-step target-func group-id lgen))
+           (bars-ok (and (match (pci-validate-bars new-bars host-windows ram-ranges kernel-apertures) ((res/Ok b) b) ((res/Err _) nil))
+                         (bars-unchanged-p old-bars new-bars 0))))
+      (if (and id-ok fenced-ok step-ok step-m bars-ok)
         (make-pcirevalreceipt (hc/make-halres reg t "" nil) group-id tbdf lgen (fxand (pcifunc-cmd target-func) 65535) t)
-        (make-pcirevalreceipt (hc/hal-enter-quarantine reg group-id detector (hc/CAUSE-BAR-MOVED))
-                              group-id tbdf lgen 0 nil))))
+        (let ((hr (cond ((not id-ok) (hc/make-halres reg nil "ERR_RIGHTS" nil))
+                        (can-q (hc/hal-enter-quarantine reg group-id detector (hc/CAUSE-BAR-MOVED)))
+                        ((not fenced-ok) (hc/make-halres reg nil "ERR_STATE" nil))
+                        ((not step-ok) (hc/make-halres reg nil "ERR_DEV_FAULT" nil))
+                        ((not step-m) (hc/make-halres reg nil "ERR_STALE" nil))
+                        (t (hc/make-halres reg nil "ERR_DEV_FAULT" nil)))))
+          (make-pcirevalreceipt hr group-id tbdf lgen 0 nil)))))
 
   ;; Emit Command Memory/IO decode re-enable BusOps (keeping BME=0) ONLY after verifying target- and
   ;; live-generation-bound PciRevalReceipt against live HalReg and deriving ecam-win/fn-off from PciEcamWindow.
