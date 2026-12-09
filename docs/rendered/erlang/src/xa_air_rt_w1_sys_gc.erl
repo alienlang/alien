@@ -2398,14 +2398,8 @@ xa_air_rt_w1s_los_routines() ->
             [attrs, noguard, 'no-tc'],
             [
                 'let',
-                [[bytes, i64, 65536]],
-                [while, ['and', ['u<', bytes, need], ['u<', bytes, 16777216]], ['set!', bytes, [shl, bytes, 2]]],
-                ['if', ['u>=', bytes, need], [ret, bytes]],
-                [
-                    'let',
-                    [[mask, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]]],
-                    [ret, ['and', ['+', need, mask], ['xor', mask, -1]]]
-                ]
+                [[mask, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]]],
+                [ret, ['and', ['+', need, mask], ['xor', mask, -1]]]
             ]
         ],
         [

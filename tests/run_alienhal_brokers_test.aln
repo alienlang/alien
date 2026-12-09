@@ -12,6 +12,8 @@
 ;;;   7. Deterministic 200-step fuzz over TimeBroker and PowerBroker + HalReg with visit and success coverage.
 
 (import result :as res)
+(import str :as s)
+(import sh :as sh)
 (import os_dev_access :as acc)
 (import os_hal_types :as ht)
 (import os_hal_core :as hc)
@@ -1538,6 +1540,193 @@
           (fuzz-power-loop 200 987654 pb0-a reg0 sbsa 1000 1 0 0)))))
 
 ;; ---------------------------------------------------------------------------
+;; 8. Real Compiled Typed Alien-S D4b AOSTP1 Seqlock Leg (Neon M3 & Sol L3)
+;; ---------------------------------------------------------------------------
+
+;; Return non-empty environment variable or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Read little-endian u32 from byte string b at offset off.
+(def- rd-u32-le ((b str) (off i64)) -> i64
+  (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
+        (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
+
+;; Emit Typed Alien-S put-u32! statements initializing slice src[0..120) from canonical raw bytes.
+(def- emit-src-u32-stores ((raw str) (off i64) (sb !strbuf)) -> str
+  (if (fx>= off 120)
+    (strbuf-to-str sb)
+    (emit-src-u32-stores raw (fx+ off 4)
+      (strbuf-push-str! sb (cat "      (put-u32! src " (str off) " " (str (rd-u32-le raw off)) ")\n")))))
+
+;; Return Typed Alien-S D4b source for aostp1_publish_s2, aostp1_read_s2, and aostp1_read_torn_s2.
+(def- aostp1-s2-leaf-src ((hdr-u64 i64)) -> str
+  (cat
+    "((def aostp1_publish_s2 ((pg (slice u8 mut)) (src (slice u8))) -> i64\n"
+    "   (if (or (< (len pg) 120) (< (len src) 120)) (return -1))\n"
+    "   (let ((s0 i64 (atomic-load-acq-u64 pg 8)))\n"
+    "     (if (!= (bit-and s0 1) 0) (return -1))\n"
+    "     (atomic-store-rel-u64! pg 8 (+ s0 1))\n"
+    "     (fence-rel)\n"
+    "     (put-u64! pg 0 (load-u64 src 0))\n"
+    "     (let ((off i64 16))\n"
+    "       (while (< off 120)\n"
+    "         (put-u64! pg off (load-u64 src off))\n"
+    "         (set! off (+ off 8))))\n"
+    "     (fence-rel)\n"
+    "     (atomic-store-rel-u64! pg 8 (+ s0 2))\n"
+    "     (return (+ s0 2))))\n"
+    " (def aostp1_read_s2 ((pg (slice u8)) (now_us i64) (out (slice u8 mut))) -> i64\n"
+    "   (if (or (< (len pg) 120) (< (len out) 32)) (return -1))\n"
+    "   (let ((s1 i64 (atomic-load-acq-u64 pg 8)))\n"
+    "     (if (!= (bit-and s1 1) 0) (return -1))\n"
+    "     (let* ((hdr i64 (load-u64 pg 0))\n"
+    "            (lo i64 (load-u64 pg 56))\n"
+    "            (hi i64 (load-u64 pg 64))\n"
+    "            (fl i64 (load-u64 pg 72))\n"
+    "            (vu i64 (load-u64 pg 96)))\n"
+    "       (fence-acq)\n"
+    "       (let ((s2 i64 (atomic-load-acq-u64 pg 8)))\n"
+    "         (if (or (!= s1 s2) (!= hdr " (str hdr-u64) ") (> now_us vu) (> lo hi) (<= fl 0)) (return -1))\n"
+    "         (put-u64! out 0 s1) (put-u64! out 8 lo) (put-u64! out 16 hi) (put-u64! out 24 vu)\n"
+    "         (return lo)))))\n"
+    " (def aostp1_read_torn_s2 ((pg (slice u8 mut)) (now_us i64)) -> i64\n"
+    "   (if (< (len pg) 120) (return -1))\n"
+    "   (let ((s1 i64 (atomic-load-acq-u64 pg 8)))\n"
+    "     (if (!= (bit-and s1 1) 0) (return -1))\n"
+    "     (let* ((hdr i64 (load-u64 pg 0))\n"
+    "            (lo i64 (load-u64 pg 56))\n"
+    "            (hi i64 (load-u64 pg 64))\n"
+    "            (fl i64 (load-u64 pg 72))\n"
+    "            (vu i64 (load-u64 pg 96)))\n"
+    "       (atomic-store-rel-u64! pg 8 (+ s1 2))\n"
+    "       (fence-acq)\n"
+    "       (let ((s2 i64 (atomic-load-acq-u64 pg 8)))\n"
+    "         (if (or (!= s1 s2) (!= hdr " (str hdr-u64) ") (> now_us vu) (> lo hi) (<= fl 0)) (return -1))\n"
+    "         (return lo))))))"))
+
+;; Return Typed Alien-S S2 native test harness exercising clean roundtrip, odd/torn/stale/magic/version checks.
+(def- aostp1-s2-harness-src ((raw str) (exp-lo i64) (exp-hi i64) (exp-vu i64)) -> str
+  (cat
+    "((def aostp1_run_tests ((pg (slice u8 mut)) (src (slice u8 mut)) (out (slice u8 mut))) -> i64\n"
+    (emit-src-u32-stores raw 0 (strbuf-new 2048))
+    "    (let ((z i64 0))\n"
+    "      (while (< z 120) (put-u64! pg z 0) (set! z (+ z 8))))\n"
+    "    (if (!= (call-leaf aostp1_publish_s2 pg src) 2) (return 10))\n"
+    "    (let ((o i64 0))\n"
+    "      (while (< o 120)\n"
+    "        (if (!= (load-u64 pg o) (load-u64 src o)) (return 11))\n"
+    "        (set! o (+ o 8))))\n"
+    "    (if (!= (call-leaf aostp1_read_s2 pg 5000000 out) " (str exp-lo) ") (return 12))\n"
+    "    (if (or (!= (load-u64 out 0) 2) (!= (load-u64 out 8) " (str exp-lo) ")\n"
+    "            (!= (load-u64 out 16) " (str exp-hi) ") (!= (load-u64 out 24) " (str exp-vu) ")) (return 13))\n"
+    "    (atomic-store-rel-u64! pg 8 3)\n"
+    "    (if (!= (call-leaf aostp1_read_s2 pg 5000000 out) -1) (return 20))\n"
+    "    (if (!= (call-leaf aostp1_publish_s2 pg src) -1) (return 21))\n"
+    "    (atomic-store-rel-u64! pg 8 2)\n"
+    "    (if (!= (call-leaf aostp1_read_torn_s2 pg 5000000) -1) (return 30))\n"
+    "    (if (!= (atomic-load-acq-u64 pg 8) 4) (return 31))\n"
+    "    (atomic-store-rel-u64! pg 8 2)\n"
+    "    (if (!= (call-leaf aostp1_read_s2 pg " (str (fx+ exp-vu 1)) " out) -1) (return 40))\n"
+    "    (let ((good_hdr i64 (load-u64 pg 0)))\n"
+    "      (put-u64! pg 0 (+ good_hdr 1))\n"
+    "      (if (!= (call-leaf aostp1_read_s2 pg 5000000 out) -1) (return 50))\n"
+    "      (put-u64! pg 0 (+ good_hdr 4294967296))\n"
+    "      (if (!= (call-leaf aostp1_read_s2 pg 5000000 out) -1) (return 60))\n"
+    "      (put-u64! pg 0 good_hdr))\n"
+    "    (return 42)))"))
+
+;; Return compiler-driver Alien source to dump x86-64/AArch64 MIRs and emit native AOSTP1 seqlock ELFs.
+(def- aostp1-driver-src ((leaf-s str) (harn-s str)) -> str
+  (cat
+    "(def xa-tp-leaf-src () '" leaf-s ")\n"
+    "(def xa-tp-full-src () (append '" leaf-s " '" harn-s "))\n"
+    "(def xa-tp-dump-mirs (dir) !fs-rw\n"
+    "  (xa-os-s-dump-target-mirs (xa-tp-leaf-src) (cat dir \"/aostp1\")) \"ok\")\n"
+    "(def xa-tp-emit-elf (tgt out) !fs-rw\n"
+    "  (let* ((rs (xa-air-rt-s-expand-mod (xa-tp-full-src)))\n"
+    "         (m (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs tgt))))\n"
+    "         (labels (xa-os-s-build-labels rs (map)))\n"
+    "         (data (list (list 51) (list 0 \"tp_pg\") (list 49 128)\n"
+    "                     (list 51) (list 0 \"tp_src\") (list 49 128)\n"
+    "                     (list 51) (list 0 \"tp_out\") (list 49 64)))\n"
+    "         (packed (if (equal tgt \"x86-64\")\n"
+    "                   (let* ((res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
+    "                          (ir (xa-os-s-flatten (nth 0 (cdr res)) nil))\n"
+    "                          (ent (reverse (xa-asm nil (label \"_start\")\n"
+    "                                 (lea-rip 7 \"tp_pg\") (mov-ri 6 120)\n"
+    "                                 (lea-rip 2 \"tp_src\") (mov-ri 1 120)\n"
+    "                                 (lea-rip 8 \"tp_out\") (mov-ri 9 32)\n"
+    "                                 (call \"aostp1_run_tests\") (mov-rr 7 0) (mov-ri 0 60) (syscall))))\n"
+    "                          (trap (reverse (xa-asm nil (label \"rt_prim_oob\") (mov-ri 7 99) (mov-ri 0 60) (syscall)))))\n"
+    "                     (xa-emit-elf-packed (append ent ir trap) data 0))\n"
+    "                   (let* ((res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
+    "                          (ir (xa-os-s-flatten (nth 0 (cdr res)) nil))\n"
+    "                          (ent '((lbl \"_start\") (movz 28 0 0)\n"
+    "                                 (adr-lbl 0 \"tp_pg\") (movz 1 120 0)\n"
+    "                                 (adr-lbl 2 \"tp_src\") (movz 3 120 0)\n"
+    "                                 (adr-lbl 4 \"tp_out\") (movz 5 32 0)\n"
+    "                                 (bl \"aostp1_run_tests\") (movz 8 93 0) (svc 0)))\n"
+    "                          (trap '((lbl \"rt_prim_oob\") (movz 0 99 0) (movz 8 93 0) (svc 0))))\n"
+    "                     (xa-be-a64-emit-elf (append ent ir trap) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))\n"
+    "    (xa-write-elf-raw out packed) \"ok\"))\n"))
+
+;; Verify strict-unpriv MIR output string carries IR-VERIFY PASS and exact mir_fns count.
+(def- strict-mir-ok-p ((verifier str) (path str) (want-fns i64)) -> bool (!fs-ro !io !exec)
+  (let* ((r (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (out (s/rstrip-nl (at r 1))))
+    (and (fx= (at r 0) 0)
+         (s/starts-with out "IR-VERIFY PASS (")
+         (fx>= (string-find out (cat "mir_fns=" (str want-fns)) 0) 0))))
+
+;; Compile, MIR-verify (--strict-unpriv), and execute Typed Alien-S D4b AOSTP1 seqlock leaves on x86-64 and AArch64.
+(def- test-s2-aostp1-seqlock () -> (list (pair str bool)) (!fs-ro !fs !io !exec !try)
+  (let* ((exp-lo 1750000000100) (exp-hi 1750000000250) (exp-vu 6000000)
+         (pg (tm/make-timepage 2 0 7 5000000 1000 1048576 20 1 exp-lo exp-hi 1749999000000 50 3 1 exp-vu 1000 0 0))
+         (raw-r (tm/time-page-encode pg))
+         (raw (res/result-unwrap-or raw-r ""))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (verifier (env-or "IR_VERIFY" "build/alien-ir-verify"))
+         (qemu (sh/find-qemu-aarch64))
+         (work (sh/mktemp-dir "alien-aostp1-s2")))
+    (if (or (not (res/ok-p raw-r)) (not (fx= (len raw) 120)) (null work) (not (sh/exec-p verifier)))
+      (list (ck "aostp1 s2 setup" nil))
+      (let* ((src-p (cat work "/drv.aln"))
+             (drv (cat work "/drv.elf"))
+             (x64-elf (cat work "/aostp1_x64.elf"))
+             (a64-elf (cat work "/aostp1_a64.elf"))
+             (hdr-u64 (fxor (rd-u32-le raw 0) (fxshl (rd-u32-le raw 4) 32)))
+             (comb (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                       (aostp1-driver-src (aostp1-s2-leaf-src hdr-u64)
+                                                          (aostp1-s2-harness-src raw exp-lo exp-hi exp-vu)))))
+             (_ (write-file src-p comb))
+             (br (sh/exec-timeout 180 nil
+                   (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src-p "--out-elf" drv) ""))
+             (built (fx= (at br 0) 0))
+             (dm (if built (sh/exec-cmd (list drv "--call" "xa-tp-dump-mirs" "--args" (cat "(" (format-sexp work) ")")) "") (vec 1 "" "")))
+             (_ (if (and built (not (fx= (at dm 0) 0))) (print-err (cat "[diag] dump-mirs: " (at dm 1) (at dm 2)))))
+             (mir-x64 (and built (fx= (at dm 0) 0) (strict-mir-ok-p verifier (cat work "/aostp1_x64.mir") 3)))
+             (mir-a64 (and built (fx= (at dm 0) 0) (strict-mir-ok-p verifier (cat work "/aostp1_a64.mir") 3)))
+             (ex (if built (sh/exec-cmd (list drv "--call" "xa-tp-emit-elf" "--args" (cat "(\"x86-64\" " (format-sexp x64-elf) ")")) "") (vec 1 "" "")))
+             (_ (if (and built (not (fx= (at ex 0) 0))) (print-err (cat "[diag] emit-x64: " (at ex 1) (at ex 2)))))
+             (ea (if built (sh/exec-cmd (list drv "--call" "xa-tp-emit-elf" "--args" (cat "(\"aarch64\" " (format-sexp a64-elf) ")")) "") (vec 1 "" "")))
+             (_ (if (and built (not (fx= (at ea 0) 0))) (print-err (cat "[diag] emit-a64: " (at ea 1) (at ea 2)))))
+             (rx (if (fx= (at ex 0) 0) (sh/exec-cmd (list x64-elf) "") (vec 1 "" "")))
+             (_ (if (and (fx= (at ex 0) 0) (not (fx= (at rx 0) 42))) (print-err (cat "[diag] run-x64 rc=" (str (at rx 0))))))
+             (run-x64 (and (fx= (at ex 0) 0) (fx= (at rx 0) 42)))
+             (run-a64 (cond ((not (fx= (at ea 0) 0)) nil)
+                            ((null qemu) (progn (print "[SKIP] aostp1 seqlock aarch64 execution: qemu-aarch64 not found") t))
+                            (t (fx= (at (sh/exec-cmd (list qemu a64-elf) "") 0) 42)))))
+        (sh/rm-rf work)
+        (list (ck "aostp1 s2 driver compiled" built)
+              (ck "aostp1 s2 x86-64 MIR --strict-unpriv (3 fns)" mir-x64)
+              (ck "aostp1 s2 aarch64 MIR --strict-unpriv (3 fns)" mir-a64)
+              (ck "aostp1 s2 x86-64 native publish/read/odd/torn/stale/magic/ver" run-x64)
+              (ck "aostp1 s2 aarch64 native publish/read/odd/torn/stale/magic/ver" run-a64))))))
+
+;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -1546,7 +1735,7 @@
   (if (null rs) acc (sum-col (cdr rs) idx (fx+ acc (at (car rs) idx)))))
 
 ;; Run all sections and exit non-zero on any failure.
-(def xa-cli-main () -> i64 !io
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((r1a (section "1a. mono clock" (test-mono-clock)))
          (r1b (section "1b. clock transducers" (test-clock-transducers)))
          (r2a (section "2a. wall time, C.6 & Roots 9/12/13" (test-wall-time-a)))
@@ -1564,9 +1753,10 @@
          (r6b (section "6b. takeover bound & immediate fallback" (test-power-admit-commit-b)))
          (r6c (section "6c. platform callbacks (PSCI & x86-64)" (test-platform-goldens)))
          (r7 (section "7. deterministic fuzz" (test-fuzz)))
-         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r5d r5e r5f r6a r6b r6c r7))
+         (r8 (section "8. Typed Alien-S D4b AOSTP1 seqlock native leg" (test-s2-aostp1-seqlock)))
+         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r5d r5e r5f r6a r6b r6c r7 r8))
          (tot (sum-col rs 0 0))
          (fail (sum-col rs 1 0)))
-    (print "[SKIP] weak-memory seqlock leg: deferred (Typed Alien-S shared-memory atomics not yet available)")
+    (print "[SKIP] multi-core weak-memory ARM64 seqlock hardware race leg: requires native SMP Arm64 hardware")
     (print (cat "=== run_alienhal_brokers_test: " (str tot) " checks, " (str fail) " failed ==="))
     (if (fx= fail 0) 0 1)))

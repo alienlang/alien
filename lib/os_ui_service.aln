@@ -42,6 +42,7 @@
   (import result :as res)
   (import json :as json)
   (import os_sys :as y)
+  (import os_consent :as con)
   (import os_ui_svc :as svc)
 
   ;; Desktop service ABI version (Section 3.4).
@@ -229,18 +230,35 @@
       (cons (del crecs (car corder)) (cdr corder))))
 
   ;; Check typed dependency of a stored response at materialization / replay / os_k_read (Section 3.3).
-  ;; Consent poll records (dep-kind = 1) require qstate=RUNNING, UNLOCKED, framed_ro=nil and live outcome!
-  ;; Cursor records (is-cursor = t) skip reset-gen check but always check live display_epoch.
+  ;; Refuses materialization/replay under quarantine, and for non-host endpoints under lock or framed_ro;
+  ;; consent poll records (dep-kind = 1) also require live outcome. Cursor records skip reset-gen check.
   (def- dep-valid-p ((kst svc/UiKernelState) (ep UiEndpointState) (rec UiRespRecord) (p y/Principal)) -> bool
-    (let ((disp-ok (fx= (uiresprecord-display-epoch rec) (svc/uikernelstate-display-epoch kst))))
+    (let* ((sa (con/uiconsentledger-scanout (svc/uikernelstate-ledger kst)))
+           (is-host (equal (uiendpointstate-endpoint-id ep) "host"))
+           (fenced (or (con/os-consent-quarantined-p sa)
+                       (and (not is-host)
+                            (or (con/os-consent-locked-p sa)
+                                (con/scanoutauthority-framed-ro sa)))))
+           (disp-ok (fx= (uiresprecord-display-epoch rec) (svc/uikernelstate-display-epoch kst))))
       (cond
-        ((not disp-ok) nil)
+        ((or fenced (not disp-ok)) nil)
         ((uiresprecord-is-cursor rec) t)
         ((not (fx= (uiresprecord-reset-gen rec) (uiendpointstate-reset-gen ep))) nil)
         ((fx= (uiresprecord-dep-kind rec) 1)
          (let ((rp (svc/os-ui-svc-dispatch kst p "ui_consent_poll" (vec (uiresprecord-dep-handle rec)))))
            (fx= (svc/uioutcome-kind (cdr rp)) (svc/UI-OUT-OK))))
         (t t))))
+
+  ;; Enforce aggregate UI-HOST-MAX-HZ (2,000 Hz) tumbling 1,000 ms window counter for ep == "host".
+  (def- debit-host-rate ((hcs (map str i64)) (hwin i64) (epid str) (now-ms i64)) -> (vec any)
+    (if (not (equal epid "host"))
+      (vec t hcs hwin)
+      (let* ((same-win (and (fx>= now-ms hwin) (fx< (fx- now-ms hwin) 1000)))
+             (wstart (if same-win hwin now-ms))
+             (cnt (if (and same-win (has hcs "host")) (get hcs "host") 0)))
+        (if (fx>= cnt (UI-HOST-MAX-HZ))
+          (vec nil hcs wstart)
+          (vec t (put (if same-win hcs (map)) "host" (fx+ cnt 1)) wstart)))))
 
   ;; Debit per-domain-instance request credit before JSON parse (Opus M6c: shared across endpoints of (dom, gen)).
   (def- debit-dom-credit ((dcs (map str (vec i64))) (ep UiEndpointState) (now-ms i64))
@@ -295,9 +313,39 @@
           (uiendpointstate-credit-limit ep) rm ro rb
           (uiendpointstate-cursor-records ep) (uiendpointstate-cursor-order ep) resm nrh))))
 
+  ;; Handle ui_result_read inside os_k_exec with permanent confinement gate and dependency preservation.
+  (def- exec-result-read ((sv-gap UiServiceState) (kst0 svc/UiKernelState) (ep0 UiEndpointState)
+                          (env UiEnvelope) (dcs1 (map str (vec i64))) (hcs1 (map str i64)) (hwin1 i64)
+                          (bdig str) (args (vec any))) -> UiExecOut
+    (let ((epid (uienvelope-endpoint-id env)) (req-id (uienvelope-req-id env)) (mid (uienvelope-move-id env)))
+      (if (not (svc/os-ui-svc-op-allowed-p (uiendpointstate-dom-id ep0) "ui_result_read"))
+        (let* ((js (encode-resp req-id "ERR_RIGHTS" t (map "code" "ERR_RIGHTS" "detail" "ui_result_read refused by confinement")))
+               (rec (make-uiresprecord req-id bdig mid "ERR_RIGHTS" t js "" 0 "" nil 0 0
+                                       (svc/uikernelstate-display-epoch kst0)
+                                       (uiendpointstate-reset-gen ep0) (len js)))
+               (ep2 (store-ep-record ep0 rec req-id))
+               (sv1 (make-uiservicestate t kst0 (put (uiservicestate-endpoints sv-gap) epid ep2)
+                                         dcs1 hcs1 hwin1 req-id)))
+          (make-uiexecout sv1 req-id nil js))
+        (let* ((rh (if (and (fx> (vec-len args) 0) (fixnump (vec-ref args 0))) (vec-ref args 0) 0))
+               (has-r (has (uiendpointstate-results ep0) rh))
+               (rrec (if has-r (get (uiendpointstate-results ep0) rh) nil))
+               (valid (and (not (null rrec)) (dep-valid-p kst0 ep0 rrec (uienvelope-principal env))))
+               (st-str (if valid "OK" "ERR_STATE"))
+               (dk (if (null rrec) 0 (uiresprecord-dep-kind rrec)))
+               (dh (if (null rrec) 0 (uiresprecord-dep-handle rrec)))
+               (js (if valid (uiresprecord-result-json rrec) (canonical-err-state req-id)))
+               (rec (make-uiresprecord req-id bdig mid st-str t js "" 0 "" nil dk dh
+                                       (svc/uikernelstate-display-epoch kst0)
+                                       (uiendpointstate-reset-gen ep0) (len js)))
+               (ep2 (store-ep-record ep0 rec req-id))
+               (sv1 (make-uiservicestate t kst0 (put (uiservicestate-endpoints sv-gap) epid ep2)
+                                         dcs1 hcs1 hwin1 req-id)))
+          (make-uiexecout sv1 req-id nil js)))))
+
   ;; os_k_exec: runs scheduling-gap prelude FIRST, authenticates endpoint & principal BEFORE hashing,
-  ;; debits per-domain-instance credit BEFORE JSON parse, preserves typed dependencies on ui_result_read,
-  ;; and converts every post-debit failure into a committed denial (Opus M6 / Neon #4,#5,#6 / Codex #6,#7,#18).
+  ;; enforces UI-HOST-MAX-HZ on ep == "host" and per-domain-instance credit BEFORE JSON parse,
+  ;; gates ui_result_read under permanent confinement, and converts post-debit failures into committed denials.
   (def os-ui-service-k-exec ((sv UiServiceState) (env UiEnvelope)) -> UiExecOut
     (let ((kst-raw (uiservicestate-kst sv)))
       (cond
@@ -324,16 +372,18 @@
                  ((or (fx< req-id 1) (fx> (len body) (UI-MAX-REQ-BYTES)))
                   (make-uiexecout sv-gap 0 t (encode-resp req-id "ERR_ARG" nil (map "code" "ERR_ARG"))))
                  (t
-                  (let ((dc (debit-dom-credit (uiservicestate-dom-credits sv-gap) ep0 (svc/uikernelstate-now-ms kst0))))
+                  (let* ((now (svc/uikernelstate-now-ms kst0))
+                         (hr (debit-host-rate (uiservicestate-host-counts sv-gap)
+                                              (uiservicestate-host-window-ms sv-gap) epid now))
+                         (dc (if (equal epid "host")
+                               (cons (vec-ref hr 0) (uiservicestate-dom-credits sv-gap))
+                               (debit-dom-credit (uiservicestate-dom-credits sv-gap) ep0 now))))
                     (if (not (car dc))
                       (make-uiexecout sv-gap 0 t (encode-resp req-id "ERR_LIMIT" nil (map "code" "ERR_LIMIT")))
-                      (let ((dcs1 (cdr dc))
-                            (bdig (sha256 body)))
+                      (let ((dcs1 (cdr dc)) (hcs1 (vec-ref hr 1)) (hwin1 (vec-ref hr 2)) (bdig (sha256 body)))
                         (if (fx<= req-id (uiendpointstate-hwm-req-id ep0))
                           ;; Replay path (credit debited above so replay spam is bounded; Codex #18).
-                          (let ((sv-c (make-uiservicestate t kst0 (uiservicestate-endpoints sv-gap) dcs1
-                                                           (uiservicestate-host-counts sv-gap)
-                                                           (uiservicestate-host-window-ms sv-gap) req-id)))
+                          (let ((sv-c (make-uiservicestate t kst0 (uiservicestate-endpoints sv-gap) dcs1 hcs1 hwin1 req-id)))
                             (if (not (has (uiendpointstate-records ep0) req-id))
                               (make-uiexecout sv-c req-id nil (canonical-err-state req-id))
                               (let ((rec (get (uiendpointstate-records ep0) req-id)))
@@ -353,28 +403,11 @@
                                                              (uiendpointstate-reset-gen ep0) (len js)))
                                      (ep2 (store-ep-record ep0 rec req-id))
                                      (sv1 (make-uiservicestate t kst0 (put (uiservicestate-endpoints sv-gap) epid ep2)
-                                                               dcs1 (uiservicestate-host-counts sv-gap)
-                                                               (uiservicestate-host-window-ms sv-gap) req-id)))
+                                                               dcs1 hcs1 hwin1 req-id)))
                                 (make-uiexecout sv1 req-id nil js))
                               (let* ((obj (cdr jp)) (op (get obj "op")) (args (parse-args obj)))
                                 (if (equal op "ui_result_read")
-                                  ;; Preserve original dep-kind and dep-handle on ui_result_read (Neon #4 / Codex #6)!
-                                  (let* ((rh (if (and (fx> (vec-len args) 0) (fixnump (vec-ref args 0))) (vec-ref args 0) 0))
-                                         (has-r (has (uiendpointstate-results ep0) rh))
-                                         (rrec (if has-r (get (uiendpointstate-results ep0) rh) nil))
-                                         (valid (and (not (null rrec)) (dep-valid-p kst0 ep0 rrec (uienvelope-principal env))))
-                                         (st-str (if valid "OK" "ERR_STATE"))
-                                         (dk (if (null rrec) 0 (uiresprecord-dep-kind rrec)))
-                                         (dh (if (null rrec) 0 (uiresprecord-dep-handle rrec)))
-                                         (js (if valid (uiresprecord-result-json rrec) (canonical-err-state req-id)))
-                                         (rec (make-uiresprecord req-id bdig mid st-str t js "" 0 "" nil dk dh
-                                                                 (svc/uikernelstate-display-epoch kst0)
-                                                                 (uiendpointstate-reset-gen ep0) (len js)))
-                                         (ep2 (store-ep-record ep0 rec req-id))
-                                         (sv1 (make-uiservicestate t kst0 (put (uiservicestate-endpoints sv-gap) epid ep2)
-                                                                   dcs1 (uiservicestate-host-counts sv-gap)
-                                                                   (uiservicestate-host-window-ms sv-gap) req-id)))
-                                    (make-uiexecout sv1 req-id nil js))
+                                  (exec-result-read sv-gap kst0 ep0 env dcs1 hcs1 hwin1 bdig args)
                                   ;; Ordinary call: post-debit failures are ALWAYS committed denials (Opus M6b/Neon #5)!
                                   (let* ((dr (svc/os-ui-svc-dispatch kst0 (uienvelope-principal env) op args))
                                          (kst1 (car dr)) (out (cdr dr))
@@ -399,8 +432,7 @@
                                          (ep2 (store-ep-record ep0 rec req-id))
                                          (sv1 (make-uiservicestate t (if is-clean kst0 kst1)
                                                                    (put (uiservicestate-endpoints sv-gap) epid ep2)
-                                                                   dcs1 (uiservicestate-host-counts sv-gap)
-                                                                   (uiservicestate-host-window-ms sv-gap) req-id)))
+                                                                   dcs1 hcs1 hwin1 req-id)))
                                     (make-uiexecout sv1 req-id nil ret-js)))))))))))))))))))
 
   ;; os_k_read: enforces endpoint incarnation, principal<->endpoint binding, live display_epoch,

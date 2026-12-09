@@ -3452,18 +3452,8 @@ private fun xaAirRtW1sLosRoutines(): Any? {
             listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "let",
-                listOf(listOf("bytes", "i64", 65536L)),
-                listOf(
-                    "while",
-                    listOf("and", listOf("u<", "bytes", "need"), listOf("u<", "bytes", 16777216L)),
-                    listOf("set!", "bytes", listOf("shl", "bytes", 2L))
-                ),
-                listOf("if", listOf("u>=", "bytes", "need"), listOf("ret", "bytes")),
-                listOf(
-                    "let",
-                    listOf(listOf("mask", "i64", listOf("if", listOf("==", listOf("arch-id"), 1L), 16383L, 4095L))),
-                    listOf("ret", listOf("and", listOf("+", "need", "mask"), listOf("xor", "mask", -1L)))
-                )
+                listOf(listOf("mask", "i64", listOf("if", listOf("==", listOf("arch-id"), 1L), 16383L, 4095L))),
+                listOf("ret", listOf("and", listOf("+", "need", "mask"), listOf("xor", "mask", -1L)))
             )
         ),
         listOf(

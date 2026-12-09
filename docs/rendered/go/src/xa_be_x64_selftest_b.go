@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3043,5 +3043,119 @@ func xaBeX64Avx2DualSelftest() any {
 			return nil
 		}
 	}(), __th_7)
+}
+
+// Verify x86-64 `raw-mv` / multi-return liveness and callee-saved remapping invariants: with `mv-ret-p = t` and zero
+// TC ops, `liveness-opt-r3` preserves `rdx`/`rcx`/`r8` defs before `ret` and `remap-callee-saved-ex` refuses to remap
+// `rbx` onto a live `r8` return value (while `mv-ret-p = nil` drops/remaps them, keeping the check non-vacuous).
+func xaBeX64RawMvPeepSelftest() any {
+	lvIr := []any{
+		[]any{0, "xfn_rmv_lv"},
+		[]any{4, 0, 8},
+		[]any{4, 2, 16},
+		[]any{4, 1, 24},
+		[]any{4, 8, 32},
+		[]any{21},
+	}
+	lvMv := xaBeX64LivenessOptR3(lvIr, nil, nil, nil, nil, true)
+	lvSv := xaBeX64LivenessOptR3(lvIr, nil, nil, nil, nil, nil)
+	frCs := []any{
+		alSym("x64-frame"),
+		nil,
+		nil,
+		0,
+		0,
+		0,
+		1,
+		nil,
+		[]any{alCons("rbx", -16)},
+		map[any]any{},
+		-32,
+		-48,
+		-64,
+		-80,
+		96,
+		96,
+		map[any]any{},
+		nil,
+		map[any]any{},
+		nil,
+		0,
+		0,
+		map[any]any{},
+		0,
+		0,
+		map[any]any{},
+	}
+	rcsIr := []any{
+		[]any{0, "xfn_rmv_rcs"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{4, 8, 7},
+		[]any{4, 10, 1},
+		[]any{4, 9, 2},
+		[]any{4, 0, 3},
+		[]any{4, 1, 4},
+		[]any{4, 2, 5},
+		[]any{1, 3, 7},
+		[]any{23, 0, 6},
+		[]any{23, 0, 7},
+		[]any{23, 0, 9},
+		[]any{23, 0, 10},
+		[]any{23, 1, 2},
+		[]any{23, 0, 1},
+		[]any{23, 0, 2},
+		[]any{1, 2, 3},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	rcsMv := xaBeX64RemapCalleeSavedEx(rcsIr, frCs, nil, nil, nil, true)
+	rcsSv := xaBeX64RemapCalleeSavedEx(rcsIr, frCs, nil, nil, nil, nil)
+	ok := alAnd(
+		xaBeX64IrHasExactOpP(lvMv, []any{4, 2, 16}),
+		func() any {
+			return alAnd(
+				xaBeX64IrHasExactOpP(lvMv, []any{4, 1, 24}),
+				func() any {
+					return alAnd(
+						xaBeX64IrHasExactOpP(lvMv, []any{4, 8, 32}),
+						func() any {
+							return alAnd(
+								(!(alTruthy(xaBeX64IrHasExactOpP(lvSv, []any{4, 8, 32})))),
+								func() any {
+									return alAnd(
+										xaBeX64IrHasExactOpP(rcsMv, []any{3, 5, -16, 3}),
+										func() any {
+											return alAnd(
+												(!(alTruthy(xaBeX64IrHasExactOpP(rcsMv, []any{1, 8, 7})))),
+												func() any {
+													return alAnd(
+														(!(alTruthy(xaBeX64IrHasExactOpP(rcsSv, []any{3, 5, -16, 3})))),
+														func() any {
+															return xaBeX64IrHasExactOpP(rcsSv, []any{1, 8, 7})
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	if alTruthy(ok) {
+		return true
+	} else {
+		panic("x64 raw-mv peephole/RCS selftest failed")
+	}
 }
 

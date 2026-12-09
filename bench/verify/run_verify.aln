@@ -8787,12 +8787,12 @@
         "H26_sensor_indicator" "H27_consent_bound"))
 
 ;; Required qualified theorem names for OsDevAccessObligations.lean: the 27 statement-type obligations and
-;; the 116 Appendix C.7 witnesses, so deleting or renaming a witness fails closed.
+;; the 117 Appendix C.7 witnesses, so deleting or renaming a witness fails closed.
 (def rv-alienhal-obligations-required ()
   (append (rv-prefix-names "OsDevAccessObligations.Obl_" (rv-alienhal-safety-stems))
           (rv-prefix-names "OsDevAccessObligations.Obl_W_" (rv-alienhal-witness-stems))))
 
-;; The 116 witness theorem stems of OsDevAccessObligations.lean (one per Appendix C.7 tuple).
+;; The 117 witness theorem stems of OsDevAccessObligations.lean (one per Appendix C.7 tuple + erase-misaligned).
 (def rv-alienhal-witness-stems ()
   (list
        "chain_pos" "chain_" "life_pos" "life_q" "mmio_pos" "mmio_msix" "mmio_lease" "mmio_winend" "mmio_winend_pos"
@@ -8804,7 +8804,8 @@
        "mhi_eq" "mhi_down" "cert_pos" "cert_q1" "rct_pos" "rct_fail" "rct_reset" "apt_pos" "apt_fail_last" "apt_done"
        "rel_pos" "rel_gen" "alive_pos" "alive_late" "pet_pos" "pet_trial" "pet_trial_stall" "admit_pos"
        "admit_nobind" "commit_pos" "commit_nofs" "commit_force" "flash_pos" "flash_uncert" "flash_xpage"
-       "flash_inval" "flash_inval_cert" "flash_erase_pos" "flash_erase_ro" "flash_read_pos" "out_not_issued"
+       "flash_inval" "flash_inval_cert" "flash_erase_pos" "flash_erase_ro" "flash_erase_misaligned"
+       "flash_read_pos" "out_not_issued"
        "out_untrusted" "out_ok" "out_ecc" "out_invalid" "blank_pos" "blank_below" "blank_open0" "rep_prog" "rep_back"
        "rep_intent" "rep_intent_args" "rep_intent_range" "rep_done" "rep_done_orphan" "rep_intent_bad" "rep_bad"
        "rep_bad_pending" "rep_units_max" "otp_pos" "otp_back" "otp_neg_cur" "sen_pos" "sen_dark" "sen_led0_pos"
