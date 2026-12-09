@@ -59,28 +59,28 @@
   ;; Single-pixel kernels (libyuv C-path BT.601 and proved Q14 reference)
   ;; ---------------------------------------------------------------------------
 
-  ;; Computes libyuv portable C BT.601 limited R, G, B and writes 4 RGBA bytes into dst[di..di+4).
+  ;; Inline byte clamp to [0, 255] matching proved media_geom/clamp-u8 exactly.
+  (defmacro clamp-u8-inl (v)
+    `(let ((__v ,v)) (if (fx< __v 0) 0 (if (fx> __v 255) 255 __v))))
+
+  ;; Computes libyuv portable C BT.601 limited R, G, B and writes 4 RGBA bytes into dst[di..di+4) via u8-vec-set-u32.
   (def- write-libyuv-px! ((dst !u8-vec) (di i64) (y i64) (u i64) (v i64)) -> !u8-vec
     (let* ((y1 (fx- (fxshr (fx* (fx* y 257) 18997) 16) 1160))
            (ui (fx- u 128))
            (vi (fx- v 128))
-           (r (mg/clamp-u8 (fxshr (fx+ y1 (fx* vi 102)) 6)))
-           (g (mg/clamp-u8 (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6)))
-           (b (mg/clamp-u8 (fxshr (fx+ y1 (fx* ui 128)) 6)))
-           ((d0 !u8-vec) (u8-vec-set dst di r))
-           ((d1 !u8-vec) (u8-vec-set d0 (fx+ di 1) g))
-           ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 2) b)))
-      (u8-vec-set d2 (fx+ di 3) 255)))
+           (r (clamp-u8-inl (fxshr (fx+ y1 (fx* vi 102)) 6)))
+           (g (clamp-u8-inl (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6)))
+           (b (clamp-u8-inl (fxshr (fx+ y1 (fx* ui 128)) 6)))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080)))))
+      (u8-vec-set-u32 dst di px)))
 
-  ;; Writes 4 RGBA bytes for Q14 reference mode mcode (0..3) via proved media_geom roots.
+  ;; Writes 4 RGBA bytes for Q14 reference mode mcode (0..3) via proved media_geom roots and u8-vec-set-u32.
   (def- write-ref-px! ((dst !u8-vec) (di i64) (y i64) (u i64) (v i64) (mcode i64)) -> !u8-vec
     (let* ((r (mg/yuv-ref-r y v mcode))
            (g (mg/yuv-ref-g y u v mcode))
            (b (mg/yuv-ref-b y u mcode))
-           ((d0 !u8-vec) (u8-vec-set dst di r))
-           ((d1 !u8-vec) (u8-vec-set d0 (fx+ di 1) g))
-           ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 2) b)))
-      (u8-vec-set d2 (fx+ di 3) 255)))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080)))))
+      (u8-vec-set-u32 dst di px)))
 
   ;; Validated 4:4:4 single-pixel Q14 reference helper returning packed 0xFFBBGGRR.
   (def yuv-pixel-ref ((y i64) (u i64) (v i64) (mode YuvRefMode)) -> (res/Result i64 str)
@@ -108,15 +108,14 @@
   ;; Zero-allocation row loops (2-pixel chroma reuse for libyuv + proved Q14 ref)
   ;; ---------------------------------------------------------------------------
 
-  ;; Hot libyuv BT.601 row loop processing 2 luma pixels per chroma sample pair.
+  ;; Hot libyuv BT.601 row loop processing 2 luma pixels per chroma pair via u8-vec-u16-at and u8-vec-set-u32.
   (def- row-libyuv! ((dst !u8-vec) (doff i64) (ybuf u8-vec) (yoff i64)
                      (ubuf u8-vec) (uoff i64) (vbuf u8-vec) (voff i64)
                      (cps i64) (x i64) (w i64)) -> !u8-vec
     (cond
       ((fx>= x w) dst)
       ((fx< (fx+ x 1) w)
-       (let* ((cx (fxshr x 1))
-              (co (fx* cx cps))
+       (let* ((co (fx* (fxshr x 1) cps))
               (u (u8-vec-ref ubuf (fx+ uoff co)))
               (v (u8-vec-ref vbuf (fx+ voff co)))
               (ui (fx- u 128))
@@ -124,20 +123,23 @@
               (rv (fx* vi 102))
               (gv (fx+ (fx* ui 25) (fx* vi 52)))
               (bu (fx* ui 128))
-              (ya (u8-vec-ref ybuf (fx+ yoff x)))
-              (yb (u8-vec-ref ybuf (fx+ yoff (fx+ x 1))))
+              (y2 (u8-vec-u16-at ybuf (fx+ yoff x)))
+              (ya (fxand y2 255))
+              (yb (fxshr y2 8))
               (y1a (fx- (fxshr (fx* (fx* ya 257) 18997) 16) 1160))
               (y1b (fx- (fxshr (fx* (fx* yb 257) 18997) 16) 1160))
+              (ra (clamp-u8-inl (fxshr (fx+ y1a rv) 6)))
+              (ga (clamp-u8-inl (fxshr (fx- y1a gv) 6)))
+              (ba (clamp-u8-inl (fxshr (fx+ y1a bu) 6)))
+              (rb (clamp-u8-inl (fxshr (fx+ y1b rv) 6)))
+              (gb (clamp-u8-inl (fxshr (fx- y1b gv) 6)))
+              (bb (clamp-u8-inl (fxshr (fx+ y1b bu) 6)))
+              (pa (fxor ra (fxor (fxshl ga 8) (fxor (fxshl ba 16) 4278190080))))
+              (pb (fxor rb (fxor (fxshl gb 8) (fxor (fxshl bb 16) 4278190080))))
               (di (fx+ doff (fxshl x 2)))
-              ((d0 !u8-vec) (u8-vec-set dst di (mg/clamp-u8 (fxshr (fx+ y1a rv) 6))))
-              ((d1 !u8-vec) (u8-vec-set d0 (fx+ di 1) (mg/clamp-u8 (fxshr (fx- y1a gv) 6))))
-              ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 2) (mg/clamp-u8 (fxshr (fx+ y1a bu) 6))))
-              ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 3) 255))
-              ((d4 !u8-vec) (u8-vec-set d3 (fx+ di 4) (mg/clamp-u8 (fxshr (fx+ y1b rv) 6))))
-              ((d5 !u8-vec) (u8-vec-set d4 (fx+ di 5) (mg/clamp-u8 (fxshr (fx- y1b gv) 6))))
-              ((d6 !u8-vec) (u8-vec-set d5 (fx+ di 6) (mg/clamp-u8 (fxshr (fx+ y1b bu) 6))))
-              ((d7 !u8-vec) (u8-vec-set d6 (fx+ di 7) 255)))
-         (row-libyuv! d7 doff ybuf yoff ubuf uoff vbuf voff cps (fx+ x 2) w)))
+              ((d0 !u8-vec) (u8-vec-set-u32 dst di pa))
+              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ di 4) pb)))
+         (row-libyuv! d1 doff ybuf yoff ubuf uoff vbuf voff cps (fx+ x 2) w)))
       (t
        (let* ((co (fx* (fxshr x 1) cps))
               (u (u8-vec-ref ubuf (fx+ uoff co)))
@@ -145,18 +147,27 @@
               (ya (u8-vec-ref ybuf (fx+ yoff x))))
          (write-libyuv-px! dst (fx+ doff (fxshl x 2)) ya u v)))))
 
-  ;; Q14 reference row loop delegating every channel to proved media_geom/yuv-ref-{r,g,b}.
+  ;; Q14 reference row loop processing 2 pixels per chroma pair via proved media_geom/yuv-ref-{r,g,b} and u8-vec-set-u32.
   (def- row-ref! ((dst !u8-vec) (doff i64) (ybuf u8-vec) (yoff i64)
                   (ubuf u8-vec) (uoff i64) (vbuf u8-vec) (voff i64)
                   (cps i64) (mcode i64) (x i64) (w i64)) -> !u8-vec
-    (if (fx>= x w)
-      dst
-      (let* ((co (fx* (fxshr x 1) cps))
-             (ya (u8-vec-ref ybuf (fx+ yoff x)))
-             (u (u8-vec-ref ubuf (fx+ uoff co)))
-             (v (u8-vec-ref vbuf (fx+ voff co)))
-             ((d1 !u8-vec) (write-ref-px! dst (fx+ doff (fxshl x 2)) ya u v mcode)))
-        (row-ref! d1 doff ybuf yoff ubuf uoff vbuf voff cps mcode (fx+ x 1) w))))
+    (cond
+      ((fx>= x w) dst)
+      ((fx< (fx+ x 1) w)
+       (let* ((co (fx* (fxshr x 1) cps))
+              (u (u8-vec-ref ubuf (fx+ uoff co)))
+              (v (u8-vec-ref vbuf (fx+ voff co)))
+              (y2 (u8-vec-u16-at ybuf (fx+ yoff x)))
+              (di (fx+ doff (fxshl x 2)))
+              ((d0 !u8-vec) (write-ref-px! dst di (fxand y2 255) u v mcode))
+              ((d1 !u8-vec) (write-ref-px! d0 (fx+ di 4) (fxshr y2 8) u v mcode)))
+         (row-ref! d1 doff ybuf yoff ubuf uoff vbuf voff cps mcode (fx+ x 2) w)))
+      (t
+       (let* ((co (fx* (fxshr x 1) cps))
+              (ya (u8-vec-ref ybuf (fx+ yoff x)))
+              (u (u8-vec-ref ubuf (fx+ uoff co)))
+              (v (u8-vec-ref vbuf (fx+ voff co))))
+         (write-ref-px! dst (fx+ doff (fxshl x 2)) ya u v mcode)))))
 
   ;; Converts rows y in [y, y1) from resolved Y, U, V plane addresses into affine dst.
   (def- convert-rows-go! ((dst !u8-vec) (doff i64) (dstride i64)
