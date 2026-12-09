@@ -1,0 +1,101 @@
+#!/usr/bin/env alien-run
+;;; bench/audio_rt/probe/run_probe.aln -- build and run both section 3.2 ordinary-Alien --lib probe
+;;; variants (`gain_arg.aln` and `gain_const.aln`) and inspect their disassembled trampolines
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md section 3.2).
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib bench/audio_rt/probe/run_probe.aln [--iters N]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate the Alien checkout root from a candidate directory.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "bench/audio_rt/probe/host.c")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Extract the disassembled body of symbol `<probe_gain>:` from `objdump -dr` output.
+(def- trampoline-section ((dis str)) -> str
+  (let ((i (string-find dis "<probe_gain>:" 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((rest (sub dis i (len dis)))
+             (next-fn (string-find rest "\n\n" 0)))
+        (if (fx< next-fn 0) rest (sub rest 0 next-fn))))))
+
+;; Inspect `obj` with `objdump -dr`; returns (ok . info-str), failing when objdump errors or lacks <probe_gain>.
+(def- inspect-trampoline ((objdump (? str)) (obj str)) -> (pair bool str) (!io !exec)
+  (if (null objdump)
+    (cons t "objdump=unavailable")
+    (let* ((rd (sh/exec-cmd (list objdump "-dr" obj) ""))
+           (tr (if (fx= (at rd 0) 0) (trampoline-section (at rd 1)) "")))
+      (cond
+        ((not (fx= (at rd 0) 0)) (cons nil (cat "objdump -dr failed:\n" (at rd 1) (at rd 2))))
+        ((equal tr "") (cons nil "objdump -dr output missing <probe_gain>: symbol"))
+        (t (let ((has-box (s/contains tr "rt_ffi_box_f64"))
+                 (has-sys (s/contains tr "syscall")))
+             (cons t (cat "trampoline_rt_ffi_box_f64=" (if has-box "yes" "no")
+                          " trampoline_syscall=" (if has-sys "yes" "no")))))))))
+
+;; Build, disassemble, and execute one probe variant (`gain_arg.aln` or `gain_const.aln`).
+(def- run-variant ((root str) (cc str) (objdump (? str)) (tdir str) (label str) (aln-rel str)
+                   (const-flag str) (iters str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((vdir (sh/path-join tdir label))
+         (_ (sh/mkdir-p vdir))
+         (obj (sh/path-join vdir "probe_gain.o"))
+         (hdr (sh/path-join vdir "probe_gain.h"))
+         (bin (sh/path-join vdir "probe_host"))
+         (r-aln (sh/exec-cmd (list (sh/path-join root "build/alien")
+                                   "--file" (sh/path-join root aln-rel)
+                                   "--lib" "--lib-prefix" "probe_" "-O2"
+                                   "--out-obj" obj "--emit-header" hdr)
+                             "")))
+    (if (not (fx= (at r-aln 0) 0))
+      (progn (print-err (cat "[FAIL] alien --lib (" label ") failed:\n" (at r-aln 1) (at r-aln 2))) 1)
+      (let ((r-cc (sh/exec-cmd (list cc "-O2" const-flag (cat "-I" vdir)
+                                     (sh/path-join root "bench/audio_rt/probe/host.c")
+                                     obj "-pthread" "-o" bin)
+                               "")))
+        (if (not (fx= (at r-cc 0) 0))
+          (progn (print-err (cat "[FAIL] cc (" label ") failed:\n" (at r-cc 1) (at r-cc 2))) 1)
+          (let ((dis (inspect-trampoline objdump obj)))
+            (if (not (car dis))
+              (progn (print-err (cat "[FAIL] " label ": " (cdr dis))) 1)
+              (let ((r-run (sh/exec-cmd (list bin iters) "")))
+                (if (not (fx= (at r-run 0) 0))
+                  (progn (print-err (cat "[FAIL] host (" label ") failed:\n" (at r-run 1) (at r-run 2))) 1)
+                  (progn
+                    (print (cat (s/trim (at r-run 1)) " " (cdr dis)))
+                    0))))))))))
+
+;; Parse optional `--iters N` CLI flag; requires a strict positive integer in [1, 100000000].
+(def- parse-iters ((args (list str))) -> (? str)
+  (cond
+    ((null args) "1000000")
+    ((and (fx= (len args) 2) (equal (car args) "--iters"))
+     (let ((n (s/parse-uint (nth 1 args))))
+       (if (and (not (null n)) (fx>= n 1) (fx<= n 100000000)) (str n) nil)))
+    (t nil)))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((iters (parse-iters (cdr (sys-argv))))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (cc (or (sh/which "clang") (sh/which "cc") (sh/which "gcc")))
+         (objdump (sh/which "objdump")))
+    (cond
+      ((null iters) (progn (print-err "usage: run_probe.aln [--iters 1..100000000]") 2))
+      ((null root) (progn (print-err "[FAIL] run_probe: run from the Alien checkout") 1))
+      ((null cc) (progn (print-err "[FAIL] run_probe: C compiler not found in PATH") 1))
+      (t
+       (sh/with-temp-dir "adsp_probe"
+         (lambda ((tdir str)) -> i64
+           (let ((f1 (run-variant root cc objdump tdir "arg_f64" "bench/audio_rt/probe/gain_arg.aln"
+                                  "-DPROBE_CONST=0" iters))
+                 (f2 (run-variant root cc objdump tdir "const_gain" "bench/audio_rt/probe/gain_const.aln"
+                                  "-DPROBE_CONST=1" iters)))
+             (if (and (fx= f1 0) (fx= f2 0)) 0 1))))))))

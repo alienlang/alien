@@ -136,38 +136,41 @@
       24344 24345 24346) t)
     (else nil)))
 
-;; Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
-(def xav-a64-chk-d4a-op ((ins list) (fn-name str) (idx i64)) -> str
-  (let ((op (car ins))
-        (n (xav-list-len ins)))
-    (case op
-      (mrs-sysreg
-       (cond
-         ((not (and (fx= n 3) (xav-a64-gpr30-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins))
-                    (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)))
-          (cat fn-name "@" (str idx) ": invalid mrs-sysreg operands"))
-         ((not (xav-a64-sysreg-readable-p (xav-i2 ins)))
-          (cat fn-name "@" (str idx) ": disallowed mrs-sysreg encoding: " (str (xav-i2 ins))))
-         (t "")))
-      (msr-sysreg
-       (cond
-         ((not (and (fx= n 3) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins))
-                    (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)))
-          (cat fn-name "@" (str idx) ": invalid msr-sysreg operands"))
-         ((fx= (xav-i1 ins) 28)
-          (cat fn-name "@" (str idx) ": forbidden msr-sysreg from x28"))
-         ((not (xav-a64-sysreg-writable-p (xav-i2 ins)))
-          (cat fn-name "@" (str idx) ": disallowed msr-sysreg encoding: " (str (xav-i2 ins))))
-         (t "")))
-      ((hvc smc)
-       (if (and (fx= n 2) (xav-a64-fx-p (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 65535))
-         "" (cat fn-name "@" (str idx) ": invalid " (str op) " immediate")))
-      (wfi
-       (if (fx= n 1) "" (cat fn-name "@" (str idx) ": unexpected operand on wfi")))
-      ((dc-cvac dc-civac dc-ivac ic-ivau)
-       (if (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins)))
-         "" (cat fn-name "@" (str idx) ": invalid " (str op) " register operand")))
-      (else (cat fn-name "@" (str idx) ": unknown D4a privileged opcode: " (str op))))))
+;; Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
+;; reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+(def xav-a64-chk-d4a-op ((ins list) (fn-name str) (idx i64) (strict-p bool)) -> str
+  (if strict-p
+    (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str (car ins)))
+    (let ((op (car ins))
+          (n (xav-list-len ins)))
+      (case op
+        (mrs-sysreg
+         (cond
+           ((not (and (fx= n 3) (xav-a64-gpr30-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins))
+                      (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)))
+            (cat fn-name "@" (str idx) ": invalid mrs-sysreg operands"))
+           ((not (xav-a64-sysreg-readable-p (xav-i2 ins)))
+            (cat fn-name "@" (str idx) ": disallowed mrs-sysreg encoding: " (str (xav-i2 ins))))
+           (t "")))
+        (msr-sysreg
+         (cond
+           ((not (and (fx= n 3) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins))
+                      (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)))
+            (cat fn-name "@" (str idx) ": invalid msr-sysreg operands"))
+           ((fx= (xav-i1 ins) 28)
+            (cat fn-name "@" (str idx) ": forbidden msr-sysreg from x28"))
+           ((not (xav-a64-sysreg-writable-p (xav-i2 ins)))
+            (cat fn-name "@" (str idx) ": disallowed msr-sysreg encoding: " (str (xav-i2 ins))))
+           (t "")))
+        ((hvc smc)
+         (if (and (fx= n 2) (xav-a64-fx-p (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 65535))
+           "" (cat fn-name "@" (str idx) ": invalid " (str op) " immediate")))
+        (wfi
+         (if (fx= n 1) "" (cat fn-name "@" (str idx) ": unexpected operand on wfi")))
+        ((dc-cvac dc-civac dc-ivac ic-ivau)
+         (if (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins)))
+           "" (cat fn-name "@" (str idx) ": invalid " (str op) " register operand")))
+        (else (cat fn-name "@" (str idx) ": unknown D4a privileged opcode: " (str op)))))))
 
 ;; Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
 ;; load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.

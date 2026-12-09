@@ -810,6 +810,8 @@ inline std::string al_string_downcase(std::string s) {
     return int64_t{4};
   } else if (al_truthy(xa_word_rt_arity3_p(rt_name))) {
     return int64_t{3};
+  } else if (al_truthy(xa_word_rt_arity5_p(rt_name))) {
+    return int64_t{5};
   } else {
     const auto xar_case_k = al_len(rt_name);
     if (al_is_int(xar_case_k)) {
@@ -5150,8 +5152,9 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
-/// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: the evidence element
+/// ` (ev 1 (air-fn ...) (tier2-v1 ...))` of xa-be-a64-mir-dump-ev-data, carried under today's `-v1` root too (W13-A adds
+/// `csp-v1` with the `-v2` root).
 [[nodiscard]] AlVal xa_be_a64_mir_dump_ev(auto afn, auto ir_list) {
   return xa_be_a64_mir_dump_ev_data(afn, ir_list, nullptr);
 }

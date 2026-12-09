@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 96 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -304,9 +304,44 @@ fn xa_a64ae_gcm_prologue(acc: Val, nr: Val) -> Val {
     }, nr)
 }
 
-/// Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x2..x9.
+/// Compute J0 in big-endian byte order into v9 (12-byte fast path or SP 800-38D §7.1 GHASH over arbitrary IV).
+/// Keeps x15 = ctx and v11..v15 intact; uses [sp + 240..255] scratch.
 // local
-fn xa_a64ae_gcm_setup(acc: Val, nr: Val) -> Val {
+fn xa_a64ae_gcm_j0(acc: Val, p: Val) -> Val {
+    let a0 = {
+        let __th_1 = acc;
+        let __th_2 = cons(vec![sym("ldr-x"), 2, 15, 8], __th_1);
+        let __th_3 = cons(vec![sym("ldr-x"), 3, 15, 80], __th_2);
+        let __th_4 = cons(vec![sym("cmp-i"), 3, 12], __th_3);
+        let __th_5 = cons(vec![sym("bcond"), "ne", concat(p, "_j0_iv")], __th_4);
+        let __th_6 = cons(vec![sym("ldr-x"), 10, 2, 0], __th_5);
+        let __th_7 = cons(vec![sym("ldr-w"), 11, 2, 8], __th_6);
+        let __th_8 = cons(vec![sym("str-x"), 10, 31, 240], __th_7);
+        let __th_9 = cons(vec![sym("str-w"), 11, 31, 248], __th_8);
+        let __th_10 = cons(vec![sym("movz"), 12, 256, 1], __th_9);
+        let __th_11 = cons(vec![sym("str-w"), 12, 31, 252], __th_10);
+        let __th_12 = cons(vec![sym("ldr-q"), 9, 31, 240], __th_11);
+        let __th_13 = cons(vec![sym("b"), concat(p, "_j0_done")], __th_12);
+        let __th_14 = cons(vec![sym("lbl"), concat(p, "_j0_iv")], __th_13);
+        cons(vec![sym("v-movi0"), 8], __th_14)
+    };
+    let a1 = {
+        let __th_1 = xa_a64ae_hash_buf(a0, concat(p, "_iv"), 2, 3);
+        let __th_2 = cons(vec![sym("str-x"), 31, 31, 240], __th_1);
+        let __th_3 = cons(vec![sym("ldr-x"), 14, 15, 80], __th_2);
+        let __th_4 = cons(vec![sym("ubfm"), 14, 14, 61, 60], __th_3);
+        let __th_5 = cons(vec![sym("rev"), 14, 14], __th_4);
+        let __th_6 = cons(vec![sym("str-x"), 14, 31, 248], __th_5);
+        cons(vec![sym("ldr-q"), 0, 31, 240], __th_6)
+    };
+    let __th_1 = xa_a64ae_hash1(a1);
+    let __th_2 = cons(vec![sym("v-rbit"), 9, 8], __th_1);
+    cons(vec![sym("lbl"), concat(p, "_j0_done")], __th_2)
+}
+
+/// Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
+// local
+fn xa_a64ae_gcm_setup(acc: Val, nr: Val, p: Val) -> Val {
     let a0 = {
         let __th_1 = xa_a64ae_enc1({
             let __th_1 = acc;
@@ -320,18 +355,7 @@ fn xa_a64ae_gcm_setup(acc: Val, nr: Val) -> Val {
     let a1 = xa_a64ae_reduce(xa_a64ae_mul(a0, 0, 11, true), 12);
     let a2 = xa_a64ae_reduce(xa_a64ae_mul(cons(vec![sym("v-mov"), 0, 12], a1), 0, 11, true), 13);
     let a3 = xa_a64ae_reduce(xa_a64ae_mul(cons(vec![sym("v-mov"), 0, 13], a2), 0, 11, true), 14);
-    let a4 = {
-        let __th_1 = a3;
-        let __th_2 = cons(vec![sym("ldr-x"), 2, 15, 8], __th_1);
-        let __th_3 = cons(vec![sym("ldr-x"), 10, 2, 0], __th_2);
-        let __th_4 = cons(vec![sym("ldr-w"), 11, 2, 8], __th_3);
-        let __th_5 = cons(vec![sym("str-x"), 10, 31, 240], __th_4);
-        let __th_6 = cons(vec![sym("str-w"), 11, 31, 248], __th_5);
-        let __th_7 = cons(vec![sym("movz"), 12, 256, 1], __th_6);
-        let __th_8 = cons(vec![sym("str-w"), 12, 31, 252], __th_7);
-        let __th_9 = cons(vec![sym("ldr-q"), 9, 31, 240], __th_8);
-        cons(vec![sym("v-mov"), 0, 9], __th_9)
-    };
+    let a4 = cons(vec![sym("v-mov"), 0, 9], xa_a64ae_gcm_j0(a3, p));
     let __th_1 = xa_a64ae_enc1(a4, 0, nr);
     let __th_2 = cons(vec![sym("str-q"), 0, 31, 256], __th_1);
     let __th_3 = cons(vec![sym("v-rev32"), 9, 9], __th_2);
@@ -524,7 +548,7 @@ fn xa_a64ae_gcm_final(acc: Val, p: Val) -> Val {
 /// Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
 // local
 fn xa_a64ae_gcm_ir(lbl: Val, nr: Val, p: Val) -> Val {
-    let a0 = xa_a64ae_gcm_setup(xa_a64ae_gcm_prologue(vec![vec![sym("lbl"), lbl]], nr), nr);
+    let a0 = xa_a64ae_gcm_setup(xa_a64ae_gcm_prologue(vec![vec![sym("lbl"), lbl]], nr), nr, p);
     let a1 = cons(vec![sym("cbz"), 9, concat(p, "_ctr")], xa_a64ae_hash_buf(a0, concat(p, "_aad"), 3, 4));
     let a2 = {
         let __th_1 = a1;

@@ -2767,6 +2767,68 @@
              (values nil cnt (cat "A64 CT SIMD wrong reason: " nm " (want \"" want "\", got \"" joined "\" / " msg ")")))
             (t (xav-a64-run-ct-simd-loop (cdr cases) rt-a (fx+ cnt 1)))))))))
 
+;; Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
+(def- xav-a64-r181b-pos-cases () -> list
+  (list
+    (list "a64-pos-r181b-udiv32" t
+      (xav-a64-dump "xfn_r181bp1" '((lbl "xfn_r181bp1") (movz 1 7 0) (udiv32 0 0 1) (ret))))))
+
+;; Negative R181b fixtures: unreachable dead-block D4a privileged ops rejected under `--strict-unpriv` (single and
+;; multi-function dumps) and `udiv32` operand, reserved-reg, pointer-taint, static-label-taint, and closure-eligibility checks.
+(def- xav-a64-neg-r181b-cases () -> list
+  (let ((sp "forbidden privileged/system instruction under --strict-unpriv: "))
+    (list
+      (list "a64-neg-r181b-dead-hvc" t
+        (xav-a64-dump "xfn_r181b01" '((lbl "xfn_r181b01") (movz 0 7 0) (ret) (hvc 0)))
+        (cat "xfn_r181b01@3: " sp "hvc"))
+      (list "a64-neg-r181b-dead-smc" t
+        (xav-a64-dump "xfn_r181b02" '((lbl "xfn_r181b02") (movz 0 7 0) (ret) (smc 0)))
+        (cat "xfn_r181b02@3: " sp "smc"))
+      (list "a64-neg-r181b-dead-wfi" t
+        (xav-a64-dump "xfn_r181b03" '((lbl "xfn_r181b03") (movz 0 7 0) (ret) (wfi)))
+        (cat "xfn_r181b03@3: " sp "wfi"))
+      (list "a64-neg-r181b-dead-mrs" t
+        (xav-a64-dump "xfn_r181b04" '((lbl "xfn_r181b04") (movz 0 7 0) (ret) (mrs-sysreg 0 24322)))
+        (cat "xfn_r181b04@3: " sp "mrs-sysreg"))
+      (list "a64-neg-r181b-dead-msr" t
+        (xav-a64-dump "xfn_r181b05" '((lbl "xfn_r181b05") (movz 0 7 0) (ret) (msr-sysreg 0 24345)))
+        (cat "xfn_r181b05@3: " sp "msr-sysreg"))
+      (list "a64-neg-r181b-dead-dc-cvac" t
+        (xav-a64-dump "xfn_r181b06" '((lbl "xfn_r181b06") (movz 0 7 0) (ret) (dc-cvac 0)))
+        (cat "xfn_r181b06@3: " sp "dc-cvac"))
+      (list "a64-neg-r181b-dead-dc-civac" t
+        (xav-a64-dump "xfn_r181b07" '((lbl "xfn_r181b07") (movz 0 7 0) (ret) (dc-civac 0)))
+        (cat "xfn_r181b07@3: " sp "dc-civac"))
+      (list "a64-neg-r181b-dead-dc-ivac" t
+        (xav-a64-dump "xfn_r181b08" '((lbl "xfn_r181b08") (movz 0 7 0) (ret) (dc-ivac 0)))
+        (cat "xfn_r181b08@3: " sp "dc-ivac"))
+      (list "a64-neg-r181b-dead-ic-ivau" t
+        (xav-a64-dump "xfn_r181b09" '((lbl "xfn_r181b09") (movz 0 7 0) (ret) (ic-ivau 0)))
+        (cat "xfn_r181b09@3: " sp "ic-ivau"))
+      (list "a64-neg-r181b-dead-multifn-hvc" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r181b10a" 0 32 t '((lbl "xfn_r181b10a") (movz 0 7 0) (ret)))
+                (list "xfn_r181b10b" 0 32 t '((lbl "xfn_r181b10b") (movz 0 7 0) (ret) (hvc 0) (smc 0) (wfi)))))
+        (cat "xfn_r181b10b@3: " sp "hvc"))
+      (list "a64-neg-r181b-udiv32-ptr-taint" t
+        (xav-a64-dump "xfn_r181b11" '((lbl "xfn_r181b11") (movz 1 2 0) (udiv32 0 28 1) (ret)))
+        "xfn_r181b11@3: ret returns a frame/stack/TC pointer in x0")
+      (list "a64-neg-r181b-udiv32-rm-ptr-taint" t
+        (xav-a64-dump "xfn_r181b16" '((lbl "xfn_r181b16") (movz 1 2 0) (udiv32 0 1 28) (ret)))
+        "xfn_r181b16@3: ret returns a frame/stack/TC pointer in x0")
+      (list "a64-neg-r181b-udiv32-sa-taint" t
+        (xav-a64-dump "xfn_r181b12" '((lbl "xfn_r181b12") (adr-lbl 2 "xglb_u32") (movz 1 2 0) (udiv32 2 2 1) (str-x 0 2 0) (ret)))
+        "xfn_r181b12@4: forbidden store through static code/data label address x2")
+      (list "a64-neg-r181b-udiv32-forged-clo" t
+        (xav-a64-w6-clo-call "xfn_r181b13" '((movz 1 2 0) (udiv32 0 0 1)))
+        "unvalidated indirect call blr x16")
+      (list "a64-neg-r181b-udiv32-bad-reg" t
+        (xav-a64-dump "xfn_r181b14" '((lbl "xfn_r181b14") (udiv32 0 32 1) (ret)))
+        "xfn_r181b14@1: invalid 3-reg operand")
+      (list "a64-neg-r181b-udiv32-x18" t
+        (xav-a64-dump "xfn_r181b15" '((lbl "xfn_r181b15") (udiv32 18 0 1) (ret)))
+        "xfn_r181b15@1: forbidden write to platform register x18"))))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
@@ -2796,7 +2858,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (xav-a64-neg-r159c-cases-b)))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (xav-a64-neg-r181b-cases))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -2807,7 +2869,7 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (xav-a64-r159c-pos-cases)))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (xav-a64-r181b-pos-cases))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss rt-a rt-b 0)
       (if (null okp)
         (vec nil 0 np nil errp)

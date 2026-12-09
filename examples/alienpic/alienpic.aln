@@ -168,6 +168,10 @@
          (next-nm (if (or (= nm 2) (= nm 4)) 3 1)))
     (sm s (vec-set (vec-set m 6 pid) 8 next-nm) (ix) "" "")))
 
+(def open-sheet ((s State) (pid i64)) -> State
+  (let ((m (State-m s)))
+    (sm s (vec-set (vec-set m 6 pid) 8 5) (ix) "" "")))
+
 (def open-prof ((s State) (u i64)) -> State
   (let* ((m (State-m s)) (nm (vec-get m 8))
          (next-nm (if (or (= nm 1) (= nm 3) (= nm 4)) 4 2)))
@@ -212,8 +216,25 @@
          (hap (vec (make-effect 3 "light"))))
     (match ev
       ((EvNavPop _ _ _ _ _ _ _ _) (cons (pop-nav s) nil))
-      ((EvSwipe _ _ dir _ _ _ _ _)
-       (cons (if (and (= dir 2) (or (>= sp 0) (>= pr 0))) (pop-nav s) s) nil))
+      ((EvSwipe _ _ _ dir _ _ _ _)
+       (cond
+         ((and (= grp 5) (= dir 2))
+          (let* ((nl (tog-id lk pid 63 nil nil))
+                 (on (= (= (% pid 7) 0) (= (has-id nl pid) 0)))
+                 (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) (if on ":1" ":0"))))))
+            (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m) nl sv rx cp ct xf (State-dr s)
+                              (if on "Swiped: Liked!" "Swiped: Unliked"))
+                  (if on (vec (make-effect 3 "medium") (make-effect 1 "550") dbe)
+                         (vec (make-effect 3 "light") dbe)))))
+         ((and (= grp 5) (= dir 1))
+          (let* ((ns (tog-id sv pid 63 nil nil))
+                 (is-sv (= (has-id ns pid) 1)))
+            (cons (make-State m lk ns rx cp ct xf (State-dr s)
+                              (if is-sv "Swiped: Saved!" "Swiped: Unsaved"))
+                  (vec (make-effect 3 "light")
+                       (db-eff (str-cat "save:" (str-cat (int->str pid) (if is-sv ":1" ":0"))))))))
+         ((and (= (vec-get m 8) 5) (= dir 4)) (cons (pop-nav s) nil))
+         (t (cons (if (and (= dir 2) (or (>= sp 0) (>= pr 0))) (pop-nav s) s) nil))))
       ((EvRefresh _ _ _ _ _ _ _ _)
        (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing...")
              (vec (make-effect 3 "light") (make-effect 1 "650") (db-eff "sync"))))
@@ -247,6 +268,7 @@
                     (vec (make-effect 3 "medium") (make-effect 1 "550") dbe))))
          (3 (cons (sm s m (step-xf xf pid ev 1) (State-dr s) (State-ts s)) nil))
          (4 (cons (if (= pid 99999) (pop-nav s) (open-photo s pid)) nil))
+         (6 (cons (open-sheet s pid) hap))
          (t
           (case hid
             (1 (cons (sm s (vec-set m 0 (- 1 (vec-get m 0))) xf (State-dr s) "") hap))
@@ -256,7 +278,7 @@
             (10 (cons (sm s (vec-set m 10 (- 1 (vec-get m 10))) xf (State-dr s) "") hap))
             (20 (cons (pop-nav s) nil))
             ((21 22)
-             (let ((u "https://yariv.github.io/alien/alienpic/"))
+             (let ((u "https://alienlang.github.io/alien/alienpic/"))
                (cons s
                      (vec (make-effect 6
                             (if (= hid 21)
@@ -327,7 +349,7 @@
   (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 208) (make-prop 4 700)
                    (make-prop 5 160) (make-prop 27 200) (make-prop 28 3) (make-prop 100 lbl))
           (vec (make-bind 2 hid)) nil
-          (make-style -1 480 0 536870911 0 536870911 64 96 64 96 0 0 1 -1 1 1 255) nil))
+          (make-style -1 704 0 536870911 0 536870911 96 112 96 112 0 0 1 -1 1 1 255) nil))
 
 (def av-img ((k i64) (u i64) (sz i64))
   (v-node 7 k (vec (make-prop 5 (/ sz 2)) (make-prop 6 32) (make-prop 7 343998719)
@@ -348,13 +370,13 @@
                      (make-prop 100 (str-cat (if on "♥ " "♡ ") cnt))
                      (make-prop 103 (str-cat (if on "Unlike, " "Like, ") (str-cat cnt " likes"))))
             (vec (make-bind 2 (+ 100000 pid))) nil
-            (make-style -1 480 0 536870911 0 536870911 64 96 64 96 0 0 1 -1 1 1 255) nil)))
+            (make-style -1 704 0 536870911 0 536870911 96 112 96 112 0 0 1 -1 1 1 255) nil)))
 
 (def sm-btn ((k i64) (bg i64) (fg i64) (lbl str) (hid i64))
   (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 176) (make-prop 4 700)
                    (make-prop 5 144) (make-prop 27 200) (make-prop 28 3) (make-prop 100 lbl))
           (vec (make-bind 2 hid)) nil
-          (make-style -1 448 0 536870911 0 536870911 48 64 48 64 0 0 1 -1 1 1 255) nil))
+          (make-style -1 704 0 536870911 0 536870911 80 96 80 96 0 0 1 -1 1 1 255) nil))
 
 (def rx-btn ((k i64) (rx (list i64)) (pid i64) (r i64) (ico str) (pl (vec i64)))
   (let ((on (= (has-id rx (+ (* pid 8) r)) 1)))
@@ -383,7 +405,7 @@
                            (make-prop 100 lbl)
                            (make-prop 103 (str-cat "Filter " lbl)))
             (vec (make-bind 2 (+ w 4))) nil
-            (make-style -1 448 0 536870911 0 536870911 48 64 48 64 0 0 1 -1 1 1 255) nil)))
+            (make-style -1 704 0 536870911 0 536870911 80 96 80 96 0 0 1 -1 1 1 255) nil)))
 
 (def nav-tab ((k i64) (nm str) (a11y str) (act bool) (fg i64) (hid i64))
   (v-node 7 k (vec (make-prop 2 fg) (make-prop 22 (if act 2 0))
@@ -425,9 +447,9 @@
                                 (make-prop 101 "Add a comment...")
                                 (make-prop 103 "Comment composer input"))
                  (vec (make-bind 4 28)) nil
-                 (make-style -1 608 0 536870911 0 536870911 80 144 80 144 0 1 1 0 1 0 255) nil)
+                 (make-style -1 704 0 536870911 0 536870911 96 144 96 144 0 1 1 0 1 0 255) nil)
                (btn 2 343998719 -1 "Post" 29))
-          (make-style -1 672 0 536870911 0 536870911 0 0 (vec-get (State-m s) 9) 0 112 0 1 -1 1 0 255) nil)
+          (make-style -1 768 0 536870911 0 536870911 0 0 (vec-get (State-m s) 9) 0 112 0 1 -1 1 0 255) nil)
         (v-node 1 3 nil nil
           (cond
             ((and (not (str-eq u0 "")) (not (str-eq u1 "")))
@@ -522,13 +544,37 @@
         (v-node 9 3 nil nil nil (vs -1 0 1) (vec 43 (/ (+ (- 10000 u) 11) 12) 5440 1 4 0 (+ 100 u))))
       (vs -1 0 0) nil)))
 
+;; Draggable Bottom-Sheet Comment Drawer (AM_PRES_SHEET) backed by AlienDB WAL
+(def render-comment-sheet ((s State) (pid i64))
+  (let* ((pl (pal (vec-get (State-m s) 0))) (w (% pid 6))
+         (fg (vec-get pl 3)) (card (vec-get pl 2)))
+    (v-node 1 96 (vec (make-prop 1 (vec-get pl 0)) (make-prop 5 320) (make-prop 12 1)
+                      (make-prop 27 240) (make-prop 28 2) (make-prop 29 1)
+                      (make-prop 104 "chrome:sheet"))
+      (vec (make-bind 11 20))
+      (vec
+        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:sheet_hdr")) nil
+          (vec (tx 1 fg 240 (str-cat (w-name w) (str-cat " · #" (int->str pid))))
+               (btn 2 card fg "Full Photo" (+ 400000 pid))
+               (btn 3 9828095 -1 "Done" 20))
+          (rs 896 128) nil)
+        (v-node 8 2 nil nil
+          (vec (render-comments s pid pl))
+          (vs -1 160 1) nil))
+      (vs -1 0 0) nil)))
+
 (def view ((s State))
   (let* ((m (State-m s)) (dk (vec-get m 0)) (fw (vec-get m 1))
          (sp (vec-get m 6)) (pr (vec-get m 7)) (nm (vec-get m 8))
          (rtl (vec-get m 10)) (db-tx (vec-get m 11)) (pl (pal dk))
-         (fg (vec-get pl 3)) (mu (vec-get pl 4))
+         (fg (vec-get pl 3)) (mu (vec-get pl 4)) (ts (State-ts s))
          (hdr-fl (pack-layout-flags 0 0 rtl))
          (chip-fl (pack-layout-flags 1 0 rtl))
+         (total-n (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)))
+         (sticky-lbl (str-cat (if (< fw 0) "All Worlds" (w-name fw))
+                       (str-cat " · " (str-cat (int->str total-n)
+                         (str-cat " photos · DB tx #" (str-cat (int->str db-tx)
+                           (if (str-eq ts "") "" (str-cat " · " ts))))))))
          (db-cfg (str-cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"tx\":\""
                           (str-cat (int->str db-tx) "\"}")))
          (root
@@ -544,16 +590,19 @@
                       (btn 2 9828095 -1 (if (= (vec-get m 2) 1) "Syncing" "Refresh") 2)
                       (sm-btn 4 (vec-get pl 5) fg (if (= rtl 1) "RTL" "LTR") 10)
                       (btn 3 (vec-get pl 5) fg (if (= dk 1) "Light" "Dark") 1))
-                 (make-style -1 832 0 536870911 0 536870911 112 160 112 160 80 0 1 -1 1 3 255 hdr-fl) nil)
+                 (make-style -1 896 0 536870911 0 536870911 96 160 96 160 80 0 1 -1 1 3 255 hdr-fl) nil)
                (v-node 2 3 (vec (make-prop 1 (vec-get pl 0)) (make-prop 27 240) (make-prop 28 1)) nil
                  (vec (chip fw pl -1) (chip fw pl 0) (chip fw pl 1) (chip fw pl 2)
                       (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
-                 (make-style -1 608 0 536870911 0 536870911 64 80 64 80 64 0 1 -1 1 0 255 chip-fl) nil)
+                 (make-style -1 800 0 536870911 0 536870911 48 80 48 80 64 0 1 -1 1 0 255 chip-fl) nil)
+               (v-node 2 7 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:sticky_header")) nil
+                 (vec (tx 1 mu 192 sticky-lbl))
+                 (make-style -1 448 0 536870911 0 536870911 64 160 64 160 0 0 1 -1 1 0 255 hdr-fl) nil)
                (v-node 12 6 (vec (make-prop 108 "alienpic.db_bridge") (make-prop 109 db-cfg))
                  (vec (make-bind 18 80)) nil (vs 320 0 0) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
                  (vec (make-bind 12 2))
-                 nil (vs -1 0 1) (vec 42 (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)) 5600 1 4 0 (vec-get m 3)))
+                 nil (vs -1 0 1) (vec 42 total-n 6240 1 4 0 (vec-get m 3)))
                (v-node 2 5 (vec (make-prop 1 (vec-get pl 1)) (make-prop 27 240) (make-prop 28 1)
                                 (make-prop 104 "chrome:tabbar")) nil
                  (vec (nav-tab 1 "icon:feed" "Feed tab" (< fw 0) (if (< fw 0) fg mu) 3)
@@ -568,6 +617,7 @@
                          (make-present 1 1 "Photo" (render-photo s sp))))
       (4 (view-tree root (make-present 1 1 "Photo" (render-photo s sp))
                          (make-present 2 1 "Profile" (render-profile s pr))))
+      (5 (view-tree root (make-present 3 2 "Comments" (render-comment-sheet s sp))))
       (t root))))
 
 ;; Editorial floating-card row renderer (photo-first non-Instagram layout) shared by Feed & Profile
@@ -593,7 +643,7 @@
       pid
       (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 288) (make-prop 12 1)
            (make-prop 27 240) (make-prop 28 1) (make-prop 104 "chrome:card"))
-      nil
+      (vec (make-bind 11 (+ 500000 pid)))
       (vec
         ;; Photo-first rounded hero frame
         (v-node 3
@@ -627,13 +677,13 @@
                     (str-cat (u-name u) (str-cat " · " (w-name w))) (+ 50 u))
                (tx 3 (vec-get pl 4) 192
                    (str-cat (if (= (has-id (State-sv s) pid) 1) "* #" "#") (int->str pid))))
-          (rs 608 96) nil)
-        ;; Tactile action pills
+          (rs 800 96) nil)
+        ;; Tactile action pills (comments pill opens AM_PRES_SHEET Bottom-Sheet Drawer)
         (v-node 2 3 nil nil
           (vec (lk-btn 1 (State-lk s) pid pl)
                (btn 2 (vec-get pl 5) (vec-get pl 3)
-                    (str-cat "💬 " (str-cat (int->str cm-n) " comments")) (+ 400000 pid))
+                    (str-cat "💬 " (str-cat (int->str cm-n) " comments")) (+ 600000 pid))
                (btn 3 9828095 -1 "View" (+ 400000 pid)))
-          (rs 688 96) nil))
-      (vs 5440 144 0)
+          (rs 800 96) nil))
+      (vs 6080 144 0)
       nil)))

@@ -1185,13 +1185,11 @@ object AcrGrpc {
                 val st2 = gsTrailersOnly(st1, sid, status1, message1, md)
                 return gsDrop(if (s1.remoteClosed != null) st2 else gsPush(st2, H2.acrH2FrameRstStream(sid, 0L)), sid)
             } else {
-                return gsDrain(
-                    gsPut(
-                        st1,
-                        sid,
-                        (s1.copy(trailers = Gc.statusPairs(status1, message1, md))).copy(finished = true)
-                    )
-                )
+                val in1 = s1.`in`
+                val nbuf = Gs.grpcBufSub(st1.bufBytes, s1.recvBytes)
+                val s2 = (s1.copy(trailers = Gc.statusPairs(status1, message1, md))).copy(finished = true).copy(`in` = GsInState(in1.active, Gs.grpcInputEmpty(), Gs.mqEmpty(), null, null)).copy(recvBytes = 0L)
+                gsAckPull(in1.waiter, Gs.grpcrecverr(1L, "stream closed"))
+                return gsDrain(gsPut(st1.copy(bufBytes = nbuf), sid, s2))
             }
         }
     }
@@ -2063,24 +2061,28 @@ object AcrGrpc {
         } else {
             val st0 = gsCreditConn(st.copy(connRecvWin = cwin), n)
             val ss = st0.streams
+            val s0 = ss.getOrDefault(sid, null)
             when {
-                (!ss.containsKey(sid) && gsIdleSidP(st0, sid)) -> {
+                (s0 == null && gsIdleSidP(st0, sid)) -> {
                     return gsFatal(st0, 1L, "DATA on idle stream")
                 }
-                !ss.containsKey(sid) -> {
+                s0 == null -> {
                     return st0
                 }
-                ss[sid].remoteClosed != null -> {
+                s0.remoteClosed != null -> {
                     return gsReset(st0, sid, 5L)
                 }
-                (ss[sid].recvWin - n) < 0L -> {
+                (s0.recvWin - n) < 0L -> {
                     return gsReset(st0, sid, 3L)
                 }
-                ss[sid].`in`.active != null -> {
-                    return gsOnDataStream(st0, sid, ss[sid], Gc.stripData(flags, payload), n, es, atNs)
+                s0.finished != null -> {
+                    return gsPut(st0, sid, (s0.copy(recvWin = s0.recvWin - n)).copy(remoteClosed = es))
+                }
+                s0.`in`.active != null -> {
+                    return gsOnDataStream(st0, sid, s0, Gc.stripData(flags, payload), n, es, atNs)
                 }
                 else -> {
-                    val s = ss[sid]
+                    val s = s0
                     val data = Gc.stripData(flags, payload)
                     val dlen = data.size
                     val total = s.recvBytes + dlen
@@ -2399,7 +2401,11 @@ object AcrGrpc {
                             gsExpire(st, sid, s)
                         }
                         gsStalledP(s, now, gsIdleNs(st)) -> {
-                            gsReject(st, sid, null, 1L, "request idle timeout")
+                            if (s.respStarted != null) {
+                                gsReset(st, sid, 8L)
+                            } else {
+                                gsReject(st, sid, null, 1L, "request idle timeout")
+                            }
                         }
                         else -> {
                             st

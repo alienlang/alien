@@ -450,9 +450,9 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
 inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 
-/// Options vec (12 slots):
+/// Options vec (14 slots):
 /// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-/// 11:fp-contract ("", "off" or "fast")
+/// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 /// Construct the default CLI options vector expected by xal-parse-cli.
 // local
 [[nodiscard]] std::vector<AlVal> xal_default_cli_opts() {
@@ -469,10 +469,12 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     "",
     nullptr,
     "",
+    nullptr,
+    "",
   };
 }
 
-/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
+/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_parse_cli(XalStrlist args, std::vector<AlVal> opts) {
   if (al_len(opts) < int64_t{11}) {
     return std::make_tuple(nullptr, "Internal error: xal-parse-cli requires an 11-slot options vector");
@@ -489,6 +491,31 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       return xal_parse_cli(rem, al_put(opts, int64_t{6}, true));
     } else if (al_equal(flag, "--verify-ir")) {
       return xal_parse_cli(rem, al_put(opts, int64_t{10}, true));
+    } else if (al_equal(flag, "-O2") || al_equal(flag, "--O2")) {
+      if (al_len(opts) < int64_t{14}) {
+        return std::make_tuple(nullptr, "Internal error: -O2 requires a 14-slot options vector");
+      } else if (al_equal(al_at_c<13>(opts), "acr-coop")) {
+        return std::make_tuple(nullptr, "CLI error: --acr-coop cannot be combined with -O2");
+      } else {
+        return xal_parse_cli(rem, al_put(opts, int64_t{12}, true));
+      }
+    } else if (al_equal(flag, "--acr")) {
+      if (al_len(opts) < int64_t{14}) {
+        return std::make_tuple(nullptr, "Internal error: --acr requires a 14-slot options vector");
+      } else {
+        return xal_parse_cli(
+          rem,
+          al_if(al_equal(al_at_c<13>(opts), "acr-coop"), [&]() { return opts; }, [&]() { return al_put(opts, int64_t{13}, "acr"); })
+        );
+      }
+    } else if (al_equal(flag, "--acr-coop")) {
+      if (al_len(opts) < int64_t{14}) {
+        return std::make_tuple(nullptr, "Internal error: --acr-coop requires a 14-slot options vector");
+      } else if (al_truthy(al_at_c<12>(opts))) {
+        return std::make_tuple(nullptr, "CLI error: --acr-coop cannot be combined with -O2");
+      } else {
+        return xal_parse_cli(rem, al_put(opts, int64_t{13}, "acr-coop"));
+      }
     } else if (al_equal(flag, "--fp-contract=fast") || al_equal(flag, "--fp-contract=off")) {
       if (al_len(opts) < int64_t{12}) {
         return std::make_tuple(nullptr, "Internal error: --fp-contract requires a 12-slot options vector");
@@ -3496,16 +3523,46 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
                                                                               false
                                                                             ),
                                                                             [&]() -> AlVal {
-                                                                              return xal_st_xif_build(
-                                                                                comp,
-                                                                                "cross-unit &rest packing (bare and typed, direct and apply)",
-                                                                                al_list(
-                                                                                  "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
-                                                                                  "(def fwd (q) (g q 20 30))",
-                                                                                  "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
+                                                                              return al_or(
+                                                                                xal_st_xif_build(
+                                                                                  comp,
+                                                                                  "cross-unit &rest packing (bare and typed, direct and apply)",
+                                                                                  al_list(
+                                                                                    "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+                                                                                    "(def fwd (q) (g q 20 30))",
+                                                                                    "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
+                                                                                  ),
+                                                                                  "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
+                                                                                  false
                                                                                 ),
-                                                                                "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
-                                                                                false
+                                                                                [&]() -> AlVal {
+                                                                                  return al_or(
+                                                                                    xal_st_xif_build(
+                                                                                      comp,
+                                                                                      "private defmacro with cross-unit module import",
+                                                                                      al_list(
+                                                                                        "(module m1 (export f) (def f () -> i64 42))",
+                                                                                        "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
+                                                                                        "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                      ),
+                                                                                      "42",
+                                                                                      false
+                                                                                    ),
+                                                                                    [&]() -> AlVal {
+                                                                                      return xal_st_xif_build(
+                                                                                        comp,
+                                                                                        "private defmacro with unqualified cross-unit import",
+                                                                                        al_list(
+                                                                                          "(module m1 (export f) (def f () -> i64 40))",
+                                                                                          "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+                                                                                          "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                        ),
+                                                                                        "42",
+                                                                                        false
+                                                                                      );
+                                                                                    }
+                                                                                  );
+                                                                                }
                                                                               );
                                                                             }
                                                                           );

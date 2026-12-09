@@ -220,7 +220,7 @@ private fun xavA64ChkInstG1(ins: List<Any?>, fnName: String, idx: Long, op: Any?
                 return fnName + "@" + idx.toString() + ": invalid stlxr operand"
             }
         }
-        "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha256h", "v-sha256h2", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w" -> {
+        "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha256h", "v-sha256h2", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w" -> {
             if (n == 4L && xavA64Reg31P(xavI1(ins)) && xavA64Reg31P(xavI2(ins)) && xavA64Reg31P(xavI3(ins))) {
                 return ""
             } else {
@@ -699,13 +699,13 @@ private fun xavA64ChkInstG2(ins: List<Any?>, fnName: String, idx: Long, op: Any?
 }
 
 // Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-fun xavA64CheckInstOp(ins: Any?, fnName: String, idx: Long, prevTrapBl: Boolean): String {
+fun xavA64CheckInstOp(ins: Any?, fnName: String, idx: Long, prevTrapBl: Boolean, strictP: Boolean): String {
     when {
         !pairp(ins) -> {
             return fnName + "@" + idx.toString() + ": non-list AArch64 instruction"
         }
         xavA64D4aPrivOpP(ins.first) != null -> {
-            return xavA64ChkD4aOp(ins, fnName, idx)
+            return xavA64ChkD4aOp(ins, fnName, idx, strictP)
         }
         xavA64PrivOpP(ins.first) -> {
             return fnName + "@" + idx.toString() + ": forbidden privileged/system instruction: " + ins.first.toString()
@@ -1058,7 +1058,7 @@ private fun xavA64GprValReadMask(ins: List<Any?>): Long {
         "v-dup-gpr" -> {
             return xavA64RegBit(xavI3(ins), null)
         }
-        "add-r", "adds-r", "sub-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "csel", "csinc", "csinv", "csneg" -> {
+        "add-r", "adds-r", "sub-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "csel", "csinc", "csinv", "csneg" -> {
             return xavA64RegBit(xavI2(ins), null) or xavA64RegBit(xavI3(ins), null)
         }
         "madd", "msub" -> {
@@ -4074,18 +4074,18 @@ private fun xavA64IndexLoop(insts: List<Any?>, idx: Long, curS: Long, nb: Long, 
     }
 }
 
-// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, no dup labels).
-private fun xavA64PrecheckLoop(imap: List<Any?>, i: Long, n: Long, prevTrapBl: Boolean, fnName: String): String {
+// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
+private fun xavA64PrecheckLoop(imap: List<Any?>, i: Long, n: Long, prevTrapBl: Boolean, fnName: String, strictP: Boolean): String {
     if (i >= n) {
         return ""
     } else {
         val ins = imap[i.toInt()]
-        val e = xavA64CheckInstOp(ins, fnName, i, prevTrapBl)
+        val e = xavA64CheckInstOp(ins, fnName, i, prevTrapBl, strictP)
         if (!(e == "")) {
             return e
         } else {
             val isTrapBl = (pairp(ins) && ins.first == "bl" && xavA64TrapLblP(xavI1(ins)))
-            return xavA64PrecheckLoop(imap, i + 1L, n, isTrapBl, fnName)
+            return xavA64PrecheckLoop(imap, i + 1L, n, isTrapBl, fnName, strictP)
         }
     }
 }
@@ -5043,7 +5043,7 @@ private fun xavA64VerifyFnCfg(fent: List<Any?>, fnEntries: XaiStrSet, strictP: B
             if (!(pairp(entryIns) && entryIns.first == "lbl" && nth(1L, entryIns) == fnName)) {
                 return Triple(null, fnName + ": AArch64 function must start with (lbl \"" + fnName + "\")", 0L)
             } else {
-                val pe = if (pairp(cfg)) "" else xavA64PrecheckLoop(imap, 0L, n, null, fnName)
+                val pe = if (pairp(cfg)) "" else xavA64PrecheckLoop(imap, 0L, n, null, fnName, strictP)
                 if (!(pe == "")) {
                     return Triple(null, pe, 0L)
                 } else {
@@ -5174,7 +5174,7 @@ fun xavA64VerifyFormRt(form: Any?, rtTbls: List<Any?>): List<Any?> /* (Boolean, 
                         if (dup != null) {
                             return listOf(null, "[" + mode + " A64-MIR] " + dup, nfH + nfL, 0L, 0L)
                         } else {
-                            val (cfgs, env1, added) = xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, emptyMap()))
+                            val (cfgs, env1, added) = xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, emptyMap()), strictP)
                             val entries = if (added.size == 0L) env1 else xavA64EnvFixRounds(cfgs, env1, added, 63L)
                             val roots = xavA64AllocRoots(
                                 cfgs,

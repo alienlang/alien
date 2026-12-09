@@ -3583,7 +3583,8 @@
          (rv-os-net-access-roots))
     (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
     (vec "OsNetAccessObligations" 'proof "bench/verify/os/OsNetAccessObligations.lean" nil nil)
-    (vec "AlienOsNetCert" 'proof "bench/verify/os/AlienOsNetCert.lean" nil nil)))
+    (vec "AlienOsNetCert" 'proof "bench/verify/os/AlienOsNetCert.lean" nil nil)
+    (vec "OsNetAccessBridge" 'proof "bench/verify/os/OsNetAccessBridge.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -3703,12 +3704,15 @@
              "  (struct KuOpenRes" "  (def ku-empty " "  (def ku-inc-tx-pkts " "  (def- ku-fail "
              "  (def close-space-idx ")))
 
-;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, and shard-disjointness
-;; checks directly from six shipped lib/db/*.aln modules.
+;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, shard-disjointness,
+;; reactive PAL offsets, wasm32 staging row-cap guards, ALNR routing/move-ranges, SQL identifier filters, and
+;; pager inline codec bounds directly from eleven shipped lib/db/*.aln modules.
 (def rv-db-extraction ()
   (vec "AlienDbExtracted" 'extracted "bench/verify/db/AlienDbExtracted.lean"
        (cat "lib/db/backup_enc.aln,lib/db/embed_wasm_wal.aln,lib/db/types.aln,"
-            "lib/db/pager_wb.aln,lib/db/pager_vacuum.aln,lib/db/dw_dist_htap.aln")
+            "lib/db/pager_wb.aln,lib/db/pager_vacuum.aln,lib/db/dw_dist_htap.aln,"
+            "lib/db/embed_reactive_core.aln,lib/db/embed_wasm_accounts.aln,"
+            "lib/db/acr_dist_alnr.aln,lib/db/sql_render.aln,lib/db/pager_inline.aln")
        (cat "backup-version,backup-cipher-chacha20-poly1305,backup-cipher-aes256-gcm-siv,"
             "backup-default-chunk-size,backup-max-chunk-size,backup-header-len,backup-tag-len,"
             "u32-valid-p,suite-valid-p,compute-chunk-count,"
@@ -3717,7 +3721,13 @@
             "db-u60-valid-p,db-i61-valid-p,"
             "fixp,layout-word,"
             "pv-err-read,pv-err-count,pv-err-write,pv-err-swap,pv-err-inject,"
-            "pk-in-range-p,ranges-overlap-p,check-disjoint-against")
+            "pk-in-range-p,ranges-overlap-p,check-disjoint-against,"
+            "tables,subscriptions,rows,sub-offset,table-offset,row-offset,"
+            "signed-word?,contribution,join-sum,"
+            "max-rows,valid-rows-p,"
+            "not-sent,lost,in-p,route-for,route-gid,reroute-p,move-ranges,"
+            "ident-start-p,ident-cont-p,"
+            "inl-max,inl-count,inl-head-count,inl-head-base,inl-head-ok-p,inl-word-ok-p")
        (list "  (def BACKUP-VERSION " "  (def BACKUP-CIPHER-CHACHA20-POLY1305 "
              "  (def BACKUP-CIPHER-AES256-GCM-SIV " "  (def BACKUP-DEFAULT-CHUNK-SIZE "
              "  (def BACKUP-MAX-CHUNK-SIZE " "  (def BACKUP-HEADER-LEN " "  (def BACKUP-TAG-LEN "
@@ -3730,7 +3740,17 @@
              "  (def PV-ERR-READ " "  (def PV-ERR-COUNT " "  (def PV-ERR-WRITE "
              "  (def PV-ERR-SWAP " "  (def PV-ERR-INJECT "
              "  (struct ShardRange" "  (def- pk-in-range-p " "  (def- ranges-overlap-p "
-             "  (def- check-disjoint-against ")))
+             "  (def- check-disjoint-against "
+             "  (def- tables " "  (def- subscriptions " "  (def- rows "
+             "  (def- sub-offset " "  (def- table-offset " "  (def- row-offset "
+             "  (def- signed-word? " "  (def- contribution " "  (def- join-sum "
+             "  (def max-rows " "  (def valid-rows-p "
+             "  (struct DanRoute " "  (def- NOT-SENT " "  (def- LOST " "  (def- in-p "
+             "  (def- route-for " "  (def- route-gid " "  (def- reroute-p " "  (def- move-ranges "
+             "  (def- ident-start-p " "  (def- ident-cont-p "
+             "  (def INL-MAX " "  (defmacro HM60 " "  (def inl-count "
+             "  (def inl-head-count " "  (def inl-head-base " "  (def inl-head-ok-p "
+             "  (def inl-word-ok-p ")))
 
 ;; alien-lean roots of MediaExtracted: the 19 pure integer PNG geometry, Adam7, and Paeth roots in lib/png_geom.aln.
 (def rv-media-roots ()
@@ -8642,6 +8662,43 @@
           "manifest_alienpic_public_https_443" "manifest_browser_public_only" "manifest_counter_udp_lan_only"
           "manifest_no_untrusted_boot_rows" "manifest_alienpic_flow_witness" "manifest_counter_udp_witness")))
 
+;; Required qualified theorem name for OsNetAccessBridge.lean (N17, design Section 3.4).
+(def rv-aliennet-bridge-required ()
+  (rv-prefix-names "OsNetAccessBridge." (list "N17_prov_rule_matches_os_access")))
+
+;; Exact whitespace-normalized declaration statement of N17 (design Section 3.4).
+(def rv-n17-expected-stmt ()
+  (cat "(hwm fhwm sinks s : Int) "
+       "(hhwm : 0 <= hwm /\\ hwm <= 4) "
+       "(hfhwm : 0 <= fhwm /\\ fhwm <= 4) "
+       "(hsinks : 0 <= sinks /\\ sinks <= 63) "
+       "(hs : s = 8 \\/ s = 16) : "
+       "OsAccessExtracted.os_acc_egress_allowed_core_typed "
+       "1 1 1 1 1 1 1 1 1 1 1 1 63 hwm fhwm sinks s 1 0 = "
+       "OsNetAccessExtracted.os_net_access_os_net_prov_ok_typed "
+       "hwm fhwm sinks s"))
+
+;; Extracts the whitespace-normalized statement of `theorem <name> <stmt> :=` from comment-stripped Lean text.
+(def rv-extract-thm-stmt (raw name)
+  (let* ((code (rv-strip-lean-comments-and-strings raw))
+         (norm (string-join (s/split-ws code) " "))
+         (key (cat "theorem " name " "))
+         (i (s/index-of norm key)))
+    (if (fx< i 0)
+      nil
+      (let* ((rest (sub norm (fx+ i (len key)) (len norm)))
+             (j (s/index-of rest ":=")))
+        (if (fx< j 0) nil (s/trim (sub rest 0 j)))))))
+
+;; Verifies pinned proposition statements for proof files whose theorem statement is frozen (N17).
+(def rv-check-pinned-statements (raw label)
+  (if (not (equal label "OsNetAccessBridge.lean"))
+    (cons 'ok nil)
+    (let ((act (rv-extract-thm-stmt raw "N17_prov_rule_matches_os_access")))
+      (if (and (stringp act) (equal act (rv-n17-expected-stmt)))
+        (cons 'ok nil)
+        (cons 'err (cat label ": N17_prov_rule_matches_os_access statement does not match frozen Section 3.4 proposition"))))))
+
 ;; Stable N19 clause ids (first column of bench/verify/os/n19_clauses.txt, Appendix A.7 right column).
 (def rv-aliennet-n19-clause-ids ()
   (list "N19_chain_alive_h0" "N19_chain_alive_h1" "N19_chain_alive_h2" "N19_chain_alive_h3" "N19_chain_alive_h4"
@@ -8689,6 +8746,7 @@
     ((equal label "OsNetAccessSafety.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
     ((equal label "OsNetAccessObligations.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted" "OsNetAccessSafety"))
     ((equal label "AlienOsNetCert.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
+    ((equal label "OsNetAccessBridge.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsNetAccessExtracted"))
     (t nil)))
 
 ;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL, AlienOS desktop, AlienNet or AlienFS).
@@ -8810,6 +8868,7 @@
      (rv-prefix-names "OsNetAccessSafety." (append (rv-aliennet-safety-stems) (rv-aliennet-safety-parts))))
     ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))
     ((equal label "AlienOsNetCert.lean") (rv-aliennet-cert-required))
+    ((equal label "OsNetAccessBridge.lean") (rv-aliennet-bridge-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
@@ -8978,8 +9037,9 @@
                      (t (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2)))))))
               (rq (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
               (mi (if (eq (car rq) 'ok) (rv-check-module-imports raw label) rq))
+              (ps (if (eq (car mi) 'ok) (rv-check-pinned-statements raw label) mi))
               (fresh (cond
-                       ((not (eq (car mi) 'ok)) mi)
+                       ((not (eq (car ps) 'ok)) ps)
                        ((rv-crypto-generated-p (at entry 1)) (rv-crypto-regen-check root entry raw snap-dir))
                        (t (cons 'ok nil)))))
          (if (not (eq (car fresh) 'ok))
@@ -9151,9 +9211,10 @@
                         g))
                  (rq0 (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
                  (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0))
-                 (rq (if (and (eq (car rq1) 'ok) (equal label "MediaProofs.lean"))
+                 (rq2 (if (eq (car rq1) 'ok) (rv-check-pinned-statements raw label) rq1))
+                 (rq (if (and (eq (car rq2) 'ok) (equal label "MediaProofs.lean"))
                        (rv-check-media-contract raw root)
-                       rq1)))
+                       rq2)))
             (cond
               ((not (eq (car rq) 'ok))
                (progn (print-err (cat "[REJECT] " (cdr rq))) 1))

@@ -1007,6 +1007,7 @@ function xa_run_tests_lib__xrtWave1LibJobsB() {
     xa_run_tests_lib__pkgJob("lib-binfmt-test", ["binfmt"]),
     xa_run_tests_lib__pkgJob("lib-bpe-test", ["bpe"]),
     xa_run_tests_lib__pkgJob("lib-audio-test", ["audio"]),
+    xa_run_tests_lib__pkgJob("lib-audio-rt-test", ["audio_rt"]),
     xa_run_tests_lib__pkgJob("lib-ot-test", ["ot"]),
     xa_run_tests_lib__pkgJob("lib-tsdb-test", ["tsdb"]),
     xa_run_tests_lib__pkgJob("lib-cp-test", ["cp"]),

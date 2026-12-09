@@ -731,7 +731,13 @@ pub mod acr_http_client {
         let te = (if stringp(te0) { te0 } else { "" });
         let cl0 = (if al_truthy(&(has_cl)) { hm.get("content-length") } else { "" });
         let cl = (if stringp(cl0) { http_parse_nonneg_int(cl0) } else { -1 });
-        let no_body = ((method == "HEAD") || ((status == 204) || (status == 304)));
+        let no_body = (
+            (method == "HEAD") ||
+            (
+                (status == 204) ||
+                ((status == 304) || ((method == "CONNECT") && ((status >= 200) && (status < 300))))
+            )
+        );
         let br = (if al_truthy(&(no_body)) { make_dlres(sym("ok"), "", rest, s) } else { (if (al_truthy(&(has_te)) && al_truthy(&(has_cl))) { make_dlres(sym("bad"), "transfer-encoding with content-length", "", s) } else { (if al_truthy(&(has_te)) { if (http_ascii_lower(http_trim_ows(te)) == "chunked") {
             read_chunked_loop_dl(s, rest, max_body, dl, 0, None)
         } else {
@@ -750,18 +756,22 @@ pub mod acr_http_client {
                     hb,
                     dlres_data(br),
                     if (!al_truthy(&(no_body))) {
-                        if al_truthy(&((if al_truthy(&(has_te)) { has_te } else { has_cl }))) {
-                            if (dlres_rest(br).len() == 0) {
-                                if (!(al_truthy(&(has_te)) && (ver == "HTTP/1.0"))) {
-                                    if al_truthy(&({
-                                            let __xar_m = dlres_src(br);
-                                            if false {
-                                                (tls::acr_tls_read_ahead(c).len() == 0)
-                                            } else {
-                                                true
-                                            }
-                                        })) {
-                                        http_should_keep_alive_p(ver, hm)
+                        if (!(method == "CONNECT")) {
+                            if al_truthy(&((if al_truthy(&(has_te)) { has_te } else { has_cl }))) {
+                                if (dlres_rest(br).len() == 0) {
+                                    if (!(al_truthy(&(has_te)) && (ver == "HTTP/1.0"))) {
+                                        if al_truthy(&({
+                                                let __xar_m = dlres_src(br);
+                                                if false {
+                                                    (tls::acr_tls_read_ahead(c).len() == 0)
+                                                } else {
+                                                    true
+                                                }
+                                            })) {
+                                            http_should_keep_alive_p(ver, hm)
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }

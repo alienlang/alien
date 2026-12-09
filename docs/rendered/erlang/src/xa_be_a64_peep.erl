@@ -1056,7 +1056,9 @@ xa_be_a64_hc_count_insts(Insts, I, N, Valtbl, CntM, Ks) ->
                 ((al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "i64") orelse
                     ((al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "b1") andalso
                         (is_list(Args) andalso Args =/= []) andalso
-                        (al_str(xa_air_v_op_type(al_nth(0, Args), Valtbl)) =:= "i64")))),
+                        al_pairp(al_cdr(Args)) andalso
+                        (al_str(xa_air_v_op_type(al_nth(0, Args), Valtbl)) =:= "i64") andalso
+                        (al_str(xa_air_v_op_type(al_nth(1, Args), Valtbl)) =:= "i64")))),
             case ((not al_truthy(I64Ok)) orelse
                 (not (is_list(Args) andalso Args =/= [])) orelse
                 (not al_pairp(al_cdr(Args))) orelse
@@ -1156,7 +1158,9 @@ xa_be_a64_hc_rw_insts(Insts, I, N, Valtbl, Km, Acc, Chg) ->
                 ((al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "i64") orelse
                     ((al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "b1") andalso
                         (is_list(Args) andalso Args =/= []) andalso
-                        (al_str(xa_air_v_op_type(al_nth(0, Args), Valtbl)) =:= "i64")))),
+                        al_pairp(al_cdr(Args)) andalso
+                        (al_str(xa_air_v_op_type(al_nth(0, Args), Valtbl)) =:= "i64") andalso
+                        (al_str(xa_air_v_op_type(al_nth(1, Args), Valtbl)) =:= "i64")))),
             case ((not al_truthy(I64Ok)) orelse
                 (not (is_list(Args) andalso Args =/= [])) orelse
                 (not al_pairp(al_cdr(Args))) orelse

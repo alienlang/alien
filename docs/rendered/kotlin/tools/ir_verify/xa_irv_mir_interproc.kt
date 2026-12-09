@@ -4100,14 +4100,14 @@ private fun xavA64X9LiveInP(cfg: List<Any?>, env: XaiStrSet, live: XaiIntSet, k:
 // fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
 // and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 // xav-a64-verify-fn instead of indexing the function twice.
-private fun xavA64X9Cfg(fe: Any?): List<Any?> {
+private fun xavA64X9Cfg(fe: Any?, strictP: Boolean): List<Any?> {
     if (!(pairp(fe) && xavListLen(fe) >= 5L && stringp(nth(0L, fe)) && pairp(nth(4L, fe)))) {
         return null
     } else {
         val insts = nth(4L, fe)
         val imap = apply(vec, insts)
         val n = imap.size
-        if (!(xavA64PrecheckLoop(imap, 0L, n, null, nth(0L, fe)) == "")) {
+        if (!(xavA64PrecheckLoop(imap, 0L, n, null, nth(0L, fe), strictP) == "")) {
             return null
         } else {
             val ix = xavA64IndexLoop(insts, 0L, 0L, 0L, null, null, emptyMap(), emptyMap())
@@ -4223,18 +4223,18 @@ private fun xavA64EnvRound(cfgs: List<Any?>, env: XaiStrSet, fresh: Any?, added:
 // walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 // dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 // (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
-fun xavA64EnvCfgs(fents: Any?, env: XaiStrSet): Triple<List<Any?>, XaiStrSet, XaiStrSet> {
-    return xavA64EnvCfgsLoop(if (pairp(fents)) fents else null, null, env, emptyMap())
+fun xavA64EnvCfgs(fents: Any?, env: XaiStrSet, strictP: Boolean): Triple<List<Any?>, XaiStrSet, XaiStrSet> {
+    return xavA64EnvCfgsLoop(if (pairp(fents)) fents else null, null, env, emptyMap(), strictP)
 }
 
 // Loop of xav-a64-env-cfgs over the remaining entries `fents`.
-private fun xavA64EnvCfgsLoop(fents: List<Any?>, cfgs: List<Any?>, env: XaiStrSet, added: XaiStrSet): Triple<List<Any?>, XaiStrSet, XaiStrSet> {
+private fun xavA64EnvCfgsLoop(fents: List<Any?>, cfgs: List<Any?>, env: XaiStrSet, added: XaiStrSet, strictP: Boolean): Triple<List<Any?>, XaiStrSet, XaiStrSet> {
     if (!pairp(fents)) {
         return Triple(cfgs, env, added)
     } else {
         val fe = fents.first
         val nm = if (pairp(fe)) fe.first else null
-        val cfg = xavA64X9Cfg(fe)
+        val cfg = xavA64X9Cfg(fe, strictP)
         if (pairp(cfg) &&
             stringp(nm) &&
             !(xavA64EnvFnP(nm, env)) &&
@@ -4243,10 +4243,11 @@ private fun xavA64EnvCfgsLoop(fents: List<Any?>, cfgs: List<Any?>, env: XaiStrSe
                 fents.second,
                 Pair(Pair(nm, cfg), cfgs),
                 (env + ("\n" + nm to true)),
-                (added + (nm to true))
+                (added + (nm to true)),
+                strictP
             )
         } else {
-            return xavA64EnvCfgsLoop(fents.second, Pair(Pair(nm, cfg), cfgs), env, added)
+            return xavA64EnvCfgsLoop(fents.second, Pair(Pair(nm, cfg), cfgs), env, added, strictP)
         }
     }
 }

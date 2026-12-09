@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 67 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -85,6 +85,14 @@ def xa_word_builtin_info(name):
         return [4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"]
     elif al_equal(name, "bytes-aes256-gcm-open"):
         return [4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"]
+    elif al_equal(name, "bytes-aes128-gcm-seal-iv"):
+        return [4, "rt_b_bytes_aes128_gcm_seal_iv", "rt_clo_bytes_aes128_gcm_seal_iv"]
+    elif al_equal(name, "bytes-aes128-gcm-open-iv"):
+        return [4, "rt_b_bytes_aes128_gcm_open_iv", "rt_clo_bytes_aes128_gcm_open_iv"]
+    elif al_equal(name, "bytes-aes256-gcm-seal-iv"):
+        return [4, "rt_b_bytes_aes256_gcm_seal_iv", "rt_clo_bytes_aes256_gcm_seal_iv"]
+    elif al_equal(name, "bytes-aes256-gcm-open-iv"):
+        return [4, "rt_b_bytes_aes256_gcm_open_iv", "rt_clo_bytes_aes256_gcm_open_iv"]
     elif al_equal(name, "bytes-chacha20-poly1305-seal"):
         return [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
     elif al_equal(name, "bytes-chacha20-poly1305-open"):
@@ -95,6 +103,14 @@ def xa_word_builtin_info(name):
         return [1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"]
     elif al_equal(name, "bytes-sha384"):
         return [1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"]
+    elif al_equal(name, "bytes-sha1"):
+        return [1, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"]
+    elif al_equal(name, "bytes-hmac-sha1"):
+        return [2, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"]
+    elif al_equal(name, "bytes-blake2b"):
+        return [3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
+    elif al_equal(name, "bytes-blake2b-param"):
+        return [5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"]
     elif al_equal(name, "bytes-keccak-absorb"):
         return [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     elif al_equal(name, "bytes-keccak-sponge"):
@@ -162,6 +178,10 @@ def xa_word_aead4_p(hn):
         "bytes-aes128-gcm-open",
         "bytes-aes256-gcm-seal",
         "bytes-aes256-gcm-open",
+        "bytes-aes128-gcm-seal-iv",
+        "bytes-aes128-gcm-open-iv",
+        "bytes-aes256-gcm-seal-iv",
+        "bytes-aes256-gcm-open-iv",
         "bytes-chacha20-poly1305-seal",
         "bytes-chacha20-poly1305-open"
     )
@@ -187,6 +207,24 @@ def xa_word_keccak_p(hn, argc):
 def xa_word_sha512_p(hn):
     return xa_str_in(hn, "bytes-sha512", "bytes-sha384")
 
+# The RFC 7693 BLAKE2b builtins `(bytes-blake2b data out-len key)` and `(bytes-blake2b-param data out-len key salt personal)`.
+def xa_word_blake2b_p(hn, argc):
+    if al_equal(hn, "bytes-blake2b"):
+        return al_equal(argc, 3)
+    elif al_equal(hn, "bytes-blake2b-param"):
+        return al_equal(argc, 5)
+    else:
+        return None
+
+# The FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 builtins `(bytes-sha1 data)` and `(bytes-hmac-sha1 key msg)`.
+def xa_word_sha1_p(hn, argc):
+    if al_equal(hn, "bytes-sha1"):
+        return al_equal(argc, 1)
+    elif al_equal(hn, "bytes-hmac-sha1"):
+        return al_equal(argc, 2)
+    else:
+        return None
+
 # Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 # f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 # XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -208,7 +246,14 @@ def xa_word_ret_type(hn, argc):
         else:
             return 1
     elif (al_equal(argc, 4) and
-        al_truthy(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal"))):
+        al_truthy(xa_str_in(
+            hn,
+            "bytes-aes128-gcm-seal",
+            "bytes-aes256-gcm-seal",
+            "bytes-aes128-gcm-seal-iv",
+            "bytes-aes256-gcm-seal-iv",
+            "bytes-chacha20-poly1305-seal"
+        ))):
         return "str"
     elif (al_equal(argc, 1) and al_equal(hn, "f64->bits")):
         return "int"
@@ -221,6 +266,10 @@ def xa_word_ret_type(hn, argc):
     elif al_truthy(xa_word_keccak_p(hn, argc)):
         return "str"
     elif (al_equal(argc, 1) and al_truthy(xa_word_sha512_p(hn))):
+        return "str"
+    elif al_truthy(xa_word_blake2b_p(hn, argc)):
+        return "str"
+    elif al_truthy(xa_word_sha1_p(hn, argc)):
         return "str"
     elif (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))):
         return "i64-vec"
@@ -263,6 +312,13 @@ def xa_word_arg_type(hn, argc, idx):
         else:
             return 1
     elif (al_equal(argc, 1) and al_truthy(xa_word_sha512_p(hn))):
+        return "str"
+    elif al_truthy(xa_word_blake2b_p(hn, argc)):
+        if al_equal(idx, 1):
+            return 1
+        else:
+            return "str"
+    elif al_truthy(xa_word_sha1_p(hn, argc)):
         return "str"
     elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt")):
         if al_equal(idx, 0):
@@ -324,6 +380,8 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_aes128_ecb_block",
         "rt_b_bytes_aes128_gcm_seal",
         "rt_b_bytes_aes256_gcm_seal",
+        "rt_b_bytes_aes128_gcm_seal_iv",
+        "rt_b_bytes_aes256_gcm_seal_iv",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_strbuf_to_str",
         "rt_fbip_strbuf_to_str",
@@ -332,6 +390,10 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_keccak_sponge",
         "rt_b_bytes_sha512",
         "rt_b_bytes_sha384",
+        "rt_b_bytes_sha1",
+        "rt_b_bytes_hmac_sha1",
+        "rt_b_bytes_blake2b",
+        "rt_b_bytes_blake2b_param",
         "rt_b_bytes_keccak_f1600_4x",
         "rt_b_bytes_keccak_xof4x"
     )):
@@ -422,7 +484,13 @@ def xa_word_rt_arity2_p(rtn):
                 else al_or(
                     xa_word_rt_f64_p(rtn),
                     lambda: al_or(
-                        xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                        xa_str_in(
+                            rtn,
+                            "rt_b_f64_vec_make",
+                            "rt_b_vec_make",
+                            "rt_b_bytes_aes128_ecb_block",
+                            "rt_b_bytes_hmac_sha1"
+                        ),
                         lambda: (al_equal(rtn, "rt_keccak4x_hw") or al_equal(rtn, "rt_keccak1x_hw"))
                     )
                 )
@@ -457,6 +525,7 @@ def xa_word_rt_arity1_p(rtn):
                     "rt_b_bytes_keccak_f1600",
                     "rt_b_bytes_sha512",
                     "rt_b_bytes_sha384",
+                    "rt_b_bytes_sha1",
                     "rt_sha512_hw_probe",
                     "rt_b_bytes_keccak_f1600_4x",
                     "rt_pqc_hw_probe"
@@ -478,9 +547,13 @@ def xa_word_ntt_rt_p(rtn):
         "rt_fbip_i64_vec_ecc"
     )
 
-# Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
+# Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
 def xa_word_rt_arity3_p(rtn):
-    return al_equal(rtn, "rt_b_bytes_keccak_absorb")
+    return xa_str_in(rtn, "rt_b_bytes_keccak_absorb", "rt_b_bytes_blake2b")
+
+# Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
+def xa_word_rt_arity5_p(rtn):
+    return al_equal(rtn, "rt_b_bytes_blake2b_param")
 
 # Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
 # Keccak sponge, the NTT and the SHA-512 hardware compressor.
@@ -494,6 +567,10 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_bytes_aes128_gcm_open",
         "rt_b_bytes_aes256_gcm_seal",
         "rt_b_bytes_aes256_gcm_open",
+        "rt_b_bytes_aes128_gcm_seal_iv",
+        "rt_b_bytes_aes128_gcm_open_iv",
+        "rt_b_bytes_aes256_gcm_seal_iv",
+        "rt_b_bytes_aes256_gcm_open_iv",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_bytes_chacha20_poly1305_open",
         "rt_b_bytes_keccak_sponge",
@@ -528,7 +605,11 @@ def xa_word_abi_selftest():
         al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_popcnt", 1)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_ctz", 1)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_clz", 1)) and
-        al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1))):
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b", 3)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", 5)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha1", 1)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", 2))):
         return True
     else:
         raise RuntimeError("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")

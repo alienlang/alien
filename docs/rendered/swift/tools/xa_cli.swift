@@ -45,6 +45,8 @@ func xacCompilerModules() -> XacStrlist {
         "xa_air_rt_w1_data_bytes.aln",
         "xa_air_rt_w1_data_poly.aln",
         "xa_air_rt_w1_data_aead.aln",
+        "xa_air_rt_w1_data_blake2b.aln",
+        "xa_air_rt_w1_data_sha1.aln",
         "xa_air_rt_w1_sys.aln",
         "xa_air_rt_w1_sys_gc.aln",
         "xa_air_rt_w1_sys_gc_b.aln",
@@ -733,8 +735,10 @@ func xacAcrConflictErr(_ opts: XacOpts) -> Any {
         return ("cli", "--acr cannot be combined with --sandbox or --safe-jit")
     } else if opts["fast"] != nil {
         return ("compile", "--acr cannot be combined with --fast")
-    } else if (opts["xao-cache"] != nil || opts["auto-xao"] != nil) {
-        return ("compile", "--acr cannot be combined with --xao-cache or --auto-xao")
+    } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) && xacA64TargetP(opts) != nil) {
+        return ("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
+    } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) && opts["acr-rt-qos"] != nil) {
+        return ("compile", "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao")
     } else if opts["eval-fast"] != nil {
         return ("cli", "--acr cannot be combined with --eval-fast")
     } else if (opts["compile-daemon"] != nil ||
