@@ -1,0 +1,192 @@
+#!/usr/bin/env alien-run
+;;; bench/db_mobile/size_report.aln -- Live size and per-module attribution report for AlienDB Mobile profiles
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md section 11.4). Zero external scripting dependencies.
+;;; Usage: build/alien-run --lib-dir lib bench/db_mobile/size_report.aln [--out-json PATH] [--opt -O1|-O2]
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Declare CLI options for the AlienDB Mobile size report tool.
+(def- sr-options ()
+  (list (list "out-json" 'str "-o" "" "Write structured size report JSON to this path")
+        (list "opt" 'str "" "-O1" "Compiler optimization level (-O1 or -O2)")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate Alien checkout root containing lib/db_mobile/profile_core.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_core.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Read unsigned LEB128 u32 at offset p in b; returns (pair value next-offset).
+(def- read-leb-loop ((b str) (p i64) (shift i64) (acc i64)) -> (pair i64 i64)
+  (let* ((x (char-code-at b p))
+         (v (fxor acc (fxshl (fxand x 127) shift))))
+    (if (fx< x 128) (cons v (fx+ p 1)) (read-leb-loop b (fx+ p 1) (fx+ shift 7) v))))
+
+;; Read unsigned LEB128 u32 at offset p in b.
+(def- read-leb ((b str) (p i64)) -> (pair i64 i64) (read-leb-loop b p 0 0))
+
+;; Collect section 10 (code) and custom "name" section payloads from a Wasm module.
+(def- scan-wasm-sections ((b str) (p i64) (n i64) (code-sec str) (name-sec str)) -> (pair str str)
+  (if (fx>= p n)
+    (cons code-sec name-sec)
+    (let* ((sid (char-code-at b p))
+           (sl (read-leb b (fx+ p 1)))
+           (slen (car sl))
+           (body-off (cdr sl))
+           (nxt (fx+ body-off slen)))
+      (cond
+        ((fx= sid 10) (scan-wasm-sections b nxt n (sub b body-off nxt) name-sec))
+        ((fx= sid 0)
+         (let* ((nl (read-leb b body-off))
+                (nlen (car nl))
+                (noff (cdr nl))
+                (nm (sub b noff (fx+ noff nlen))))
+           (if (equal nm "name")
+             (scan-wasm-sections b nxt n code-sec (sub b (fx+ noff nlen) nxt))
+             (scan-wasm-sections b nxt n code-sec name-sec))))
+        (t (scan-wasm-sections b nxt n code-sec name-sec))))))
+
+;; Parse code-section body byte lengths into an index -> bytes map.
+(def- parse-code-bodies ((cs str) (p i64) (i i64) (cnt i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (fx>= i cnt)
+    acc
+    (let* ((bl (read-leb cs p)) (blen (car bl)) (off (cdr bl)))
+      (parse-code-bodies cs (fx+ off blen) (fx+ i 1) cnt (put acc i blen)))))
+
+;; Parse subsection 1 (function names) of a Wasm custom name section into index -> name map.
+(def- parse-fn-names-loop ((sub0 str) (p i64) (rem i64) (acc (map i64 str))) -> (map i64 str)
+  (if (fx<= rem 0)
+    acc
+    (let* ((ir (read-leb sub0 p)) (idx (car ir))
+           (nr (read-leb sub0 (cdr ir))) (nlen (car nr)) (noff (cdr nr)))
+      (parse-fn-names-loop sub0 (fx+ noff nlen) (fx- rem 1) (put acc idx (sub sub0 noff (fx+ noff nlen)))))))
+
+;; Locate subsection 1 inside a Wasm custom name section.
+(def- parse-name-section ((ns str) (p i64) (n i64)) -> (map i64 str)
+  (if (fx>= p n)
+    (map)
+    (let* ((subid (char-code-at ns p))
+           (sl (read-leb ns (fx+ p 1)))
+           (slen (car sl))
+           (off (cdr sl)))
+      (if (fx= subid 1)
+        (let* ((sub0 (sub ns off (fx+ off slen))) (cr (read-leb sub0 0)))
+          (parse-fn-names-loop sub0 (cdr cr) (car cr) (map)))
+        (parse-name-section ns (fx+ off slen) n)))))
+
+;; Classify a Wasm function name into its module bucket (<runtime>, module prefix, or <other>).
+(def- module-bucket ((nm str)) -> str
+  (cond
+    ((or (s/starts-with nm "rt_") (s/starts-with nm "xa_") (s/starts-with nm "alien_") (s/starts-with nm "__"))
+     "<runtime>")
+    (t (let ((sl (s/index-of nm "/")))
+         (if (fx>= sl 0) (sub nm 0 sl) "<other>")))))
+
+;; Accumulate uncompressed code bytes by module bucket across all function indices.
+(def- attr-loop ((ks (list i64)) (szs (map i64 i64)) (nms (map i64 str)) (acc (map str i64))) -> (map str i64)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (sz (get szs k))
+           (nm (if (has nms k) (get nms k) ""))
+           (bkt (module-bucket nm))
+           (prev (if (has acc bkt) (get acc bkt) 0)))
+      (attr-loop (cdr ks) szs nms (put acc bkt (fx+ prev sz))))))
+
+;; Compute per-module code-body byte attribution from an unstripped Wasm binary.
+(def- wasm-attribution ((raw str)) -> (map str i64)
+  (if (fx< (len raw) 8)
+    (map)
+    (let* ((secs (scan-wasm-sections raw 8 (len raw) "" ""))
+           (cs (car secs))
+           (ns (cdr secs)))
+      (if (equal cs "")
+        (map)
+        (let* ((cr (read-leb cs 0))
+               (szs (parse-code-bodies cs (cdr cr) 0 (car cr) (map)))
+               (nms (if (equal ns "") (map) (parse-name-section ns 0 (len ns)))))
+          (attr-loop (map-keys szs) szs nms (map)))))))
+
+;; Measure GNU gzip -9 -n compressed byte size of file path (returns -1 on failure).
+(def- gzip9-size ((path str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "gzip -9 -n -c -- \"$1\" | wc -c") "_" path) "")))
+    (if (not (fx= (at r 0) 0)) -1 (s/parse-int-strict (s/trim (at r 1))))))
+
+;; Measure one profile across wasm32 (stripped + named attribution) and aarch64-linux-android (.text + .data gzip).
+(def- measure-profile ((root str) (wd str) (prof str) (opt str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (wsrc (sh/path-join root (cat "lib/db_mobile/profile_" (cat prof ".aln"))))
+         (nsrc (sh/path-join root (cat "lib/db_mobile/profile_" (cat prof "_native.aln"))))
+         (wout (sh/path-join wd (cat "profile_" (cat prof ".wasm"))))
+         (wnamed (sh/path-join wd (cat "profile_" (cat prof "_named.wasm"))))
+         (aout (sh/path-join wd (cat "profile_" (cat prof "_a64.o"))))
+         (ablob (sh/path-join wd (cat "profile_" (cat prof "_a64.bin"))))
+         (r1 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" opt "--lib"
+                                "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                "--lib-dir" lib-dir "--file" wsrc "--out-obj" wout) ""))
+         (r2 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" opt "--lib"
+                                "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                "--lib-dir" lib-dir "--file" wsrc "--out-obj" wnamed) ""))
+         (r3 (sh/exec-cmd (list alien-bin "--target" "aarch64-linux-android" "--strict-types" "--strict-c-abi"
+                                opt "--lib" "--lib-dir" lib-dir "--file" nsrc "--out-obj" aout) "")))
+    (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
+      (error (cat "size_report build failed for profile " prof))
+      (let* ((wraw (sh/file-size wout))
+             (wgz (gzip9-size wout))
+             (attr (wasm-attribution (read-file wnamed)))
+             (rt-b (if (has attr "<runtime>") (get attr "<runtime>") 0))
+             (oc (sh/sys-which "objcopy"))
+             (agz (if (null oc)
+                    -1
+                    (let ((rx (sh/exec-cmd
+                                (list "sh" "-c"
+                                      "objcopy -O binary --only-section=.text \"$1\" \"$2.t\" && objcopy -O binary --only-section=.data \"$1\" \"$2.d\" && cat \"$2.t\" \"$2.d\" > \"$2\""
+                                      "_" aout ablob) "")))
+                      (if (fx= (at rx 0) 0) (gzip9-size ablob) -1)))))
+        (print (cat "  " prof " (" opt "): wasm32 raw=" (str wraw) " B, gz9=" (str wgz) " B ("
+                    (s/fmt-f64-1 (f64/ (f64 wgz) 1024.0)) " KiB), rt_code=" (str rt-b)
+                    " B; aarch64 (.text+.data) gz9=" (str agz) " B ("
+                    (s/fmt-f64-1 (f64/ (f64 agz) 1024.0)) " KiB)"))
+        (put (put (put (put (put (map) "wasm32_raw_bytes" wraw) "wasm32_gzip9_bytes" wgz)
+                       "wasm32_runtime_code_bytes" rt-b)
+                  "aarch64_text_data_gzip9_bytes" agz)
+             "wasm32_code_by_module" attr)))))
+
+;; CLI entrypoint: measure core, search, and full profiles and optionally write JSON output.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (specs (sr-options))
+         (parsed (cli/parse-args args specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "size_report.aln" "AlienDB Mobile profile size report" specs)) 0)
+          ((null root) (print-err "[FAIL] size_report: run from Alien checkout") 1)
+          (t
+           (let* ((opt (get opts "opt"))
+                  (out-json (get opts "out-json"))
+                  (wd (sh/mktemp-dir "dbm-sizes")))
+             (print (cat "[size_report] Measuring AlienDB Mobile profiles (" opt ")..."))
+             (let* ((mc (measure-profile root wd "core" opt))
+                    (ms (measure-profile root wd "search" opt))
+                    (mf (measure-profile root wd "full" opt))
+                    (profs (put (put (put (map) "core" mc) "search" ms) "full" mf))
+                    (doc (put (put (map) "opt_level" opt) "profiles" profs)))
+               (sh/rm-rf wd)
+               (if (not (equal out-json ""))
+                 (progn
+                   (sh/write-atomic out-json (cat (j/encode-pretty doc) "\n") nil)
+                   (print (cat "[OK] Wrote " out-json)))
+                 0)
+               0))))))))

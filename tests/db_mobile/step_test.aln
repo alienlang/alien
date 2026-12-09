@@ -1,0 +1,471 @@
+;;; Comprehensive pure + wasm32-wasi test suite for Wave 2A: ffi_slot (section 5.4 ABI state machine),
+;;; step_codec, step_core (all 24 ADMQ ops, lifecycle, write batch overlay, AQL query/agg/group, live queries,
+;;; checkpoint/reopen, 2-peer sync, poisoning, section 15.2 profile gating), step_search (BM25 + cache + ADMF/ADMD
+;;; reopen), and step_full (HNSW + filtered + hybrid RRF + ADMV reopen).
+;;; Pure (--caps none --strict-types); runs natively and under wasm32-wasi via make test-db-mobile.
+(import result :as res)
+(import db_mobile.proto :as pr)
+(import db_mobile.segment :as sg)
+(import db_mobile.ffi_slot :as sl)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_core :as core)
+(import db_mobile.step_search :as sstep)
+(import db_mobile.step_full :as fstep)
+
+;; Encode an ADMQ request, failing the test immediately if encoding fails.
+(def- enc-req ((op i64) (body pr/Mv)) -> str
+  (match (pr/admq-encode op body)
+    ((res/Ok b) b)
+    ((res/Err _) (error "enc-req failed"))))
+
+;; Decode an ADMR response into Msg, failing the test immediately if decoding fails.
+(def- dec-resp ((raw str)) -> pr/Msg
+  (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES))
+    ((res/Ok m) m)
+    ((res/Err _) (error "dec-resp failed"))))
+
+;; Execute one ADMQ op against CoreState and return (new-state . decoded-Msg).
+(def- c-call ((st core/CoreState) (op i64) (body pr/Mv)) -> (pair core/CoreState pr/Msg)
+  (let ((o (core/core-step-raw st (enc-req op body))))
+    (cons (core/stepout-state o) (dec-resp (core/stepout-resp o)))))
+
+;; Execute one ADMQ op against SearchState and return (new-state . decoded-Msg).
+(def- s-call ((st sstep/SearchState) (op i64) (body pr/Mv)) -> (pair sstep/SearchState pr/Msg)
+  (let ((o (sstep/search-step-raw st (enc-req op body))))
+    (cons (sstep/searchstepout-state o) (dec-resp (sstep/searchstepout-resp o)))))
+
+;; Execute one ADMQ op against FullState and return (new-state . decoded-Msg).
+(def- f-call ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState pr/Msg)
+  (let ((o (fstep/full-step-raw st (enc-req op body))))
+    (cons (fstep/fullstepout-state o) (dec-resp (fstep/fullstepout-resp o)))))
+
+;; Build a column descriptor MvList: [col-id, name, type-tag, nullable, has-mb, mb, has-rng, lo, hi].
+(def- col-mv ((cid i64) (nm str) (tt i64) (nul bool) (mb i64)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tt) (pr/MvBool nul)
+                  (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+
+;; Build a sample notes table descriptor (id:i64, title:str, score:i64) with chosen sync-gran tag (0/1/2).
+(def- notes-table-mv ((tid i64) (gran i64)) -> pr/Mv
+  (sc/mv-list-7 (pr/MvInt tid) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
+                (sc/mv-list-3 (col-mv 1 "id" 0 nil 0)
+                              (col-mv 2 "title" 3 nil 256)
+                              (col-mv 3 "score" 0 t 0))))
+
+;; Build an ADMQ OP-CREATE body for notes table with mode/class/replica-id/salt/handle-id.
+(def- create-body ((gran i64) (mode i64) (cls i64) (rid i64) (salt str) (hid i64)) -> pr/Mv
+  (pr/MvList (vec (sc/mv-list-1 (notes-table-mv 1 gran)) (pr/MvInt 1) (pr/MvInt mode) (pr/MvInt cls)
+                  (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes salt) (pr/MvInt hid))))
+
+;; Build a row Mv [pk, [pk, title, score]].
+(def- note-row-mv ((pk i64) (title str) (score i64)) -> pr/Mv
+  (sc/mv-list-2 (pr/MvInt pk) (sc/mv-list-3 (pr/MvInt pk) (pr/MvStr title) (pr/MvInt score))))
+
+;; Extract integer at index idx of MvList body (or -999999 on mismatch).
+(def- list-int ((m pr/Msg) (idx i64)) -> i64
+  (let ((xs (sc/mv-as-list (pr/msg-body m))))
+    (if (null xs)
+      -999999
+      (let ((v (sc/mv-at xs idx)))
+        (if (null v) -999999 (let ((n (sc/mv-as-int v))) (if (null n) -999999 n)))))))
+
+;; Extract bool at index idx of MvList body (nil on mismatch).
+(def- list-bool ((m pr/Msg) (idx i64)) -> bool
+  (let ((xs (sc/mv-as-list (pr/msg-body m))))
+    (if (null xs)
+      nil
+      (let ((v (sc/mv-at xs idx)))
+        (if (null v) nil (fx= (sc/mv-as-bool-tag v) 1))))))
+
+;; Extract bytes at index idx of MvList body ("" on mismatch).
+(def- list-bytes ((m pr/Msg) (idx i64)) -> str
+  (let ((xs (sc/mv-as-list (pr/msg-body m))))
+    (if (null xs)
+      ""
+      (let ((v (sc/mv-at xs idx)))
+        (if (null v) "" (let ((b (sc/mv-as-bytes v))) (if (null b) "" b)))))))
+
+;; Extract string at index idx of MvList body ("" on mismatch).
+(def- list-str ((m pr/Msg) (idx i64)) -> str
+  (let ((xs (sc/mv-as-list (pr/msg-body m))))
+    (if (null xs)
+      ""
+      (let ((v (sc/mv-at xs idx)))
+        (if (null v) "" (let ((s (sc/mv-as-str v))) (if (null s) "" s)))))))
+
+;; Extract list vector length at index idx of MvList body (-1 on mismatch).
+(def- list-sublen ((m pr/Msg) (idx i64)) -> i64
+  (let ((xs (sc/mv-as-list (pr/msg-body m))))
+    (if (null xs)
+      -1
+      (let ((v (sc/mv-at xs idx)))
+        (if (null v) -1 (let ((sub0 (sc/mv-as-list v))) (if (null sub0) -1 (vec-len sub0))))))))
+
+;; ---------------------------------------------------------------------------
+;; Group 1: Section 5.4 FfiSlot Handle State Machine & Integer Range Checks
+;; ---------------------------------------------------------------------------
+
+;; Assert condition with descriptive failure label (never swallows failures).
+(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+
+;; Verify open, Idle/Pending/Poisoned transitions, short-read -len, double-close, cap-full, and out-of-i61 rejection.
+(def- test-ffi-slot () -> bool
+  (let* ((t0 (sl/ffi-table-empty 2))
+         (o1 (sl/ffi-table-open t0 100))
+         (t1 (car o1)) (h1 (cdr o1))
+         (o2 (sl/ffi-table-open t1 200))
+         (t2 (car o2)) (h2 (cdr o2))
+         (o3 (sl/ffi-table-open t2 300))
+         (big-pos (+ 1152921504606846975 5))
+         (big-neg (- -1152921504606846976 5))
+         (chk-idle-rd (sl/ffi-table-check-read t2 h1 64))
+         (chk-oob-h (sl/ffi-table-get-for-exec t2 big-pos))
+         (chk-oob-len (sl/ffi-check-exec-len big-neg nil))
+         (chk-short-len (sl/ffi-check-exec-len 10 nil))
+         (chk-wasm-big (sl/ffi-check-exec-len 12582910 t))
+         (resp1 (sc/mv-ok-resp (sc/mv-list-1 (pr/MvInt 77))))
+         (cm1 (sl/ffi-table-commit-exec t2 h1 101 resp1 nil))
+         (t3 (car cm1)) (rlen (cdr cm1))
+         (chk-pend-exec (sl/ffi-table-get-for-exec t3 h1))
+         (chk-short-rd (sl/ffi-table-check-read t3 h1 8))
+         (chk-full-rd (sl/ffi-table-check-read t3 h1 rlen))
+         (t4 (sl/ffi-table-consume-read t3 h1))
+         (chk-back-idle (sl/ffi-table-get-for-exec t4 h1))
+         ;; Commit with poisoned=t: response readable once, then slot transitions to Poisoned.
+         (cm2 (sl/ffi-table-commit-exec t4 h1 102 resp1 t))
+         (t5 (car cm2))
+         (chk-pois-rd1 (sl/ffi-table-check-read t5 h1 rlen))
+         (t6 (sl/ffi-table-consume-read t5 h1))
+         (chk-pois-exec (sl/ffi-table-get-for-exec t6 h1))
+         (chk-pois-rd2 (sl/ffi-table-check-read t6 h1 rlen))
+         (cl1 (sl/ffi-table-close t6 h1))
+         (cl2 (sl/ffi-table-close (car cl1) h1)))
+    (and (fx= h1 1) (fx= h2 2) (fx= (cdr o3) (sl/ADM-ABI-ERR-FULL))
+         (fx= (car chk-idle-rd) (sl/ADM-ABI-ERR-NO-RESP))
+         (fx= (car chk-oob-h) (sl/ADM-ABI-ERR-RANGE))
+         (fx= chk-oob-len (sl/ADM-ABI-ERR-RANGE))
+         (fx= chk-short-len (sl/ADM-ABI-ERR-SPAN))
+         (fx= chk-wasm-big (sl/ADM-ABI-ERR-SPAN))
+         (fx>= rlen (pr/ADMP-MIN-BYTES))
+         (fx= (car chk-pend-exec) (sl/ADM-ABI-ERR-RESP-PENDING))
+         (fx= (car chk-short-rd) (fx- 0 rlen))
+         (fx= (car chk-full-rd) rlen) (equal (cdr chk-full-rd) resp1)
+         (fx= (car chk-back-idle) 0)
+         (fx= (car chk-pois-rd1) rlen)
+         (fx= (car chk-pois-exec) (sl/ADM-ABI-ERR-POISONED))
+         (fx= (car chk-pois-rd2) (sl/ADM-ABI-ERR-POISONED))
+         (fx= (cdr cl1) 0)
+         (fx= (cdr cl2) (sl/ADM-ABI-ERR-BAD-HANDLE)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 2 & 3: Core CRUD, Publish Fence, Batch Overlay, Queries & Live Queries
+;; ---------------------------------------------------------------------------
+
+;; Verify create, new-id, write overlay/duplicate-key/update/delete, publish fence, query/agg/group, and live queries.
+(def- test-core-crud-query-live () -> bool
+  (let* ((st0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         (r-id0 (c-call st0 (pr/OP-NEW-ID) (sc/mv-list-1 (pr/MvBytes (bytes-u64 0)))))
+         (r-id1 (c-call st0 (pr/OP-NEW-ID) (sc/mv-list-1 (pr/MvBytes "ABCDEFGH"))))
+         (r-cr (c-call st0 (pr/OP-CREATE) (create-body 0 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 99 "salt0001" 777)))
+         (st1 (car r-cr))
+         ;; Subscribe to all rows in table 1 (initially empty).
+         (q-all (sc/mv-list-8 (pr/MvInt 1) (sc/mv-list-1 (pr/MvInt 2)) (pr/MvNull) (pr/MvNull)
+                              (pr/MvNull) (pr/MvNull) (pr/MvNull) (pr/MvInt 0)))
+         (r-sub (c-call st1 (pr/OP-SUBSCRIBE) (sc/mv-list-3 (sc/mv-list-1 (pr/MvInt 1)) (sc/mv-list-0) q-all)))
+         (st2 (car r-sub)) (sub-id (list-int (cdr r-sub) 0))
+         ;; Intra-batch duplicate insert must fail with STATUS-DUPLICATE-KEY.
+         (dup-ops (sc/mv-list-2 (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 10 "alpha" 50))
+                                (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 10 "dup" 60))))
+         (r-dup (c-call st2 (pr/OP-WRITE) (sc/mv-list-2 dup-ops (pr/MvInt 67108864))))
+         ;; Valid batch: insert 10, insert 20, update 10's score to 55.
+         (w-ops (sc/mv-list-3 (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 10 "alpha" 50))
+                              (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 20 "beta" 80))
+                              (sc/mv-list-4 (pr/MvInt 3) (pr/MvInt 1) (pr/MvInt 10)
+                                            (sc/mv-list-1 (sc/mv-list-2 (pr/MvInt 2) (pr/MvInt 55))))))
+         (r-w1 (c-call st2 (pr/OP-WRITE) (sc/mv-list-2 w-ops (pr/MvInt 67108864))))
+         (st3 (car r-w1)) (lsn1 (list-int (cdr r-w1) 0))
+         ;; Before OP-PERSISTED, row 10 is NOT visible yet (publish fence).
+         (r-pre (c-call st3 (pr/OP-GET) (sc/mv-list-2 (pr/MvInt 1) (pr/MvInt 10))))
+         ;; Second staged write targeting existing staged key 10 with insert must fail via staged overlay.
+         (r-dup2 (c-call st3 (pr/OP-WRITE)
+                         (sc/mv-list-2 (sc/mv-list-1 (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 10 "x" 1)))
+                                       (pr/MvInt 67108864))))
+         ;; Publish LSN 1 via OP-PERSISTED -> row 10 becomes visible & live sub becomes dirty.
+         (r-p1 (c-call st3 (pr/OP-PERSISTED) (sc/mv-list-1 (pr/MvInt lsn1))))
+         (st4 (car r-p1))
+         (r-get10 (c-call st4 (pr/OP-GET) (sc/mv-list-2 (pr/MvInt 1) (pr/MvInt 10))))
+         (r-poll1 (c-call st4 (pr/OP-POLL) (pr/MvNull)))
+         (r-sres1 (c-call st4 (pr/OP-SUBSCRIPTION-RESULT) (sc/mv-list-1 (pr/MvInt sub-id))))
+         (st5 (car r-sres1))
+         ;; Query with filter score >= 60 (only row 20) + ungrouped SUM(score) = 135.
+         (q-filt (sc/mv-list-8 (pr/MvInt 1) (sc/mv-list-1 (pr/MvInt 2))
+                               (sc/mv-list-3 (pr/MvInt 6) (pr/MvInt 2) (pr/MvInt 60))
+                               (pr/MvNull) (pr/MvNull) (pr/MvNull) (pr/MvNull) (pr/MvInt 0)))
+         (r-qf (c-call st5 (pr/OP-QUERY) q-filt))
+         (q-agg (pr/MvList (vec (pr/MvInt 1) (sc/mv-list-1 (pr/MvInt 2)) (pr/MvNull) (pr/MvNull)
+                                (pr/MvNull) (pr/MvNull) (pr/MvNull) (pr/MvInt 1)
+                                (sc/mv-list-2 (sc/mv-list-1 (pr/MvInt 0)) (sc/mv-list-2 (pr/MvInt 2) (pr/MvInt 2))))))
+         (r-qa (c-call st5 (pr/OP-QUERY) q-agg))
+         ;; Close fence via OP-MAINTAIN 6 & 7.
+         (r-cb (c-call st5 (pr/OP-MAINTAIN) (sc/mv-list-1 (pr/MvInt 6))))
+         (r-cf (c-call (car r-cb) (pr/OP-MAINTAIN) (sc/mv-list-1 (pr/MvInt 7)))))
+    (and (chk "id0" (fx= (list-int (cdr r-id0) 0) 1)) (chk "id1" (fx> (list-int (cdr r-id1) 0) 1))
+         (chk "cr" (fx= (pr/msg-code (cdr r-cr)) (sc/STATUS-OK)))
+         (chk "sub" (fx= (pr/msg-code (cdr r-sub)) (sc/STATUS-OK))) (chk "subid" (fx= sub-id 1))
+         (chk "dup" (fx= (pr/msg-code (cdr r-dup)) (sc/STATUS-DUPLICATE-KEY)))
+         (chk "w1" (fx= (pr/msg-code (cdr r-w1)) (sc/STATUS-OK))) (chk "lsn1" (fx= lsn1 1))
+         (chk "pre" (not (list-bool (cdr r-pre) 0)))
+         (chk "dup2" (fx= (pr/msg-code (cdr r-dup2)) (sc/STATUS-DUPLICATE-KEY)))
+         (chk "p1" (fx= (pr/msg-code (cdr r-p1)) (sc/STATUS-OK))) (chk "p1lsn" (fx= (list-int (cdr r-p1) 0) 1))
+         (chk "get10" (list-bool (cdr r-get10) 0))
+         (chk "poll1" (fx= (list-sublen (cdr r-poll1) 0) 1))
+         (chk "sres1" (fx= (pr/msg-code (cdr r-sres1)) (sc/STATUS-OK))) (chk "sres1ch" (list-bool (cdr r-sres1) 0))
+         (chk "qf" (fx= (pr/msg-code (cdr r-qf)) (sc/STATUS-OK))) (chk "qflen" (fx= (list-sublen (cdr r-qf) 2) 1))
+         (chk "qa" (fx= (pr/msg-code (cdr r-qa)) (sc/STATUS-OK)))
+         (chk "cb" (fx= (pr/msg-code (cdr r-cb)) (sc/STATUS-OK)))
+         (chk "cf" (fx= (pr/msg-code (cdr r-cf)) (sc/STATUS-OK))) (chk "cflen" (fx= (list-sublen (cdr r-cf) 0) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 4: Checkpoint, Full Reopen Handshake & Post-Reopen Fresh-Log Write
+;; ---------------------------------------------------------------------------
+
+;; Verify create -> write -> flush -> checkpoint -> full open-select/begin/inspect/load/open-end -> write on fresh log.
+(def- test-checkpoint-and-reopen () -> bool
+  (let* ((st0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         (r-cr (c-call st0 (pr/OP-CREATE) (create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 42 "salt0001" 11)))
+         (st1 (car r-cr))
+         (gen-b (list-bytes (cdr r-cr) 0))
+         (log1-hdr (list-bytes (cdr r-cr) 1))
+         (man0 (list-bytes (cdr r-cr) 2))
+         (w1 (c-call st1 (pr/OP-WRITE)
+                     (sc/mv-list-2 (sc/mv-list-1 (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 7 "hello" 99)))
+                                   (pr/MvInt 67108864))))
+         (st2 (car w1)) (f1 (list-bytes (cdr w1) 1))
+         (log1-full (cat log1-hdr f1))
+         (p1 (c-call st2 (pr/OP-PERSISTED) (sc/mv-list-1 (pr/MvInt 1))))
+         (fl1 (c-call (car p1) (pr/OP-FLUSHED) (sc/mv-list-1 (pr/MvInt 1))))
+         ;; Now reopen cleanly from (man0, ""), gen-b, log1-full!
+         (re0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         (os (c-call re0 (pr/OP-OPEN-SELECT) (sc/mv-list-2 (pr/MvBytes man0) (pr/MvBytes ""))))
+         (ob (c-call (car os) (pr/OP-OPEN-BEGIN)
+                     (sc/mv-list-7 (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                   (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 22))))
+         (ins (c-call (car ob) (pr/OP-INSPECT)
+                      (sc/mv-list-3 (sc/mv-list-3 (pr/MvStr "manifest.0") (pr/MvStr "genesis.adms")
+                                                  (pr/MvStr "log-1.adml"))
+                                    (sc/mv-list-0) (pr/MvInt 64))))
+         (ld1 (c-call (car ins) (pr/OP-LOAD)
+                      (sc/mv-list-4 (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen-b) (pr/MvBool nil))))
+         (ld2 (c-call (car ld1) (pr/OP-LOAD)
+                      (sc/mv-list-4 (pr/MvInt 1) (pr/MvStr "log-1.adml") (pr/MvBytes log1-full) (pr/MvBool t))))
+         (oe (c-call (car ld2) (pr/OP-OPEN-END) (sc/mv-list-2 (pr/MvInt 2) (pr/MvBytes "salt0002"))))
+         (st-re (car oe))
+         (g7 (c-call st-re (pr/OP-GET) (sc/mv-list-2 (pr/MvInt 1) (pr/MvInt 7))))
+         ;; Write a new row onto the reopened writable handle (must succeed using fresh log-2 salt0002!).
+         (w2 (c-call st-re (pr/OP-WRITE)
+                     (sc/mv-list-2 (sc/mv-list-1 (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 8 "after" 123)))
+                                   (pr/MvInt 67108864))))
+         (p2 (c-call (car w2) (pr/OP-PERSISTED) (sc/mv-list-1 (pr/MvInt 2))))
+         (fl2 (c-call (car p2) (pr/OP-FLUSHED) (sc/mv-list-1 (pr/MvInt 2))))
+         (g8 (c-call (car fl2) (pr/OP-GET) (sc/mv-list-2 (pr/MvInt 1) (pr/MvInt 8)))))
+    (and (fx= (pr/msg-code (cdr fl1)) (sc/STATUS-OK))
+         (fx= (pr/msg-code (cdr os)) (sc/STATUS-OK))
+         (fx= (pr/msg-code (cdr ob)) (sc/STATUS-OK)) (list-bool (cdr ob) 0)
+         (fx= (pr/msg-code (cdr ins)) (sc/STATUS-OK))
+         (fx= (pr/msg-code (cdr ld2)) (sc/STATUS-OK)) (fx= (list-int (cdr ld2) 0) 1)
+         (fx= (pr/msg-code (cdr oe)) (sc/STATUS-OK))
+         (list-bool (cdr oe) 0) (fx= (list-int (cdr oe) 2) 1) (equal (list-str (cdr oe) 4) "log-2.adml")
+         (list-bool (cdr g7) 0)
+         (fx= (pr/msg-code (cdr w2)) (sc/STATUS-OK)) (fx= (list-int (cdr w2) 0) 2)
+         (fx= (pr/msg-code (cdr fl2)) (sc/STATUS-OK))
+         (list-bool (cdr g8) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Group 5: 2-Peer Merkle Sync Over ADMQ & ADMC v1 Wire
+;; ---------------------------------------------------------------------------
+
+;; Drive requester st-a and responder st-b until PassDone (bounded at 20 steps).
+(def- sync-loop ((st-a core/CoreState) (st-b core/CoreState) (kind i64) (wire str) (rem i64))
+    -> (pair bool (pair core/CoreState core/CoreState))
+  (cond
+    ((fx= kind 2) (cons t (cons st-a st-b)))
+    ((or (not (fx= kind 1)) (fx<= rem 0)) (cons nil (cons st-a st-b)))
+    (t (let* ((rb (c-call st-b (pr/OP-SYNC-STEP)
+                          (sc/mv-list-5 (pr/MvInt 0) (pr/MvStr "peer-a") (pr/MvBytes wire)
+                                        (pr/MvInt 1000) (pr/MvInt 100))))
+              (st-b1 (car rb)) (rwire (list-bytes (cdr rb) 0)))
+         (if (or (not (fx= (pr/msg-code (cdr rb)) (sc/STATUS-OK))) (equal rwire ""))
+           (cons nil (cons st-a st-b1))
+           (let* ((ra (c-call st-a (pr/OP-SYNC-STEP)
+                              (sc/mv-list-5 (pr/MvInt 1) (pr/MvStr "peer-b") (pr/MvBytes rwire)
+                                            (pr/MvInt 1000) (pr/MvInt 100))))
+                  (st-a1 (car ra)))
+             (if (not (fx= (pr/msg-code (cdr ra)) (sc/STATUS-OK)))
+               (cons nil (cons st-a1 st-b1))
+               (sync-loop st-a1 st-b1 (list-int (cdr ra) 0) (list-bytes (cdr ra) 1) (fx- rem 1)))))))))
+
+;; Verify 2-peer sync: create-group, join, mirrored synced writes, ADMC wire pass to PassDone, and sync-abort.
+(def- test-two-peer-sync () -> bool
+  (let* ((a0 (car (c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                          (create-body 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 101 "saltA001" 1))))
+         (b0 (car (c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                          (create-body 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 202 "saltB001" 2))))
+         (a1 (car (c-call a0 (pr/OP-SYNC-CREATE-GROUP) (sc/mv-list-2 (pr/MvInt 555) (pr/MvBool t)))))
+         (b1 (car (c-call b0 (pr/OP-SYNC-JOIN) (sc/mv-list-2 (pr/MvInt 555) (pr/MvBool t)))))
+         ;; Write distinct synced rows on peer A (pk=1) and peer B (pk=2) and flush both.
+         (wa (c-call a1 (pr/OP-WRITE)
+                     (sc/mv-list-3 (sc/mv-list-1 (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 1 "from-a" 10)))
+                                   (pr/MvInt 67108864) (pr/MvInt 1000))))
+         (a2 (car (c-call (car (c-call (car wa) (pr/OP-PERSISTED) (sc/mv-list-1 (pr/MvInt 1))))
+                          (pr/OP-FLUSHED) (sc/mv-list-1 (pr/MvInt 1)))))
+         (wb (c-call b1 (pr/OP-WRITE)
+                     (sc/mv-list-3 (sc/mv-list-1 (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 2 "from-b" 20)))
+                                   (pr/MvInt 67108864) (pr/MvInt 1001))))
+         (b2 (car (c-call (car (c-call (car wb) (pr/OP-PERSISTED) (sc/mv-list-1 (pr/MvInt 1))))
+                          (pr/OP-FLUSHED) (sc/mv-list-1 (pr/MvInt 1)))))
+         ;; Start pass from A -> B and run to PassDone.
+         (sp (c-call a2 (pr/OP-SYNC-PASS) (sc/mv-list-3 (pr/MvStr "peer-b") (pr/MvInt 9001) (pr/MvInt 20))))
+         (done (sync-loop (car sp) b2 (list-int (cdr sp) 0) (list-bytes (cdr sp) 1) 20))
+         ;; Start a fresh pass and abort it via OP-SYNC-ABORT.
+         (sp2 (c-call (car (cdr done)) (pr/OP-SYNC-PASS)
+                      (sc/mv-list-3 (pr/MvStr "peer-c") (pr/MvInt 9002) (pr/MvInt 5))))
+         (ab (c-call (car sp2) (pr/OP-SYNC-ABORT) (sc/mv-list-1 (pr/MvStr "peer-c")))))
+    (and (fx= (pr/msg-code (cdr sp)) (sc/STATUS-OK))
+         (car done)
+         (fx= (pr/msg-code (cdr ab)) (sc/STATUS-OK))
+         (fx= (list-int (cdr ab) 0) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Group 6: Section 15.2 Profile Gating & Poisoning
+;; ---------------------------------------------------------------------------
+
+;; Verify profile_core rejects OP-SEARCH, OP-VECTOR-SEARCH, search/vector create structs, and search/vector segments,
+;; and verify OP-PERSIST-FAILED poisons handle cleanly while OP-STATS/OP-POLL remain readable.
+(def- test-profile-gates-and-poison () -> bool
+  (let* ((c0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         ;; OP-CREATE with STRUCT-KIND-SEARCH on core profile must fail with STATUS-UNSUPPORTED-PROFILE.
+         (bad-cr (pr/MvList (vec (sc/mv-list-1 (notes-table-mv 1 0)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-NONE))
+                                 (pr/MvInt (sg/DUR-CLASS-NONE)) (pr/MvInt 16777216) (pr/MvInt 1048576)
+                                 (pr/MvInt 7) (pr/MvBytes "salt0001") (pr/MvInt 1)
+                                 (sc/mv-list-1 (sc/mv-list-4 (pr/MvInt 1) (pr/MvInt 1)
+                                                             (pr/MvInt (sg/STRUCT-KIND-SEARCH)) (pr/MvBool t))))))
+         (r-bad-cr (c-call c0 (pr/OP-CREATE) bad-cr))
+         (c1 (car (c-call c0 (pr/OP-CREATE) (create-body 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 7 "salt0001" 1))))
+         (r-nosrch (c-call c1 (pr/OP-SEARCH) (sc/mv-list-5 (pr/MvInt 1) (pr/MvStr "a") (pr/MvInt 5)
+                                                           (pr/MvBool nil) (pr/MvBool nil))))
+         (r-novec (c-call c1 (pr/OP-VECTOR-SEARCH) (pr/MvNull)))
+         ;; Poison handle via OP-PERSIST-FAILED.
+         (r-pf (c-call c1 (pr/OP-PERSIST-FAILED) (pr/MvNull)))
+         (c-pois (car r-pf))
+         (r-after-get (c-call c-pois (pr/OP-GET) (sc/mv-list-2 (pr/MvInt 1) (pr/MvInt 1))))
+         (r-after-poll (c-call c-pois (pr/OP-POLL) (pr/MvNull)))
+         ;; Search profile rejects OP-VECTOR-SEARCH.
+         (s0 (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
+         (r-s-novec (s-call s0 (pr/OP-VECTOR-SEARCH) (pr/MvNull))))
+    (and (fx= (pr/msg-code (cdr r-bad-cr)) (sc/STATUS-UNSUPPORTED-PROFILE))
+         (fx= (pr/msg-code (cdr r-nosrch)) (sc/STATUS-UNSUPPORTED-PROFILE))
+         (fx= (pr/msg-code (cdr r-novec)) (sc/STATUS-UNSUPPORTED-PROFILE))
+         (fx= (pr/msg-code (cdr r-pf)) (sc/STATUS-OK)) (list-bool (cdr r-pf) 0)
+         (fx= (pr/msg-code (cdr r-after-get)) (sc/STATUS-HANDLE-POISONED))
+         (fx= (pr/msg-code (cdr r-after-poll)) (sc/STATUS-OK)) (list-bool (cdr r-after-poll) 1)
+         (fx= (pr/msg-code (cdr r-s-novec)) (sc/STATUS-UNSUPPORTED-PROFILE)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 7 & 8: Search Profile (BM25 + Cache + ADMF/ADMD) & Full Profile (HNSW + ADMV)
+;; ---------------------------------------------------------------------------
+
+;; Verify step_search: register, auto-sync on publish, BM25 query, keystroke cache hit, flush/encode/reopen parity.
+(def- test-search-profile () -> bool
+  (let* ((s0 (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
+         (s1 (car (s-call s0 (pr/OP-CREATE) (create-body 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 5 "saltS001" 33))))
+         ;; Register SearchDef on tid=1, field col 1 (title, weight 2.0), static rank col 2 desc.
+         (reg-req (sc/mv-list-7 (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+                                (sc/mv-list-1 (sc/mv-list-2 (pr/MvInt 1) (pr/MvReal 2.0)))
+                                (pr/MvBool t) (pr/MvInt 2) (pr/MvBool t)))
+         (r-reg (s-call s1 (pr/OP-MAINTAIN) reg-req))
+         (s2 (car r-reg))
+         ;; Write 3 rows and publish -> automatically indexed into SearchIndex.
+         (w-ops (sc/mv-list-3 (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 1 "alpine database" 100))
+                              (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 2 "alpha engine" 50))
+                              (sc/mv-list-3 (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 3 "zebra widget" 200))))
+         (s3 (car (s-call s2 (pr/OP-WRITE) (sc/mv-list-2 w-ops (pr/MvInt 67108864)))))
+         (s4 (car (s-call s3 (pr/OP-PERSISTED) (sc/mv-list-1 (pr/MvInt 1)))))
+         ;; Keystroke prefix "alp" (2 hits), then "alpi" (1 hit, cache hit = true!).
+         (q1 (s-call s4 (pr/OP-SEARCH) (sc/mv-list-5 (pr/MvInt 1) (pr/MvStr "alp") (pr/MvInt 10)
+                                                    (pr/MvBool nil) (pr/MvBool nil))))
+         (q2 (s-call (car q1) (pr/OP-SEARCH) (sc/mv-list-5 (pr/MvInt 1) (pr/MvStr "alpi") (pr/MvInt 10)
+                                                           (pr/MvBool nil) (pr/MvBool nil))))
+         ;; Unranked search-matches for "alp" -> [1, 2].
+         (qm (s-call (car q2) (pr/OP-SEARCH) (sc/mv-list-5 (pr/MvInt 1) (pr/MvStr "alp") (pr/MvInt 10)
+                                                           (pr/MvBool nil) (pr/MvBool t))))
+         ;; Flush delta -> encode ADMF+ADMD -> reopen -> verify identical search results!
+         (fl (s-call (car qm) (pr/OP-MAINTAIN) (sc/mv-list-2 (pr/MvInt 11) (pr/MvInt 1))))
+         (en0 (s-call (car fl) (pr/OP-MAINTAIN) (sc/mv-list-2 (pr/MvInt 13) (pr/MvInt 1))))
+         (en-xs (sc/mv-as-list (pr/msg-body (cdr en0))))
+         (reop (s-call (car en0) (pr/OP-MAINTAIN)
+                       (sc/mv-list-5 (pr/MvInt 14) (pr/MvInt 1) (vec-ref (if (null en-xs) (vec) en-xs) 0)
+                                     (vec-ref (if (null en-xs) (vec) en-xs) 1)
+                                     (vec-ref (if (null en-xs) (vec) en-xs) 2))))
+         (q3 (s-call (car reop) (pr/OP-SEARCH) (sc/mv-list-5 (pr/MvInt 1) (pr/MvStr "alpi") (pr/MvInt 10)
+                                                             (pr/MvBool nil) (pr/MvBool nil)))))
+    (and (fx= (pr/msg-code (cdr r-reg)) (sc/STATUS-OK))
+         (fx= (pr/msg-code (cdr q1)) (sc/STATUS-OK)) (fx= (list-sublen (cdr q1) 2) 2)
+         (fx= (pr/msg-code (cdr q2)) (sc/STATUS-OK)) (fx= (list-sublen (cdr q2) 2) 1) (list-bool (cdr q2) 3)
+         (fx= (pr/msg-code (cdr qm)) (sc/STATUS-OK)) (fx= (list-sublen (cdr qm) 2) 2)
+         (fx= (pr/msg-code (cdr fl)) (sc/STATUS-OK)) (fx= (list-int (cdr fl) 0) 1)
+         (fx= (pr/msg-code (cdr en0)) (sc/STATUS-OK))
+         (fx= (pr/msg-code (cdr reop)) (sc/STATUS-OK)) (fx= (list-int (cdr reop) 0) 3)
+         (fx= (pr/msg-code (cdr q3)) (sc/STATUS-OK)) (fx= (list-sublen (cdr q3) 2) 1))))
+
+;; Verify step_full: vector register, put, promote, exact/filtered/hybrid RRF search, ADMV encode & reopen.
+(def- test-full-profile () -> bool
+  (let* ((f0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+         (f1 (car (f-call f0 (pr/OP-CREATE) (create-body 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltF001" 44))))
+         ;; Register cosine vector sidecar sid=1, dim=4, cap=4 MiB.
+         (r-vr (f-call f1 (pr/OP-MAINTAIN)
+                       (sc/mv-list-5 (pr/MvInt 20) (pr/MvInt 1) (pr/MvInt 2) (pr/MvInt 4) (pr/MvInt 4194304))))
+         (v1 (sc/mv-list-4 (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0) (pr/MvReal 0.0)))
+         (v2 (sc/mv-list-4 (pr/MvReal 0.0) (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0)))
+         (f2 (car (f-call (car r-vr) (pr/OP-MAINTAIN)
+                          (sc/mv-list-6 (pr/MvInt 21) (pr/MvInt 1) (pr/MvInt 10) v1 (pr/MvInt 1) (pr/MvInt 0)))))
+         (f3 (car (f-call f2 (pr/OP-MAINTAIN)
+                          (sc/mv-list-6 (pr/MvInt 21) (pr/MvInt 1) (pr/MvInt 20) v2 (pr/MvInt 1) (pr/MvInt 0)))))
+         (f4 (car (f-call f3 (pr/OP-MAINTAIN) (sc/mv-list-2 (pr/MvInt 23) (pr/MvInt 1)))))
+         ;; Exact vector search for v1 -> top hit is pk=10.
+         (vs1 (f-call f4 (pr/OP-VECTOR-SEARCH)
+                      (sc/mv-list-8 (pr/MvInt 1) v1 (pr/MvInt 2) (pr/MvInt 32) (pr/MvBool t)
+                                    (pr/MvNull) (pr/MvNull) (pr/MvReal 60.0))))
+         ;; Filtered vector search allowing only [20] -> returns only 1 hit.
+         (vs2 (f-call (car vs1) (pr/OP-VECTOR-SEARCH)
+                      (sc/mv-list-8 (pr/MvInt 1) v1 (pr/MvInt 2) (pr/MvInt 32) (pr/MvBool t)
+                                    (sc/mv-list-1 (pr/MvInt 20)) (pr/MvNull) (pr/MvReal 60.0))))
+         ;; Hybrid RRF search fusing BM25 [20, 10] with vector hits.
+         (vs3 (f-call (car vs2) (pr/OP-VECTOR-SEARCH)
+                      (sc/mv-list-8 (pr/MvInt 1) v1 (pr/MvInt 2) (pr/MvInt 32) (pr/MvBool t)
+                                    (pr/MvNull) (sc/mv-list-2 (pr/MvInt 20) (pr/MvInt 10)) (pr/MvReal 60.0))))
+         ;; Encode ADMV segment and reopen into sid=2.
+         (enc (f-call (car vs3) (pr/OP-MAINTAIN) (sc/mv-list-2 (pr/MvInt 25) (pr/MvInt 1))))
+         (admv (list-bytes (cdr enc) 0))
+         (reop (f-call (car enc) (pr/OP-MAINTAIN)
+                       (sc/mv-list-4 (pr/MvInt 26) (pr/MvInt 2) (pr/MvInt 4194304) (pr/MvBytes admv))))
+         (vs4 (f-call (car reop) (pr/OP-VECTOR-SEARCH)
+                      (sc/mv-list-8 (pr/MvInt 2) v1 (pr/MvInt 2) (pr/MvInt 32) (pr/MvBool t)
+                                    (pr/MvNull) (pr/MvNull) (pr/MvReal 60.0)))))
+    (and (fx= (pr/msg-code (cdr r-vr)) (sc/STATUS-OK))
+         (fx= (pr/msg-code (cdr vs1)) (sc/STATUS-OK)) (fx= (list-sublen (cdr vs1) 0) 2)
+         (fx= (pr/msg-code (cdr vs2)) (sc/STATUS-OK)) (fx= (list-sublen (cdr vs2) 0) 1)
+         (fx= (pr/msg-code (cdr vs3)) (sc/STATUS-OK)) (fx= (list-sublen (cdr vs3) 0) 2)
+         (fx= (pr/msg-code (cdr enc)) (sc/STATUS-OK)) (fx> (len admv) 16)
+         (fx= (pr/msg-code (cdr reop)) (sc/STATUS-OK)) (fx= (list-int (cdr reop) 0) 2)
+         (fx= (pr/msg-code (cdr vs4)) (sc/STATUS-OK)) (fx= (list-sublen (cdr vs4) 0) 2))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..7.
+(def main () -> i64
+  (cond
+    ((not (test-ffi-slot)) 1)
+    ((not (test-core-crud-query-live)) 2)
+    ((not (test-checkpoint-and-reopen)) 3)
+    ((not (test-two-peer-sync)) 4)
+    ((not (test-profile-gates-and-poison)) 5)
+    ((not (test-search-profile)) 6)
+    ((not (test-full-profile)) 7)
+    (t 0)))
