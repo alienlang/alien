@@ -246,21 +246,55 @@ static _Noreturn void w3_test_neg5c_net(void) {
     unsigned ai_s = w1_spawn_parked(DOM_ALIEN_AI, (int)init_s);
 
     u64 h1 = w3_mint_consent_for_obj(disp_s, ap_s, 0, 0, 0);
+    u64 h1_slot = h1 & 0xffffffffull;
+    u8 cap32_orig[32];
+    struct consent_bind cb_orig;
+    memcpy(cap32_orig, g_cap32_tbl + h1_slot * 32ull, 32);
+    cb_orig = g_consent_bind[h1_slot];
 
     /* 1. NEG-5C (live handle theft): alien-ai (13) submits alien-pic's live h1 -> CAP_ERR_PERM (stage=owner), h1 intact! */
     u32 err = 0;
     u64 outc = 0, stg = 0;
     u16 rlen = 0;
-    if (w3_send_0301(ai_s, h1, 0x0a2a0001u, 4242u, 9001ull, &err, &outc, &stg, 0) < 0) test_fail("neg5c_live_rpc", -1);
+    u8 req_th[16];
+    p64(req_th, 0, h1);
+    p32(req_th, 8, 0x0a2a0001u);
+    w2_p16(req_th, 12, 4242u);
+    w2_p16(req_th, 14, 0u);
+    u64 pva_live = 0, pva_bad = 0;
+    if (w3_rpc_env(ai_s, CAP_EP_NETBROKER, DOM_KERNEL, OP_NET_CONSENT_UDP_SEND, h1, req_th, 16, 9001ull, &pva_live,
+                   &err, &outc, &stg, 2500) < 0 ||
+        !pva_live)
+        test_fail("neg5c_live_rpc", -1);
     if (err != CAP_ERR_PERM || stg != W3_NB_STAGE_OWNER || outc != OUTCOME_CLEAN_NONE)
         test_fail("neg5c_live_err", (i64)((err << 16) | stg));
+    struct cap_ipc_env env_live, env_bad;
+    if (!dom_copy_from_user(ai_s, &env_live, pva_live, sizeof env_live)) test_fail("neg5c_live_cp", -1);
+    (void)sys_mem_cap(ai_s, SYS_MEM_UNMAP, pva_live, 1);
+    if (!mem_eq(cap32_orig, g_cap32_tbl + h1_slot * 32ull, 32) ||
+        !mem_eq((const u8 *)&cb_orig, (const u8 *)&g_consent_bind[h1_slot], sizeof cb_orig))
+        test_fail("neg5c_live_mut", -1);
 
-    /* 2. NEG-5C (wrong-gen anti-oracle R15-03): alien-ai submits wrong-gen handle for alien-pic's slot -> CAP_ERR_PERM (stage=owner)! */
+    /* 2. NEG-5C (wrong-gen anti-oracle R15-03): alien-ai submits wrong-gen handle for alien-pic's slot ->
+     *    identical reply envelope (excluding tx_gen/arg3) AND zero Cap32/ConsentBindTable mutation! */
     u64 h1_badgen = (h1 & 0xffffffffull) | (((h1 >> 32) + 7ull) << 32);
-    if (w3_send_0301(ai_s, h1_badgen, 0x0a2a0001u, 4242u, 9002ull, &err, &outc, &stg, 0) < 0)
+    p64(req_th, 0, h1_badgen);
+    if (w3_rpc_env(ai_s, CAP_EP_NETBROKER, DOM_KERNEL, OP_NET_CONSENT_UDP_SEND, h1_badgen, req_th, 16, 9002ull,
+                   &pva_bad, &err, &outc, &stg, 2500) < 0 ||
+        !pva_bad)
         test_fail("neg5c_badgen_rpc", -1);
     if (err != CAP_ERR_PERM || stg != W3_NB_STAGE_OWNER || outc != OUTCOME_CLEAN_NONE)
         test_fail("neg5c_badgen_err", (i64)((err << 16) | stg));
+    if (!dom_copy_from_user(ai_s, &env_bad, pva_bad, sizeof env_bad)) test_fail("neg5c_bad_cp", -1);
+    (void)sys_mem_cap(ai_s, SYS_MEM_UNMAP, pva_bad, 1);
+    env_live.arg3 = 0;
+    env_bad.arg3 = 0;
+    env_live.src_dom_gen = 0;
+    env_bad.src_dom_gen = 0;
+    if (!mem_eq((const u8 *)&env_live, (const u8 *)&env_bad, sizeof env_live)) test_fail("neg5c_oracle_diff", -1);
+    if (!mem_eq(cap32_orig, g_cap32_tbl + h1_slot * 32ull, 32) ||
+        !mem_eq((const u8 *)&cb_orig, (const u8 *)&g_consent_bind[h1_slot], sizeof cb_orig))
+        test_fail("neg5c_bad_mut", -1);
 
     /* 3. Positive control: alien-pic's h1 MUST still succeed and return 48-byte AOSRCPT1 receipt! */
     if (w3_send_0301(ap_s, h1, 0x0a2a0001u, 4242u, 9003ull, &err, &outc, &stg, &rlen) < 0)
@@ -361,14 +395,13 @@ static _Noreturn void w3_test_neg6_cls2(void) {
     if ((fl & 3u) != 3u || (u64)se != h_gen || !g_consent_bind[h_slot].active)
         test_fail("neg6c_burned", (i64)fl);
 
-    /* Also verify post-fetch obj_meta_epoch mismatch denies CAP_ERR_STALE without burning handle. */
+    /* Also verify REAL SPACE_MUT_BEGIN(2)/END(2) advancing SpaceEpoch[2] denies CAP_ERR_STALE without burning handle. */
     doms[ap_s].dom_hwm = 0;
     doms[ap_s].dom_sinks_ceil = 63u;
     u64 h_ep = w3_mint_consent_for_obj(disp_s, ap_s, 0, 0, 0);
     u64 ep_slot = h_ep & 0xffffffffull;
-    u64 prf = spin_lock_irqsave(&permit_lock);
-    g_consent_bind[ep_slot].obj_meta_epoch += 99u; /* Force post-fetch mismatch against files' real obj_meta_epoch! */
-    spin_unlock_irqrestore(&permit_lock, prf);
+    if (sys_cap32_op((unsigned)files_s, CAP32_OP_SPACE_MUT_BEGIN, 2ull, 0) < 0) test_fail("neg6c_mut_beg", -1);
+    if (sys_cap32_op((unsigned)files_s, CAP32_OP_SPACE_MUT_END, 2ull, 0) < 0) test_fail("neg6c_mut_end", -1);
     if (w3_send_0301(ap_s, h_ep, 0x0a2a0001u, 4242u, 9202ull, &err, &outc, &stg, 0) < 0)
         test_fail("neg6c_ep_rpc", -1);
     if (err != CAP_ERR_STALE || outc != OUTCOME_CLEAN_NONE) test_fail("neg6c_ep_err", (i64)err);
@@ -464,28 +497,116 @@ static _Noreturn void w3_test_neg7_net(void) {
     spin_unlock_irqrestore(&permit_lock, prf);
     if (sp_ok != 1) test_fail("neg7d_indep_sp", sp_ok);
 
-    /* 5. Positive 0x0300 OP_NET_UDP_DIAL_SEND: commits 1 charge (refunded on completion), leaves Cap32 untouched. */
+    /* 5. Positive 0x0300 OP_NET_UDP_DIAL_SEND: observe grant_live_conns(1) == 1 while in flight,
+     *    refunded on completion, leaving Cap32 and ConsentBindTable byte-identical! */
     u64 h_keep = w3_mint_consent_for_obj(disp_s, ap_s, 0, 0, 0);
     u64 hk_slot = h_keep & 0xffffffffull;
-    if (w3_send_0300(ap_s, 0x0a2a0001u, 4242u, "dial-ok", 7, 9302ull, &err, &outc, &stg, &rlen) < 0 ||
-        err != CAP_ERR_OK || rlen != 48u)
-        test_fail("neg7d_0300_pos", (i64)err);
-    if (nb_test_grant_live_conns(1) != 0 || (rd_u16(g_cap32_tbl, hk_slot * 32ull + 26ull) & 3u) != 3u)
+    struct consent_bind cb_keep_orig = g_consent_bind[hk_slot];
+    {
+        u64 d_va = U_HEAP + 91ull * PG;
+        if (sys_mem_cap(ap_s, SYS_MEM_ALLOC_PAGES, d_va, 1) != 1) test_fail("neg7d_0300_alloc", -1);
+        static u8 dpg[4096];
+        memset(dpg, 0, sizeof dpg);
+        struct cap_ipc_env *denv = (struct cap_ipc_env *)dpg;
+        denv->magic = CAP_IPC_MAGIC_LE;
+        denv->version = 1;
+        denv->opcode = OP_NET_UDP_DIAL_SEND;
+        denv->src_dom_id = doms[ap_s].dom_id;
+        denv->src_dom_gen = doms[ap_s].dom_gen;
+        denv->arg3 = 9302ull;
+        p32(dpg + 72, 0, 0x0a2a0001u);
+        w2_p16(dpg + 72, 4, 4242u);
+        w2_p16(dpg + 72, 6, 7u);
+        memcpy(dpg + 80, "dial-ok", 7);
+        if (!dom_copy_to_user(ap_s, d_va, dpg, sizeof dpg)) test_fail("neg7d_0300_cp", -1);
+        u64 dtok = 0;
+        if (w1_call_send(ap_s, CAP_EP_NETBROKER, cap_msg_req_env(OP_NET_UDP_DIAL_SEND, 15u, 9302u & 0x3fffu), d_va, 0,
+                         &dtok) != 0)
+            test_fail("neg7d_0300_send", -1);
+        (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, d_va, 1);
+        int saw_conn_charge = 0, got_rep = 0;
+        u64 t0 = rdtsc(), lim = 2500ull * tsc_khz;
+        while (rdtsc() - t0 < lim) {
+            (void)netbroker_step();
+            if (nb_test_grant_live_conns(1) == 1u) saw_conn_charge = 1;
+            u64 rdx = 0, rpva = 0, rtok = 0;
+            i64 rmsg = w1_call_recv(ap_s, &rdx, &rpva, &rtok);
+            if (rmsg >= 0 && rtok == dtok) {
+                err = (u32)((rmsg >> 16) & 0xffffu);
+                rlen = 0;
+                if (rpva) {
+                    (void)dom_copy_from_user(ap_s, &rlen, rpva + 72, 2);
+                    (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, rpva, 1);
+                }
+                got_rep = 1;
+                break;
+            }
+            if (rpva) (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, rpva, 1);
+            __asm__ volatile("sti; pause; cli" ::: "memory");
+        }
+        if (!got_rep || err != CAP_ERR_OK || rlen != 48u || !saw_conn_charge)
+            test_fail("neg7d_0300_pos", (i64)((saw_conn_charge << 16) | err));
+    }
+    if (nb_test_grant_live_conns(1) != 0 || (rd_u16(g_cap32_tbl, hk_slot * 32ull + 26ull) & 3u) != 3u ||
+        !mem_eq((const u8 *)&g_consent_bind[hk_slot], (const u8 *)&cb_keep_orig, sizeof cb_keep_orig))
         test_fail("neg7d_0300_sidefx", 1);
 
-    /* 6. Bounded broker admission saturation (netbroker_in_flight == 8 -> AOS_EBUSY, zero orphaned ticket/page). */
+    /* 6. Bounded broker admission saturation (netbroker_in_flight == 8 -> AOS_EBUSY, zero orphaned ticket/page,
+     *    and the SAME valid 0x0300 page succeeds once saturation drains!). */
     u64 pool_base = test_count_free_pool();
     u64 tkt_base = test_count_free_shared_tickets();
     nb_test_saturate_inflight(1);
     u64 sat_va = U_HEAP + 92ull * PG;
     if (sys_mem_cap(ap_s, SYS_MEM_ALLOC_PAGES, sat_va, 1) != 1) test_fail("neg7d_sat_alloc", -1);
+    {
+        static u8 spg[4096];
+        memset(spg, 0, sizeof spg);
+        struct cap_ipc_env *senv = (struct cap_ipc_env *)spg;
+        senv->magic = CAP_IPC_MAGIC_LE;
+        senv->version = 1;
+        senv->opcode = OP_NET_UDP_DIAL_SEND;
+        senv->src_dom_id = doms[ap_s].dom_id;
+        senv->src_dom_gen = doms[ap_s].dom_gen;
+        senv->arg3 = 9309ull;
+        p32(spg + 72, 0, 0x0a2a0001u);
+        w2_p16(spg + 72, 4, 4242u);
+        w2_p16(spg + 72, 6, 6u);
+        memcpy(spg + 80, "sat-ok", 6);
+        if (!dom_copy_to_user(ap_s, sat_va, spg, sizeof spg)) test_fail("neg7d_sat_cp", -1);
+    }
     u64 sat_tok = 0;
-    i64 sat_rc = w1_call_send(ap_s, CAP_EP_NETBROKER, OP_NET_UDP_DIAL_SEND, sat_va, 0, &sat_tok);
-    (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, sat_va, 1);
+    u64 sat_msg = cap_msg_req_env(OP_NET_UDP_DIAL_SEND, 14u, 9309u & 0x3fffu);
+    i64 sat_rc = w1_call_send(ap_s, CAP_EP_NETBROKER, sat_msg, sat_va, 0, &sat_tok);
     nb_test_saturate_inflight(0);
     if (sat_rc != AOS_EBUSY) test_fail("neg7d_sat_ebusy", sat_rc);
-    if (nb_test_in_flight() != 0 || test_count_free_pool() != pool_base || test_count_free_shared_tickets() != tkt_base)
+    if (nb_test_in_flight() != 0 || test_count_free_shared_tickets() != tkt_base)
         test_fail("neg7d_sat_leak", (i64)(pool_base - test_count_free_pool()));
+    /* Now re-send the exact SAME sat_va after saturation clears -> MUST succeed! */
+    if (w1_call_send(ap_s, CAP_EP_NETBROKER, sat_msg, sat_va, 0, &sat_tok) != 0) test_fail("neg7d_sat_retry", -1);
+    (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, sat_va, 1);
+    {
+        int got_sat = 0;
+        u64 t0 = rdtsc(), lim = 2500ull * tsc_khz;
+        while (rdtsc() - t0 < lim) {
+            (void)netbroker_step();
+            u64 rdx = 0, rpva = 0, rtok = 0;
+            i64 rmsg = w1_call_recv(ap_s, &rdx, &rpva, &rtok);
+            if (rmsg >= 0 && rtok == sat_tok) {
+                err = (u32)((rmsg >> 16) & 0xffffu);
+                rlen = 0;
+                if (rpva) {
+                    (void)dom_copy_from_user(ap_s, &rlen, rpva + 72, 2);
+                    (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, rpva, 1);
+                }
+                got_sat = 1;
+                break;
+            }
+            if (rpva) (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, rpva, 1);
+            __asm__ volatile("sti; pause; cli" ::: "memory");
+        }
+        if (!got_sat || err != CAP_ERR_OK || rlen != 48u) test_fail("neg7d_sat_ok", (i64)err);
+    }
+    if (test_count_free_pool() != pool_base) test_fail("neg7d_sat_pool", (i64)(pool_base - test_count_free_pool()));
 
     /* 7. Stale-gen nb_tx_release(tx, old_tx_gen) leaves replacement intact. */
     if (nb_test_stale_tx_release_check() != 1) test_fail("neg7d_stale_rel", -1);
@@ -653,20 +774,98 @@ static _Noreturn void w3_test_neg8_nic(void) {
     int blk_s = -1, nic_s = -1, files_s = -1;
     w3_boot_core_svcs(&init_s, &blk_s, &nic_s, &files_s, &disp_s);
     unsigned ap_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+    unsigned ai_s = w1_spawn_parked(DOM_ALIEN_AI, (int)init_s);
 
-    /* 1. wave3_net_pool_contention_test: 8 sequential 4-vCPU round-trips with zero dropped RX completions
-     *    and exact 64-slot G_DMA_NET_POOL conservation! */
-    for (unsigned k = 0; k < 8; ++k) {
-        u32 err = 0;
-        u64 outc = 0, stg = 0;
-        u16 rlen = 0;
-        char msg[16] = "burst-rt-0";
-        msg[9] = (char)('0' + k);
-        if (w3_send_0300(ap_s, 0x0a2a0001u, 4242u, msg, 10, 9600ull + k, &err, &outc, &stg, &rlen) < 0 ||
-            err != CAP_ERR_OK || rlen != 48u)
-            test_fail("neg8_burst_rt", (i64)((k << 16) | err));
+    /* 0. Forged 0x0403 OP_NIC_TX_RX_CTRL sent to nic_drv from non-kernel domains (alien-pic & alien-ai) ->
+     *    nic_drv MUST ignore them with ZERO SYS_BLK_IO / UDP traffic! */
+    for (unsigned fi = 0; fi < 2; ++fi) {
+        u32 fake_src = (fi == 0) ? DOM_ALIEN_PIC : DOM_ALIEN_AI;
+        u64 fake_msg = (u64)OP_NIC_TX_RX_CTRL | ((u64)IPC_FLAG_ONEWAY << 16) | (0ull << 32) | (0ull << 38) |
+                       (1ull << 39);
+        u8 fdesc[32];
+        memset(fdesc, 0, sizeof fdesc);
+        p64(fdesc, 0, fake_msg);
+        p32(fdesc, 8, fake_src);
+        p64(fdesc, 16, 1ull);
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        if (ipc_ring_push32(doms[nic_s].ring32, 528, fdesc, 32) == 0)
+            cap_wake_slot_under_framelock((unsigned)nic_s);
+        spin_unlock_irqrestore(&frame_lock, rf);
+    }
+    {
+        u64 tw = rdtsc();
+        while (rdtsc() - tw < 30ull * tsc_khz) __asm__ volatile("sti; pause; cli" ::: "memory");
     }
     if (nb_test_free_pool_slots() != G_DMA_NET_POOL_FRAMES || nb_test_in_flight() != 0)
+        test_fail("neg8_forged_0403", -1);
+
+    /* 1. wave3_net_pool_contention_test: 8 GENUINELY CONCURRENT 0x0300 requests overlapping in flight across
+     *    2 requesters (4 from alien-pic + 4 from alien-ai on 4 vCPUs) -> zero dropped RX completions and exact
+     *    64-slot G_DMA_NET_POOL conservation! */
+    doms[ai_s].untrusted = 0;
+    nb_test_set_grant_concurrency(8u, DOM_ALIEN_AI);
+    u64 c_toks[8];
+    unsigned c_doms[8];
+    int c_done[8];
+    memset(c_done, 0, sizeof c_done);
+    for (unsigned k = 0; k < 8; ++k) {
+        unsigned rs = (k & 1u) ? ai_s : ap_s;
+        c_doms[k] = rs;
+        u64 rva = U_HEAP + (96ull + k) * PG;
+        if (sys_mem_cap(rs, SYS_MEM_ALLOC_PAGES, rva, 1) != 1) test_fail("neg8_conc_alloc", (i64)k);
+        static u8 cpg[4096];
+        memset(cpg, 0, sizeof cpg);
+        struct cap_ipc_env *cenv = (struct cap_ipc_env *)cpg;
+        cenv->magic = CAP_IPC_MAGIC_LE;
+        cenv->version = 1;
+        cenv->opcode = OP_NET_UDP_DIAL_SEND;
+        cenv->src_dom_id = doms[rs].dom_id;
+        cenv->src_dom_gen = doms[rs].dom_gen;
+        cenv->arg3 = 9600ull + k;
+        char msg[16] = "burst-rt-0";
+        msg[9] = (char)('0' + k);
+        p32(cpg + 72, 0, 0x0a2a0001u);
+        w2_p16(cpg + 72, 4, 4242u);
+        w2_p16(cpg + 72, 6, 10u);
+        memcpy(cpg + 80, msg, 10);
+        if (!dom_copy_to_user(rs, rva, cpg, sizeof cpg)) test_fail("neg8_conc_cp", (i64)k);
+        if (w1_call_send(rs, CAP_EP_NETBROKER, cap_msg_req_env(OP_NET_UDP_DIAL_SEND, 18u, (u16)((9600u + k) & 0x3fffu)),
+                         rva, 0, &c_toks[k]) != 0)
+            test_fail("neg8_conc_send", (i64)k);
+        (void)sys_mem_cap(rs, SYS_MEM_UNMAP, rva, 1);
+    }
+    if (nb_test_in_flight() != 8u) test_fail("neg8_conc_inflight", (i64)nb_test_in_flight());
+    unsigned c_completed = 0;
+    u64 ct0 = rdtsc(), clim = 4000ull * tsc_khz;
+    while (c_completed < 8u && rdtsc() - ct0 < clim) {
+        (void)netbroker_step();
+        for (unsigned d_i = 0; d_i < 2; ++d_i) {
+            unsigned rs = (d_i == 0) ? ap_s : ai_s;
+            u64 rdx = 0, rpva = 0, rtok = 0;
+            i64 rmsg = w1_call_recv(rs, &rdx, &rpva, &rtok);
+            if (rmsg < 0) continue;
+            u32 rerr = (u32)((rmsg >> 16) & 0xffffu);
+            u16 rl = 0;
+            if (rpva) {
+                (void)dom_copy_from_user(rs, &rl, rpva + 72, 2);
+                (void)sys_mem_cap(rs, SYS_MEM_UNMAP, rpva, 1);
+            }
+            for (unsigned k = 0; k < 8; ++k) {
+                if (!c_done[k] && c_doms[k] == rs && c_toks[k] == rtok) {
+                    if (rerr != CAP_ERR_OK || rl != 48u) test_fail("neg8_burst_rt", (i64)((k << 16) | rerr));
+                    c_done[k] = 1;
+                    c_completed++;
+                    break;
+                }
+            }
+        }
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    }
+    nb_test_set_grant_concurrency(0u, 0u);
+    doms[ai_s].untrusted = 1;
+    if (c_completed != 8u) test_fail("neg8_burst_incomplete", (i64)c_completed);
+    if (nb_test_free_pool_slots() != G_DMA_NET_POOL_FRAMES || nb_test_in_flight() != 0 ||
+        nb_test_grant_live_conns(1) != 0)
         test_fail("neg8_burst_leak", (i64)nb_test_free_pool_slots());
 
     /* 2. V3 & K18: nic_drv (46) SYS_DMA_ALLOC_PINNED -> AOS_EPERM; alien-pic (6) SYS_DMA_ALLOC_PINNED -> AOS_EPERM! */
@@ -743,6 +942,7 @@ static _Noreturn void w3_test_neg9_smp(void) {
     if (!dom_is_live_slot((unsigned)files_s) || !dom_is_live_slot(disp_s)) test_fail("neg9_svcs_alive1", -1);
 
     /* 3. Respawn alien-pic (g2 > g1) and verify stale g1 handle fails CAP_ERR_STALE! */
+    u64 pool_before_ap2 = test_count_free_pool();
     unsigned ap2_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
     u64 ap2_gen = doms[ap2_s].dom_gen;
     if (ap2_gen <= ap1_gen) test_fail("neg9_g2_gen", -1);
@@ -751,8 +951,7 @@ static _Noreturn void w3_test_neg9_smp(void) {
         test_fail("neg9_stale_g1_rpc", -1);
     if (err != CAP_ERR_STALE) test_fail("neg9_stale_g1_err", (i64)err);
 
-    /* 4. SYS_DOMAIN_KILL equivalent on alien-pic (g2) + Cut-2 lazy-move dequeue race with exact frame conservation! */
-    u64 pool_before_race = test_count_free_pool();
+    /* 4. SYS_DOMAIN_KILL equivalent on alien-pic (g2) + Cut-2 lazy-move dequeue race with EXACT == frame conservation! */
     u64 mv_va = U_HEAP + 94ull * PG;
     if (sys_mem_cap(ap2_s, SYS_MEM_ALLOC_PAGES, mv_va, 1) != 1) test_fail("neg9_mv_alloc", -1);
     u64 tk_mv = 0;
@@ -768,26 +967,35 @@ static _Noreturn void w3_test_neg9_smp(void) {
     (void)sys_mem_cap(disp_s, SYS_MEM_UNMAP, d_pva, 1);
     while (capstone_reaper_step()) {
     }
-    /* Respawn ap3_s and compare pool_before_race? Even better: ap2_s is dead & reclaimed, so pool MUST be >= pool_before_race! */
-    if (test_count_free_pool() < pool_before_race) test_fail("neg9_mv_leak", (i64)(pool_before_race - test_count_free_pool()));
+    if (test_count_free_pool() != pool_before_ap2)
+        test_fail("neg9_mv_leak", (i64)(pool_before_ap2 - test_count_free_pool()));
 
-    /* 5. blk_drv (40) crash -> Cut-2 reclaim -> respawn (blk_g2 > blk_g1) -> BLK_OP_INIT -> SYS_IRQ_REG ->
-     *    IRQ BLK_OP_READ -> SYS_SVC_READY rebinding CAP_EP_BLK_DRV on files (3)! */
+    /* 5. blk_drv (40) crash -> Cut-2 reclaim -> respawn (blk_g2 > blk_g1) -> genuinely respawn files (files2)
+     *    and display (disp2) so files2 re-mounts Region 3 from REAL DISK through blk2 and publishes SYS_SVC_READY
+     *    observing blk2's exact dom_gen, and disp2 publishes SYS_SVC_READY observing files2! */
     u64 blk_g1 = doms[blk_s].dom_gen;
+    u64 files_g1 = doms[files_s].dom_gen;
     srf = spin_lock_irqsave(&sched_lock);
     cut1_end_locked((unsigned)blk_s, END_FAULT, -1);
+    cut1_end_locked((unsigned)files_s, END_KILLED, -1);
+    cut1_end_locked(disp_s, END_KILLED, -1);
     spin_unlock_irqrestore(&sched_lock, srf);
     while (capstone_reaper_step()) {
     }
     if (spawn_from_snapshot(DOM_BLK_DRV, (int)init_s) < 0) test_fail("neg9_blk_respawn", -1);
     int blk2_s = test_wait_svc_ready(DOM_BLK_DRV, 3000);
     if (blk2_s < 0 || doms[blk2_s].dom_gen <= blk_g1) test_fail("neg9_blk2_rdy", blk2_s);
-    /* Cut-1 of blk_drv invalidated transitive svc_ready on files & display; re-mark live dependents ready
-     * now that blk2_s has published SYS_SVC_READY and rebound CAP_EP_BLK_DRV on files! */
-    __atomic_store_n(&doms[files_s].svc_ready, 1u, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&doms[disp_s].svc_ready, 1u, __ATOMIC_SEQ_CST);
+    if (spawn_from_snapshot(DOM_FILES, (int)init_s) < 0) test_fail("neg9_files_respawn", -1);
+    int files2_s = test_wait_svc_ready(DOM_FILES, 3000);
+    if (files2_s < 0 || doms[files2_s].dom_gen <= files_g1 ||
+        __atomic_load_n(&doms[files2_s].svc_ready, __ATOMIC_SEQ_CST) != 1u)
+        test_fail("neg9_files2_rdy", files2_s);
+    if (spawn_from_snapshot(DOM_DISPLAY, (int)init_s) < 0) test_fail("neg9_disp_respawn", -1);
+    int disp2_s = test_wait_svc_ready(DOM_DISPLAY, 3000);
+    if (disp2_s < 0 || __atomic_load_n(&doms[disp2_s].svc_ready, __ATOMIC_SEQ_CST) != 1u)
+        test_fail("neg9_disp2_rdy", disp2_s);
 
-    /* 6. Respawn alien-pic (g3 > g2) and read back "neg9.log" from Space 3 through live files -> respawned blk_drv! */
+    /* 6. Respawn alien-pic (g3 > g2) and read back "neg9.log" from REAL DISK via respawned files2 -> respawned blk2! */
     unsigned ap3_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
     if (doms[ap3_s].dom_gen <= ap2_gen) test_fail("neg9_g3_gen", -1);
     u8 rreq[20];

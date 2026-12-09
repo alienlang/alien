@@ -37,6 +37,7 @@ static u32 g_aosu1_svn;
 static u32 g_floor_svn;
 static int g_multi_caller;
 static int g_wave2_mode;
+static volatile u32 g_last_pic_exit_status;
 int g_wave3_mode;
 int g_neg_probe_mode;
 static int g_init_slot = -1;
@@ -674,6 +675,9 @@ static void cut1_end_locked(unsigned d, int why, int code) {
     if (!doms[d].used || s == DS_DYING || s == DS_DEAD || s == DS_FREE) return;
     doms[d].end = why;
     doms[d].exit_code = code;
+    if (doms[d].dom_id == DOM_ALIEN_PIC) {
+        __atomic_store_n(&g_last_pic_exit_status, (why == END_EXIT) ? 1u : 2u, __ATOMIC_RELEASE);
+    }
     __atomic_store_n((u32 *)(st + ST_DOM(d) + D_STATE), DS_DYING, __ATOMIC_SEQ_CST);
     invalidate_dependents_bfs(doms[d].dom_id);
     __atomic_add_fetch(&g_svc_inval_epoch, 1, __ATOMIC_SEQ_CST);
@@ -978,6 +982,7 @@ static i64 sys_dom_ident(unsigned d, u64 out_va) {
                 out.deps[idx].dep_ready_ver = doms[ps].ready_ver;
                 ++idx;
             }
+            out.res = __atomic_load_n(&g_last_pic_exit_status, __ATOMIC_ACQUIRE);
         }
         out.dep_count = idx;
     }

@@ -162,6 +162,7 @@ int nb_test_kernel_reserve_drain_check(unsigned ap_s);
 void nb_test_tx_hold_state(u32 *draining_cnt, u32 *inflight_refs, u32 *grant_conns);
 int nb_test_force_vnet_reset_drain(void);
 int nb_test_delayed_respawn_check(u64 old_gen, unsigned new_ap_s);
+void nb_test_set_grant_concurrency(u16 max_c, u32 extra_dom_id);
 #endif
 
 #endif

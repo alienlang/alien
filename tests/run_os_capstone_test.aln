@@ -246,22 +246,22 @@
          (r2 (sh/exec-timeout 120 nil
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/unified_x64/test_capstone_leaves.aln") ""))
-         (st2 (report (and (fx= (at r2 0) 0) (has-sub (at r2 1) "CAPSTONE-LEAVES-DIFF: passed=290 failed=0"))
-                      "offline: test_capstone_leaves.aln (55/55 x64+a64 MIR + 290/290 differential)"
+         (st2 (report (and (fx= (at r2 0) 0) (has-sub (at r2 1) "CAPSTONE-LEAVES-DIFF: passed=309 failed=0"))
+                      "offline: test_capstone_leaves.aln (56/56 x64+a64 MIR + 309/309 differential)"
                       (if (fx= (at r2 0) 0) "" (why r2)))))
     (list st1 st2)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 
-;; Verify release unified.elf has ZERO Wave-1/Wave-2 test symbols or marker strings and --check-mir passes 55/55.
+;; Verify release unified.elf has ZERO Wave-1/Wave-2/Wave-3 test symbols or marker strings and --check-mir passes 56/56.
 (def- check-release-hygiene ((work str)) -> (list sym) (!io !fs-ro !exec)
   (let* ((elf-path (cat work "/unified.elf"))
          (nm (sh/which "nm"))
          (objdump (sh/which "objdump"))
-         (rnm (cond
-                (nm (sh/exec-timeout 30 nil (list nm elf-path) ""))
-                (objdump (sh/exec-timeout 30 nil (list objdump "-t" elf-path) ""))
-                (t (vec -1 "" ""))))
+         (rnm0 (if nm (sh/exec-timeout 30 nil (list nm elf-path) "") (vec -1 "" "")))
+         (rnm (if (and (not (fx= (at rnm0 0) 0)) objdump)
+                (sh/exec-timeout 30 nil (list objdump "-t" elf-path) "")
+                rnm0))
          (syms (at rnm 1))
          (st1 (if (and (null nm) (null objdump))
                 (skip "build: release unified.elf symbol scan" "nm and objdump not found")
@@ -276,11 +276,17 @@
          (raw-elf (read-file elf-path))
          (bytes-ok (and (fx> (len raw-elf) 0)
                         (not (has-sub raw-elf "CAPSTONE_NEG"))
+                        (not (has-sub raw-elf "neg5c_"))
                         (not (has-sub raw-elf "neg5d_"))
+                        (not (has-sub raw-elf "neg7d_"))
+                        (not (has-sub raw-elf "neg8_"))
+                        (not (has-sub raw-elf "neg9_"))
+                        (not (has-sub raw-elf "w3_test_"))
+                        (not (has-sub raw-elf "kcapstone_w3"))
                         (not (has-sub raw-elf "unknown_w2_mode"))
                         (not (has-sub raw-elf "unknown_w3_mode"))))
          (st1b (report bytes-ok "build: release unified.elf raw binary has zero test marker strings"
-                       (if bytes-ok "0 CAPSTONE_NEG / neg5d_ / unknown_w2_mode / unknown_w3_mode strings"
+                       (if bytes-ok "0 CAPSTONE_NEG / neg5c_/5d_/7d_/8_/9_ / w3_test_ / kcapstone_w3 strings"
                          "found test marker in unified.elf")))
          (rmir (sh/exec-timeout 60 nil
                  (list "build/alien-run" "--lib-dir" "lib"
@@ -288,8 +294,8 @@
          (mout (at rmir 1))
          (mir-ok (and (fx= (at rmir 0) 0)
                       (has-sub mout "MIR-GATE PASS x64=60/60 a64=60/60 isa=6/6 exports=66/66 parity=ok")
-                      (has-sub mout "CAPSTONE-GATE PASS capstone=55/55 parity=ok")))
-         (st2 (report mir-ok "build: --check-mir verifies legacy (60/60+6/6) AND Capstone (55/55 + wrapper parity)"
+                      (has-sub mout "CAPSTONE-GATE PASS capstone=56/56 parity=ok")))
+         (st2 (report mir-ok "build: --check-mir verifies legacy (60/60+6/6) AND Capstone (56/56 + wrapper parity)"
                       (if mir-ok "" (why rmir)))))
     (list st1 st1b st2)))
 
@@ -955,7 +961,7 @@
               (if ok3 "" (cat (s/trim (at r3 1)) " / " (why r3)))))))
 
 ;; Run Wave-3 NEG-7/7D (net, silent, txhold), NEG-8 (nic_drv + pool contention), & NEG-9 (4-vCPU SMP + cold reboot).
-(def- check-wave3-neg789 ((work str) (w3-test-img str) (w3-neg9-img str)) -> (list sym) (!io !fs !fs-ro !exec)
+(def- check-wave3-neg789 ((work str) (w3-test-img str) (neg-probe-img str) (w3-neg9-img str)) -> (list sym) (!io !fs !fs-ro !exec)
   (let* ((flp1 (cat work "/floor_w3_n7.bin"))
          (flp2 (cat work "/floor_w3_n7s.bin"))
          (flp3 (cat work "/floor_w3_n7h.bin"))
@@ -978,7 +984,7 @@
                            (list "--capstone-test" "neg7_txhold" "--net-udp-peer" "10.42.0.1:4242" "--inject-net-tx-hold")))
          (ok3 (and (fx= (at r3 0) 0)
                    (has-sub (at r3 1) "CAPSTONE_NEG7_TXHOLD_OK draining_retained=1 second_refused=1 post_retire_ok=1")))
-         (r4 (run-vmm-test work w3-test-img flp4 (list "--capstone-test" "neg8_nic" "--net-udp-peer" "10.42.0.1:4242")))
+         (r4 (run-vmm-test work neg-probe-img flp4 (list "--capstone-test" "neg8_nic" "--net-udp-peer" "10.42.0.1:4242")))
          (ok4 (and (fx= (at r4 0) 0)
                    (has-sub (at r4 1) "CAPSTONE_NEG8_NIC_OK burst8=1 pool64=1 v3_zero_dma=1 k18=1 slot_sm=1 cut2_close=1 egress_bump=1")
                    (has-sub (at r4 2) "udp_rx=8")
@@ -1039,7 +1045,7 @@
                     (cat (why rp1) " / " (why rp4) " / " (why rp5))))
       (append (check-wave3-pos work w3-img)
               (append (check-wave3-neg56 work neg-probe-img cls2-img)
-                      (append (check-wave3-neg789 work w3-test-img w3-neg9-img)
+                      (append (check-wave3-neg789 work w3-test-img neg-probe-img w3-neg9-img)
                               (check-wave3-cli work)))))))
 
 ;; Parse optional positional WORKDIR from argv (ignoring --require-kvm).
