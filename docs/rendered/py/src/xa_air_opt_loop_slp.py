@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3754,7 +3754,8 @@ def xa_air_opt_lv_selftest():
                     ),
                     "lv-mw2-slp"
                 ),
-                xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_mw2"), "lv-mw2-unforce")
+                xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_mw2"), "lv-mw2-unforce"),
+                xa_air_opt_licm_st_check(xa_air_opt_lv_st_mbce_ok(), "lv-mbce-merged-latch-ovf-tramp")
             ],
             xa_air_opt_bw_selftest()
         )
@@ -4040,4 +4041,183 @@ def xa_air_opt_loop_ffi_conds(fcks, lp, iv, fx, am, ep, st, seen):
             return None
         else:
             return xa_air_opt_loop_ffi_conds(tail(fcks), lp, iv, fx, am, ep, head(r), tail(r))
+
+# True when `args` forwards `ps` unchanged (`((var p0) ... (var pk))`) and (when `uses` is non-nil) every param has
+# at most one operand use.
+def xa_air_opt_lv_id_fwd_p(ps, args, uses):
+    if ((ps is None) and (args is None)):
+        return True
+    elif ((ps is None) or (args is None)):
+        return None
+    elif al_truthy((
+        lambda pn:
+            (
+                (True if (uses is None) else (lambda c: (numberp(c) and al_bool((c <= 1))))(uses.get(pn)))
+                if al_equal(head(args), [sym("var"), pn])
+                else None
+            )
+    )(xa_air_v_param_name(head(ps)))):
+        return xa_air_opt_lv_id_fwd_p(tail(ps), tail(args), uses)
+    else:
+        return None
+
+# True when any non-entry block has parameters, 0 insts, no attrs, and a `jump` forwarding its params unchanged.
+def xa_air_opt_lv_any_tramp_p(blocks, b, nb):
+    if (b >= nb):
+        return None
+    else:
+        blk = al_vec_ref(blocks, b)
+        ps = xa_air_blk_params(blk)
+        term = xa_air_blk_term(blk)
+        targs = (None if (term is None) else xa_air_term_args(term))
+        if (pairp(ps) and
+            al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(blk)), 0) and
+            (xa_air_blk_attrs(blk) is None) and
+            (not (term is None)) and
+            al_equal(str(xa_air_term_op(term)), "jump") and
+            pairp(targs) and
+            (tail(targs) is None) and
+            al_eq(xa_air_v_op_tag(head(targs)), sym("blk-ref")) and
+            al_truthy(xa_air_opt_lv_id_fwd_p(ps, xa_air_v_op_arg2(head(targs)), None))):
+            return True
+        else:
+            return xa_air_opt_lv_any_tramp_p(blocks, al_wrap((b + 1)), nb)
+
+# Map of back-edge identity jump trampolines `B -> T` (`b > 0`, 0 insts, no attrs, not irregular, `T != B`, `T`
+# strictly dominates `B` so `B` dominates no other block and is never a preheader, and `B` forwards single-use params).
+def xa_air_opt_lv_id_tramps(blocks, b, nb, idom, irr, uses, blkidx, m):
+    if (b >= nb):
+        return m
+    else:
+        blk = al_vec_ref(blocks, b)
+        ps = xa_air_blk_params(blk)
+        term = xa_air_blk_term(blk)
+        targs = (None if (term is None) else xa_air_term_args(term))
+        bref = (
+            head(targs)
+            if (pairp(ps) and
+                (not (b in irr)) and
+                al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(blk)), 0) and
+                (xa_air_blk_attrs(blk) is None) and
+                (not (term is None)) and
+                al_equal(str(xa_air_term_op(term)), "jump") and
+                pairp(targs) and
+                (tail(targs) is None) and
+                al_eq(xa_air_v_op_tag(head(targs)), sym("blk-ref")))
+            else None
+        )
+        tn = (None if (bref is None) else xa_air_v_op_arg1(bref))
+        ti = (None if (tn is None) else blkidx.get(tn))
+        return xa_air_opt_lv_id_tramps(blocks, al_wrap((b + 1)), nb, idom, irr, uses, blkidx, (
+            map_put(m, xa_air_blk_name(blk), tn)
+            if (numberp(ti) and
+                (not al_num_eq(ti, b)) and
+                al_truthy(xa_air_v_dom_p(ti, b, idom)) and
+                al_truthy(xa_air_opt_lv_id_fwd_p(ps, xa_air_v_op_arg2(bref), uses)))
+            else m
+        ))
+
+# Follows trampoline chains in `tm` from `nm` up to `left` steps; returns nil if a cycle or step cap is hit.
+def xa_air_opt_lv_tramp_tgt(nm, tm, seen, left: int):
+    nx = tm.get(nm)
+    if (nx is None):
+        return nm
+    elif ((left <= 0) or (nx in seen)):
+        return None
+    else:
+        return xa_air_opt_lv_tramp_tgt(nx, tm, map_put(seen, nm, True), al_wrap((left - 1)))
+
+# Resolves every key `ks` of `tm` to its final target, dropping any cycle or self-mapping entry.
+def xa_air_opt_lv_tramp_res(ks, tm, acc):
+    if (ks is None):
+        return acc
+    else:
+        t1 = xa_air_opt_lv_tramp_tgt(head(ks), tm, map_put({}, head(ks), True), 16)
+        return xa_air_opt_lv_tramp_res(tail(ks), tm, (acc if ((t1 is None) or al_equal(t1, head(ks))) else map_put(acc, head(ks), t1)))
+
+# Retargets terminators of `blocks[b..nb-1]` through trampoline map `tm`.
+def xa_air_opt_lv_tramp_rw(blocks, b, nb, tm, acc):
+    if (b >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_air_opt_lv_tramp_rw(blocks, al_wrap((b + 1)), nb, tm, cons(xa_air_opt_loop_retarget(al_vec_ref(blocks, b), tm, None, None), acc))
+
+# Collapses back-edge parameterized identity jump trampolines (merged-latch forwarders left by loop BCE) on `loop-opt`
+# functions of at most 600 blocks (the loop pass's growth limit) after PWF; keeps preheaders (`T` strictly dominates `B`).
+def xa_air_opt_lv_id_tramp_fn(fn):
+    b0 = xa_air_fn_blocks(fn)
+    n0 = (al_len(b0) if vecp(b0) else 0)
+    if ((n0 < 3) or
+        (n0 > 600) or
+        (not al_truthy(xa_air_opt_loop_enabled_p(fn))) or
+        (not al_truthy(xa_air_opt_lv_any_tramp_p(b0, 1, n0)))):
+        return fn
+    else:
+        pr0 = xa_air_opt_prune_unreachable_core(b0, xa_air_fn_blkidx(fn))
+        f0 = (xa_air_opt_rebuild_fn(fn, head(pr0)) if al_truthy(nth(2, pr0)) else fn)
+        blks = xa_air_fn_blocks(f0)
+        nb = al_len(blks)
+        bi = xa_air_fn_blkidx(f0)
+        cfg = xa_air_pwf_cfg(blks, 0, nb, bi, {}, {})
+        idom = nth(2, xa_air_opt_blks_pri(blks, bi))
+        tm0 = xa_air_opt_lv_id_tramps(blks, 1, nb, idom, tail(cfg), xa_air_pwf_uses(blks, 0, nb, {}), bi, {})
+        tm = (tm0 if al_num_eq(al_len(tm0), 0) else xa_air_opt_lv_tramp_res(map_keys(tm0), tm0, {}))
+        if al_num_eq(al_len(tm), 0):
+            return fn
+        else:
+            f1 = xa_air_opt_rebuild_fn(f0, xa_air_opt_lv_tramp_rw(blks, 0, nb, tm, None))
+            pr1 = xa_air_opt_prune_unreachable_core(xa_air_fn_blocks(f1), xa_air_fn_blkidx(f1))
+            f2 = (xa_air_opt_rebuild_fn(f1, head(pr1)) if al_truthy(nth(2, pr1)) else f1)
+            if al_truthy(xa_air_opt_loop_fn_ok_p(f2)):
+                return f2
+            else:
+                return fn
+
+# Verifies merged-latch BCE on an entry-block 2-latch loop with invariant params + trampoline collapse, merged-latch
+# overflow-checked (`l.add.ovf`) IV step forcing, and non-splitting of sibling-branch variable-stride loops.
+def xa_air_opt_lv_st_mbce_ok():
+    s1 = ("(air-module mbce_st (attrs privileged) " + "(func mbce_hist ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt) " + "(block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits i)) (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done body)) " + "(block body () (= (lv i64) (l.load (type i64) v (i 3))) (= (lv8 i64) (l.shl lv (i 3))) (= (ok1 b1) (l.ult x lv8)) (br ok1 r1 oob)) " + "(block r1 () (= (e1 i64) (l.loadx (type i64) v x (i 1) (i 11))) (= (m b1) (l.eq e1 (i 1))) (br m hit skip)) " + "(block hit () (= (lw i64) (l.load (type i64) w (i 3))) (= (lw8 i64) (l.shl lw (i 3))) (= (ok2 b1) (l.ult x lw8)) (br ok2 r2 oob)) " + "(block r2 () (= (e2 i64) (l.loadx (type i64) w x (i 1) (i 11))) (= (a2 i64) (l.add acc e2)) (= (x1 i64) (l.val.bits i)) (= (x2 i64) (l.add x1 (i 8))) (= (nx val) (l.fix.word x2) (attr tag0 t)) (jump entry v w nx n a2)) " + "(block skip () (= (x3 i64) (l.add x (i 8))) (= (nx2 val) (l.fix.word x3) (attr tag0 t)) (jump entry v w nx2 n acc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))) " + "(func mbce_ovf ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) " + "(block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) (jump hdr i acc)) " + "(block hdr ((bi val (fix)) (a i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done b0)) " + "(block b0 () (= (lv i64) (l.load (type i64) v (i 3))) (= (lv8 i64) (l.shl lv (i 3))) (= (ok b1) (l.ult x lv8)) (br ok b1 oob)) " + "(block b1 () (= (e i64) (l.loadx (type i64) v x (i 1) (i 11))) (= (m b1) (l.eq e (i 0))) (br m l1 l2)) " + "(block l1 () (= ((w1 i64) (f1 b1)) (l.add.ovf x (i 8))) (br f1 s1 f1b)) (block f1b () (= (u1 val) (l.fix.word w1) (attr tag0 t)) (jump m1 u1)) " + "(block s1 () (attrs cold) (= (u1s val) (call.rt (sym rt_add_ovf) bi (i 8))) (jump m1 u1s)) (block m1 ((n1 val)) (jump hdr n1 a)) " + "(block l2 () (= (a2 i64) (l.add a e)) (= ((w2 i64) (f2 b1)) (l.add.ovf x (i 8))) (br f2 s2 f2b)) (block f2b () (= (u2 val) (l.fix.word w2) (attr tag0 t)) (jump m2 u2)) " + "(block s2 () (attrs cold) (= (u2s val) (call.rt (sym rt_add_ovf) bi (i 8))) (jump m2 u2s)) (block m2 ((n2 val)) (jump hdr n2 a2)) " + "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret a))) " + "(func mbce_sib ((v val ((kind i64-vec))) (i i64) (n i64) (acc i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (i i64) (n i64) (acc i64)) (jump hdr i acc)) " + "(block hdr ((k i64) (a i64)) (attrs loop-header) (= (c b1) (l.ge k n)) (br c done b0)) (block b0 () (= (ln i64) (l.load (type i64) v (i 3))) (= (o0 b1) (l.ult k ln)) (br o0 b1 oob)) " + "(block b1 () (= (e0 i64) (l.loadx (type i64) v k (i 8) (i 11))) (= (m b1) (l.eq e0 (i 0))) (br m s2 b2)) (block b2 () (= (o1 b1) (l.ult k ln)) (br o1 b3 oob)) (block b3 () (= (o2 b1) (l.ult k ln)) (br o2 b4 oob)) " + "(block b4 () (= (o3 b1) (l.ult k ln)) (br o3 b5 oob)) (block b5 () (= (k1 i64) (l.add k (i 1))) (= (a1 i64) (l.add a e0)) (jump hdr k1 a1)) (block s2 () (= (k2 i64) (l.add k (i 2))) (jump hdr k2 a)) " + "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret a))))")
+    pr = xa_air_parse_str(s1)
+    m0 = (None if al_truthy(xa_air_err_p(pr)) else xa_air_opt_loop_mod(tail(pr)))
+    f1 = (
+        None
+        if (m0 is None)
+        else xa_air_opt_lv_id_tramp_fn(xa_air_opt_licm_st_find_fn(m0, "mbce_hist"))
+    )
+    f2 = (
+        None
+        if (m0 is None)
+        else xa_air_opt_lv_id_tramp_fn(xa_air_opt_licm_st_find_fn(m0, "mbce_ovf"))
+    )
+    f3 = (None if (m0 is None) else xa_air_opt_licm_st_find_fn(m0, "mbce_sib"))
+    m1 = (
+        None
+        if ((f1 is None) or (f2 is None) or (f3 is None))
+        else xa_air_mk_mod("mbce_st", None, [f1, f2, f3], xa_air_mod_attrs(m0))
+    )
+    return (
+        al_bool((not (m1 is None))) and
+        (
+            al_bool((not (head(xa_air_verify_mod_opts(m1, True)) is None))) and
+            (
+                al_bool(al_num_eq(xa_air_opt_loop_st_n(m1, "mbce_hist", sym("loop-header")), 2)) and
+                (
+                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m1, "mbce_hist", "l.ult"), 2)) and
+                    (
+                        al_bool((not al_truthy(xa_air_opt_lv_any_tramp_p(xa_air_fn_blocks(f1), 1, al_len(xa_air_fn_blocks(f1)))))) and
+                        (
+                            al_bool(al_num_eq(xa_air_opt_loop_st_n(m1, "mbce_ovf", sym("loop-header")), 2)) and
+                            (
+                                al_bool(al_num_eq(xa_air_opt_loop_st_n(m1, "mbce_ovf", "l.ult"), 1)) and
+                                (
+                                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m1, "mbce_ovf", "call.rt"), 2)) and
+                                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m1, "mbce_sib", sym("loop-header")), 1))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 
