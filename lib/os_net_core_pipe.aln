@@ -59,7 +59,7 @@
     ;; Outbound S4..S9 pipeline, net-send & read-start permits (Sections 4.1, 4.3, 6.4)
     net-s4-commit net-s5-hdial-claim net-s6-session-ready
     net-pipe-retire-conn net-pipe-retire-resolve
-    net-s8-tx-reserve net-s8-htx-claim net-send
+    net-s8-tx-reserve net-s8-htx-claim net-s8-tx-retire net-send
     net-s9-rx-framing-charge net-s9-complete-m3
     net-read-permit-admit net-read-permit-dispatch net-read-permit-abandon
     ;; Redirect hop stepping (Section 6.4, K13)
@@ -1374,6 +1374,29 @@
                                  (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
                                  (netpipestate-next-ticket-id pipe))))
                    (pipe-ok pipe2 "htx_claimed" ms2 0 conn-id ticket-id))))))))))
+
+  ;; Remove one spent TxTicket by ticket-id from a connection's TX queue.
+  (def- retire-tx-ticket-loop ((qs (list TxTicket)) (tid i64)
+                               (acc-rev (list TxTicket))) -> (list TxTicket)
+    (if (null qs)
+      (reverse acc-rev)
+      (let ((tkt (car qs)))
+        (if (fx= (txticket-ticket-id tkt) tid)
+          (retire-tx-ticket-loop (cdr qs) tid acc-rev)
+          (retire-tx-ticket-loop (cdr qs) tid (cons tkt acc-rev))))))
+
+  ;; Retire a spent TxTicket from tx-queues[conn-id] once its last transport write returns (Section 4.6).
+  (def net-s8-tx-retire ((pipe NetPipeState) (conn-id i64) (ticket-id i64)) -> NetPipeState
+    (let ((qmap (netpipestate-tx-queues pipe)))
+      (if (not (has qmap conn-id))
+        pipe
+        (let* ((q2 (retire-tx-ticket-loop (get qmap conn-id) ticket-id nil))
+               (qmap2 (if (null q2) (del qmap conn-id) (put qmap conn-id q2))))
+          (make-netpipestate
+            (netpipestate-broker pipe) (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
+            (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
+            qmap2 (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
+            (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))))
 
   ;; Atomic net-send reservation-and-merge (Sections 4.1, 4.2, K17): adds DEP-PEER, reserves TX unit,
   ;; merges into caller provenance; on merge failure, refunds reservation BEFORE any claim sees it!
