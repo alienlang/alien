@@ -1259,6 +1259,19 @@ func xaAirRtW1dHelperPart01() any {
 			[]any{alSym("attrs"), alSym("noreturn")},
 			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{
+				alSym("if"),
+				[]any{
+					alSym("not"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("=="), alSym("mx"), 33554432},
+						[]any{alSym("=="), alSym("mx"), 134217724},
+						[]any{alSym("=="), alSym("mx"), 268435456},
+					},
+				},
+				[]any{alSym("tailcall"), "rt_prim_oob"},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{
