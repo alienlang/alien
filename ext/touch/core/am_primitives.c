@@ -344,7 +344,7 @@ static bool pruned(const AmPrimNode *n) {
 }
 
 static bool prepare(Audit *a, const AmPrimNode *n, size_t start, unsigned depth) {
-    if (depth > 256 || n->child_count > a->work_cap - start || (n->child_count && !n->children)) return false;
+    if (depth > 256 || start > a->work_cap || n->child_count > a->work_cap - start || (n->child_count && !n->children)) return false;
     if (n->child_count == 0) return true;
     for (size_t i = 0; i < n->child_count; ++i) a->work[start + i] = &n->children[i];
     sort(a->work + start, a->scratch + start, n->child_count);
