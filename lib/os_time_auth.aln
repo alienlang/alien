@@ -154,15 +154,19 @@
     (strbuf-to-str
       (push-u32-le (push-u32-le (strbuf-new 8) (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295))))
 
-  ;; Decode an unsigned 32-bit little-endian integer at offset off.
+  ;; Decode an unsigned 32-bit little-endian integer at offset off, or -1 if out of bounds.
   (def rt-u32-le-dec ((buf str) (off i64)) -> i64
-    (fxor (fxor (byte buf off) (fxshl (byte buf (fx+ off 1)) 8))
-          (fxor (fxshl (byte buf (fx+ off 2)) 16) (fxshl (byte buf (fx+ off 3)) 24))))
+    (if (or (fx< off 0) (fx> 4 (fx- (len buf) off)))
+      -1
+      (fxor (fxor (byte buf off) (fxshl (byte buf (fx+ off 1)) 8))
+            (fxor (fxshl (byte buf (fx+ off 2)) 16) (fxshl (byte buf (fx+ off 3)) 24)))))
 
-  ;; Decode a 52-bit non-negative little-endian u64 at offset off, or -1 on overflow.
+  ;; Decode a 52-bit non-negative little-endian u64 at offset off, or -1 on out-of-bounds/overflow.
   (def rt-u64-le-dec ((buf str) (off i64)) -> i64
-    (let ((lo (rt-u32-le-dec buf off)) (hi (rt-u32-le-dec buf (fx+ off 4))))
-      (if (fx>= hi 1048576) -1 (fxor lo (fxshl hi 32)))))
+    (if (or (fx< off 0) (fx> 8 (fx- (len buf) off)))
+      -1
+      (let ((lo (rt-u32-le-dec buf off)) (hi (rt-u32-le-dec buf (fx+ off 4))))
+        (if (fx>= hi 1048576) -1 (fxor lo (fxshl hi 32))))))
 
   ;; Append n zero bytes into sb.
   (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
@@ -321,7 +325,7 @@
             ((or (not (fx= (fxand plen 31) 0)) (fx< indx 0)) (res/Err "ERR_CORRUPT"))
             (t (let ((depth (fx/ plen (RT-HASH-BYTES))))
                  (if (or (fx> depth (RT-MAX-PATH-DEPTH))
-                         (and (fx< depth 32) (fx>= indx (fxshl 1 depth))))
+                         (fx>= indx (fxshl 1 depth)))
                    (res/Err "ERR_CORRUPT")
                    (res/Ok (merkle-fold (rt-merkle-leaf req-packet) path indx 0 depth))))))))
 
@@ -588,12 +592,14 @@
           (cons ev xs)
           (cons h (insert-ev ev (cdr xs)))))))
 
-  ;; Build sorted sweep-line events from (lo . hi) intervals.
+  ;; Build sorted sweep-line events from non-empty (lo . hi) intervals; returns nil if any interval has lo > hi.
   (def- build-events ((ivs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null ivs)
       acc
       (let ((iv (car ivs)))
-        (build-events (cdr ivs) (insert-ev (cons (cdr iv) 1) (insert-ev (cons (car iv) 0) acc))))))
+        (if (fx> (car iv) (cdr iv))
+          nil
+          (build-events (cdr ivs) (insert-ev (cons (cdr iv) 1) (insert-ev (cons (car iv) 0) acc)))))))
 
   ;; Sweep sorted events to find the smallest interval [hull-lo, hull-hi] covering all points with count >= k.
   (def- sweep-k ((evs (list (pair i64 i64))) (k i64) (cnt i64) (found bool) (hlo i64) (hhi i64))
@@ -611,11 +617,12 @@
           (let ((nhhi (if (fx>= cnt k) (max2 hhi pos) hhi)))
             (sweep-k (cdr evs) k (fx- cnt 1) found hlo nhhi))))))
 
-  ;; Compute smallest interval containing the region covered by at least k intervals, or None if empty.
+  ;; Compute smallest interval containing the region covered by at least k intervals, or None if empty/invalid.
   (def time-auth-k-hull ((ivs (list (pair i64 i64))) (k i64)) -> (res/Option (pair i64 i64))
     (if (or (fx<= k 0) (null ivs))
       (res/None)
-      (sweep-k (build-events ivs nil) k 0 nil 0 0)))
+      (let ((evs (build-events ivs nil)))
+        (if (null evs) (res/None) (sweep-k evs k 0 nil 0 0)))))
 
   ;; Count how many distinct-operator intervals in ivs cover point x.
   (def- count-cover-pt ((ivs (list (pair i64 i64))) (x i64) (acc i64)) -> i64
