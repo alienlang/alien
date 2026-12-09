@@ -2297,6 +2297,17 @@
       "raw_kib": 387,
       "gzip_kib": 166.3
     },
+    "wasm_peak_memory_pages": {
+      "test": "tests/db/w10_wasm32_test.aln",
+      "sum_ge_solo_peak_pages": 193,
+      "sum_ge_solo_peak_mib": 12.1,
+      "sum_ge_prior_peak_pages": 2395,
+      "sum_ge_prior_peak_mib": 149.7,
+      "sum_ge_peak_reduction_mib": 137.6,
+      "repeated_20x_build_and_sum_ge_max_pages": 1010,
+      "repeated_20x_budget_pages": 1024,
+      "note": "Verified on alndb_wasm_sum_ge(50000, 50000, 1) solo and across 20x repeated build_10k_single + 20x sum_ge(50000)."
+    },
     "node": {
       "nursery_4mib": {
         "runtime": "node v24.19.0",

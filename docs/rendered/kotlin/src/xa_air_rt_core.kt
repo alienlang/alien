@@ -503,6 +503,7 @@ private fun xaAirRtCoreIoErrPart1b(): Any? {
                                 )
                             ),
                             listOf("cur_fp", "i64", listOf("fp-get")),
+                            listOf("child_fp", "i64", 0L),
                             listOf("stop0", "i64", listOf("if", listOf("u>", "sb_fp", "cur_fp"), "sb_fp", 0L)),
                             listOf(
                                 "stop_fp",
@@ -536,26 +537,60 @@ private fun xaAirRtCoreIoErrPart1b(): Any? {
                                     "if",
                                     listOf("==", listOf("shr", "hdr", 8L), 5921370L),
                                     listOf(
-                                        "let",
+                                        "let*",
                                         listOf(
                                             listOf("q12", "i64", listOf("and", listOf("shr", "hdr", 4L), 15L)),
-                                            listOf("q13", "i64", listOf("and", "hdr", 15L))
+                                            listOf("q13", "i64", listOf("and", "hdr", 15L)),
+                                            listOf(
+                                                "q12_ok",
+                                                "b1",
+                                                listOf(
+                                                    "or",
+                                                    listOf("==", "q12", 0L),
+                                                    listOf("and", listOf(">=", "q12", 2L), listOf("<=", "q12", 6L))
+                                                )
+                                            ),
+                                            listOf(
+                                                "q13_ok",
+                                                "b1",
+                                                listOf(
+                                                    "or",
+                                                    listOf("==", "q13", 0L),
+                                                    listOf("and", listOf(">=", "q13", 2L), listOf("<=", "q13", 6L))
+                                                )
+                                            ),
+                                            listOf("max_q", "i64", listOf("if", listOf(">", "q12", "q13"), "q12", "q13"))
                                         ),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("-", "cur_fp", 8L)), 0L, 0L),
                                         listOf(
                                             "if",
-                                            listOf("and", listOf(">=", "q12", 2L), listOf("<=", "q12", 6L)),
                                             listOf(
-                                                "hp-set",
-                                                listOf("load", "i64", listOf("i64->ptr", listOf("-", "cur_fp", listOf("shl", "q12", 3L))), 0L)
-                                            )
-                                        ),
-                                        listOf(
-                                            "if",
-                                            listOf("and", listOf(">=", "q13", 2L), listOf("<=", "q13", 6L)),
+                                                "and",
+                                                "q12_ok",
+                                                "q13_ok",
+                                                listOf("or", listOf("!=", "q12", 0L), listOf("!=", "q13", 0L)),
+                                                listOf("or", listOf("==", "q12", 0L), listOf("!=", "q12", "q13")),
+                                                listOf("!=", "child_fp", 0L),
+                                                listOf("u>=", listOf("-", "cur_fp", "child_fp"), listOf("+", listOf("shl", "max_q", 3L), 8L))
+                                            ),
                                             listOf(
-                                                "hl-set",
-                                                listOf("load", "i64", listOf("i64->ptr", listOf("-", "cur_fp", listOf("shl", "q13", 3L))), 0L)
+                                                "progn",
+                                                listOf("store", "i64", listOf("i64->ptr", listOf("-", "cur_fp", 8L)), 0L, 0L),
+                                                listOf(
+                                                    "if",
+                                                    listOf("!=", "q12", 0L),
+                                                    listOf(
+                                                        "hp-set",
+                                                        listOf("load", "i64", listOf("i64->ptr", listOf("-", "cur_fp", listOf("shl", "q12", 3L))), 0L)
+                                                    )
+                                                ),
+                                                listOf(
+                                                    "if",
+                                                    listOf("!=", "q13", 0L),
+                                                    listOf(
+                                                        "hl-set",
+                                                        listOf("load", "i64", listOf("i64->ptr", listOf("-", "cur_fp", listOf("shl", "q13", 3L))), 0L)
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -574,6 +609,7 @@ private fun xaAirRtCoreIoErrPart1b(): Any? {
                                     ),
                                     listOf("break")
                                 ),
+                                listOf("set!", "child_fp", "cur_fp"),
                                 listOf("set!", "cur_fp", "prev_fp"),
                                 listOf("set!", "steps", listOf("+", "steps", 1L))
                             )
@@ -629,31 +665,36 @@ private fun xaAirRtCoreIoErrPart2(): Any? {
                     "if",
                     listOf("==", "tag", 5L),
                     listOf(
-                        "let",
+                        "if",
+                        listOf("u<", "word", 4096L),
+                        listOf("ret", listOf("data", "rt_d_type_obj")),
                         listOf(
+                            "let",
                             listOf(
-                                "kind",
-                                "i64",
-                                listOf("and", listOf("load", "i64", listOf("i64->ptr", listOf("-", "word", 5L)), 0L), 248L)
-                            )
-                        ),
-                        listOf("if", listOf("==", "kind", 104L), listOf("ret", listOf("data", "rt_d_type_vec"))),
-                        listOf("if", listOf("==", "kind", 88L), listOf("ret", listOf("data", "rt_d_type_f32v"))),
-                        listOf("if", listOf("==", "kind", 136L), listOf("ret", listOf("data", "rt_d_type_i64v"))),
-                        listOf("if", listOf("==", "kind", 168L), listOf("ret", listOf("data", "rt_d_type_map"))),
-                        listOf("if", listOf("==", "kind", 184L), listOf("ret", listOf("data", "rt_d_type_i32v"))),
-                        listOf("if", listOf("==", "kind", 200L), listOf("ret", listOf("data", "rt_d_type_slice"))),
-                        listOf("if", listOf("==", "kind", 208L), listOf("ret", listOf("data", "rt_d_type_strbuf"))),
-                        listOf("if", listOf("==", "kind", 216L), listOf("ret", listOf("data", "rt_d_type_f64"))),
-                        listOf("if", listOf("==", "kind", 248L), listOf("ret", listOf("data", "rt_d_type_u8v"))),
-                        listOf("if", listOf("==", "kind", 56L), listOf("ret", listOf("data", "rt_d_type_f64v"))),
-                        listOf("if", listOf("==", "kind", 72L), listOf("ret", listOf("data", "rt_d_type_pid"))),
-                        listOf(
-                            "if",
-                            listOf("or", listOf("==", "kind", 120L), listOf("==", "kind", 152L)),
-                            listOf("ret", listOf("data", "rt_d_type_struct"))
-                        ),
-                        listOf("ret", listOf("data", "rt_d_type_obj"))
+                                listOf(
+                                    "kind",
+                                    "i64",
+                                    listOf("and", listOf("load", "i64", listOf("i64->ptr", listOf("-", "word", 5L)), 0L), 248L)
+                                )
+                            ),
+                            listOf("if", listOf("==", "kind", 104L), listOf("ret", listOf("data", "rt_d_type_vec"))),
+                            listOf("if", listOf("==", "kind", 88L), listOf("ret", listOf("data", "rt_d_type_f32v"))),
+                            listOf("if", listOf("==", "kind", 136L), listOf("ret", listOf("data", "rt_d_type_i64v"))),
+                            listOf("if", listOf("==", "kind", 168L), listOf("ret", listOf("data", "rt_d_type_map"))),
+                            listOf("if", listOf("==", "kind", 184L), listOf("ret", listOf("data", "rt_d_type_i32v"))),
+                            listOf("if", listOf("==", "kind", 200L), listOf("ret", listOf("data", "rt_d_type_slice"))),
+                            listOf("if", listOf("==", "kind", 208L), listOf("ret", listOf("data", "rt_d_type_strbuf"))),
+                            listOf("if", listOf("==", "kind", 216L), listOf("ret", listOf("data", "rt_d_type_f64"))),
+                            listOf("if", listOf("==", "kind", 248L), listOf("ret", listOf("data", "rt_d_type_u8v"))),
+                            listOf("if", listOf("==", "kind", 56L), listOf("ret", listOf("data", "rt_d_type_f64v"))),
+                            listOf("if", listOf("==", "kind", 72L), listOf("ret", listOf("data", "rt_d_type_pid"))),
+                            listOf(
+                                "if",
+                                listOf("or", listOf("==", "kind", 120L), listOf("==", "kind", 152L)),
+                                listOf("ret", listOf("data", "rt_d_type_struct"))
+                            ),
+                            listOf("ret", listOf("data", "rt_d_type_obj"))
+                        )
                     )
                 ),
                 listOf("ret", listOf("data", "rt_d_type_nil"))
@@ -871,30 +912,35 @@ private fun xaAirRtCoreIoErrPart3(): Any? {
                     "if",
                     listOf("==", "tg", 5L),
                     listOf(
-                        "let",
+                        "if",
+                        listOf("u<", "w", 4096L),
+                        listOf("ret", listOf("data", "rt_d_msg_i64ty_obj")),
                         listOf(
+                            "let",
                             listOf(
-                                "sub",
-                                "i64",
-                                listOf("and", listOf("load", "i64", listOf("i64->ptr", listOf("-", "w", 5L)), 0L), 248L)
-                            )
-                        ),
-                        listOf("if", listOf("==", "sub", 104L), listOf("ret", listOf("data", "rt_d_msg_i64ty_vec"))),
-                        listOf("if", listOf("==", "sub", 88L), listOf("ret", listOf("data", "rt_d_msg_i64ty_f32v"))),
-                        listOf("if", listOf("==", "sub", 136L), listOf("ret", listOf("data", "rt_d_msg_i64ty_i64v"))),
-                        listOf("if", listOf("==", "sub", 168L), listOf("ret", listOf("data", "rt_d_msg_i64ty_map"))),
-                        listOf("if", listOf("==", "sub", 184L), listOf("ret", listOf("data", "rt_d_msg_i64ty_i32v"))),
-                        listOf("if", listOf("==", "sub", 200L), listOf("ret", listOf("data", "rt_d_msg_i64ty_slice"))),
-                        listOf("if", listOf("==", "sub", 216L), listOf("ret", listOf("data", "rt_d_msg_i64ty_f64"))),
-                        listOf("if", listOf("==", "sub", 248L), listOf("ret", listOf("data", "rt_d_msg_i64ty_u8v"))),
-                        listOf("if", listOf("==", "sub", 56L), listOf("ret", listOf("data", "rt_d_msg_i64ty_f64v"))),
-                        listOf("if", listOf("==", "sub", 72L), listOf("ret", listOf("data", "rt_d_msg_i64ty_pid"))),
-                        listOf(
-                            "if",
-                            listOf("or", listOf("==", "sub", 120L), listOf("==", "sub", 152L)),
-                            listOf("ret", listOf("data", "rt_d_msg_i64ty_struct"))
-                        ),
-                        listOf("ret", listOf("data", "rt_d_msg_i64ty_obj"))
+                                listOf(
+                                    "sub",
+                                    "i64",
+                                    listOf("and", listOf("load", "i64", listOf("i64->ptr", listOf("-", "w", 5L)), 0L), 248L)
+                                )
+                            ),
+                            listOf("if", listOf("==", "sub", 104L), listOf("ret", listOf("data", "rt_d_msg_i64ty_vec"))),
+                            listOf("if", listOf("==", "sub", 88L), listOf("ret", listOf("data", "rt_d_msg_i64ty_f32v"))),
+                            listOf("if", listOf("==", "sub", 136L), listOf("ret", listOf("data", "rt_d_msg_i64ty_i64v"))),
+                            listOf("if", listOf("==", "sub", 168L), listOf("ret", listOf("data", "rt_d_msg_i64ty_map"))),
+                            listOf("if", listOf("==", "sub", 184L), listOf("ret", listOf("data", "rt_d_msg_i64ty_i32v"))),
+                            listOf("if", listOf("==", "sub", 200L), listOf("ret", listOf("data", "rt_d_msg_i64ty_slice"))),
+                            listOf("if", listOf("==", "sub", 216L), listOf("ret", listOf("data", "rt_d_msg_i64ty_f64"))),
+                            listOf("if", listOf("==", "sub", 248L), listOf("ret", listOf("data", "rt_d_msg_i64ty_u8v"))),
+                            listOf("if", listOf("==", "sub", 56L), listOf("ret", listOf("data", "rt_d_msg_i64ty_f64v"))),
+                            listOf("if", listOf("==", "sub", 72L), listOf("ret", listOf("data", "rt_d_msg_i64ty_pid"))),
+                            listOf(
+                                "if",
+                                listOf("or", listOf("==", "sub", 120L), listOf("==", "sub", 152L)),
+                                listOf("ret", listOf("data", "rt_d_msg_i64ty_struct"))
+                            ),
+                            listOf("ret", listOf("data", "rt_d_msg_i64ty_obj"))
+                        )
                     )
                 ),
                 listOf("ret", listOf("data", "rt_d_msg_i64ty_nil"))
@@ -1045,13 +1091,41 @@ private fun xaAirRtCoreIoErrPart3(): Any? {
             listOf("attrs", "noreturn"),
             listOf("call-void", "rt_restore_heap_regs"),
             listOf(
-                "let*",
+                "let",
+                listOf(listOf("pw", "i64", listOf("val->i64", "pfx"))),
                 listOf(
-                    listOf("ty", "val", listOf("call", "rt_type_name", listOf("i64->val", "w"))),
-                    listOf("m1", "val", listOf("call", "rt_str_append2", "pfx", "ty")),
-                    listOf("m2", "val", listOf("call", "rt_str_append2", "m1", listOf("data", "rt_d_nl")))
+                    "if",
+                    listOf("or", listOf("!=", listOf("and", "pw", 7L), 2L), listOf("u<", "pw", 4096L)),
+                    listOf("tailcall", "rt_err_type")
                 ),
-                listOf("tailcall", "rt_fatal_str", "m2")
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("hdr", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("-", "pw", 2L)), 0L)),
+                        listOf("totb", "i64", listOf("shr", "hdr", 8L)),
+                        listOf("slen", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "pw", 6L)), 0L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf(
+                            "or",
+                            listOf("!=", listOf("and", "hdr", 255L), 16L),
+                            listOf("!=", listOf("and", "totb", 7L), 0L),
+                            listOf("u>", "slen", 256L),
+                            listOf("u<", "totb", listOf("+", "slen", 16L))
+                        ),
+                        listOf("tailcall", "rt_err_type")
+                    ),
+                    listOf(
+                        "let*",
+                        listOf(
+                            listOf("ty", "val", listOf("call", "rt_type_name", listOf("i64->val", "w"))),
+                            listOf("m1", "val", listOf("call", "rt_str_append2", "pfx", "ty")),
+                            listOf("m2", "val", listOf("call", "rt_str_append2", "m1", listOf("data", "rt_d_nl")))
+                        ),
+                        listOf("tailcall", "rt_fatal_str", "m2")
+                    )
+                )
             )
         ),
         listOf(
@@ -1184,54 +1258,93 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
             listOf("attrs", "noreturn"),
             listOf("call-void", "rt_restore_heap_regs"),
             listOf(
-                "let*",
+                "let",
+                listOf(listOf("w", "i64", listOf("val->i64", "clo"))),
                 listOf(
-                    listOf("w", "i64", listOf("val->i64", "clo")),
-                    listOf("ar", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "w", 12L)), 0L))
+                    "if",
+                    listOf(
+                        "or",
+                        listOf("!=", listOf("and", "w", 7L), 4L),
+                        listOf("u<", "w", 4096L),
+                        listOf("u>", "got", 1030L)
+                    ),
+                    listOf("tailcall", "rt_err_arity")
                 ),
                 listOf(
-                    "let",
-                    listOf(listOf("nm", "val", listOf("call", "rt_clo_name", "clo"))),
+                    "let*",
                     listOf(
-                        "let*",
+                        listOf("hdr", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("-", "w", 4L)), 0L)),
+                        listOf("totb", "i64", listOf("shr", "hdr", 8L)),
+                        listOf("ar", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "w", 12L)), 0L)),
+                        listOf("nenv", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "w", 20L)), 0L))
+                    ),
+                    listOf(
+                        "if",
                         listOf(
-                            listOf("m1", "val", listOf("call", "rt_str_append2", listOf("data", "rt_d_ar_pfx"), "nm")),
-                            listOf("m2", "val", listOf("call", "rt_str_append2", "m1", listOf("data", "rt_d_ar_expects"))),
+                            "or",
+                            listOf("!=", listOf("and", "hdr", 255L), 32L),
+                            listOf("!=", listOf("and", "totb", 7L), 0L),
+                            listOf("u>", "ar", 1030L),
                             listOf(
-                                "m3",
-                                "val",
+                                "not",
                                 listOf(
-                                    "call",
-                                    "rt_str_append2",
-                                    "m2",
-                                    listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "ar", 3L)))
+                                    "or",
+                                    listOf("and", listOf("==", "totb", 32L), listOf("==", "nenv", 0L)),
+                                    listOf(
+                                        "and",
+                                        listOf(">=", "totb", 40L),
+                                        listOf("u<=", "nenv", 67108864L),
+                                        listOf("==", "totb", listOf("+", 40L, listOf("shl", "nenv", 3L)))
+                                    )
                                 )
-                            ),
-                            listOf("m4", "val", listOf("call", "rt_str_append2", "m3", listOf("data", "rt_d_ar_arg"))),
-                            listOf(
-                                "m5",
-                                "val",
-                                listOf(
-                                    "if",
-                                    listOf("==", "ar", 1L),
-                                    "m4",
-                                    listOf("call", "rt_str_append2", "m4", listOf("data", "rt_d_ar_s"))
-                                )
-                            ),
-                            listOf("m6", "val", listOf("call", "rt_str_append2", "m5", listOf("data", "rt_d_ar_got"))),
-                            listOf(
-                                "m7",
-                                "val",
-                                listOf(
-                                    "call",
-                                    "rt_str_append2",
-                                    "m6",
-                                    listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "got", 3L)))
-                                )
-                            ),
-                            listOf("m8", "val", listOf("call", "rt_str_append2", "m7", listOf("data", "rt_d_nl")))
+                            )
                         ),
-                        listOf("tailcall", "rt_fatal_str", "m8")
+                        listOf("tailcall", "rt_err_arity")
+                    ),
+                    listOf(
+                        "let",
+                        listOf(listOf("nm", "val", listOf("call", "rt_clo_name", "clo"))),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("m1", "val", listOf("call", "rt_str_append2", listOf("data", "rt_d_ar_pfx"), "nm")),
+                                listOf("m2", "val", listOf("call", "rt_str_append2", "m1", listOf("data", "rt_d_ar_expects"))),
+                                listOf(
+                                    "m3",
+                                    "val",
+                                    listOf(
+                                        "call",
+                                        "rt_str_append2",
+                                        "m2",
+                                        listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "ar", 3L)))
+                                    )
+                                ),
+                                listOf("m4", "val", listOf("call", "rt_str_append2", "m3", listOf("data", "rt_d_ar_arg"))),
+                                listOf(
+                                    "m5",
+                                    "val",
+                                    listOf(
+                                        "if",
+                                        listOf("==", "ar", 1L),
+                                        "m4",
+                                        listOf("call", "rt_str_append2", "m4", listOf("data", "rt_d_ar_s"))
+                                    )
+                                ),
+                                listOf("m6", "val", listOf("call", "rt_str_append2", "m5", listOf("data", "rt_d_ar_got"))),
+                                listOf(
+                                    "m7",
+                                    "val",
+                                    listOf(
+                                        "call",
+                                        "rt_str_append2",
+                                        "m6",
+                                        listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "got", 3L)))
+                                    )
+                                ),
+                                listOf("m8", "val", listOf("call", "rt_str_append2", "m7", listOf("data", "rt_d_nl")))
+                            ),
+                            listOf("tailcall", "rt_fatal_str", "m8")
+                        )
                     )
                 )
             )

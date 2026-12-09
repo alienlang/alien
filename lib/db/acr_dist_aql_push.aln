@@ -319,19 +319,26 @@
         (let ((r (scan-rows snap owned (cdr p) (car bd) (cdr bd) limit nil)))
           (rows-reply (fx>= (car r) 0) (if (fx>= (car r) 0) (car r) 0) (reverse (cdr r)))))))
 
-  ;; Group accumulator: aggregates of integer buckets, plus the NULL group (seen once any row fell into it).
-  (struct GAcc (ints (map i64 aq/AqlAgg)) (nul aq/AqlAgg) (seen bool))
+  ;; Group accumulator: aggregates of integer buckets, NULL group (seen once any row fell into it) and group count.
+  (struct GAcc (ints (map i64 aq/AqlAgg)) (nul aq/AqlAgg) (seen bool) (ng i64))
 
   ;; One aggregate step, raising on 61-bit overflow.
   (def- step ((a aq/AqlAgg) (v dbt/DbVal)) -> aq/AqlAgg
     (match (aq/aql-agg-step a v) ((res/Ok x) x) ((res/Err _) (error "AQL pushdown: aggregate overflow"))))
 
-  ;; Fold one row's acol value into its bucket (every row is the NULL group when ungrouped).
+  ;; Fold one row's acol value into its bucket (every row is the NULL group when ungrouped), failing immediately once
+  ;; the bucket count exceeds daq-max-groups.
   (def- group-step ((g GAcc) (vs (vec dbt/DbVal)) (acol i64) (gcol i64) (width i64)) -> GAcc
     (let ((v (vec-get-or vs acol (dbt/DbNull))))
       (match (if (fx< gcol 0) (dbt/DbNull) (daq-bucket (vec-get-or vs gcol (dbt/DbNull)) width))
-        ((dbt/DbInt key) (make-gacc (put (gacc-ints g) key (step (get-or (gacc-ints g) key (aq/aql-agg-empty)) v)) (gacc-nul g) (gacc-seen g)))
-        (_ (make-gacc (gacc-ints g) (step (gacc-nul g) v) t)))))
+        ((dbt/DbInt key)
+         (let* ((m (gacc-ints g)) (ng (if (has m key) (gacc-ng g) (fx+ (gacc-ng g) 1))))
+           (if (fx> ng (daq-max-groups)) (error "AQL pushdown: too many groups")
+             (make-gacc (put m key (step (get-or m key (aq/aql-agg-empty)) v)) (gacc-nul g) (gacc-seen g) ng))))
+        (_
+         (let ((ng (if (gacc-seen g) (gacc-ng g) (fx+ (gacc-ng g) 1))))
+           (if (fx> ng (daq-max-groups)) (error "AQL pushdown: too many groups")
+             (make-gacc (gacc-ints g) (step (gacc-nul g) v) t ng)))))))
 
   ;; Partial of one aggregate under key.
   (def- part-of ((key dbt/DbVal) (a aq/AqlAgg)) -> DaqPart
@@ -348,7 +355,7 @@
     (let* ((bd (bounds b)) (acol (rd-u32 b 16)) (gcol (rd-i61 b 20)) (width (rd-i61 b 28)) (p (daq-dec-pred b 36 0)))
       (if (or (fx< width 1) (not (fx= (car p) (len b)))) (error "AQL pushdown: bad aggregate")
         (let* ((g (fold-owned snap owned (cdr p) (car bd) (cdr bd)
-                    (lambda ((x GAcc) (vs (vec dbt/DbVal))) -> GAcc (group-step x vs acol gcol width)) (make-gacc (map) (aq/aql-agg-empty) nil)))
+                    (lambda ((x GAcc) (vs (vec dbt/DbVal))) -> GAcc (group-step x vs acol gcol width)) (make-gacc (map) (aq/aql-agg-empty) nil 0)))
                (ps (int-parts (gacc-ints g) (map-keys (gacc-ints g)) (if (gacc-seen g) (list (part-of (dbt/DbNull) (gacc-nul g))) nil))))
           (if (fx> (len ps) (daq-max-groups)) (error "AQL pushdown: too many groups")
             (cat (bytes-byte 0) (bytes-u32 (len ps)) (bytes-concat (part-strs ps nil))))))))
@@ -599,14 +606,41 @@
           ((fx= (i64-vec-ref ok i) 1) (compact xs ok (i64-vec-set out j (i64-vec-ref xs i)) (fx+ i 1) (fx+ j 1)))
           (t (compact xs ok out (fx+ i 1) j))))
 
+  ;; Collect up to need owned pks in [cur, hi] from the (val, pk) index for exact value v, seeking past cursor pk.
+  (def- sidx-eq-pks ((tr bt/OrdTree) (v dbt/DbVal) (owned (fn (i64) bool)) (cur i64) (hi i64) (need i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= need 0) (fx> cur hi)) (reverse acc)
+      (let ((raw (if (fx= cur (dbt/DB-I61-MIN)) (bt/ord-range tr v v 512) (bt/ord-range-after tr v v v (fx- cur 1) 512))))
+        (if (null raw) (reverse acc) (sidx-eq-take tr v owned raw hi need acc)))))
+
+  ;; Filter one ascending pk chunk for sidx-eq-pks, stopping as soon as pk > hi or need reaches 0.
+  (def- sidx-eq-take ((tr bt/OrdTree) (v dbt/DbVal) (owned (fn (i64) bool)) (raw (list i64)) (hi i64) (need i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((or (fx<= need 0) (null raw)) (reverse acc))
+      ((fx> (car raw) hi) (reverse acc))
+      ((null (cdr raw))
+       (let* ((k (car raw)) (ok (funcall owned k)) (acc1 (if ok (cons k acc) acc)) (n1 (if ok (fx- need 1) need)))
+         (if (or (fx<= n1 0) (fx>= k hi)) (reverse acc1) (sidx-eq-pks tr v owned (fx+ k 1) hi n1 acc1))))
+      ((funcall owned (car raw)) (sidx-eq-take tr v owned (cdr raw) hi (fx- need 1) (cons (car raw) acc)))
+      (t (sidx-eq-take tr v owned (cdr raw) hi need acc))))
+
   ;; SIDX: owned KV rows with pk in [cursor, hi] and vlo <= val <= vhi, located through the index and returned in pk
-  ;; order, at most limit per page (more set, cursor at the next match).
+  ;; order, at most limit per page (more set, cursor at the next match). Equality lookups seek by (val, cursor); wide
+  ;; ranges exceeding 65,536 index entries fall back to bounded pk-order cursor scanning to avoid quadratic rescans.
   (def daq-sidx-serve ((snap st/DbSnap) (tr bt/OrdTree) (b str) (owned (fn (i64) bool))) -> str
     (let* ((bd (bounds b)) (limit (rd-u32 b 16)) (vlo (rd-i61 b 20)) (vhi (rd-i61 b 28)))
-      (if (or (fx< limit 1) (fx> limit (daq-scan-limit)) (not (fx= (len b) 36))) (error "AQL pushdown: bad index lookup")
-        (let* ((ks (if (fx> vlo vhi) nil (map-keys (pk-set (bt/ord-range tr (dbt/DbInt vlo) (dbt/DbInt vhi) -1) owned (car bd) (cdr bd) (map)))))
-               (pg (take-pks ks limit nil)))
-          (rows-reply (not (null (cdr pg))) (if (null (cdr pg)) 0 (car (cdr pg))) (pk-rows snap (car pg) nil))))))
+      (cond
+        ((or (fx< limit 1) (fx> limit (daq-scan-limit)) (not (fx= (len b) 36))) (error "AQL pushdown: bad index lookup"))
+        ((fx> vlo vhi) (rows-reply nil 0 nil))
+        ((fx= vlo vhi)
+         (let ((pg (take-pks (sidx-eq-pks tr (dbt/DbInt vlo) owned (car bd) (cdr bd) (fx+ limit 1) nil) limit nil)))
+           (rows-reply (not (null (cdr pg))) (if (null (cdr pg)) 0 (car (cdr pg))) (pk-rows snap (car pg) nil))))
+        (t
+         (let ((raw (bt/ord-range tr (dbt/DbInt vlo) (dbt/DbInt vhi) 65537)))
+           (if (fx> (len raw) 65536)
+             (let ((r (scan-rows snap owned (aq/AqlBetween 1 (dbt/DbInt vlo) (dbt/DbInt vhi)) (car bd) (cdr bd) limit nil)))
+               (rows-reply (fx>= (car r) 0) (if (fx>= (car r) 0) (car r) 0) (reverse (cdr r))))
+             (let* ((ks (map-keys (pk-set raw owned (car bd) (cdr bd) (map)))) (pg (take-pks ks limit nil)))
+               (rows-reply (not (null (cdr pg))) (if (null (cdr pg)) 0 (car (cdr pg))) (pk-rows snap (car pg) nil)))))))))
 
   ;; Owned pks of ps inside [lo, hi] as a set.
   (def- pk-set ((ps (list i64)) (owned (fn (i64) bool)) (lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
