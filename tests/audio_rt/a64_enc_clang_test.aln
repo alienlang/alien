@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/a64_enc_clang_test.aln -- golden Clang AArch64 assembler verification of every instruction
-;;; in `audio_rt.a64_enc` (206 forms) + objdump ADRP page-delta decode (3 forms), negative `!try` & Clang-assembled
+;;; in `audio_rt.a64_enc` (210 forms) + objdump ADRP page-delta decode (3 forms), negative `!try` & Clang-assembled
 ;;; forbidden-opcode rejections (`x18`, SP/ZR misuse, `cset` AL/NV, UNPREDICTABLE pairs, `fmin*`/`fmax*`/`frecpe`/
 ;;; `frsqrte` S/D/H scalar/vector/pairwise/across-lanes, `svc`/`hvc`/`smc`/`brk`/`hlt`/`udf`), `readelf -aW` +
 ;;; AArch64 `objdump -dr` verification of `obj_elf`, live `qemu-aarch64` execution of freestanding
@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.a64_enc :as enc)
+(import audio_rt.a64_buf :as buf)
 (import audio_rt.obj_elf :as oe)
 (import audio_rt.obj_macho :as om)
 
@@ -192,6 +193,10 @@
     (gc "ldp x29, x30, [sp], #64" (enc/enc-ldp-post 29 30 (enc/REG-SP) 64))
     (gc "ldar w0, [x1]" (enc/enc-ldar-w 0 1))
     (gc "stlr w2, [x3]" (enc/enc-stlr-w 2 3))
+    (gc "mrs x10, fpcr" (enc/enc-mrs-fpcr 10))
+    (gc "msr fpcr, x10" (enc/enc-msr-fpcr 10))
+    (gc "mrs x11, fpsr" (enc/enc-mrs-fpsr 11))
+    (gc "msr fpsr, x11" (enc/enc-msr-fpsr 11))
     (gc "ldr s0, [x1, #16]" (enc/enc-ldr-fp-imm 4 0 1 16))
     (gc "str s0, [x1, #16]" (enc/enc-str-fp-imm 4 0 1 16))
     (gc "ldr d2, [x3, #32]" (enc/enc-ldr-fp-imm 8 2 3 32))
@@ -323,7 +328,7 @@
     (gc "uzp1 v6.4s, v7.4s, v8.4s" (enc/enc-vuzp1-4s 6 7 8))
     (gc "uzp2 v9.4s, v10.4s, v11.4s" (enc/enc-vuzp2-4s 9 10 11))))
 
-;; Combined 206-entry golden table covering every production encoder in `audio_rt.a64_enc`.
+;; Combined 210-entry golden table covering every production encoder in `audio_rt.a64_enc`.
 (def- golden-cases () -> (list (pair str i64))
   (append (golden-gpr) (append (golden-mem-fp) (golden-simd))))
 
@@ -355,7 +360,7 @@
           (print-err (cat "[FAIL] forbidden opcode NOT rejected: `" (car names) "` word=" (hex32 w)))
           1)))))
 
-;; Test 1: Clang golden verification (206 encodings) + Clang-assembled forbidden-opcode rejection + ADRP objdump decode.
+;; Test 1: Clang golden verification (210 encodings) + Clang-assembled forbidden-opcode rejection + ADRP objdump decode.
 (def- run-clang-golden ((tdir str) (od-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang")))
     (cond
@@ -481,7 +486,8 @@
                  (must-throw (lambda () -> i64 (enc/enc-vdup-4s-elem 0 1 4)))
                  (must-throw (lambda () -> i64 (enc/enc-vumov-d 0 1 2)))
                  (must-throw (lambda () -> i64 (enc/enc-vins-h-gpr 0 8 1)))
-                 (must-throw (lambda () -> i64 (enc/enc-vfadd-4s 32 0 1))))))
+                 (must-throw (lambda () -> i64 (enc/enc-vfadd-4s 32 0 1)))
+                 (must-throw (lambda () -> i64 (buf/buf-off (buf/b-add-off (buf/buf-new) 0 1 16777216 (enc/REG-ZR))))))))
     (if ok 0 (progn (print-err "[FAIL] a64_enc negative rejection test failed") 1))))
 
 ;; Test 3: `readelf -aW` (checking stderr for zero warnings) + AArch64 `objdump -dr` verification of `obj_elf`.
