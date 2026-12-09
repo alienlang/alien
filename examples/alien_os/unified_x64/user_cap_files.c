@@ -891,7 +891,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                     slot = &g_objs[i];
                     break;
                 }
-            if (!slot) {
+            if (!slot || g_sp3_next_oid > 15ull) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);
                 send_env_reply(rtok, op, CAP_ERR_QUOTA, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
@@ -913,7 +913,12 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             aosb1_leaf_cid(cand.data, cand.data_len, cand.cid);
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
 
+            if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_BEGIN, 3ull, 0ull) < 0) {
+                send_env_reply(rtok, op, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             u16 perr = persist_sp3_create(slot, &cand);
+            (void)sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, 0ull);
             if (perr != CAP_ERR_OK) {
                 u64 outc = (perr == CAP_ERR_LIMIT) ? OUTCOME_CLEAN_NONE : OUTCOME_ISSUED_INDETERMINATE;
                 send_env_reply(rtok, op, perr, outc, op_id, 0, 0);
