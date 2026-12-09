@@ -200,6 +200,7 @@
                          (cat work "/k_kernel.o") (cat work "/k_kdomain.o") (cat work "/k_kdev.o")
                          (cat work "/k_kshell.o") (cat work "/k_kcapstone_reqtpm.o")
                          (cat work "/k_knetbroker.o") (cat work "/k_ktpm.o")
+                         (cat work "/k_kkeystore.o")
                          (cat work "/user_images.o") (cat work "/unified-leaves.o")
                          (cat work "/unified-isa.o") (cat work "/capstone-leaves.o"))
                    "")
@@ -215,6 +216,48 @@
                  (has-sub out "tpm_required")
                  (not (has-sub out "CAPSTONE_STAGE1_OK")))
             "v21_neg10a_require_tpm_downgrade" out)))
+
+;; Run one Wave V2.1-W2/W3 in-guest KVM test mode with a fresh TPM file and expect CAPSTONE_V21_TEST PASS.
+(def- run-v21-w2-mode ((work str) (mode str) (tag str) (tpm-name str)) -> sym (!fs !io !exec)
+  (let* ((tpm (cat work "/" tpm-name))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (_ (sh/exec-timeout 10 nil (list "rm" "-f" tpm) ""))
+         (r (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
+                                "--disk" (cat work "/cap.img")
+                                "--tpm-file" tpm "--tpm-seed" seed
+                                "--capstone-test" mode "--cpus" "1" "--timeout" "15" "--script-text" "")))
+         (out (at r 1)))
+    (report (and (has-sub out "CAPSTONE_V21_TEST PASS") (has-sub out tag)) (cat "v21_" tag) out)))
+
+;; Run Wave V2.1-W2 & W3 live KVM tests (AEAD KATs, CoW, NEG-10b..NEG-13, --inject-pq-reject, CAP-B4).
+(def- check-kvm-v21-w2-w3 ((work str)) -> (list sym) (!fs !io !exec)
+  (let* ((seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (s1 (run-v21-w2-mode work "v21_w2_100" "w2_aead_and_cow_lifecycle" "tpm_w2_100.bin"))
+         (s2 (run-v21-w2-mode work "v21_w2_101" "neg10b_all" "tpm_w2_101.bin"))
+         (s3 (run-v21-w2-mode work "v21_w2_102" "neg11_neg11b_all" "tpm_w2_102.bin"))
+         (s4 (run-v21-w2-mode work "v21_w2_103" "neg12_all" "tpm_w2_103.bin"))
+         (s5 (run-v21-w2-mode work "v21_w2_104" "neg13_all" "tpm_w2_104.bin"))
+         (tpm-pq (cat work "/tpm_w3_pq.bin"))
+         (_ (sh/exec-timeout 10 nil (list "rm" "-f" tpm-pq) ""))
+         (r-pq (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
+                                   "--disk" (cat work "/cap.img")
+                                   "--tpm-file" tpm-pq "--tpm-seed" seed
+                                   "--inject-pq-reject" "--cpus" "1" "--timeout" "10" "--script-text" "")))
+         (out-pq (at r-pq 1))
+         (s6 (report (and (has-sub out-pq "ERR_PQ_SIG")
+                          (not (has-sub out-pq "CAPSTONE_STAGE1_OK")))
+                     "v21_neg13_inject_pq_reject" out-pq))
+         (tpm-b4 (cat work "/tpm_w3_b4.bin"))
+         (_ (sh/exec-timeout 10 nil (list "rm" "-f" tpm-b4) ""))
+         (r-b4 (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
+                                   "--disk" (cat work "/cap.img")
+                                   "--tpm-file" tpm-b4 "--tpm-seed" seed
+                                   "--capstone-test" "v21_w2_105" "--cpus" "1" "--timeout" "15" "--script-text" "")))
+         (out-b4 (at r-b4 1))
+         (s7 (report (and (has-sub out-b4 "CAP_B4_CYCLES")
+                          (has-sub out-b4 "CAPSTONE_V21_TEST PASS cap_b4_bench"))
+                     "v21_cap_b4_bench" out-b4)))
+    (list s1 s2 s3 s4 s5 s6 s7)))
 
 ;; Return the first non-flag argument as WORKDIR, or the default temp directory.
 (def- find-work ((args (list str))) -> str
@@ -254,12 +297,13 @@
              (sts-cli (check-cli work))
              (sts-wire (check-wire-parity))
              (sts-kvm (if has-kvm (check-kvm-v21 work) nil))
+             (sts-w23 (if has-kvm (check-kvm-v21-w2-w3 work) nil))
              (st-req (if has-kvm (check-require-tpm-downgrade work) 'skip))
-             (all (append (list st0 st1 st2) sts-cli sts-wire sts-kvm (list st-req)))
+             (all (append (list st0 st1 st2) sts-cli sts-wire sts-kvm sts-w23 (list st-req)))
              (npass (tally all 'pass))
              (nfail (tally all 'fail))
              (nskip (tally all 'skip)))
         (progn
-          (print (cat "CAPSTONE-V21-W1 SUMMARY: pass=" (str npass)
+          (print (cat "CAPSTONE-V21 SUMMARY: pass=" (str npass)
                       " fail=" (str nfail) " skip=" (str nskip)))
           (if (fx= nfail 0) 0 1))))))

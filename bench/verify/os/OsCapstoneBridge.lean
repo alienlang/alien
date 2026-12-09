@@ -1423,4 +1423,222 @@ theorem ipc_retire32_short_fails (ring : Slice) (src_dom_id src_dom_gen : W)
   unfold ipc_retire32
   simp [hshort]
 
+/-! ## Section 7: Capstone V2.1 Bridge Proofs (`C8..C10` & `OBJ_KEYSTORE = 14`) -/
+
+/-- `OBJ_KEYSTORE = 14` in `kcapstone.h`, disjoint from `0..13` and `OBJ_DOM(d) = 16 + d`. -/
+def objKeystore : Nat := 14
+
+/-- **C5.V21 (`OBJ_KEYSTORE = 14` ObjectTable Disjointness)**:
+`OBJ_KEYSTORE = 14` is disjoint from all V1 non-domain object IDs `0..13` and from `OBJ_DOM(d) = 16 + d` for all `d`. -/
+theorem capstone_c5_keystore_obj_disjoint :
+    objKeystore = 14 ∧
+    (∀ oid ∈ capstoneFixedObjIds, oid ≠ objKeystore) ∧
+    (∀ d : Nat, objKeystore ≠ objDom d) := by
+  refine ⟨rfl, ?_, ?_⟩
+  · intro oid hmem
+    simp only [capstoneFixedObjIds, objConsole, objSpawn, objBlk, objNet, objIrqBlk, objIrqNet,
+      objDma, objShared, objNetbroker, objConsent, objGpu, objInp, objFloor, objKeystore,
+      List.mem_cons, List.not_mem_nil, or_false] at hmem ⊢
+    rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+  · intro d; unfold objKeystore objDom; omega
+
+/-- **C8.1 (`TPM2_Unseal` Requires Open PCR 12, Valid Policy Session & `TPM2_UNSEAL` Command)**:
+over extracted `cap_aosk_fresh_admit`, `mode = 0` admission (`= some 1`) requires
+`hw_frozen = 0`, `pcr12_closed = 0`, `policy_session_valid = 1`, and `cmd_code = 350` (`TPM2_UNSEAL`). -/
+theorem capstone_c8_unseal_requires_pcr12_open_and_policy (args : Slice)
+    (hmode : args.load (0 : W) 0 8 = some (0 : W))
+    (h : cap_aosk_fresh_admit args = some (1 : W)) :
+    (80 : Int) ≤ args.len.toInt ∧
+    ∃ pcr12_closed policy_valid cmd_code hw_frozen : W,
+      args.load (8 : W) 0 8 = some pcr12_closed ∧
+      args.load (16 : W) 0 8 = some policy_valid ∧
+      args.load (24 : W) 0 8 = some cmd_code ∧
+      args.load (72 : W) 0 8 = some hw_frozen ∧
+      hw_frozen = (0 : W) ∧ pcr12_closed = (0 : W) ∧
+      policy_valid = (1 : W) ∧ cmd_code = (350 : W) := by
+  unfold cap_aosk_fresh_admit at h
+  split at h
+  · cases h
+  · rename_i hlen
+    have hlen_ge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+    rw [hmode, Option.bind_some] at h
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    simp only [beq_self_eq_true, ↓reduceIte] at h
+    split at h
+    · rename_i hcond
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+      rcases hcond with ⟨hhw, hpcr, hpol, hcmd⟩
+      exact ⟨hlen_ge, _, _, _, _, by assumption, by assumption, by assumption, by assumption,
+        hhw, hpcr, hpol, hcmd⟩
+    · cases h
+
+/-- **C8.2 (Region-3 Mount Requires Exact `(gen, root)` Match & Verified Live Blocks)**:
+over extracted `cap_aosk_fresh_admit`, `mode = 1` admission (`= some 1`) requires
+`hw_frozen = 0`, `disk_gen = anchor_gen`, `root_match = 1`, and `blocks_all_valid = 1`. -/
+theorem capstone_c8_mount_requires_exact_gen_root (args : Slice)
+    (hmode : args.load (0 : W) 0 8 = some (1 : W))
+    (h : cap_aosk_fresh_admit args = some (1 : W)) :
+    (80 : Int) ≤ args.len.toInt ∧
+    ∃ disk_gen anchor_gen root_match blocks_valid hw_frozen : W,
+      args.load (32 : W) 0 8 = some disk_gen ∧
+      args.load (40 : W) 0 8 = some anchor_gen ∧
+      args.load (48 : W) 0 8 = some root_match ∧
+      args.load (56 : W) 0 8 = some blocks_valid ∧
+      args.load (72 : W) 0 8 = some hw_frozen ∧
+      hw_frozen = (0 : W) ∧ disk_gen = anchor_gen ∧
+      root_match = (1 : W) ∧ blocks_valid = (1 : W) := by
+  unfold cap_aosk_fresh_admit at h
+  split at h
+  · cases h
+  · rename_i hlen
+    have hlen_ge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+    rw [hmode, Option.bind_some] at h
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    have h10 : ((1 : W) == (0 : W)) = false := by decide
+    simp only [h10, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true] at h
+    split at h
+    · rename_i hcond
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+      rcases hcond with ⟨hhw, hgen, hroot, hblk⟩
+      exact ⟨hlen_ge, _, _, _, _, _, by assumption, by assumption, by assumption, by assumption,
+        by assumption, hhw, hgen, hroot, hblk⟩
+    · cases h
+
+/-- **C8.3 (`BOOT-ERR-INDET` Latches Sticky `hw_frozen = true`)**:
+over extracted `cap_aosk_fresh_admit`, `mode = 2` with `outcome_code = 2` (`BOOT-ERR-INDET`)
+or `hw_frozen ≠ 0` always returns `some 1` (`hw_frozen_next = true`). -/
+theorem capstone_c8_indet_latches_frozen (args : Slice)
+    (hlen : BitVec.slt args.len (80 : W) = false)
+    (p1 p2 p3 p4 p5 p6 p7 oc hw : W)
+    (h0 : args.load (0 : W) 0 8 = some (2 : W))
+    (h1 : args.load (8 : W) 0 8 = some p1)
+    (h2 : args.load (16 : W) 0 8 = some p2)
+    (h3 : args.load (24 : W) 0 8 = some p3)
+    (h4 : args.load (32 : W) 0 8 = some p4)
+    (h5 : args.load (40 : W) 0 8 = some p5)
+    (h6 : args.load (48 : W) 0 8 = some p6)
+    (h7 : args.load (56 : W) 0 8 = some p7)
+    (h8 : args.load (64 : W) 0 8 = some oc)
+    (h9 : args.load (72 : W) 0 8 = some hw)
+    (hindet : hw ≠ (0 : W) ∨ oc = (2 : W)) :
+    cap_aosk_fresh_admit args = some (1 : W) := by
+  unfold cap_aosk_fresh_admit
+  simp only [hlen, Bool.false_eq_true, ↓reduceIte, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, Option.bind_some]
+  have h20 : ((2 : W) == (0 : W)) = false := by decide
+  have h21 : ((2 : W) == (1 : W)) = false := by decide
+  simp only [h20, h21, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+  rcases hindet with hne | rfl
+  · have hb : (hw != (0 : W)) = true := bne_iff_ne.mpr hne
+    rw [hb]; rfl
+  · simp
+
+/-- **C9 (`KeystoreCap` Root-21 Admission Refinement)**:
+over extracted `cap_ks_op_admit`, admission (`= some 1`) implies `args.len >= 184`, `hw_frozen = 0`,
+`ks_dead = 0`, `cap_live = 1`, `anc_alive = 1`, exact owner `(dom, gen)` and `slot_epoch` binding,
+and `1 <= op <= 13`. -/
+theorem capstone_c9_ks_op_admit_sound (args : Slice)
+    (h : cap_ks_op_admit args = some (1 : W)) :
+    (184 : Int) ≤ args.len.toInt ∧
+    ∃ op caller_dom caller_gen cap_live anc_alive cap_owner_dom cap_owner_gen
+      cap_slot_ep req_slot_ep hw_frozen ks_dead : W,
+      args.load (0 : W) 0 8 = some op ∧
+      args.load (8 : W) 0 8 = some caller_dom ∧
+      args.load (16 : W) 0 8 = some caller_gen ∧
+      args.load (24 : W) 0 8 = some cap_live ∧
+      args.load (32 : W) 0 8 = some anc_alive ∧
+      args.load (40 : W) 0 8 = some cap_owner_dom ∧
+      args.load (48 : W) 0 8 = some cap_owner_gen ∧
+      args.load (56 : W) 0 8 = some cap_slot_ep ∧
+      args.load (64 : W) 0 8 = some req_slot_ep ∧
+      args.load (160 : W) 0 8 = some hw_frozen ∧
+      args.load (168 : W) 0 8 = some ks_dead ∧
+      hw_frozen = (0 : W) ∧ ks_dead = (0 : W) ∧ cap_live = (1 : W) ∧ anc_alive = (1 : W) ∧
+      cap_owner_dom = caller_dom ∧ cap_owner_gen = caller_gen ∧ cap_slot_ep = req_slot_ep ∧
+      (1 : Int) ≤ op.toInt ∧ op.toInt ≤ 13 := by
+  unfold cap_ks_op_admit at h
+  cases hlen : BitVec.slt args.len (184 : W)
+  · rw [hlen] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+    have hlen_ge : (184 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨op, hop, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨cdom, hcdom, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨cgen, hcgen, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨clive, hclive, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨anc, hanc, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨odom, hodom, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨ogen, hogen, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨cep, hcep, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨rep, hrep, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨hwf, hhwf, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨ksd, hksd, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    cases h1 : (hwf != (0 : W) || (ksd != (0 : W) || (clive != (1 : W) || anc != (1 : W))))
+    · rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at h1
+      rcases h1 with ⟨hhw, hdead, hlive, hanc_ok⟩
+      cases h2 : (odom != cdom || (ogen != cgen || cep != rep))
+      · rw [h2] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at h2
+        rcases h2 with ⟨hdom, hgen, hep⟩
+        cases h3 : (BitVec.slt op (1 : W) || BitVec.slt (13 : W) op)
+        · simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at h3
+          rcases h3 with ⟨hop1, hop13⟩
+          exact ⟨hlen_ge, op, cdom, cgen, clive, anc, odom, ogen, cep, rep, hwf, ksd,
+            hop, hcdom, hcgen, hclive, hanc, hodom, hogen, hcep, hrep, hhwf, hksd,
+            hhw, hdead, hlive, hanc_ok, hdom, hgen, hep, hop1, hop13⟩
+        · rw [h3] at h; simp only [↓reduceIte] at h; cases h
+      · rw [h2] at h; simp only [↓reduceIte] at h; cases h
+    · rw [h1] at h; simp only [↓reduceIte] at h; cases h
+  · rw [hlen] at h; simp only [↓reduceIte] at h; cases h
+
+/-- **C10a (`cap_hybrid_sig_count` Fail-Closed Framing Gate, `CAPSTONE_PQ_STAGE1=1`)**:
+over extracted `cap_hybrid_sig_count`, malformed framing (`frame_ok ≠ 1`) or short buffer (`len < 24`)
+rejects immediately (`= some 0`) before any signature loop. -/
+theorem capstone_c10a_hybrid_sig_frame_check (args : Slice)
+    (hbad : BitVec.slt args.len (24 : W) = true ∨
+      (∃ fok n thr : W,
+        args.load (0 : W) 0 8 = some fok ∧
+        args.load (8 : W) 0 8 = some n ∧
+        args.load (16 : W) 0 8 = some thr ∧
+        fok ≠ (1 : W))) :
+    cap_hybrid_sig_count args = some (0 : W) := by
+  unfold cap_hybrid_sig_count
+  rcases hbad with hshort | ⟨fok, n, thr, h0, h1, h2, hne⟩
+  · rw [hshort]; rfl
+  · cases hlen : BitVec.slt args.len (24 : W)
+    · simp only [Bool.false_eq_true, ↓reduceIte, h0, h1, h2, Option.bind_some]
+      have hb : (fok != (1 : W)) = true := bne_iff_ne.mpr hne
+      rw [hb]; rfl
+    · rfl
+
+/-- **C10b (`cap_classical_sig_count` Fail-Closed Framing Gate, `CAPSTONE_PQ_STAGE1=0`)**:
+over extracted `cap_classical_sig_count`, malformed framing (`frame_ok ≠ 1`) or short buffer (`len < 24`)
+rejects immediately (`= some 0`) before any signature loop. -/
+theorem capstone_c10b_classical_sig_frame_check (args : Slice)
+    (hbad : BitVec.slt args.len (24 : W) = true ∨
+      (∃ fok n thr : W,
+        args.load (0 : W) 0 8 = some fok ∧
+        args.load (8 : W) 0 8 = some n ∧
+        args.load (16 : W) 0 8 = some thr ∧
+        fok ≠ (1 : W))) :
+    cap_classical_sig_count args = some (0 : W) := by
+  unfold cap_classical_sig_count
+  rcases hbad with hshort | ⟨fok, n, thr, h0, h1, h2, hne⟩
+  · rw [hshort]; rfl
+  · cases hlen : BitVec.slt args.len (24 : W)
+    · simp only [Bool.false_eq_true, ↓reduceIte, h0, h1, h2, Option.bind_some]
+      have hb : (fok != (1 : W)) = true := bne_iff_ne.mpr hne
+      rw [hb]; rfl
+    · rfl
+
 end AlienOSCapstoneBridge

@@ -1420,14 +1420,15 @@
           (return 0))
         (return 1)))))
 
-;; Full Capstone Wave 1+2+3 Typed Alien-S leaf module (55 leaves).
+;; Full Capstone Wave 1+2+3+V2.1 Typed Alien-S leaf module (60 leaves).
 (def xa-capstone-mod-src ()
   (append (xa-cap-sha256-k-src) (xa-cap-sha256-core-src) (xa-cap-sha256-api-src)
           (xa-cap-crc-boot-src) (xa-cap-access-src) (xa-cap-ui-src) (xa-cap-ipc32-src)
           (xa-cap-sha512-k01-src) (xa-cap-sha512-k23-src) (xa-cap-sha512-core-src)
           (xa-cap-fe25519-src) (xa-cap-fe25519-pack-src)
           (xa-cap-ed25519-consts-src) (xa-cap-ed25519-curve-src)
-          (xa-cap-net-src)))
+          (xa-cap-net-src)
+          (xa-cap-v21-leaves-src)))
 
 ;; Routine names of the Capstone module in emission order.
 (def xa-capstone-names (routines acc)
