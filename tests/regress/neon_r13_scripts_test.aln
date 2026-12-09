@@ -1543,6 +1543,87 @@
                (cat (nth 1 r-ok) (nth 2 r-ok)))))
     t))
 
+;; Verify [COMPILER-MOD-COUNT] catches stale totals/splits, unsupported Makefile forms, and respects code/comment blocks.
+(def- test-sync-compiler-mod-count-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_comp_mods"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wmk (write-file (cat repo "/Makefile")
+                 "COMPILER_MODULES := $(addprefix src/xa_,a.aln b.aln c.aln acr_one.aln acr_two.aln)\n"))
+         ;; Stale totals and independent valid-total split corruptions across all 6 core docs must fail.
+         (_wrm1 (write-file (cat repo "/README.md")
+                  (cat "# Repo\n\n"
+                       "- **4-module** compiler (**3** core + **2** ACR)\n"
+                       "- 5 Stage-0 compiler sources (`4` core + `2` ACR `xa_acr_*.aln`)\n"
+                       "- See [Docs](docs/README.md).\n")))
+         (_wdr1 (write-file (cat repo "/docs/README.md")
+                  "# Docs\n\n- [ACR](ACR.md)\n- [CLI](cli-and-tooling.md)\n- [Internals](internals.md)\n- [Intro](language-intro.md)\n- 5-module compiler layout (4 core modules plus 1 opt-in ACR modules).\n"))
+         (_wac1 (write-file (cat repo "/docs/ACR.md")
+                  "# ACR\n\n- Modules (`src/`, 1 of 5 `COMPILER_MODULES`).\n"))
+         (_wcl1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                  "# CLI\n\n- Re-assembles from the 4 modules in `COMPILER_MODULES` (`3` core + `2` ACR).\n"))
+         (_win1 (write-file (cat repo "/docs/internals.md")
+                  "# Internals\n\nOrganized into **4 modular `.aln` files** (3 core modules plus 2 opt-in ACR modules).\nRather than listing all 4 modules; `COMPILER_MODULES` is authoritative.\n"))
+         (_wli1 (write-file (cat repo "/docs/language-intro.md")
+                  "# Intro\n\n- The entire 5-module compiler (`3` core + `1` opt-in ACR).\nOne compiler (4 Stage-0 Alien modules: 3 core + 2 opt-in ACR).\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] README.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] README.md:4: stale core compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/README.md:7: stale core compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/README.md:7: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/ACR.md:3: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/cli-and-tooling.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/internals.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/internals.md:4: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/language-intro.md:3: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/language-intro.md:4: stale compiler module count '4'"))
+               "sync-doc-hygiene catches stale compiler totals and independent core/ACR splits across all 6 core docs"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: exact counts pass; indented/blockquoted fences, HTML comments, and unrelated ACR mentions do not trigger.
+         (_wrm2 (write-file (cat repo "/README.md")
+                  (cat "# Repo\n\n"
+                       "- **5-module** compiler (**3** core + **2** ACR) with 4 ACR workers\n"
+                       "- 5 Stage-0 compiler sources (`3` core + `2` ACR `xa_acr_*.aln`)\n"
+                       "<!-- 4-module compiler (2 core + 2 ACR) -->\n\n"
+                       "    ```\n    4-module compiler (2 core + 2 ACR)\n\n"
+                       "> ```txt\n> 4-module compiler (2 core + 2 ACR)\n> ```\n"
+                       "- See [Docs](docs/README.md).\n")))
+         (_wdr2 (write-file (cat repo "/docs/README.md")
+                  "# Docs\n\n- [ACR](ACR.md)\n- [CLI](cli-and-tooling.md)\n- [Internals](internals.md)\n- [Intro](language-intro.md)\n- 5-module compiler layout (3 core modules plus 2 opt-in ACR modules).\n"))
+         (_wac2 (write-file (cat repo "/docs/ACR.md")
+                  "# ACR\n\n- Modules (`src/`, 2 of 5 `COMPILER_MODULES`).\n"))
+         (_wcl2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                  "# CLI\n\n- Re-assembles from the 5 modules in `COMPILER_MODULES` (`3` core + `2` ACR).\n"))
+         (_win2 (write-file (cat repo "/docs/internals.md")
+                  "# Internals\n\nOrganized into **5 modular `.aln` files** (3 core modules plus 2 opt-in ACR modules).\nRather than listing all 5 modules; `COMPILER_MODULES` is authoritative.\n"))
+         (_wli2 (write-file (cat repo "/docs/language-intro.md")
+                  "# Intro\n\n- The entire 5-module compiler (`3` core + `2` opt-in ACR).\nOne compiler (5 Stage-0 Alien modules: 3 core + 2 opt-in ACR).\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes with exact counts, indented/blockquoted fences, and unrelated ACR worker counts"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Partial RHS with trailing token fails closed.
+         (_wmk-part (write-file (cat repo "/Makefile")
+                      "COMPILER_MODULES := $(addprefix src/xa_,a.aln) src/xa_b.aln\n"))
+         (r-part (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-part) 1)
+                              (r13-contains (nth 2 r-part) "[COMPILER-MOD-COUNT] Makefile: failed to parse COMPILER_MODULES"))
+               "sync-doc-hygiene fails closed on partial COMPILER_MODULES RHS"
+               (cat (nth 1 r-part) (nth 2 r-part))))
+         ;; Unsupported += or duplicate assignment fails closed.
+         (_wmk-dup (write-file (cat repo "/Makefile")
+                     "COMPILER_MODULES := $(addprefix src/xa_,a.aln)\nCOMPILER_MODULES += src/xa_b.aln\n"))
+         (r-dup (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-dup) 1)
+                              (r13-contains (nth 2 r-dup) "[COMPILER-MOD-COUNT] Makefile: unsupported or duplicate COMPILER_MODULES assignment"))
+               "sync-doc-hygiene fails closed on unsupported or duplicate COMPILER_MODULES assignment"
+               (cat (nth 1 r-dup) (nth 2 r-dup)))))
+    t))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -1582,6 +1663,7 @@
                  (test-sync-layout-dir-doc root work)
                  (test-sync-rendered-lang-doc root work)
                  (test-sync-rendered-lang-doc-edges root work)
+                 (test-sync-compiler-mod-count-doc root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
                  (test-sync-no-table-policy root work)

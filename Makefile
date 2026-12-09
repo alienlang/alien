@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal test-os-unified verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -941,17 +941,20 @@ test-db-mobile: build/alien-compiler build/alien build/alien-run
 # Run the audio_rt suites and Lean gate in tests/audio_rt/ (docs/ALIEN-AUDIO-DSP-DESIGN.md). Without lean the
 # Lean proofs are skipped with a [SKIP] line; make verify-audio-rt fails closed instead.
 AUDIO_RT_TEST_JOBS ?= 4
-test-audio-rt: build/alien-compiler build/alien build/alien-run
+test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)
 
 # Verify the audio_rt Lean 4 gate (docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4): the generated
 # bench/verify/audio_rt/AdspCertificates.lean must equal the audio_rt.cert rendering of
-# bench/verify/audio_rt/AdspModel.lean.in byte for byte, then pass run_verify.aln --verify-acr-file (Init-only,
-# 0 sorry, every theorem axiom-audited, exact Lean 4.36.0) with negative tests. FAILS, exit 1, if lean is missing.
-verify-audio-rt: build/alien-compiler build/alien build/alien-run
+# bench/verify/audio_rt/AdspModel.lean.in byte for byte, bench/verify/audio_rt/AdspHelpers.lean must match
+# the fresh alien-lean extraction of lib/audio_rt/voice_alloc.aln, and both must pass
+# run_verify.aln --verify-acr-file (0 sorry, every theorem axiom-audited, exact Lean 4.36.0) with negative tests.
+# FAILS, exit 1, if lean is missing.
+verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	test -f bench/verify/audio_rt/AdspCertificates.lean; \
+	test -f bench/verify/audio_rt/AdspHelpers.lean; \
 	build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
 
 # Run AlienDW warehouse regression suite.
@@ -1269,31 +1272,43 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
-# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, and DNS checks). FAILS, exit 1, if lean is missing.
+# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, and NetBroker core checks). FAILS, exit 1, if lean is missing.
 verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln
+	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_test.aln
 
-# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, and DNS.
+# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, and NetBroker core.
 test-aliennet: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln
+	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_test.aln
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
-# lib/os_hal_types.aln, the os_hal_types/os_hal_core unit and adversarial suite, and the modularity suite
-# (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas, zero-crypto-edit).
-test-os-hal: build/alien-compiler build/alien build/alien-run
+# lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
+# os_hal_core unit and adversarial suite, the layer-1 Typed Alien-S leaf verification and execution suite, the
+# modularity suite (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas,
+# zero-crypto-edit), and the firmware-table parser suite.
+test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
+
+# Run the AlienOS unified SMP + Ring-3 KVM suite (D4a MMIO/ISA MIR gate, pre-KVM ELF64/CLI/file guards,
+# Ring-3 AC/DF/UMIP witness, --nosmap/--noumip, watchdog, XSAVE, VirtIO-Blk/Net/GPU/Input, Cap32, IPC, faults).
+test-os-unified: build/alien-compiler build/alien-ir-verify build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_os_unified_test.aln
 
 # Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean)
 # and compiled-binary equivalence + SHA-256 tamper detection (bench/verify/interlock/interlock_fsm.aln).
