@@ -2099,11 +2099,12 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     al_equal(name, "rt_b_bytes_keccak_sponge") ||
     al_equal(name, "rt_b_bytes_sha512") ||
     al_equal(name, "rt_b_bytes_sha384") ||
+    al_equal(name, "rt_b_bytes_sha1") ||
     al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
     al_equal(name, "rt_b_bytes_keccak_xof4x")) {
     return "keccak";
-  } else if (al_equal(name, "rt_b_hmac_sha256")) {
+  } else if (al_equal(name, "rt_b_hmac_sha256") || al_equal(name, "rt_b_bytes_hmac_sha1")) {
     return "hmac";
   } else if (al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param")) {
     return "blake2b";
@@ -2561,6 +2562,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       al_equal(name, "rt_b_bytes_sha512") ||
       al_equal(name, "rt_b_sha256") ||
       al_equal(name, "rt_b_bytes_sha384") ||
+      al_equal(name, "rt_b_bytes_sha1") ||
       al_equal(name, "rt_b_bytes_keccak_f1600_4x")) {
       return int64_t{1};
     } else if (al_equal(name, "rt_b_bytes_keccak_absorb")) {
@@ -2606,9 +2608,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   ), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, int64_t{3}))));
 }
 
-/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-/// key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-/// `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+/// pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+/// hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_hmac(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
   const auto k = xct_base_ids(xct_arg(args, int64_t{0}));
   const auto m = xct_base_ids(xct_arg(args, int64_t{1}));
@@ -2629,7 +2631,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   const auto [mc, mcfx] = xct_rg_read_loop(c1, m, int64_t{16}, nullptr, true);
   const auto c2 = al_if(al_truthy(ks), [&]() { return xct_viol(c1, al_cat(where, ": secret key length passed to ", name)); }, [&]() { return c1; });
   const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret message length passed to ", name)); }, [&]() { return c2; });
-  return std::make_tuple(xct_rg_put(c3, site, nullptr, al_or(kc, [&]() -> AlVal { return mc; }), nullptr, "str"), xct_with_ln(xct_ptr_av(site, "str"), al_put(AlMap{}, int64_t{32}, true)));
+  const auto dlen = (al_equal(name, "rt_b_bytes_hmac_sha1") ? int64_t{20} : int64_t{32});
+  return std::make_tuple(xct_rg_put(c3, site, nullptr, al_or(kc, [&]() -> AlVal { return mc; }), nullptr, "str"), xct_with_ln(xct_ptr_av(site, "str"), al_put(AlMap{}, dlen, true)));
 }
 
 /// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
@@ -2690,9 +2693,11 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   ), xct_with_ln(xct_ptr_av(site, "str"), ln));
 }
 
-/// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+/// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 [[nodiscard]] AlVal xct_hash_ln(std::string name, auto a3) {
-  if (al_equal(name, "rt_b_sha256")) {
+  if (al_equal(name, "rt_b_bytes_sha1")) {
+    return al_put(AlMap{}, int64_t{20}, true);
+  } else if (al_equal(name, "rt_b_sha256")) {
     return al_put(AlMap{}, int64_t{32}, true);
   } else if (al_equal(name, "rt_b_bytes_sha512")) {
     return al_put(AlMap{}, int64_t{64}, true);
