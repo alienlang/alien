@@ -535,12 +535,12 @@
   (cond
     ((and (xa-gtrec-term-p d1) (xa-gtrec-term-p d2)) (xa-gtrec-join-rr d1 d2 dyn strict-p))
     ((xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat (if (xa-gtrec-term-p d1) d1 d2) (car dyn))) (car dyn))
-     (cons (xa-gtyp-mk-or (list d1 d2)) dyn))
+     (cons (xa-gtyp-mk-or-in (list d1 d2) (car dyn)) dyn))
     ((or (equal d1 "map") (equal d2 "map")) (cons "map" dyn))
     ((or (and (pairp d1) (or (equal (car d1) "g") (equal (car d1) "m")) (equal (nth 1 d1) "map"))
          (and (pairp d2) (or (equal (car d2) "g") (equal (car d2) "m")) (equal (nth 1 d2) "map")))
      (cons "map" dyn))
-    ((or (xa-gtyp-or-p d1) (xa-gtyp-or-p d2)) (cons (xa-gtyp-mk-or (list d1 d2)) dyn))
+    ((or (xa-gtyp-or-p d1) (xa-gtyp-or-p d2)) (cons (xa-gtyp-mk-or-in (list d1 d2) (car dyn)) dyn))
     (t (cons nil dyn))))
 
 ;;; ---------------------------------------------------------------------------
@@ -681,6 +681,8 @@
               (ft (nth 2 f))
               (fit (if (equal dd "nil") dyn (xa-gtrec-fits dt ft dyn))))
          (cond
+           ((and (null (nth 1 f)) (xa-gtyp-ja-wash-p dt ft (car dyn)))
+            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn nil))
            ((and (null fit) (null (xa-gtrec-f-rigid-p fv)) (null (xa-gtyp-eff-cast-bad-p ft (car dyn))))
             (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn nil))
            ((null fit)

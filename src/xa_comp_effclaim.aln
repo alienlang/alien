@@ -86,7 +86,7 @@
 
 ;; True when one call argument needs no unification: an expected `any` takes any actual that owes no effect obligation, and an unknown actual meets any expected type that claims nothing.
 (def xa-gtyp-arg-skip-p (ta tk dyn)
-  (or (and (null tk) (null (xa-gtyp-eff-claim-neg-p ta (car dyn))))
+  (or (and (or (null tk) (xa-gtyp-ja-p tk) (xa-gtyp-ea-p tk)) (null (xa-gtyp-eff-claim-neg-p ta (car dyn))))
       (and (null ta) (null (xa-gtyp-eff-cast-bad-p tk (xa-gtyp-absorb-unk-deep tk (car dyn)))))))
 
 ;; True when collapsing `t1` (`("g"/"m" name args)`) to a bare container or nominal name drops a negative effect
@@ -119,13 +119,17 @@
 ;; `r` no longer owes (the gradual join widened it to `any`, a bare `fn` or a bare container): `(if c 1 pure-g)` is no
 ;; `any` for `funcall` to feed, and `(if c (vec 1 2) (make-Box pure-g))` no bare `vec` for `at` to read. A result
 ;; demanding bottom where a side owed the obligation (a function meet taking `(Opt __err__)`) accepts nothing there,
-;; so it stands.
+;; so it stands. When two non-`any` sides widen to `nil`, preserves join-synthesized provenance `("ja" (d1 d2))` so
+;; no enclosing join can later treat that widened `any` as an explicit `any` and wash it into a claiming member.
 (def xa-gtyp-join-keep-neg (r d1 d2 subst)
-  (if (and (or (xa-gtyp-eff-claim-neg-p d1 subst) (xa-gtyp-eff-claim-neg-p d2 subst))
-           (null (xa-gtyp-eff-claim-neg-p r subst))
-           (null (xa-gtyp-bot-pos-loop (list (cons r nil)) subst 0 nil)))
-    (xa-gtyp-mk-or (list d1 d2))
-    r))
+  (cond
+    ((and (or (xa-gtyp-eff-claim-neg-p d1 subst) (xa-gtyp-eff-claim-neg-p d2 subst))
+          (null (xa-gtyp-eff-claim-neg-p r subst))
+          (null (xa-gtyp-bot-pos-loop (list (cons r nil)) subst 0 nil)))
+     (xa-gtyp-mk-or-in (list d1 d2) subst))
+    ((and (null r) (not (null d1)) (not (null d2)))
+     (xa-gtyp-mk-ja (list d1 d2)))
+    (t r)))
 
 ;; `xa-gtyp-join-keep-neg` over a whole branch join of `t1` and `t2`, whose `(type . dyn)` answer is `res`, so every
 ;; arm of `xa-gtyp-join-eval` (`values`, fixed-length vectors, failed variable joins included) keeps the obligation.
@@ -141,7 +145,7 @@
 ;; i64)))`, or an index into a union holding one, would read `f` as `any` for `funcall` to feed an impure callback.
 ;; Slot 0 of a struct or ADT is its tag, which every generated predicate and accessor reads.
 (def xa-gtyp-vecref-neg-chk (hn t0 idx state res)
-  (if (and (null (car res))
+  (if (and (null (xa-gtyp-deref (car res) (car (cdr res))))
            (not (and (equal idx 0) (stringp t0) (xa-typ-is-struct-p t0)))
            (xa-gtyp-eff-claim-neg-p t0 (car (cdr res))))
     (error
@@ -189,11 +193,25 @@
 (def xa-gtyp-any-params (n acc)
   (if (<= n 0) acc (xa-gtyp-any-params (- n 1) (cons nil acc))))
 
-;; Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
+;; Join of an explicit user-written `any` (`("ea")`) with the other branch's type: keeps the claiming side when it owes
+;; a negative effect obligation (after message 18 and positive-claim checks in `xa-gtyp-join-any-keep`), else stays `("ea")`.
+(def xa-gtyp-join-ea (d1 d2 subst)
+  (cond
+    ((and (xa-gtyp-ea-p d1) (xa-gtyp-eff-claim-neg-p d2 subst)) (xa-gtyp-join-any-keep d2 subst))
+    ((and (xa-gtyp-ea-p d2) (xa-gtyp-eff-claim-neg-p d1 subst)) (xa-gtyp-join-any-keep d1 subst))
+    (t (list "ea"))))
+
+;; Join of an inferred/eliminated gradual `any` (`nil`, not user-written `("ea")`) with the other branch's type: when
+;; the other side owes a negative effect obligation, runs `xa-gtyp-join-any-keep`'s guards and materializes the closed
+;; union with opaque `"__unk__"` instead of collapsing to the claiming member; otherwise stays `nil`.
 (def xa-gtyp-join-any-claim (d1 d2 subst)
   (cond
-    ((and (null d1) (xa-gtyp-eff-claim-neg-p d2 subst)) (xa-gtyp-join-any-keep d2 subst))
-    ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst)) (xa-gtyp-join-any-keep d1 subst))
+    ((and (null d1) (xa-gtyp-eff-claim-neg-p d2 subst))
+     (let ((_k (xa-gtyp-join-any-keep d2 subst)))
+       (xa-gtyp-mk-or-in (list "__unk__" d2) subst)))
+    ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst))
+     (let ((_k (xa-gtyp-join-any-keep d1 subst)))
+       (xa-gtyp-mk-or-in (list d1 "__unk__") subst)))
     (t nil)))
 
 ;; The claiming side `d` a join with `any` keeps, once message 18 admits the unknown side flowing into it
@@ -209,13 +227,17 @@
           ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)")))
       d)))
 
-;; Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
-;; it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
-;; positive claim or holds bottom (the unknown side may be returned), else `d`.
-(def xa-gtyp-fold-unk-join (d subst)
+;; Result of a fold (`map-fold`, `pfold`) whose unknown side `u` (`("ea")`, `("ja" ...)`, or `nil`) meets concrete `d`:
+;; an explicit `("ea")` keeps a negative-obligation `d` (`xa-gtyp-join-any-keep`), while `"ja"` or inferred `nil` closes
+;; to an honest union instead of collapsing to `d`; a positive claim or bottom widens to `u`'s kind, else `d`.
+(def xa-gtyp-fold-unk-join (u d subst)
   (cond
-    ((xa-gtyp-eff-claim-neg-p d subst) (xa-gtyp-join-any-claim nil d subst))
-    ((xa-gtyp-claim-bot-p (list d) subst) nil)
+    ((xa-gtyp-eff-claim-neg-p d subst)
+     (cond
+       ((xa-gtyp-ea-p u) (xa-gtyp-join-any-keep d subst))
+       ((xa-gtyp-ja-p u) (xa-gtyp-mk-or-in (list u d) subst))
+       (t (xa-gtyp-join-any-claim nil d subst))))
+    ((xa-gtyp-claim-bot-p (list d) subst) (if (xa-gtyp-ea-p u) (list "ea") nil))
     (t d)))
 
 ;; Refuses calling (`funcall`, `apply`, `spawn` or a direct call, named `hn`) the `functionp`-refined type parameter
@@ -231,11 +253,20 @@
               ", whose instance owes an effect obligation (give the parameter a precise function type)")))))))
     t))
 
-;; Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
-;; `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
-;; `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
+;; Refines a surviving closed-union member under a predicate outcome, matching scalar narrowing: a held `fixnump` makes
+;; `int`, `num`, or `"__unk__"` into `i64`; a held `integerp` / `numberp` makes `num` or `"__unk__"` into `int`; a held
+;; `f64p` / `stringp` / `symbolp` refines `"__unk__"` (and `f64p` refines `num`) to its scalar type; and a failed `f64p`
+;; or `integerp` / `numberp` narrows `num` to the remaining half.
 (def xa-gtyp-or-refine-mem (bn m truth)
   (cond
+    ((and truth (equal m "__unk__"))
+     (cond
+       ((equal bn "fixnump") "i64")
+       ((or (equal bn "integerp") (equal bn "numberp")) "int")
+       ((equal bn "f64p") "f64")
+       ((equal bn "stringp") "str")
+       ((equal bn "symbolp") "sym")
+       (t m)))
     ((and truth (equal bn "fixnump") (or (equal m "int") (equal m "num"))) "i64")
     ((not (equal m "num")) m)
     ((equal bn "f64p") (if truth "f64" "int"))
@@ -275,3 +306,122 @@
                   (cat " expected any, got "
                     (xa-gtyp-fmt-eval ta (car dyn) nil)))))))
         (xa-gtyp-chk-any-args-loop hn (cdr args) state dyn)))))
+
+;; True when `tp` is an explicit user-written gradual `any` term `("ea")`.
+(def xa-gtyp-ea-p (tp)
+  (and (pairp tp) (equal (car tp) "ea")))
+
+;; True when `tp` is a join-synthesized gradual `any` term `("ja" ms)` carrying concrete source members (or `'over`).
+(def xa-gtyp-ja-p (tp)
+  (and (pairp tp) (equal (car tp) "ja")))
+
+;; Records `"nil"` in a join-synthesized `any` accumulator without charging the non-nil member budget.
+(def- xa-gtyp-ja-add-nil (acc)
+  (cond
+    ((or (eq acc 'ea) (eq acc 'any) (eq acc 'over)) acc)
+    ((xa-gtyp-or-member-p "nil" (car acc)) acc)
+    (t (cons (cons "nil" (car acc)) (cdr acc)))))
+
+;; Adds one member to a join-synthesized `any` accumulator `(rev-members . non-nil-count)` capped at `xa-gtyp-or-lim`;
+;; explicit `("ea")` promotes to `'ea`, inferred `nil` poisons to `'any`, and exceeding the budget marks `'over`.
+(def xa-gtyp-ja-add (m acc)
+  (cond
+    ((eq acc 'ea) 'ea)
+    ((xa-gtyp-ea-p m) 'ea)
+    ((eq acc 'any) 'any)
+    ((null m) 'any)
+    ((eq acc 'over) 'over)
+    ((equal m "__err__") acc)
+    ((xa-gtyp-ja-p m)
+     (if (eq (nth 1 m) 'over) 'over (xa-gtyp-ja-add-list (nth 1 m) acc)))
+    ((and (pairp m) (equal (car m) "?"))
+     (xa-gtyp-ja-add (nth 1 m) (xa-gtyp-ja-add-nil acc)))
+    ((and (pairp m) (equal (car m) "or"))
+     (xa-gtyp-ja-add-list (nth 1 m) acc))
+    ((xa-gtyp-or-member-p m (car acc)) acc)
+    ((equal m "nil") (cons (cons "nil" (car acc)) (cdr acc)))
+    ((>= (cdr acc) (xa-gtyp-or-lim)) 'over)
+    (t (cons (cons m (car acc)) (+ (cdr acc) 1)))))
+
+;; Folds a member list into a join-synthesized `any` accumulator.
+(def xa-gtyp-ja-add-list (ms acc)
+  (if (null ms)
+    acc
+    (xa-gtyp-ja-add-list (cdr ms) (xa-gtyp-ja-add (car ms) acc))))
+
+;; Builds a join-synthesized gradual `any` term `("ja" ms)` (or `("ja" 'over)` past the union or deep-size budget,
+;; `("ea")` when poisoned by explicit `any`, or `nil` when poisoned by inferred `nil` or empty).
+(def xa-gtyp-mk-ja (ms)
+  (let ((acc (xa-gtyp-ja-add-list ms (cons nil 0))))
+    (cond
+      ((eq acc 'ea) (list "ea"))
+      ((eq acc 'any) nil)
+      ((eq acc 'over) (list "ja" 'over))
+      ((null (car acc)) nil)
+      (t
+       (let ((rs (reverse (car acc))))
+         (if (> (xa-gtyp-sexp-n (list rs) 0 (xa-gtyp-ja-deep-lim)) (xa-gtyp-ja-deep-lim))
+           (list "ja" 'over)
+           (list "ja" rs)))))))
+
+;; Deep-size cap (cons cells, nested join provenance included) of the member list one `("ja" ms)` may carry; a larger
+;; list collapses to the fail-closed `("ja" 'over)`, so `"ja"` (one node in the size budget) never hides growth.
+(def xa-gtyp-ja-deep-lim () 256)
+
+;; Counts the cons cells of the trees on worklist `stk`, stopping once the count passes `lim`.
+(def xa-gtyp-sexp-n (stk n lim)
+  (cond
+    ((null stk) n)
+    ((> n lim) n)
+    ((pairp (car stk)) (xa-gtyp-sexp-n (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) (+ n 1) lim))
+    (t (xa-gtyp-sexp-n (cdr stk) n lim))))
+
+;; Drops `"nil"` entries from a member list tail-recursively.
+(def- xa-gtyp-drop-nil-loop (ms acc)
+  (cond
+    ((null ms) (reverse acc))
+    ((equal (car ms) "nil") (xa-gtyp-drop-nil-loop (cdr ms) acc))
+    (t (xa-gtyp-drop-nil-loop (cdr ms) (cons (car ms) acc)))))
+
+;; Removes `"nil"` from a join-synthesized `("ja" ms)` term for truthy short-circuit positions (`or` non-last operands
+;; and non-default test-only `cond` clauses), collapsing a lone survivor to itself and an all-`nil` set to `"__err__"`.
+(def xa-gtyp-ja-strip-nil (tp)
+  (if (not (xa-gtyp-ja-p tp))
+    tp
+    (let ((ms (nth 1 tp)))
+      (if (eq ms 'over)
+        tp
+        (let ((rs (xa-gtyp-drop-nil-loop ms nil)))
+          (cond
+            ((null rs) "__err__")
+            ((null (cdr rs)) (car rs))
+            (t (list "ja" rs))))))))
+
+;; Joins two dereferenced branch/slot types when at least one is join-synthesized `("ja" ...)` and neither is explicit
+;; `any` (`("ea")`) or inferred `nil`: materializes the honest closed union when the other side owes a negative effect
+;; obligation, otherwise extends the join-synthesized provenance.
+(def xa-gtyp-join-ja (d1 d2 subst)
+  (cond
+    ((and (xa-gtyp-ja-p d1) (xa-gtyp-ja-p d2)) (xa-gtyp-mk-ja (list d1 d2)))
+    ((or (xa-gtyp-eff-claim-neg-p d1 subst) (xa-gtyp-eff-claim-neg-p d2 subst))
+     (xa-gtyp-mk-or-in (list d1 d2) subst))
+    (t (xa-gtyp-mk-ja (list d1 d2)))))
+
+;; Narrows a join-synthesized `("ja" ms)` local through 1-arg builtin predicate `bn`: container/callable/`pidp` tests
+;; filter `ms` member by member (keeping `"ja"` provenance instead of widening to bare `"pair"`/`"vec"`/`"fn"`, and
+;; leaving `'over` un-widened), while scalar tests narrow like `nil`.
+(def xa-gtyp-narrow-ja-pred (bn inner isopt truth st0)
+  (if (xa-str-in bn "pairp" "vecp" "__xa_plain_vec_p" "mapp" "pvecp" "functionp" "futurep" "pidp")
+    (let ((ms (nth 1 inner)))
+      (cond
+        ((null (pairp ms)) nil)
+        (truth
+         (let ((sel (xa-gtyp-or-filter-may bn ms st0 nil)))
+           (if (null sel) nil (cons t (list "ja" sel)))))
+        (t
+         (let ((sel (xa-gtyp-or-filter-keep bn ms st0 nil)))
+           (cond
+             ((equal sel ms) nil)
+             ((and (null sel) (null isopt)) nil)
+             (t (cons t (list "ja" (if isopt (cons "nil" sel) sel)))))))))
+    (xa-gtyp-narrow-pred-type bn nil truth st0)))
