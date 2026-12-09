@@ -13,7 +13,7 @@
   (import ml.cuda_graph :as cg)
   (import ml.cuda_jagged_attn :as ja)
   (import ml.plan_jagged_wire :as pw)
-  (export jagged-validate-offsets jagged-validate-cu-seqlens
+  (export jagged-validate-offsets jagged-validate-cu-seqlens jagged-ensure-ptx-kernel!
           JaggedBmmPlan make-jaggedbmmplan jaggedbmmplan-p
           jaggedbmmplan-plan-id jaggedbmmplan-kind jaggedbmmplan-dt jaggedbmmplan-off-ty
           jaggedbmmplan-n-inputs jaggedbmmplan-out-shape jaggedbmmplan-kid jaggedbmmplan-kkey
@@ -28,8 +28,9 @@
           jaggedhstulayerweights-w-o jaggedhstulayerweights-b-o
           JaggedHstuStack make-jaggedhstustack jaggedhstustack-p
           jaggedhstustack-cfg jaggedhstustack-gid jaggedhstustack-x-in jaggedhstustack-cu-in
-          jaggedhstustack-x-out jaggedhstustack-o-plan-id jaggedhstustack-split-kid jaggedhstustack-owned-hs
-          jagged-hstu-stack-compile! jagged-hstu-stack-run! jagged-hstu-stack-free!
+          jaggedhstustack-x-out jaggedhstustack-o-plan-id jaggedhstustack-split-kid jaggedhstustack-attn-kid
+          jaggedhstustack-owned-hs
+          jagged-hstu-stack-compile! jagged-hstu-stack-update-cu! jagged-hstu-stack-run! jagged-hstu-stack-free!
           JaggedHstuBwdGraph make-jaggedhstubwdgraph jaggedhstubwdgraph-p jaggedhstubwdgraph-gid
           jagged-hstu-bwd-compile! jagged-hstu-bwd-run! jagged-hstu-bwd-free!)
 
@@ -83,6 +84,23 @@
                   (if (eq (car rl) 'err)
                     rl
                     (cons 'ok (cons (cdr rl) (put kc kkey (cdr rl)))))))))))))
+
+  ;; Loads a raw PTX kernel module once per cache key via rt-kernel-load-ptx,
+  ;; reusing any daemon-resident kernel of the same name via KERNEL_LIST.
+  (def jagged-ensure-ptx-kernel! ((sess rt/RtSession) (kcache any) (kkey str) (ptx str) (bx i64)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let* ((kc (if (null kcache) (map) kcache))
+           (hit (map-get-or kc kkey 0)))
+      (if (fx> hit 0)
+        (cons 'ok (cons hit kc))
+        (let* ((kl (rt/rt-kernel-list sess))
+               (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) kkey 0) 0)))
+          (if (fx> dhit 0)
+            (cons 'ok (cons dhit (put kc kkey dhit)))
+            (let ((rk (rt/rt-kernel-load-ptx sess kkey ptx bx)))
+              (if (eq (car rk) 'err)
+                rk
+                (cons 'ok (cons (cdr rk) (put kc kkey (cdr rk)))))))))))
 
   ;; Pure host-side CSR offsets validator: returns (ok . t) or (err . msg).
   (def jagged-validate-offsets ((offs i64-vec) (b-cnt i64) (total-l i64) (max-seq-len i64)) -> (pair sym any)
@@ -275,7 +293,7 @@
   ;; Compiled CUDA-Graph handle and owned resources for a multi-layer Jagged HSTU stack.
   (struct JaggedHstuStack
     (cfg pw/JaggedHstuCfg) (gid i64) (x-in i64) (cu-in i64) (x-out i64)
-    (o-plan-id i64) (split-kid i64) (owned-hs (list i64)))
+    (o-plan-id i64) (split-kid i64) (attn-kid i64) (owned-hs (list i64)))
 
   ;; Internal shared scratch slots reused across all L layers in inference.
   (struct HstuScratch
@@ -290,23 +308,67 @@
           (let ((_f (free-hs! sess acc))) ra)
           (alloc-many! sess (cdr specs) (cons (cdr ra) acc))))))
 
-  ;; Allocates the 8 shared scratch/output slots for a Jagged HSTU stack.
+  ;; Allocates the 3 shared scratch slots for the fused strided-QKVU fast path (qkvu, attn, gated).
+  (def- alloc-hstu-fast-scratch! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg)) -> (pair sym any) (!io !net !try)
+    (let* ((ds (str (pw/jaggedhstucfg-dt cfg)))
+           (n1 (fx* (pw/jaggedhstucfg-total-l cfg) (pw/jagged-hstu-d-model cfg)))
+           (n4 (fx* 4 n1))
+           (ra (alloc-many! sess (list (cons ds n4) (cons ds n1) (cons ds n1)) nil)))
+      (if (eq (car ra) 'err)
+        ra
+        (let ((hs (cdr ra)))
+          (cons 'ok (cons (make-hstuscratch (at hs 0) 0 0 0 0 (at hs 1) (at hs 2) 0) hs))))))
+
+  ;; Allocates the 7 shared scratch slots for the legacy split4 + ext-hstu-fwd path.
   (def- alloc-hstu-scratch! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg)) -> (pair sym any) (!io !net !try)
     (let* ((ds (str (pw/jaggedhstucfg-dt cfg)))
            (n1 (fx* (pw/jaggedhstucfg-total-l cfg) (pw/jagged-hstu-d-model cfg)))
            (n4 (fx* 4 n1))
            (ra (alloc-many! sess (list (cons ds n4) (cons ds n1) (cons ds n1) (cons ds n1)
-                                       (cons ds n1) (cons ds n1) (cons ds n1) (cons ds n1))
+                                       (cons ds n1) (cons ds n1) (cons ds n1))
                             nil)))
       (if (eq (car ra) 'err)
         ra
         (let ((hs (cdr ra)))
           (cons 'ok (cons (make-hstuscratch (at hs 0) (at hs 1) (at hs 2) (at hs 3)
-                                            (at hs 4) (at hs 5) (at hs 6) (at hs 7))
+                                            (at hs 4) (at hs 5) (at hs 6) 0)
                           hs))))))
 
-  ;; Runs one Jagged HSTU layer (QKVU LT_GEMM -> 4-way split -> HSTU_ATTN_FWD+LN*SiLU(u) -> LT_GEMM_ACC residual).
-  ;; Returns (ok . x-next-handle) or (err . msg).
+  ;; Runs one Jagged HSTU layer on the fused strided-QKVU fast path (4 launches: QKVU -> Flash-HSTU -> Gate-LN -> O-Proj).
+  (def- hstu-run-layer-fast! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (lw JaggedHstuLayerWeights)
+                              (sc HstuScratch) (b-cnt i64) (attn-kid i64) (gate-kid i64) (o-plan-id i64)
+                              (x-cur i64) (cu-in i64)) -> (pair sym any) (!io !net !try)
+    (let* ((tl (pw/jaggedhstucfg-total-l cfg))
+           (d (pw/jaggedhstucfg-head-dim cfg))
+           (dm (pw/jagged-hstu-d-model cfg))
+           (hbq (pw/jaggedhstucfg-has-qkvu-bias cfg))
+           (r1 (lt-gemm! sess (if hbq "bias" "none") x-cur (jaggedhstulayerweights-w-qkvu lw)
+                         (hstuscratch-qkvu sc) tl (fx* 4 dm) dm 0 1
+                         (if hbq (jaggedhstulayerweights-b-qkvu lw) 0))))
+      (if (eq (car r1) 'err)
+        r1
+        (let ((r2 (rt/rt-kernel-launch sess attn-kid (pw/jagged-hstu-attn-grid cfg b-cnt) '(128 1 1) nil
+                                       (pw/jagged-hstu-attn-args cfg b-cnt (hstuscratch-qkvu sc) cu-in
+                                                                 (hstuscratch-attn sc)
+                                                                 (ja/ja-hstu-alpha d)
+                                                                 (ja/ja-hstu-inv-n (pw/jaggedhstucfg-max-seq-len cfg))))))
+          (if (eq (car r2) 'err)
+            r2
+            (let ((r3 (rt/rt-kernel-launch sess gate-kid (pw/jagged-hstu-gate-grid cfg) '(256 1 1) nil
+                                           (pw/jagged-hstu-gate-args cfg (hstuscratch-attn sc) (hstuscratch-qkvu sc)
+                                                                     (jaggedhstulayerweights-gamma lw)
+                                                                     (jaggedhstulayerweights-beta lw)
+                                                                     (hstuscratch-gated sc)))))
+              (if (eq (car r3) 'err)
+                r3
+                (let* ((o-ins (if (pw/jaggedhstucfg-has-o-bias cfg)
+                                (list (hstuscratch-gated sc) (jaggedhstulayerweights-w-o lw)
+                                      x-cur (jaggedhstulayerweights-b-o lw))
+                                (list (hstuscratch-gated sc) (jaggedhstulayerweights-w-o lw) x-cur)))
+                       (r4 (rt/rt-plan-run sess o-plan-id o-ins nil)))
+                  (if (eq (car r4) 'err) r4 (cons 'ok (car (cdr r4))))))))))))
+
+  ;; Runs one Jagged HSTU layer on the legacy path (QKVU -> split4 -> ext HSTU_ATTN_FWD+LN -> LT_GEMM_ACC).
   (def- hstu-run-layer! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (lw JaggedHstuLayerWeights)
                          (sc HstuScratch) (split-kid i64) (o-plan-id i64)
                          (x-cur i64) (cu-in i64)) -> (pair sym any) (!io !net !try)
@@ -344,37 +406,122 @@
                        (r4 (rt/rt-plan-run sess o-plan-id o-ins nil)))
                   (if (eq (car r4) 'err) r4 (cons 'ok (car (cdr r4))))))))))))
 
-  ;; Runs all layers in sequence, returning (ok . (last-x . produced-handles)) or (err . (msg . produced-handles)).
+  ;; Runs all layers in sequence using fast (b-cnt > 0) or legacy (b-cnt == 0) dispatch.
+  ;; Returns (ok . (last-x . produced-handles)) or (err . (msg . produced-handles)).
   (def- hstu-run-layers! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights))
-                          (sc HstuScratch) (split-kid i64) (o-plan-id i64)
+                          (sc HstuScratch) (b-cnt i64) (kid1 i64) (kid2 i64) (o-plan-id i64)
                           (x-cur i64) (cu-in i64) (prod (list i64))) -> (pair sym any) (!io !net !try)
     (if (null layers)
       (cons 'ok (cons x-cur prod))
-      (let ((rl (hstu-run-layer! sess cfg (car layers) sc split-kid o-plan-id x-cur cu-in)))
+      (let ((rl (if (fx> b-cnt 0)
+                  (hstu-run-layer-fast! sess cfg (car layers) sc b-cnt kid1 kid2 o-plan-id x-cur cu-in)
+                  (hstu-run-layer! sess cfg (car layers) sc kid1 o-plan-id x-cur cu-in))))
         (if (eq (car rl) 'err)
           (cons 'err (cons (cdr rl) prod))
-          (hstu-run-layers! sess cfg (cdr layers) sc split-kid o-plan-id (cdr rl) cu-in (cons (cdr rl) prod))))))
+          (hstu-run-layers! sess cfg (cdr layers) sc b-cnt kid1 kid2 o-plan-id
+                            (cdr rl) cu-in (cons (cdr rl) prod))))))
 
-  ;; Captures the L-layer Jagged HSTU forward pass into one CUDA Graph after warmup.
+  ;; Captures the L-layer Jagged HSTU forward pass into one CUDA Graph with zero final copy-into.
+  ;; Returns (ok . (gid . (x-last . produced-handles))) or (err . msg).
   (def- hstu-capture! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights))
-                       (sc HstuScratch) (split-kid i64) (o-plan-id i64)
+                       (sc HstuScratch) (b-cnt i64) (kid1 i64) (kid2 i64) (o-plan-id i64)
                        (x-in i64) (cu-in i64)) -> (pair sym any) (!io !net !try)
     (let ((rb (cg/cg-begin! sess)))
       (if (eq (car rb) 'err)
         rb
-        (let ((rl (hstu-run-layers! sess cfg layers sc split-kid o-plan-id x-in cu-in nil)))
+        (let ((rl (hstu-run-layers! sess cfg layers sc b-cnt kid1 kid2 o-plan-id x-in cu-in nil)))
           (if (eq (car rl) 'err)
             (let ((_e (cg/cg-end! sess)) (_f (free-hs! sess (cdr (cdr rl)))))
               (cons 'err (car (cdr rl))))
             (let* ((x-last (car (cdr rl)))
                    (prod (cdr (cdr rl)))
-                   (cp (cg/cg-copy-into! sess x-last (hstuscratch-x-out sc))))
-              (if (eq (car cp) 'err)
-                (let ((_e (cg/cg-end! sess)) (_f (free-hs! sess prod))) cp)
-                (let ((re (cg/cg-end! sess)))
-                  (if (eq (car re) 'err)
-                    (let ((_f (free-hs! sess prod))) re)
-                    (cons 'ok (cons (cdr re) prod)))))))))))
+                   (re (cg/cg-end! sess)))
+              (if (eq (car re) 'err)
+                (let ((_f (free-hs! sess prod))) re)
+                (cons 'ok (cons (cdr re) (cons x-last prod))))))))))
+
+  ;; Warmup + CUDA-Graph capture helper shared by fast and legacy Jagged HSTU compile paths.
+  (def- hstu-finish-compile! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights))
+                              (x-in i64) (cu-in i64) (b-cnt i64) (kid1 i64) (kid2 i64) (kc1 any)
+                              (sc HstuScratch) (sc-hs (list i64)) (o-pid i64)) -> (pair sym any) (!io !net !try)
+    (let ((rw (hstu-run-layers! sess cfg layers sc b-cnt kid1 kid2 o-pid x-in cu-in nil)))
+      (if (eq (car rw) 'err)
+        (let ((_f1 (free-hs! sess (cdr (cdr rw))))
+              (_f2 (free-hs! sess sc-hs))
+              (_fp (rt/rt-plan-free sess o-pid)))
+          (cons 'err (car (cdr rw))))
+        (let* ((_fw (free-hs! sess (cdr (cdr rw))))
+               (rc (hstu-capture! sess cfg layers sc b-cnt kid1 kid2 o-pid x-in cu-in)))
+          (if (eq (car rc) 'err)
+            (let ((_f2 (free-hs! sess sc-hs))
+                  (_fp (rt/rt-plan-free sess o-pid)))
+              rc)
+            (let* ((gid (car (cdr rc)))
+                   (x-last (car (cdr (cdr rc))))
+                   (prod (cdr (cdr (cdr rc))))
+                   (sp-kid (if (fx> b-cnt 0) 0 kid1))
+                   (at-kid (if (fx> b-cnt 0) kid1 0)))
+              (cons 'ok (cons (make-jaggedhstustack cfg gid x-in cu-in x-last o-pid sp-kid at-kid
+                                                    (append prod sc-hs))
+                              kc1))))))))
+
+  ;; Compiles the fast strided-QKVU Flash-HSTU + Gate-LN path (zero split4, zero tile-map, zero copy-into).
+  (def- hstu-compile-fast! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights))
+                            (x-in i64) (cu-in i64) (kcache any)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((rcu (rt/rt-download-i32 sess cu-in)))
+      (if (eq (car rcu) 'err)
+        rcu
+        (let* ((cu (cdr rcu))
+               (cue (pw/jagged-cu-i32-error cu (pw/jaggedhstucfg-total-l cfg) (pw/jaggedhstucfg-max-seq-len cfg))))
+          (if (not (equal cue ""))
+            (cons 'err (cat "jagged-hstu-stack-compile!: " cue))
+            (let* ((b-cnt (fx- (i32-vec-len cu) 1))
+                   (arch (rt/rt-session-arch sess))
+                   (rka (jagged-ensure-ptx-kernel! sess kcache (pw/jagged-hstu-attn-key cfg)
+                                                   (pw/jagged-hstu-attn-ptx cfg arch) 128)))
+              (if (eq (car rka) 'err)
+                rka
+                (let* ((attn-kid (car (cdr rka)))
+                       (kc1 (cdr (cdr rka)))
+                       (rkg (jagged-ensure-ptx-kernel! sess kc1 (pw/jagged-hstu-gate-key cfg)
+                                                       (pw/jagged-hstu-gate-ptx cfg arch) 256)))
+                  (if (eq (car rkg) 'err)
+                    rkg
+                    (let* ((gate-kid (car (cdr rkg)))
+                           (kc2 (cdr (cdr rkg)))
+                           (rop (rt/rt-plan-create sess (pw/jagged-hstu-o-res-n-inputs cfg) '(0)
+                                                   (pw/jagged-hstu-o-res-plan-lines cfg))))
+                      (if (eq (car rop) 'err)
+                        rop
+                        (let* ((o-pid (cdr rop))
+                               (ras (alloc-hstu-fast-scratch! sess cfg)))
+                          (if (eq (car ras) 'err)
+                            (let ((_fp (rt/rt-plan-free sess o-pid))) ras)
+                            (hstu-finish-compile! sess cfg layers x-in cu-in b-cnt attn-kid gate-kid kc2
+                                                  (car (cdr ras)) (cdr (cdr ras)) o-pid))))))))))))))
+
+  ;; Compiles the legacy split4 + ext-hstu-fwd path (for head-dim=128 or pos-bias-len > 0).
+  (def- hstu-compile-legacy! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights))
+                              (x-in i64) (cu-in i64) (kcache any)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rp0 (ja/ja-prepare-dt! sess (str (pw/jaggedhstucfg-dt cfg)) (pw/jaggedhstucfg-head-dim cfg))))
+      (if (eq (car rp0) 'err)
+        rp0
+        (let* ((dt (pw/jaggedhstucfg-dt cfg))
+               (rk (ensure-kernel! sess kcache (pw/jagged-hstu-split4-key dt) (pw/jagged-hstu-split4-ast dt))))
+          (if (eq (car rk) 'err)
+            rk
+            (let* ((split-kid (car (cdr rk)))
+                   (kc1 (cdr (cdr rk)))
+                   (rop (rt/rt-plan-create sess (pw/jagged-hstu-o-res-n-inputs cfg) '(0)
+                                           (pw/jagged-hstu-o-res-plan-lines cfg))))
+              (if (eq (car rop) 'err)
+                rop
+                (let* ((o-pid (cdr rop))
+                       (ras (alloc-hstu-scratch! sess cfg)))
+                  (if (eq (car ras) 'err)
+                    (let ((_fp (rt/rt-plan-free sess o-pid))) ras)
+                    (hstu-finish-compile! sess cfg layers x-in cu-in 0 split-kid 0 kc1
+                                          (car (cdr ras)) (cdr (cdr ras)) o-pid))))))))))
 
   ;; True when every handle in hs is non-negative (0 = absent, > 0 = daemon slot handle).
   (def- all-nonneg-handles-p ((hs (list i64))) -> bool
@@ -417,7 +564,7 @@
   ;; Returns (ok . (JaggedHstuStack . kcache1)) or (err . msg) with full rollback on any error.
   (def jagged-hstu-stack-compile! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg)
                                    (layers (list JaggedHstuLayerWeights))
-                                   (x-in i64) (cu-in i64) (kcache any)) -> (pair sym any) (!io !fs !net !try)
+                                   (x-in i64) (cu-in i64) (kcache any)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((ce (require-cuda sess "jagged-hstu-stack-compile!"))
           (ve (pw/jagged-hstu-cfg-error cfg))
           (le (hstu-layers-error cfg layers 0)))
@@ -430,42 +577,30 @@
          (cons 'err (cat "jagged-hstu-stack-compile!: expected " (str (pw/jaggedhstucfg-num-layers cfg))
                          " layer weights, got " (str (length layers)))))
         ((not (equal le "")) (cons 'err (cat "jagged-hstu-stack-compile!: " le)))
-        (t
-         (let ((rp0 (ja/ja-prepare-dt! sess (str (pw/jaggedhstucfg-dt cfg)) (pw/jaggedhstucfg-head-dim cfg))))
-           (if (eq (car rp0) 'err)
-             rp0
-             (let* ((dt (pw/jaggedhstucfg-dt cfg))
-                    (rk (ensure-kernel! sess kcache (pw/jagged-hstu-split4-key dt) (pw/jagged-hstu-split4-ast dt))))
-               (if (eq (car rk) 'err)
-                 rk
-                 (let* ((split-kid (car (cdr rk)))
-                        (kc1 (cdr (cdr rk)))
-                        (rop (rt/rt-plan-create sess (pw/jagged-hstu-o-res-n-inputs cfg) '(0)
-                                                (pw/jagged-hstu-o-res-plan-lines cfg))))
-                   (if (eq (car rop) 'err)
-                     rop
-                     (let* ((o-pid (cdr rop))
-                            (ras (alloc-hstu-scratch! sess cfg)))
-                       (if (eq (car ras) 'err)
-                         (let ((_fp (rt/rt-plan-free sess o-pid))) ras)
-                         (let* ((sc (car (cdr ras)))
-                                (sc-hs (cdr (cdr ras)))
-                                (rw (hstu-run-layers! sess cfg layers sc split-kid o-pid x-in cu-in nil)))
-                           (if (eq (car rw) 'err)
-                             (let ((_f1 (free-hs! sess (cdr (cdr rw))))
-                                   (_f2 (free-hs! sess sc-hs))
-                                   (_fp (rt/rt-plan-free sess o-pid)))
-                               (cons 'err (car (cdr rw))))
-                             (let* ((_fw (free-hs! sess (cdr (cdr rw))))
-                                    (rc (hstu-capture! sess cfg layers sc split-kid o-pid x-in cu-in)))
-                               (if (eq (car rc) 'err)
-                                 (let ((_f2 (free-hs! sess sc-hs))
-                                       (_fp (rt/rt-plan-free sess o-pid)))
-                                   rc)
-                                 (cons 'ok (cons (make-jaggedhstustack cfg (car (cdr rc)) x-in cu-in
-                                                                       (hstuscratch-x-out sc) o-pid split-kid
-                                                                       (append (cdr (cdr rc)) sc-hs))
-                                                 kc1))))))))))))))))))
+        ((pw/jagged-hstu-fast-p cfg) (hstu-compile-fast! sess cfg layers x-in cu-in kcache))
+        (t (hstu-compile-legacy! sess cfg layers x-in cu-in kcache)))))
+
+  ;; Validates replay sequence lengths against (total-l, max-seq-len): non-empty, 0 <= l <= max-seq-len, sum == total-l.
+  (def- hstu-lens-error ((lens (list i64)) (i i64) (acc i64) (tl i64) (ms i64)) -> str
+    (cond
+      ((null lens)
+       (cond
+         ((fx= i 0) "lens must be non-empty")
+         ((not (fx= acc tl)) (cat "sum(lens)=" (str acc) " != stack total-l=" (str tl)))
+         (t "")))
+      ((fx< (car lens) 0) (cat "negative sequence length " (str (car lens)) " at index " (str i)))
+      ((fx> (car lens) ms) (cat "sequence length " (str (car lens)) " > max-seq-len " (str ms) " at index " (str i)))
+      ((fx> (car lens) (fx- tl acc)) (cat "sum(lens) exceeds stack total-l=" (str tl)))
+      (t (hstu-lens-error (cdr lens) (fx+ i 1) (fx+ acc (car lens)) tl ms))))
+
+  ;; Updates a compiled JaggedHstuStack's cu_seqlens in place after host-side validation against cfg bounds.
+  (def jagged-hstu-stack-update-cu! ((sess rt/RtSession) (st JaggedHstuStack) (lens (list i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((cfg (jaggedhstustack-cfg st))
+           (ve (hstu-lens-error lens 0 0 (pw/jaggedhstucfg-total-l cfg) (pw/jaggedhstucfg-max-seq-len cfg))))
+      (if (not (equal ve ""))
+        (cons 'err (cat "jagged-hstu-stack-update-cu!: " ve))
+        (ja/ja-update-cu! sess (jaggedhstustack-cu-in st) lens))))
 
   ;; Replays the captured multi-layer Jagged HSTU stack in one CGRAPH_RUN / CGRAPH_RUN_MANY RPC.
   (def jagged-hstu-stack-run! ((sess rt/RtSession) (st JaggedHstuStack) (do-sync bool) (repeat i64))
