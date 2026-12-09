@@ -564,6 +564,7 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 (al_num_eq(argc, 3) or
                     al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-")) or
                     (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0) or
+                    (al_num_eq(argc, 4) and al_equal(xa_bi_name(hn), "u8-vec-fill")) or
                     (al_num_eq(argc, 5) and al_equal(xa_bi_name(hn), "u8-vec-copy-str-2d"))) and
                 (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
                 return xa_air_l_eval_args(
@@ -757,6 +758,8 @@ def xa_air_l_ro_upd_idx(bn, argc):
         return 7
     elif (al_num_eq(argc, 8) and al_equal(bn, "u8-vec-blit-2d")):
         return 0
+    elif (al_num_eq(argc, 5) and al_equal(bn, "u8-vec-copy")):
+        return 0
     elif (al_num_eq(argc, 7) and al_equal(bn, "f32-vec-dot-rows")):
         return 6
     elif (al_num_eq(argc, 6) and
@@ -776,11 +779,11 @@ def xa_air_l_ro_upd_idx(bn, argc):
         return -1
 
 # Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-# `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d`, else f64-vec.
+# `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 def xa_air_l_ro_upd_base(bn):
     if al_equal(bn, "f32-vec-rng-select"):
         return "i32-vec"
-    elif al_equal(bn, "u8-vec-blit-2d"):
+    elif (al_equal(bn, "u8-vec-blit-2d") or al_equal(bn, "u8-vec-copy")):
         return "u8-vec"
     elif (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul") or al_equal(bn, "i64-vec-ecc")):
         return "i64-vec"
@@ -804,9 +807,14 @@ def xa_air_l_uniq_upd_idx(bn, argc):
             al_equal(bn, "f32-vec-set") or
             al_equal(bn, "i32-vec-set") or
             al_equal(bn, "u8-vec-set") or
+            al_equal(bn, "u8-vec-set-u16") or
+            al_equal(bn, "u8-vec-set-u32") or
+            al_equal(bn, "u8-vec-set-u56") or
             al_equal(bn, "u8-vec-copy-str") or
             al_equal(bn, "map-put") or
             al_equal(bn, "ffi-read-f64-vec-into!"))):
+        return 0
+    elif (al_num_eq(argc, 4) and al_equal(bn, "u8-vec-fill")):
         return 0
     elif (al_num_eq(argc, 5) and al_equal(bn, "u8-vec-copy-str-2d")):
         return 0
@@ -930,6 +938,18 @@ def xa_air_l_fbip_upd_lbl(hn, args, env, st):
     elif al_equal(bn, "u8-vec-copy-str-2d"):
         if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
             return "rt_fbip_u8_vec_copy_str_2d"
+        else:
+            return None
+    elif al_equal(bn, "u8-vec-fill"):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
+            return "rt_fbip_u8_vec_fill"
+        else:
+            return None
+    elif (al_equal(bn, "u8-vec-set-u16") or
+        al_equal(bn, "u8-vec-set-u32") or
+        al_equal(bn, "u8-vec-set-u56")):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
+            return ("rt_fbip_" + al_sub((nth(1, xa_builtin_info(bn))), 5, al_len(nth(1, xa_builtin_info(bn)))))
         else:
             return None
     elif al_equal(bn, "ffi-read-f64-vec-into!"):

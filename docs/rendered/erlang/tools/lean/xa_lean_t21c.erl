@@ -1333,7 +1333,14 @@ xal_t21c_audit_vec_kind(E, Vt) ->
                     (H =:= 'i32-vec-set') orelse
                     (H =:= 'i32-vec-add')) of
                     true -> i32vec;
-                    false -> case ((H =:= 'u8-vec-make') orelse (H =:= 'u8-vec-from-list') orelse (H =:= 'u8-vec-set')) of
+                    false -> case ((H =:= 'u8-vec-make') orelse
+                        (H =:= 'u8-vec-from-list') orelse
+                        (H =:= 'u8-vec-set') orelse
+                        (H =:= 'u8-vec-set-u16') orelse
+                        (H =:= 'u8-vec-set-u32') orelse
+                        (H =:= 'u8-vec-set-u56') orelse
+                        (H =:= 'u8-vec-copy') orelse
+                        (H =:= 'u8-vec-fill')) of
                         true -> u8vec;
                         false -> case ((H =:= 'f32-vec-make') orelse
                             (H =:= 'f32-vec-from-list') orelse

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2359,115 +2359,6 @@ func xavA64StepCsFp(ins []any, st []any, dirty int64, saves XaiIntIntMap) (int64
 		return xavA64FpCsReload(xavI2(ins), isStk, alWrap((off + sc)), d1, saves), saves
 	default:
 		return (dirty | xavA64FpCsWmask(ins)), saves
-	}
-}
-
-// Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
-// local
-func xavA64TcBaseOff(base int64, tcPtrs XaiIntIntMap) (bool, int64) {
-	if (base == 28) {
-		return true, 0
-	} else if alHas(tcPtrs, base) {
-		return true, alGet(tcPtrs, base)
-	} else {
-		return nil, 0
-	}
-}
-
-// Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
-// `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
-// local
-func xavA64CheckReservedWrites(ins []any, st []any, wmask int64, strictP bool, fnName string, idx int64) (string, int64) {
-	op := alHead(ins)
-	hpRem := alAt(st, 10)
-	consts := alAt(st, 13)
-	tcPtrs := alAt(st, 14)
-	flags := alAt(st, 20)
-	if (!((wmask & xavBit(18)) == 0)) {
-		return alCat(fnName, "@", alStr(idx), ": forbidden write to platform register x18"), 0
-	} else if (!((wmask & xavBit(28)) == 0)) {
-		return alCat(fnName, "@", alStr(idx), ": forbidden modification of TC register x28"), 0
-	} else if (!((wmask & xavBit(26)) == 0)) {
-		if ((!alTruthy(strictP)) &&
-			(alEq(op, alSym("ldr-x")) || alEq(op, alSym("ldur-x"))) &&
-			(xavI1(ins) == 26)) {
-			isTc, toff := xavA64TcBaseOff(xavI2(ins), tcPtrs)
-			if (alTruthy(isTc) && (alWrap((toff + xavI3(ins))) == 70024)) {
-				return "", 0
-			} else {
-				return alCat(fnName, "@", alStr(idx), ": forbidden modification of heap-limit register x26"), 0
-			}
-		} else {
-			return alCat(fnName, "@", alStr(idx), ": forbidden modification of heap-limit register x26"), 0
-		}
-	} else if (!((wmask & xavBit(27)) == 0)) {
-		if ((alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) &&
-			(xavI1(ins) == 27) &&
-			(xavI2(ins) == 27)) {
-			step := func() any { if alEq(op, alSym("add-i12")) { return alWrap((xavI3(ins) * 4096)) }; return xavI3(ins) }()
-			if ((step <= 0) || (!((step & 7) == 0))) {
-				return alCat(fnName, "@", alStr(idx), ": unaligned or non-positive heap pointer bump on x27"), 0
-			} else if (step > hpRem) {
-				return alCat(fnName, "@", alStr(idx), ": unchecked heap pointer bump on x27 without x26 limit proof"), 0
-			} else {
-				return "", alWrap((hpRem - step))
-			}
-		} else if ((alEq(op, alSym("add-r")) || alEq(op, alSym("add-ext"))) &&
-			(xavI1(ins) == 27) &&
-			(xavI2(ins) == 27) &&
-			alHas(consts, xavI3(ins))) {
-			step := alGet(consts, xavI3(ins))
-			if ((step > 0) && ((step & 7) == 0) && (step <= hpRem)) {
-				return "", alWrap((hpRem - step))
-			} else {
-				return alCat(fnName, "@", alStr(idx), ": unchecked heap pointer bump on x27 without x26 limit proof"), 0
-			}
-		} else if (alEq(op, alSym("mov-rr")) &&
-			(xavI1(ins) == 27) &&
-			(xavI2(ins) < 31) &&
-			(!((alAt(st, 9) & xavBit(xavI2(ins))) == 0))) {
-			return "", 0
-		} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) &&
-			(xavI1(ins) == 27) &&
-			(xavI2(ins) == 0) &&
-			(!((flags & 1) == 0))) {
-			step := func() any { if alEq(op, alSym("add-i12")) { return alWrap((xavI3(ins) * 4096)) }; return xavI3(ins) }()
-			if ((step > 0) && ((step & 7) == 0) && (step <= hpRem)) {
-				return "", alWrap((hpRem - step))
-			} else {
-				return alCat(fnName, "@", alStr(idx), ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0
-			}
-		} else if (alEq(op, alSym("add-r")) &&
-			(xavI1(ins) == 27) &&
-			(xavI2(ins) == 0) &&
-			(!((flags & 1) == 0)) &&
-			alHas(consts, xavI3(ins))) {
-			step := alGet(consts, xavI3(ins))
-			if ((step > 0) && ((step & 7) == 0) && (step <= hpRem)) {
-				return "", alWrap((hpRem - step))
-			} else {
-				return alCat(fnName, "@", alStr(idx), ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0
-			}
-		} else if ((!alTruthy(strictP)) &&
-			(alEq(op, alSym("ldr-x")) || alEq(op, alSym("ldur-x"))) &&
-			(xavI1(ins) == 27)) {
-			isTc, toff := xavA64TcBaseOff(xavI2(ins), tcPtrs)
-			if (alTruthy(isTc) && (alWrap((toff + xavI3(ins))) == 70016)) {
-				return "", 0
-			} else {
-				return alCat(fnName, "@", alStr(idx), ": corrupted heap pointer x27"), 0
-			}
-		} else {
-			return alCat(fnName, "@", alStr(idx), ": corrupted heap pointer x27"), 0
-		}
-	} else {
-		if (alEq(op, alSym("bl")) && alEqual(xavI1(ins), "rt_alloc")) {
-			return "", func() any { if (alHas(consts, 0) && (alGet(consts, 0) > 0)) { return alGet(consts, 0) }; return 0 }()
-		} else if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
-			return "", 0
-		} else {
-			return "", hpRem
-		}
 	}
 }
 
@@ -4913,7 +4804,12 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 			} else if (mirFns == nil) {
 				return true, "OK", alWrap((nfH + nfL)), 0, 0
 			} else {
-				dup := xavA64DupEntryErr(mirFns, map[any]any{}, alEqual(mode, "a64-alien-s"))
+				dup := alOr(
+					xavA64DupEntryErr(mirFns, map[any]any{}, alEqual(mode, "a64-alien-s")),
+					func() any {
+						return func() any { if ((!alTruthy(strictP)) && ((!(hmod == nil)) || (!(lmod == nil)))) { return xavA64CheckUnprivD4aFns(mirFns) }; return nil }()
+					},
+				)
 				if (!(dup == nil)) {
 					return nil, alCat("[", mode, " A64-MIR] ", dup), alWrap((nfH + nfL)), 0, 0
 				} else {

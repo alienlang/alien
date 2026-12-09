@@ -692,6 +692,7 @@ xa_air_l_eval_call_planned(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                                                     ((Argc =:= 3) orelse
                                                                         al_truthy(string_eq_at(xa_bi_name(Hn), 0, "strbuf-")) orelse
                                                                         (xa_air_l_ro_upd_idx(xa_bi_name(Hn), Argc) >= 0) orelse
+                                                                        ((Argc =:= 4) andalso (xa_bi_name(Hn) =:= "u8-vec-fill")) orelse
                                                                         ((Argc =:= 5) andalso (xa_bi_name(Hn) =:= "u8-vec-copy-str-2d"))) andalso
                                                                     (not al_null(xa_air_l_fbip_upd_lbl(Hn, Args, Env, St)))) of
                                                                     true -> xa_air_l_eval_args(
@@ -959,21 +960,24 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
         true -> 7;
         false -> case ((Argc =:= 8) andalso (Bn =:= "u8-vec-blit-2d")) of
             true -> 0;
-            false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
-                true -> 6;
-                false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
-                    true -> 5;
-                    false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
-                        ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
-                        ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
-                        ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
-                        ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
-                        ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
-                        ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
-                        ((Argc =:= 4) andalso
-                            ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
-                        true -> 0;
-                        false -> -1
+            false -> case ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy")) of
+                true -> 0;
+                false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
+                    true -> 6;
+                    false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
+                        true -> 5;
+                        false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
+                            ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
+                            ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
+                            ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
+                            ((Argc =:= 4) andalso
+                                ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
+                            true -> 0;
+                            false -> -1
+                        end
                     end
                 end
             end
@@ -981,11 +985,11 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
     end.
 
 %% Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-%% `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d`, else f64-vec.
+%% `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 xa_air_l_ro_upd_base(Bn) ->
     case (Bn =:= "f32-vec-rng-select") of
         true -> "i32-vec";
-        false -> case (Bn =:= "u8-vec-blit-2d") of
+        false -> case ((Bn =:= "u8-vec-blit-2d") orelse (Bn =:= "u8-vec-copy")) of
             true -> "u8-vec";
             false -> case ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")) of
                 true -> "i64-vec";
@@ -1010,13 +1014,19 @@ xa_air_l_uniq_upd_idx(Bn, Argc) ->
                         (Bn =:= "f32-vec-set") orelse
                         (Bn =:= "i32-vec-set") orelse
                         (Bn =:= "u8-vec-set") orelse
+                        (Bn =:= "u8-vec-set-u16") orelse
+                        (Bn =:= "u8-vec-set-u32") orelse
+                        (Bn =:= "u8-vec-set-u56") orelse
                         (Bn =:= "u8-vec-copy-str") orelse
                         (Bn =:= "map-put") orelse
                         (Bn =:= "ffi-read-f64-vec-into!"))) of
                     true -> 0;
-                    false -> case ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy-str-2d")) of
+                    false -> case ((Argc =:= 4) andalso (Bn =:= "u8-vec-fill")) of
                         true -> 0;
-                        false -> -1
+                        false -> case ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy-str-2d")) of
+                            true -> 0;
+                            false -> -1
+                        end
                     end
                 end
             end
@@ -1148,26 +1158,38 @@ xa_air_l_fbip_upd_lbl(Hn, Args, Env, St) ->
                                 true -> "rt_fbip_u8_vec_copy_str_2d";
                                 false -> nil
                             end;
-                            false -> case (Bn =:= "ffi-read-f64-vec-into!") of
-                                true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "f64-vec") of
-                                    true -> "rt_fbip_ffi_read_f64_vec_into";
+                            false -> case (Bn =:= "u8-vec-fill") of
+                                true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "u8-vec") of
+                                    true -> "rt_fbip_u8_vec_fill";
                                     false -> nil
                                 end;
-                                false -> case (not ((Bn =:= "vec-set") orelse
-                                    (Bn =:= "i64-vec-set") orelse
-                                    (Bn =:= "f64-vec-set") orelse
-                                    (Bn =:= "f32-vec-set") orelse
-                                    (Bn =:= "i32-vec-set") orelse
-                                    (Bn =:= "u8-vec-set") orelse
-                                    (Bn =:= "map-put"))) of
-                                    true -> nil;
-                                    false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
-                                        true -> nil;
-                                        false -> case (Bn =:= "vec-set") of
-                                            true -> "rt_fbip_vec_set";
-                                            false -> case (Bn =:= "map-put") of
-                                                true -> "rt_fbip_map_put";
-                                                false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                                false -> case ((Bn =:= "u8-vec-set-u16") orelse (Bn =:= "u8-vec-set-u32") orelse (Bn =:= "u8-vec-set-u56")) of
+                                    true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "u8-vec") of
+                                        true -> ("rt_fbip_" ++ al_sub(al_nth(1, xa_builtin_info(Bn)), 5, al_len(al_nth(1, xa_builtin_info(Bn)))));
+                                        false -> nil
+                                    end;
+                                    false -> case (Bn =:= "ffi-read-f64-vec-into!") of
+                                        true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "f64-vec") of
+                                            true -> "rt_fbip_ffi_read_f64_vec_into";
+                                            false -> nil
+                                        end;
+                                        false -> case (not ((Bn =:= "vec-set") orelse
+                                            (Bn =:= "i64-vec-set") orelse
+                                            (Bn =:= "f64-vec-set") orelse
+                                            (Bn =:= "f32-vec-set") orelse
+                                            (Bn =:= "i32-vec-set") orelse
+                                            (Bn =:= "u8-vec-set") orelse
+                                            (Bn =:= "map-put"))) of
+                                            true -> nil;
+                                            false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+                                                true -> nil;
+                                                false -> case (Bn =:= "vec-set") of
+                                                    true -> "rt_fbip_vec_set";
+                                                    false -> case (Bn =:= "map-put") of
+                                                        true -> "rt_fbip_map_put";
+                                                        false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                                                    end
+                                                end
                                             end
                                         end
                                     end

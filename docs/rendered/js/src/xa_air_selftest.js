@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3950,7 +3950,33 @@ function xaAirW13bSelftest() {
       ? e5
       : cons("b3-box-placement", e5)
   );
-  const wmod = xaAirParseMod(head(xaStdParseLisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")));
+  const wmod0 = xaAirParseMod(head(xaStdParseLisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
+  const wfn0 = (al_truthy(xaAirErrP(wmod0)) ? null : head(xaAirModFuncs(tail(wmod0))));
+  const wmod = (
+    (wfn0 === null)
+      ? wmod0
+      : xaAirOk(
+        xaAirMkMod(
+          "m",
+          null,
+          [
+            xaAirMkFn(
+              xaAirFnName(wfn0),
+              xaAirFnParams(wfn0),
+              xaAirFnRets(wfn0),
+              xaAirFnEffects(wfn0),
+              xaAirFnCaps(wfn0),
+              xaAirFnBlocks(wfn0),
+              xaAirFnValtbl(wfn0),
+              xaAirFnValord(wfn0),
+              xaAirFnBlkidx(wfn0),
+              ["closed-world"]
+            )
+          ],
+          null
+        )
+      )
+  );
   const umod = xaAirParseMod(head(xaStdParseLisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
   const xao7Min = bytesConcat(["XAO7", bytesU32(0n), xaAirStZeros(88n, null)]);
   const d1 = (al_truthy(xaAirErrP(wmod)) ? "" : xaAirDualAbiDesc(null, tail(wmod), null, "OBJ"));
@@ -3998,11 +4024,118 @@ function xaAirW13bSelftest() {
       ? e7
       : cons("win64-mir-dump-ev", e7)
   );
-  if ((e8 === null)) {
+  const e9 = xaAirW13bVerifySt(e8);
+  if ((e9 === null)) {
     return [true, "xa-air-w13b-selftest"];
   } else {
-    return [null, "xa-air-w13b-selftest", reverse(e8)];
+    return [null, "xa-air-w13b-selftest", reverse(e9)];
   }
+}
+
+/** Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`. */
+function xaAirW13bMkAbiC(fc, cb0, ci0, abiv) {
+  const nb = xaAirMkBlk(
+    0n,
+    "e",
+    xaAirBlkParams(cb0),
+    [
+      xaAirMkInst(
+        xaAirInstDsts(ci0),
+        xaAirInstOp(ci0),
+        xaAirInstArgs(ci0),
+        xaAirInstFacts(ci0),
+        xaAirInstSrc(ci0),
+        [cons("abi", abiv)]
+      )
+    ],
+    xaAirBlkTerm(cb0),
+    null
+  );
+  return xaAirMkFn(
+    xaAirFnName(fc),
+    xaAirFnParams(fc),
+    xaAirFnRets(fc),
+    xaAirFnEffects(fc),
+    xaAirFnCaps(fc),
+    [nb],
+    xaAirFnValtbl(fc),
+    xaAirFnValord(fc),
+    xaAirFnBlkidx(fc),
+    null
+  );
+}
+
+/** M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`. */
+function xaAirW13bVerifySt(acc) {
+  const pRmv = xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))");
+  const pV2 = xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))");
+  const pCw = xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))");
+  const pr = xaAirParseStr("(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))");
+  const fns = (al_truthy(head(pr)) ? xaAirModFuncs(tail(pr)) : null);
+  const fg = nth(0n, fns);
+  const fc = nth(1n, fns);
+  const fgRmv = xaAirMkFn(
+    xaAirFnName(fg),
+    xaAirFnParams(fg),
+    xaAirFnRets(fg),
+    xaAirFnEffects(fg),
+    xaAirFnCaps(fg),
+    xaAirFnBlocks(fg),
+    xaAirFnValtbl(fg),
+    xaAirFnValord(fg),
+    xaAirFnBlkidx(fg),
+    ["closed-world", "raw-mv"]
+  );
+  const cb0 = al_vec_ref(xaAirFnBlocks(fc), 0n);
+  const ci0 = al_vec_ref(xaAirBlkInsts(cb0), 0n);
+  const vMiss = xaAirVerifyMod(xaAirMkMod("m", null, [fgRmv, fc], null));
+  const vBad = xaAirVerifyMod(
+    xaAirMkMod(
+      "m",
+      null,
+      [
+        fgRmv,
+        xaAirW13bMkAbiC(fc, cb0, ci0, [[sym("raw-f64-v2")], [sym("params"), "val"], [sym("rets"), "val", "val"]])
+      ],
+      null
+    )
+  );
+  const vSwap = xaAirVerifyMod(
+    xaAirMkMod(
+      "m",
+      null,
+      [
+        fgRmv,
+        xaAirW13bMkAbiC(fc, cb0, ci0, [[sym("raw-mv")], [sym("rets"), "val"], [sym("params"), "val", "val"]])
+      ],
+      null
+    )
+  );
+  const vStale = xaAirVerifyMod(
+    xaAirMkMod(
+      "m",
+      null,
+      [
+        fg,
+        xaAirW13bMkAbiC(fc, cb0, ci0, [[sym("raw-mv")], [sym("params"), "val"], [sym("rets"), "val", "val"]])
+      ],
+      null
+    )
+  );
+  const e1 = (
+    ((head(pRmv) === null) && (head(pV2) === null) && (head(pCw) === null))
+      ? acc
+      : cons("w13b-reserved-attr-parse", acc)
+  );
+  const e2 = (
+    ((head(vMiss) === null) &&
+      (head(vBad) === null) &&
+      (head(vSwap) === null) &&
+      (head(vStale) === null))
+      ? e1
+      : cons("w13b-verify-abi-mod", e1)
+  );
+  return e2;
 }
 
 /** Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures. */

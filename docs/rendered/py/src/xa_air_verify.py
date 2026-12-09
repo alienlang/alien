@@ -5450,7 +5450,13 @@ def xa_air_verify_mod_ext_opts(mod, allow_priv_p, ext_sigs):
         funcs,
         xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
     )
-    errs = reverse(e2)
+    abi_err = xa_air_w13b_verify_abi_mod(mod)
+    e3 = (
+        e2
+        if (abi_err is None)
+        else cons(("[AIR verify] " + (str(xa_air_mod_name(mod)) + (": " + abi_err))), e2)
+    )
+    errs = reverse(e3)
     return [al_bool((errs is None)), errs]
 
 # Public entry point verifying an unprivileged air-mod record.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -851,6 +851,48 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
             },
             || xav_amir_rt_data_global_p(lbl, c3)
         )
+    }
+}
+
+/// True when x86-64 MIR opcode `op` is a D4a privileged ISA instruction (`in`/`out` 227..232, `rdmsr`/`wrmsr` 233..234, `hlt` 237).
+// local
+fn xav_amir_d4a_priv_op_p(op: i64) -> bool {
+    (((op >= 227) && (op <= 234)) || (op == 237))
+}
+
+/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+// local
+fn xav_amir_unpriv_d4a_insts(insts: Val, fn_name: String, idx: i64) -> Option<String> {
+    if insts.is_none() {
+        None
+    } else {
+        let ins = head(insts);
+        if (pairp(ins) &&
+            al_truthy(&(fixnump(head(ins)))) &&
+            al_truthy(&(xav_amir_d4a_priv_op_p(head(ins))))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden privileged ISA op in unprivileged AIR-bound MIR: ", head(ins).to_string())
+        } else {
+            xav_amir_unpriv_d4a_insts(tail(insts), fn_name, al_wrap((idx + 1)))
+        }
+    }
+}
+
+/// Reject any D4a privileged ISA opcode (`227..234`, `237`) across all MIR entries of an unprivileged AIR-bound dump.
+pub fn xav_amir_check_unpriv_d4a_fns(mir_fns: Val) -> Option<String> {
+    if mir_fns.is_none() {
+        None
+    } else {
+        let fe = head(mir_fns);
+        let e = if (pairp(fe) && (xav_list_len(fe) >= 5) && pairp(nth(4, fe))) {
+            xav_amir_unpriv_d4a_insts(nth(4, fe), (nth(0, fe)).to_string(), 0)
+        } else {
+            None
+        };
+        if (!e.is_none()) {
+            e
+        } else {
+            xav_amir_check_unpriv_d4a_fns(tail(mir_fns))
+        }
     }
 }
 

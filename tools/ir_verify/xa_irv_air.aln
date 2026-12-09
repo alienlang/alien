@@ -2305,7 +2305,12 @@
              (bind (ok-g sigm err-g) (xav-air-collect-sigs fns (map))
                (if (null ok-g)
                  (values nil err-g 0)
-                 (xav-air-verify-fns-loop fns fn-eff-map 0
-                   (vec (xav-air-build-op-map (xav-air-op-rows) (map))
-                        sigm
-                        (xav-air-build-str-set (xav-air-builtin-clo-names) (map)))))))))))))
+                 (bind (ok-f msg-f nf)
+                   (xav-air-verify-fns-loop fns fn-eff-map 0
+                     (vec (xav-air-build-op-map (xav-air-op-rows) (map))
+                          sigm
+                          (xav-air-build-str-set (xav-air-builtin-clo-names) (map))))
+                   (if (null ok-f)
+                     (values nil msg-f nf)
+                     (bind (ok-a msg-a) (xav-t2-check-air-abi-mod mod-form)
+                       (if (null ok-a) (values nil msg-a nf) (values t "OK" nf))))))))))))))

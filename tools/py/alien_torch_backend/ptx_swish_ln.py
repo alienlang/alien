@@ -606,10 +606,14 @@ L_SKIP_MEAN:
 {reduce_ssq}  fma.rn.f32 %f_ssq, %f_ssq, {inv_d_hex}, %f_eps;
   rsqrt.approx.f32 %f_rstd, %f_ssq;
   // 1 Newton-Raphson step for full 24-bit IEEE F32 rsqrt precision: y = y * (1.5 - 0.5*x*y*y)
+  // Guard finite normal ssq: +Inf keeps rstd == 0.0 instead of 0 * (-Inf) = NaN, and a subnormal
+  // ssq (eps below FLT_MIN) keeps the raw estimate instead of overflowing y*y to +Inf.
+  setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;
+  setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;
   mul.f32 %ft0, %f_ssq, 0fBF000000;
   mul.f32 %ft1, %f_rstd, %f_rstd;
   fma.rn.f32 %ft0, %ft0, %ft1, 0f3FC00000;
-  mul.f32 %f_rstd, %f_rstd, %ft0;
+  @%p_t0 mul.f32 %f_rstd, %f_rstd, %ft0;
 
   @!%p_own bra L_NO_STATS;
   shl.b64 %rd_t0, %rd_row, 2;
@@ -1172,10 +1176,12 @@ L_P1B_NR:
 L_P1B_END:
 {_emit_cta_reduce_sum("%f_ssq", "smem_red")}  fma.rn.f32 %f_ssq, %f_ssq, %f_invD, %f_eps;
   rsqrt.approx.f32 %f_rstd, %f_ssq;
+  setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;
+  setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;
   mul.f32 %ft0, %f_ssq, 0fBF000000;
   mul.f32 %ft1, %f_rstd, %f_rstd;
   fma.rn.f32 %ft0, %ft0, %ft1, 0f3FC00000;
-  mul.f32 %f_rstd, %f_rstd, %ft0;
+  @%p_t0 mul.f32 %f_rstd, %f_rstd, %ft0;
 
   @!%p_own bra L_G_NSTAT;
   shl.b64 %rd_t0, %rd_row, 2;
@@ -2051,7 +2057,8 @@ static inline CUresult rt_cuda_swish_ln_bwd_dwdb(
     int64_t M, int64_t D, int64_t tiles, RtSwishLnMode mode
 ) {{
     if (!st || !ss || !ss->initialized || !dy || !x_in || !rstd_f32 || D < 0 || M < 0 ||
-        tiles <= 0 || tiles > 65535LL || (unsigned)mode > 3u || (((int)mode & 2) == 0 && !mean_f32_or_zero))
+        tiles <= 0 || tiles > 65535LL || (unsigned)mode > 3u || (((int)mode & 2) == 0 && !mean_f32_or_zero) ||
+        (dgamma_or_zero && !part_dg_f32) || (dbeta_or_zero && !part_db_f32))
         return RT_SWISHLN_CUDA_EINVAL;
     uint64_t data_al = is_f32 ? 3ULL : 1ULL;
     uint64_t wb_al = wb_is_f32 ? 3ULL : 1ULL;
@@ -2061,7 +2068,7 @@ static inline CUresult rt_cuda_swish_ln_bwd_dwdb(
         (((uint64_t)dgamma_or_zero | (uint64_t)dbeta_or_zero) & out_al) != 0ULL ||
         (((uint64_t)mean_f32_or_zero | (uint64_t)rstd_f32 | (uint64_t)part_dg_f32 | (uint64_t)part_db_f32) & 3ULL) != 0ULL)
         return RT_SWISHLN_CUDA_EINVAL;
-    if (D == 0) return CUDA_SUCCESS;
+    if (D == 0 || (!dgamma_or_zero && !dbeta_or_zero)) return CUDA_SUCCESS;
     int64_t gx1 = (D / 32) + ((D % 32) != 0);
     int64_t gx2 = (D / 256) + ((D % 256) != 0);
     if (gx1 > 0x7FFFFFFFLL || gx2 > 0x7FFFFFFFLL) return RT_SWISHLN_CUDA_EINVAL;

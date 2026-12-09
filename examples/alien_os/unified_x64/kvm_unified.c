@@ -42,14 +42,19 @@ struct hvm_memmap_entry {
     uint64_t addr, size;
     uint32_t type, reserved;
 };
+#define MAX_INP_EVENTS 32
+typedef struct {
+    uint16_t type, code;
+    uint32_t val;
+} InpEv;
 typedef struct {
     int cpus, pin[MAX_CPUS], net_echo, timeout, quiet, blk_delay_ms, mask_smap, mask_umip;
     int capstone, inject_blk_stall_ms, inject_stale_blk_worker;
+    int input_delay_ms, inject_gpu_stall_ms, inject_inp_overflow;
     const char *kernel, *disk, *script_path, *script_text, *scanout_ppm, *kvm_dev;
     const char *floor_file, *capstone_test;
-    uint16_t inp_type, inp_code;
-    uint32_t inp_val;
-    int has_inp_ev;
+    InpEv inp_evs[MAX_INP_EVENTS];
+    int inp_ev_cnt;
 } Opts;
 typedef struct {
     pthread_mutex_t lock;
@@ -98,6 +103,9 @@ typedef struct {
     uint32_t res_len[4], res_w[4], res_h[4], scanout_res;
     uint32_t scanout[VGPU_W * VGPU_H];
     uint64_t flushes;
+    int stall_pending;
+    uint32_t stall_head, stall_used, stall_rtype;
+    uint64_t stall_resp_gpa, stall_deadline_ns, stall_gen;
 } Gpu;
 typedef struct {
     Vdev dev;
@@ -105,6 +113,12 @@ typedef struct {
     uint32_t ev_val;
     int pending;
     uint64_t delivered;
+    /* Capstone ordered multi-event state machine (lock order: gpu.dev.lock -> inp.dev.lock). */
+    int ngroups, group_end[MAX_INP_EVENTS];
+    int next_ev, armed_end, next_group, client_flushed;
+    int timer_active;
+    uint64_t timer_deadline_ns;
+    int overflow_armed, overflow_burst_rem;
 } Inp;
 
 static Vm vm;
@@ -116,7 +130,7 @@ static Gpu gpu;
 static Inp inp;
 static FloorDev floor_dev;
 static atomic_ullong echoed;
-static atomic_int stall_injected, stale_worker_injected;
+static atomic_int stall_injected, stale_worker_injected, gpu_stall_injected;
 static uint64_t kimg_size;
 static uint8_t kimg_sha256[32];
 
@@ -200,8 +214,14 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg3")) return 103;
     if (!strcmp(name, "neg3b_lock")) return 132;
     if (!strcmp(name, "neg3c")) return 133;
+    if (!strcmp(name, "neg3c_w2")) return 134;
     if (!strcmp(name, "neg4")) return 104;
+    if (!strcmp(name, "neg4_gpu")) return 141;
+    if (!strcmp(name, "neg4_gpu_stall")) return 142;
     if (!strcmp(name, "neg5")) return 105;
+    if (!strcmp(name, "neg5_cap32")) return 151;
+    if (!strcmp(name, "neg5_consent")) return 152;
+    if (!strcmp(name, "neg5_nogesture")) return 153;
     if (!strcmp(name, "neg6")) return 106;
     if (!strcmp(name, "neg7")) return 107;
     if (!strcmp(name, "neg7d")) return 174;
@@ -756,22 +776,37 @@ static void *echo_thread(void *arg) {
     }
     return NULL;
 }
+static void inp_on_client_flush(void);
+static void inp_on_overlay_flush(void);
+
 static void gpu_write_ppm(const char *path, const uint32_t *px) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return;
-    fprintf(f, "P6\n%u %u\n255\n", VGPU_W, VGPU_H);
-    for (uint32_t i = 0; i < VGPU_W * VGPU_H; ++i) {
-        uint8_t rgb[3] = {(uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)(px[i])};
-        fwrite(rgb, 1, 3, f);
+    char tmp[PATH_MAX + 32];
+    int tn = snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof tmp) return;
+    (void)unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        (void)unlink(tmp);
+        return;
     }
-    fclose(f);
+    int ok = fprintf(f, "P6\n%u %u\n255\n", VGPU_W, VGPU_H) > 0;
+    for (uint32_t i = 0; ok && i < VGPU_W * VGPU_H; ++i) {
+        uint8_t rgb[3] = {(uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)(px[i])};
+        if (fwrite(rgb, 1, 3, f) != 3) ok = 0;
+    }
+    if (ok && fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) (void)unlink(tmp);
 }
 
 static void gpu_notify(Vdev *v, unsigned qi) {
     Gpu *g = (Gpu *)v;
     if (qi != 0) return;
     Vq *q = &v->q[0];
-    int head, done = 0;
+    int head, done = 0, need_ppm = 0;
     while ((head = vd_pop(v, q)) >= 0) {
         uint64_t ca, ra;
         uint32_t cl, rl;
@@ -852,8 +887,26 @@ static void gpu_notify(Vdev *v, unsigned qi) {
                     memcpy(g->scanout + (VGPU_CLIENT_H + y) * VGPU_W + rx, src + (y * g->res_w[rid] + rx) * 4, rw * 4);
             }
         } else if (ty == VGPU_CMD_RESOURCE_FLUSH && cl >= 48) {
+            uint32_t rid = 0;
+            memcpy(&rid, cmd + 40, 4);
             ++g->flushes;
-            if (opt.scanout_ppm) gpu_write_ppm(opt.scanout_ppm, g->scanout);
+            if (opt.scanout_ppm) need_ppm = 1;
+            if (opt.capstone && opt.inject_gpu_stall_ms > 0 && !g->stall_pending &&
+                !atomic_exchange(&gpu_stall_injected, 1)) {
+                g->stall_pending = 1;
+                g->stall_head = (uint32_t)head;
+                g->stall_used = used;
+                g->stall_rtype = rtype;
+                g->stall_resp_gpa = ra;
+                g->stall_gen = v->reset_gen;
+                g->stall_deadline_ns = now_ns() + (uint64_t)opt.inject_gpu_stall_ms * 1000000ull;
+                ++v->requests;
+                continue;
+            }
+            if (opt.capstone) {
+                if (rid == VGPU_RES_CLIENT) inp_on_client_flush();
+                else if (rid == VGPU_RES_OVERLAY) inp_on_overlay_flush();
+            }
         } else {
             rtype = VGPU_RESP_ERR_INVALID_PARAMETER;
         }
@@ -862,7 +915,18 @@ static void gpu_notify(Vdev *v, unsigned qi) {
         ++v->requests;
         ++done;
     }
+    uint32_t *ppm_snap = NULL;
+    if (need_ppm && opt.scanout_ppm) {
+        ppm_snap = malloc(sizeof g->scanout);
+        if (ppm_snap) memcpy(ppm_snap, g->scanout, sizeof g->scanout);
+    }
     if (done) vd_interrupt(v);
+    if (ppm_snap) {
+        pthread_mutex_unlock(&v->lock);
+        gpu_write_ppm(opt.scanout_ppm, ppm_snap);
+        free(ppm_snap);
+        pthread_mutex_lock(&v->lock);
+    }
 }
 
 static void gpu_reset(Vdev *v) {
@@ -872,36 +936,183 @@ static void gpu_reset(Vdev *v) {
     memset(g->res_w, 0, sizeof g->res_w);
     memset(g->res_h, 0, sizeof g->res_h);
     g->scanout_res = 0;
+    g->stall_pending = 0;
     memset(g->scanout, 0, sizeof g->scanout);
 }
 
+static void inp_build_groups(Inp *in) {
+    in->ngroups = 0;
+    int i = 0;
+    while (i < opt.inp_ev_cnt && in->ngroups < MAX_INP_EVENTS) {
+        if (i + 1 < opt.inp_ev_cnt && opt.inp_evs[i].type == 1 && opt.inp_evs[i + 1].type == 1 &&
+            opt.inp_evs[i].code == opt.inp_evs[i + 1].code && opt.inp_evs[i].val == 1 &&
+            opt.inp_evs[i + 1].val == 0) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+        in->group_end[in->ngroups++] = i;
+    }
+}
+
+static void inp_reset_capstone_state(Inp *in) {
+    in->pending = 0;
+    in->delivered = 0;
+    in->next_ev = 0;
+    in->armed_end = 0;
+    in->next_group = 0;
+    in->client_flushed = 0;
+    in->timer_active = 0;
+    in->timer_deadline_ns = 0;
+    in->overflow_armed = 0;
+    in->overflow_burst_rem = 0;
+    inp_build_groups(in);
+}
+
 static void inp_deliver(Inp *in) {
-    if (!in->pending || !vd_live(&in->dev, 0)) return;
-    Vq *q = &in->dev.q[0];
-    int head = vd_pop(&in->dev, q);
-    if (head < 0) return;
-    uint64_t a;
-    uint32_t l;
-    uint16_t fl, nx;
-    uint8_t *dst = NULL;
-    if (vd_desc(&in->dev, q, (uint32_t)head, &a, &l, &fl, &nx) == 0 && fl == VD_DESC_WRITE && l >= 8)
-        dst = vd_gpa(&in->dev, a, 8);
-    if (!dst) {
-        vd_fault(&in->dev, "bad virtio-input descriptor");
+    if (!vd_live(&in->dev, 0)) return;
+    if (!opt.capstone) {
+        if (!in->pending) return;
+        Vq *q = &in->dev.q[0];
+        int head = vd_pop(&in->dev, q);
+        if (head < 0) return;
+        uint64_t a;
+        uint32_t l;
+        uint16_t fl, nx;
+        uint8_t *dst = NULL;
+        if (vd_desc(&in->dev, q, (uint32_t)head, &a, &l, &fl, &nx) == 0 && fl == VD_DESC_WRITE && l >= 8)
+            dst = vd_gpa(&in->dev, a, 8);
+        if (!dst) {
+            vd_fault(&in->dev, "bad virtio-input descriptor");
+            return;
+        }
+        memcpy(dst, &in->ev_type, 2);
+        memcpy(dst + 2, &in->ev_code, 2);
+        memcpy(dst + 4, &in->ev_val, 4);
+        in->pending = 0;
+        ++in->delivered;
+        vd_push_used(&in->dev, q, (uint32_t)head, 8);
+        vd_interrupt(&in->dev);
         return;
     }
-    memcpy(dst, &in->ev_type, 2);
-    memcpy(dst + 2, &in->ev_code, 2);
-    memcpy(dst + 4, &in->ev_val, 4);
-    in->pending = 0;
-    ++in->delivered;
-    vd_push_used(&in->dev, q, (uint32_t)head, 8);
-    vd_interrupt(&in->dev);
+    Vq *q = &in->dev.q[0];
+    int sent = 0;
+    while (in->overflow_burst_rem > 0 || in->next_ev < in->armed_end) {
+        int head = vd_pop(&in->dev, q);
+        if (head < 0) break;
+        uint64_t a;
+        uint32_t l;
+        uint16_t fl, nx;
+        uint8_t *dst = NULL;
+        if (vd_desc(&in->dev, q, (uint32_t)head, &a, &l, &fl, &nx) == 0 && fl == VD_DESC_WRITE && l >= 8)
+            dst = vd_gpa(&in->dev, a, 8);
+        if (!dst) {
+            vd_fault(&in->dev, "bad virtio-input descriptor");
+            return;
+        }
+        uint16_t ty, co;
+        uint32_t va;
+        if (in->overflow_burst_rem > 0) {
+            ty = 1u;
+            co = 30u; /* KEY_A synthetic burst for NEG-5E ring overflow */
+            va = (uint32_t)(in->overflow_burst_rem & 1);
+            --in->overflow_burst_rem;
+        } else {
+            InpEv ev = opt.inp_evs[in->next_ev++];
+            ty = ev.type;
+            co = ev.code;
+            va = ev.val;
+        }
+        memcpy(dst, &ty, 2);
+        memcpy(dst + 2, &co, 2);
+        memcpy(dst + 4, &va, 4);
+        ++in->delivered;
+        vd_push_used(&in->dev, q, (uint32_t)head, 8);
+        ++sent;
+    }
+    if (sent) vd_interrupt(&in->dev);
 }
+
+/* Called from gpu_notify with gpu.dev.lock held; follows strict lock order gpu.dev.lock -> inp.dev.lock. */
+static void inp_on_client_flush(void) {
+    pthread_mutex_lock(&inp.dev.lock);
+    if (!inp.client_flushed) {
+        inp.client_flushed = 1;
+        if (opt.inject_inp_overflow && !inp.overflow_armed) {
+            inp.overflow_armed = 1;
+            inp.overflow_burst_rem = 48;
+        }
+        if (inp.next_group == 0 && inp.ngroups > 0) {
+            inp.armed_end = inp.group_end[0];
+            inp.next_group = 1;
+        }
+        inp_deliver(&inp);
+    } else if (opt.input_delay_ms == 0 && !inp.timer_active && inp.next_group < inp.ngroups) {
+        inp.armed_end = inp.group_end[inp.next_group++];
+        inp_deliver(&inp);
+    }
+    pthread_mutex_unlock(&inp.dev.lock);
+}
+
+/* Called from gpu_notify with gpu.dev.lock held; cancels and restarts the delayed group timer on each overlay flush. */
+static void inp_on_overlay_flush(void) {
+    pthread_mutex_lock(&inp.dev.lock);
+    if (opt.inject_inp_overflow && !inp.overflow_armed) {
+        inp.overflow_armed = 1;
+        inp.overflow_burst_rem = 48;
+        inp_deliver(&inp);
+    }
+    if (inp.next_group < inp.ngroups) {
+        if (opt.input_delay_ms <= 0) {
+            inp.timer_active = 0;
+            inp.armed_end = inp.group_end[inp.next_group++];
+            inp_deliver(&inp);
+        } else {
+            inp.timer_active = 1;
+            inp.timer_deadline_ns = now_ns() + (uint64_t)opt.input_delay_ms * 1000000ull;
+        }
+    }
+    pthread_mutex_unlock(&inp.dev.lock);
+}
+
+static void *capstone_timer_thread(void *arg) {
+    (void)arg;
+    while (!atomic_load(&vm.stop)) {
+        uint64_t now = now_ns();
+        pthread_mutex_lock(&gpu.dev.lock);
+        if (!atomic_load(&vm.stop) && gpu.stall_pending && now >= gpu.stall_deadline_ns) {
+            gpu.stall_pending = 0;
+            if (gpu.dev.reset_gen == gpu.stall_gen && vd_live(&gpu.dev, 0)) {
+                uint8_t *resp = vd_gpa(&gpu.dev, gpu.stall_resp_gpa, 4);
+                if (resp) memcpy(resp, &gpu.stall_rtype, 4);
+                vd_push_used(&gpu.dev, &gpu.dev.q[0], gpu.stall_head, gpu.stall_used);
+                vd_interrupt(&gpu.dev);
+            }
+        }
+        pthread_mutex_unlock(&gpu.dev.lock);
+
+        pthread_mutex_lock(&inp.dev.lock);
+        if (!atomic_load(&vm.stop) && inp.timer_active && now >= inp.timer_deadline_ns) {
+            inp.timer_active = 0;
+            if (inp.next_group < inp.ngroups) {
+                inp.armed_end = inp.group_end[inp.next_group++];
+                inp_deliver(&inp);
+            }
+        }
+        pthread_mutex_unlock(&inp.dev.lock);
+        usleep(2000);
+    }
+    return NULL;
+}
+
 static void inp_notify(Vdev *v, unsigned qi) {
     if (qi == 0) inp_deliver((Inp *)v);
 }
-static void inp_reset(Vdev *v) { ((Inp *)v)->pending = 1; }
+static void inp_reset(Vdev *v) {
+    Inp *in = (Inp *)v;
+    if (opt.capstone) inp_reset_capstone_state(in);
+    else in->pending = 1;
+}
 
 static void vdev_setup(Vdev *v, const char *name, uint32_t id, uint32_t nq, int gsi,
                        uint64_t dma_lo, uint64_t dma_hi, uint64_t features) {
@@ -1323,6 +1534,7 @@ static void parse_pins(const char *s) {
     if (n == 0 || s[0] == ',' || s[strlen(s) - 1] == ',' || strstr(s, ",,")) usage();
 }
 static void parse_input_event(const char *s) {
+    if (opt.inp_ev_cnt >= MAX_INP_EVENTS) usage();
     const char *c1 = strchr(s, ':');
     if (!c1) usage();
     const char *c2 = strchr(c1 + 1, ':');
@@ -1334,10 +1546,10 @@ static void parse_input_event(const char *s) {
     b0[l0] = 0;
     memcpy(b1, c1 + 1, l1);
     b1[l1] = 0;
-    opt.inp_type = (uint16_t)opt_u64(b0, 0, 65535ull);
-    opt.inp_code = (uint16_t)opt_u64(b1, 0, 65535ull);
-    opt.inp_val = (uint32_t)opt_u64(c2 + 1, 0, 4294967295ull);
-    opt.has_inp_ev = 1;
+    InpEv *ev = &opt.inp_evs[opt.inp_ev_cnt++];
+    ev->type = (uint16_t)opt_u64(b0, 0, 65535ull);
+    ev->code = (uint16_t)opt_u64(b1, 0, 65535ull);
+    ev->val = (uint32_t)opt_u64(c2 + 1, 0, 4294967295ull);
 }
 /* Snapshots a bounded (16 MiB) regular script file completely; O_NONBLOCK avoids blocking on a FIFO. */
 static char *read_text(const char *path, size_t *len) {
@@ -1369,15 +1581,16 @@ static void usage(void) {
     fprintf(stderr,
             "Usage: kvm_unified --kernel ELF [--cpus 1..4] [--disk FILE] [--net-echo] [--pin C0,C1,..]\n"
             "       [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]\n"
-            "       [--scanout-ppm FILE] [--input-event T:C:V] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]\n"
-            "       [--capstone] [--floor-file PATH] [--capstone-test NAME]\n"
-            "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n");
+            "       [--scanout-ppm FILE] [--input-event T:C:V] [--input-delay-ms MS] [--quiet] [--kvm-dev PATH]\n"
+            "       [--nosmap] [--noumip] [--capstone] [--floor-file PATH] [--capstone-test NAME]\n"
+            "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n"
+            "       [--inject-gpu-stall-ms MS] [--inject-inp-overflow]\n");
     exit(2);
 }
 static void parse_args(int argc, char **argv) {
     enum {
-        S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_PIN, S_KVM,
-        S_FLOOR, S_CAPTEST, S_STALL, S_N
+        S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_INPDELAY, S_PIN, S_KVM,
+        S_FLOOR, S_CAPTEST, S_STALL, S_GPUSTALL, S_N
     };
     int seen[S_N] = {0};
     opt.cpus = 1;
@@ -1390,16 +1603,19 @@ static void parse_args(int argc, char **argv) {
                    : !strcmp(a, "--script") ? S_SCRIPT : !strcmp(a, "--script-text") ? S_TEXT
                    : !strcmp(a, "--timeout") ? S_TIMEOUT : !strcmp(a, "--blk-delay-ms") ? S_DELAY
                    : !strcmp(a, "--scanout-ppm") ? S_PPM : !strcmp(a, "--input-event") ? S_INP
+                   : !strcmp(a, "--input-delay-ms") ? S_INPDELAY
                    : !strcmp(a, "--pin") ? S_PIN : !strcmp(a, "--kvm-dev") ? S_KVM
                    : !strcmp(a, "--floor-file") ? S_FLOOR : !strcmp(a, "--capstone-test") ? S_CAPTEST
-                   : !strcmp(a, "--inject-blk-stall-ms") ? S_STALL : -1;
+                   : !strcmp(a, "--inject-blk-stall-ms") ? S_STALL
+                   : !strcmp(a, "--inject-gpu-stall-ms") ? S_GPUSTALL : -1;
         if (!strcmp(a, "--net-echo")) opt_flag(&opt.net_echo);
         else if (!strcmp(a, "--quiet")) opt_flag(&opt.quiet);
         else if (!strcmp(a, "--nosmap")) opt_flag(&opt.mask_smap);
         else if (!strcmp(a, "--noumip")) opt_flag(&opt.mask_umip);
         else if (!strcmp(a, "--capstone")) opt_flag(&opt.capstone);
         else if (!strcmp(a, "--inject-stale-blk-worker")) opt_flag(&opt.inject_stale_blk_worker);
-        else if (slot < 0 || !v || seen[slot]++) usage();
+        else if (!strcmp(a, "--inject-inp-overflow")) opt_flag(&opt.inject_inp_overflow);
+        else if (slot < 0 || !v || (slot != S_INP && seen[slot]++)) usage();
         else {
             ++i;
             switch (slot) {
@@ -1412,17 +1628,22 @@ static void parse_args(int argc, char **argv) {
             case S_DELAY: opt.blk_delay_ms = opt_int(v, 0, 5000); break;
             case S_PPM: opt.scanout_ppm = opt_path(v); break;
             case S_INP: parse_input_event(v); break;
+            case S_INPDELAY: opt.input_delay_ms = opt_int(v, 0, 5000); break;
             case S_PIN: parse_pins(v); break;
             case S_FLOOR: opt.floor_file = opt_path(v); break;
             case S_CAPTEST: opt.capstone_test = opt_path(v); break;
             case S_STALL: opt.inject_blk_stall_ms = opt_int(v, 0, 5000); break;
+            case S_GPUSTALL: opt.inject_gpu_stall_ms = opt_int(v, 0, 5000); break;
             default: opt.kvm_dev = opt_path(v); break;
             }
         }
     }
     if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]))
         usage();
-    if (!opt.capstone && (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test)) usage();
+    if (!opt.capstone &&
+        (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test || seen[S_INPDELAY] ||
+         seen[S_GPUSTALL] || opt.inject_inp_overflow || opt.inp_ev_cnt > 1))
+        usage();
     if (opt.capstone_test) {
         size_t n = strlen(opt.capstone_test);
         if (n == 0 || n >= 64) usage();
@@ -1466,10 +1687,14 @@ static int devices_create(int sv[2]) {
     gpu.dev.notify = gpu_notify;
     gpu.dev.reset = gpu_reset;
     vdev_setup(&inp.dev, "virtio-input", 18, 1, GSI_INP, G_DMA_INP_LO, G_DMA_INP_HI, VD_FEATURES);
-    inp.ev_type = opt.has_inp_ev ? opt.inp_type : 1u;
-    inp.ev_code = opt.has_inp_ev ? opt.inp_code : 28u;
-    inp.ev_val = opt.has_inp_ev ? opt.inp_val : 1u;
-    inp.pending = 1;
+    if (opt.capstone) {
+        inp_reset_capstone_state(&inp);
+    } else {
+        inp.ev_type = opt.inp_ev_cnt > 0 ? opt.inp_evs[0].type : 1u;
+        inp.ev_code = opt.inp_ev_cnt > 0 ? opt.inp_evs[0].code : 28u;
+        inp.ev_val = opt.inp_ev_cnt > 0 ? opt.inp_evs[0].val : 1u;
+        inp.pending = 1;
+    }
     inp.dev.notify = inp_notify;
     inp.dev.reset = inp_reset;
     return 0;
@@ -1503,10 +1728,11 @@ int main(int argc, char **argv) {
     int rc = vm_create(), sv[2];
     if (rc) return rc;
     if (devices_create(sv) != 0) return 1;
-    pthread_t bt = 0, rt, et;
+    pthread_t bt = 0, rt, et, ct = 0;
     if ((opt.disk && pthread_create(&bt, NULL, blk_thread, NULL) != 0) ||
         pthread_create(&rt, NULL, net_rx_thread, NULL) != 0 ||
-        pthread_create(&et, NULL, echo_thread, (void *)(intptr_t)sv[1]) != 0)
+        pthread_create(&et, NULL, echo_thread, (void *)(intptr_t)sv[1]) != 0 ||
+        (opt.capstone && pthread_create(&ct, NULL, capstone_timer_thread, NULL) != 0))
         return perror("pthread_create"), 1;
     if (pthread_barrier_init(&vm.start, NULL, (unsigned)vm.ncpu + 1) != 0) return perror("pthread_barrier_init"), 1;
     for (int i = 0; i < vm.ncpu; ++i)
@@ -1530,6 +1756,7 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&blk.dev.lock);
         pthread_join(bt, NULL);
     }
+    if (ct) pthread_join(ct, NULL);
     pthread_join(rt, NULL);
     pthread_join(et, NULL);
     pthread_mutex_lock(&com1.lock);

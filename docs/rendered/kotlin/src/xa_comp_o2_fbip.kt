@@ -577,6 +577,9 @@ fun xaO2FbipBodyMaskLoop(stk: Any?, fname: Any?, mask: Any?): Any? {
                             hn == "f32-vec-set" ||
                             hn == "i32-vec-set" ||
                             hn == "u8-vec-set" ||
+                            hn == "u8-vec-set-u16" ||
+                            hn == "u8-vec-set-u32" ||
+                            hn == "u8-vec-set-u56" ||
                             hn == "f64-vec-axpy") -> {
                             m1 or 4L
                         }
@@ -881,7 +884,8 @@ fun xaO2FreshVecP(expr: Any?, shad: Any?, mod: Any?): Any? {
                 argc == 3L -> {
                     return xaStrIn(
                         hn, "i64-vec-set", "vec-set", "f64-vec-set", "f64-vec-axpy", "f32-vec-set",
-                        "i32-vec-set", "u8-vec-set"
+                        "i32-vec-set", "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32",
+                        "u8-vec-set-u56"
                     )
                 }
                 else -> {
@@ -1036,7 +1040,7 @@ fun xaO2VlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
                 when {
                     xaStrIn(
                         hn, "i64-vec-ref", "vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref",
-                        "u8-vec-ref", "at"
+                        "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "at"
                     ) != null -> {
                         if (xaO2IsVarP(args.first, active) != null) {
                             return Pair(true, Pair(listOf(nth(1L, args), null, active, shad), rem))
@@ -1104,7 +1108,10 @@ fun xaO2VlinSelfArgK(ak: Any?, active: Any?, shad: Any?, funs: Any?): Any? {
                     op == "put" ||
                     op == "f32-vec-set" ||
                     op == "i32-vec-set" ||
-                    op == "u8-vec-set") -> {
+                    op == "u8-vec-set" ||
+                    op == "u8-vec-set-u16" ||
+                    op == "u8-vec-set-u32" ||
+                    op == "u8-vec-set-u56") -> {
                     if (xaO2IsVarP(args.first, active) != null) {
                         return Pair(1L, listOf(nth(1L, args), nth(2L, args)))
                     } else {

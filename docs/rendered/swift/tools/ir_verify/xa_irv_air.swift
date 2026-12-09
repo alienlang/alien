@@ -1995,8 +1995,16 @@ func xavAirBuiltinCloNames() -> XaiStrList {
         "i64-vec-radix-part8",
         "u8-vec-adc-rows",
         "u8-vec-blit-2d",
+        "u8-vec-copy",
         "u8-vec-copy-str-2d",
+        "u8-vec-fill",
         "u8-vec-hamming-rows",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "uring-close",
         "uring-open",
         "uring-ring-pread-u8",
@@ -3947,12 +3955,22 @@ func xavAirVerifyModOpts(_ modForm: Any?, _ allowEmpty: Bool) -> Any? {
                 if okG == nil {
                     return (nil, errG, 0)
                 } else {
-                    return xavAirVerifyFnsLoop(
+                    let (okF, msgF, nf) = xavAirVerifyFnsLoop(
                         fns,
                         fnEffMap,
                         0,
                         [xavAirBuildOpMap(xavAirOpRows(), [:]), sigm, xavAirBuildStrSet(xavAirBuiltinCloNames(), [:])]
                     )
+                    if okF == nil {
+                        return (nil, msgF, nf)
+                    } else {
+                        let (okA, msgA) = xavT2CheckAirAbiMod(modForm)
+                        if okA == nil {
+                            return (nil, msgA, nf)
+                        } else {
+                            return (true, "OK", nf)
+                        }
+                    }
                 }
             }
         }
