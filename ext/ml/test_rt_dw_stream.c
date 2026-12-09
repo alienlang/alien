@@ -11,6 +11,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <float.h>
 #include <math.h>
 #include <pthread.h>
@@ -317,6 +318,24 @@ static void check_sources(void) {
     }
     CHECK(rt_dw_stream_destroy(st) == RT_DW_OK); /* Writer still open. */
     CHECK(close(sockets[1]) == 0);
+
+    /* Pipe stop_fd wake: caller's O_NONBLOCK flag is NOT mutated, and partial header with writer
+     * kept open must still wake cleanly on destroy without deadlock. */
+    int p2[2];
+    CHECK(pipe(p2) == 0);
+    int pflags_before = fcntl(p2[0], F_GETFL, 0);
+    CHECK(pflags_before >= 0 && (pflags_before & O_NONBLOCK) == 0);
+    src = rt_dw_source_fd_open(p2[0]);
+    CHECK(src.read_batch != NULL);
+    int pflags_after = fcntl(p2[0], F_GETFL, 0);
+    CHECK(pflags_after >= 0 && (pflags_after & O_NONBLOCK) == 0);
+    CHECK(close(p2[0]) == 0);
+    st = open_stream(src, c);
+    CHECK(rt_dw_stream_acquire_gpu_batch(st, 0, &v) == RT_DW_AGAIN);
+    uint8_t partial[3] = {0x41, 0x4c, 0x44};
+    write_all(p2[1], partial, sizeof(partial), sizeof(partial));
+    CHECK(rt_dw_stream_destroy(st) == RT_DW_OK);
+    CHECK(close(p2[1]) == 0);
 }
 
 static void expect_end(const uint8_t *p, size_t n, rt_dw_stream_config_t c, int expected, bool prefix) {
@@ -370,6 +389,20 @@ static void check_invalid(void) {
     rt_dw_stream_t *st = NULL;
     c.max_sparse_ids = UINT64_C(0x10000000a);
     c.sparse_offset_dtype = RT_FFI_I32;
+    CHECK(rt_dw_stream_create(&st, src, &c) == RT_DW_LIMIT && !st);
+    /* Large 64-bit counts and multiplication overflows must fail with RT_DW_LIMIT before narrowing. */
+    c.sparse_offset_dtype = RT_FFI_I64;
+    c.max_sparse_ids = UINT64_MAX;
+    CHECK(rt_dw_stream_create(&st, src, &c) == RT_DW_LIMIT && !st);
+    c.max_sparse_ids = 6;
+    c.max_uhm_ids = UINT64_MAX;
+    CHECK(rt_dw_stream_create(&st, src, &c) == RT_DW_LIMIT && !st);
+    c.max_uhm_ids = 16;
+    c.batch_size = UINT32_MAX;
+    CHECK(rt_dw_stream_create(&st, src, &c) == RT_DW_LIMIT && !st);
+    c.batch_size = 65536;
+    c.n_uhm_seqs = 65536;
+    c.uhm_max_len = UINT32_MAX;
     CHECK(rt_dw_stream_create(&st, src, &c) == RT_DW_LIMIT && !st);
     src.close(src.ctx);
     /* Zero-optional-dimension config with minimal 124-byte frame (1 leading sparse offset). */
@@ -563,11 +596,115 @@ static bool check_gpu(void) {
     return true;
 }
 
+#ifndef RT_DW_TEST_LINKED
+static unsigned mock_memfree_slabs_calls = 0;
+static unsigned mock_memfree_stage_calls = 0;
+static unsigned mock_memfree_host_calls = 0;
+static unsigned mock_stream_destroy_calls = 0;
+static unsigned mock_module_unload_calls = 0;
+static unsigned mock_event_destroy_calls = 0;
+static bool mock_ctx_dead = false;
+static CUcontext mock_ctx_val = (CUcontext)(uintptr_t)0x1234;
+static const CUdeviceptr mock_slabs_ptr = (CUdeviceptr)0x100000;
+static const CUdeviceptr mock_stage_ptr = (CUdeviceptr)0x200000;
+
+static CUresult mock_cuCtxGetCurrent(CUcontext *out) {
+    if (mock_ctx_dead) return 1;
+    *out = mock_ctx_val;
+    return CUDA_SUCCESS;
+}
+static CUresult mock_cuEventRecord_fail(CUevent ev, CUstream s) { (void)ev; (void)s; return 1; }
+static CUresult mock_cuStreamSynchronize_ok(CUstream s) { (void)s; return CUDA_SUCCESS; }
+static CUresult mock_cuMemFree_track(CUdeviceptr p) {
+    if (p == mock_slabs_ptr) ++mock_memfree_slabs_calls;
+    else if (p == mock_stage_ptr) ++mock_memfree_stage_calls;
+    return CUDA_SUCCESS;
+}
+static CUresult mock_cuMemFreeHost_track(void *p) {
+    ++mock_memfree_host_calls;
+    free(p);
+    return CUDA_SUCCESS;
+}
+static CUresult mock_cuStreamDestroy_track(CUstream s) { (void)s; ++mock_stream_destroy_calls; return CUDA_SUCCESS; }
+static CUresult mock_cuModuleUnload_track(CUmodule m) { (void)m; ++mock_module_unload_calls; return CUDA_SUCCESS; }
+static CUresult mock_cuEventDestroy_track(CUevent e) { (void)e; ++mock_event_destroy_calls; return CUDA_SUCCESS; }
+
+static void check_faulted_cuda_release_destroy(void) {
+    for (unsigned dead_ctx = 0; dead_ctx < 2; ++dead_ctx) {
+        rt_dw_stream_config_t c = config(RT_DW_CPU, 0, RT_FFI_I32);
+        uint8_t data[CAP];
+        size_t n = make_frame(data, &c, 0);
+        rt_dw_stream_t *st = open_stream(rt_dw_source_mem_open(data, n), c);
+        rt_dw_gpu_slab_t v;
+        CHECK(next(st, 0, &v) == RT_DW_OK);
+        /* Inject a failing CUDA event record while a batch is leased. */
+        mock_memfree_slabs_calls = 0;
+        mock_memfree_stage_calls = 0;
+        mock_memfree_host_calls = 0;
+        mock_stream_destroy_calls = 0;
+        mock_module_unload_calls = 0;
+        mock_event_destroy_calls = 0;
+        mock_ctx_dead = dead_ctx != 0;
+        void *saved_host_ring = NULL;
+        pthread_mutex_lock(&st->mutex);
+        saved_host_ring = st->host_ring;
+        st->cu.lib = dlopen(NULL, RTLD_NOW | RTLD_LOCAL);
+        CHECK(st->cu.lib != NULL);
+        st->cu.ctx = mock_ctx_val;
+        st->cu.slabs = mock_slabs_ptr;
+        st->cu.stage = mock_stage_ptr;
+        st->cu.copy = (CUstream)(uintptr_t)0x3000;
+        st->cu.module = (CUmodule)(uintptr_t)0x4000;
+        st->cu.input_done = (CUevent)(uintptr_t)0x5000;
+        st->output[0].ready = (CUevent)(uintptr_t)0x5001;
+        st->output[1].ready = (CUevent)(uintptr_t)0x5002;
+        st->cu.cuCtxGetCurrent = mock_cuCtxGetCurrent;
+        st->cu.cuEventRecord = mock_cuEventRecord_fail;
+        st->cu.cuStreamSynchronize = mock_cuStreamSynchronize_ok;
+        st->cu.cuMemFree = mock_cuMemFree_track;
+        st->cu.cuMemFreeHost = mock_cuMemFreeHost_track;
+        st->cu.cuStreamDestroy = mock_cuStreamDestroy_track;
+        st->cu.cuModuleUnload = mock_cuModuleUnload_track;
+        st->cu.cuEventDestroy = mock_cuEventDestroy_track;
+        pthread_mutex_unlock(&st->mutex);
+        CHECK(rt_dw_stream_release_gpu_batch(st, &v) == RT_DW_CUDA_ERROR);
+        /* Wait for uploader to finish and verify final_status was NOT overwritten with RT_DW_STOPPED. */
+        pthread_mutex_lock(&st->mutex);
+        while (!st->finished) pthread_cond_wait(&st->change, &st->mutex);
+        int observed_final = st->final_status;
+        pthread_mutex_unlock(&st->mutex);
+        CHECK(observed_final == RT_DW_CUDA_ERROR);
+        CHECK(rt_dw_stream_acquire_gpu_batch(st, 0, &v) == RT_DW_CUDA_ERROR);
+        /* Destroy must NOT deadlock in RT_DW_BUSY and must quarantine OUT_FAULTED slabs. */
+        CHECK(rt_dw_stream_destroy(st) == RT_DW_CUDA_ERROR);
+        CHECK(mock_memfree_slabs_calls == 0);
+        if (!dead_ctx) {
+            CHECK(mock_memfree_host_calls == 1);
+            CHECK(mock_memfree_stage_calls == 1);
+            CHECK(mock_stream_destroy_calls == 1);
+            CHECK(mock_module_unload_calls == 1);
+            CHECK(mock_event_destroy_calls == 2); /* input_done + non-faulted output[1].ready */
+        } else {
+            CHECK(mock_memfree_host_calls == 0);
+            CHECK(mock_memfree_stage_calls == 0);
+            CHECK(mock_stream_destroy_calls == 0);
+            CHECK(mock_module_unload_calls == 0);
+            CHECK(mock_event_destroy_calls == 0);
+            free(saved_host_ring);
+        }
+    }
+    puts("[PASS] faulted CUDA release/destroy: preserves final_status, drains safe resources, quarantines OUT_FAULTED slabs");
+}
+#endif
+
 int main(void) {
     refs();
     check_sources();
     check_custom();
     check_invalid();
+#ifndef RT_DW_TEST_LINKED
+    check_faulted_cuda_release_destroy();
+#endif
     puts("[PASS] CPU: file, pipe, socket, memory/custom sources, ring wrap, parity and malformed frames");
     const char *required = getenv("RT_DW_REQUIRE_CUDA");
     if (!check_gpu() && required && strcmp(required, "1") == 0) {

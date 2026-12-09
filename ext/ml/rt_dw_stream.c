@@ -26,7 +26,7 @@
 
 typedef struct { size_t at[RT_DW_COLUMNS], bytes; } DwLayout;
 typedef struct { uint8_t *data; size_t sparse_ids, uhm_ids; } DwHost;
-enum { OUT_FREE, OUT_FILL, OUT_READY, OUT_LEASED };
+enum { OUT_FREE, OUT_FILL, OUT_READY, OUT_LEASED, OUT_FAULTED };
 typedef struct {
     rt_dw_gpu_slab_t view;
     int state;
@@ -90,7 +90,7 @@ struct rt_dw_stream {
     pthread_mutex_t mutex;
     pthread_cond_t change;
     pthread_t producer, uploader;
-    bool started, have_producer, have_uploader, stopping, input_ended, finished;
+    bool started, have_producer, have_uploader, stopping, input_ended, finished, cuda_faulted;
     uint64_t produced, host_done, published, acquired;
     int input_status, final_status;
 };
@@ -139,10 +139,21 @@ void rt_dw_uhm_ref(int64_t *out, size_t max_len, const int64_t *ids, size_t len)
     if (take < max_len) memset(out + take, 0, (max_len - take) * sizeof(*out));
 }
 
+static bool dw_u64_to_size(uint64_t x, size_t *out) {
+    if (x > (uint64_t)SIZE_MAX) return false;
+    *out = (size_t)x;
+    return true;
+}
+
 static bool dw_mul(size_t a, size_t b, size_t *out) {
     if (a && b > SIZE_MAX / a) return false;
     *out = a * b;
     return true;
+}
+
+static bool dw_mul_u64_to_size(uint64_t a, uint64_t b, size_t *out) {
+    if (a && b > UINT64_MAX / a) return false;
+    return dw_u64_to_size(a * b, out);
 }
 
 static bool dw_layout_add(DwLayout *l, unsigned col, size_t count, unsigned width) {
@@ -161,23 +172,29 @@ static int dw_plan(rt_dw_stream_t *st, const rt_dw_stream_config_t *c) {
         (!c->n_tables && c->max_sparse_ids) || (!c->n_uhm_seqs && c->max_uhm_ids) ||
         c->max_frame_bytes < RT_DW_HEADER_BYTES) return RT_DW_INVALID;
     st->offset_width = c->sparse_offset_dtype == RT_FFI_I32 ? 4 : 8;
+    size_t max_sparse_sz = 0, max_uhm_sz = 0;
     if (c->max_frame_bytes > (size_t)PTRDIFF_MAX || c->max_uhm_ids > DW_MAX_TENSOR_BYTES / 8 ||
         c->max_sparse_ids > DW_MAX_TENSOR_BYTES / 8 ||
+        !dw_u64_to_size(c->max_sparse_ids, &max_sparse_sz) ||
+        !dw_u64_to_size(c->max_uhm_ids, &max_uhm_sz) ||
+        max_sparse_sz > SIZE_MAX / 8 || max_uhm_sz > SIZE_MAX / 8 ||
+        ((uint64_t)c->d_dense + (uint64_t)c->n_tables) > (uint64_t)(SIZE_MAX / 8) ||
+        ((uint64_t)c->d_dense + (uint64_t)c->n_tables) > DW_MAX_TENSOR_BYTES / 8 ||
         (st->offset_width == 4 && c->max_sparse_ids > INT32_MAX) ||
-        !dw_mul(c->batch_size, c->d_dense, &st->dense) ||
-        !dw_mul(c->batch_size, c->n_tables, &st->sparse_rows) || st->sparse_rows == SIZE_MAX ||
-        !dw_mul(c->batch_size, c->n_uhm_seqs, &st->uhm_rows) || st->uhm_rows == SIZE_MAX ||
-        !dw_mul(st->uhm_rows, c->uhm_max_len, &st->uhm_cells) ||
-        !dw_mul(c->batch_size, c->n_task_labels, &st->labels)) return RT_DW_LIMIT;
-    size_t in_counts[] = {st->dense, st->sparse_rows + 1, (size_t)c->max_sparse_ids,
-                          st->uhm_rows + 1, (size_t)c->max_uhm_ids, st->labels, st->labels};
+        !dw_mul_u64_to_size(c->batch_size, c->d_dense, &st->dense) ||
+        !dw_mul_u64_to_size(c->batch_size, c->n_tables, &st->sparse_rows) || st->sparse_rows == SIZE_MAX ||
+        !dw_mul_u64_to_size(c->batch_size, c->n_uhm_seqs, &st->uhm_rows) || st->uhm_rows == SIZE_MAX ||
+        !dw_mul_u64_to_size(st->uhm_rows, c->uhm_max_len, &st->uhm_cells) ||
+        !dw_mul_u64_to_size(c->batch_size, c->n_task_labels, &st->labels)) return RT_DW_LIMIT;
+    size_t in_counts[] = {st->dense, st->sparse_rows + 1, max_sparse_sz,
+                          st->uhm_rows + 1, max_uhm_sz, st->labels, st->labels};
     unsigned in_width[] = {4, st->offset_width, 8, 8, 8, 4, 4};
     for (unsigned i = 0; i < RT_DW_COLUMNS; ++i) {
         if (!dw_layout_add(&st->input_layout, i, in_counts[i], in_width[i])) return RT_DW_LIMIT;
         if ((i == RT_DW_DENSE || i == RT_DW_SPARSE_IDS || i == RT_DW_UHM_LENGTHS || i == RT_DW_UHM_IDS) &&
             !dw_layout_add(&st->stage_layout, i, in_counts[i], in_width[i])) return RT_DW_LIMIT;
     }
-    size_t out_counts[] = {st->dense, st->sparse_rows + 1, (size_t)c->max_sparse_ids,
+    size_t out_counts[] = {st->dense, st->sparse_rows + 1, max_sparse_sz,
                            st->uhm_cells, st->labels, st->labels};
     unsigned out_width[] = {2, st->offset_width, 8, 8, 4, 4};
     for (unsigned i = 0; i < RT_DW_ARGS; ++i)
@@ -259,14 +276,16 @@ static int dw_decode(rt_dw_stream_t *st, DwHost *h, const uint8_t *p, size_t n) 
         if (dw_le(p + 16 + 4 * i, 4) != shape[i]) return RT_DW_FORMAT;
     uint64_t sparse = dw_le(p + 40, 8), uhm = dw_le(p + 48, 8);
     if (sparse > st->cfg.max_sparse_ids || uhm > st->cfg.max_uhm_ids) return RT_DW_LIMIT;
-    const size_t count[] = {st->dense, st->sparse_rows + 1, (size_t)sparse, st->uhm_rows,
-                            (size_t)uhm, st->labels, st->labels};
+    size_t sparse_sz = 0, uhm_sz = 0;
+    if (!dw_u64_to_size(sparse, &sparse_sz) || !dw_u64_to_size(uhm, &uhm_sz)) return RT_DW_LIMIT;
+    const size_t count[] = {st->dense, st->sparse_rows + 1, sparse_sz, st->uhm_rows,
+                            uhm_sz, st->labels, st->labels};
     const unsigned widths[] = {4, st->offset_width, 8, 4, 8, 4, 4};
     size_t off = RT_DW_HEADER_BYTES;
     if (dw_le(p + 64, 8) != off) return RT_DW_FORMAT;
     for (unsigned i = 0; i < RT_DW_COLUMNS; ++i) {
-        uint64_t end = i + 1 == RT_DW_COLUMNS ? n : dw_le(p + 64 + 8 * (i + 1), 8);
-        if (end < off || end > n) return RT_DW_FORMAT;
+        uint64_t end = i + 1 == RT_DW_COLUMNS ? (uint64_t)n : dw_le(p + 64 + 8 * (i + 1), 8);
+        if (end < (uint64_t)off || end > (uint64_t)n) return RT_DW_FORMAT;
         uint8_t *dst = i == RT_DW_SPARSE_OFFSETS ? st->indices : i == RT_DW_UHM_LENGTHS ?
                        st->indices + (st->sparse_rows + 1) * st->offset_width : dw_input(st, h, i);
         bool is_float = i == RT_DW_DENSE || i == RT_DW_LABELS || i == RT_DW_WEIGHTS;
@@ -274,9 +293,9 @@ static int dw_decode(rt_dw_stream_t *st, DwHost *h, const uint8_t *p, size_t n) 
                               p + off, (size_t)end - off)) return RT_DW_FORMAT;
         off = (size_t)end;
     }
-    if (!dw_indices(st, h, (size_t)sparse, (size_t)uhm)) return RT_DW_FORMAT;
-    h->sparse_ids = (size_t)sparse;
-    h->uhm_ids = (size_t)uhm;
+    if (!dw_indices(st, h, sparse_sz, uhm_sz)) return RT_DW_FORMAT;
+    h->sparse_ids = sparse_sz;
+    h->uhm_ids = uhm_sz;
     return RT_DW_OK;
 }
 
@@ -429,7 +448,7 @@ static void *dw_upload(void *arg) {
         CUcontext ctx;
         if (st->cu.cuCtxPopCurrent(&ctx)) rc = RT_DW_CUDA_ERROR;
     }
-    st->final_status = rc == RT_DW_OK ? RT_DW_STOPPED : rc;
+    if (st->final_status == RT_DW_OK) st->final_status = rc == RT_DW_OK ? RT_DW_STOPPED : rc;
     st->finished = true;
     dw_stop(st);
     pthread_mutex_unlock(&st->mutex);
@@ -448,9 +467,38 @@ static int dw_cancel_pipe(int fds[2]) {
 #endif
 }
 
-static void dw_free(rt_dw_stream_t *st) {
-    if (st->cu.lib) dw_cuda_free(st);
-    else free(st->host_ring);
+static void dw_cuda_free_faulted(rt_dw_stream_t *st, bool copy_drained) {
+    DwCuda *cu = &st->cu;
+    if (copy_drained) {
+        bool slabs_in_flight = false;
+        for (unsigned i = 0; i < RT_DW_SLAB_SLOTS; ++i) {
+            DwOutput *o = &st->output[i];
+            if (o->state == OUT_FAULTED) {
+                slabs_in_flight = true;
+            } else if (o->released && o->consumed && cu->cuEventSynchronize &&
+                       cu->cuEventSynchronize(o->consumed)) {
+                slabs_in_flight = true;
+            } else {
+                if (o->ready && cu->cuEventDestroy) cu->cuEventDestroy(o->ready);
+                if (o->consumed && cu->cuEventDestroy) cu->cuEventDestroy(o->consumed);
+            }
+        }
+        if (cu->input_done && cu->cuEventDestroy) cu->cuEventDestroy(cu->input_done);
+        if (cu->copy && cu->cuStreamDestroy) cu->cuStreamDestroy(cu->copy);
+        if (cu->options && cu->cuMemFree) cu->cuMemFree(cu->options);
+        if (cu->stage && cu->cuMemFree) cu->cuMemFree(cu->stage);
+        if (!slabs_in_flight && cu->slabs && cu->cuMemFree) cu->cuMemFree(cu->slabs);
+        if (st->host_ring && cu->cuMemFreeHost) cu->cuMemFreeHost(st->host_ring);
+        if (cu->module && cu->cuModuleUnload) cu->cuModuleUnload(cu->module);
+    }
+    dlclose(cu->lib);
+}
+
+static void dw_free_stream(rt_dw_stream_t *st, bool copy_drained) {
+    if (st->cu.lib) {
+        if (st->cuda_faulted) dw_cuda_free_faulted(st, copy_drained);
+        else dw_cuda_free(st);
+    } else free(st->host_ring);
     free(st->cpu_slabs);
     free(st->indices);
     free(st->scratch);
@@ -461,6 +509,8 @@ static void dw_free(rt_dw_stream_t *st) {
     pthread_mutex_destroy(&st->mutex);
     free(st);
 }
+
+static void dw_free(rt_dw_stream_t *st) { dw_free_stream(st, false); }
 
 int rt_dw_stream_create(rt_dw_stream_t **out, rt_dw_source_t source, const rt_dw_stream_config_t *config) {
     if (!out) return RT_DW_INVALID;
@@ -527,7 +577,8 @@ int rt_dw_stream_acquire_gpu_batch(rt_dw_stream_t *st, uint64_t stream, rt_dw_gp
     int lock = pthread_mutex_trylock(&st->mutex);
     if (lock) return lock == EBUSY ? RT_DW_AGAIN : RT_DW_IO;
     int rc = RT_DW_AGAIN;
-    if (st->acquired != st->published) {
+    if (st->cuda_faulted) rc = RT_DW_CUDA_ERROR;
+    else if (st->acquired != st->published) {
         DwOutput *o = &st->output[st->acquired % RT_DW_SLAB_SLOTS];
         CUstream compute = (CUstream)(uintptr_t)stream;
         if (st->cu.lib && st->cu.cuStreamWaitEvent(compute, o->ready, 0)) rc = RT_DW_CUDA_ERROR;
@@ -549,8 +600,14 @@ int rt_dw_stream_release_gpu_batch(rt_dw_stream_t *st, const rt_dw_gpu_slab_t *s
     DwOutput *o = &st->output[slab->sequence % RT_DW_SLAB_SLOTS];
     int rc = RT_DW_INVALID;
     if (o->state == OUT_LEASED && o->view.sequence == slab->sequence && o->view.base == slab->base) {
-        if (st->cu.lib && st->cu.cuEventRecord(o->consumed, o->compute)) rc = RT_DW_CUDA_ERROR;
-        else {
+        if (st->cu.lib && st->cu.cuEventRecord(o->consumed, o->compute)) {
+            st->cuda_faulted = true;
+            o->released = false;
+            o->state = OUT_FAULTED;
+            st->final_status = RT_DW_CUDA_ERROR;
+            dw_stop(st);
+            rc = RT_DW_CUDA_ERROR;
+        } else {
             o->released = true;
             o->state = OUT_FREE;
             dw_notify(st);
@@ -563,11 +620,19 @@ int rt_dw_stream_release_gpu_batch(rt_dw_stream_t *st, const rt_dw_gpu_slab_t *s
 
 int rt_dw_stream_destroy(rt_dw_stream_t *st) {
     if (!st) return RT_DW_INVALID;
-    if (st->cu.lib) {
-        CUcontext cur;
-        if (st->cu.cuCtxGetCurrent(&cur) || cur != st->cu.ctx) return RT_DW_INVALID;
-    }
     pthread_mutex_lock(&st->mutex);
+    bool faulted = st->cuda_faulted;
+    bool ctx_ok = true;
+    if (st->cu.lib) {
+        CUcontext cur = NULL;
+        if (st->cu.cuCtxGetCurrent(&cur) || cur != st->cu.ctx) {
+            if (!faulted) {
+                pthread_mutex_unlock(&st->mutex);
+                return RT_DW_INVALID;
+            }
+            ctx_ok = false;
+        }
+    }
     for (unsigned i = 0; i < RT_DW_SLAB_SLOTS; ++i) {
         if (st->output[i].state == OUT_LEASED) { pthread_mutex_unlock(&st->mutex); return RT_DW_BUSY; }
     }
@@ -575,8 +640,21 @@ int rt_dw_stream_destroy(rt_dw_stream_t *st) {
     pthread_mutex_unlock(&st->mutex);
     if (st->have_producer) pthread_join(st->producer, NULL);
     if (st->have_uploader) pthread_join(st->uploader, NULL);
-    int rc = st->cu.lib ? dw_cuda_drain(st) : RT_DW_OK;
+    int rc = RT_DW_OK;
+    bool copy_drained = false;
+    if (st->cu.lib) {
+        if (faulted) {
+            rc = RT_DW_CUDA_ERROR;
+            if (ctx_ok) copy_drained = !st->cu.copy || st->cu.cuStreamSynchronize(st->cu.copy) == CUDA_SUCCESS;
+        } else {
+            rc = dw_cuda_drain(st);
+            if (rc != RT_DW_OK) {
+                st->cuda_faulted = true;
+                copy_drained = !st->cu.copy || st->cu.cuStreamSynchronize(st->cu.copy) == CUDA_SUCCESS;
+            }
+        }
+    }
     if (st->source.close) st->source.close(st->source.ctx);
-    dw_free(st);
+    dw_free_stream(st, copy_drained);
     return rc;
 }
