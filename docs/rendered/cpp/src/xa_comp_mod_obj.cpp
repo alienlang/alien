@@ -2380,7 +2380,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-[[nodiscard]] AlVal xa_obj_finish_isa(auto prep, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto nursery_bytes, auto check_p) {
+[[nodiscard]] AlVal xa_obj_finish_isa(auto prep, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto nursery_bytes, auto check_p, auto shk) {
   const auto isa = xa_tgt_isa(td);
   if (al_equal(isa, "x86-64")) {
     return xa_obj_finish_x64(
@@ -2415,7 +2415,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       check_p
     );
   } else if (al_equal(isa, "wasm32")) {
-    return xa_be_wasm_compile_mod(
+    return xa_be_wasm_compile_mod_opts(
       al_nth(int64_t{0}, prep),
       al_nth(int64_t{1}, prep),
       al_nth(int64_t{2}, prep),
@@ -2426,7 +2426,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_nth(int64_t{5}, prep),
       al_nth(int64_t{6}, prep),
       td,
-      nursery_bytes
+      nursery_bytes,
+      shk
     );
   } else {
     throw std::runtime_error(al_str(al_cat("xa-compile-air-obj: unsupported target ISA: ", al_str(isa))));
@@ -2535,7 +2536,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   );
   const auto ffi = al_if(al_truthy(has_hdr), [&]() { return al_cons(al_nth(int64_t{5}, prep), al_nth(int64_t{6}, prep)); }, [&]() { return nullptr; });
   [[maybe_unused]] const auto _verify = al_if(al_truthy(check_p), [&]() { return xa_air_m4b_verify_user(al_nth(int64_t{1}, prep)); }, [&]() { return true; });
-  const auto obj_bytes = xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p);
+  const auto obj_bytes = xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p, shk);
   if (al_truthy(has_hdr)) {
     (void)(al_write_file(hdr_path, xa_ffi_emit_header_ext(al_head(ffi), al_tail(ffi), pfx)));
   }

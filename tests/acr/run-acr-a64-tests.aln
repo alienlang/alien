@@ -948,7 +948,8 @@
               (t158 (run-a64-t69 t157 acr-comp alien-cli qemu verbose))
               (t159 (run-a64-t70 t158 acr-comp alien-cli qemu verbose))
               (t160 (run-a64-t71 t159 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t160 acr-comp alien-cli qemu verbose)))
+              (t161 (run-a64-t72 t160 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t161 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -1071,6 +1072,17 @@
            (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
       (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " W=8"))
     (record-skip tly "t71_acr_fanout_glane_stress [aarch64]: build/alien CLI not found")))
+
+;; Verify Split Chase-Lev work-stealing races, overflow spills, Dekker park/wake, scaling, wake latency, and kills on AArch64.
+(def- run-a64-t72 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t72_acr_chaselev_steal_stress")
+           (env (list (cons "T72_RACES" "120") (cons "T72_OVERFLOW_N" "15000")
+                      (cons "T72_PARK_ROUNDS" "120") (cons "T72_KILL_ROUNDS" "24")
+                      (cons "T72_SCALE_ITERS" "5000000") (cons "T72_BURN_REPS" "6")))
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
+      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " W=8"))
+    (record-skip tly "t72_acr_chaselev_steal_stress [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
