@@ -62,41 +62,7 @@ struct net_pool_slot {
     u64 owner_tx_gen;
 };
 
-struct net_grant_desc {
-    u32 grant_id;
-    u32 dom_id;
-    u32 dest_ip;
-    u16 dest_port;
-    u16 max_conns;
-    u32 cap_zones;
-    u32 cap_sinks;
-    u32 cap_schemes;
-    u32 cap_ops;
-    u32 cap_flags;
-    u32 cap_tls;
-    u32 max_req_bytes;
-    u32 ingress_cls;
-    u32 ingress_sinks;
-};
-
-static const struct net_grant_desc g_net_grants[1] = {
-    {
-        .grant_id = 1u,
-        .dom_id = DOM_ALIEN_PIC,
-        .dest_ip = 0x0a2a0001u, /* 10.42.0.1 */
-        .dest_port = 4242u,
-        .max_conns = 1u,
-        .cap_zones = 2u,    /* ZONE-LAN */
-        .cap_sinks = 16u,   /* SINK-NET-LAN */
-        .cap_schemes = 32u, /* UDP */
-        .cap_ops = 1u,      /* NET-OP-REQUEST */
-        .cap_flags = 0u,
-        .cap_tls = 0u,
-        .max_req_bytes = 1400u,
-        .ingress_cls = 1u,
-        .ingress_sinks = 23u,
-    },
-};
+/* Net grant descriptors come directly from generated CAP_NET_GRANTS[] in capstone_policy_tables.h. */
 
 struct nb_tx {
     u16 id;
@@ -204,19 +170,19 @@ static void nb_wake_loop(void) {
     kick_cpu(0);
 }
 
-static const struct net_grant_desc *find_net_grant(u32 dom_id, u32 dest_ip, u16 dest_port) {
-    for (unsigned i = 0; i < 1; ++i) {
-        int dom_ok = (g_net_grants[i].dom_id == dom_id);
+static const struct cap_net_grant_row *find_net_grant(u32 dom_id, u32 dest_ip, u16 dest_port) {
+    for (unsigned i = 0; i < CAP_NET_GRANTS_LEN; ++i) {
+        int dom_ok = (CAP_NET_GRANTS[i].dom_id == dom_id);
 #ifdef CAPSTONE_W1_TESTS
         if (g_test_extra_grant_dom && dom_id == g_test_extra_grant_dom) dom_ok = 1;
 #endif
-        if (dom_ok && g_net_grants[i].dest_ip == dest_ip && g_net_grants[i].dest_port == dest_port)
-            return &g_net_grants[i];
+        if (dom_ok && CAP_NET_GRANTS[i].dest_ip == dest_ip && CAP_NET_GRANTS[i].dest_port == dest_port)
+            return &CAP_NET_GRANTS[i];
     }
     return 0;
 }
 
-static u16 grant_max_conns(const struct net_grant_desc *gr) {
+static u16 grant_max_conns(const struct cap_net_grant_row *gr) {
 #ifdef CAPSTONE_W1_TESTS
     if (g_test_max_conns_override > 0) return g_test_max_conns_override;
 #endif
@@ -1434,7 +1400,7 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
     u8 a = (u8)(tx->dest_ip >> 24), b = (u8)((tx->dest_ip >> 16) & 0xffu),
        c = (u8)((tx->dest_ip >> 8) & 0xffu), d_oct = (u8)(tx->dest_ip & 0xffu);
     i64 zone = os_net_zone_v4(a, b, c, d_oct);
-    const struct net_grant_desc *gr = find_net_grant(tx->req_dom_id, tx->dest_ip, tx->dest_port);
+    const struct cap_net_grant_row *gr = find_net_grant(tx->req_dom_id, tx->dest_ip, tx->dest_port);
 
     if (capstone_dma_quarantined() || !g_nic_live) {
         deny_err = CAP_ERR_NET_RESET;
