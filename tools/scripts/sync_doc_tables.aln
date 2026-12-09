@@ -5,7 +5,7 @@
 ;;; <!-- README-ICON-TABLE:START/END --> block permitted in README.md.
 
 (module sync_doc_tables
-  (export sdh-html-type6-open-p sdh-line-is-md-table-sep-p
+  (export sdh-html-type6-open-p sdh-line-is-md-table-sep-p sdh-line-is-pipe-table-row-p
           sdh-itbl-open-p sdh-check-readme-table-line)
   (import str :as s)
 
@@ -222,6 +222,14 @@
     (or (sdh-line-is-pipe-table-sep-p line)
         (and (fx>= (bytes-find-byte line 0 60) 0)
              (sdh-has-html-table-loop line 0 (len line) in-html-blk))))
+
+  ;; Returns t when line (after optional blockquote prefixes) starts with '|' and contains at least two '|' bytes (a pipe-table row).
+  (def sdh-line-is-pipe-table-row-p ((line str)) -> bool
+    (let* ((n (len line))
+           (i (sdh-skip-quote-prefix line 0 n)))
+      (and (fx< i n)
+           (fx= (byte line i) 124)
+           (fx>= (bytes-find-byte line (fx+ i 1) 124) 0))))
 
   ;; Returns t when line starts a Markdown backtick or tilde code fence (excluding single-line backtick spans).
   (def- sdh-is-fence-line-p ((line str)) -> bool

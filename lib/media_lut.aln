@@ -393,11 +393,12 @@
   ;; Proved P8 tetrahedral 3D LUT interpolation (in-place on rgb8 or rgba8)
   ;; ---------------------------------------------------------------------------
 
-  ;; Interpolates one RGB pixel through entries (grid size n, plane stride n*n*3) using proved P8 roots.
+  ;; Interpolates one packed rgb8 pixel (ch=3) through entries using proved P8 roots.
   (def- lut-pixel! ((entries i32-vec) (n i64) (s-g i64) (s-b i64)
                     (buf !u8-vec) (pi i64)) -> !u8-vec
-    (let* ((r (u8-vec-ref buf pi))
-           (g (u8-vec-ref buf (fx+ pi 1)))
+    (let* ((rg (u8-vec-u16-at buf pi))
+           (r (fxand rg 255))
+           (g (fxshr rg 8))
            (b (u8-vec-ref buf (fx+ pi 2)))
            (pr (mg/lut-pos r n))
            (pg (mg/lut-pos g n))
@@ -438,17 +439,65 @@
                                    w1 (i32-vec-ref entries (fx+ c1 2))
                                    w2 (i32-vec-ref entries (fx+ c2 2))
                                    w3 (i32-vec-ref entries (fx+ c3 2))))
-           ((b0 !u8-vec) (u8-vec-set buf pi or0))
-           ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 1) og0)))
-      (u8-vec-set b1 (fx+ pi 2) ob0)))
+           ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor or0 (fxshl og0 8)))))
+      (u8-vec-set b0 (fx+ pi 2) ob0)))
 
-  ;; Applies LUT across one row of w pixels (ch = 3 or 4, alpha untouched).
+  ;; Applies LUT across one rgb8 row (ch=3).
   (def- lut-row! ((entries i32-vec) (n i64) (s-g i64) (s-b i64)
-                  (buf !u8-vec) (roff i64) (x i64) (w i64) (ch i64)) -> !u8-vec
-    (if (fx>= x w)
+                  (buf !u8-vec) (pi i64) (pend i64)) -> !u8-vec
+    (if (fx>= pi pend)
       buf
-      (let (((b1 !u8-vec) (lut-pixel! entries n s-g s-b buf (fx+ roff (fx* x ch)))))
-        (lut-row! entries n s-g s-b b1 roff (fx+ x 1) w ch))))
+      (let (((b1 !u8-vec) (lut-pixel! entries n s-g s-b buf pi)))
+        (lut-row! entries n s-g s-b b1 (fx+ pi 3) pend))))
+
+  ;; Applies LUT across one straight rgba8 row (ch=4) via u8-vec-u32-at + u8-vec-set-u32 (alpha untouched).
+  (def- lut-row4! ((entries i32-vec) (n i64) (s-g i64) (s-b i64)
+                   (buf !u8-vec) (pi i64) (pend i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((px (u8-vec-u32-at buf pi))
+             (pr (mg/lut-pos (fxand px 255) n))
+             (pg (mg/lut-pos (fxand (fxshr px 8) 255) n))
+             (pb (mg/lut-pos (fxand (fxshr px 16) 255) n))
+             (ir (mg/lut-idx pr n))
+             (ig (mg/lut-idx pg n))
+             (ib (mg/lut-idx pb n))
+             (fr (mg/lut-frac pr ir))
+             (fg (mg/lut-frac pg ig))
+             (fb (mg/lut-frac pb ib))
+             (w0 (mg/lut-tet-w0 fr fg fb))
+             (w1 (mg/lut-tet-w1 fr fg fb))
+             (w2 (mg/lut-tet-w2 fr fg fb))
+             (w3 (mg/lut-tet-w3 fr fg fb))
+             (c0 (fx+ (fx* ir 3) (fx+ (fx* ig s-g) (fx* ib s-b))))
+             (c3 (fx+ c0 (fx+ 3 (fx+ s-g s-b))))
+             (c1 (cond
+                   ((fx>= fr fg) (if (fx>= fr fb) (fx+ c0 3) (fx+ c0 s-b)))
+                   (t (if (fx>= fg fb) (fx+ c0 s-g) (fx+ c0 s-b)))))
+             (c2 (cond
+                   ((fx>= fr fg)
+                    (cond
+                      ((fx>= fg fb) (fx+ c0 (fx+ 3 s-g)))
+                      (t (fx+ c0 (fx+ 3 s-b)))))
+                   (t
+                    (cond
+                      ((fx>= fr fb) (fx+ c0 (fx+ 3 s-g)))
+                      (t (fx+ c0 (fx+ s-g s-b)))))))
+             (or0 (mg/lut-tet-interp w0 (i32-vec-ref entries c0)
+                                     w1 (i32-vec-ref entries c1)
+                                     w2 (i32-vec-ref entries c2)
+                                     w3 (i32-vec-ref entries c3)))
+             (og0 (mg/lut-tet-interp w0 (i32-vec-ref entries (fx+ c0 1))
+                                     w1 (i32-vec-ref entries (fx+ c1 1))
+                                     w2 (i32-vec-ref entries (fx+ c2 1))
+                                     w3 (i32-vec-ref entries (fx+ c3 1))))
+             (ob0 (mg/lut-tet-interp w0 (i32-vec-ref entries (fx+ c0 2))
+                                     w1 (i32-vec-ref entries (fx+ c1 2))
+                                     w2 (i32-vec-ref entries (fx+ c2 2))
+                                     w3 (i32-vec-ref entries (fx+ c3 2))))
+             (out (fxor or0 (fxor (fxshl og0 8) (fxor (fxshl ob0 16) (fxand px 4278190080)))))
+             ((b1 !u8-vec) (u8-vec-set-u32 buf pi out)))
+        (lut-row4! entries n s-g s-b b1 (fx+ pi 4) pend))))
 
   ;; Applies LUT across h rows starting at off with row stride.
   (def- lut-rows! ((entries i32-vec) (n i64) (s-g i64) (s-b i64)
@@ -456,7 +505,11 @@
     (if (fx>= y h)
       buf
       (let* ((roff (mg/plane-row-offset off stride y))
-             ((b1 !u8-vec) (lut-row! entries n s-g s-b buf roff 0 w ch)))
+             (pend (fx+ roff (fx* w ch)))
+             ((b1 !u8-vec)
+              (if (fx= ch 4)
+                (lut-row4! entries n s-g s-b buf roff pend)
+                (lut-row! entries n s-g s-b buf roff pend))))
         (lut-rows! entries n s-g s-b b1 off stride (fx+ y 1) h w ch))))
 
   ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through lut (totality-guarded, wrap-safe).

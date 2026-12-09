@@ -11,12 +11,12 @@
   (import media_geom :as mg)
   (import media_frame :as mf)
 
-  ;; Zero-allocation copy of n bytes from src[soff..soff+n) into affine dst[doff..doff+n) via native u8-vec-blit-2d.
+  ;; Zero-allocation copy of n bytes from src[soff..soff+n) into affine dst[doff..doff+n) via native u8-vec-copy.
   (def copy-span! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (n i64)) -> !u8-vec
     (if (or (fx<= n 0) (fx< doff 0) (fx< soff 0)
             (fx> n (fx- (u8-vec-len dst) doff)) (fx> n (fx- (u8-vec-len src) soff)))
       dst
-      (u8-vec-blit-2d dst doff n src soff n n 1)))
+      (u8-vec-copy dst doff src soff n)))
 
   ;; Zero-allocation strided row copy of rows y..rows-1 of width row-span from src into affine dst.
   (def copy-strided-rows! ((dst !u8-vec) (doff i64) (dstride i64)
@@ -29,21 +29,16 @@
              ((d1 !u8-vec) (copy-span! dst dr src sr row-span)))
         (copy-strided-rows! d1 doff dstride src soff sstride row-span (fx+ y 1) rows))))
 
-  ;; Swizzles one BGRA row of w pixels into RGBA in affine dst.
+  ;; Swizzles one BGRA row of w pixels into RGBA in affine dst via u8-vec-u32-at + u8-vec-set-u32.
   (def- swizzle-bgra-row! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (x i64) (w i64)) -> !u8-vec
     (if (fx>= x w)
       dst
-      (let* ((si (fx+ soff (fxshl x 2)))
-             (di (fx+ doff (fxshl x 2)))
-             (b (u8-vec-ref src si))
-             (g (u8-vec-ref src (fx+ si 1)))
-             (r (u8-vec-ref src (fx+ si 2)))
-             (a (u8-vec-ref src (fx+ si 3)))
-             ((d0 !u8-vec) (u8-vec-set dst di r))
-             ((d1 !u8-vec) (u8-vec-set d0 (fx+ di 1) g))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 2) b))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 3) a)))
-        (swizzle-bgra-row! d3 doff src soff (fx+ x 1) w))))
+      (let* ((bx (fxshl x 2))
+             (px (u8-vec-u32-at src (fx+ soff bx)))
+             (sw (fxor (fxand px 4278255360)
+                       (fxor (fxshr (fxand px 16711680) 16) (fxshl (fxand px 255) 16))))
+             ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ doff bx) sw)))
+        (swizzle-bgra-row! d1 doff src soff (fx+ x 1) w))))
 
   ;; Inner swizzle loop over validated spans.
   (def- swizzle-bgra-go! ((dst !u8-vec) (doff i64) (dstride i64)
@@ -66,17 +61,31 @@
       dst
       (swizzle-bgra-go! dst doff dstride src soff sstride w y h)))
 
-  ;; Converts one straight RGBA8 row of w pixels to gray8 via (77*R + 150*G + 29*B + 128) >> 8.
+  ;; Computes Q8 luminance (77*R + 150*G + 29*B + 128) >> 8 inline from 3 RGB bytes at src[off..off+3).
+  (defmacro luma-at (src off)
+    `(let ((s# ,src) (o# ,off))
+       (fxshr (fx+ (fx+ (fx+ (fx* 77 (u8-vec-ref s# o#)) (fx* 150 (u8-vec-ref s# (fx+ o# 1))))
+                        (fx* 29 (u8-vec-ref s# (fx+ o# 2))))
+                   128)
+              8)))
+
+  ;; Converts one straight RGBA8 row of w pixels to gray8 (4px/step via inline u8-vec-ref + u8-vec-set-u32).
   (def- rgba-to-gray-row! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (x i64) (w i64)) -> !u8-vec
-    (if (fx>= x w)
-      dst
-      (let* ((si (fx+ soff (fxshl x 2)))
-             (r (u8-vec-ref src si))
-             (g (u8-vec-ref src (fx+ si 1)))
-             (b (u8-vec-ref src (fx+ si 2)))
-             (lum (fxshr (fx+ (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx* 29 b)) 128) 8))
-             ((d1 !u8-vec) (u8-vec-set dst (fx+ doff x) lum)))
-        (rgba-to-gray-row! d1 doff src soff (fx+ x 1) w))))
+    (cond
+      ((fx<= (fx+ x 4) w)
+       (let* ((si (fx+ soff (fxshl x 2)))
+              (l0 (luma-at src si))
+              (l1 (luma-at src (fx+ si 4)))
+              (l2 (luma-at src (fx+ si 8)))
+              (l3 (luma-at src (fx+ si 12)))
+              (out4 (fxor (fxor l0 (fxshl l1 8)) (fxor (fxshl l2 16) (fxshl l3 24))))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ doff x) out4)))
+         (rgba-to-gray-row! d1 doff src soff (fx+ x 4) w)))
+      ((fx< x w)
+       (let* ((lum (luma-at src (fx+ soff (fxshl x 2))))
+              ((d1 !u8-vec) (u8-vec-set dst (fx+ doff x) lum)))
+         (rgba-to-gray-row! d1 doff src soff (fx+ x 1) w)))
+      (t dst)))
 
   ;; Inner rgba-to-gray row loop over validated spans.
   (def- rgba-to-gray-go! ((dst !u8-vec) (doff i64) (dstride i64)
@@ -127,19 +136,16 @@
                                                           w 0 h)))
                   (mf/frame-make-packed w h 'gray8 out flim))))))))))
 
-  ;; Inner GA8 -> RGBA8 loop.
+  ;; Inner GA8 -> RGBA8 loop via u8-vec-u16-at and u8-vec-set-u32.
   (def- expand-ga8-go! ((dst !u8-vec) (src u8-vec) (i i64) (npx i64)) -> !u8-vec
     (if (fx>= i npx)
       dst
-      (let* ((si (fxshl i 1))
-             (di (fxshl i 2))
-             (g (u8-vec-ref src si))
-             (a (u8-vec-ref src (fx+ si 1)))
-             ((d0 !u8-vec) (u8-vec-set dst di g))
-             ((d1 !u8-vec) (u8-vec-set d0 (fx+ di 1) g))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 2) g))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 3) a)))
-        (expand-ga8-go! d3 src (fx+ i 1) npx))))
+      (let* ((ga (u8-vec-u16-at src (fxshl i 1)))
+             (g (fxand ga 255))
+             (a (fxshr ga 8))
+             (px (fxor (fx* g 65793) (fxshl a 24)))
+             ((d1 !u8-vec) (u8-vec-set-u32 dst (fxshl i 2) px)))
+        (expand-ga8-go! d1 src (fx+ i 1) npx))))
 
   ;; Expands packed 8-bit gray-alpha (2*npx bytes) into packed rgba8 (4*npx bytes) (totality-guarded).
   (def expand-ga8-to-rgba8! ((dst !u8-vec) (src u8-vec) (i i64) (npx i64)) -> !u8-vec
@@ -147,12 +153,12 @@
       dst
       (expand-ga8-go! dst src i npx)))
 
-  ;; Inner 16-to-8 loop.
+  ;; Inner 16-to-8 loop via u8-vec-u16-at.
   (def- downsample-16-go! ((dst !u8-vec) (src u8-vec) (i i64) (nsamples i64)) -> !u8-vec
     (if (fx>= i nsamples)
       dst
-      (let* ((si (fxshl i 1))
-             (v (fxor (fxshl (u8-vec-ref src si) 8) (u8-vec-ref src (fx+ si 1))))
+      (let* ((w (u8-vec-u16-at src (fxshl i 1)))
+             (v (fxor (fxshl (fxand w 255) 8) (fxshr w 8)))
              (b (fxshr (fx+ (fx* v 255) 32895) 16))
              ((d1 !u8-vec) (u8-vec-set dst i b)))
         (downsample-16-go! d1 src (fx+ i 1) nsamples))))
@@ -163,20 +169,19 @@
       dst
       (downsample-16-go! dst src i nsamples)))
 
-  ;; Inner fused GA16 -> RGBA8 loop.
+  ;; Inner fused GA16 -> RGBA8 loop via u8-vec-u32-at and u8-vec-set-u32.
   (def- downsample-ga16-go! ((dst !u8-vec) (src u8-vec) (i i64) (npx i64)) -> !u8-vec
     (if (fx>= i npx)
       dst
       (let* ((si (fxshl i 2))
-             (g16 (fxor (fxshl (u8-vec-ref src si) 8) (u8-vec-ref src (fx+ si 1))))
-             (a16 (fxor (fxshl (u8-vec-ref src (fx+ si 2)) 8) (u8-vec-ref src (fx+ si 3))))
+             (w (u8-vec-u32-at src si))
+             (g16 (fxor (fxshl (fxand w 255) 8) (fxand (fxshr w 8) 255)))
+             (a16 (fxor (fxshl (fxand (fxshr w 16) 255) 8) (fxshr w 24)))
              (g8 (fxshr (fx+ (fx* g16 255) 32895) 16))
              (a8 (fxshr (fx+ (fx* a16 255) 32895) 16))
-             ((d0 !u8-vec) (u8-vec-set dst si g8))
-             ((d1 !u8-vec) (u8-vec-set d0 (fx+ si 1) g8))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ si 2) g8))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ si 3) a8)))
-        (downsample-ga16-go! d3 src (fx+ i 1) npx))))
+             (px (fxor (fx* g8 65793) (fxshl a8 24)))
+             ((d1 !u8-vec) (u8-vec-set-u32 dst si px)))
+        (downsample-ga16-go! d1 src (fx+ i 1) npx))))
 
   ;; Fused 1-pass big-endian 16-bit gray-alpha -> packed 8-bit rgba8 conversion (totality-guarded).
   (def downsample-ga16-to-rgba8! ((dst !u8-vec) (src u8-vec) (i i64) (npx i64)) -> !u8-vec
