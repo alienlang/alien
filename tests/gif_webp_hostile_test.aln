@@ -364,7 +364,7 @@
 ;; Builds a 1024x835 (855,040 px) stream with:
 ;;   - px 0 = 60-bit literal (15, 15, 14, 15); px 1 = 4-bit literal (0, 0, 0, 0)
 ;;   - 207 x 4096 + 1 x 3975 dist=1 RLE matches -> fills 851,847 zeros -> i = 851,849 EXACTLY!
-;;   - ONE 58-bit LZ77 match with dist_ex = 65536 (1 << 16, bit 56 of the 58-bit match — STRICTLY OUTSIDE the initial 56-bit load!):
+;;   - ONE 58-bit LZ77 match with dist_ex = 65536 (1 << 16, bit 56 of the 58-bit match, STRICTLY OUTSIDE the initial 56-bit load!):
 ;;     sym=279 [15b] + 10b len_ex=114 [len=3,187] + dsym=39 [15b] + 18b dist_ex=65536 -> dcode=851,969 -> dist=851,849 = i!
 ;;     Copies px 0 = (15, 15, 14, 15) into px 851,849; omitting the reload reads bit 56 as 0 -> dist=786,313 -> px 65,536 = 0 (FAIL)!
 ;;   - 4 trailing 60-bit literals (240 bits > 128!) so p58 = end-f - 298 <= safe-end = end-f - 128 -> PROVEN INSIDE fast-match reload!!
