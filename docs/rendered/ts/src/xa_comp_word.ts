@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 67 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -95,6 +95,10 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [1n, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"];
   } else if (al_equal(name, "bytes-sha384")) {
     return [1n, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"];
+  } else if (al_equal(name, "bytes-sha1")) {
+    return [1n, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"];
+  } else if (al_equal(name, "bytes-hmac-sha1")) {
+    return [2n, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"];
   } else if (al_equal(name, "bytes-blake2b")) {
     return [3n, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"];
   } else if (al_equal(name, "bytes-blake2b-param")) {
@@ -224,6 +228,17 @@ export function xaWordBlake2bP(hn: unknown, argc: unknown): unknown {
   }
 }
 
+/** The FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 builtins `(bytes-sha1 data)` and `(bytes-hmac-sha1 key msg)`. */
+export function xaWordSha1P(hn: unknown, argc: unknown): unknown {
+  if (al_equal(hn, "bytes-sha1")) {
+    return al_equal(argc, 1n);
+  } else if (al_equal(hn, "bytes-hmac-sha1")) {
+    return al_equal(argc, 2n);
+  } else {
+    return null;
+  }
+}
+
 /**
  * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
  * f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
@@ -270,6 +285,8 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordSha512P(hn)))) {
     return "str";
   } else if (al_truthy(xaWordBlake2bP(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xaWordSha1P(hn, argc))) {
     return "str";
   } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
     return "i64-vec";
@@ -327,6 +344,8 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
     } else {
       return "str";
     }
+  } else if (al_truthy(xaWordSha1P(hn, argc))) {
+    return "str";
   } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
     if (al_equal(idx, 0n)) {
       return "i64-vec";
@@ -409,6 +428,8 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_bytes_keccak_sponge",
     "rt_b_bytes_sha512",
     "rt_b_bytes_sha384",
+    "rt_b_bytes_sha1",
+    "rt_b_bytes_hmac_sha1",
     "rt_b_bytes_blake2b",
     "rt_b_bytes_blake2b_param",
     "rt_b_bytes_keccak_f1600_4x",
@@ -519,7 +540,13 @@ export function xaWordRtArity2P(rtn: unknown): unknown {
             : al_or(
               xaWordRtF64P(rtn),
               () => al_or(
-                xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                xaStrIn(
+                  rtn,
+                  "rt_b_f64_vec_make",
+                  "rt_b_vec_make",
+                  "rt_b_bytes_aes128_ecb_block",
+                  "rt_b_bytes_hmac_sha1"
+                ),
                 () => (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"))
               )
             )
@@ -557,6 +584,7 @@ export function xaWordRtArity1P(rtn: unknown): unknown {
             "rt_b_bytes_keccak_f1600",
             "rt_b_bytes_sha512",
             "rt_b_bytes_sha384",
+            "rt_b_bytes_sha1",
             "rt_sha512_hw_probe",
             "rt_b_bytes_keccak_f1600_4x",
             "rt_pqc_hw_probe"
@@ -647,7 +675,9 @@ export function xaWordAbiSelftest(): unknown {
     al_truthy(xaWordAbiArityOkP("rt_b_i64_clz", 1n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_blake2b", 3n)) &&
-    al_truthy(xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5n)))) {
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_sha1", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2n)))) {
     return true;
   } else {
     throw new Error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");

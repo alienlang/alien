@@ -1781,7 +1781,7 @@ test("static: OSS hygiene (no em/en dashes, banned terms, only public example UR
   for (const f of [...ALL.map((x) => path.join(WEB, x)), REF, fileURLToPath(import.meta.url)]) {
     const s = readFileSync(f, "utf8");
     ok(!/[\u2013\u2014]/.test(s), f + ": em/en dash"); ok(!new RegExp("Live" + "View").test(s), f + ": banned term");
-    ok(!/https?:\/\/(?!example\.com|ex\.test|yariv\.github\.io|127\.0\.0\.1)[a-z0-9.-]+/i.test(s), f + ": unexpected absolute URL");
+    ok(!/https?:\/\/(?!example\.com|ex\.test|alienlang\.github\.io|127\.0\.0\.1)[a-z0-9.-]+/i.test(s), f + ": unexpected absolute URL");
   }
 });
 test("static: combined seven core modules <= 24 KiB gzip (gzip -9 and -6)", () => {

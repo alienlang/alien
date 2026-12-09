@@ -1,7 +1,7 @@
 # AlienOS Playground: Rebuilding AlienPic Full-Stack Playground on Top of AlienOS
 
 - **Status**: v2.3 (Implemented & verified 15/15 E2E against [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) v4.2, `lib/os*.aln`, and `examples/alien_os/os_wasm_live.aln`)
-- **Target Live URL**: `https://yariv.github.io/alien/playground/` (zero-server static GitHub Pages; existing root `index.html` and `/alienpic/` untouched)
+- **Target Live URL**: `https://alienlang.github.io/alien/playground/` (zero-server static GitHub Pages; existing root `index.html` and `/alienpic/` untouched)
 - **Builds On**:
   - [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) & [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) (official AlienOS App SDK `lib/os*.aln` + canonical stateful `examples/alien_os/os_wasm_live.aln`)
   - [`docs/ALIENPIC-PLAYGROUND-DESIGN.md`](ALIENPIC-PLAYGROUND-DESIGN.md) (Playground v2 4-tab IDE, AlienDB, AlienDW, Alien-ML, and AlienAI Mini-GPT)
