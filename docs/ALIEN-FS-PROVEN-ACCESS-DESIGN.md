@@ -51,7 +51,7 @@ AlienOS defines **4 architectural tiers** mapped to **6 deployable profiles**. L
   - **Storage & Access Modules:** Embedded Layer-0 driver (`examples/alien_os/embedded/embedded_min.aln`) + `os_sys` + `os_access` ONLY (static `CapRecord` literals)
   - **Strictly Excluded (0 B Transitive):** `os_access_cert`, `os_access_profiles`, `os_fs_*`, `os_net*`, `os_vfs*`, `os_ref*`, `browser*`, `touch*`, `raster*`, `db*`, `web*`, `crypto*`, UI
 - **T1 (`embedded-io`):**
-  - **Storage & Access Modules:** T0 + `os_fs_core` + `os_fs_log` (`examples/alien_os/embedded/embedded_io.aln`, 4 KiB chunks, fixed-ring flash/SRAM; any future optional networking module linked into plain `T1` MUST preserve 0 B `crypto*` imports)
+  - **Storage & Access Modules:** T0 + `os_fs_core` + `os_fs_log` + `os_access_profiles` (pure `--caps none` boot-policy struct helpers only; `T0` strictly forbids `os_access_profiles`; `examples/alien_os/embedded/embedded_io.aln`, 4 KiB chunks, fixed-ring flash/SRAM; 0 B `os_access_cert`, 0 B `crypto*`, 0 B UI/DB/net/`!actors`, and any future optional networking module linked into plain `T1` MUST preserve 0 B `crypto*` imports)
   - **Strictly Excluded (0 B Transitive):** `os_access_cert`, `os_fs_query`, `os_fs_sync`, `os_fs_crypto`, `browser*`, `touch*`, `raster*`, `db*`, `web*`, `crypto*`, UI
 - **T1-Enc (`embedded-io-enc`):**
   - **Storage & Access Modules:** T1 + opt-in `os_fs_crypto` (imports `crypto_safe` read-only; note `crypto_safe`'s existing transitive closure includes AES-CT, HPKE, ML-DSA, ML-KEM)
@@ -74,28 +74,40 @@ AlienOS defines **4 architectural tiers** mapped to **6 deployable profiles**. L
   - **Allowed Imports:** `result`, `os_sys`
   - **Hard LOC Cap:** `<= 1,400`
 - **`lib/os_access_profiles.aln` (`SpacePolicy`, `AppGrantSpec`, `BootSealedSpec`, canonical profile tables):**
-  - **Allowed Imports:** `result`, `os_access`
+  - **Allowed Imports:** `result`, `os_sys`, `os_access`
   - **Hard LOC Cap:** `<= 600`
 - **`lib/os_access_cert.aln` (host/tooling canonical `AOSP1` fingerprint + Lean 4 cert emitter):**
   - **Allowed Imports:** `result`, `str`, `os_access`, `os_access_profiles`
   - **Hard LOC Cap:** `<= 800`
-- **`lib/os_fs_core.aln` (blobs, Merkle tree, CoW Spaces, CAS tx, snapshots, forks, GC, policy floors):**
+- **`lib/os_fs_wire.aln` (`AOSLOG1` framing, CRC32C, 100B A/B superblock & wire codecs):**
   - **Allowed Imports:** `result`, `str`, `os_sys`, `os_access`
-  - **Hard LOC Cap:** `<= 1,950`
-- **`lib/os_fs_log.aln` (`AOSLOG1` codec, CRC32C, 100B A/B superblock, two-phase replay, ring compaction):**
-  - **Allowed Imports:** `result`, `str`, `os_sys`, `os_fs_core`
-  - **Hard LOC Cap:** `<= 1,750`
+  - **Hard LOC Cap:** `<= 2,000`
+- **`lib/os_fs_log.aln` (two-phase replay, HAL D1/D2 flash/NOR rollover & ring log helpers):**
+  - **Allowed Imports:** `result`, `str`, `os_sys`, `os_access`, `os_fs_wire`
+  - **Hard LOC Cap:** `<= 2,000`
+- **`lib/os_fs_store.aln` (ring compaction, GC, checkpoint publication & boot-profile provisioning):**
+  - **Allowed Imports:** `result`, `str`, `os_sys`, `os_access`, `os_access_profiles`, `os_fs_wire`, `os_fs_log`
+  - **Hard LOC Cap:** `<= 2,000`
+- **`lib/os_fs_core.aln` (blobs, Merkle tree, CoW Spaces, CAS tx, snapshots, forks, logs, policy floors):**
+  - **Allowed Imports:** `result`, `str`, `os_sys`, `os_access`, `os_access_profiles`, `os_fs_wire`, `os_fs_log`, `os_fs_store`
+  - **Hard LOC Cap:** `<= 2,000`
+- **`lib/os_fs_service.aln` (opt-in actor coordinator + sink-16 broker handoffs):**
+  - **Allowed Imports:** `result`, `str`, `ct`, `os_sys`, `os_access`, `os_access_profiles`, `os_fs_wire`, `os_fs_log`, `os_fs_store`, `os_fs_core`
+  - **Hard LOC Cap:** `<= 2,000`
 - **`lib/os_fs_query.aln` (opt-in inverted index + AQL-subset filtered via `os-acc-filter-object-entries`):**
-  - **Allowed Imports:** `result`, `str`, `os_access`, `os_fs_core`
+  - **Allowed Imports:** `result`, `str`, `os_access`, `os_fs_wire`, `os_fs_log`, `os_fs_store`, `os_fs_core`
   - **Hard LOC Cap:** `<= 1,200`
 - **`lib/os_fs_sync.aln` (opt-in peer-bound `SyncCap`, filtered Merkle diff + inline commit sync state):**
-  - **Allowed Imports:** `result`, `os_access`, `os_fs_core`
-  - **Hard LOC Cap:** `<= 1,100`
-- **`lib/os_fs_crypto.aln` (opt-in framed `AOSK` A/B key-slot wrapped `GcmSiv256Key` + RFC 8452 AEAD):**
-  - **Allowed Imports:** `result`, `crypto_safe` (read-only), `os_access`, `os_fs_core`, `os_fs_log`
-  - **Hard LOC Cap:** `<= 1,200`
+  - **Allowed Imports:** `result`, `str`, `ct`, `os_access`, `os_fs_wire`, `os_fs_log`, `os_fs_store`, `os_fs_core`
+  - **Hard LOC Cap:** `<= 1,400`
+- **`lib/os_fs_crypto_aosk.aln` (opt-in `AOSK` A/B key-table wire codec, compaction & media readback helpers):**
+  - **Allowed Imports:** `result`, `str`, `crypto_safe` (read-only), `os_access`, `os_fs_wire`, `os_fs_log`, `os_fs_store`
+  - **Hard LOC Cap:** `<= 2,000`
+- **`lib/os_fs_crypto.aln` (opt-in encrypted Space lifecycle, streaming Phase-2 replay & RFC 8452 AEAD):**
+  - **Allowed Imports:** `result`, `str`, `crypto_safe` (read-only), `os_access`, `os_access_profiles`, `os_fs_wire`, `os_fs_log`, `os_fs_store`, `os_fs_core`, `os_fs_crypto_aosk`
+  - **Hard LOC Cap:** `<= 2,000`
 - **`lib/os_fs_compat.aln` (thin volatile/read-only `OsDriver` trap adapter over `os_sys` + `os_fs_core`):**
-  - **Allowed Imports:** `result`, `os_sys`, `os_fs_core`
+  - **Allowed Imports:** `result`, `str`, `os_sys`, `os_access`, `os_fs_wire`, `os_fs_log`, `os_fs_store`, `os_fs_core`
   - **Hard LOC Cap:** `<= 400`
 
 Every function across all modules MUST stay `<= 150` LOC with an adjacent `;;` docblock (Wave R0, 0 waivers). Zero edits to any crypto-owned file (`lib/crypto*`, `lib/acr_tls*`, `tools/ir_verify/xa_irv_ct*`, etc.).
@@ -782,16 +794,18 @@ All numbers below are **initial design targets** until measured and committed in
   - **Owned Files (Strictly Disjoint):** `lib/os_sys.aln` (`ERR_CORRUPT`), `docs/ALIEN-OS-API.md` (Section 3.2), `lib/os_access.aln`, `lib/os_access_profiles.aln`, `lib/os_access_cert.aln`, `bench/verify/os/{OsAccessExtracted,OsAccessSafety,OsAccessObligations,AlienOsAccessCert}.lean`, `bench/verify/run_verify.aln`, `Makefile` (`verify-alienfs` + `verify:` + `.PHONY`), `docs/cli-and-tooling.md`, `tests/run_os_access_test.aln`
 - **`afs-2-core-cow-log`** *(API & Golden-Vector Freeze)*:
   - **Deps:** `afs-1`
-  - **Owned Files (Strictly Disjoint):** `lib/os_fs_core.aln`, `lib/os_fs_log.aln`, `tests/run_alienfs_test.aln`
+  - **Owned Files (Strictly Disjoint):** `lib/os_fs_{wire,log,store,core,service}.aln`, `tests/run_alienfs_test.aln`
 - **`afs-3-embedded-modularity`:**
   - **Deps:** `afs-2`
   - **Owned Files (Strictly Disjoint):** `examples/alien_os/embedded/{embedded_min,embedded_io,build_embedded}.aln`, `examples/alien_os/embedded/README.md`, `tests/run_os_fs_modularity_test.aln`
 - **`afs-4-optin-extensions`:**
   - **Deps:** `afs-2`
-  - **Owned Files (Strictly Disjoint):** `lib/os_fs_{query,crypto,sync,compat}.aln`, `tests/run_alienfs_extensions_test.aln` (zero edits to `lib/crypto*`)
+  - **Owned Files (Strictly Disjoint):** `lib/os_fs_{query,crypto,crypto_aosk,sync,compat}.aln`, `examples/alien_os/embedded/embedded_io_enc.aln`, `tests/run_alienfs_extensions_test.aln` (zero edits to `lib/crypto*`)
 - **`afs-5-wasm-persist-bench`:**
   - **Deps:** `afs-2`, `afs-4`
-  - **Owned Files (Strictly Disjoint):** `examples/alien_os/fs_wasm.aln`, `examples/alien_os/web_fs_persist.mjs`, `bench/alien_os/alienfs_bench.aln`, `bench/alien_os/alienfs_results.json`, responsive mobile-friendly benchmark SVGs
+  - **Owned Files (Strictly Disjoint):** `examples/alien_os/fs_wasm.aln`, `examples/alien_os/web_fs_persist.mjs`, `examples/alien_os/smp_net_x64/server_fs.aln`, `examples/alien_os/unified_x64/desktop_fs.aln`, `bench/alien_os/alienfs_bench.aln`, `bench/alien_os/alienfs_results.json`, responsive mobile-friendly benchmark SVGs
+
+Note: Downstream tracks (`afs-2` through `afs-5`) wire their test targets into `Makefile` (`verify-alienfs`) and `docs/cli-and-tooling.md` at landing. Canonical pending deployment roots audited by `tests/run_os_fs_modularity_test.aln` (automatically promoted from `[SKIP]`/`[PARTIAL-SKIP]` to `[PASS]` on landing): `examples/alien_os/embedded/embedded_io_enc.aln` (owned by `afs-4-optin-extensions`), `examples/alien_os/smp_net_x64/server_fs.aln` (owned by `afs-5` / server integration), and `examples/alien_os/unified_x64/desktop_fs.aln` (owned by `afs-5` / desktop HW integration).
 
 ---
 
