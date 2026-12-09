@@ -33,6 +33,7 @@ const shellCommands = [
   "help", "status", "ps", "objects", "caps", "frames", "ipc", "audit", "ls", "cat", "write", "grant",
   "check-cap", "revoke-obj", "revoke-slot", "alloc", "ipc-send", "read-frame", "uam-demo", "crash",
   "mir-demo", "tick", "reset", "apps", "run app-cat", "run app-pipe", "run app-monitor",
+  "capstone-boot", "cap boot", "cap consent", "cap export", "cap status",
 ];
 
 // Complete a partial command line to the longest unambiguous prefix of the known commands.
@@ -400,10 +401,51 @@ function auditNodes(doc, st) {
   ];
 }
 
+function capstoneNodes(doc, st) {
+  const cs = st.capstone;
+  if (!cs || typeof cs !== "object") {
+    return [
+      title(doc, "Capstone V2 Vertical Slice"),
+      el(doc, "div", "empty-note", "Not booted yet. Click \"Capstone V2: Boot + Consent + LAN Export\" or type 'cap boot'."),
+    ];
+  }
+  const hs = values(cs.handles).sort((a, b) => txt(a?.id).localeCompare(txt(b?.id)));
+  const exps = (Array.isArray(cs.exports) ? cs.exports : []).slice().reverse().map(txt);
+  const dens = (Array.isArray(cs.denials) ? cs.denials : []).slice().reverse().map(txt);
+  return [
+    title(doc, "Stage-1 FloorPort & Domain Provenance (alien-pic)"),
+    table(doc, ["SVN", "FloorPort", "Space Epoch", "dom_hwm", "sinks", "CoW Logs"], [[
+      pill(doc, "pill-ok", `svn=${txt(cs.svn)}`),
+      pill(doc, "pill-ok", `1 -> ${txt(cs.floor)}`),
+      pill(doc, "pill-info", `Space-${txt(cs.space_epoch)}`),
+      pill(doc, cs.dom_hwm > 1 ? "pill-bad" : "pill-ok", `hwm=${txt(cs.dom_hwm)}`),
+      txt(cs.dom_sinks),
+      strong(doc, txt(cs.cow_count)),
+    ]]),
+    title(doc, "One-Shot Owner-Bound Cap32 Handles (AOSD1)"),
+    hs.length === 0
+      ? el(doc, "div", "empty-note", "No Cap32 handles minted yet. Run 'cap consent sunset 450' (simulated 400 ms Root-11 quiet interval).")
+      : table(doc, ["Handle", "File", "Class", "Owner", "Gen/Ep", "State"], hs.map((h) => [
+        strong(doc, h?.id), txt(h?.file), pill(doc, h?.cls > 1 ? "pill-bad" : "pill-ok", `cls=${txt(h?.cls)}`),
+        txt(h?.owner), `${txt(h?.gen)}/${txt(h?.epoch)}`,
+        pill(doc, h?.state === "live" ? "pill-ok" : "pill-warn", txt(h?.state)),
+      ])),
+    title(doc, "Space-3 CoW export.log (AOSRCPT1 Receipts)"),
+    exps.length === 0
+      ? el(doc, "div", "empty-note", "No LAN exports persisted yet.")
+      : el(doc, "div", "", ...exps.map((line) => el(doc, "div", "audit-item ok", line))),
+    title(doc, "Denial Audit Trail (AOSD1 / AOSN1)"),
+    dens.length === 0
+      ? el(doc, "div", "empty-note", "Zero denials recorded.")
+      : el(doc, "div", "", ...dens.map((line) => el(doc, "div", "audit-item fault", line))),
+  ];
+}
+
 // Build the inspector pane for `tab` from untrusted snapshot fields without any HTML parsing.
 export function inspectorNodes(doc, st, tab) {
   if (st === null || typeof st !== "object") return [];
   if (tab === "domains") return domainNodes(doc, st);
+  if (tab === "capstone") return capstoneNodes(doc, st);
   if (tab === "caps") return capNodes(doc, st);
   if (tab === "frames") return frameNodes(doc, st);
   return auditNodes(doc, st);

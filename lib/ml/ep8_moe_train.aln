@@ -44,7 +44,7 @@
           ep8-prepare! ep8-comm-stats! ep8-load-moe-shard-w4! ep8-w4-quant-synth! ep8-auxfree-bias-upd!
           ep8-load-dir! ep8-load! ep8-init-synthetic! ep8-model-free!
           ep8-trainer-new! ep8-trainer-free! ep8-set-batch! ep8-set-batch-masked!
-          ep8-step! ep8-eval-loss! ep8-bench-steps!
+          ep8-set-comm-ckpt! ep8-step! ep8-eval-loss! ep8-bench-steps!
           ep8-save-adapter! ep8-load-adapter! ep8-zero-adapter!
           ep8-dump-params! ep8-generate! ep8-check-clean!)
 
@@ -132,7 +132,8 @@
     (handles (list i64))
     (valid-counts (list i64))
     (total-valid-global i64)
-    (step-num i64))
+    (step-num i64)
+    (comm-ckpt bool))
 
   ;; ---------------------------------------------------------------------------
   ;; Low-level RPC & utility helpers
@@ -806,37 +807,67 @@
                      (xf/xf-rope-fwd! sess src dst cos sin b seq h dh 1 0 ld 1 0 nil 0)))
       t))
 
-  ;; Invokes EP8T_MOE_EP_FWD for one layer.
+  ;; Estimates total per-GPU comm-checkpoint bytes (1.25x grow headroom, recv/ret + probs + ids/wts/perm) in i64.
+  (def- comm-ckpt-est-bytes ((c q3/Q3Config) (batch i64) (seq i64)) -> i64
+    (let* ((nl (q3/q3config-n-layers c)) (m (fx* batch seq))
+           (kt (q3/q3config-top-k c)) (d (q3/q3config-dim c))
+           (ne (q3/q3config-n-experts c)) (tk (fx* m kt))
+           (raw-per-l (fx+ (fx+ (fx* 4 (fx* tk d)) (fx* 4 (fx* m ne))) (fx* 12 tk))))
+      (fx/ (fx* 5 (fx* nl raw-per-l)) 4)))
+
+  ;; Queries local free VRAM and synchronizes lockstep comm-checkpoint eligibility across all EP ranks.
+  (def- resolve-comm-ckpt! ((sess rt/RtSession) (model Ep8Model) (batch i64) (seq i64)) -> bool (!io !fs-ro !net !try)
+    (let* ((c (ep8model-cfg model)) (nl (q3/q3config-n-layers c))
+           (dist (ep8model-dist model)) (w (ep8dist-world dist)))
+      (if (or (fx<= nl 0) (fx> nl 64))
+        nil
+        (let* ((info (must "vram info" (rt/rt-info sess)))
+               (vfree-loc (s/parse-int-strict (map-get-or info "vram_free" "0")))
+               (cap (if (fx> vfree-loc 0) (min2 9126805504 (fx/ (fx* vfree-loc 40) 100)) 9126805504))
+               (loc-ok (fx<= (comm-ckpt-est-bytes c batch seq) cap)))
+          (if (fx> w 1)
+            (let* ((vh (fill! sess "f32" 1 (if loc-ok 1.0 0.0)))
+                   (_ar (must "ar vfree" (rt/rt-dist-allreduce-into sess (ep8dist-pg-id dist) 990002 "sum" vh vh)))
+                   (sv (f32-vec-ref (must "dl vfree" (rt/rt-download-f32 sess vh)) 0))
+                   (_fv (must "free vh" (rt/rt-free sess vh))))
+              (f64> sv (f64- (f64 w) 0.5)))
+            loc-ok)))))
+
+  ;; True when selective MoE comm-checkpointing is enabled for this trainer.
+  (def- use-comm-ckpt-p ((tr Ep8Trainer)) -> bool
+    (ep8trainer-comm-ckpt tr))
+
+  ;; Invokes EP8T_MOE_EP_FWD for one layer; returns t if comm-checkpoint succeeded (or cache-bwd != 2).
   (def- moe-layer-fwd! ((sess rt/RtSession) (m Ep8Model) (ly Ep8Layer) (buf (map str i64))
-                        (x-in i64) (out-y i64) (t-tok i64) (seq i64) (cache-bwd i64)
+                        (x-in i64) (out-y i64) (t-tok i64) (seq i64) (plan-slot i64) (cache-bwd i64)
                         (aux-out i64) (gcnt-out i64)) -> bool (!io !net !try)
     (let* ((c (ep8model-cfg m)) (tcfg (ep8model-tcfg m)) (dist (ep8model-dist m))
            (moe (ep8layer-moe ly))
            (r (if (ep8traincfg-train-experts tcfg) (ep8traincfg-rank tcfg) 0))
            (la (if (ep8traincfg-train-experts tcfg) (ep8traincfg-alpha tcfg) 0.0))
            (ntk (if (q3/q3config-norm-topk c) 1 0))
-           (use-bias (if (f64> (ep8traincfg-auxfree-gamma tcfg) 0.0) (ep8layer-bias-f32 ly) 0)))
-      (must "EP8T_MOE_EP_FWD"
-            (ep8-rpc! sess (jn (list "EP8T_MOE_EP_FWD"
-                                     (ep8dist-pg-id dist) seq 0 cache-bwd
-                                     x-in (ep8layer-rtr-bf16 ly) use-bias
-                                     (ep8moeshard-gc moe) (ep8moeshard-gs moe)
-                                     (ep8moeshard-uc moe) (ep8moeshard-us moe)
-                                     (ep8moeshard-dc moe) (ep8moeshard-ds moe)
-                                     (ep8moeshard-ga16 moe) (ep8moeshard-gb16 moe)
-                                     (ep8moeshard-ua16 moe) (ep8moeshard-ub16 moe)
-                                     (ep8moeshard-da16 moe) (ep8moeshard-db16 moe)
-                                     (get buf "m-probs") (get buf "m-ids") (get buf "m-wts")
-                                     (get buf "m-perm") (get buf "m-inv") (get buf "m-ret")
-                                     out-y aux-out gcnt-out
-                                     t-tok (q3/q3config-dim c) (q3/q3config-moe-ffn c)
-                                     (q3/q3config-n-experts c) (q3/q3config-top-k c)
-                                     r la ntk (ep8traincfg-aux-alpha tcfg)))))
-      t))
+           (use-bias (if (f64> (ep8traincfg-auxfree-gamma tcfg) 0.0) (ep8layer-bias-f32 ly) 0))
+           (pl (must "EP8T_MOE_EP_FWD"
+                     (ep8-rpc! sess (jn (list "EP8T_MOE_EP_FWD"
+                                              (ep8dist-pg-id dist) seq plan-slot cache-bwd
+                                              x-in (ep8layer-rtr-bf16 ly) use-bias
+                                              (ep8moeshard-gc moe) (ep8moeshard-gs moe)
+                                              (ep8moeshard-uc moe) (ep8moeshard-us moe)
+                                              (ep8moeshard-dc moe) (ep8moeshard-ds moe)
+                                              (ep8moeshard-ga16 moe) (ep8moeshard-gb16 moe)
+                                              (ep8moeshard-ua16 moe) (ep8moeshard-ub16 moe)
+                                              (ep8moeshard-da16 moe) (ep8moeshard-db16 moe)
+                                              (get buf "m-probs") (get buf "m-ids") (get buf "m-wts")
+                                              (get buf "m-perm") (get buf "m-inv") (get buf "m-ret")
+                                              out-y aux-out gcnt-out
+                                              t-tok (q3/q3config-dim c) (q3/q3config-moe-ffn c)
+                                              (q3/q3config-n-experts c) (q3/q3config-top-k c)
+                                              r la ntk (ep8traincfg-aux-alpha tcfg)))))))
+      (if (fx= cache-bwd 2) (equal (s/trim (str pl)) "1") t)))
 
-  ;; Invokes EP8T_MOE_EP_BWD for one layer using its immediately preceding rematerialized forward plan.
+  ;; Invokes EP8T_MOE_EP_BWD for one layer using its cached or comm-checkpointed forward plan.
   (def- moe-layer-bwd! ((sess rt/RtSession) (m Ep8Model) (ly Ep8Layer) (buf (map str i64))
-                        (x-in i64) (dy-in i64) (dx-out i64) (t-tok i64) (seq i64)) -> bool (!io !net !try)
+                        (x-in i64) (dy-in i64) (dx-out i64) (t-tok i64) (seq i64) (plan-slot i64)) -> bool (!io !net !try)
     (let* ((c (ep8model-cfg m)) (tcfg (ep8model-tcfg m)) (dist (ep8model-dist m))
            (moe (ep8layer-moe ly))
            (r (if (ep8traincfg-train-experts tcfg) (ep8traincfg-rank tcfg) 0))
@@ -844,7 +875,7 @@
            (ntk (if (q3/q3config-norm-topk c) 1 0)))
       (must "EP8T_MOE_EP_BWD"
             (ep8-rpc! sess (jn (list "EP8T_MOE_EP_BWD"
-                                     (ep8dist-pg-id dist) seq 0
+                                     (ep8dist-pg-id dist) seq plan-slot
                                      x-in (ep8layer-rtr-bf16 ly) dy-in
                                      (ep8moeshard-gc moe) (ep8moeshard-gs moe)
                                      (ep8moeshard-uc moe) (ep8moeshard-us moe)
@@ -863,15 +894,14 @@
                                      r la ntk (ep8traincfg-aux-alpha tcfg)))))
       t))
 
-  ;; Runs one Qwen3-MoE block forward; when cache-bwd=1 caches local MoE activations for immediate backward.
-  (def- block-fwd! ((sess rt/RtSession) (tr Ep8Trainer) (ly Ep8Layer) (x i64) (dst i64)
-                    (seq-id i64) (cache-bwd i64) (aux-slot i64) (gcnt-slot i64)) -> bool (!io !net !try)
+  ;; Runs attention + QK-Norm + RoPE + FA2 + residual + post-attention RMSNorm into buf["z2"].
+  (def- block-attn-fwd! ((sess rt/RtSession) (tr Ep8Trainer) (ly Ep8Layer) (x i64)) -> bool (!io !net !try)
     (let* ((model (ep8trainer-model tr)) (c (ep8model-cfg model)) (tcfg (ep8model-tcfg model))
            (b (ep8trainer-batch tr)) (s-len (ep8trainer-seq tr)) (m (fx* b s-len))
            (d (q3/q3config-dim c)) (dh (q3/q3config-head-dim c)) (eps (q3/q3config-eps c))
            (hq (q3/q3config-n-heads c)) (hkv (q3/q3config-n-kv c))
            (buf (ep8trainer-buf tr)) (ps (ep8layer-projs ly))
-           (z1 (get buf "z1")) (z2 (get buf "z2")))
+           (z1 (get buf "z1")) (z2 (get buf "z2")) (sc (f64/ 1.0 (f64sqrt (f64 dh)))))
       (must "attn norm" (xf/xf-rmsnorm-fwd! sess x (ep8layer-attn-norm ly) z1 (get buf "inv1") m d eps))
       (attn-fwd! sess buf tcfg (nth 0 ps) z1 (get buf "q0") m)
       (attn-fwd! sess buf tcfg (nth 1 ps) z1 (get buf "k0") m)
@@ -880,35 +910,59 @@
       (must "k norm" (xf/xf-rmsnorm-fwd! sess (get buf "k0") (ep8layer-k-norm ly) (get buf "kn") (get buf "kinv") (fx* m hkv) dh eps))
       (rotate! sess c b s-len buf nil nil)
       (rotate! sess c b s-len buf nil t)
-      (must "flash fwd" (flash/flash-attn-fwd! sess (get buf "q") (get buf "k") (get buf "v")
-                                               (get buf "attn") (get buf "lse") (get buf "attn-norm")
-                                               b hq hkv s-len s-len dh (f64/ 1.0 (f64sqrt (f64 dh))) t))
+      (if (and (fx>= s-len 64) (or (fx= dh 64) (fx= dh 128)))
+        (must "flash train fwd" (flash/flash-attn-train-fwd! sess (get buf "q") (get buf "k") (get buf "v")
+                                                             (get buf "attn") (get buf "lse") (get buf "attn-norm")
+                                                             b hq hkv s-len s-len dh sc t))
+        (must "flash fwd" (flash/flash-attn-fwd! sess (get buf "q") (get buf "k") (get buf "v")
+                                                 (get buf "attn") (get buf "lse") (get buf "attn-norm")
+                                                 b hq hkv s-len s-len dh sc t)))
       (relayout! sess c b s-len (get buf "attn") (get buf "merged") t)
       (attn-fwd! sess buf tcfg (nth 3 ps) (get buf "merged") (get buf "o") m)
       (add! sess x (get buf "o") (get buf "resid") m d)
       (must "ffn norm" (xf/xf-rmsnorm-fwd! sess (get buf "resid") (ep8layer-ffn-norm ly) z2 (get buf "inv2") m d eps))
-      (moe-layer-fwd! sess model ly buf z2 (get buf "mlp") m seq-id cache-bwd aux-slot gcnt-slot)
-      (if (fx> dst 0) (add! sess (get buf "mlp") (get buf "resid") dst m d) t)))
+      t))
+
+  ;; Runs one Qwen3-MoE block forward; returns t if comm-checkpoint succeeded (or cache-bwd != 2).
+  (def- block-fwd! ((sess rt/RtSession) (tr Ep8Trainer) (ly Ep8Layer) (x i64) (dst i64)
+                    (seq-id i64) (plan-slot i64) (cache-bwd i64) (aux-slot i64) (gcnt-slot i64)) -> bool (!io !net !try)
+    (let* ((model (ep8trainer-model tr)) (c (ep8model-cfg model))
+           (m (fx* (ep8trainer-batch tr) (ep8trainer-seq tr)))
+           (d (q3/q3config-dim c)) (buf (ep8trainer-buf tr))
+           (_a (block-attn-fwd! sess tr ly x))
+           (cc-ok (moe-layer-fwd! sess model ly buf (get buf "z2") (get buf "mlp") m seq-id plan-slot cache-bwd aux-slot gcnt-slot)))
+      (if (fx> dst 0) (add! sess (get buf "mlp") (get buf "resid") dst m d) nil)
+      cc-ok))
 
   ;; Rematerializes layer ly and runs full differentiable MoE + QK-Norm + Attention backward into buf["dx"].
-  (def- block-bwd! ((sess rt/RtSession) (tr Ep8Trainer) (ly Ep8Layer) (x i64) (seq-id i64)) -> bool (!io !net !try)
+  (def- block-bwd! ((sess rt/RtSession) (tr Ep8Trainer) (ly Ep8Layer) (x i64) (seq-id i64)
+                    (use-cc bool)) -> bool (!io !net !try)
     (let* ((model (ep8trainer-model tr)) (c (ep8model-cfg model)) (tcfg (ep8model-tcfg model))
            (b (ep8trainer-batch tr)) (s-len (ep8trainer-seq tr)) (m (fx* b s-len))
            (d (q3/q3config-dim c)) (dh (q3/q3config-head-dim c))
            (hq (q3/q3config-n-heads c)) (hkv (q3/q3config-n-kv c))
            (buf (ep8trainer-buf tr)) (ps (ep8layer-projs ly))
            (dy (get buf "dx")) (d1 (get buf "d1")) (d2 (get buf "d2"))
-           (dsum (get buf "dsum")) (dres (get buf "dres")) (z1 (get buf "z1")) (z2 (get buf "z2")))
-      (block-fwd! sess tr ly x 0 seq-id 1 0 0)
-      (moe-layer-bwd! sess model ly buf z2 dy dsum m (fx+ seq-id 2))
+           (dsum (get buf "dsum")) (dres (get buf "dres")) (z1 (get buf "z1")) (z2 (get buf "z2"))
+           (sc (f64/ 1.0 (f64sqrt (f64 dh))))
+           (pslot (if use-cc (ep8layer-idx ly) 0)))
+      (if use-cc
+        (block-attn-fwd! sess tr ly x)
+        (block-fwd! sess tr ly x 0 seq-id 0 1 0 0))
+      (moe-layer-bwd! sess model ly buf z2 dy dsum m (fx+ seq-id 2) pslot)
       (must "ffn norm bwd" (xf/xf-rmsnorm-bwd! sess dsum (get buf "resid") (ep8layer-ffn-norm ly)
                                                (get buf "inv2") dy dres d1 nil m d nil))
       (attn-bwd! sess buf tcfg (nth 3 ps) (get buf "merged") d1 (get buf "dmerged") m)
       (relayout! sess c b s-len (get buf "dmerged") (get buf "dattn") nil)
-      (must "flash bwd" (flash/flash-attn-bwd! sess (get buf "q") (get buf "k") (get buf "v") (get buf "attn")
-                                               (get buf "dattn") (get buf "attn-norm") (get buf "delta")
-                                               (get buf "dq") (get buf "dk") (get buf "dv")
-                                               b hq hkv s-len s-len dh (f64/ 1.0 (f64sqrt (f64 dh))) t))
+      (if (and (fx>= s-len 64) (or (fx= dh 64) (fx= dh 128)))
+        (must "flash train bwd" (flash/flash-attn-train-bwd! sess (get buf "q") (get buf "k") (get buf "v")
+                                                             (get buf "attn") (get buf "dattn") (get buf "attn-norm")
+                                                             (get buf "delta") (get buf "dq") (get buf "dk")
+                                                             (get buf "dv") b hq hkv s-len s-len dh sc t))
+        (must "flash bwd" (flash/flash-attn-bwd! sess (get buf "q") (get buf "k") (get buf "v") (get buf "attn")
+                                                 (get buf "dattn") (get buf "attn-norm") (get buf "delta")
+                                                 (get buf "dq") (get buf "dk") (get buf "dv")
+                                                 b hq hkv s-len s-len dh sc t)))
       (rotate! sess c b s-len buf t nil)
       (rotate! sess c b s-len buf t t)
       (must "q norm bwd" (xf/xf-rmsnorm-bwd! sess (get buf "dqn") (get buf "q0") (ep8layer-q-norm ly)
@@ -978,23 +1032,26 @@
         nil)
       t))
 
-  ;; Runs forward across layers [l .. nl-1], recording per-layer aux loss and global counts.
+  ;; Runs forward across layers [l .. nl-1], recording aux loss, global counts, and comm-checkpoint status.
   (def- run-fwd-layers! ((sess rt/RtSession) (tr Ep8Trainer) (ls (list Ep8Layer)) (l i64)
-                         (seq-base i64)) -> bool (!io !net !try)
+                         (seq-base i64) (use-cc bool) (all-cc bool)) -> bool (!io !net !try)
     (if (null ls)
-      t
+      all-cc
       (let* ((buf (ep8trainer-buf tr))
              (ne (q3/q3config-n-experts (ep8model-cfg (ep8trainer-model tr))))
              (aux-slot (get buf "aux-tmp"))
-             (gcnt-slot (get buf "gcnt-all")))
-        (block-fwd! sess tr (car ls) (nth l (ep8trainer-bounds tr)) (nth (fx+ l 1) (ep8trainer-bounds tr))
-                    (fx+ seq-base (fx* l 4)) 0 aux-slot (get buf "gcnt-tmp"))
+             (gcnt-slot (get buf "gcnt-all"))
+             (want-cc (and use-cc all-cc))
+             (pslot (if want-cc l 0))
+             (cbwd (if want-cc 2 0))
+             (ok-cc (block-fwd! sess tr (car ls) (nth l (ep8trainer-bounds tr)) (nth (fx+ l 1) (ep8trainer-bounds tr))
+                                (fx+ seq-base (fx* l 4)) pslot cbwd aux-slot (get buf "gcnt-tmp"))))
         (must "save aux" (xf/xf-cast! sess aux-slot (xf/xf-at (get buf "aux-per-l") l) 1))
         (must "save gcnt" (cg/cg-copy-into! sess (get buf "gcnt-tmp") (get buf "gcnt-last")))
         (if (fx> (len (s/trim (str gcnt-slot))) 0)
           (copy-layer-counts! sess (get buf "gcnt-tmp") gcnt-slot l ne)
           nil)
-        (run-fwd-layers! sess tr (cdr ls) (fx+ l 1) seq-base))))
+        (run-fwd-layers! sess tr (cdr ls) (fx+ l 1) seq-base use-cc (and want-cc ok-cc)))))
 
   ;; Copies one layer's E i32 global counts into slot [nl * E] at layer l via L3_COPY_I32.
   (def- copy-layer-counts! ((sess rt/RtSession) (src i64) (dst i64) (l i64) (ne i64)) -> bool (!io !net !try)
@@ -1002,14 +1059,15 @@
     t)
 
   ;; Runs activation-checkpointed backward across layers from l down to 0.
-  (def- run-bwd-layers! ((sess rt/RtSession) (tr Ep8Trainer) (l i64) (seq-base i64)) -> bool (!io !net !try)
+  (def- run-bwd-layers! ((sess rt/RtSession) (tr Ep8Trainer) (l i64) (seq-base i64) (use-cc bool))
+    -> bool (!io !net !try)
     (if (fx< l 0)
       t
       (let* ((layers (ep8model-layers (ep8trainer-model tr)))
              (ly (nth l layers))
              (x (nth l (ep8trainer-bounds tr))))
-        (block-bwd! sess tr ly x (fx+ seq-base (fx* l 4)))
-        (run-bwd-layers! sess tr (fx- l 1) seq-base))))
+        (block-bwd! sess tr ly x (fx+ seq-base (fx* l 4)) use-cc)
+        (run-bwd-layers! sess tr (fx- l 1) seq-base use-cc))))
 
   ;; ---------------------------------------------------------------------------
   ;; DP AllReduce, Global Grad-Norm Sync, AdamW, Shadow Sync & Aux-Free Bias
@@ -1134,7 +1192,7 @@
 
   ;; Allocates an Ep8Trainer with activation checkpointing across all layers.
   (def ep8-trainer-new! ((sess rt/RtSession) (model Ep8Model) (batch i64) (seq i64))
-    -> (pair sym any) (!io !net !try)
+    -> (pair sym any) (!io !fs-ro !net !try)
     (let* ((c (ep8model-cfg model)) (tcfg (ep8model-tcfg model))
            (m (fx* batch seq)) (d (q3/q3config-dim c)) (qd (q-width c)) (kv (kv-width c))
            (hq (q3/q3config-n-heads c)) (hkv (q3/q3config-n-kv c))
@@ -1181,8 +1239,9 @@
                                  (ws (alloc-ws! sess specs (put (put (map) "cos" (car rope)) "sin" (cdr rope))
                                                 (list (car rope) (cdr rope))))
                                  (hs (append bounds (cdr ws)))
-                                 (tot-vg (fx* m (ep8dist-world (ep8model-dist model)))))
-                            (make-ep8trainer model batch seq lmc nch bounds (car ws) hs nil tot-vg 0))))))
+                                 (tot-vg (fx* m (ep8dist-world (ep8model-dist model))))
+                                 (cc-ok (resolve-comm-ckpt! sess model batch seq)))
+                            (make-ep8trainer model batch seq lmc nch bounds (car ws) hs nil tot-vg 0 cc-ok))))))
       (if (eq (at res 0) 'ok)
         (let* ((tr (at res 1))
                (p (rt/rt-epoch-pop sess (ep8trainer-handles tr))))
@@ -1190,9 +1249,18 @@
         (let ((_p (rt/rt-epoch-pop sess nil)))
           (cons 'err (str (at res 1)))))))
 
-  ;; Releases all GPU slots owned by an Ep8Trainer.
+  ;; Releases all GPU slots owned by an Ep8Trainer and explicitly clears all MoE plan caches.
   (def ep8-trainer-free! ((sess rt/RtSession) (tr Ep8Trainer)) -> bool (!io !net !try)
-    (free-handles! sess (ep8trainer-handles tr)))
+    (free-handles! sess (ep8trainer-handles tr))
+    (ep8-rpc! sess "EP8T_RELEASE_CACHES")
+    t)
+
+  ;; Overrides selective MoE comm-checkpointing on a trainer (nil forces full recomputation).
+  (def ep8-set-comm-ckpt! ((tr Ep8Trainer) (enabled bool)) -> Ep8Trainer
+    (make-ep8trainer (ep8trainer-model tr) (ep8trainer-batch tr) (ep8trainer-seq tr)
+                     (ep8trainer-lm-chunk tr) (ep8trainer-n-chunks tr) (ep8trainer-bounds tr)
+                     (ep8trainer-buf tr) (ep8trainer-handles tr) (ep8trainer-valid-counts tr)
+                     (ep8trainer-total-valid-global tr) (ep8trainer-step-num tr) enabled))
 
   ;; Counts valid (non -100) targets inside each LM-head chunk.
   (def- count-valid-chunks ((tgts (list i64)) (lmc i64) (rem i64) (cnt i64) (acc (list i64))) -> (list i64)
@@ -1224,7 +1292,8 @@
                  (max2 1 vloc))))
       (make-ep8trainer (ep8trainer-model tr) (ep8trainer-batch tr) (ep8trainer-seq tr)
                        (ep8trainer-lm-chunk tr) (ep8trainer-n-chunks tr) (ep8trainer-bounds tr)
-                       (ep8trainer-buf tr) (ep8trainer-handles tr) vcs vg (ep8trainer-step-num tr))))
+                       (ep8trainer-buf tr) (ep8trainer-handles tr) vcs vg (ep8trainer-step-num tr)
+                       (ep8trainer-comm-ckpt tr))))
 
   ;; Uploads an unmasked causal LM batch where every token contributes to loss.
   (def ep8-set-batch! ((sess rt/RtSession) (tr Ep8Trainer) (tokens (list i64)) (targets (list i64)))
@@ -1290,11 +1359,24 @@
                                                              nil (car (ep8trainer-bounds tr)) toks (q3/q3config-dim c)
                                                              (ep8trainer-seq tr) (ep8trainer-seq tr) nil
                                                              (q3/q3config-vocab c) 0))
-                           (run-fwd-layers! sess tr (ep8model-layers m) 0 (fx+ seq-base 1000))
+                           (run-fwd-layers! sess tr (ep8model-layers m) 0 (fx+ seq-base 1000) nil nil)
                            (seed-grad! sess tr nil)
                            (let ((r (read-losses-and-load! sess tr (fx+ seq-base 5000))))
                              (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))))))))
       (if (eq (at res 0) 'ok) (cons 'ok (at res 1)) (cons 'err (str (at res 1))))))
+
+  ;; Synchronizes lockstep comm-checkpoint readiness across all EP ranks; falls back to remat on any rank OOM.
+  (def- sync-cc-all-ranks! ((sess rt/RtSession) (dist Ep8Dist) (loc-ok bool) (seq-id i64)) -> bool (!io !fs-ro !net !try)
+    (let* ((w (ep8dist-world dist))
+           (ok-all (if (fx> w 1)
+                     (let* ((fh (fill! sess "f32" 1 (if loc-ok 1.0 0.0)))
+                            (_ar (must "ar cc" (rt/rt-dist-allreduce-into sess (ep8dist-pg-id dist) seq-id "sum" fh fh)))
+                            (sv (f32-vec-ref (must "dl cc" (rt/rt-download-f32 sess fh)) 0))
+                            (_ff (must "free fh" (rt/rt-free sess fh))))
+                       (f64> sv (f64- (f64 w) 0.5)))
+                     loc-ok)))
+      (if (not ok-all) (ep8-rpc! sess "EP8T_RELEASE_CACHES") nil)
+      ok-all))
 
   ;; Executes one full EP=1..8 training step (fwd + bwd + DP AllReduce + global grad norm + AdamW + Aux-Free bias).
   (def ep8-step! ((sess rt/RtSession) (tr Ep8Trainer) (step-idx i64) (lr f64))
@@ -1303,14 +1385,16 @@
                          (let* ((m (ep8trainer-model tr)) (c (ep8model-cfg m)) (tcfg (ep8model-tcfg m))
                                 (ln (q3/q3config-n-layers c)) (ne (q3/q3config-n-experts c))
                                 (seq-base (fx* (fx+ step-idx 1) 10000))
-                                (toks (fx* (ep8trainer-batch tr) (ep8trainer-seq tr))))
+                                (toks (fx* (ep8trainer-batch tr) (ep8trainer-seq tr)))
+                                (want-cc (use-comm-ckpt-p tr)))
                            (must "embed" (xf/xf-embed-fwd-v! sess (ep8model-embed m) (get (ep8trainer-buf tr) "tokens")
                                                              nil (car (ep8trainer-bounds tr)) toks (q3/q3config-dim c)
                                                              (ep8trainer-seq tr) (ep8trainer-seq tr) nil
                                                              (q3/q3config-vocab c) 0))
-                           (run-fwd-layers! sess tr (ep8model-layers m) 0 (fx+ seq-base 1000))
-                           (seed-grad! sess tr t)
-                           (run-bwd-layers! sess tr (fx- ln 1) (fx+ seq-base 3000))
+                           (let* ((loc-cc (run-fwd-layers! sess tr (ep8model-layers m) 0 (fx+ seq-base 1000) want-cc want-cc))
+                                  (bwd-cc (if want-cc (sync-cc-all-ranks! sess (ep8model-dist m) loc-cc (fx+ seq-base 2500)) nil)))
+                             (seed-grad! sess tr t)
+                             (run-bwd-layers! sess tr (fx- ln 1) (fx+ seq-base 3000) bwd-cc))
                            (let* ((ll (read-losses-and-load! sess tr (fx+ seq-base 5000)))
                                   (gnorm (emit-optim-step! sess m lr (fx+ seq-base 6000))))
                              (if (f64> (ep8traincfg-auxfree-gamma tcfg) 0.0)
@@ -1319,7 +1403,10 @@
                                                            (ep8traincfg-auxfree-max tcfg))
                                nil)
                              (list (nth 0 ll) (nth 1 ll) (nth 2 ll) gnorm (nth 3 ll))))))))
-      (if (eq (at res 0) 'ok) (cons 'ok (at res 1)) (cons 'err (str (at res 1))))))
+      (if (eq (at res 0) 'ok)
+        (cons 'ok (at res 1))
+        (let ((_rel (xa-try (lambda () (ep8-rpc! sess "EP8T_RELEASE_CACHES")))))
+          (cons 'err (str (at res 1)))))))
 
   ;; Runs warmup + measured benchmark steps and reports timing, peak VRAM, and All-to-All comm stats.
   (def ep8-bench-steps! ((sess rt/RtSession) (tr Ep8Trainer) (warmup i64) (steps i64) (lr f64))
@@ -1572,7 +1659,7 @@
       (attn-fwd! sess buf tcfg (nth 3 ps) (get buf "merged") (get buf "o") plen)
       (add! sess x (get buf "o") (get buf "resid") plen d)
       (must "pf norm2" (xf/xf-rmsnorm-fwd! sess (get buf "resid") (ep8layer-ffn-norm ly) z1 nil plen d eps))
-      (moe-layer-fwd! sess m ly buf z1 (get buf "o") plen seq-id 0 0 0)
+      (moe-layer-fwd! sess m ly buf z1 (get buf "o") plen seq-id 0 0 0 0)
       (add! sess (get buf "resid") (get buf "o") x plen d)))
 
   ;; Runs prefill across every layer.
@@ -1608,7 +1695,7 @@
       (attn-fwd! sess buf tcfg (nth 3 ps) (get buf "mrg1") (get buf "do1") 1)
       (add! sess x (get buf "do1") (get buf "dres1") 1 d)
       (must "dec norm2" (xf/xf-rmsnorm-fwd! sess (get buf "dres1") (ep8layer-ffn-norm ly) z1 nil 1 d eps))
-      (moe-layer-fwd! sess m ly buf z1 (get buf "do1") 1 seq-id 0 0 0)
+      (moe-layer-fwd! sess m ly buf z1 (get buf "do1") 1 seq-id 0 0 0 0)
       (add! sess (get buf "dres1") (get buf "do1") x 1 d)))
 
   ;; Runs single-token decode across every layer.

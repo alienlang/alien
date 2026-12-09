@@ -59,65 +59,65 @@ All six implementations build and run with **zero external packages** (language 
   - **Verified Checksum:** `39129600`
   - **Primary Metric:** `req/sec`, `p50_us`, `p99_us`
 
-## Current results (median of 5, `W=4`, `866d478d6`)
+## Current results (median of 5, `W=4`, `411bbceb3`)
 
 Linux x86-64, AMD EPYC Genoa, 192 logical CPUs (quiet window). The runner used normal system scheduling without fixed CPU affinity, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. [Results JSON](results.json) retains the elapsed-time median sample for each cell.
 
-- **Actors:** Alien leads the primary metric on all four workloads at matched actor counts (`pingpong` **71.20 ns/hop**, `ring` **128.38 ns/hop**, `fanout` **82.24 ms**, `churn` **0.46 µs/actor**).
-- **Fan-out memory:** Alien uses **0.92 KiB/actor** at 50,000 actors (vs Go `2.80`, Node.js `3.58`, Erlang `3.87 KiB/actor`). C and Rust run the configured 1,000-thread workload and are not ranked against the 50,000-actor arms.
-- **HTTP/1.1:** On repeated-request `http_ka`, Alien records **612,449.9 req/s**, within **0.32% between medians** of C `epoll` (`614,418.2`, **0.997x**) while leading Rust (**1.04x** `586,334.9`), Erlang (**2.76x** `221,798.6`), Go (**3.03x** `202,011.6`), and Node.js (**4.69x** `130,608.7`). On unique-request-ID `http_ka_varied`, Alien records **576,795.8 req/s** (**0.992x** Rust `581,327.2`, **2.64x-4.99x** Erlang/Go/Node, **0.90x** C `epoll` `642,460.5`).
+- **Actors:** Alien leads the primary metric on all four workloads (`pingpong` **70.04 ns/hop**, `ring` **105.11 ns/hop**, `fanout` **34.77 ms**, `churn` **0.45 µs/actor**).
+- **Fan-out memory:** Alien uses **0.68 KiB/actor** at 50,000 actors (vs Go `2.77`, Node.js `3.58`, Erlang `4.06 KiB/actor`). C (`39.30 ms`) and Rust (`55.63 ms`) run the configured 1,000-thread workload and are not ranked against the 50,000-actor arms.
+- **HTTP/1.1:** On repeated-request `http_ka`, Alien leads all six languages at **663,121.0 req/s** (**1.19x** Rust `556,050.0` and C `epoll` `555,580.6`, **2.83x** Erlang `234,118.1`, **3.31x** Go `200,507.2`, and **5.33x** Node.js `124,534.6`). On unique-request-ID `http_ka_varied`, Alien also leads all six languages at **572,503.0 req/s** (**1.09x** C `epoll` `523,625.2`, **1.19x** Rust `480,357.1`, **2.64x** Erlang `216,863.8`, **2.91x** Go `196,525.1`, and **5.05x** Node.js `113,305.9`).
 
 <details>
-<summary>Six-language medians (`866d478d6`, 192-CPU Genoa)</summary>
+<summary>Six-language medians (`411bbceb3`, 192-CPU Genoa)</summary>
 
 - **`pingpong`:**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **71.20** (14.24)
-  - **Go (`go1.27.3`):** 166.31 (33.26)
-  - **Erlang (`OTP-26`):** 375.98 (75.20)
-  - **Node.js (`v24.19.0`):** 155.10 (31.02)
-  - **C (`pthreads`/`epoll`):** 6,716.31 (1,343.26)
-  - **Rust (`std`):** 7,020.50 (1,404.10)
+  - **Alien ACR:** **70.04** (14.00)
+  - **Go (`go1.27.3`):** 164.55 (32.91)
+  - **Erlang (`OTP-26`):** 373.61 (74.72)
+  - **Node.js (`v24.19.0`):** 154.26 (30.85)
+  - **C (`pthreads`/`epoll`):** 6,374.12 (1,274.82)
+  - **Rust (`std`):** 6,873.93 (1,374.79)
 - **`ring`:**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **128.38** (12.83)
-  - **Go (`go1.27.3`):** 201.87 (20.19)
-  - **Erlang (`OTP-26`):** 549.43 (54.94)
-  - **Node.js (`v24.19.0`):** 253.27 (25.33)
-  - **C (`pthreads`/`epoll`):** 14,038.30 (1,403.83)
-  - **Rust (`std`):** 14,778.07 (1,477.81)
+  - **Alien ACR:** **105.11** (10.51)
+  - **Go (`go1.27.3`):** 194.69 (19.47)
+  - **Erlang (`OTP-26`):** 528.18 (52.82)
+  - **Node.js (`v24.19.0`):** 242.01 (24.20)
+  - **C (`pthreads`/`epoll`):** 13,578.66 (1,357.87)
+  - **Rust (`std`):** 13,691.27 (1,369.13)
 - **`fanout`:**
   - **Metric:** wall ms / VmHWM KiB (KiB/actor)
-  - **Alien ACR:** **82.24** / 46,080 (0.92)
-  - **Go (`go1.27.3`):** 116.24 / 139,880 (2.80)
-  - **Erlang (`OTP-26`):** 255.24 / 193,668 (3.87)
-  - **Node.js (`v24.19.0`):** 101.32 / 178,892 (3.58)
-  - **C (`pthreads`/`epoll`):** 42.20 / 3,072 (3.07), N=1k
-  - **Rust (`std`):** 56.26 / 4,628 (4.63), N=1k
+  - **Alien ACR:** **34.77** / 33,792 (0.68)
+  - **Go (`go1.27.3`):** 111.69 / 138,344 (2.77)
+  - **Erlang (`OTP-26`):** 268.84 / 202,868 (4.06)
+  - **Node.js (`v24.19.0`):** 106.20 / 178,772 (3.58)
+  - **C (`pthreads`/`epoll`):** 39.30 / 3,072 (3.07), N=1k
+  - **Rust (`std`):** 55.63 / 6,172 (6.17), N=1k
 - **`churn`:**
   - **Metric:** µs/actor (wall ms)
-  - **Alien ACR:** **0.46** (4.63)
-  - **Go (`go1.27.3`):** 1.00 (9.97)
-  - **Erlang (`OTP-26`):** 3.44 (34.45)
-  - **Node.js (`v24.19.0`):** 0.54 (5.43)
-  - **C (`pthreads`/`epoll`):** 22.84 (228.40)
-  - **Rust (`std`):** 24.25 (242.54)
+  - **Alien ACR:** **0.45** (4.59)
+  - **Go (`go1.27.3`):** 0.98 (9.79)
+  - **Erlang (`OTP-26`):** 3.52 (35.23)
+  - **Node.js (`v24.19.0`):** 0.56 (5.63)
+  - **C (`pthreads`/`epoll`):** 23.51 (235.07)
+  - **Rust (`std`):** 23.79 (237.87)
 - **`http_ka`:**
   - **Metric:** req/s (p50 / p99 µs)
-  - **Alien ACR:** 612,449.9 (89.9 / 207.2)
-  - **Go (`go1.27.3`):** 202,011.6 (232.1 / 1,253.8)
-  - **Erlang (`OTP-26`):** 221,798.6 (144.8 / 560.6)
-  - **Node.js (`v24.19.0`):** 130,608.7 (304.5 / 1,632.4)
-  - **C (`pthreads`/`epoll`):** **614,418.2** (71.9 / 224.7)
-  - **Rust (`std`):** 586,334.9 (68.4 / 241.3)
+  - **Alien ACR:** **663,121.0** (82.6 / 216.5)
+  - **Go (`go1.27.3`):** 200,507.2 (237.1 / 1,265.9)
+  - **Erlang (`OTP-26`):** 234,118.1 (196.7 / 480.2)
+  - **Node.js (`v24.19.0`):** 124,534.6 (308.9 / 2,205.3)
+  - **C (`pthreads`/`epoll`):** 555,580.6 (82.9 / 238.8)
+  - **Rust (`std`):** 556,050.0 (61.2 / 230.8)
 - **`http_ka_varied`:**
   - **Metric:** req/s (p50 / p99 µs)
-  - **Alien ACR:** 576,795.8 (90.8 / 216.9)
-  - **Go (`go1.27.3`):** 202,861.1 (233.6 / 1,267.1)
-  - **Erlang (`OTP-26`):** 218,536.2 (232.0 / 535.9)
-  - **Node.js (`v24.19.0`):** 115,693.1 (333.6 / 1,856.0)
-  - **C (`pthreads`/`epoll`):** **642,460.5** (73.4 / 210.1)
-  - **Rust (`std`):** 581,327.2 (67.8 / 268.4)
+  - **Alien ACR:** **572,503.0** (88.7 / 247.8)
+  - **Go (`go1.27.3`):** 196,525.1 (238.1 / 1,218.0)
+  - **Erlang (`OTP-26`):** 216,863.8 (250.3 / 520.9)
+  - **Node.js (`v24.19.0`):** 113,305.9 (351.7 / 2,457.0)
+  - **C (`pthreads`/`epoll`):** 523,625.2 (85.9 / 278.5)
+  - **Rust (`std`):** 480,357.1 (77.7 / 324.1)
 
 </details>
 
