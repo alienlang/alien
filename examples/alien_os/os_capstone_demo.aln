@@ -1,0 +1,233 @@
+;;; examples/alien_os/os_capstone_demo.aln -- Pure --caps none Capstone V2 vertical slice for AlienOS Wasm32 demo
+;;; Models Stage-1 AOSU1/AOSC/FloorPort boot, AOSD1 gesture-gated Photo Picker consent,
+;;; Ring-0 NetBroker AOSN1 5-rank admission, pre-burn provenance HWM, and Space-3 CoW export.log.
+
+(module os_capstone_demo
+  (export os-cap-dispatch os-cap-valid-p)
+
+  (import os_kernel :as k)
+
+  ;; Parse a non-negative bounded decimal integer (<= 1000000), returning -1 on invalid input.
+  (def- parse-ms ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (let ((nx (fx+ (fx* acc 10) d)))
+            (if (fx> nx 1000000) -1 (parse-ms s (fx+ i 1) n nx)))))))
+
+  ;; Append `item` to bounded vector `xs` (max 20 entries, dropping oldest when full).
+  (def- push-bounded ((xs (vec any)) (item str)) -> (vec any)
+    (let ((n (len xs)))
+      (if (fx< n 20) (vec-push xs item)
+        (push-tail xs 1 n (vec) item))))
+
+  ;; Copy elements `i..n-1` of `xs` into `acc` and append `item`.
+  (def- push-tail ((xs (vec any)) (i i64) (n i64) (acc (vec any)) (item str)) -> (vec any)
+    (if (fx>= i n) (vec-push acc item) (push-tail xs (fx+ i 1) n (vec-push acc (at xs i)) item)))
+
+  ;; Build a fresh Capstone V2 state after certified Stage-1 boot.
+  (def- init-cap-state () -> (map str any)
+    (map "booted" 1 "svn" 2 "floor" 2 "space_epoch" 3 "next_h" 1
+         "handles" (map) "dom_hwm" 1 "dom_sinks" 23 "cow_count" 0
+         "exports" (vec) "denials" (vec)))
+
+  ;; Boot Capstone V2: Stage-1 AOSU1/AOSC/FloorPort check and 6 attested policy digests.
+  (def- cmd-boot ((st (map str any))) -> (vec any)
+    (let ((st1 (put st "capstone" (init-cap-state))))
+      (vec st1
+           (cat "CAPSTONE V2 BOOT OK: Stage-1 AOSU1/AOSC verified (svn=2, FloorPort 1->2, Space-3 epoch=3)\n"
+                "Attested policy digests (6/6):\n"
+                "  AOSP1=sha256:9f3a..c104  AOSBS1=sha256:4b8e..7d21  AOSN1=sha256:e21c..9a08\n"
+                "  AOSI1=sha256:7d05..3e44  AOSD1=sha256:1c9b..f512   AOSH1=sha256:6a4f..8b30\n"
+                "Domain trust table:\n"
+                "  files=3 (trusted)  alien-pic=6 (trusted, hwm=1, sinks=23)  display=14 (trusted)\n"
+                "  blk_drv=40 (drv)   nic_drv=46 (drv)                        alien-ai=13 (untrusted=1)"))))
+
+  ;; Sanitize and truncate an untrusted token to <= 32 printable ASCII characters.
+  (def- san-tok-loop ((s str) (i i64) (n i64) (acc str)) -> str
+    (if (or (fx>= i n) (fx>= (len acc) 32))
+      (if (fx= (len acc) 0) "?" acc)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 32) (fx<= b 126))
+          (san-tok-loop s (fx+ i 1) n (cat acc (bytes-byte b)))
+          (san-tok-loop s (fx+ i 1) n acc)))))
+
+  ;; Sanitize user-supplied text for safe interpolation into denial audit messages.
+  (def- san-tok ((s str)) -> str
+    (san-tok-loop s 0 (len s) ""))
+
+  ;; Record a bounded display-safe denial (<= 256 B) in `cs`, store it back in `st`, and return `(vec st1 msg)`.
+  (def- deny ((st (map str any)) (cs (map str any)) (msg str)) -> (vec any)
+    (let* ((cut (if (fx> (len msg) 256) (sub msg 0 256) msg))
+           (safe (if (k/os-text-safe-p cut nil) cut "ERR_DENY: policy violation"))
+           (cs1 (put cs "denials" (push-bounded (get cs "denials") safe))))
+      (vec (put st "capstone" cs1) safe)))
+
+  ;; Gesture-gated Photo Picker consent (AOSD1 Root-10/11/12, simulated >= 400 ms quiet interval).
+  (def- cmd-consent ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((cs (get-or st "capstone" nil)))
+      (if (not (mapp cs))
+        (vec st "ERR_STATE: Capstone V2 not booted (run 'capstone-boot' or 'cap boot')")
+        (let* ((na (len args))
+               (raw-f (if (fx>= na 1) (nth 0 args) "sunset"))
+               (raw-ms (if (fx>= na 2) (nth 1 args) "450"))
+               (ms (if (fx= (len raw-ms) 0) -1 (parse-ms raw-ms 0 (len raw-ms) 0)))
+               (is-sun (or (equal raw-f "sunset") (equal raw-f "sunset.ppm")))
+               (is-sec (or (equal raw-f "secret") (equal raw-f "secret.ppm")))
+               (nh (get cs "next_h")))
+          (cond
+            ((not (or is-sun is-sec)) (vec st "ERR_ARG: file must be sunset or secret"))
+            ((fx< ms 0) (vec st "ERR_ARG: quiet interval ms must be a non-negative integer"))
+            ((fx>= nh 1000)
+             (deny st cs "ERR_QUOTA: handle table full (max 999)"))
+            ((fx< ms 400)
+             (deny st cs (cat "ERR_PERM: AOSD1 Root-10/11/12 quiet=" (str ms) "ms < 400ms (simulated 400 ms Root-11 quiet interval; consent denied)")))
+            (t
+             (let* ((hid (cat "h" (str nh)))
+                    (fname (if is-sun "sunset.ppm" "secret.ppm"))
+                    (cls (if is-sun 1 2))
+                    (ep (get cs "space_epoch"))
+                    (hrec (map "id" hid "file" fname "cls" cls "owner" "alien-pic"
+                               "gen" nh "epoch" ep "state" "live"))
+                    (cs1 (put (put cs "handles" (put (get cs "handles") hid hrec)) "next_h" (fx+ nh 1))))
+               (vec (put st "capstone" cs1)
+                    (cat "AOSD1 CONSENT OK: minted one-shot Cap32 " hid " (file=" fname
+                         ", cls=" (str cls) ", owner=alien-pic, gen=" (str nh)
+                         ", epoch=" (str ep) ", quiet=" (str ms) "ms simulated 400 ms Root-11 quiet interval)")))))))))
+
+  ;; Ring-0 NetBroker AOSN1 5-rank admission and Space-3 CoW export.log persistence.
+  ;; Check order: zone -> handle existence -> one-shot replay (stale) -> SSRF -> pre-burn provenance HWM.
+  (def- cmd-export ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((cs (get-or st "capstone" nil)))
+      (if (not (mapp cs))
+        (vec st "ERR_STATE: Capstone V2 not booted (run 'capstone-boot' or 'cap boot')")
+        (let* ((na (len args))
+               (hid (if (fx>= na 1) (nth 0 args) "h1"))
+               (ip (if (fx>= na 2) (nth 1 args) "10.42.0.1"))
+               (caller (if (fx>= na 3) (nth 2 args) "alien-pic"))
+               (s-hid (san-tok hid))
+               (s-ip (san-tok ip))
+               (s-caller (san-tok caller))
+               (hs (get cs "handles"))
+               (h (get-or hs hid nil)))
+          (cond
+            ((not (equal caller "alien-pic"))
+             (deny st cs (cat "ERR_ZONE: untrusted caller '" s-caller "' (alien-ai=13, untrusted=1) denied egress (0 B sent)")))
+            ((not (mapp h))
+             (deny st cs (cat "ERR_CAP: unknown Cap32 handle " s-hid)))
+            ((not (equal (get h "state") "live"))
+             (deny st cs (cat "ERR_STALE: Cap32 " s-hid " already consumed (one-shot replay blocked)")))
+            ((not (equal ip "10.42.0.1"))
+             (deny st cs (cat "ERR_SSRF: destination " s-ip " blocked by AOSN1 (link-local/non-LAN, 0 B sent)")))
+            (t
+             (let* ((fcls (get h "cls"))
+                    (hwm0 (get cs "dom_hwm"))
+                    (hwm1 (if (fx> fcls hwm0) fcls hwm0))
+                    (cs-taint (put cs "dom_hwm" hwm1)))
+               (if (fx> hwm1 1)
+                 (deny st cs-taint
+                       (cat "ERR_PROVENANCE: pre-burn merge raised monotonic dom_hwm=" (str hwm1)
+                            " (" (get h "file") " cls=" (str fcls) "); egress denied for domain lifetime, " s-hid " preserved unburned"))
+                 (let* ((h1 (put h "state" "consumed"))
+                        (cow1 (fx+ (get cs-taint "cow_count") 1))
+                        (rcpt (cat "AOSRCPT1 " s-hid " " (get h "file") " -> " s-ip ":4242 cow#" (str cow1)))
+                        (cs1 (put (put (put (put cs-taint "handles" (put hs hid h1))
+                                            "cow_count" cow1)
+                                       "exports" (push-bounded (get cs-taint "exports") rcpt))
+                                  "dom_hwm" hwm1)))
+                   (vec (put st "capstone" cs1)
+                        (cat "AOSN1 EXPORT OK: Cap32 " s-hid " consumed (one-shot), UDP receipt=\"AOSRCPT1\"\n"
+                             "  file=" (get h "file") " (cls=1, sinks=" (str (get cs1 "dom_sinks"))
+                             ") -> " s-ip ":4242 via alien-pic\n"
+                             "  Space-3 export.log persisted (CoW #" (str cow1) ")")))))))))))
+
+  ;; Format all minted Cap32 handles for `cap status`.
+  (def- fmt-handles ((ks (list str)) (hs (map str any)) (acc (list str))) -> str
+    (if (null ks) (if (null acc) "  (none)" (string-join (reverse acc) "\n"))
+      (let ((h (get hs (car ks))))
+        (fmt-handles (cdr ks) hs
+                     (cons (cat "  " (get h "id") " file=" (get h "file") " cls=" (str (get h "cls"))
+                                " owner=" (get h "owner") " gen=" (str (get h "gen"))
+                                " epoch=" (str (get h "epoch")) " [" (get h "state") "]")
+                           acc)))))
+
+  ;; Format a string vector as indented lines for `cap status`.
+  (def- fmt-log ((xs (vec any)) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len xs)) (if (null acc) "  (none)" (string-join (reverse acc) "\n"))
+      (fmt-log xs (fx+ i 1) (cons (cat "  " (at xs i)) acc))))
+
+  ;; Structured Capstone V2 status report.
+  (def- cmd-status ((st (map str any))) -> (vec any)
+    (let ((cs (get-or st "capstone" nil)))
+      (if (not (mapp cs))
+        (vec st "Capstone V2: not booted (run 'capstone-boot' or 'cap boot').")
+        (let ((hs (get cs "handles")))
+          (vec st
+               (cat "Capstone V2 Status:\n"
+                    "  Stage-1: svn=" (str (get cs "svn")) " floor=" (str (get cs "floor"))
+                    " space_epoch=" (str (get cs "space_epoch")) "\n"
+                    "  Domain alien-pic: dom_hwm=" (str (get cs "dom_hwm"))
+                    " sinks=" (str (get cs "dom_sinks")) " cow_count=" (str (get cs "cow_count")) "\n"
+                    "  Cap32 handles (" (str (map-len hs)) "):\n" (fmt-handles (map-keys hs) hs nil) "\n"
+                    "  Space-3 export.log (" (str (len (get cs "exports"))) "):\n" (fmt-log (get cs "exports") 0 nil) "\n"
+                    "  Denial audit (" (str (len (get cs "denials"))) "):\n" (fmt-log (get cs "denials") 0 nil)))))))
+
+  ;; Dispatch `capstone-boot` and `cap <subcmd> ...`.
+  (def os-cap-dispatch ((st (map str any)) (cmd str) (args (list str))) -> (vec any)
+    (cond
+      ((equal cmd "capstone-boot") (cmd-boot st))
+      ((null args) (vec st "Usage: cap boot | cap consent [sunset|secret] [ms] | cap export [h] [ip] [caller] | cap status"))
+      ((equal (car args) "boot") (cmd-boot st))
+      ((equal (car args) "consent") (cmd-consent st (cdr args)))
+      ((equal (car args) "export") (cmd-export st (cdr args)))
+      ((equal (car args) "status") (cmd-status st))
+      (t (vec st (cat "Unknown cap subcommand: " (car args))))))
+
+  ;; Validate a vector of bounded display-safe strings (max 20 entries, <= 256 B each).
+  (def- log-vec-p ((xs any) (i i64)) -> bool
+    (and (vecp xs) (fx<= (len xs) 20)
+         (or (fx= i (len xs))
+             (let ((s (at xs i)))
+               (and (stringp s) (fx<= (len s) 256) (k/os-text-safe-p s nil) (log-vec-p xs (fx+ i 1)))))))
+
+  ;; Validate all Cap32 handle records in `hs`, enforcing key/gen binding and `dom_hwm` consistency.
+  (def- handles-p ((ks (list str)) (hs (map str any)) (nh i64) (hwm i64)) -> bool
+    (if (null ks) t
+      (let* ((id (car ks)) (h (get hs id)))
+        (and (stringp id) (k/os-text-safe-p id nil) (fx<= (len id) 16)
+             (mapp h) (fx= (map-len h) 7) (equal (get-or h "id" nil) id)
+             (or (equal (get-or h "file" nil) "sunset.ppm") (equal (get-or h "file" nil) "secret.ppm"))
+             (let ((cls (k/os-as-i64 (get-or h "cls" nil) -1))
+                   (gen (k/os-as-i64 (get-or h "gen" nil) -1))
+                   (st-h (get-or h "state" nil)))
+               (and (or (fx= cls 1) (fx= cls 2))
+                    (equal (get-or h "owner" nil) "alien-pic")
+                    (fx>= gen 1) (fx< gen nh)
+                    (equal id (cat "h" (str gen)))
+                    (fx= (k/os-as-i64 (get-or h "epoch" nil) -1) 3)
+                    (or (equal st-h "live")
+                        (and (equal st-h "consumed") (fx<= cls hwm)))))
+             (handles-p (cdr ks) hs nh hwm)))))
+
+  ;; Validate the optional `"capstone"` sub-map in a Wasm snapshot.
+  (def os-cap-valid-p ((cs any)) -> bool
+    (and (mapp cs) (fx= (map-len cs) 11)
+         (let ((booted (get-or cs "booted" nil))
+               (nh (k/os-as-i64 (get-or cs "next_h" nil) -1))
+               (hs (get-or cs "handles" nil))
+               (hwm (k/os-as-i64 (get-or cs "dom_hwm" nil) -1))
+               (cow (k/os-as-i64 (get-or cs "cow_count" nil) -1))
+               (exps (get-or cs "exports" nil)))
+           (and (fx= (k/os-as-i64 (get-or cs "svn" nil) -1) 2)
+                (fx= (k/os-as-i64 (get-or cs "floor" nil) -1) 2)
+                (fx= (k/os-as-i64 (get-or cs "space_epoch" nil) -1) 3)
+                (fx>= nh 1) (fx<= nh 1000) (mapp hs) (fx= (map-len hs) (fx- nh 1))
+                (fx>= hwm 1) (fx<= hwm 2)
+                (fx= (k/os-as-i64 (get-or cs "dom_sinks" nil) -1) 23)
+                (fx>= cow 0) (fx<= cow 1000)
+                (log-vec-p exps 0) (fx<= (len exps) cow)
+                (log-vec-p (get-or cs "denials" nil) 0)
+                (handles-p (map-keys hs) hs nh hwm)
+                (or (fx= (k/os-as-i64 booted -1) 1)
+                    (and (null booted) (fx= nh 1) (fx= cow 0)
+                         (fx= (map-len hs) 0) (fx= (len exps) 0))))))))
