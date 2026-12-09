@@ -378,16 +378,16 @@
 
   ;; --- Bounded inline image/SVG predecoding, URL fast-path resolution, whitespace & control JSON helpers ---
 
-  ;; Fit image dimensions (attr rw/rh or natural nw/nh) into container max width preserving aspect ratio.
+  ;; Fit image dimensions (attr rw/rh or natural nw/nh) into container max width preserving aspect ratio (clamped <= 4096).
   (def img-fit-dims ((rw i64) (rh i64) (nw i64) (nh i64) (maxw i64)) -> (pair i64 i64)
     (let* ((rwc (if (fx> rw 4096) 4096 rw))
            (rhc (if (fx> rh 4096) 4096 rh))
-           (w0 (cond ((fx> rwc 0) rwc) ((and (fx> rhc 0) (fx> nh 0)) (ws/imax 1 (fx/ (fx* nw rhc) nh))) (t nw)))
-           (h0 (cond ((fx> rhc 0) rhc) ((and (fx> rwc 0) (fx> nw 0)) (ws/imax 1 (fx/ (fx* nh rwc) nw))) (t nh)))
+           (w0 (ws/clampi (cond ((fx> rwc 0) rwc) ((and (fx> rhc 0) (fx> nh 0)) (ws/imax 1 (fx/ (fx* nw rhc) nh))) (t nw)) 1 4096))
+           (h0 (ws/clampi (cond ((fx> rhc 0) rhc) ((and (fx> rwc 0) (fx> nw 0)) (ws/imax 1 (fx/ (fx* nh rwc) nw))) (t nh)) 1 4096))
            (capw (ws/imax 24 maxw)))
       (if (and (fx> w0 capw) (fx> w0 0))
-        (cons capw (ws/imax 1 (fx/ (fx* h0 capw) w0)))
-        (cons (ws/imax 1 w0) (ws/imax 1 h0)))))
+        (cons capw (ws/clampi (fx/ (fx* h0 capw) w0) 1 4096))
+        (cons w0 h0))))
 
   ;; Mask password text with asterisks for canvas display (never paints plaintext credentials).
   (def mask-pwd ((n i64) (sb !strbuf)) -> str
@@ -511,7 +511,11 @@
                                     (and (fx>= (len lo) 5) (equal (sub lo 0 5) "file:")))))))
                (if unsafe ""
                  (match (if (null base) (u/sec-url-parse raw pol) (u/sec-url-resolve base raw pol))
-                   ((res/Ok su) (u/safeurl-canonical su))
+                   ((res/Ok su)
+                    (if (and (fx= (u/safeurl-scheme-id su) (vs/SCHEME-AML))
+                             (or (null base) (not (fx= (u/safeurl-scheme-id base) (vs/SCHEME-AML)))))
+                      ""
+                      (u/safeurl-canonical su)))
                    ((res/Err _) ""))))))))))
 
   ;; Collapse runs of HTML whitespace inside txt[a, e) into single spaces via !strbuf.
