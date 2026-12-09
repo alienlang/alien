@@ -1902,6 +1902,19 @@
     ((match (car ops) ((ht/WaitEvent wk wd) (and (fx= wk kind) (fx= wd deadline))) (_ nil)) t)
     (t (ops-has-wait-exact-p (cdr ops) kind deadline))))
 
+;; True iff ops contains any WaitEvent regardless of kind or deadline.
+(def- ops-has-any-wait-p ((ops (list ht/BusOp))) -> bool
+  (cond
+    ((null ops) nil)
+    ((match (car ops) ((ht/WaitEvent _ _) t) (_ nil)) t)
+    (t (ops-has-any-wait-p (cdr ops)))))
+
+;; True iff ops contains exactly one op: (WaitEvent kind deadline), with zero extra ops.
+(def- ops-is-exact-wait-p ((ops (list ht/BusOp)) (kind i64) (deadline i64)) -> bool
+  (if (and (not (null ops)) (null (cdr ops)))
+    (match (car ops) ((ht/WaitEvent wk wd) (and (fx= wk kind) (fx= wd deadline))) (_ nil))
+    nil))
+
 ;; True iff ops contains an FwCall with exact conduit and fid.
 (def- ops-has-fw-cd-fid-p ((ops (list ht/BusOp)) (cd i64) (fid i64)) -> bool
   (cond
@@ -2480,23 +2493,26 @@
   (if (fx> steps 200)
     (cons (cons nil (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" 99))) trace)
     (let* ((sp (psci/psci-step st ev))
+           (ops (ht/drvstep-ops sp))
            (ok-now (and all-ok (step-valid-p sp)))
-           (ntrace (append trace (ht/drvstep-ops sp))))
+           (ntrace (append trace ops)))
       (if (ht/drvstep-done sp)
         (cons (cons ok-now sp) ntrace)
-        (match (last-read-op (ht/drvstep-ops sp))
+        (match (last-read-op ops)
           ((ht/FwCall _c fid _a _b _x rd-id)
-           (cond
-             ((fx= fid 3288334339)
-              (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead rd-id (psci/psci-encode-ret cpu-on-ret) 0)
-                                ack-id ack-att cpu-on-ret aff-pending-n ack-ok (fx+ steps 1) ok-now ntrace))
-             ((fx= fid 3288334340)
-              (let ((st-val (if (fx> aff-pending-n 0) 2 0)))
-                (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead rd-id st-val 0) ack-id ack-att cpu-on-ret
-                                  (if (fx> aff-pending-n 0) (fx- aff-pending-n 1) 0)
-                                  ack-ok (fx+ steps 1) ok-now ntrace)))
-             (t (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" fid))) ntrace))))
-          (_ (if (not (ops-has-wait-exact-p (ht/drvstep-ops sp) (ht/WAIT-COMPLETION) 50000))
+            (cond
+              ((ops-has-any-wait-p ops)
+               (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" fid))) ntrace))
+              ((fx= fid 3288334339)
+               (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead rd-id (psci/psci-encode-ret cpu-on-ret) 0)
+                                 ack-id ack-att cpu-on-ret aff-pending-n ack-ok (fx+ steps 1) ok-now ntrace))
+              ((fx= fid 3288334340)
+               (let ((st-val (if (fx> aff-pending-n 0) 2 0)))
+                 (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead rd-id st-val 0) ack-id ack-att cpu-on-ret
+                                   (if (fx> aff-pending-n 0) (fx- aff-pending-n 1) 0)
+                                   ack-ok (fx+ steps 1) ok-now ntrace)))
+              (t (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" fid))) ntrace))))
+          (_ (if (not (ops-is-exact-wait-p ops (ht/WAIT-COMPLETION) 50000))
                (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))) ntrace)
                (let ((nev (if ack-ok (ht/EvComplete ack-id ack-att) (ht/EvTimeout (ht/WAIT-COMPLETION)))))
                  (psci-cpu-on-loop (ht/drvstep-state sp) nev ack-id ack-att cpu-on-ret
@@ -2537,6 +2553,7 @@
                           (ops-has-fw-p (cdr c-raw) 1 3288334339 canon-m 1073741824 42)
                           (ops-has-fw-p (cdr c-raw) 1 3288334340 canon-m 0 0)
                           (car (car c-affto)) (fx= (ht/dev-outcome-tag (ht/drvstep-out (cdr (car c-affto)))) 3)
+                          (fx= (ht/dev-outcome-diag (ht/drvstep-out (cdr (car c-affto)))) 2)
                           (car (car c-ackto)) (fx= (ht/dev-outcome-tag (ht/drvstep-out (cdr (car c-ackto)))) 3)
                           (car (car c-wrong)) (fx= (ht/dev-outcome-tag (ht/drvstep-out (cdr (car c-wrong)))) 3)
                           (ht/drvstep-done c-att0) (fx= (ht/dev-outcome-tag (ht/drvstep-out c-att0)) 1)
@@ -2659,28 +2676,38 @@
                     (a1 (step (ht/drvstep-state a0) (ht/EvRead 3 0 0)))
                     (a2 (step (ht/drvstep-state a1) (ht/EvRead 4 0 0)))
                     (a3 (step (ht/drvstep-state a2) (ht/EvComplete 4 101)))
-                    ;; Attempt B (ctx-id 102) gets stale EvComplete(4, 101) -> ignored -> times out -> FAILED.
+                    ;; Attempt B (ctx-id 102) gets stale EvComplete(4, 101) -> ignored -> times out -> FAILED;
+                    ;; also complete B successfully (b-ok) to verify replaying A's terminal step never demotes ONLINE.
                     (b0 (step (cb 4 8192 102) (ht/EvStart)))
                     (b1 (step (ht/drvstep-state b0) (ht/EvRead 3 0 0)))
                     (b2 (step (ht/drvstep-state b1) (ht/EvRead 4 0 0)))
                     (b-stale (step (ht/drvstep-state b2) (ht/EvComplete 4 101)))
                     (b-to (step (ht/drvstep-state b-stale) (ht/EvTimeout (ht/WAIT-COMPLETION))))
+                    (b-ok (step (ht/drvstep-state b-stale) (ht/EvComplete 4 102)))
                     (cm0 (psci/psci-cpu-record-outcome (map) 4 101 a3))
                     (cm1 (psci/psci-cpu-record-outcome cm0 4 102 b-to))
-                    (cm-replay (psci/psci-cpu-record-outcome cm1 4 102 a3)))
+                    (cm-replay (psci/psci-cpu-record-outcome cm1 4 102 a3))
+                    (cm-b-ok (psci/psci-cpu-record-outcome cm0 4 102 b-ok))
+                    (cm-b-rep (psci/psci-cpu-record-outcome cm-b-ok 4 102 a3))
+                    (cm-b-wmp (psci/psci-cpu-record-outcome cm-b-ok 5 102 b-ok)))
                (and (ht/drvstep-done z0) (null (ht/drvstep-ops z0))
                     (fx= (ht/dev-outcome-tag (ht/drvstep-out z0)) 1)
                     (equal (ht/dev-outcome-token (ht/drvstep-out z0)) "ERR_ARG")
                     (ht/drvstep-done zoob) (fx= (ht/dev-outcome-tag (ht/drvstep-out zoob)) 1)
                     (ops-has-fw-p (ht/drvstep-ops a0) 1 3288334339 4 4096 101)
-                    (ops-has-wait-exact-p (ht/drvstep-ops a2) (ht/WAIT-COMPLETION) 100000)
+                    (ops-is-exact-wait-p (ht/drvstep-ops a2) (ht/WAIT-COMPLETION) 100000)
                     (ht/drvstep-done a3) (fx= (ht/dev-outcome-tag (ht/drvstep-out a3)) 0)
                     (ops-has-fw-p (ht/drvstep-ops b0) 1 3288334339 4 8192 102)
                     (not (ht/drvstep-done b-stale)) (fx= (ht/drvstate-phase (ht/drvstep-state b-stale)) 3)
                     (ht/drvstep-done b-to) (fx= (ht/dev-outcome-tag (ht/drvstep-out b-to)) 3)
+                    (ht/drvstep-done b-ok) (fx= (ht/dev-outcome-tag (ht/drvstep-out b-ok)) 0)
                     (psci/psci-cpu-schedulable-p cm0 4)
                     (not (psci/psci-cpu-schedulable-p cm1 4))
-                    (not (psci/psci-cpu-schedulable-p cm-replay 4)))))
+                    (not (psci/psci-cpu-schedulable-p cm-replay 4))
+                    (psci/psci-cpu-schedulable-p cm-b-ok 4)
+                    (psci/psci-cpu-schedulable-p cm-b-rep 4)
+                    (psci/psci-cpu-schedulable-p cm-b-wmp 4)
+                    (not (psci/psci-cpu-schedulable-p cm-b-wmp 5)))))
             (_ nil)))
          (po-smc-ok
           (match (psci/psci-platform-ops 2 65537 t 8)
@@ -2692,13 +2719,15 @@
                     (c1 (step (ht/drvstep-state c0) (ht/EvRead 3 0 0)))
                     (c2 (step (ht/drvstep-state c1) (ht/EvRead 4 0 0)))
                     (c-stale (step (ht/drvstep-state c2) (ht/EvComplete 4 101)))
-                    (c-ok (step (ht/drvstep-state c-stale) (ht/EvComplete 4 103)))
+                    ;; Non-canonical completion ID (4 | 2^24, MT bit set) normalizes to 4 and returns DvInt 4.
+                    (c-ok (step (ht/drvstep-state c-stale) (ht/EvComplete 16777220 103)))
+                    (c-val-ok (match (ht/dev-outcome-value (ht/drvstep-out c-ok)) ((ht/DvInt v) (fx= v 4)) (_ nil)))
                     (cm (psci/psci-cpu-record-outcome (map) 4 103 c-ok)))
                (and (ht/drvstep-done z0) (fx= (ht/dev-outcome-tag (ht/drvstep-out z0)) 1)
                     (ops-has-fw-p (ht/drvstep-ops c0) 2 3288334339 4 12288 103)
                     (not (ht/drvstep-done c-stale))
                     (ht/drvstep-done c-ok) (fx= (ht/dev-outcome-tag (ht/drvstep-out c-ok)) 0)
-                    (psci/psci-cpu-schedulable-p cm 4))))
+                    c-val-ok (psci/psci-cpu-schedulable-p cm 4))))
             (_ nil))))
     (chk st (and po-hvc-ok po-smc-ok)
          "psci-platform-ops: ctx-id 0/oob refused, HVC/SMC cross-attempt replay rejected & stale-then-ack ONLINE")))
@@ -2828,11 +2857,12 @@
         (dg (ht/dev-outcome-diag out))
         (tok (ht/dev-outcome-token out))
         (val-ok (match (ht/dev-outcome-value out) ((ht/DvInt v) (fx= v canon)) (_ nil)))
-        (has-w (ops-has-wait-exact-p tr (ht/WAIT-COMPLETION) 50000)))
+        (has-w (ops-has-wait-exact-p tr (ht/WAIT-COMPLETION) 50000))
+        (any-w (ops-has-any-wait-p tr)))
     (cond
       ((or (fx= pret -3) (fx= pret -4))
-       (and (fx= ot 1) (fx= dg pret) (equal tok "ERR_DEV_FAULT") (not has-w)))
-      ((fx> aff-p 3) (and (fx= ot 3) (equal tok "ERR_DEV_TIMEOUT") (not has-w)))
+       (and (fx= ot 1) (fx= dg pret) (equal tok "ERR_DEV_FAULT") (not any-w)))
+      ((fx> aff-p 3) (and (fx= ot 3) (equal tok "ERR_DEV_TIMEOUT") (fx= dg 2) (not any-w)))
       (ack-ok (and (fx= ot 0) val-ok has-w))
       (t (and (fx= ot 3) (equal tok "ERR_DEV_TIMEOUT") (fx= dg (ht/WAIT-COMPLETION)) has-w)))))
 
