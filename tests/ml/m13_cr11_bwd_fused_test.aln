@@ -19,6 +19,11 @@
 (import ml.cuda_bwd_fused :as bf)
 (import ml.cuda_dotcompress_bwd :as dc)
 (import ml.bf16_bwd_lower :as lo)
+(import ml.cuda_ops :as ops)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as pe)
+(import ml.simt_sim :as sim)
+(import ml.ptx_interp :as pi)
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
@@ -124,8 +129,342 @@
           t))
       (cert-all-kernels! ptxas dir (cdr ks)))))
 
-;; Gate 1: pure lowering API checks + ptxas certification of all 29 kernels.
+;; Builds an auto-id i32 SimBuf from a list of integers.
+(def- buf-i32-from-list-loop ((xs (list i64)) (acc any)) -> any
+  (if (null xs) acc (buf-i32-from-list-loop (cdr xs) (pvec-push acc (car xs)))))
+
+;; Constructs an i32 SimBuf for simt_sim / ptx_interp test args.
+(def- sim-i32-buf ((xs (list i64))) -> sim/SimBuf
+  (sim/make-simbuf -1 'i32 (buf-i32-from-list-loop xs (pvec-empty))))
+
+;; Runs unchecked kernel k through simt_sim and ptx_interp, returning (sim-out . ptx-out) for out-name.
+(def- run-unchecked-both ((label str) (k ir/GirKernel) (grid (list i64)) (args (list any)) (out-name str))
+  -> (pair (list f64) (list f64))
+  (let* ((ku (ir/gir-with-checked k nil))
+         (ptx (ok (cat label " emit") (pe/emit-ptx ku 'sm_80)))
+         (rs (ok (cat label " sim") (sim/sim-launch ku grid args 400000)))
+         (rp (ok (cat label " ptx") (pi/ptx-launch-for-kernel ptx ku grid args 400000))))
+    (check (cat label " sim err-flag==0") (fx= (car rs) 0))
+    (check (cat label " ptx err-flag==0") (fx= (car rp) 0))
+    (cons (sim/buf-f32-to-list (get (cadr rs) out-name))
+          (sim/buf-f32-to-list (get (cadr rp) out-name)))))
+
+;; True when |a - b| <= 1e-4.
+(def- near4-p ((a f64) (b f64)) -> bool
+  (let ((d (f64- a b)))
+    (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) 1.0e-4))))
+
+;; Verifies every element of xs equals val within 1e-4.
+(def- check-all-eq ((label str) (xs (list f64)) (val f64)) -> bool
+  (if (null xs) t
+    (progn (check (cat label " eq") (near4-p (car xs) val))
+           (check-all-eq label (cdr xs) val))))
+
+;; Gate 1b: GPU-free simt_sim + ptx_interp unchecked bounds-guard & parity checks for bwd_fused, dotcompress & cuda_ops.
+(def- gate1b-unchecked-bounds! () -> bool !io
+  (let* ((k-ln (ok "ln" (lo/bwd-kernel-gir "ln_res_bwd_f32")))
+         (k-rms (ok "rms" (lo/bwd-kernel-gir "rmsnorm_res_bwd_f32")))
+         (k-cln (ok "cln" (lo/bwd-kernel-gir "chained_ln_bwd_f32")))
+         (k-du (ok "du" (lo/bwd-kernel-gir "dc_bwd_du_f32")))
+         (k-dw (ok "dw" (lo/bwd-kernel-gir "dc_bwd_dw_dbias_f32")))
+         (k-dx (ok "dx" (lo/bwd-kernel-gir "dc_bwd_dx_f32")))
+         (k-ga (ops/cuda-op-gather-kernel 'f32 'i32))
+         (k-sc (ops/cuda-op-scatter-add-kernel 'f32 'i32))
+         ;; 1. ln_res_bwd_f32 valid vs undersized dy
+         (ln-ok (run-unchecked-both "ln-valid" k-ln '(1 1 1)
+                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 0.5 -0.5 0.25)))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 2.0 3.0 4.0)))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                        (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 4) (sim/sim-arg-scalar 'f64 1.0e-5))
+                  "dbeta"))
+         (ln-bad (run-unchecked-both "ln-short-dy" k-ln '(1 1 1)
+                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                         (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 4) (sim/sim-arg-scalar 'f64 1.0e-5))
+                   "dx"))
+         ;; 2. rmsnorm_res_bwd_f32 & chained_ln_bwd_f32 undersized slices
+         (rms-bad (run-unchecked-both "rms-short-g" k-rms '(1 1 1)
+                    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 1.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                          (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 4) (sim/sim-arg-scalar 'f64 1.0e-5))
+                    "dx"))
+         (cln-bad (run-unchecked-both "cln-short-x1" k-cln '(1 1 1)
+                    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 1.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                          (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 4) (sim/sim-arg-scalar 'f64 1.0e-5))
+                    "dx1"))
+         ;; 3. DotCompress backward (dU, dW+dBias, dX) valid + undersized / bad kdim
+         (du-bad (run-unchecked-both "dc-du-short" k-du '(1 1 1)
+                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 7.0))
+                         (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 3) (sim/sim-arg-scalar 'i32 2))
+                   "du"))
+         (dw-bad (run-unchecked-both "dc-dw-short" k-dw '(1 1 1)
+                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 7.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 7.0))
+                         (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 3) (sim/sim-arg-scalar 'i32 2))
+                   "dw"))
+         (dx-bad (run-unchecked-both "dc-dx-bad-kdim" k-dx '(1 1 1)
+                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 12 1.0))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 12 7.0))
+                         (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 3)
+                         (sim/sim-arg-scalar 'i32 4) (sim/sim-arg-scalar 'i32 1))
+                   "dx"))
+         ;; 4. cuda_ops gather + scatter_add valid + undersized slices
+         (ga-ok (run-unchecked-both "gather-valid" k-ga '(1 1 1)
+                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(10.0 20.0 30.0)))
+                        (sim/sim-arg-slice 'i32 (sim-i32-buf '(2 0)))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 7.0))
+                        (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 3)
+                        (sim/sim-arg-scalar 'i64 2) (sim/sim-arg-scalar 'i64 1))
+                  "out"))
+         (ga-bad (run-unchecked-both "gather-short-src" k-ga '(1 1 1)
+                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 1.0))
+                         (sim/sim-arg-slice 'i32 (sim-i32-buf '(2 0)))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 7.0))
+                         (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 3)
+                         (sim/sim-arg-scalar 'i64 2) (sim/sim-arg-scalar 'i64 1))
+                   "out"))
+         (sc-bad (run-unchecked-both "scatter-short-out" k-sc '(1 1 1)
+                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 1.0))
+                         (sim/sim-arg-slice 'i32 (sim-i32-buf '(2 0)))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 7.0))
+                         (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 3)
+                         (sim/sim-arg-scalar 'i64 2) (sim/sim-arg-scalar 'i64 1))
+                   "out")))
+    (check "ln-valid dbeta[0]" (near4-p (car (cdr ln-ok)) 1.0))
+    (check-all-eq "ln-short-dy ptx" (cdr ln-bad) 7.0)
+    (check-all-eq "rms-short-g ptx" (cdr rms-bad) 7.0)
+    (check-all-eq "cln-short-x1 ptx" (cdr cln-bad) 7.0)
+    (check-all-eq "dc-du-short ptx" (cdr du-bad) 7.0)
+    (check-all-eq "dc-dw-short ptx" (cdr dw-bad) 7.0)
+    (check-all-eq "dc-dx-bad-kdim ptx" (cdr dx-bad) 7.0)
+    (check "gather-valid ptx" (and (near4-p (nth 0 (cdr ga-ok)) 30.0)
+                                   (near4-p (nth 1 (cdr ga-ok)) 10.0)))
+    (check-all-eq "gather-short-src ptx" (cdr ga-bad) 7.0)
+    (check-all-eq "scatter-short-out ptx" (cdr sc-bad) 7.0)
+    (print "[PASS] Gate 1b: unchecked bounds-guard safety & parity (10 simt_sim + ptx_interp checks)")
+    t))
+
+;; Allocates a u64 SimBuf of length n filled with val as a U64 limb pair.
+(def- sim-u64-make ((n i64) (val i64)) -> sim/SimBuf
+  (sim/make-simbuf -1 'u64 (sim/simbuf-data (sim/buf-i64-make n val))))
+
+;; Runs unchecked kernel k through simt_sim and ptx_interp, returning (sim-buf . ptx-buf) for out-name.
+(def- run-unchecked-bufs ((label str) (k ir/GirKernel) (grid (list i64)) (args (list any)) (out-name str))
+  -> (pair sim/SimBuf sim/SimBuf)
+  (let* ((ku (ir/gir-with-checked k nil))
+         (ptx (ok (cat label " emit") (pe/emit-ptx ku 'sm_80)))
+         (rs (ok (cat label " sim") (sim/sim-launch ku grid args 400000)))
+         (rp (ok (cat label " ptx") (pi/ptx-launch-for-kernel ptx ku grid args 400000))))
+    (check (cat label " sim err-flag==0") (fx= (car rs) 0))
+    (check (cat label " ptx err-flag==0") (fx= (car rp) 0))
+    (cons (get (cadr rs) out-name) (get (cadr rp) out-name))))
+
+;; Checks that every element in an i32 SimBuf list equals val.
+(def- check-i32-all ((label str) (xs (list any)) (val i64)) -> bool
+  (if (null xs) t
+    (progn (check (cat label " eq") (fx= (car xs) val))
+           (check-i32-all label (cdr xs) val))))
+
+;; Checks that every element in a u64 SimBuf has low 32-bit word equal to val.
+(def- check-u64-all-lo ((label str) (xs (list any)) (val i64)) -> bool
+  (if (null xs) t
+    (progn (check (cat label " u64 lo eq") (fx= (car (car xs)) val))
+           (check-u64-all-lo label (cdr xs) val))))
+
+;; Gate 1b extra (LOW-1 + LOW-2): D2/D3, B1/B3/B4, O1/O2 guard-mutant coverage and gather src_axis=0 zero-fill.
+(def- gate1b-mutant-coverage! () -> bool !io
+  (let* ((k-dx (ok "dx2" (lo/bwd-kernel-gir "dc_bwd_dx_f32")))
+         (k-dw (ok "dw2" (lo/bwd-kernel-gir "dc_bwd_dw_dbias_f32")))
+         (k-v4 (ok "v4" (lo/bwd-kernel-gir "ln_res_bwd_vec4_bf16")))
+         (k-ln (ok "ln2" (lo/bwd-kernel-gir "ln_res_bwd_f32")))
+         (k-cln (ok "cln2" (lo/bwd-kernel-gir "chained_ln_bwd_f32")))
+         (k-ga (ops/cuda-op-gather-kernel 'f32 'i32))
+         (k-sci (ops/cuda-op-scatter-add-kernel 'i32 'i32))
+         ;; D2: oversized grid (bid-x=1 >= nb=1) must leave dx[4..7] untouched
+         (d2 (run-unchecked-both "d2-dx-bidx" k-dx '(2 1 1)
+               (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 8 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 8 7.0))
+                     (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 2)
+                     (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 1)) "dx"))
+         ;; D3: short dbias must reject launch and leave dw untouched
+         (d3 (run-unchecked-both "d3-dw-short-dbias" k-dw '(1 1 1)
+               (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 7.0))
+                     (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 2)) "dw"))
+         ;; B1: vec4 with cols%4 != 0 (cols=6) must reject launch and leave dx untouched
+         (b1 (run-unchecked-bufs "b1-vec4-mod4" k-v4 '(1 1 1)
+               (list (sim/sim-arg-slice 'u64 (sim-u64-make 6 1065353216))
+                     (sim/sim-arg-slice 'u64 (sim-u64-make 6 0))
+                     (sim/sim-arg-slice 'u64 (sim-u64-make 6 1065353216))
+                     (sim/sim-arg-slice 'u64 (sim-u64-make 6 1065353216))
+                     (sim/sim-arg-slice 'u64 (sim-u64-make 6 99))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 7.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 7.0))
+                     (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 6) (sim/sim-arg-scalar 'f64 1.0e-5)) "dx"))
+         ;; B3: short dres on ln_res_bwd must reject launch and leave dx untouched
+         (b3 (run-unchecked-both "b3-ln-short-dres" k-ln '(1 1 1)
+               (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 0.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                     (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 4) (sim/sim-arg-scalar 'f64 1.0e-5)) "dx"))
+         ;; B4: short db1 on chained_ln_bwd must reject launch and leave dx1 untouched
+         (b4 (run-unchecked-both "b4-cln-short-db1" k-cln '(1 1 1)
+               (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 7.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 7.0))
+                     (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 4) (sim/sim-arg-scalar 'f64 1.0e-5)) "dx1"))
+         ;; O1: short idx on gather must reject launch and leave out untouched
+         (o1 (run-unchecked-both "o1-gather-short-idx" k-ga '(1 1 1)
+               (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 3 1.0))
+                     (sim/sim-arg-slice 'i32 (sim-i32-buf '(0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 7.0))
+                     (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 3)
+                     (sim/sim-arg-scalar 'i64 2) (sim/sim-arg-scalar 'i64 1)) "out"))
+         ;; O2: short src on non-atomic scatter_add must reject launch and leave out untouched
+         (o2 (run-unchecked-bufs "o2-scatter-short-src" k-sci '(1 1 1)
+               (list (sim/sim-arg-slice 'i32 (sim-i32-buf '(5)))
+                     (sim/sim-arg-slice 'i32 (sim-i32-buf '(0 1)))
+                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 3 7))
+                     (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 3)
+                     (sim/sim-arg-scalar 'i64 2) (sim/sim-arg-scalar 'i64 1)) "out"))
+         ;; LOW-2: gather with src_axis=0 must zero-fill out (matching base behavior)
+         (g0 (run-unchecked-both "low2-gather-src0" k-ga '(1 1 1)
+               (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 0 0.0))
+                     (sim/sim-arg-slice 'i32 (sim-i32-buf '(0 1)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 7.0))
+                     (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 0)
+                     (sim/sim-arg-scalar 'i64 2) (sim/sim-arg-scalar 'i64 1)) "out")))
+    (check "d2 dx[4] untouched" (near4-p (nth 4 (cdr d2)) 7.0))
+    (check "d2 dx[7] untouched" (near4-p (nth 7 (cdr d2)) 7.0))
+    (check-all-eq "d3 ptx" (cdr d3) 7.0)
+    (check-u64-all-lo "b1 ptx" (sim/buf-i64-to-list (cdr b1)) 99)
+    (check-all-eq "b3 ptx" (cdr b3) 7.0)
+    (check-all-eq "b4 ptx" (cdr b4) 7.0)
+    (check-all-eq "o1 ptx" (cdr o1) 7.0)
+    (check-i32-all "o2 ptx" (sim/buf-i32-to-list (cdr o2)) 7)
+    (check-all-eq "low2 gather src_axis=0 sim" (car g0) 0.0)
+    (check-all-eq "low2 gather src_axis=0 ptx" (cdr g0) 0.0)
+    (print "[PASS] Gate 1b extra: guard-mutant coverage (D2/D3/B1/B3/B4/O1/O2) + gather src_axis=0 zero-fill")
+    t))
+
+;; Launches unchecked PTX with explicit scalar ptr/len args; returns (ok ...) on guard reject or (err ...) on access.
+(def- ptx-guard-probe ((label str) (k ir/GirKernel) (args (list any))) -> (pair sym any)
+  (let* ((ku (ir/gir-with-checked k nil))
+         (ptx (ok (cat label " emit") (pe/emit-ptx ku 'sm_80)))
+         (blk (list (ir/girkernel-bx ku) (ir/girkernel-by ku) (ir/girkernel-bz ku))))
+    (pi/ptx-launch ptx '(1 1 1) blk args 400000)))
+
+;; Builds raw u64 (ptr=0, len=n) scalar params for fake-length PTX entry-guard probes.
+(def- fake-slice-args ((n any)) -> (list any)
+  (list (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 n)))
+
+;; Verifies a fake-length PTX probe passed the entry guard and reached global memory on ptr=0.
+(def- check-guard-accept ((label str) (r (pair sym any))) -> bool
+  (check (cat label " must accept")
+         (and (eq (car r) 'err) (stringp (cdr r)) (s/contains (cdr r) "invalid buffer address"))))
+
+;; Gate 1b extra (HIGH-1 + LOW-2): outer==1 large-table >=2^31 acceptance plus N2/N4 overflow-cap rejection.
+(def- gate1b-overflow-and-large-table! () -> bool !io
+  (let* ((k-ga64 (ops/cuda-op-gather-kernel 'f32 'i64))
+         (k-sc-at (ops/cuda-op-scatter-add-kernel 'f32 'i64))
+         (k-sc-lp (ops/cuda-op-scatter-add-kernel 'f64 'i64))
+         (k-dx (ok "dx3" (lo/bwd-kernel-gir "dc_bwd_dx_f32")))
+         ;; HIGH-1: outer==1 large embedding tables / outputs (>= 2^31 elements = 8+ GiB f32) must pass entry guard
+         (h1-ga-tbl (ptx-guard-probe "h1-gather-table-2g" k-ga64
+                      (append (fake-slice-args 2147483648) (fake-slice-args 1024) (fake-slice-args 131072)
+                              (list (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 16777216)
+                                    (sim/sim-arg-scalar 'i64 1024) (sim/sim-arg-scalar 'i64 128)))))
+         (h1-ga-out (ptx-guard-probe "h1-gather-out-2g" k-ga64
+                      (append (fake-slice-args 4194304) (fake-slice-args 2097152) (fake-slice-args 2147483648)
+                              (list (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 4096)
+                                    (sim/sim-arg-scalar 'i64 2097152) (sim/sim-arg-scalar 'i64 1024)))))
+         (h1-sc-at (ptx-guard-probe "h1-scatter-atomic-2g" k-sc-at
+                     (append (fake-slice-args 131072) (fake-slice-args 1024) (fake-slice-args 2147483648)
+                             (list (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 16777216)
+                                   (sim/sim-arg-scalar 'i64 1024) (sim/sim-arg-scalar 'i64 128)))))
+         (h1-sc-lp (ptx-guard-probe "h1-scatter-loop-2g" k-sc-lp
+                     (append (fake-slice-args 131072) (fake-slice-args 1024) (fake-slice-args 2147483648)
+                             (list (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 16777216)
+                                   (sim/sim-arg-scalar 'i64 1024) (sim/sim-arg-scalar 'i64 128)))))
+         ;; HIGH-1 control: outer==1 with out 1 element short of 2^31 must still reject
+         (h1-short (ptx-guard-probe "h1-scatter-short-2g" k-sc-lp
+                     (append (fake-slice-args 131072) (fake-slice-args 1024) (fake-slice-args 2147483647)
+                             (list (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 16777216)
+                                   (sim/sim-arg-scalar 'i64 1024) (sim/sim-arg-scalar 'i64 128)))))
+         ;; N2: outer=4, src_axis=inner=2^31-1 wraps outer*src_axis*inner negative; gather product cap must reject
+         (n2-ga (ptx-guard-probe "n2-gather-src-prod-cap" k-ga64
+                  (append (fake-slice-args 64) (fake-slice-args 1) (fake-slice-args 8589934592)
+                          (list (sim/sim-arg-scalar 'i64 4) (sim/sim-arg-scalar 'i64 2147483647)
+                                (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 2147483647)))))
+         ;; N2 scatter: outer=4, dst_axis=inner=2^31-1 wraps outer*dst_axis*inner negative; scatter cap must reject
+         (n2-sc (ptx-guard-probe "n2-scatter-dst-prod-cap" k-sc-at
+                  (append (fake-slice-args 8589934592) (fake-slice-args 1) (fake-slice-args 64)
+                          (list (sim/sim-arg-scalar 'i64 4) (sim/sim-arg-scalar 'i64 2147483647)
+                                (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 2147483647)))))
+         ;; N4: nb=2^31-1, nf=4, nd=2^31-1, kdim=6 wraps nb*nf*nd; DotCompress dX fnd cap must reject
+         (n4-dx (ptx-guard-probe "n4-dx-fnd-cap" k-dx
+                  (append (fake-slice-args 12884901882) (fake-slice-args 64) (fake-slice-args 64)
+                          (list (sim/sim-arg-scalar 'i32 2147483647) (sim/sim-arg-scalar 'i32 4)
+                                (sim/sim-arg-scalar 'i32 2147483647) (sim/sim-arg-scalar 'i32 6))))))
+    (check-guard-accept "h1 gather table 2^31" h1-ga-tbl)
+    (check-guard-accept "h1 gather out 2^31" h1-ga-out)
+    (check-guard-accept "h1 scatter atomic 2^31" h1-sc-at)
+    (check-guard-accept "h1 scatter loop 2^31" h1-sc-lp)
+    (check "h1 scatter 2^31-1 short rejected" (eq (car h1-short) 'ok))
+    (check "n2 gather outer>1 prod wrap rejected" (eq (car n2-ga) 'ok))
+    (check "n2 scatter outer>1 prod wrap rejected" (eq (car n2-sc) 'ok))
+    (check "n4 dx fnd wrap rejected" (eq (car n4-dx) 'ok))
+    (print "[PASS] Gate 1b extra: outer==1 large-table >=2^31 acceptance (4/4) + overflow-cap pins (N2, N4)")
+    t))
+
+;; Gate 1: pure lowering API checks + unchecked bounds checks + ptxas certification of all 29 kernels.
 (def- gate1-pure! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (gate1b-unchecked-bounds!)
+  (gate1b-mutant-coverage!)
+  (gate1b-overflow-and-large-table!)
   (let* ((ks (lo/bwd-all-kernel-keys))
          (specs (ok "bwd-preload-specs" (lo/bwd-preload-specs nil)))
          (s-ln (lo/ln-res-bwd-launch-spec 'bf16 1 2 3 4 5 6 7 16 64 1e-5))
