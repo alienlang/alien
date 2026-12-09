@@ -1495,11 +1495,14 @@
   (def- ho-enc-spans ((ss (list RamSpan)) (acc (list str))) -> str
     (if (null ss) (string-join (reverse acc) "")
       (ho-enc-spans (cdr ss) (cons (cat (bpk-u64 (ramspan-base (car ss))) (bpk-u64 (ramspan-len (car ss)))) acc))))
+  ;; True iff every RamSpan has valid non-negative 52-bit base/len without overflow (bounded by mx).
+  (def- spans-ok-loop ((ss (list RamSpan)) (mx i64)) -> bool
+    (or (null ss) (let* ((s (car ss)) (b (ramspan-base s)) (l (ramspan-len s)))
+                    (and (fx>= b 0) (fx<= b mx) (fx>= l 0) (fx<= l (fx- mx b)) (spans-ok-loop (cdr ss) mx)))))
+
   ;; True iff every RamSpan has valid non-negative 52-bit base/len without overflow.
   (def- spans-ok-p ((ss (list RamSpan))) -> bool
-    (or (null ss) (let ((s (car ss)))
-                    (and (u52-ok-p (ramspan-base s)) (u52-ok-p (ramspan-len s))
-                         (fx<= (ramspan-len s) (fx- (ba/BA-MAX-ID) (ramspan-base s))) (spans-ok-p (cdr ss))))))
+    (spans-ok-loop ss (ba/BA-MAX-ID)))
   ;; Encode one RecoveryVerdict in Appendix A order.
   (def- ho-enc-rv ((rv RecoveryVerdict)) -> str
     (cat (bpk-u64 (recoveryverdict-tag rv)) (ho-str (recoveryverdict-aosu1 rv))
@@ -1513,9 +1516,12 @@
            (u52-ok-p (recoveryverdict-svn rv)) (u52-ok-p (recoveryverdict-release-seq rv))
            (u52-ok-p (recoveryverdict-trust-epoch rv)) (u52-ok-p (recoveryverdict-slot-id rv))
            (u52-ok-p (recoveryverdict-write-gen rv)))))
+  ;; True iff all integer fields in xs satisfy 0 <= x <= mx.
+  (def- all-u52-loop ((xs (list i64)) (mx i64)) -> bool
+    (or (null xs) (and (fx>= (car xs) 0) (fx<= (car xs) mx) (all-u52-loop (cdr xs) mx))))
   ;; True iff all integer fields in xs satisfy u52-ok-p.
   (def- all-u52-p ((xs (list i64))) -> bool
-    (or (null xs) (and (u52-ok-p (car xs)) (all-u52-p (cdr xs)))))
+    (all-u52-loop xs (ba/BA-MAX-ID)))
   ;; True iff x lies in [lo..hi].
   (def- rng-p ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
   ;; Validate BootHandoff closed tags, choice/mode/phase2 cross-checks, and exact Appendix B.13 secret-handle layout.
@@ -1549,31 +1555,35 @@
                (t nil))))))
   ;; Validate BootHandoff field bounds and semantics before encoding or after decoding (Appendix B.13).
   (def- handoff-fields-ok-p ((h BootHandoff)) -> bool
-    (and (fx<= (len (boothandoff-aosu1-wire h)) 65536) (opt-len-p (boothandoff-boot-nonce h) 16)
-         (opt-len-p (boothandoff-device-id h) 32) (opt-len-p (boothandoff-lineage-id h) 32)
-         (opt-len-p (boothandoff-anchor-pin h) 32) (fx<= (len (boothandoff-anchors-committed h)) 64000)
-         (fx<= (len (boothandoff-anchors-effective h)) 64000) (opt-len-p (boothandoff-bcb-pred h) 128)
-         (opt-len-p (boothandoff-reset-digest h) 32) (fx<= (len (boothandoff-events h)) 64) (events-ok-p (boothandoff-events h))
-         (opt-len-p (boothandoff-auth-meas h) 32) (opt-len-p (boothandoff-boot-meas h) 32)
-         (fx<= (len (boothandoff-kernel-segments h)) 16) (spans-ok-p (boothandoff-kernel-segments h))
-         (rv-ok-p (boothandoff-rec-a h)) (rv-ok-p (boothandoff-rec-b h)) (rv-ok-p (boothandoff-peer h))
-         (opt-len-p (boothandoff-srk-name h) 34) (handoff-sem-ok-p h)
-         (all-u52-p (list (boothandoff-choice h) (boothandoff-mode h) (boothandoff-svn-floor h) (boothandoff-recovery-floor h)
-                          (boothandoff-svn-bound h) (boothandoff-recovery-bound h) (boothandoff-epoch-bound h)
-                          (boothandoff-boot-index h) (boothandoff-boot-index-persistent h) (boothandoff-bcb-degraded h)
-                          (boothandoff-max-tries h) (boothandoff-trial-deadline-ms h) (boothandoff-reset-intent-phase h)
-                          (boothandoff-reset-target-epoch h) (boothandoff-reset-start-gen h) (boothandoff-reset-progress-epoch h)
-                          (boothandoff-reset-progress-step h) (boothandoff-phase2-boot h) (boothandoff-meas-complete h)
-                          (boothandoff-committed-epoch h) (boothandoff-effective-epoch h) (boothandoff-c3-state h)
-                          (boothandoff-c3-reason h) (boothandoff-anchor-copy-a h) (boothandoff-anchor-copy-b h)
-                          (boothandoff-bcb-pred-tag h) (boothandoff-running-state h) (boothandoff-bcb-write-frozen h)
-                          (boothandoff-reset-ran h) (boothandoff-arming-budget-ms h) (boothandoff-format-budget-ms h)
-                          (boothandoff-kernel-entry h) (boothandoff-init-ram-base h) (boothandoff-init-len h)
-                          (boothandoff-region-ram-base h) (boothandoff-region-media-offset h) (boothandoff-region-len h)
-                          (boothandoff-payload-verdict h) (boothandoff-tpm-class h) (boothandoff-ph-report h)
-                          (boothandoff-keys-protected h) (boothandoff-cdi-handle h) (boothandoff-writer-handle h)
-                          (boothandoff-rec-handle h) (boothandoff-bind-handle h) (boothandoff-dsk-handle h)
-                          (boothandoff-seed-handle h)))))
+    (let ((mx (ba/BA-MAX-ID)))
+      (and (fx<= (len (boothandoff-aosu1-wire h)) 65536) (opt-len-p (boothandoff-boot-nonce h) 16)
+           (opt-len-p (boothandoff-device-id h) 32) (opt-len-p (boothandoff-lineage-id h) 32)
+           (opt-len-p (boothandoff-anchor-pin h) 32) (fx<= (len (boothandoff-anchors-committed h)) 64000)
+           (fx<= (len (boothandoff-anchors-effective h)) 64000) (opt-len-p (boothandoff-bcb-pred h) 128)
+           (opt-len-p (boothandoff-reset-digest h) 32) (fx<= (len (boothandoff-events h)) 64) (events-ok-p (boothandoff-events h))
+           (opt-len-p (boothandoff-auth-meas h) 32) (opt-len-p (boothandoff-boot-meas h) 32)
+           (fx<= (len (boothandoff-kernel-segments h)) 16) (spans-ok-loop (boothandoff-kernel-segments h) mx)
+           (rv-ok-p (boothandoff-rec-a h)) (rv-ok-p (boothandoff-rec-b h)) (rv-ok-p (boothandoff-peer h))
+           (opt-len-p (boothandoff-srk-name h) 34) (handoff-sem-ok-p h)
+           (all-u52-loop (list (boothandoff-choice h) (boothandoff-mode h) (boothandoff-svn-floor h) (boothandoff-recovery-floor h)
+                               (boothandoff-svn-bound h) (boothandoff-recovery-bound h) (boothandoff-epoch-bound h)
+                               (boothandoff-boot-index h) (boothandoff-boot-index-persistent h) (boothandoff-bcb-degraded h)
+                               (boothandoff-max-tries h) (boothandoff-trial-deadline-ms h) (boothandoff-reset-intent-phase h)
+                               (boothandoff-reset-target-epoch h) (boothandoff-reset-start-gen h) (boothandoff-reset-progress-epoch h)
+                               (boothandoff-reset-progress-step h) (boothandoff-phase2-boot h) (boothandoff-meas-complete h)
+                               (boothandoff-committed-epoch h) (boothandoff-effective-epoch h) (boothandoff-c3-state h)
+                               (boothandoff-c3-reason h) (boothandoff-anchor-copy-a h) (boothandoff-anchor-copy-b h)
+                               (boothandoff-bcb-pred-tag h) (boothandoff-running-state h) (boothandoff-bcb-write-frozen h)
+                               (boothandoff-reset-ran h) (boothandoff-arming-budget-ms h) (boothandoff-format-budget-ms h)
+                               (boothandoff-kernel-entry h) (boothandoff-init-ram-base h) (boothandoff-init-len h)
+                               (boothandoff-region-ram-base h) (boothandoff-region-media-offset h) (boothandoff-region-len h)
+                               (boothandoff-payload-verdict h) (boothandoff-tpm-class h) (boothandoff-ph-report h)
+                               (boothandoff-keys-protected h) (boothandoff-cdi-handle h) (boothandoff-writer-handle h)
+                               (boothandoff-rec-handle h) (boothandoff-bind-handle h) (boothandoff-dsk-handle h)
+                               (boothandoff-seed-handle h)) mx)
+           (fx<= (boothandoff-init-len h) (fx- mx (boothandoff-init-ram-base h)))
+           (fx<= (boothandoff-region-len h) (fx- mx (boothandoff-region-ram-base h)))
+           (fx<= (boothandoff-region-len h) (fx- mx (boothandoff-region-media-offset h))))))
 
   ;; Encode BootHandoff into its pointer-free versioned LE wire blob (Appendix B.13, <= 262,144 B).
   (def bpk-handoff-encode ((h BootHandoff)) -> (res/Result str str)
@@ -1716,7 +1726,7 @@
             (bpk-corrupt "secret page kind order or range")
           (sec-dec-loop w (fx+ p 36) (fx- n 1) k (cons (make-secretentry k (sub w (fx+ p 4) (fx+ p 36))) acc))))))
 
-  ;; True iff [a, a + alen) overlaps [b, b + blen) (non-empty intervals, overflow-safe).
+  ;; True iff [a, a + alen) overlaps [b, b + blen) (non-empty 52-bit spans, overflow-safe in 61-bit fixnums).
   (def- spans-overlap-p ((a i64) (alen i64) (b i64) (blen i64)) -> bool
     (and (fx> alen 0) (fx> blen 0) (fx< a (fx+ b blen)) (fx< b (fx+ a alen))))
   ;; True iff [a, a + alen) lies completely inside at least one span in spans.
@@ -1730,15 +1740,6 @@
     (and (not (null spans))
          (or (spans-overlap-p a alen (ramspan-base (car spans)) (ramspan-len (car spans)))
              (span-hits-any-p a alen (cdr spans)))))
-  ;; Page-aligned [lo, hi) for a 4 KiB page range; returns (lo . len) or (-1 . -1) on overflow.
-  (def- page-span ((addr i64) (sz i64)) -> (pair i64 i64)
-    (let* ((lo (fxand addr (fx- (ba/BA-MAX-ID) 4095)))
-           (off (fx- addr lo))
-           (raw-hi (fx+ off sz))
-           (rem (fxand raw-hi 4095))
-           (plen (if (fx= rem 0) raw-hi (fx+ raw-hi (fx- 4096 rem)))))
-      (if (or (fx< sz 1) (fx> plen (fx- (ba/BA-MAX-ID) lo))) (cons -1 -1) (cons lo plen))))
-
   ;; True iff [plo, plo+plen) overlaps any recorded (page-span . flags) entry with differing permission flags.
   (def- page-perm-conflict-p ((plo i64) (plen i64) (pflags i64) (ps (list (pair RamSpan i64)))) -> bool
     (and (not (null ps))
@@ -1752,7 +1753,8 @@
     (let ((want-mach (cond ((fx= want-arch 1) 62) ((fx= want-arch 2) 183) (t -1))))
       (cond
         ((fx< want-mach 0) (bpk-arg "ELF64 want-arch must be 1 (x86-64) or 2 (AArch64)"))
-        ((or (fx< (len elf) 64) (not (equal (sub elf 0 4) (cat (bytes-byte 127) "ELF")))
+        ((or (fx< (len elf) 64) (not (fx= (byte elf 0) 127)) (not (fx= (byte elf 1) 69))
+             (not (fx= (byte elf 2) 76)) (not (fx= (byte elf 3) 70))
              (not (fx= (byte elf 4) 2)) (not (fx= (byte elf 5) 1)) (not (fx= (byte elf 6) 1))
              (not (fx= (bpk-rd-u16 elf 16) 2)) (not (fx= (bpk-rd-u16 elf 18) want-mach))
              (not (fx= (bpk-rd-u32 elf 20) 1)) (not (fx= (bpk-rd-u16 elf 52) 64)))
@@ -1772,13 +1774,17 @@
   ;; Admit a static ET_EXEC ELF64 kernel image (Section 6.5: identity-linked in RAM, disjoint from reserved spans).
   (def bpk-elf64-admit ((elf str) (want-arch i64) (ram-spans (list RamSpan)) (reserved-spans (list RamSpan)))
     -> (res/Result ElfAdmit str)
-    (elf64-admit-core elf want-arch t ram-spans reserved-spans))
+    (let ((mx (ba/BA-MAX-ID)))
+      (if (not (and (spans-ok-loop ram-spans mx) (spans-ok-loop reserved-spans mx)))
+          (bpk-arg "ELF64 RAM or reserved span out of 52-bit bounds")
+        (elf64-admit-core elf want-arch t ram-spans reserved-spans))))
 
   ;; Admit a static ET_EXEC ELF64 user-domain (os_init) image within Layer-0 virtual bounds [va-lo, va-hi).
   (def bpk-elf64-admit-user ((elf str) (want-arch i64) (va-lo i64) (va-hi i64)) -> (res/Result ElfAdmit str)
-    (if (or (fx< va-lo 4096) (fx<= va-hi va-lo) (fx> va-hi (ba/BA-MAX-ID)))
-        (bpk-arg "ELF64 user domain virtual bounds invalid")
-      (elf64-admit-core elf want-arch nil (list (make-ramspan va-lo (fx- va-hi va-lo))) nil)))
+    (let ((mx (ba/BA-MAX-ID)))
+      (if (or (fx< va-lo 4096) (fx<= va-hi va-lo) (fx> va-hi mx))
+          (bpk-arg "ELF64 user domain virtual bounds invalid")
+        (elf64-admit-core elf want-arch nil (list (make-ramspan va-lo (fx- va-hi va-lo))) nil))))
 
   ;; Verify ELF64 section header table (if present) is in bounds and contains no SHT_RELA (4), SHT_REL (9), or SHT_RELR (19).
   (def- elf-no-reloc-sh-p ((elf str) (shoff i64) (shent i64) (shnum i64)) -> bool
@@ -1794,46 +1800,58 @@
 
   ;; Scan ELF64 program headers enforcing Section 6.5 W^X, congruence, page permissions, containment & entry-point rules.
   (def- elf-scan-ph ((elf str) (p i64) (rem i64) (entry i64) (min-inst i64) (id-link bool) (rams (list RamSpan))
-                     (resv (list RamSpan)) (segs (list RamSpan)) (lsegs (list ElfSeg)) (pgs (list (pair RamSpan i64)))
-                     (entry-ok bool))
-    -> (res/Result ElfAdmit str)
+                     (resv (list RamSpan)) (segs (list RamSpan)) (lsegs (list ElfSeg))
+                     (pgs (list (pair RamSpan i64))) (entry-ok bool)) -> (res/Result ElfAdmit str)
     (if (fx<= rem 0)
-        (cond
-          ((null segs) (bpk-corrupt "ELF64 contains zero PT_LOAD segments"))
-          ((not entry-ok) (bpk-corrupt "ELF64 entry point not inside executable file-backed PT_LOAD segment"))
-          (t (res/Ok (make-elfadmit entry (reverse segs) (reverse lsegs)))))
-      (let ((ptype (bpk-rd-u32 elf p)) (pflags (bpk-rd-u32 elf (fx+ p 4))))
+      (cond
+        ((null segs) (bpk-corrupt "ELF64 contains zero PT_LOAD segments"))
+        ((not entry-ok) (bpk-corrupt "ELF64 entry point not inside executable file-backed PT_LOAD segment"))
+        (t (res/Ok (make-elfadmit entry (reverse segs) (reverse lsegs)))))
+      (let ((ptype (bpk-rd-u32 elf p))
+            (pflags (bpk-rd-u32 elf (fx+ p 4))))
         (cond
           ((or (fx= ptype 2) (fx= ptype 3) (fx= ptype 5) (fx= ptype 7))
            (bpk-corrupt "ELF64 dynamic/interp/shlib/tls segment forbidden"))
           ((and (fx= ptype 1685382481) (not (fx= (fxand pflags 1) 0))) (bpk-corrupt "ELF64 executable GNU_STACK forbidden"))
           ((not (fx= ptype 1)) (elf-scan-ph elf (fx+ p 56) (fx- rem 1) entry min-inst id-link rams resv segs lsegs pgs entry-ok))
-          (t (let* ((poff (bpk-rd-u64 elf (fx+ p 8))) (vaddr (bpk-rd-u64 elf (fx+ p 16)))
-                    (paddr (bpk-rd-u64 elf (fx+ p 24))) (filesz (bpk-rd-u64 elf (fx+ p 32)))
-                    (memsz (bpk-rd-u64 elf (fx+ p 40))) (align (bpk-rd-u64 elf (fx+ p 48)))
-                    (is-w (not (fx= (fxand pflags 2) 0))) (is-x (not (fx= (fxand pflags 1) 0)))
-                    (ps (if (and (fx>= vaddr 0) (fx<= vaddr (ba/BA-MAX-ID)) (fx> memsz 0) (fx<= memsz (ba/BA-MAX-ID)))
-                            (page-span vaddr memsz) (cons -1 -1)))
-                    (plo (car ps)) (plen (cdr ps)))
-               (cond
-                 ((fx>= (len segs) 16) (bpk-corrupt "ELF64 exceeds 16 PT_LOAD segments"))
-                 ((or (fx< pflags 1) (fx> pflags 7)) (bpk-corrupt "ELF64 PT_LOAD invalid flags"))
-                 ((or (fx< poff 0) (fx< vaddr 0) (and id-link (not (fx= vaddr paddr))) (fx< filesz 0) (fx<= memsz 0)
-                      (fx> filesz memsz) (not (need elf poff filesz)) (fx< plen 0))
-                  (bpk-corrupt "ELF64 PT_LOAD address/size/identity check failed"))
-                 ((or (fx< align 4096) (not (fx= (fxand align (fx- align 1)) 0))
-                      (not (fx= (fxand poff (fx- align 1)) (fxand vaddr (fx- align 1)))))
-                  (bpk-corrupt "ELF64 PT_LOAD alignment not power-of-two >= 4096 or incongruent"))
-                 ((and is-w is-x) (bpk-corrupt "ELF64 PT_LOAD violates W^X (PF_W|PF_X)"))
-                 ((or (not (span-contained-p plo plen rams)) (span-hits-any-p plo plen resv)
-                      (span-hits-any-p vaddr memsz segs))
-                  (bpk-corrupt "ELF64 PT_LOAD outside bounds or overlaps reserved/peer segment"))
-                 ((page-perm-conflict-p plo plen pflags pgs)
-                  (bpk-corrupt "ELF64 PT_LOAD shares 4 KiB page with conflicting permissions"))
-                 (t (let ((e-hit (and is-x (fx>= entry vaddr) (fx>= filesz min-inst)
-                                      (fx<= (fx- entry vaddr) (fx- filesz min-inst)))))
-                      (elf-scan-ph elf (fx+ p 56) (fx- rem 1) entry min-inst id-link rams resv
-                                   (cons (make-ramspan vaddr memsz) segs)
-                                   (cons (make-elfseg poff vaddr filesz memsz pflags) lsegs)
-                                   (cons (cons (make-ramspan plo plen) pflags) pgs)
-                                   (or entry-ok e-hit))))))))))))
+          (t
+           (let* ((poff (bpk-rd-u64 elf (fx+ p 8)))
+                  (vaddr (bpk-rd-u64 elf (fx+ p 16)))
+                  (paddr (bpk-rd-u64 elf (fx+ p 24)))
+                  (filesz (bpk-rd-u64 elf (fx+ p 32)))
+                  (memsz (bpk-rd-u64 elf (fx+ p 40)))
+                  (align (bpk-rd-u64 elf (fx+ p 48)))
+                  (am1 (fx- align 1))
+                  (is-w (not (fx= (fxand pflags 2) 0)))
+                  (is-x (not (fx= (fxand pflags 1) 0)))
+                  (plo (if (fx>= vaddr 0) (fxand vaddr 4503599627366400) -1))
+                  (raw-hi (if (and (fx>= plo 0) (fx> memsz 0)) (fx+ (fx- vaddr plo) memsz) -1))
+                  (rem-p (if (fx> raw-hi 0) (fxand raw-hi 4095) 0))
+                  (plen0
+                    (cond
+                      ((fx<= raw-hi 0) -1)
+                      ((fx= rem-p 0) raw-hi)
+                      (t (fx+ raw-hi (fx- 4096 rem-p)))))
+                  (plen (if (and (fx> plen0 0) (fx<= plen0 (fx- 4503599627370495 plo))) plen0 -1)))
+             (cond
+               ((fx>= (len segs) 16) (bpk-corrupt "ELF64 exceeds 16 PT_LOAD segments"))
+               ((or (fx< pflags 1) (fx> pflags 7)) (bpk-corrupt "ELF64 PT_LOAD invalid flags"))
+               ((or (fx< poff 0) (fx< vaddr 0) (and id-link (not (fx= vaddr paddr))) (fx< filesz 0) (fx<= memsz 0)
+                    (fx> filesz memsz) (not (need elf poff filesz)) (fx< plen 0))
+                (bpk-corrupt "ELF64 PT_LOAD address/size/identity check failed"))
+               ((or (fx< align 4096) (not (fx= (fxand align am1) 0))
+                    (not (fx= (fxand poff am1) (fxand vaddr am1))))
+                (bpk-corrupt "ELF64 PT_LOAD alignment not power-of-two >= 4096 or incongruent"))
+               ((and is-w is-x) (bpk-corrupt "ELF64 PT_LOAD violates W^X (PF_W|PF_X)"))
+               ((or (not (span-contained-p plo plen rams)) (span-hits-any-p plo plen resv)
+                    (span-hits-any-p vaddr memsz segs))
+                (bpk-corrupt "ELF64 PT_LOAD outside bounds or overlaps reserved/peer segment"))
+               ((page-perm-conflict-p plo plen pflags pgs)
+                (bpk-corrupt "ELF64 PT_LOAD shares 4 KiB page with conflicting permissions"))
+               (t (let ((e-hit (and is-x (fx>= entry vaddr) (fx>= filesz min-inst)
+                                    (fx<= (fx- entry vaddr) (fx- filesz min-inst)))))
+                    (elf-scan-ph elf (fx+ p 56) (fx- rem 1) entry min-inst id-link rams resv
+                                 (cons (make-ramspan vaddr memsz) segs)
+                                 (cons (make-elfseg poff vaddr filesz memsz pflags) lsegs)
+                                 (cons (cons (make-ramspan plo plen) pflags) pgs)
+                                 (or entry-ok e-hit))))))))))))

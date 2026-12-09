@@ -145,6 +145,10 @@ export function createWebHalBridge(opts = {}) {
     if (!worker || typeof worker.terminate !== "function") {
       throw new TypeError("HAL registerWorker: worker.terminate() required");
     }
+    const existing = workers.get(id);
+    if (existing && !existing.terminated) {
+      throw new Error(`HAL registerWorker: active worker already registered for id ${id}`);
+    }
     const startMs = nowMs === undefined
       ? assertSafeHalInt(Math.floor(monoUs() / 1000), "worker.startMs")
       : assertSafeHalInt(nowMs, "worker.startMs");
@@ -279,9 +283,22 @@ export function createWasmRngHooks(wasmExports, getNowMs = () => Date.now()) {
     throw new TypeError("HAL createWasmRngHooks: missing required Wasm os_rng exports");
   }
   function onEntropySample(sample) {
+    if (!sample || !(sample.bytes instanceof Uint8Array)) {
+      throw new TypeError("HAL Wasm os_rng ingest: sample.bytes Uint8Array required");
+    }
     const n = assertSafeHalInt(sample.bytes.length, "wasm.ingest.len");
+    if (n < 1 || n > HAL_RNG_MAX_BYTES) {
+      throw new RangeError(`HAL Wasm os_rng ingest: n must be in [1, ${HAL_RNG_MAX_BYTES}]`);
+    }
     const seq = assertSafeHalInt(sample.sampleSeq, "wasm.ingest.seq");
     const ptr = wasmExports.alien_wasm_alloc(n);
+    if (typeof ptr !== "number" || !Number.isInteger(ptr) || ptr <= 0) {
+      throw new Error("HAL Wasm os_rng ingest: alien_wasm_alloc failed");
+    }
+    if (ptr + n > wasmExports.memory.buffer.byteLength) {
+      wasmExports.alien_wasm_free(ptr, n);
+      throw new RangeError("HAL Wasm os_rng ingest: allocated span exceeds Wasm memory");
+    }
     try {
       new Uint8Array(wasmExports.memory.buffer, ptr, n).set(sample.bytes);
       const rc = Number(wasmExports.hal_rng_ingest(BigInt(seq), ptr, BigInt(n)));
@@ -290,13 +307,26 @@ export function createWasmRngHooks(wasmExports, getNowMs = () => Date.now()) {
       }
       return rc;
     } finally {
+      if (ptr + n <= wasmExports.memory.buffer.byteLength) {
+        new Uint8Array(wasmExports.memory.buffer, ptr, n).fill(0);
+      }
       wasmExports.alien_wasm_free(ptr, n);
     }
   }
   function releaseGate(n) {
     assertSafeHalInt(n, "wasm.release.n");
+    if (n < 1 || n > HAL_RNG_MAX_BYTES) {
+      throw new RangeError(`HAL Wasm os_rng release: n must be in [1, ${HAL_RNG_MAX_BYTES}]`);
+    }
     const nowMs = assertSafeHalInt(Math.floor(getNowMs()), "wasm.release.nowMs");
     const ptr = wasmExports.alien_wasm_alloc(n);
+    if (typeof ptr !== "number" || !Number.isInteger(ptr) || ptr <= 0) {
+      throw new Error("HAL Wasm os_rng release: alien_wasm_alloc failed");
+    }
+    if (ptr + n > wasmExports.memory.buffer.byteLength) {
+      wasmExports.alien_wasm_free(ptr, n);
+      throw new RangeError("HAL Wasm os_rng release: allocated span exceeds Wasm memory");
+    }
     try {
       const rc = Number(wasmExports.hal_rng_release(BigInt(n), BigInt(nowMs), ptr, BigInt(n)));
       if (rc !== n) {
@@ -304,6 +334,9 @@ export function createWasmRngHooks(wasmExports, getNowMs = () => Date.now()) {
       }
       return new Uint8Array(wasmExports.memory.buffer, ptr, n).slice();
     } finally {
+      if (ptr + n <= wasmExports.memory.buffer.byteLength) {
+        new Uint8Array(wasmExports.memory.buffer, ptr, n).fill(0);
+      }
       wasmExports.alien_wasm_free(ptr, n);
     }
   }
