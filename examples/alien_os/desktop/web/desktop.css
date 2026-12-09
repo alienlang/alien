@@ -52,7 +52,7 @@ html, body {
 }
 
 .ctrl-btn {
-  padding: 4px 8px;
+  padding: 3px 7px;
   background: #21262d;
   color: #f0f6fc;
   border: 1px solid #30363d;
@@ -63,6 +63,16 @@ html, body {
 
 .ctrl-btn:hover {
   background: #30363d;
+}
+
+.ctrl-btn-accent {
+  background: #1f4b82;
+  border-color: #388bfd;
+}
+
+.ctrl-btn-live {
+  background: #7a1f1f;
+  border-color: #f85149;
 }
 
 .ctrl-btn-warn {

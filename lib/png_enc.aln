@@ -118,13 +118,43 @@
           (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) ft c)
           (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) best-ft best-cost)))))
 
-  ;; Writes filter 0 (None) row using 4-byte u8-vec-u32-at + strbuf-push-u32!.
+  ;; Writes filter 0 (None) row using 7-byte u8-vec-u56-at + strbuf-push-u56! with 4-byte/1-byte tail.
   (def- push-none-row ((sb !strbuf) (cur u8-vec) (coff i64) (i i64) (n i64)) -> !strbuf
     (cond
+      ((fx<= (fx+ i 7) n)
+       (push-none-row (strbuf-push-u56! sb (u8-vec-u56-at cur (fx+ coff i))) cur coff (fx+ i 7) n))
       ((fx<= (fx+ i 4) n)
        (push-none-row (strbuf-push-u32! sb (u8-vec-u32-at cur (fx+ coff i))) cur coff (fx+ i 4) n))
       ((fx< i n) (push-none-row (strbuf-push-byte! sb (u8-vec-ref cur (fx+ coff i))) cur coff (fx+ i 1) n))
       (t sb)))
+
+  ;; Appends nr rows of length rb from flat string chunk into affine strbuf sb, each prefixed by filter byte 0.
+  (def- push-none-strip-rows ((sb !strbuf) (chunk str) (ry i64) (nr i64) (rb i64)) -> !strbuf
+    (if (fx>= ry nr)
+      sb
+      (let* ((off (fx* ry rb))
+             ((s1 !strbuf) (strbuf-push-byte! sb 0))
+             ((s2 !strbuf) (strbuf-push-slice! s1 chunk off (fx+ off rb))))
+        (push-none-strip-rows s2 chunk (fx+ ry 1) nr rb))))
+
+  ;; Streams filter-0 ('none) scanlines in bounded-size strips from flat u8-vec bytes into one affine strbuf.
+  (def- filter-none-strips ((sb !strbuf) (bytes u8-vec) (y i64) (h i64) (rb i64) (srows i64)) -> str
+    (if (fx>= y h)
+      (strbuf-to-str sb)
+      (let* ((rem (fx- h y))
+             (nr (if (fx< rem srows) rem srows))
+             (chunk (bytes-from-tvec bytes (fx* y rb) (fx* nr rb)))
+             ((s1 !strbuf) (push-none-strip-rows sb chunk 0 nr rb)))
+        (filter-none-strips s1 bytes (fx+ y nr) h rb srows))))
+
+  ;; Bulk filter-0 ('none) scanline builder for flat u8-vec backing (keeps transient slice <= 64 KiB; falls back to
+  ;; zero-scratch streaming row writes when a single row exceeds 65,536 bytes).
+  (def- filter-none-flat ((bytes u8-vec) (rb i64) (h i64)) -> str
+    (let (((sb !strbuf) (strbuf-new (fx* h (fx+ 1 rb)))))
+      (if (fx> rb 65536)
+        (filter-all-rows sb bytes (vec) 0 rb 1 0 0 h)
+        (let ((srows (fx/ 65536 (if (fx> rb 0) rb 1))))
+          (filter-none-strips sb bytes 0 h rb srows)))))
 
   ;; Writes filter 2 (Up) row when has-prev using 4-byte u8-vec-u32-at + strbuf-push-u32!.
   (def- push-up-row ((sb !strbuf) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (i i64) (n i64)) -> !strbuf
@@ -283,7 +313,10 @@
                ((not (valid-backing? bytes chunks crows rb h))
                 (res/Err "png: pixel buffer shorter than image dimensions"))
                (t
-                (let* ((filtered (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode 0 h))
+                (let* ((filtered
+                         (if (and (fx= fmode 0) (fx= crows 0))
+                           (filter-none-flat bytes rb h)
+                           (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode 0 h)))
                        (zdata (z/zlib-compress-level filtered level))
                        (out-len (fx+ 57 (len zdata))))
                   (if (fx> out-len 67108864)
