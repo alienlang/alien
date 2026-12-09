@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -808,6 +808,39 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
             ) if al_equal(__xar_k, 99) else (string_eq_at(lbl, 0, "rt_d_") if al_equal(__xar_k, 100) else (string_eq_at(lbl, 0, "rt_has_") if al_equal(__xar_k, 104) else (string_eq_at(lbl, 0, "rt_opt_") if al_equal(__xar_k, 111) else (string_eq_at(lbl, 0, "rt_sa_") if al_equal(__xar_k, 115) else ((al_equal(lbl, "rt_val_t") or al_equal(lbl, "rt_val_empty_str")) if al_equal(__xar_k, 118) else None))))))))(c3),
             lambda: xav_amir_rt_data_global_p(lbl, c3)
         )
+
+# True when x86-64 MIR opcode `op` is a D4a privileged ISA instruction (`in`/`out` 227..232, `rdmsr`/`wrmsr` 233..234, `hlt` 237).
+# local
+def xav_amir_d4a_priv_op_p(op: int) -> bool:
+    return ((al_bool((op >= 227)) and al_bool((op <= 234))) or al_bool(al_num_eq(op, 237)))
+
+# Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+# local
+def xav_amir_unpriv_d4a_insts(insts, fn_name: str, idx: int) -> str | None:
+    if (insts is None):
+        return None
+    else:
+        ins = head(insts)
+        if (pairp(ins) and al_truthy(fixnump(head(ins))) and al_truthy(xav_amir_d4a_priv_op_p(head(ins)))):
+            return (fn_name + "@" + str(idx) + ": forbidden privileged ISA op in unprivileged AIR-bound MIR: " + str(head(ins)))
+        else:
+            return xav_amir_unpriv_d4a_insts(tail(insts), fn_name, al_wrap((idx + 1)))
+
+# Reject any D4a privileged ISA opcode (`227..234`, `237`) across all MIR entries of an unprivileged AIR-bound dump.
+def xav_amir_check_unpriv_d4a_fns(mir_fns) -> str | None:
+    if (mir_fns is None):
+        return None
+    else:
+        fe = head(mir_fns)
+        e = (
+            xav_amir_unpriv_d4a_insts(nth(4, fe), str(nth(0, fe)), 0)
+            if (pairp(fe) and (xav_list_len(fe) >= 5) and pairp(nth(4, fe)))
+            else None
+        )
+        if (not (e is None)):
+            return e
+        else:
+            return xav_amir_check_unpriv_d4a_fns(tail(mir_fns))
 
 # Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
 # local

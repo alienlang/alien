@@ -478,6 +478,9 @@ pub fn xa_o2_fbip_body_mask_loop(stk: Val, fname: Val, mask: Val) -> Val {
                     (hn == "f32-vec-set") ||
                     (hn == "i32-vec-set") ||
                     (hn == "u8-vec-set") ||
+                    (hn == "u8-vec-set-u16") ||
+                    (hn == "u8-vec-set-u32") ||
+                    (hn == "u8-vec-set-u56") ||
                     (hn == "f64-vec-axpy")) { (m1 | 4) } else { m1 }) }) }) }) });
                 xa_o2_fbip_body_mask_loop(cons(tail(e), rem), fname, m2)
             } else {
@@ -758,7 +761,10 @@ pub fn xa_o2_fresh_vec_p(expr: Val, shad: Val, mod_: Val) -> Val {
                     "f64-vec-axpy",
                     "f32-vec-set",
                     "i32-vec-set",
-                    "u8-vec-set"
+                    "u8-vec-set",
+                    "u8-vec-set-u16",
+                    "u8-vec-set-u32",
+                    "u8-vec-set-u56"
                 )
             } else {
                 None
@@ -901,6 +907,9 @@ pub fn xa_o2_vlin_safe_read_push(hn: Val, args: Val, active: Val, shad: Val, fun
                 "f32-vec-ref",
                 "i32-vec-ref",
                 "u8-vec-ref",
+                "u8-vec-u16-at",
+                "u8-vec-u32-at",
+                "u8-vec-u56-at",
                 "at"
             ))) {
                 if al_truthy(&(xa_o2_is_var_p(head(args), active))) {
@@ -956,7 +965,10 @@ pub fn xa_o2_vlin_self_arg_k(ak: Val, active: Val, shad: Val, funs: Val) -> Val 
             (op == "put") ||
             (op == "f32-vec-set") ||
             (op == "i32-vec-set") ||
-            (op == "u8-vec-set")) {
+            (op == "u8-vec-set") ||
+            (op == "u8-vec-set-u16") ||
+            (op == "u8-vec-set-u32") ||
+            (op == "u8-vec-set-u56")) {
             if al_truthy(&(xa_o2_is_var_p(head(args), active))) {
                 cons(1, vec![nth(1, args), nth(2, args)])
             } else {

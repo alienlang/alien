@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 91 fns, 0 structs | 26 effectful]
+// [Alien pure view (rust) | 92 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -510,6 +510,111 @@ fn xav_air_mir_pos_group_02() -> Vec<Val> {
     ]
 }
 
+/// Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill.
+// local
+fn xav_air_pos_builtin_clo_fixture() -> (Val, Val) {
+    cons(
+        "air-pos-r28-builtin-clo-strbuf-fd",
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![
+                sym("func"),
+                sym("f"),
+                None,
+                sym("->"),
+                vec![sym("val")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    None,
+                    vec![
+                        sym("="),
+                        vec![sym("a"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("strbuf-new")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("b"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("bytes-find-non-ascii")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("c"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("sys-fd-read-ptr")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("d"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-copy-str")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("e"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("ffi-memcpy")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("f"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-copy-str-2d")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("g"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-blit-2d")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("h"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("bytes-find-html-special")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("i"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-u16-at")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("j"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-u32-at")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("k"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-u56-at")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("l"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-set-u16")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("m"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-set-u32")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("n"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-set-u56")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("o"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-copy")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("p"), sym("val")],
+                        vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-fill")]]
+                    ],
+                    vec![sym("ret"), sym("a")]
+                ]
+            ]
+        ]
+    )
+}
+
 /// Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 // local
 fn xav_air_mir_pos_group_03() -> Vec<Val> {
@@ -647,66 +752,7 @@ fn xav_air_mir_pos_group_03() -> Vec<Val> {
         xav_amir_pos("air-mir-pos-sibvec", "xfn_sibvec_pos_1", 0, true, vec![0, "xfn_sibvec_pos_1"], vec![210, 0, 7, 6, 0, 0, 0], vec![210, 15, 12, 13, 8, 3, 1], vec![210, 8, 13, 12, -129, 0, 2], vec![210, 9, 7, 1, 4096, 3, 3], vec![211, 7, 6, 15, 0, 0, 0], vec![211, 7, 6, 8, 127, 3, 1], vec![211, 6, 7, 0, -128, 0, 2], vec![211, 6, 7, 9, 128, 3, 3], vec![1, 0, 7], vec![21]),
         xav_amir_pos("air-mir-pos-s2-io-fence-op186", "xfn_s2_pos_1", 0, true, vec![0, "xfn_s2_pos_1"], vec![1, 0, 7], vec![186, 0], vec![186, 1], vec![186, 2], vec![21]),
         xav_amir_pos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0, true, vec![0, "xfn_o2r37_pos_5"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![7, 30], vec![0, ".Ldat_o2r37_pos_5"], vec![47, "xstr_0"], vec![47, "xfn_o2r37_pos_5"], vec![47, "std_xclo:foo_xfn_1"], vec![0, 30], vec![1, 4, 5], vec![19, 5], vec![21]),
-        cons(
-            "air-pos-r28-builtin-clo-strbuf-fd",
-            vec![
-                sym("air-module"),
-                sym("m"),
-                vec![
-                    sym("func"),
-                    sym("f"),
-                    None,
-                    sym("->"),
-                    vec![sym("val")],
-                    vec![
-                        sym("block"),
-                        sym("entry"),
-                        None,
-                        vec![
-                            sym("="),
-                            vec![sym("a"), sym("val")],
-                            vec![sym("h.clo.new"), vec![sym("sym"), sym("strbuf-new")]]
-                        ],
-                        vec![
-                            sym("="),
-                            vec![sym("b"), sym("val")],
-                            vec![sym("h.clo.new"), vec![sym("sym"), sym("bytes-find-non-ascii")]]
-                        ],
-                        vec![
-                            sym("="),
-                            vec![sym("c"), sym("val")],
-                            vec![sym("h.clo.new"), vec![sym("sym"), sym("sys-fd-read-ptr")]]
-                        ],
-                        vec![
-                            sym("="),
-                            vec![sym("d"), sym("val")],
-                            vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-copy-str")]]
-                        ],
-                        vec![
-                            sym("="),
-                            vec![sym("e"), sym("val")],
-                            vec![sym("h.clo.new"), vec![sym("sym"), sym("ffi-memcpy")]]
-                        ],
-                        vec![
-                            sym("="),
-                            vec![sym("f"), sym("val")],
-                            vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-copy-str-2d")]]
-                        ],
-                        vec![
-                            sym("="),
-                            vec![sym("g"), sym("val")],
-                            vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-blit-2d")]]
-                        ],
-                        vec![
-                            sym("="),
-                            vec![sym("h"), sym("val")],
-                            vec![sym("h.clo.new"), vec![sym("sym"), sym("bytes-find-html-special")]]
-                        ],
-                        vec![sym("ret"), sym("a")]
-                    ]
-                ]
-            ]
-        ),
+        xav_air_pos_builtin_clo_fixture(),
         xav_amir_pos("air-mir-pos-r61-leasib-scale3-fx", "xfn_n3r61_pos_1", 2, true, vec![0, "xfn_n3r61_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![24, 0, 0], vec![24, 1, 1], vec![148, 3, 1, 0, 3, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r61-shl3-fx", "xfn_n3r61_pos_2", 2, true, vec![0, "xfn_n3r61_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![24, 0, 0], vec![34, 0, 3], vec![1, 3, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r63-handler-clears-adr-rax", "xfn_n3r63_pos_1", 4, true, vec![0, "xfn_n3r63_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![70, 1, 208], vec![10, 1, 0], vec![5, "e", 9], vec![14, 2, 1, 32], vec![70, 0, 0], vec![11, 0, 63392], vec![22, 2, 0], vec![5, "ae", "rt_err_catch_depth"], vec![7, 11], vec![0, 9], vec![70, 2, 0], vec![11, 2, 8704], vec![0, 11], vec![3, 2, 0, 1], vec![3, 2, 8, 5], vec![3, 2, 16, 4], vec![15, 0, 12], vec![3, 2, 24, 0], vec![71, 208, 2], vec![2, 0, 5, 8], vec![4, 7, 7], vec![9, "rt_b_cons"], vec![70, 11, 208], vec![2, 11, 11, 0], vec![71, 208, 11], vec![2, 3, 5, -16], vec![2, 14, 5, -24], vec![2, 15, 5, -32], vec![1, 4, 5], vec![19, 5], vec![21], vec![0, 12], vec![2, 3, 5, -16], vec![2, 14, 5, -24], vec![2, 15, 5, -32], vec![3, 5, -40, 0], vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![2, 14, 5, -24], vec![2, 15, 5, -32], vec![1, 4, 5], vec![19, 5], vec![21])
@@ -4027,7 +4073,7 @@ fn xav_air_neg_expected_group_07() -> XaiStrPairList {
             "air-mir-neg-w7-funcall-argv0-alu",
             "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]"
         ),
-        cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@10: unverified jmp-r target r11"),
+        cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@13: unverified jmp-r target r11"),
         cons("air-mir-neg-w7-param-offset-closure", "xfn_w7c_10@7: unverified jmp-r target r11"),
         cons(
             "air-mir-neg-w7-env-not-guarded",

@@ -2297,6 +2297,22 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{5}, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d");
   } else if (al_equal(name, "u8-vec-blit-2d")) {
     return al_list(int64_t{8}, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d");
+  } else if (al_equal(name, "u8-vec-u16-at")) {
+    return al_list(int64_t{2}, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at");
+  } else if (al_equal(name, "u8-vec-u32-at")) {
+    return al_list(int64_t{2}, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at");
+  } else if (al_equal(name, "u8-vec-u56-at")) {
+    return al_list(int64_t{2}, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at");
+  } else if (al_equal(name, "u8-vec-set-u16")) {
+    return al_list(int64_t{3}, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16");
+  } else if (al_equal(name, "u8-vec-set-u32")) {
+    return al_list(int64_t{3}, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32");
+  } else if (al_equal(name, "u8-vec-set-u56")) {
+    return al_list(int64_t{3}, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56");
+  } else if (al_equal(name, "u8-vec-copy")) {
+    return al_list(int64_t{5}, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy");
+  } else if (al_equal(name, "u8-vec-fill")) {
+    return al_list(int64_t{4}, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill");
   } else if (al_equal(name, "u8-vec-find")) {
     return al_list(int64_t{3}, "rt_b_u8_vec_find", "rt_clo_u8_vec_find");
   } else if (al_equal(name, "u8-vec-sum")) {
@@ -5075,9 +5091,18 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       } else if ((al_equal(argc, int64_t{1}) && al_equal(hname, "u8-vec-from-list")) ||
         (al_equal(argc, int64_t{2}) &&
           al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
-        (al_equal(argc, int64_t{3}) && al_truthy(xa_str_in(hname, "u8-vec-set", "fd-mmap-read-u8"))) ||
+        (al_equal(argc, int64_t{3}) &&
+          al_truthy(xa_str_in(
+            hname,
+            "u8-vec-set",
+            "u8-vec-set-u16",
+            "u8-vec-set-u32",
+            "u8-vec-set-u56",
+            "fd-mmap-read-u8"
+          ))) ||
+        (al_equal(argc, int64_t{4}) && al_equal(hname, "u8-vec-fill")) ||
         (al_equal(argc, int64_t{5}) &&
-          al_truthy(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d"))) ||
+          al_truthy(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) ||
         (al_equal(argc, int64_t{8}) && al_equal(hname, "u8-vec-blit-2d")) ||
         (al_equal(argc, int64_t{6}) && al_equal(hname, "f64-vec-mask-filter"))) {
         return "u8-vec";

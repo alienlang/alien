@@ -1674,6 +1674,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     "f32-vec-ref",
     "i32-vec-ref",
     "u8-vec-ref",
+    "u8-vec-u16-at",
+    "u8-vec-u32-at",
+    "u8-vec-u56-at",
     "at",
     "get",
     "has",
@@ -1770,6 +1773,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return int64_t{7};
   } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-blit-2d")) {
     return int64_t{0};
+  } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy")) {
+    return int64_t{0};
   } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "f32-vec-dot-rows")) {
     return int64_t{6};
   } else if (al_equal(argc, int64_t{6}) &&
@@ -1812,12 +1817,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` may also read
-/// its own bare-symbol destination as the source (an in-place scroll): the runtime reads every source byte before the
-/// call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+/// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+/// `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+/// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 [[nodiscard]] AlVal xa_uq_ro_upd_borrows(auto hn, auto ro, auto targ, auto env) {
   const auto bs = xa_uq_collect_ro_borrows(ro, env, nullptr);
-  if (al_equal(hn, "u8-vec-blit-2d") && al_is_sym(targ) && (!al_is_null(targ))) {
+  if (al_truthy(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-copy")) &&
+    al_is_sym(targ) &&
+    (!al_is_null(targ))) {
     return xa_uq_drop_borrow_nm(bs, al_str(targ), nullptr);
   } else {
     return bs;
@@ -1855,7 +1862,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return "f32-vec";
   } else if (al_equal(hn, "i32-vec-set")) {
     return "i32-vec";
-  } else if (al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-copy-str", "u8-vec-copy-str-2d"))) {
+  } else if (al_truthy(xa_str_in(
+    hn,
+    "u8-vec-set",
+    "u8-vec-set-u16",
+    "u8-vec-set-u32",
+    "u8-vec-set-u56",
+    "u8-vec-copy-str",
+    "u8-vec-copy-str-2d",
+    "u8-vec-fill"
+  ))) {
     return "u8-vec";
   } else if (al_equal(hn, "vec-set")) {
     return "vec";
@@ -1882,9 +1898,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_equal(hn, "f32-vec-set") ||
         al_equal(hn, "i32-vec-set") ||
         al_equal(hn, "u8-vec-set") ||
+        al_equal(hn, "u8-vec-set-u16") ||
+        al_equal(hn, "u8-vec-set-u32") ||
+        al_equal(hn, "u8-vec-set-u56") ||
         al_equal(hn, "u8-vec-copy-str") ||
         al_equal(hn, "map-put") ||
         al_equal(hn, "ffi-read-f64-vec-into!"))) ||
+    (al_equal(argc, int64_t{4}) && al_equal(hn, "u8-vec-fill")) ||
     (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy-str-2d")) ||
     (al_equal(argc, int64_t{2}) && (al_equal(hn, "map-del") || al_equal(hn, "del")))) {
     return int64_t{0};

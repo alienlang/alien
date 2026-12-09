@@ -539,7 +539,12 @@ private func xavT2CheckAirAbiBody(_ fnm: String, _ forms: Any?, _ fmap: Any?) ->
                 return (nil, fnm + ": unexpected (abi ...) clause on call to legacy callee " + cname)
             } else if abi == nil {
                 return xavT2CheckAirAbiBody(fnm, forms.1, fmap)
-            } else if !(pairp(abi) && xavListLen(abi) >= 3 && pairp(nth(1, abi)) && pairp(nth(2, abi))) {
+            } else if !(pairp(abi) &&
+                xavListLen(abi) == 3 &&
+                pairp(nth(1, abi)) &&
+                xavAirId((nth(1, abi)).0) == "params" &&
+                pairp(nth(2, abi)) &&
+                xavAirId((nth(2, abi)).0) == "rets") {
                 return (nil, fnm + ": malformed (abi ...) clause on call to " + cname)
             } else if !(xavT2ConvEqP(nth(0, abi), fconv)) {
                 return (nil, fnm + ": (abi ...) CONVS disagrees with callee " + cname + " header")
@@ -623,7 +628,7 @@ private func xavT2ScanAirBody(_ arch: String, _ forms: Any?, _ acc: Any?, _ maxm
             return xavT2ScanAirBody(arch, forms.1, acc, maxm, badTc)
         } else {
             let convs = (pairp(abi) ? nth(0, abi) : nil)
-            let preps = ((pairp(abi) && pairp(abi.1) && pairp(nth(1, abi))) ? (nth(1, abi)).1 : nil)
+            let preps = ((pairp(abi) && pairp(abi.1) && pairp(nth(1, abi)) && xavAirId((nth(1, abi)).0) == "params") ? (nth(1, abi)).1 : nil)
             let rc = xavT2RecomputeLayout(arch, convs, preps)
             let rows = rc.0
             let m = rc.1

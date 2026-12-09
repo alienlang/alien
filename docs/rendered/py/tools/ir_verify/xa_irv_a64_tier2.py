@@ -473,7 +473,12 @@ def xav_t2_check_air_abi_body(fnm: str, forms, fmap) -> tuple[bool, str]:
                 return (None, (fnm + ": unexpected (abi ...) clause on call to legacy callee " + cname))
             elif (abi is None):
                 return xav_t2_check_air_abi_body(fnm, tail(forms), fmap)
-            elif (not (pairp(abi) and (xav_list_len(abi) >= 3) and pairp(nth(1, abi)) and pairp(nth(2, abi)))):
+            elif (not (pairp(abi) and
+                al_num_eq(xav_list_len(abi), 3) and
+                pairp(nth(1, abi)) and
+                al_equal(xav_air_id(head(nth(1, abi))), "params") and
+                pairp(nth(2, abi)) and
+                al_equal(xav_air_id(head(nth(2, abi))), "rets"))):
                 return (None, (fnm + ": malformed (abi ...) clause on call to " + cname))
             elif (not al_truthy(xav_t2_conv_eq_p(nth(0, abi), fconv))):
                 return (None, (fnm + ": (abi ...) CONVS disagrees with callee " + cname + " header"))
@@ -541,7 +546,14 @@ def xav_t2_scan_air_body(arch: str, forms, acc, maxm: int, bad_tc: bool):
             return xav_t2_scan_air_body(arch, tail(forms), acc, maxm, bad_tc)
         else:
             convs = (nth(0, abi) if pairp(abi) else None)
-            preps = (tail(nth(1, abi)) if (pairp(abi) and pairp(tail(abi)) and pairp(nth(1, abi))) else None)
+            preps = (
+                tail(nth(1, abi))
+                if (pairp(abi) and
+                    pairp(tail(abi)) and
+                    pairp(nth(1, abi)) and
+                    al_equal(xav_air_id(head(nth(1, abi))), "params"))
+                else None
+            )
             rc = xav_t2_recompute_layout(arch, convs, preps)
             rows = head(rc)
             m = tail(rc)

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/5, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -2281,125 +2281,6 @@ end}
         D1 = xav_a64_fp_cs_reload(xav_i1(Ins), IsStk_3, Off_1, Dirty, Saves),
         {values, xav_a64_fp_cs_reload(xav_i2(Ins), IsStk_3, al_wrap((Off_1 + Sc_1)), D1, Saves), Saves};
         _ -> {values, (Dirty bor xav_a64_fp_cs_wmask(Ins)), Saves}
-    end.
-
-%% Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
-% local
-% -spec xav_a64_tc_base_off(integer(), xai_int_int_map()) -> {boolean(), integer()}.
-xav_a64_tc_base_off(Base, TcPtrs) ->
-    case (Base =:= 28) of
-        true -> {values, true, 0};
-        false -> case maps:is_key(Base, TcPtrs) of
-            true -> {values, true, maps:get(Base, TcPtrs, nil)};
-            false -> {values, nil, 0}
-        end
-    end.
-
-%% Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
-%% `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
-% local
-% -spec xav_a64_check_reserved_writes(list(), list(), integer(), boolean(), string(), integer()) -> {string(), integer()}.
-xav_a64_check_reserved_writes(Ins, St, Wmask, StrictP, FnName, Idx) ->
-    Op = al_car(Ins),
-    HpRem = al_at(St, 10),
-    Consts = al_at(St, 13),
-    TcPtrs = al_at(St, 14),
-    Flags = al_at(St, 20),
-    case (not ((Wmask band xav_bit(18)) =:= 0)) of
-        true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to platform register x18"), 0};
-        false -> case (not ((Wmask band xav_bit(28)) =:= 0)) of
-            true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden modification of TC register x28"), 0};
-            false -> case (not ((Wmask band xav_bit(26)) =:= 0)) of
-                true -> case ((not al_truthy(StrictP)) andalso
-                    ((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x')) andalso
-                    (xav_i1(Ins) =:= 26)) of
-                    true ->
-                        {values, IsTc, Toff} = xav_a64_tc_base_off(xav_i2(Ins), TcPtrs),
-                        case (al_truthy(IsTc) andalso (al_wrap((Toff + xav_i3(Ins))) =:= 70024)) of
-                            true -> {values, "", 0};
-                            false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden modification of heap-limit register x26"), 0}
-                        end;
-                    false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden modification of heap-limit register x26"), 0}
-                end;
-                false -> case (not ((Wmask band xav_bit(27)) =:= 0)) of
-                    true -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
-                        (xav_i1(Ins) =:= 27) andalso
-                        (xav_i2(Ins) =:= 27)) of
-                        true -> Step = case (Op =:= 'add-i12') of
-                            true -> al_wrap((xav_i3(Ins) * 4096));
-                            false -> xav_i3(Ins)
-                        end,
-                        case ((Step =< 0) orelse (not ((Step band 7) =:= 0))) of
-                            true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or non-positive heap pointer bump on x27"), 0};
-                            false -> case (Step > HpRem) of
-                                true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unchecked heap pointer bump on x27 without x26 limit proof"), 0};
-                                false -> {values, "", al_wrap((HpRem - Step))}
-                            end
-                        end;
-                        false -> case (((Op =:= 'add-r') orelse (Op =:= 'add-ext')) andalso
-                            (xav_i1(Ins) =:= 27) andalso
-                            (xav_i2(Ins) =:= 27) andalso
-                            maps:is_key(xav_i3(Ins), Consts)) of
-                            true -> Step_1 = maps:get(xav_i3(Ins), Consts, nil),
-                            case ((Step_1 > 0) andalso ((Step_1 band 7) =:= 0) andalso (Step_1 =< HpRem)) of
-                                true -> {values, "", al_wrap((HpRem - Step_1))};
-                                false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unchecked heap pointer bump on x27 without x26 limit proof"), 0}
-                            end;
-                            false -> case ((Op =:= 'mov-rr') andalso
-                                (xav_i1(Ins) =:= 27) andalso
-                                (xav_i2(Ins) < 31) andalso
-                                (not ((al_at(St, 9) band xav_bit(xav_i2(Ins))) =:= 0))) of
-                                true -> {values, "", 0};
-                                false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
-                                    (xav_i1(Ins) =:= 27) andalso
-                                    (xav_i2(Ins) =:= 0) andalso
-                                    (not ((Flags band 1) =:= 0))) of
-                                    true -> Step_2 = case (Op =:= 'add-i12') of
-                                        true -> al_wrap((xav_i3(Ins) * 4096));
-                                        false -> xav_i3(Ins)
-                                    end,
-                                    case ((Step_2 > 0) andalso ((Step_2 band 7) =:= 0) andalso (Step_2 =< HpRem)) of
-                                        true -> {values, "", al_wrap((HpRem - Step_2))};
-                                        false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0}
-                                    end;
-                                    false -> case ((Op =:= 'add-r') andalso
-                                        (xav_i1(Ins) =:= 27) andalso
-                                        (xav_i2(Ins) =:= 0) andalso
-                                        (not ((Flags band 1) =:= 0)) andalso
-                                        maps:is_key(xav_i3(Ins), Consts)) of
-                                        true -> Step_3 = maps:get(xav_i3(Ins), Consts, nil),
-                                        case ((Step_3 > 0) andalso ((Step_3 band 7) =:= 0) andalso (Step_3 =< HpRem)) of
-                                            true -> {values, "", al_wrap((HpRem - Step_3))};
-                                            false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0}
-                                        end;
-                                        false -> case ((not al_truthy(StrictP)) andalso
-                                            ((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x')) andalso
-                                            (xav_i1(Ins) =:= 27)) of
-                                            true -> {values, IsTc_1, Toff_1} = xav_a64_tc_base_off(xav_i2(Ins), TcPtrs),
-                                            case (al_truthy(IsTc_1) andalso (al_wrap((Toff_1 + xav_i3(Ins))) =:= 70016)) of
-                                                true -> {values, "", 0};
-                                                false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": corrupted heap pointer x27"), 0}
-                                            end;
-                                            false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": corrupted heap pointer x27"), 0}
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end;
-                    false -> case ((Op =:= bl) andalso (xav_i1(Ins) =:= "rt_alloc")) of
-                        true -> {values, "", case (maps:is_key(0, Consts) andalso (maps:get(0, Consts, nil) > 0)) of
-    true -> maps:get(0, Consts, nil);
-    false -> 0
-end};
-                        false -> case ((Op =:= bl) orelse (Op =:= blr)) of
-                            true -> {values, "", 0};
-                            false -> {values, "", HpRem}
-                        end
-                    end
-                end
-            end
-        end
     end.
 
 %% Advance per-GPR unsigned upper bounds `(ubnds, um)` across one AArch64 instruction.
@@ -5100,7 +4981,15 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                     true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] malformed mir-fns list"), al_wrap((NfH + NfL)), 0, 0};
                                     false -> case (MirFns =:= nil orelse MirFns =:= []) of
                                         true -> {values, true, "OK", al_wrap((NfH + NfL)), 0, 0};
-                                        false -> Dup = xav_a64_dup_entry_err(MirFns, #{}, (Mode =:= "a64-alien-s")),
+                                        false -> Dup = case xav_a64_dup_entry_err(MirFns, #{}, (Mode =:= "a64-alien-s")) of
+                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                            _ ->
+                                                case ((not al_truthy(StrictP)) andalso
+                                                    ((not (Hmod =:= nil orelse Hmod =:= [])) orelse (not (Lmod =:= nil orelse Lmod =:= [])))) of
+                                                    true -> xav_a64_check_unpriv_d4a_fns(MirFns);
+                                                    false -> nil
+                                                end
+                                        end,
                                         case (not (Dup =:= nil orelse Dup =:= [])) of
                                             true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ Dup), al_wrap((NfH + NfL)), 0, 0};
                                             false ->

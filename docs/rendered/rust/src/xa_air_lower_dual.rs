@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2676,7 +2676,8 @@ pub fn xa_air_w13b_verify_abi_fns(fns: Val, fm: Val) -> Val {
         None
     } else {
         let fn_ = head(fns);
-        let blks = xa_air_fn_blocks(fn_);
+        let blks0 = xa_air_fn_blocks(fn_);
+        let blks = (if vecp(blks0) { blks0 } else { (if pairp(blks0) { xa_air_list_to_vec(blks0) } else { vec![] }) });
         let err = xa_air_w13b_verify_abi_blks(blks, 0, blks.len(), fm);
         if (!err.is_none()) {
             err
@@ -2692,13 +2693,14 @@ pub fn xa_air_w13b_verify_abi_blks(blks: Val, b: Val, nb: Val, fm: Val) -> Val {
         None
     } else {
         let blk = al_vec_ref(blks, b);
-        let insts = xa_air_blk_insts(blk);
+        let insts0 = xa_air_blk_insts(blk);
+        let insts = (if vecp(insts0) { insts0 } else { (if pairp(insts0) { xa_air_list_to_vec(insts0) } else { vec![] }) });
         let e1 = xa_air_w13b_verify_abi_insts(insts, 0, insts.len(), fm);
         if (!e1.is_none()) {
             e1
         } else {
             let tm = xa_air_blk_term(blk);
-            let top = xa_air_term_op(tm).to_string();
+            let top = (if pairp(tm) { xa_air_term_op(tm).to_string() } else { "" });
             let e2 = if ((top == "tailcall") || (top == "tailcall.u")) {
                 xa_air_w13b_verify_abi_site(tm, xa_air_term_args(tm), None, fm)
             } else {
@@ -2733,6 +2735,19 @@ pub fn xa_air_w13b_verify_abi_insts(insts: Val, i: Val, n: Val, fm: Val) -> Val 
     }
 }
 
+/// True when string/symbol rep lists `a` and `b` have identical lengths and element names.
+pub fn xa_air_w13b_reps_eq_p(a: Val, b: Val) -> Val {
+    if (a.is_none() && b.is_none()) {
+        true
+    } else if (a.is_none() || b.is_none()) {
+        None
+    } else if (head(a).to_string() == head(b).to_string()) {
+        xa_air_w13b_reps_eq_p(tail(a), tail(b))
+    } else {
+        None
+    }
+}
+
 /// Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
 pub fn xa_air_w13b_verify_abi_site(site: Val, args: Val, dsts: Val, fm: Val) -> Val {
     if (!(pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))) {
@@ -2752,16 +2767,31 @@ pub fn xa_air_w13b_verify_abi_site(site: Val, args: Val, dsts: Val, fm: Val) -> 
                 concat("unexpected (abi ...) clause on call to legacy callee ", cname)
             } else if abi.is_none() {
                 None
+            } else if (!(pairp(abi) &&
+                pairp(tail(abi)) &&
+                pairp(tail(tail(abi))) &&
+                tail(tail(tail(abi))).is_none() &&
+                pairp(nth(1, abi)) &&
+                al_eq(head(nth(1, abi)), sym("params")) &&
+                pairp(nth(2, abi)) &&
+                al_eq(head(nth(2, abi)), sym("rets")))) {
+                concat("malformed (abi ...) clause on call to ", cname)
             } else {
                 let c_v2 = xa_air_int_conv_has_p(nth(0, abi), "raw-f64-v2");
                 let c_rmv = xa_air_int_conv_has_p(nth(0, abi), "raw-mv");
                 let f_v2 = xa_air_int_conv_has_p(fconv, "raw-f64-v2");
                 let f_rmv = xa_air_int_conv_has_p(fconv, "raw-mv");
+                let cpreps = reverse(xa_air_int_param_types(xa_air_fn_params(callee), None));
+                let crreps = xa_air_fn_rets(callee);
                 if ((!(al_eq(c_v2, f_v2))) || (!(al_eq(c_rmv, f_rmv)))) {
                     concat("CONVS mismatch on call to ", cname)
+                } else if (!(al_truthy(&(xa_air_w13b_reps_eq_p(tail(nth(1, abi)), cpreps))))) {
+                    concat("(abi ...) param reps mismatch on call to ", cname)
+                } else if (!(al_truthy(&(xa_air_w13b_reps_eq_p(tail(nth(2, abi)), crreps))))) {
+                    concat("(abi ...) ret reps mismatch on call to ", cname)
                 } else if (al_truthy(&(f_rmv)) &&
                     (!dsts.is_none()) &&
-                    (!(al_truthy(&(xa_air_w13b_dsts_match_p(dsts, xa_air_fn_rets(callee))))))) {
+                    (!(al_truthy(&(xa_air_w13b_dsts_match_p(dsts, crreps)))))) {
                     concat("raw-mv destination reps mismatch on call to ", cname)
                 } else {
                     None

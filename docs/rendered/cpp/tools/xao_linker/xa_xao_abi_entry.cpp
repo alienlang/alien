@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 53 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -525,7 +525,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 
 [[nodiscard]] AlVal xa_xao_ae_decode_pfx(std::string tx, int64_t s, int64_t p, int64_t n, bool o16, auto rex, int64_t k);
 [[nodiscard]] AlVal xa_xao_ae_decode_0f(std::string tx, int64_t s, int64_t p, int64_t n, bool o16);
-[[nodiscard]] AlVal xa_xao_ae_provider_diag(std::string sym, int64_t owner, std::vector<AlVal> ctx);
+[[nodiscard]] std::tuple<AlVal, std::unordered_map<int64_t, std::vector<AlVal>>> xa_xao_ae_provider_diag_cached(std::string sym, int64_t owner, std::vector<AlVal> ctx, std::unordered_map<int64_t, std::vector<AlVal>> lcache);
 [[nodiscard]] AlVal xa_xao_ae_obj_at(std::vector<XalIdxobjpair> iobjs, int64_t oi);
 [[nodiscard]] bool xa_xao_ae_line_ok_p(std::string text, int64_t s, int64_t e);
 [[nodiscard]] bool xa_xao_ae_any_entry_p(auto fs);
@@ -1232,10 +1232,18 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   return nullptr;
 }
 
-/// Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
-/// `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
-/// the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
-[[nodiscard]] AlVal xa_xao_ae_rel_diag(std::string sym, int64_t oi, std::vector<AlVal> obj, std::vector<AlVal> ctx) {
+/// Cached x86-64 layout lookup for object `obj` (index `oi`), decoding `.text` at most once per object index.
+[[nodiscard]] std::tuple<std::vector<AlVal>, std::unordered_map<int64_t, std::vector<AlVal>>> xa_xao_ae_x64_layout_cached(int64_t oi, std::vector<AlVal> obj, std::unordered_map<int64_t, std::vector<AlVal>> lcache) {
+  if (al_has(lcache, oi)) {
+    return std::make_tuple(al_narrow<std::vector<AlVal>>(al_get(lcache, oi)), lcache);
+  } else {
+    const auto lay = xa_xao_ae_x64_layout(obj);
+    return std::make_tuple(lay, al_put(lcache, oi, lay));
+  }
+}
+
+/// Memoized diagnostic (or nil) plus updated layout cache for relocations against worker alias `sym` in `obj` (`oi`).
+[[nodiscard]] std::tuple<AlVal, std::unordered_map<int64_t, std::vector<AlVal>>> xa_xao_ae_rel_diag_cached(std::string sym, int64_t oi, std::vector<AlVal> obj, std::vector<AlVal> ctx, std::unordered_map<int64_t, std::vector<AlVal>> lcache) {
   const auto k = xa_xao_ae_sym_idx(
     al_at_c<13>(obj),
     int64_t{0},
@@ -1249,48 +1257,69 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   const auto oid = al_str(al_at_c<0>(obj));
   const auto is_a64 = al_at_c<1>(ctx);
   if (al_is_pair(crels)) {
-    return al_cat("Link error: data relocation against guard-eliding worker alias ", al_cat(sym, al_cat(" in ", oid)));
+    return std::make_tuple(al_cat("Link error: data relocation against guard-eliding worker alias ", al_cat(sym, al_cat(" in ", oid))), lcache);
   } else if (al_is_null(owner)) {
-    return al_cat("Link error: guard-eliding worker alias ", al_cat(sym, " has no defining object"));
+    return std::make_tuple(al_cat("Link error: guard-eliding worker alias ", al_cat(sym, " has no defining object")), lcache);
   } else if (owner == oi) {
-    return al_cat("Link error: object ", al_cat(oid, al_cat(" references its own worker alias ", sym)));
+    return std::make_tuple(al_cat("Link error: object ", al_cat(oid, al_cat(" references its own worker alias ", sym))), lcache);
   } else if (al_truthy(is_a64)) {
-    return al_or(
-      xa_xao_ae_a64_direct(al_at_c<3>(obj), trels, oid, sym),
-      [&]() -> AlVal {
-        return xa_xao_ae_provider_diag(sym, owner, ctx);
-      }
-    );
+    const auto derr = xa_xao_ae_a64_direct(al_at_c<3>(obj), trels, oid, sym);
+    if (al_truthy(derr)) {
+      return std::make_tuple(derr, lcache);
+    } else {
+      return xa_xao_ae_provider_diag_cached(sym, owner, ctx, lcache);
+    }
   } else {
-    const auto lay = xa_xao_ae_x64_layout(obj);
-    return al_or(
+    const auto [lay, lc1] = xa_xao_ae_x64_layout_cached(oi, obj, lcache);
+    const auto derr = al_or(
       al_at_c<0>(lay),
       [&]() -> AlVal {
-        return al_or(
-          xa_xao_ae_x64_direct(al_at_c<1>(lay), trels, oid, sym),
-          [&]() -> AlVal {
-            return xa_xao_ae_provider_diag(sym, owner, ctx);
-          }
-        );
+        return xa_xao_ae_x64_direct(al_at_c<1>(lay), trels, oid, sym);
       }
     );
+    if (al_truthy(derr)) {
+      return std::make_tuple(derr, lc1);
+    } else {
+      return xa_xao_ae_provider_diag_cached(sym, owner, ctx, lc1);
+    }
   }
+}
+
+/// Memoized diagnostic (or nil) plus updated layout cache for the provider object `owner` of worker alias `sym`.
+[[nodiscard]] std::tuple<AlVal, std::unordered_map<int64_t, std::vector<AlVal>>> xa_xao_ae_provider_diag_cached(std::string sym, int64_t owner, std::vector<AlVal> ctx, std::unordered_map<int64_t, std::vector<AlVal>> lcache) {
+  const auto prov = xa_xao_ae_obj_at(al_at_c<0>(ctx), owner);
+  if (al_is_null(prov)) {
+    return std::make_tuple(al_cat("Link error: provider of guard-eliding worker alias ", al_cat(sym, " is not linked")), lcache);
+  } else if (!al_truthy(al_at_c<1>(ctx))) {
+    const auto [lay, lc1] = xa_xao_ae_x64_layout_cached(owner, prov, lcache);
+    if (al_is_str(al_at_c<0>(lay))) {
+      return std::make_tuple(al_at_c<0>(lay), lc1);
+    } else if (al_is_null(xa_xao_ae_provider_desc(prov, sym))) {
+      return std::make_tuple(al_cat("Link error: stale abi-entry for ", al_cat(sym, al_cat("; rebuild ", al_cat(al_str(al_at_c<0>(prov)), " importers (provider has no abi-desc)")))), lc1);
+    } else {
+      return std::make_tuple(nullptr, lc1);
+    }
+  } else if (al_is_null(xa_xao_ae_provider_desc(prov, sym))) {
+    return std::make_tuple(al_cat("Link error: stale abi-entry for ", al_cat(sym, al_cat("; rebuild ", al_cat(al_str(al_at_c<0>(prov)), " importers (provider has no abi-desc)")))), lcache);
+  } else {
+    return std::make_tuple(nullptr, lcache);
+  }
+}
+
+/// Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
+/// `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
+/// the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
+[[nodiscard]] AlVal xa_xao_ae_rel_diag(std::string sym, int64_t oi, std::vector<AlVal> obj, std::vector<AlVal> ctx) {
+  const auto [err, _lc] = xa_xao_ae_rel_diag_cached(sym, oi, obj, ctx, {});
+  return err;
 }
 
 /// Diagnostic (or nil) for the provider object of worker alias `sym` (index `owner` of the link's objects): on x86-64
 /// its own text must decode with the alias on a boundary (xa-xao-ae-x64-layout covers every global definition), and
 /// it must carry the emitter descriptor of the alias.
 [[nodiscard]] AlVal xa_xao_ae_provider_diag(std::string sym, int64_t owner, std::vector<AlVal> ctx) {
-  const auto prov = xa_xao_ae_obj_at(al_at_c<0>(ctx), owner);
-  if (al_is_null(prov)) {
-    return al_cat("Link error: provider of guard-eliding worker alias ", al_cat(sym, " is not linked"));
-  } else if ((!al_truthy(al_at_c<1>(ctx))) && al_is_str(al_at_c<0>(xa_xao_ae_x64_layout(prov)))) {
-    return al_at_c<0>(xa_xao_ae_x64_layout(prov));
-  } else if (al_is_null(xa_xao_ae_provider_desc(prov, sym))) {
-    return al_cat("Link error: stale abi-entry for ", al_cat(sym, al_cat("; rebuild ", al_cat(al_str(al_at_c<0>(prov)), " importers (provider has no abi-desc)"))));
-  } else {
-    return nullptr;
-  }
+  const auto [err, _lc] = xa_xao_ae_provider_diag_cached(sym, owner, ctx, {});
+  return err;
 }
 
 /// Linked object with index `oi` among `iobjs`, else nil.
@@ -1593,52 +1622,45 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// First diagnostic for a relocation of object `obj` (index `oi`, packed relocation symbol table `rbin`) against a
-/// worker alias that xa-xao-abi-entry-rel-ok-p rejects, or nil; `ctx` is `(vec iobjs is-a64 owners)`.
-[[nodiscard]] AlVal xa_xao_abi_entry_obj_rels(std::string rbin, int64_t pos, int64_t n, int64_t oi, std::vector<AlVal> obj, std::vector<AlVal> ctx) {
+/// First diagnostic (plus updated layout cache) for a relocation of object `obj` (`oi`) against a worker alias.
+[[nodiscard]] std::tuple<AlVal, std::unordered_map<int64_t, std::vector<AlVal>>> xa_xao_abi_entry_obj_rels(std::string rbin, int64_t pos, int64_t n, int64_t oi, std::vector<AlVal> obj, std::vector<AlVal> ctx, std::unordered_map<int64_t, std::vector<AlVal>> lcache) {
   if (pos >= n) {
-    return nullptr;
+    return std::make_tuple(nullptr, lcache);
   } else {
     const auto [sym, npos] = xal_read_str_at(rbin, pos);
-    if (al_string_eq_at(sym, int64_t{0}, "__air_w_") &&
-      (!(xa_xao_abi_entry_rel_ok_p(
-        sym,
-        oi,
-        obj,
-        al_at_c<0>(ctx),
-        al_truthy(al_at_c<1>(ctx)),
-        al_at_c<2>(ctx)
-      )))) {
-      return al_or(
-        xa_xao_ae_rel_diag(sym, oi, obj, ctx),
-        [&]() -> AlVal {
-          return al_cat("Link error: relocation against guard-eliding worker alias ", sym, " in ", al_str(al_at_c<0>(obj)), " is not a checked direct call");
-        }
-      );
+    if (al_string_eq_at(sym, int64_t{0}, "__air_w_")) {
+      const auto [err, lc1] = xa_xao_ae_rel_diag_cached(sym, oi, obj, ctx, lcache);
+      if (al_truthy(err)) {
+        return std::make_tuple(err, lc1);
+      } else {
+        return xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx, lc1);
+      }
     } else {
-      return xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx);
+      return xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx, lcache);
     }
   }
 }
 
 /// First relocation diagnostic over the final packed relocation tables of the objects `xs` (fresh or decoded), or nil.
-[[nodiscard]] AlVal xa_xao_abi_entry_rels_loop(std::vector<XalIdxobjpair> xs, std::vector<AlVal> ctx) {
+[[nodiscard]] AlVal xa_xao_abi_entry_rels_loop(std::vector<XalIdxobjpair> xs, std::vector<AlVal> ctx, std::unordered_map<int64_t, std::vector<AlVal>> lcache) {
   if (al_list_empty(xs)) {
     return nullptr;
   } else {
+    const auto oi = al_head(al_head(xs));
     const auto obj = al_tail(al_head(xs));
-    const auto err = xa_xao_abi_entry_obj_rels(
+    const auto [err, lc1] = xa_xao_abi_entry_obj_rels(
       al_at_c<13>(obj),
       int64_t{0},
       al_len(al_at_c<13>(obj)),
-      al_head(al_head(xs)),
+      oi,
       obj,
-      ctx
+      ctx,
+      lcache
     );
     if (al_truthy(err)) {
       return err;
     } else {
-      return xa_xao_abi_entry_rels_loop(al_tail(xs), ctx);
+      return xa_xao_abi_entry_rels_loop(al_tail(xs), ctx, lc1);
     }
   }
 }
@@ -1650,7 +1672,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   if (al_truthy(al_at_c<1>(ow))) {
     return al_at_c<1>(ow);
   } else {
-    return xa_xao_abi_entry_rels_loop(iobjs, std::vector<AlVal>{iobjs, is_a64, al_at_c<0>(ow)});
+    return xa_xao_abi_entry_rels_loop(iobjs, std::vector<AlVal>{iobjs, is_a64, al_at_c<0>(ow)}, {});
   }
 }
 

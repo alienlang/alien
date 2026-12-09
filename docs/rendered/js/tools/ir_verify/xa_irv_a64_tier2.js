@@ -577,7 +577,12 @@ function xavT2CheckAirAbiBody(fnm, forms, fmap) {
         return [null, (fnm + ": unexpected (abi ...) clause on call to legacy callee " + cname)];
       } else if ((abi === null)) {
         return xavT2CheckAirAbiBody(fnm, tail(forms), fmap);
-      } else if ((!(pairp(abi) && (xavListLen(abi) >= 3n) && pairp(nth(1n, abi)) && pairp(nth(2n, abi))))) {
+      } else if ((!(pairp(abi) &&
+        (xavListLen(abi) === 3n) &&
+        pairp(nth(1n, abi)) &&
+        al_equal(xavAirId(head(nth(1n, abi))), "params") &&
+        pairp(nth(2n, abi)) &&
+        al_equal(xavAirId(head(nth(2n, abi))), "rets")))) {
         return [null, (fnm + ": malformed (abi ...) clause on call to " + cname)];
       } else if ((!(al_truthy(xavT2ConvEqP(nth(0n, abi), fconv))))) {
         return [null, (fnm + ": (abi ...) CONVS disagrees with callee " + cname + " header")];
@@ -657,7 +662,14 @@ function xavT2ScanAirBody(arch, forms, acc, maxm, badTc) {
       return xavT2ScanAirBody(arch, tail(forms), acc, maxm, badTc);
     } else {
       const convs = (pairp(abi) ? nth(0n, abi) : null);
-      const preps = ((pairp(abi) && pairp(tail(abi)) && pairp(nth(1n, abi))) ? tail(nth(1n, abi)) : null);
+      const preps = (
+        (pairp(abi) &&
+          pairp(tail(abi)) &&
+          pairp(nth(1n, abi)) &&
+          al_equal(xavAirId(head(nth(1n, abi))), "params"))
+          ? tail(nth(1n, abi))
+          : null
+      );
       const rc = xavT2RecomputeLayout(arch, convs, preps);
       const rows = head(rc);
       const m = tail(rc);

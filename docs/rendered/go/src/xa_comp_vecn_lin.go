@@ -1277,7 +1277,18 @@ func xaVlinSvSetSubtag(rtn any) any {
 		return 88
 	} else if (alEqual(rtn, "rt_b_i32_vec_set") || alEqual(rtn, "rt_fbip_i32_vec_set")) {
 		return 184
-	} else if (alEqual(rtn, "rt_b_u8_vec_set") || alEqual(rtn, "rt_fbip_u8_vec_set")) {
+	} else if (alEqual(rtn, "rt_b_u8_vec_set") ||
+		alEqual(rtn, "rt_fbip_u8_vec_set") ||
+		alEqual(rtn, "rt_b_u8_vec_set_u16") ||
+		alEqual(rtn, "rt_fbip_u8_vec_set_u16") ||
+		alEqual(rtn, "rt_b_u8_vec_set_u32") ||
+		alEqual(rtn, "rt_fbip_u8_vec_set_u32") ||
+		alEqual(rtn, "rt_b_u8_vec_set_u56") ||
+		alEqual(rtn, "rt_fbip_u8_vec_set_u56") ||
+		alEqual(rtn, "rt_b_u8_vec_copy") ||
+		alEqual(rtn, "rt_fbip_u8_vec_copy") ||
+		alEqual(rtn, "rt_b_u8_vec_fill") ||
+		alEqual(rtn, "rt_fbip_u8_vec_fill")) {
 		return 248
 	} else if (alEqual(rtn, "rt_b_vec_set") || alEqual(rtn, "rt_fbip_vec_set")) {
 		return 104
