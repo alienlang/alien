@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 16 fns, 0 structs | 0 effectful]
 
 /// Emit the Phase 3 feature probe and counters. Masks 2 and 4 are active capabilities.
 pub fn xa_acr_p3_probe_routines() -> Val {
@@ -4634,10 +4634,92 @@ fn xa_acr_reactor_uring_inline_routines() -> Val {
     ]
 }
 
-/// Emit deadline expiry, SQ staging of parked waiters and ring failure fallback.
+/// Emit deferred relative-timeout arming and shard deadline expiry under the shard lock.
 // local
-fn xa_acr_reactor_uring_stage_routines() -> Val {
+fn xa_acr_reactor_expire_routines() -> Val {
     vec![
+        vec![
+            sym("routine"),
+            "rt_acr_reactor_arm_rel_locked",
+            vec![vec![sym("sb"), sym("i64")], vec![sym("now"), sym("i64")], vec![sym("wake0"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), sym("sb")],
+                80,
+                vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 80], -3]
+            ],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("whd"), sym("i64"), vec![sym("+"), sym("sb"), 24]],
+                    vec![
+                        sym("cur"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("sb"), 24]], 0]
+                    ],
+                    vec![sym("wake"), sym("i64"), sym("wake0")]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("!="), sym("cur"), 0],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![sym("nxt"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]],
+                            vec![sym("tns"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 144]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("tns"), 0],
+                                vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 88], 0]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("<"), sym("now"), 4611686018427387904],
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("store"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), sym("cur")],
+                                        32,
+                                        vec![sym("+"), sym("now"), sym("tns")]
+                                    ],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 144, 0],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), vec![sym("call"), "rt_acr_reactor_heap_push", sym("sb"), sym("cur")], 0],
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
+                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 48, 0],
+                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0, sym("wake")],
+                                            vec![sym("set!"), sym("wake"), sym("cur")]
+                                        ]
+                                    ]
+                                ],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 144, 0],
+                                    vec![sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 48, 0],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0, sym("wake")],
+                                    vec![sym("set!"), sym("wake"), sym("cur")]
+                                ]
+                            ]
+                        ],
+                        vec![sym("set!"), sym("cur"), sym("nxt")]
+                    ]
+                ],
+                vec![sym("ret"), sym("wake")]
+            ]
+        ],
         vec![
             sym("routine"),
             "rt_acr_reactor_expire_locked",
@@ -4659,8 +4741,25 @@ fn xa_acr_reactor_uring_stage_routines() -> Val {
                         ]
                     ],
                     vec![sym("whd"), sym("i64"), vec![sym("+"), sym("sb"), 24]],
+                    vec![
+                        sym("wake"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 64], 0],
+                                vec![
+                                    sym("!="),
+                                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 80], 2],
+                                    0
+                                ]
+                            ],
+                            vec![sym("call"), "rt_acr_reactor_arm_rel_locked", sym("sb"), sym("now"), sym("wake0")],
+                            sym("wake0")
+                        ]
+                    ],
                     vec![sym("hp"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 96]],
-                    vec![sym("wake"), sym("i64"), sym("wake0")],
                     vec![sym("cnt"), sym("i64"), 0]
                 ],
                 vec![
@@ -4686,18 +4785,25 @@ fn xa_acr_reactor_uring_stage_routines() -> Val {
                                 vec![sym("<"), sym("now"), 4611686018427387904]
                             ],
                             vec![
-                                sym("progn"),
+                                sym("let"),
                                 vec![
-                                    sym("store"),
-                                    sym("i64"),
-                                    vec![sym("i64->ptr"), sym("w")],
-                                    32,
-                                    vec![sym("+"), sym("now"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 144]]
+                                    vec![
+                                        sym("adl"),
+                                        sym("i64"),
+                                        vec![sym("+"), sym("now"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 144]]
+                                    ]
                                 ],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 32, sym("adl")],
                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 144, 0],
-                                vec![sym("call-void"), "rt_acr_reactor_heap_remove", sym("sb"), sym("w")],
-                                vec![sym("call"), "rt_acr_reactor_heap_push", sym("sb"), sym("w")],
-                                vec![sym("set!"), sym("hp"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 96]],
+                                vec![
+                                    sym("call-void"),
+                                    "rt_acr_reactor_heap_down",
+                                    sym("hp"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 104],
+                                    0,
+                                    sym("adl"),
+                                    sym("w")
+                                ],
                                 vec![sym("set!"), sym("cnt"), vec![sym("+"), sym("cnt"), 1]],
                                 vec![sym("continue")]
                             ]
@@ -4776,7 +4882,14 @@ fn xa_acr_reactor_uring_stage_routines() -> Val {
                     vec![sym("ret"), sym("next"), sym("wake")]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Emit SQ staging of parked waiters and ring failure fallback under the shard lock.
+// local
+fn xa_acr_reactor_uring_stage_routines() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_uring_stage_locked",
@@ -5548,6 +5661,7 @@ pub fn xa_acr_reactor_uring_routines() -> Val {
             xa_acr_reactor_uring_harvest_routines(),
             xa_acr_reactor_uring_wait_routines(),
             xa_acr_reactor_uring_inline_routines(),
+            xa_acr_reactor_expire_routines(),
             xa_acr_reactor_uring_stage_routines(),
             xa_acr_reactor_uring_entry_routines()
         ]

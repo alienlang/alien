@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 127 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xa_be_a64_trampoline_ir/0, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2]).
+-export([xa_be_a64_trampoline_ir/0, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
 
 %% Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 xa_be_a64_trampoline_ir() ->
@@ -3522,6 +3522,247 @@ xa_be_a64_emit_linux_c_main(EntryFnLbl, NurseryBytes) ->
         al_cons([ret], _Th11_1)
     end,
     lists:reverse(A3).
+
+%% Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.
+% local
+xa_a64md_load_q(Acc, Vd, Lo, Hi) ->
+    _Th1 = xa_be_a64_emit_imm64_onto(9, Lo, Acc),
+    _Th2 = xa_be_a64_emit_imm64_onto(10, Hi, _Th1),
+    _Th3 = al_cons(['fmov-dx', Vd, 9], _Th2),
+    _Th4 = al_cons(['fmov-dx', 23, 10], _Th3),
+    al_cons(['v-zip1-d', Vd, Vd, 23], _Th4).
+
+%% Store little-endian 32-bit words `ws` onto `[sp + off]` using scratch `x12`.
+% local
+xa_a64md_stack_u32s(Acc, Ws, Off) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> Acc;
+        false ->
+            xa_a64md_stack_u32s(
+                al_cons(['str-w', 12, 31, Off], xa_be_a64_emit_imm64_onto(12, al_car(Ws), Acc)),
+                al_cdr(Ws),
+                (Off + 4)
+            )
+    end.
+
+%% Emit `rt_media_hw_probe(x0=envp) -> x0`: checks `ALIEN_NO_HW_MEDIA=1` and Linux `AT_HWCAP` bits 1 (ASIMD -> 5)
+%% and 4 (PMULL -> 7); returns 1 when envp is null or disabled.
+% local
+xa_a64md_probe_ir(Lbl) ->
+    A0 = xa_a64md_stack_u32s(
+        [['sub-i', 31, 31, 32] | [[lbl, Lbl]]],
+        [1162431553, 1330536270, 1599555679, 1229210957, 3226945],
+        0
+    ),
+    lists:reverse(begin
+    _Th1 = A0,
+    _Th2 = al_cons(['mov-rr', 9, 0], _Th1),
+    _Th3 = al_cons([movz, 0, 1, 0], _Th2),
+    _Th4 = al_cons([cbz, 9, ".La_md_ret"], _Th3),
+    _Th5 = al_cons([lbl, ".La_md_env"], _Th4),
+    _Th6 = al_cons(['ldr-x', 10, 9, 0], _Th5),
+    _Th7 = al_cons(['add-i', 9, 9, 8], _Th6),
+    _Th8 = al_cons([cbz, 10, ".La_md_aux"], _Th7),
+    _Th9 = al_cons([movz, 11, 0, 0], _Th8),
+    _Th10 = al_cons([lbl, ".La_md_cmp"], _Th9),
+    _Th11 = al_cons(['ldr-b', 12, 10, 0], _Th10),
+    _Th12 = al_cons(['ldr-rb', 13, 31, 11, 0], _Th11),
+    _Th13 = al_cons(['cmp-r', 12, 13], _Th12),
+    _Th14 = al_cons([bcond, "ne", ".La_md_env"], _Th13),
+    _Th15 = al_cons([cbz, 13, ".La_md_ret"], _Th14),
+    _Th16 = al_cons(['add-i', 10, 10, 1], _Th15),
+    _Th17 = al_cons(['add-i', 11, 11, 1], _Th16),
+    _Th18 = al_cons(['cmp-i', 11, 20], _Th17),
+    _Th19 = al_cons([bcond, "lo", ".La_md_cmp"], _Th18),
+    _Th20 = al_cons([b, ".La_md_ret"], _Th19),
+    _Th21 = al_cons([lbl, ".La_md_aux"], _Th20),
+    _Th22 = al_cons(['ldr-x', 10, 9, 0], _Th21),
+    _Th23 = al_cons(['ldr-x', 11, 9, 8], _Th22),
+    _Th24 = al_cons(['add-i', 9, 9, 16], _Th23),
+    _Th25 = al_cons([cbz, 10, ".La_md_ret"], _Th24),
+    _Th26 = al_cons(['cmp-i', 10, 16], _Th25),
+    _Th27 = al_cons([bcond, "ne", ".La_md_aux"], _Th26),
+    _Th28 = al_cons([tbz, 11, 1, ".La_md_ret"], _Th27),
+    _Th29 = al_cons([movz, 0, 5, 0], _Th28),
+    _Th30 = al_cons([tbz, 11, 4, ".La_md_ret"], _Th29),
+    _Th31 = al_cons([movz, 0, 7, 0], _Th30),
+    _Th32 = al_cons([lbl, ".La_md_ret"], _Th31),
+    _Th33 = al_cons(['add-i', 31, 31, 32], _Th32),
+    _Th34 = al_cons(['str-x', 31, 28, 224], _Th33),
+    al_cons([ret], _Th34)
+end).
+
+%% Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
+% local
+xa_a64md_crc_fold_mem(Acc, V, Kv, Off) ->
+    _Th1 = Acc,
+    _Th2 = al_cons(['v-pmull', 4, V, Kv], _Th1),
+    _Th3 = al_cons(['v-pmull2', 6, V, Kv], _Th2),
+    _Th4 = al_cons(['ldr-q', 7, 1, Off], _Th3),
+    _Th5 = al_cons(['v-eor', V, 4, 6], _Th4),
+    al_cons(['v-eor', V, V, 7], _Th5).
+
+%% Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`).
+% local
+xa_a64md_crc_fold_reg(Acc, Src, Dst, Kv) ->
+    _Th1 = Acc,
+    _Th2 = al_cons(['v-pmull', 4, Src, Kv], _Th1),
+    _Th3 = al_cons(['v-pmull2', 7, Src, Kv], _Th2),
+    _Th4 = al_cons(['v-eor', Dst, Dst, 4], _Th3),
+    al_cons(['v-eor', Dst, Dst, 7], _Th4).
+
+%% Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
+%% 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+% local
+xa_a64md_crc32_ieee_ir(Lbl) ->
+    A0 = begin
+        _Th1 = [[lbl, Lbl]],
+        _Th2 = al_cons(['ldr-q', 0, 1, 0], _Th1),
+        _Th3 = al_cons(['ldr-q', 1, 1, 16], _Th2),
+        _Th4 = al_cons(['ldr-q', 2, 1, 32], _Th3),
+        _Th5 = al_cons(['ldr-q', 3, 1, 48], _Th4),
+        _Th6 = al_cons(['mvn-r', 0, 0], _Th5),
+        _Th7 = al_cons([ubfm, 0, 0, 0, 31], _Th6),
+        _Th8 = al_cons(['fmov-dx', 4, 0], _Th7),
+        _Th9 = al_cons(['v-eor', 0, 0, 4], _Th8),
+        _Th10 = al_cons(['add-i', 1, 1, 64], _Th9),
+        _Th11 = al_cons(['sub-i', 2, 2, 64], _Th10),
+        _Th12 = al_cons(['cmp-i', 2, 64], _Th11),
+        al_cons([bcond, "lo", ".La_crc_f4"], _Th12)
+    end,
+    A1 = al_cons([lbl, ".La_crc_lp64"], xa_a64md_load_q(A0, 5, 5708721108, 7631803798)),
+    A2 = xa_a64md_crc_fold_mem(
+        xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(A1, 0, 5, 0), 1, 5, 16), 2, 5, 32),
+        3,
+        5,
+        48
+    ),
+    A3 = xa_a64md_load_q(
+        begin
+            _Th1_1 = A2,
+            _Th2_1 = al_cons(['add-i', 1, 1, 64], _Th1_1),
+            _Th3_1 = al_cons(['sub-i', 2, 2, 64], _Th2_1),
+            _Th4_1 = al_cons(['cmp-i', 2, 64], _Th3_1),
+            _Th5_1 = al_cons([bcond, "hs", ".La_crc_lp64"], _Th4_1),
+            al_cons([lbl, ".La_crc_f4"], _Th5_1)
+        end,
+        6,
+        6259578832,
+        3433693342
+    ),
+    A4 = xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(A3, 0, 1, 6), 1, 2, 6), 2, 3, 6),
+    A5 = begin
+        _Th1_2 = al_cons([lbl, ".La_crc_lp16"], A4),
+        _Th2_2 = al_cons(['cmp-i', 2, 16], _Th1_2),
+        _Th3_2 = al_cons([bcond, "lo", ".La_crc_red"], _Th2_2),
+        _Th4_2 = al_cons(['v-pmull', 4, 3, 6], _Th3_2),
+        _Th5_2 = al_cons(['v-pmull2', 7, 3, 6], _Th4_2),
+        _Th6_1 = al_cons(['ldr-q', 16, 1, 0], _Th5_2),
+        _Th7_1 = al_cons(['v-eor', 3, 4, 7], _Th6_1),
+        _Th8_1 = al_cons(['v-eor', 3, 3, 16], _Th7_1),
+        _Th9_1 = al_cons(['add-i', 1, 1, 16], _Th8_1),
+        _Th10_1 = al_cons(['sub-i', 2, 2, 16], _Th9_1),
+        _Th11_1 = al_cons([b, ".La_crc_lp16"], _Th10_1),
+        _Th12_1 = al_cons([lbl, ".La_crc_red"], _Th11_1),
+        _Th13 = al_cons(['v-movi0', 17], _Th12_1),
+        _Th14 = al_cons(['v-ext', 4, 3, 17, 8], _Th13),
+        _Th15 = al_cons(['v-ext', 18, 6, 17, 8], _Th14),
+        _Th16 = al_cons(['v-pmull', 3, 3, 18], _Th15),
+        al_cons(['v-eor', 3, 3, 4], _Th16)
+    end,
+    A6 = xa_a64md_load_q(xa_a64md_load_q(A5, 5, 5969371428, 0), 19, 4294967295, 0),
+    A7 = begin
+        _Th1_3 = A6,
+        _Th2_3 = al_cons(['v-ext', 4, 3, 17, 4], _Th1_3),
+        _Th3_3 = al_cons(['v-and', b16, 3, 3, 19], _Th2_3),
+        _Th4_3 = al_cons(['v-pmull', 3, 3, 5], _Th3_3),
+        al_cons(['v-eor', 3, 3, 4], _Th4_3)
+    end,
+    A8 = xa_a64md_load_q(xa_a64md_load_q(A7, 5, 8439010881, 0), 6, 7976584769, 0),
+    lists:reverse(begin
+    _Th1_4 = A8,
+    _Th2_4 = al_cons(['v-mov', 4, 3], _Th1_4),
+    _Th3_4 = al_cons(['v-and', b16, 3, 3, 19], _Th2_4),
+    _Th4_4 = al_cons(['v-pmull', 3, 3, 5], _Th3_4),
+    _Th5_3 = al_cons(['v-and', b16, 3, 3, 19], _Th4_4),
+    _Th6_2 = al_cons(['v-pmull', 3, 3, 6], _Th5_3),
+    _Th7_2 = al_cons(['v-eor', 3, 3, 4], _Th6_2),
+    _Th8_2 = al_cons(['v-umov-d', 0, 3, 0], _Th7_2),
+    _Th9_2 = al_cons([ubfm, 0, 0, 32, 63], _Th8_2),
+    _Th10_2 = al_cons(['mvn-r', 0, 0], _Th9_2),
+    _Th11_2 = al_cons([ubfm, 0, 0, 0, 31], _Th10_2),
+    _Th12_2 = al_cons(['str-x', 31, 28, 224], _Th11_2),
+    al_cons([ret], _Th12_2)
+end).
+
+%% Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
+%% Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).
+% local
+xa_a64md_adler32_ir(Lbl) ->
+    A0 = xa_a64md_load_q([[lbl, Lbl]], 4, 71777214294589695, 71777214294589695),
+    A1 = xa_a64md_load_q(A0, 5, 2814801307631632, 562967133683720),
+    A2 = xa_a64md_load_q(A1, 6, 2533322035888143, 281487861940231),
+    lists:reverse(begin
+    _Th1 = A2,
+    _Th2 = al_cons([ubfm, 4, 0, 0, 15], _Th1),
+    _Th3 = al_cons([ubfm, 5, 0, 16, 31], _Th2),
+    _Th4 = al_cons([movz, 8, 65521, 0], _Th3),
+    _Th5 = al_cons([lbl, ".La_adl_out"], _Th4),
+    _Th6 = al_cons([ubfm, 6, 2, 4, 63], _Th5),
+    _Th7 = al_cons(['cmp-i', 6, 128], _Th6),
+    _Th8 = al_cons([bcond, "ls", ".La_adl_k"], _Th7),
+    _Th9 = al_cons([movz, 6, 128, 0], _Th8),
+    _Th10 = al_cons([lbl, ".La_adl_k"], _Th9),
+    _Th11 = al_cons([movz, 7, 16, 0], _Th10),
+    _Th12 = al_cons([mul, 7, 6, 7], _Th11),
+    _Th13 = al_cons(['sub-r', 2, 2, 7], _Th12),
+    _Th14 = al_cons(['fmov-dx', 0, 4], _Th13),
+    _Th15 = al_cons(['fmov-dx', 1, 5], _Th14),
+    _Th16 = al_cons(['v-movi0', 2], _Th15),
+    _Th17 = al_cons([lbl, ".La_adl_in"], _Th16),
+    _Th18 = al_cons(['ldr-q', 3, 1, 0], _Th17),
+    _Th19 = al_cons(['v-add', s4, 2, 2, 0], _Th18),
+    _Th20 = al_cons(['v-and', b16, 7, 3, 4], _Th19),
+    _Th21 = al_cons(['v-ushr', h8, 16, 3, 8], _Th20),
+    _Th22 = al_cons(['v-add', h8, 17, 7, 16], _Th21),
+    _Th23 = al_cons(['v-saddlp-s4', 17, 17], _Th22),
+    _Th24 = al_cons(['v-add', s4, 0, 0, 17], _Th23),
+    _Th25 = al_cons(['v-mul', h8, 18, 7, 5], _Th24),
+    _Th26 = al_cons(['v-mla', h8, 18, 16, 6], _Th25),
+    _Th27 = al_cons(['v-saddlp-s4', 18, 18], _Th26),
+    _Th28 = al_cons(['v-add', s4, 1, 1, 18], _Th27),
+    _Th29 = al_cons(['add-i', 1, 1, 16], _Th28),
+    _Th30 = al_cons(['sub-i', 6, 6, 1], _Th29),
+    _Th31 = al_cons([cbnz, 6, ".La_adl_in"], _Th30),
+    _Th32 = al_cons(['v-shl-s4', 2, 2, 4], _Th31),
+    _Th33 = al_cons(['v-add', s4, 1, 1, 2], _Th32),
+    _Th34 = al_cons(['v-addv', s4, 0, 0], _Th33),
+    _Th35 = al_cons(['v-umov-s', 4, 0, 0], _Th34),
+    _Th36 = al_cons(['v-addv', s4, 1, 1], _Th35),
+    _Th37 = al_cons(['v-umov-s', 5, 1, 0], _Th36),
+    _Th38 = al_cons([udiv, 9, 4, 8], _Th37),
+    _Th39 = al_cons([msub, 4, 9, 8, 4], _Th38),
+    _Th40 = al_cons([udiv, 9, 5, 8], _Th39),
+    _Th41 = al_cons([msub, 5, 9, 8, 5], _Th40),
+    _Th42 = al_cons([cbnz, 2, ".La_adl_out"], _Th41),
+    _Th43 = al_cons([movz, 9, 1, 1], _Th42),
+    _Th44 = al_cons([madd, 0, 5, 9, 4], _Th43),
+    _Th45 = al_cons(['str-x', 31, 28, 224], _Th44),
+    al_cons([ret], _Th45)
+end).
+
+%% Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
+xa_a64_media_leaf_ir(Fname, Lbl) ->
+    case (Fname =:= "rt_media_hw_probe") of
+        true -> xa_a64md_probe_ir(Lbl);
+        false -> case (Fname =:= "rt_crc32_ieee_hw") of
+            true -> xa_a64md_crc32_ieee_ir(Lbl);
+            false -> case (Fname =:= "rt_adler32_hw") of
+                true -> xa_a64md_adler32_ir(Lbl);
+                false -> error(("xa-a64-media-leaf-ir: unknown a64-media-hw leaf " ++ Fname))
+            end
+        end
+    end.
 
 %% Alien semantics helpers
 

@@ -283,6 +283,18 @@ fun xaoPureOpP(sym: Any?): Any? {
         "u8-vec-sum" -> {
             return true
         }
+        "crc32-ieee-str" -> {
+            return true
+        }
+        "crc32-ieee-u8-vec" -> {
+            return true
+        }
+        "adler32-update" -> {
+            return true
+        }
+        "adler32-combine" -> {
+            return true
+        }
         else -> {
             return null
         }

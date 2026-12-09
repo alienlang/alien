@@ -353,6 +353,7 @@ static void rt_cuda_shutdown(RtState *st) {
         /* 3. Libraries: release engine cuBLASLt caches before tearing down cuBLAS/cuBLASLt. */
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         if (st->cu.qm_teardown) st->cu.qm_teardown(st);
+        if (st->cu.fp8_lt_teardown) st->cu.fp8_lt_teardown(st);
         rt_cublas_shutdown(st);
         rt_cublaslt_shutdown(st);
         /* 4. Built-in PTX modules and engine state. */

@@ -3117,6 +3117,10 @@ xaire_packed_rt_spec(Rname) ->
         "rt_b_i64_popcnt" -> al_cons(1, 'i64-popcnt');
         "rt_b_i64_ctz" -> al_cons(1, 'i64-ctz');
         "rt_b_i64_clz" -> al_cons(1, 'i64-clz');
+        "rt_b_crc32_ieee_str" -> al_cons(4, 'crc32-ieee-str');
+        "rt_b_crc32_ieee_u8_vec" -> al_cons(4, 'crc32-ieee-u8-vec');
+        "rt_b_adler32_update" -> al_cons(4, 'adler32-update');
+        "rt_b_adler32_combine" -> al_cons(3, 'adler32-combine');
         _ -> nil
     end.
 

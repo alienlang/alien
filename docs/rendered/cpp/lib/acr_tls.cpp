@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 164 fns, 3 structs | 71 effectful]
+// [Alien pure view (cpp) | 170 fns, 3 structs | 72 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -542,7 +542,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
 
 namespace acr_tls {
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, acr-tls-dir-slots, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // using namespace acr_net  (import acr_net)
 // using namespace acr_tls_crypto  (import acr_tls_crypto)
@@ -571,10 +571,14 @@ struct TLSConnMeta {
   std::string ticket_scope;
   int64_t ticket_epoch;
   int64_t ticket_base_ns;
+  int64_t c_key_slot;
+  int64_t s_key_slot;
+  int64_t c_sec_slot;
+  int64_t s_sec_slot;
 };
 
-[[nodiscard]] inline TLSConnMeta make_tlsconnmeta(bool update_owed, int64_t cipher, std::string alpn, std::string peer_cert, std::string rbuf, int64_t roff, int64_t epoch, int64_t lane, bool resumed, std::string res_secret, std::string ticket, std::string ticket_scope, int64_t ticket_epoch, int64_t ticket_base_ns) {
-  return TLSConnMeta{std::move(update_owed), std::move(cipher), std::move(alpn), std::move(peer_cert), std::move(rbuf), std::move(roff), std::move(epoch), std::move(lane), std::move(resumed), std::move(res_secret), std::move(ticket), std::move(ticket_scope), std::move(ticket_epoch), std::move(ticket_base_ns)};
+[[nodiscard]] inline TLSConnMeta make_tlsconnmeta(bool update_owed, int64_t cipher, std::string alpn, std::string peer_cert, std::string rbuf, int64_t roff, int64_t epoch, int64_t lane, bool resumed, std::string res_secret, std::string ticket, std::string ticket_scope, int64_t ticket_epoch, int64_t ticket_base_ns, int64_t c_key_slot, int64_t s_key_slot, int64_t c_sec_slot, int64_t s_sec_slot) {
+  return TLSConnMeta{std::move(update_owed), std::move(cipher), std::move(alpn), std::move(peer_cert), std::move(rbuf), std::move(roff), std::move(epoch), std::move(lane), std::move(resumed), std::move(res_secret), std::move(ticket), std::move(ticket_scope), std::move(ticket_epoch), std::move(ticket_base_ns), std::move(c_key_slot), std::move(s_key_slot), std::move(c_sec_slot), std::move(s_sec_slot)};
 }
 
 /// Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
@@ -644,9 +648,13 @@ struct TLSServerCfg;
 [[nodiscard]] std::optional<TLSConnection> tls_server_client_cert(int64_t fd, TLSServerCfg cfg, std::unordered_map<AlSym, std::string> hk, std::string tr, int64_t deadline, Tlshandshake cm, int64_t cipher, std::string alpn);
 [[nodiscard]] std::optional<TLSConnection> tls_server_client_fin(int64_t fd, TLSServerCfg cfg, std::unordered_map<AlSym, std::string> hk, std::string tr, std::string ftr, int64_t deadline, Word64 seq, std::string buf, bool allow_ccs, int64_t cipher, std::string alpn, std::string peer, bool resumed);
 [[nodiscard]] TLSConnection tls_update_seq(TLSConnection c, bool client_dir, Word64 seq);
+[[nodiscard]] std::optional<std::string> tls_seal_tx(TLSConnection c, int64_t ct, std::string body);
 [[nodiscard]] bool tls_limit_self_check();
 [[nodiscard]] P tls_buf_record(int64_t fd, std::string buf, int64_t off, int64_t deadline);
 [[nodiscard]] bool tls_post_hs_self_check();
+[[nodiscard]] bool tls_wipe_conn_slots_bang(TLSConnection c);
+template <typename A = AlVal>
+[[nodiscard]] std::optional<A> tls_abort_conn_bang(TLSConnection c);
 [[nodiscard]] TLSConnection acr_tls_scrub(TLSConnection conn);
 [[nodiscard]] bool tls_scrubbed_p(TLSConnection c);
 [[nodiscard]] std::string acr_tls_take_ticket(TLSConnection conn);
@@ -1349,6 +1357,33 @@ template <typename R = AlVal>
   const auto sig = ed25519_sign(seed, tbs);
   const auto cert = der_seq(al_cat(tbs, sig_alg, der_bitstring(sig)));
   return std::pair<std::string, std::string>{cert, seed};
+}
+
+/// Seal one bounded TLSInnerPlaintext using a non-moving SecretSlot (zero GC-heap key copy).
+// local
+[[nodiscard]] std::optional<std::string> tls_seal_slot(int64_t cipher, int64_t slot, std::string iv, Word64 seq, int64_t ct, std::string body) {
+  if ((!al_truthy(tls_seq_ok(seq))) || (al_len(body) > int64_t{16384})) {
+    return std::nullopt;
+  } else {
+    const auto inner = al_cat(body, al_bytes_byte(ct));
+    const auto aad = tls_header(int64_t{23}, al_fx_add(al_len(inner), int64_t{16}));
+    return al_cat(aad, tls_slot_seal(cipher, slot, tls_nonce(iv, seq), aad, inner));
+  }
+}
+
+/// Authenticate and decode one encrypted record using a non-moving SecretSlot (zero GC-heap key copy).
+// local
+[[nodiscard]] std::optional<std::pair<int64_t, std::string>> tls_decrypt_record_slot(Tlsrecord rec, int64_t cipher, int64_t slot, std::string iv, Word64 seq) {
+  if ((!(al_at_c<0>(rec) == int64_t{23})) || (!al_truthy(tls_seq_ok(seq)))) {
+    return std::nullopt;
+  } else {
+    const auto inner = tls_slot_open(cipher, slot, tls_nonce(iv, seq), al_at_c<1>(rec), al_at_c<2>(rec));
+    if (al_is_null(inner) || (al_len(inner) > int64_t{16624})) {
+      return std::nullopt;
+    } else {
+      return tls_strip_inner(inner, al_fx_sub(al_len(inner), int64_t{1}));
+    }
+  }
 }
 
 /// Seal one bounded TLSInnerPlaintext under (key, iv XOR seq), authenticating the exact outer header; nil once seq
@@ -2543,15 +2578,20 @@ template <typename R = AlVal>
   );
 }
 
-/// Install application traffic keys and secrets only after the expected Finished is verified.
+/// Install application traffic keys and secrets in non-moving SecretSlots only after expected Finished is verified.
+/// Live traffic keys (c-key, s-key) are cleared to "" on TLSConnection so zero GC copies of active AEAD keys persist.
 // local
 [[nodiscard]] TLSConnection tls_app_connection(int64_t fd, std::unordered_map<AlSym, std::string> ak, bool client, int64_t cipher, std::string alpn, std::string peer, bool resumed, std::string res_secret) {
+  const auto cks = tls_slot_from_key(al_get(ak, al_sym("c-key")));
+  const auto sks = tls_slot_from_key(al_get(ak, al_sym("s-key")));
+  const auto css = secret_slot_from_bytes(al_get(ak, al_sym("c-ap")));
+  const auto sss = secret_slot_from_bytes(al_get(ak, al_sym("s-ap")));
   return make_tlsconnection(
     fd,
     client,
-    al_get(ak, al_sym("c-key")),
+    "",
     al_get(ak, al_sym("c-iv")),
-    al_get(ak, al_sym("s-key")),
+    "",
     al_get(ak, al_sym("s-iv")),
     tls_seq_zero(),
     tls_seq_zero(),
@@ -2571,7 +2611,11 @@ template <typename R = AlVal>
       "",
       "",
       int64_t{0},
-      int64_t{0}
+      int64_t{0},
+      cks,
+      sks,
+      css,
+      sss
     )
   );
 }
@@ -3168,11 +3212,12 @@ template <typename R = AlVal>
     const auto stkt = make_tlsserverticket(cipher, x509_now_seconds(), life, age_add, psk, alpn, peer);
     const auto blob = tls_psk_seal_server_ticket(tkey, nonce12, stkt);
     const auto nst = tls_psk_build_nst(life, age_add, tnonce, blob);
-    const auto seq = tls_write_hs(conn.fd, conn.s_key, conn.s_iv, conn.s_seq, nst, int64_t{0});
-    if (al_is_null(seq)) {
-      return tls_abort(conn.fd);
+    const auto rec = tls_seal_tx(conn, int64_t{22}, nst);
+    const auto ok = al_if(al_is_null(rec), [&]() { return nullptr; }, [&]() { return acr_tcp_write(conn.fd, rec, int64_t{10000}); });
+    if (al_is_null(ok)) {
+      return tls_abort_conn_bang(conn);
     } else {
-      return tls_update_seq(conn, false, (*seq));
+      return tls_update_seq(conn, false, tls_seq_next(conn.s_seq));
     }
   }
 }
@@ -3249,21 +3294,56 @@ template <typename R = AlVal>
 
 /// RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor under the suite hash,
 /// restart its sequence at zero, and record whether this side now owes the peer a KeyUpdate.
+/// When live SecretSlots are installed, derives next secret/key/IV SecretSlot -> SecretSlot and wipes old slots.
 // local
 [[nodiscard]] TLSConnection tls_rotate(TLSConnection c, bool client_dir, bool owed) {
-  const auto nx = tls_next_traffic(
-    al_if(client_dir, [&]() { return c.c_secret; }, [&]() { return c.s_secret; }),
-    al_if(client_dir, [&]() { return c.c_key; }, [&]() { return c.s_key; })
-  );
-  return tls_set_dir(
-    c,
-    client_dir,
-    al_at_c<0>(nx),
-    al_at_c<1>(nx),
-    al_at_c<2>(nx),
-    tls_seq_zero(),
-    owed
-  );
+  const auto m = c.meta;
+  const auto ks = al_if(client_dir, [&]() { return m.c_key_slot; }, [&]() { return m.s_key_slot; });
+  const auto ss = al_if(client_dir, [&]() { return m.c_sec_slot; }, [&]() { return m.s_sec_slot; });
+  if (ss > int64_t{0}) {
+    const auto nx = tls_slot_next_traffic(m.cipher, ss, ks);
+    const auto m1 = tlsconnmeta_with_update_owed(m, owed);
+    const auto m2 = [&]() -> AlVal {
+      if (client_dir) {
+        return tlsconnmeta_with_c_sec_slot(
+          tlsconnmeta_with_c_key_slot(m1, al_at_c<1>(nx)),
+          al_at_c<0>(nx)
+        );
+      } else {
+        return tlsconnmeta_with_s_sec_slot(
+          tlsconnmeta_with_s_key_slot(m1, al_at_c<1>(nx)),
+          al_at_c<0>(nx)
+        );
+      }
+    }();
+    return make_tlsconnection(
+      c.fd,
+      c.client,
+      al_if(client_dir, [&]() { return ""; }, [&]() { return c.c_key; }),
+      al_if(client_dir, [&]() { return al_at_c<2>(nx); }, [&]() { return c.c_iv; }),
+      al_if(client_dir, [&]() { return c.s_key; }, [&]() { return ""; }),
+      al_if(client_dir, [&]() { return c.s_iv; }, [&]() { return al_at_c<2>(nx); }),
+      al_if(client_dir, [&]() { return tls_seq_zero(); }, [&]() { return c.c_seq; }),
+      al_if(client_dir, [&]() { return c.s_seq; }, [&]() { return tls_seq_zero(); }),
+      al_if(client_dir, [&]() { return ""; }, [&]() { return c.c_secret; }),
+      al_if(client_dir, [&]() { return c.s_secret; }, [&]() { return ""; }),
+      m2
+    );
+  } else {
+    const auto nx = tls_next_traffic(
+      al_if(client_dir, [&]() { return c.c_secret; }, [&]() { return c.s_secret; }),
+      al_if(client_dir, [&]() { return c.c_key; }, [&]() { return c.s_key; })
+    );
+    return tls_set_dir(
+      c,
+      client_dir,
+      al_at_c<0>(nx),
+      al_at_c<1>(nx),
+      al_at_c<2>(nx),
+      tls_seq_zero(),
+      owed
+    );
+  }
 }
 
 /// This endpoint's write sequence (the client direction for a client).
@@ -3297,9 +3377,21 @@ template <typename R = AlVal>
     (!(al_truthy(acr_tcp_owner_cas(c.fd, lane, e, next))))) {
     return std::nullopt;
   } else if ((!retire) && (next == int64_t{-1})) {
-    return tls_abort(c.fd);
+    return tls_abort_conn_bang(c);
   } else {
     return tlsconnection_with_meta(c, tlsconnmeta_with_epoch(m, next));
+  }
+}
+
+/// Effective key-length tag for record budget checks (16 AES-128, 33 AES-256, 32 ChaCha20).
+// local
+[[nodiscard]] int64_t tls_dir_klen(TLSConnection c, bool client_dir) {
+  const auto m = c.meta;
+  const auto sl = al_if(client_dir, [&]() { return m.c_key_slot; }, [&]() { return m.s_key_slot; });
+  if (sl > int64_t{0}) {
+    return tls_slot_klen_tag(m.cipher);
+  } else {
+    return al_len(al_if(client_dir, [&]() { return c.c_key; }, [&]() { return c.s_key; }));
   }
 }
 
@@ -3307,20 +3399,23 @@ template <typename R = AlVal>
 // local
 [[nodiscard]] std::optional<std::string> tls_seal_tx(TLSConnection c, int64_t ct, std::string body) {
   const auto client = c.client;
-  const auto key = al_if(al_truthy(client), [&]() { return c.c_key; }, [&]() { return c.s_key; });
+  const auto m = c.meta;
+  const auto sl = al_if(al_truthy(client), [&]() { return m.c_key_slot; }, [&]() { return m.s_key_slot; });
   const auto seq = tls_write_seq(c);
-  if (tls_seq_count(seq) >= tls_record_limit(al_len(key), nullptr)) {
+  const auto iv = al_if(al_truthy(client), [&]() { return c.c_iv; }, [&]() { return c.s_iv; });
+  if (tls_seq_count(seq) >= tls_record_limit(tls_dir_klen(c, al_truthy(client)), nullptr)) {
     return std::nullopt;
+  } else if (sl > int64_t{0}) {
+    return tls_seal_slot(m.cipher, sl, iv, seq, ct, body);
   } else {
-    return tls_seal(key, (al_truthy(client) ? al_str(c.c_iv) : al_str(c.s_iv)), seq, ct, body);
+    return tls_seal((al_truthy(client) ? al_str(c.c_key) : al_str(c.s_key)), iv, seq, ct, body);
   }
 }
 
 /// True once the next transmit record must be a KeyUpdate to keep the key within its RFC 8446 5.5 record budget.
 // local
 [[nodiscard]] bool tls_tx_at_limit(TLSConnection c) {
-  const auto key = al_if(al_truthy(c.client), [&]() { return c.c_key; }, [&]() { return c.s_key; });
-  return (tls_seq_count(tls_write_seq(c)) >= al_fx_sub(tls_record_limit(al_len(key), nullptr), int64_t{1}));
+  return (tls_seq_count(tls_write_seq(c)) >= al_fx_sub(tls_record_limit(tls_dir_klen(c, al_truthy(c.client)), nullptr), int64_t{1}));
 }
 
 /// Seal a KeyUpdate under the current transmit key, then switch this side's sending keys (RFC 8446 4.6.3),
@@ -3404,13 +3499,16 @@ template <typename R = AlVal>
 }
 
 /// Seal and write batches until data is sent. The transmit lane is already claimed, so only this call can seal
-/// these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
+/// these sequence numbers; a failed write is terminal (wiping all slots on c and any rotated successor before closing).
 // local
 // effects: !io
 [[nodiscard]] std::optional<TLSConnection> tls_write_loop(TLSConnection c, std::string data, int64_t off, int64_t deadline) {
   const auto b = tls_seal_batch(c, data, off, {}, int64_t{0});
-  if (al_is_null(b) || (!(tls_flush(c, al_at_c<2>(b), deadline)))) {
-    return tls_abort(c.fd);
+  if (al_is_null(b)) {
+    return tls_abort_conn_bang(c);
+  } else if (!(tls_flush(c, al_at_c<2>(b), deadline))) {
+    (void)(tls_wipe_conn_slots_bang(al_at_c<0>(b)));
+    return tls_abort_conn_bang(c);
   } else if (al_at_c<1>(b) >= al_len(data)) {
     return al_at_c<0>(b);
   } else {
@@ -3440,7 +3538,7 @@ template <typename R = AlVal>
   if (al_is_null(c)) {
     return std::nullopt;
   } else if ((deadline_ns <= int64_t{0}) || (tls_ms_left(deadline_ns) == int64_t{0})) {
-    return tls_abort(c.fd);
+    return tls_abort_conn_bang((*c));
   } else {
     return tls_write_loop((*c), data, int64_t{0}, deadline_ns);
   }
@@ -3455,10 +3553,13 @@ template <typename R = AlVal>
     return std::nullopt;
   } else {
     const auto ku = tls_seal_ku((*c), request_peer);
-    if ((!al_is_null(ku)) && tls_flush((*c), std::vector<std::string>{al_tail(ku)}, int64_t{-1})) {
+    if (al_is_null(ku)) {
+      return tls_abort_conn_bang((*c));
+    } else if (tls_flush((*c), std::vector<std::string>{al_tail(ku)}, int64_t{-1})) {
       return al_head(ku);
     } else {
-      return tls_abort(conn.fd);
+      (void)(tls_wipe_conn_slots_bang(al_head(ku)));
+      return tls_abort_conn_bang((*c));
     }
   }
 }
@@ -3471,18 +3572,22 @@ template <typename R = AlVal>
 
 /// Consume the original state and create write-only and read-only owners for the WSS actor pair.
 /// One CAS retires the original epoch and enables both lanes without losing buffered input or sequences.
+/// Each lane receives strictly its own direction's SecretSlots (zeroing the peer lane's slots) so wipes never race.
 // effects: !io
 [[nodiscard]] std::optional<std::pair<TLSConnection, TLSConnection>> acr_tls_handoff_duplex(TLSConnection conn) {
   const auto m = conn.meta;
   if ((m.lane == int64_t{0}) &&
     al_truthy(acr_tcp_owner_cas(conn.fd, int64_t{0}, m.epoch, int64_t{-2}))) {
+    const auto cli = conn.client;
+    const auto m_tx0 = al_if(al_truthy(cli), [&]() { return tlsconnmeta_with_s_sec_slot(tlsconnmeta_with_s_key_slot(m, int64_t{0}), int64_t{0}); }, [&]() { return tlsconnmeta_with_c_sec_slot(tlsconnmeta_with_c_key_slot(m, int64_t{0}), int64_t{0}); });
+    const auto m_rx0 = al_if(al_truthy(cli), [&]() { return tlsconnmeta_with_c_sec_slot(tlsconnmeta_with_c_key_slot(m, int64_t{0}), int64_t{0}); }, [&]() { return tlsconnmeta_with_s_sec_slot(tlsconnmeta_with_s_key_slot(m, int64_t{0}), int64_t{0}); });
     return al_cons(tlsconnection_with_meta(
       conn,
-      tlsconnmeta_with_epoch(tlsconnmeta_with_lane(m, int64_t{1}), int64_t{-2})
+      tlsconnmeta_with_epoch(tlsconnmeta_with_lane(m_tx0, int64_t{1}), int64_t{-2})
     ), tlsconnection_with_meta(
       conn,
       tlsconnmeta_with_update_owed(
-        tlsconnmeta_with_epoch(tlsconnmeta_with_lane(m, int64_t{2}), int64_t{0}),
+        tlsconnmeta_with_epoch(tlsconnmeta_with_lane(m_rx0, int64_t{2}), int64_t{0}),
         nullptr
       )
     ));
@@ -3531,6 +3636,10 @@ template <typename R = AlVal>
       "",
       "",
       "",
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
       int64_t{0},
       int64_t{0}
     )
@@ -3581,6 +3690,10 @@ template <typename R = AlVal>
       "",
       "",
       "",
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
       int64_t{0},
       int64_t{0}
     )
@@ -3687,24 +3800,25 @@ template <typename R = AlVal>
 template <typename R = AlVal>
 [[nodiscard]] std::optional<std::pair<TLSConnection, R>> tls_read_loop(TLSConnection conn, int64_t deadline, std::vector<std::string> pend, int64_t have, int64_t want, int64_t budget, std::function<bool()> notify) {
   const auto client = conn.client;
+  const auto m = conn.meta;
   const auto seq = al_if(al_truthy(client), [&]() { return conn.s_seq; }, [&]() { return conn.c_seq; });
+  const auto rslot = al_if(al_truthy(client), [&]() { return m.s_key_slot; }, [&]() { return m.c_key_slot; });
   const auto rkey = al_if(al_truthy(client), [&]() { return conn.s_key; }, [&]() { return conn.c_key; });
-  if ((budget <= int64_t{0}) || (!(tls_rx_budget_ok(seq, rkey)))) {
+  const auto rklen = tls_dir_klen(conn, (!al_truthy(client)));
+  if ((budget <= int64_t{0}) ||
+    (!(al_truthy(tls_seq_ok(seq)) && (tls_seq_count(seq) < tls_record_limit(rklen, true))))) {
     return std::nullopt;
   } else {
-    const auto m = conn.meta;
     const auto rr = tls_buf_record(conn.fd, m.rbuf, m.roff, deadline);
     const auto rec = al_if(al_is_null(rr), [&]() { return nullptr; }, [&]() { return al_at_c<0>(rr); });
+    const auto riv = al_if(al_truthy(client), [&]() { return conn.s_iv; }, [&]() { return conn.c_iv; });
     const auto dec = [&]() -> AlVal {
       if (al_is_null(rec)) {
         return nullptr;
+      } else if (rslot > int64_t{0}) {
+        return tls_decrypt_record_slot(rec, m.cipher, rslot, riv, seq);
       } else {
-        return tls_decrypt_record(
-          rec,
-          rkey,
-          (al_truthy(client) ? al_str(conn.s_iv) : al_str(conn.c_iv)),
-          seq
-        );
+        return tls_decrypt_record(rec, rkey, riv, seq);
       }
     }();
     if (al_is_null(dec)) {
@@ -3737,9 +3851,10 @@ template <typename R = AlVal>
             const auto signal = al_and((m2.lane == int64_t{2}), [&]() -> AlVal { return m2.update_owed; });
             const auto ready = al_if(al_truthy(signal), [&]() { return tlsconnection_with_meta(c2, tlsconnmeta_with_update_owed(m2, nullptr)); }, [&]() { return c2; });
             if (al_truthy(signal) && (!al_truthy(notify()))) {
+              (void)(tls_wipe_conn_slots_bang(ready));
               return std::nullopt;
             } else {
-              return tls_read_loop(
+              const auto res = tls_read_loop(
                 ready,
                 deadline,
                 al_at_c<1>(sp),
@@ -3748,6 +3863,12 @@ template <typename R = AlVal>
                 al_fx_sub(budget, int64_t{1}),
                 notify
               );
+              if (al_is_null(res)) {
+                (void)(tls_wipe_conn_slots_bang(ready));
+                return std::nullopt;
+              } else {
+                return al_narrow<std::optional<std::pair<TLSConnection, R>>>(res);
+              }
             }
           }
         }
@@ -3758,6 +3879,9 @@ template <typename R = AlVal>
           (al_len(body) == int64_t{2}) &&
           (al_at_c<0>(body) == int64_t{1}) &&
           (al_at_c<1>(body) == int64_t{0}))) {
+        if ((!(ct == int64_t{23})) && (next.meta.lane == int64_t{2})) {
+          (void)(tls_wipe_conn_slots_bang(next));
+        }
         return al_cons(next, al_if((ct == int64_t{23}), [&]() { return body; }, [&]() { return al_sym("eof"); }));
       } else {
         return std::nullopt;
@@ -3890,6 +4014,10 @@ template <typename R = AlVal>
       "",
       "",
       int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
       int64_t{0}
     )
   );
@@ -3964,6 +4092,10 @@ template <typename R = AlVal>
         "",
         "",
         int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
         int64_t{0}
       )
     ),
@@ -4029,7 +4161,7 @@ template <typename R = AlVal>
     )));
 }
 
-/// Spend the RX state before opening records. Failed claimed reads close; rejected claims leave the socket alone.
+/// Spend the RX state before opening records. Failed claimed reads wipe slots & close; rejected claims leave socket alone.
 // local
 // effects: (!io !e)
 template <typename R = AlVal>
@@ -4048,7 +4180,7 @@ template <typename R = AlVal>
       notify
     );
     if (al_is_null(result)) {
-      return tls_abort(c.fd);
+      return tls_abort_conn_bang((*c));
     } else {
       return al_narrow<std::optional<std::pair<TLSConnection, R>>>(result);
     }
@@ -4092,20 +4224,47 @@ template <typename R = AlVal>
   return ((!al_is_null(rec)) && tls_flush(c, std::vector<std::string>{rec}, int64_t{-1}));
 }
 
-/// Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
-/// on failure close immediately because the last write's offset may be unknown.
+/// Wipe all live SecretSlots on conn (idempotent no-op for already-wiped or 0 slots).
+// local
+[[nodiscard]] bool tls_wipe_conn_slots_bang(TLSConnection c) {
+  const auto m = c.meta;
+  return al_truthy(tls_slot_wipe_all_bang(m.c_key_slot, m.s_key_slot, m.c_sec_slot, m.s_sec_slot));
+}
+
+/// Wipe all live SecretSlots on conn and abort the underlying socket, returning nil.
+// local
+// effects: !io
+template <typename A>
+[[nodiscard]] std::optional<A> tls_abort_conn_bang(TLSConnection c) {
+  (void)(tls_wipe_conn_slots_bang(c));
+  return tls_abort(c.fd);
+}
+
+/// Export cipher and live SecretSlot handles #(cipher c-key-slot s-key-slot c-sec-slot s-sec-slot) for acr_grpc_tls.
+[[nodiscard]] std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t> acr_tls_dir_slots(TLSConnection conn) {
+  const auto m = conn.meta;
+  return std::make_tuple(m.cipher, m.c_key_slot, m.s_key_slot, m.c_sec_slot, m.s_sec_slot);
+}
+
+/// Consume TLS state, send close_notify, and deterministically wipe all live SecretSlots.
 // effects: !io
 [[nodiscard]] bool acr_tls_close_notify(TLSConnection conn) {
   const auto c = tls_claim(conn, int64_t{1}, true);
-  if (al_is_null(c) || tls_send_close((*c))) {
-    return (!al_is_null(c));
-  } else {
-    (void)(tls_abort(c.fd));
+  if (al_is_null(c)) {
     return false;
+  } else {
+    const auto ok = tls_send_close((*c));
+    (void)(tls_wipe_conn_slots_bang((*c)));
+    if (al_truthy(ok)) {
+      return true;
+    } else {
+      (void)(tls_abort(c.fd));
+      return false;
+    }
   }
 }
 
-/// Consume the live state, send close_notify when possible and release the socket once.
+/// Consume the live state, send close_notify when possible, wipe all live SecretSlots, and release the socket once.
 // effects: !io
 [[nodiscard]] bool acr_tls_close(TLSConnection conn) {
   const auto c = tls_claim(conn, int64_t{1}, true);
@@ -4113,13 +4272,14 @@ template <typename R = AlVal>
     return false;
   } else {
     (void)(tls_send_close((*c)));
+    (void)(tls_wipe_conn_slots_bang((*c)));
     return al_truthy(acr_tcp_close(c.fd));
   }
 }
 
-/// Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
-/// fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+/// Deterministically wipe all SecretSlots and return a scrubbed handle with empty strings and retired fd/epoch.
 [[nodiscard]] TLSConnection acr_tls_scrub(TLSConnection conn) {
+  [[maybe_unused]] const auto _w = tls_wipe_conn_slots_bang(conn);
   const auto m = conn.meta;
   return make_tlsconnection(
     int64_t{-1},
@@ -4145,6 +4305,10 @@ template <typename R = AlVal>
       "",
       "",
       "",
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
       int64_t{0},
       int64_t{0}
     )

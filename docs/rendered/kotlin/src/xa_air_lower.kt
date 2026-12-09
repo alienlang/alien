@@ -3536,6 +3536,18 @@ fun xaAirLRtBuiltinLo(hn: Any?): Any? {
         hn == "crc32c-str" -> {
             return listOf(4L, 4L, "rt_b_crc32c_str", null)
         }
+        hn == "crc32-ieee-u8-vec" -> {
+            return listOf(4L, 4L, "rt_b_crc32_ieee_u8_vec", null)
+        }
+        hn == "crc32-ieee-str" -> {
+            return listOf(4L, 4L, "rt_b_crc32_ieee_str", null)
+        }
+        hn == "adler32-update" -> {
+            return listOf(4L, 4L, "rt_b_adler32_update", null)
+        }
+        hn == "adler32-combine" -> {
+            return listOf(3L, 3L, "rt_b_adler32_combine", null)
+        }
         hn == "fd-fdatasync" -> {
             return listOf(1L, 1L, "rt_b_fd_fdatasync", "fs-rw")
         }
@@ -3796,6 +3808,9 @@ fun xaAirLRtBuiltinHi(hn: Any?): Any? {
         }
         hn == "sys-random-bytes" -> {
             return listOf(1L, 1L, "rt_b_sys_random_bytes", "fs-ro")
+        }
+        hn == "secret-slot-random" -> {
+            return listOf(1L, 1L, "rt_b_secret_slot_random", "fs-ro")
         }
         hn == "sys-fd-read-ptr" -> {
             return listOf(3L, 3L, "rt_b_sys_fd_read_ptr", "io+ffi")
