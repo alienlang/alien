@@ -20,14 +20,24 @@ Options:
 
 ## Workloads
 
-| Workload | Input | Operation |
-|---|---|---|
-| `regex-scan` | 4.1 MiB server log (44,000 lines) | Compile + `find-all` across 6 patterns: literal-prefix `X-Trace-Id: [0-9a-f]{16}`, alternation `(GET\|POST\|PUT\|DELETE) /[a-z0-9/_-]+`, RFC 3339 timestamps, IPv4s, UUIDs, and emails. |
-| `regex-cap` | 4.1 MiB server log (44,000 lines) | Compile + capture-group `find-all` on `(GET\|POST\|PUT\|DELETE) (/[a-z0-9/_-]+) ([0-9]{3})` + `replace-all` rewriting `status=([45][0-9]{2})` to `ALERT[$1]`. |
-| `regex-redos` | `a^24` + `a^24b` | Linear-time ReDoS immunity test on `(a+)+b` vs backtracking engines. |
-| `csv` | 10.2 MiB / 100,000-row 8-col CSV | RFC 4180 parse (mixed quoted fields, escaped `""`, embedded commas & newlines) + exact int stats on `amount` + `region` group counts + minimal-quote LF re-encode. |
-| `template` | 2,000 HTML report records | Compile + render HTML report with loops, conditionals, HTML escaping, and filters (`trim`, `upper`, `lower`, `default`, `truncate`). |
-| `datetime` | 200,000 RFC 3339 timestamps | Parse timestamps (`Z`, `+/-HH:MM`, fractional seconds), add 17 days + 5 months (clamped), compute weekday & day-of-year, convert offset to `-05:00`, and format back to RFC 3339. |
+- **`regex-scan`:**
+  - **Input:** 4.1 MiB server log (44,000 lines)
+  - **Operation:** Compile + `find-all` across 6 patterns: literal-prefix `X-Trace-Id: [0-9a-f]{16}`, alternation `(GET|POST|PUT|DELETE) /[a-z0-9/_-]+`, RFC 3339 timestamps, IPv4s, UUIDs, and emails.
+- **`regex-cap`:**
+  - **Input:** 4.1 MiB server log (44,000 lines)
+  - **Operation:** Compile + capture-group `find-all` on `(GET|POST|PUT|DELETE) (/[a-z0-9/_-]+) ([0-9]{3})` + `replace-all` rewriting `status=([45][0-9]{2})` to `ALERT[$1]`.
+- **`regex-redos`:**
+  - **Input:** `a^24` + `a^24b`
+  - **Operation:** Linear-time ReDoS immunity test on `(a+)+b` vs backtracking engines.
+- **`csv`:**
+  - **Input:** 10.2 MiB / 100,000-row 8-col CSV
+  - **Operation:** RFC 4180 parse (mixed quoted fields, escaped `""`, embedded commas & newlines) + exact int stats on `amount` + `region` group counts + minimal-quote LF re-encode.
+- **`template`:**
+  - **Input:** 2,000 HTML report records
+  - **Operation:** Compile + render HTML report with loops, conditionals, HTML escaping, and filters (`trim`, `upper`, `lower`, `default`, `truncate`).
+- **`datetime`:**
+  - **Input:** 200,000 RFC 3339 timestamps
+  - **Operation:** Parse timestamps (`Z`, `+/-HH:MM`, fractional seconds), add 17 days + 5 months (clamped), compute weekday & day-of-year, convert offset to `-05:00`, and format back to RFC 3339.
 
 ## Comparators
 

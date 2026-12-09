@@ -13,13 +13,11 @@ Five HTTP/1.1 workloads, one host, and one shared database per stack. This is no
 
 ## Workloads
 
-| GET | Work per request |
-| --- | --- |
-| `/json` | Serialize `{"message":"Hello, World!"}`. |
-| `/db` | Read one randomly chosen World row. |
-| `/queries?queries=20` | Read 20 independently sampled rows from one consistent snapshot. |
-| `/fortunes` | Fetch 12 standard rows, append the request-time row, sort by UTF-8 byte order, and render an escaped HTML5 table. |
-| `/updates?queries=20` | Read and overwrite 20 sampled rows in one atomic transaction, then serialize the updated rows. |
+- **`/json`:** Serialize `{"message":"Hello, World!"}`.
+- **`/db`:** Read one randomly chosen World row.
+- **`/queries?queries=20`:** Read 20 independently sampled rows from one consistent snapshot.
+- **`/fortunes`:** Fetch 12 standard rows, append the request-time row, sort by UTF-8 byte order, and render an escaped HTML5 table.
+- **`/updates?queries=20`:** Read and overwrite 20 sampled rows in one atomic transaction, then serialize the updated rows.
 
 `World` has 10,000 rows with IDs `1..10000`; the seed is `1 + (id × 73) mod 10000`. Update values are sampled from `1..10000`. Sampling is with replacement; for duplicate keys, the last write wins and the response preserves operation order. The `queries` count defaults to one for absent, malformed or non-positive input and is capped at 500. No stack serves cached JSON, HTML, or HTTP responses.
 
@@ -27,13 +25,36 @@ Five HTTP/1.1 workloads, one host, and one shared database per stack. This is no
 
 Median **requests/s** [min–max], rounded to the nearest request. Bold marks the fastest median, not statistical significance. [Raw samples and latency percentiles](results.json) include all 125 measurements.
 
-| Endpoint | AlienWeb + AlienDB | Go | Bun | Node.js | Python + SQLite |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `/json` | **357,927** [345,477–408,160] | 144,662 [117,903–230,782] | 224,092 [151,026–255,801] | 105,324 [97,778–111,741] | 43,805 [30,404–53,966] |
-| `/db` | **276,719** [216,254–307,287] | 154,649 [149,476–183,085] | 190,362 [150,949–213,725] | 104,739 [89,782–111,338] | 45,307 [26,410–57,352] |
-| `/queries?queries=20` | **174,792** [165,997–222,410] | 110,447 [82,504–114,280] | 122,014 [108,784–138,903] | 81,886 [69,948–90,328] | 14,111 [10,197–16,075] |
-| `/fortunes` | **215,377** [136,129–247,076] | 51,202 [37,280–57,455] | 113,349 [97,341–129,067] | 78,280 [45,837–83,674] | 32,286 [16,713–37,885] |
-| `/updates?queries=20` | **151,935** [93,465–206,304] | 114,022 [84,745–120,016] | 114,036 [97,480–132,322] | 73,393 [57,642–86,339] | 3,881 [3,621–4,043] |
+- **`/json`:**
+  - **AlienWeb + AlienDB:** **357,927** [345,477–408,160]
+  - **Go:** 144,662 [117,903–230,782]
+  - **Bun:** 224,092 [151,026–255,801]
+  - **Node.js:** 105,324 [97,778–111,741]
+  - **Python + SQLite:** 43,805 [30,404–53,966]
+- **`/db`:**
+  - **AlienWeb + AlienDB:** **276,719** [216,254–307,287]
+  - **Go:** 154,649 [149,476–183,085]
+  - **Bun:** 190,362 [150,949–213,725]
+  - **Node.js:** 104,739 [89,782–111,338]
+  - **Python + SQLite:** 45,307 [26,410–57,352]
+- **`/queries?queries=20`:**
+  - **AlienWeb + AlienDB:** **174,792** [165,997–222,410]
+  - **Go:** 110,447 [82,504–114,280]
+  - **Bun:** 122,014 [108,784–138,903]
+  - **Node.js:** 81,886 [69,948–90,328]
+  - **Python + SQLite:** 14,111 [10,197–16,075]
+- **`/fortunes`:**
+  - **AlienWeb + AlienDB:** **215,377** [136,129–247,076]
+  - **Go:** 51,202 [37,280–57,455]
+  - **Bun:** 113,349 [97,341–129,067]
+  - **Node.js:** 78,280 [45,837–83,674]
+  - **Python + SQLite:** 32,286 [16,713–37,885]
+- **`/updates?queries=20`:**
+  - **AlienWeb + AlienDB:** **151,935** [93,465–206,304]
+  - **Go:** 114,022 [84,745–120,016]
+  - **Bun:** 114,036 [97,480–132,322]
+  - **Node.js:** 73,393 [57,642–86,339]
+  - **Python + SQLite:** 3,881 [3,621–4,043]
 
 AlienWeb had the highest median on all five endpoints. Its median was **1.43×** the next stack (Bun) on batch reads and **1.33×** both Bun and Go on batch writes. The `/updates` ranges of AlienWeb, Go and Bun still overlap, so that lead is not statistically established. The host was much less loaded than in the previous sweep (load averages near 120 instead of 250 to 290), and every arm had higher medians on unchanged code paths (for example Go `/json` and Bun `/fortunes`), so do not read differences from historical medians as controlled speedups. The controlled comparison for the `/updates` change is the interleaved pair below. These are whole-stack results: SQLite executes SQL and maintains a WAL even in this non-durable configuration.
 
@@ -44,13 +65,21 @@ AlienWeb had the highest median on all five endpoints. Its median was **1.43×**
 - All five arms reported `verify=ok endpoints=5 db_distinct_ids=64` **before any timing**. The verifier checks status, MIME, JSON structure and ranges, count limits, seeds, read-after-update values and 64 distinct `/db` IDs within 96 probes (sampling is with replacement). It compares the entire sorted Fortune HTML document and requires escaped script tags. Warmup and timed requests also check status, MIME and payload shape.
 - Five rounds, rotating endpoint order, with fresh tables and a fresh server for every sample. The stack order varies by endpoint but repeats across rounds. The client warms each connection with 100 requests, waits at a barrier, then times 500 requests per connection (32,000 per sample). Throughput includes client validation; latency is through receipt of the complete response. Reported p50 and p99 are medians of per-run percentiles, not pooled histograms.
 
-| Stack | HTTP/runtime | Database |
-| --- | --- | --- |
-| AlienWeb | `--acr --strict-types -O2`, 256 KiB nursery | Volatile AlienDB: one `db.store` MVCC commit seeds both tables; immutable Fortune snapshot; World in `db.dense` tables, one writer and four read replicas, no WAL |
-| Go 1.27.3 | `net/http`, `encoding/json`, `html/template` | Shared dense table, `RWMutex` held across each batch |
-| Bun 1.3.11 | `Bun.serve`, `JSON.stringify` | Shared dense table, versioned atomic reads and exclusive batch writes |
-| Node.js 24.19.0 | `node:http`, `JSON.stringify` | Same table and application code as Bun |
-| CPython 3.9.25 | asyncio streams, `json`, `html.escape` | SQLite 3.34.1 WAL on tmpfs, `synchronous=OFF`, one connection per worker |
+- **AlienWeb:**
+  - **HTTP/runtime:** `--acr --strict-types -O2`, 256 KiB nursery
+  - **Database:** Volatile AlienDB: one `db.store` MVCC commit seeds both tables; immutable Fortune snapshot; World in `db.dense` tables, one writer and four read replicas, no WAL
+- **Go 1.27.3:**
+  - **HTTP/runtime:** `net/http`, `encoding/json`, `html/template`
+  - **Database:** Shared dense table, `RWMutex` held across each batch
+- **Bun 1.3.11:**
+  - **HTTP/runtime:** `Bun.serve`, `JSON.stringify`
+  - **Database:** Shared dense table, versioned atomic reads and exclusive batch writes
+- **Node.js 24.19.0:**
+  - **HTTP/runtime:** `node:http`, `JSON.stringify`
+  - **Database:** Same table and application code as Bun
+- **CPython 3.9.25:**
+  - **HTTP/runtime:** asyncio streams, `json`, `html.escape`
+  - **Database:** SQLite 3.34.1 WAL on tmpfs, `synchronous=OFF`, one connection per worker
 
 ### AlienWeb architecture and profile
 

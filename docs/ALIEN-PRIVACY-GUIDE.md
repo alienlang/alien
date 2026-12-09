@@ -41,25 +41,57 @@ That single declaration automatically powers **four layers**:
 
 ### Visibility Codes (`vis`)
 
-| Constant | Code | Who May Read | Shared WH / ML Training Export? |
-| :--- | :---: | :--- | :---: |
-| `VIS-PUBLIC` | `0` | Anyone (including guests) | Allowed if purpose + consent match |
-| `VIS-AUTH` | `1` | Any authenticated viewer (`1 <= viewer-id <= 2^52 - 1`) | Allowed if purpose + consent match |
-| `VIS-OWNER` | `2` | **Strictly the owner ONLY** (`viewer-id == owner-id`; ignores all admin roles!) | **NEVER** (proved by `P4`) |
-| `VIS-OWNER-OR-ROLE` | `3` | Owner OR viewer holding all `req-roles` bits (`req-roles > 0`) | **NEVER** (proved by `P4`) |
-| `VIS-ROLE` | `4` | Viewer holding all `req-roles` bits (`req-roles > 0`) | **NEVER** (proved by `P4`) |
-| `VIS-DENY` (or any other code) | `5` | Nobody (fail closed) | **NEVER** (proved by `P7`) |
+- **`VIS-PUBLIC`:**
+  - **Code:** `0`
+  - **Who May Read:** Anyone (including guests)
+  - **Shared WH / ML Training Export?:** Allowed if purpose + consent match
+- **`VIS-AUTH`:**
+  - **Code:** `1`
+  - **Who May Read:** Any authenticated viewer (`1 <= viewer-id <= 2^52 - 1`)
+  - **Shared WH / ML Training Export?:** Allowed if purpose + consent match
+- **`VIS-OWNER`:**
+  - **Code:** `2`
+  - **Who May Read:** **Strictly the owner ONLY** (`viewer-id == owner-id`; ignores all admin roles!)
+  - **Shared WH / ML Training Export?:** **NEVER** (proved by `P4`)
+- **`VIS-OWNER-OR-ROLE`:**
+  - **Code:** `3`
+  - **Who May Read:** Owner OR viewer holding all `req-roles` bits (`req-roles > 0`)
+  - **Shared WH / ML Training Export?:** **NEVER** (proved by `P4`)
+- **`VIS-ROLE`:**
+  - **Code:** `4`
+  - **Who May Read:** Viewer holding all `req-roles` bits (`req-roles > 0`)
+  - **Shared WH / ML Training Export?:** **NEVER** (proved by `P4`)
+- **`VIS-DENY` (or any other code):**
+  - **Code:** `5`
+  - **Who May Read:** Nobody (fail closed)
+  - **Shared WH / ML Training Export?:** **NEVER** (proved by `P7`)
 
 ### Purpose Bits (`req-purpose`, Fixed by Each Sink)
 
-| Constant | Bit | Sink | Opt-In Consent (`req-consent = t`) |
-| :--- | :---: | :--- | :--- |
-| `PURP-CORE` | `1` | Interactive UI, API responses, owner Sync | Always exempt (core operation never deadlocks) |
-| `PURP-ANALYTICS` | `2` | AlienDW zero-ETL CDC & AQL analytics | Enforced when `req-consent = t` |
-| `PURP-ML-RANKING` | `4` | Online RecSys scoring & filtered ANN | Enforced when `req-consent = t` |
-| `PURP-ML-TRAINING` | `8` | Offline AlienDW -> Alien-ML matrix export | Enforced when `req-consent = t` |
-| `PURP-AI-ASSIST` | `16` | Policy-checked record-field LLM prompt projection | Enforced when `req-consent = t` |
-| `PURP-SECURITY` | `32` | Security audit & erasure verification | Always exempt (erasure/audit never deadlocks) |
+- **`PURP-CORE`:**
+  - **Bit:** `1`
+  - **Sink:** Interactive UI, API responses, owner Sync
+  - **Opt-In Consent (`req-consent = t`):** Always exempt (core operation never deadlocks)
+- **`PURP-ANALYTICS`:**
+  - **Bit:** `2`
+  - **Sink:** AlienDW zero-ETL CDC & AQL analytics
+  - **Opt-In Consent (`req-consent = t`):** Enforced when `req-consent = t`
+- **`PURP-ML-RANKING`:**
+  - **Bit:** `4`
+  - **Sink:** Online RecSys scoring & filtered ANN
+  - **Opt-In Consent (`req-consent = t`):** Enforced when `req-consent = t`
+- **`PURP-ML-TRAINING`:**
+  - **Bit:** `8`
+  - **Sink:** Offline AlienDW -> Alien-ML matrix export
+  - **Opt-In Consent (`req-consent = t`):** Enforced when `req-consent = t`
+- **`PURP-AI-ASSIST`:**
+  - **Bit:** `16`
+  - **Sink:** Policy-checked record-field LLM prompt projection
+  - **Opt-In Consent (`req-consent = t`):** Enforced when `req-consent = t`
+- **`PURP-SECURITY`:**
+  - **Bit:** `32`
+  - **Sink:** Security audit & erasure verification
+  - **Opt-In Consent (`req-consent = t`):** Always exempt (erasure/audit never deadlocks)
 
 All masks are range-checked unconditionally inside the extracted kernel (`0 <= purposes/consent <= 63`, `0 <= roles <= 2^30 - 1`, single-bit purpose only), so negative sentinels like `-1` always fail closed.
 
