@@ -44,6 +44,24 @@ export class AlienDBError extends Error {
   );
 }
 
+export declare const ADMP_WASM_TOTAL_CAP: number;
+export declare const DUR_MODE_NONE: number;
+export declare const DUR_MODE_NORMAL: number;
+export declare const DUR_MODE_FULL: number;
+export declare const DUR_CLASS_NONE: number;
+export declare const DUR_CLASS_TERM: number;
+export declare const DUR_CLASS_POWER: number;
+export declare const PROFILE_CORE: number;
+export declare const PROFILE_SEARCH: number;
+export declare const PROFILE_FULL: number;
+export declare const I61_MIN: bigint;
+export declare const I61_MAX: bigint;
+export declare const U60_MAX: bigint;
+export declare const OP: Readonly<Record<string, number>>;
+export declare const STATUS: Readonly<Record<string, number>>;
+export declare function assertI61(v: bigint | number, name?: string): bigint;
+export declare function assertU60(v: bigint | number, name?: string): bigint;
+
 export type DurabilityModeName = 'none' | 'normal' | 'full';
 export type DurabilityClassName = 'none' | 'termination-safe' | 'power-safe';
 export type ProfileName = 'core' | 'search' | 'full';

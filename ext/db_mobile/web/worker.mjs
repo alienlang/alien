@@ -436,12 +436,28 @@ export class AlienDBWorkerHost {
     if (this._compiledModules.has(profile)) {
       return this._compiledModules.get(profile);
     }
-    if (wasmUrl) {
-      const key = String(wasmUrl);
+    const effectiveUrl =
+      wasmUrl ??
+      (typeof fetch === 'function'
+        ? new URL(`./dist/profile_${profile}.wasm`, import.meta.url).href
+        : undefined);
+    if (effectiveUrl) {
+      const key = String(effectiveUrl);
       if (this._compiledModules.has(key)) return this._compiledModules.get(key);
-      const resp = await fetch(wasmUrl);
+      let resp;
+      try {
+        resp = await fetch(effectiveUrl);
+      } catch (err) {
+        throw new AlienDBError(
+          'unsupported-platform',
+          `failed to fetch wasm module for profile ${profile} from ${key}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       if (!resp.ok) {
-        throw new AlienDBError('unsupported-platform', `failed to fetch wasm module (${resp.status})`);
+        throw new AlienDBError(
+          'unsupported-platform',
+          `failed to fetch wasm module for profile ${profile} (${resp.status})`,
+        );
       }
       const buf = new Uint8Array(await resp.arrayBuffer());
       const mod = new WebAssembly.Module(buf);

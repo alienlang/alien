@@ -19,6 +19,7 @@
     "./opfs_adapter.mjs": "./opfs_adapter.mjs",
     "./admp_codec.mjs": "./admp_codec.mjs",
     "./wasm_bridge.mjs": "./wasm_bridge.mjs",
+    "./dist/*": "./dist/*",
     "./index.d.ts": "./index.d.ts"
   },
   "sideEffects": false
