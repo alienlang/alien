@@ -1,18 +1,21 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v6
+;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v7
 ;;; All 4 Companion Mobile Pillars Wired Live End-to-End (0 B Core Bloat):
 ;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
-;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a real vision AMPK v1 container
-;;;                   (PLAN + MEMPLAN + Q8_0 weights) via unmodified lib/ml_mobile/ampk_format.aln
-;;;                   & ampk_plan_check.aln (--emit-ampk OUT.ampk), verified by Track 5 ampk_verify_hash
-;;;                   and Track 6 handle-table FFI (ext/ml_mobile/ampk_ffi.c).
+;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a vision AMPK v1 container
+;;;                   (PLAN + MEMPLAN + Q8_0 weights), PLUS Wave 2 Track 2+3 multi-arch
+;;;                   Llama 3.2 (llama-bpe merges + Region-1 special tokens) AND Qwen3
+;;;                   (qwen2 pre-tokenizer + Q/K HEAD_RMSNORM + NeoX RoPE + user-defined
+;;;                   special tokens) GGUF->AMPK packages for live byte-level BPE
+;;;                   ampk_ffi_tokenize_utf8 + ampk_ffi_decode_bits execution.
 ;;;   3. db_mobile    (touch.bridge.db.v1): ADML v1 WAL crash recovery (log.aln), SimFs reboot open
 ;;;                   (store.aln), Wave 1 AQL query/group (query.aln), reactive live-query SHA-256
 ;;;                   dedup (live.aln), 120-bit Merkle sync tree (sync_tree.aln), PLUS 2-device
 ;;;                   requester/responder Merkle sync over binary ADMC v1 wire packets (sync_codec.aln)!
 ;;;   4. audio_rt     (touch.bridge.audio.v1): emits freestanding C11 48 kHz stereo shutter DSP
 ;;;                   (gain_kernel.aln), certified stereo lookahead comp+limiter adsp_w6_comp_lim
-;;;                   (kernels_w2, --emit-limiter-c), AND 8-section stereo TDF-II biquad with 64-frame
-;;;                   dual-instance bank crossfade adsp_w1_biquad8 (kernels_w1, --emit-biquad-c) plus
+;;;                   (kernels_w2), certified 8-section stereo biquad with 64-frame dual-instance
+;;;                   bank crossfade adsp_w1_biquad8 (kernels_w1), AND Wave 2 Slice 4b graph-level
+;;;                   delayed feedback cycle adsp_studio_delay_fb (graph/lower/emit_c11) plus
 ;;;                   Web AudioWorklet glue check (ext/audio_rt/web/).
 ;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photo_0.jpg via
 ;;;                   pure-Alien lib/jpeg.aln, resizes to 64x64 RGBA via lib/image.aln, and verifies
@@ -43,6 +46,8 @@
 (import db_mobile.sync :as sy)
 (import db_mobile.sync_codec :as syc)
 (import audio_rt.gain_kernel :as agk)
+(import audio_rt.graph :as agr)
+(import audio_rt.lower :as alw)
 (import audio_rt.kernels_w1 :as ak1)
 (import audio_rt.kernels_w2 :as ak2)
 (import audio_rt.emit_c11 :as ac11)
@@ -114,26 +119,39 @@
   (if (fx<= n 0) (bytes-concat (reverse acc))
     (studio-bf16-norms (fx- n 1) (cons (ad/le16 16256) acc))))
 
-;; Build 258-entry Llama 3 GPT-2 byte-level BPE token vocabulary (256 bytes + BOS/EOS).
-(def- studio-llama-tokens ((i i64) (acc (list str))) -> (list str)
-  (if (fx>= i 256) (append (reverse acc) (list "<|begin_of_text|>" "<|eot_id|>"))
-    (studio-llama-tokens (fx+ i 1) (cons (pp/gpt2-byte-to-utf8 i) acc))))
+;; Build 267-entry GPT-2 byte-level BPE token vocabulary:
+;;   0..255: 256 byte tokens
+;;   256..264: merged AlienPic world tokens ("Ma","rs","Mars","Eu","ro","pa","Euro","Europa"," Mars")
+;;   265..266: special tokens (sp0=BOS, sp1=EOS)
+(def- studio-bpe-tokens ((i i64) (sp0 str) (sp1 str) (acc (list str))) -> (list str)
+  (if (fx>= i 256)
+    (append (reverse acc)
+      (list "Ma" "rs" "Mars" "Eu" "ro" "pa" "Euro" "Europa"
+            (cat (pp/gpt2-byte-to-utf8 32) "Mars") sp0 sp1))
+    (studio-bpe-tokens (fx+ i 1) sp0 sp1 (cons (pp/gpt2-byte-to-utf8 i) acc))))
 
-;; Build matching tokenizer.ggml.token_type array (256 normal + 2 control tokens).
-(def- studio-llama-tok-types ((i i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i 256) (append (reverse acc) (list 3 3))
-    (studio-llama-tok-types (fx+ i 1) (cons 1 acc))))
+;; Matching tokenizer.ggml.token_type array: 265 NORMAL(1) + 2 special (sp-ty: 3=CONTROL, 4=USER_DEFINED).
+(def- studio-bpe-tok-types ((i i64) (sp-ty i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 265) (append (reverse acc) (list sp-ty sp-ty))
+    (studio-bpe-tok-types (fx+ i 1) sp-ty (cons 1 acc))))
 
-;; Pillar 1b (ml_mobile Track 6): pack a real 1-layer Llama 3.2 GGUF v3 captioner via
-;; unmodified ml_mobile.gguf_stream + ml_mobile.packer_plan for live ampk_ffi.c execution.
+;; Authentic GPT-2 BPE merges producing tokens 256..264.
+(def- studio-bpe-merges () -> (list str)
+  (list "M a" "r s" "Ma rs" "E u" "r o" "p a" "Eu ro" "Euro pa"
+        (cat (pp/gpt2-byte-to-utf8 32) " Mars")))
+
+;; Pillar 1b (ml_mobile Wave 2 Track 2+3): pack a real 1-layer Llama 3.2 GGUF v3 captioner
+;; with authentic llama-bpe pre-tokenizer, BPE merges & Region-1 special tokens for live
+;; ampk_ffi_tokenize_utf8 + ampk_ffi_decode_bits execution.
 (def- build-studio-captioner-ampk () -> str !io
-  (let* ((emb 64) (ffn 64) (heads 2) (kvh 1) (hd 32) (vocab 258)
+  (let* ((emb 64) (ffn 64) (heads 2) (kvh 1) (hd 32) (vocab 267)
          (kv-u32 (lambda ((k str) (v i64)) (gs/make-ggufkv k 4 0 v t "" 0 nil nil)))
          (kv-f32 (lambda ((k str) (b i64)) (gs/make-ggufkv k 6 0 0 nil "" b nil nil)))
          (kv-str (lambda ((k str) (v str)) (gs/make-ggufkv k 8 0 0 nil v 0 nil nil)))
          (kv-sarr (lambda ((k str) (xs (list str))) (gs/make-ggufkv k 9 8 (len xs) t "" 0 xs nil)))
          (kv-iarr (lambda ((k str) (xs (list i64))) (gs/make-ggufkv k 9 5 (len xs) t "" 0 nil xs)))
          (kvs (list (kv-str "general.architecture" "llama")
+                    (kv-str "tokenizer.ggml.pre" "llama-bpe")
                     (kv-u32 "llama.block_count" 1)
                     (kv-u32 "llama.embedding_length" emb)
                     (kv-u32 "llama.feed_forward_length" ffn)
@@ -145,10 +163,11 @@
                     (kv-f32 "llama.attention.layer_norm_rms_epsilon" (rn/f32-bits (rn/r32 1.0e-5)))
                     (kv-f32 "llama.rope.freq_base" (rn/f32-bits (rn/r32 500000.0)))
                     (kv-str "tokenizer.ggml.model" "gpt2")
-                    (kv-sarr "tokenizer.ggml.tokens" (studio-llama-tokens 0 nil))
-                    (kv-iarr "tokenizer.ggml.token_type" (studio-llama-tok-types 0 nil))
-                    (kv-u32 "tokenizer.ggml.bos_token_id" 256)
-                    (kv-u32 "tokenizer.ggml.eos_token_id" 257)))
+                    (kv-sarr "tokenizer.ggml.tokens" (studio-bpe-tokens 0 "<|begin_of_text|>" "<|eot_id|>" nil))
+                    (kv-iarr "tokenizer.ggml.token_type" (studio-bpe-tok-types 0 3 nil))
+                    (kv-sarr "tokenizer.ggml.merges" (studio-bpe-merges))
+                    (kv-u32 "tokenizer.ggml.bos_token_id" 265)
+                    (kv-u32 "tokenizer.ggml.eos_token_id" 266)))
          (q8-mat (lambda ((rows i64) (cols i64) (sd i64)) (studio-q8-blocks (fx* rows (fx/ cols 32)) sd nil)))
          (ts (list
                (gs/make-ggufwritetensor "token_embd.weight" (list emb vocab) 8 (q8-mat vocab emb 1))
@@ -169,7 +188,59 @@
     (let* ((fetch (lambda ((off i64) (n i64)) (sub gguf off (fx+ off n))))
            (packed (if (null hdr) (cons nil "nil hdr") (pp/pack-gguf-llama hdr fetch nil 1 8 2 64))))
       (need (car packed) (cat "pack-gguf-llama failed: " (cdr packed)))
-      (print (cat "[OK] studio ml_mobile Track 6 GGUF->AMPK Llama 3.2 captioner packed: "
+      (print (cat "[OK] studio ml_mobile Wave 2 GGUF->AMPK Llama 3.2 (llama-bpe + 9 merges) packed: "
+                  (str (len (cdr packed))) " B"))
+      (cdr packed))))
+
+;; Pillar 1c (ml_mobile Wave 2 Track 3): pack a real 1-layer Qwen3 GGUF v3 captioner with
+;; Q/K HEAD_RMSNORM (attn_q_norm/attn_k_norm), NeoX RoPE, qwen2 pre-tokenizer & USER_DEFINED specials.
+(def- build-studio-qwen3-ampk () -> str !io
+  (let* ((emb 64) (ffn 64) (heads 2) (kvh 1) (hd 32) (vocab 267)
+         (kv-u32 (lambda ((k str) (v i64)) (gs/make-ggufkv k 4 0 v t "" 0 nil nil)))
+         (kv-f32 (lambda ((k str) (b i64)) (gs/make-ggufkv k 6 0 0 nil "" b nil nil)))
+         (kv-str (lambda ((k str) (v str)) (gs/make-ggufkv k 8 0 0 nil v 0 nil nil)))
+         (kv-sarr (lambda ((k str) (xs (list str))) (gs/make-ggufkv k 9 8 (len xs) t "" 0 xs nil)))
+         (kv-iarr (lambda ((k str) (xs (list i64))) (gs/make-ggufkv k 9 5 (len xs) t "" 0 nil xs)))
+         (kvs (list (kv-str "general.architecture" "qwen3")
+                    (kv-str "tokenizer.ggml.pre" "qwen2")
+                    (kv-u32 "qwen3.block_count" 1)
+                    (kv-u32 "qwen3.embedding_length" emb)
+                    (kv-u32 "qwen3.feed_forward_length" ffn)
+                    (kv-u32 "qwen3.attention.head_count" heads)
+                    (kv-u32 "qwen3.attention.head_count_kv" kvh)
+                    (kv-u32 "qwen3.context_length" 64)
+                    (kv-u32 "qwen3.attention.key_length" hd)
+                    (kv-f32 "qwen3.attention.layer_norm_rms_epsilon" (rn/f32-bits (rn/r32 1.0e-6)))
+                    (kv-f32 "qwen3.rope.freq_base" (rn/f32-bits (rn/r32 1000000.0)))
+                    (kv-str "tokenizer.ggml.model" "gpt2")
+                    (kv-sarr "tokenizer.ggml.tokens" (studio-bpe-tokens 0 "<|im_start|>" "<|im_end|>" nil))
+                    (kv-iarr "tokenizer.ggml.token_type" (studio-bpe-tok-types 0 4 nil))
+                    (kv-sarr "tokenizer.ggml.merges" (studio-bpe-merges))
+                    (kv-u32 "tokenizer.ggml.bos_token_id" 265)
+                    (kv-u32 "tokenizer.ggml.eos_token_id" 266)))
+         (q8-mat (lambda ((rows i64) (cols i64) (sd i64)) (studio-q8-blocks (fx* rows (fx/ cols 32)) sd nil)))
+         (ts (list
+               (gs/make-ggufwritetensor "token_embd.weight" (list emb vocab) 8 (q8-mat vocab emb 41))
+               (gs/make-ggufwritetensor "output_norm.weight" (list emb) 30 (studio-bf16-norms emb nil))
+               (gs/make-ggufwritetensor "blk.0.attn_norm.weight" (list emb) 30 (studio-bf16-norms emb nil))
+               (gs/make-ggufwritetensor "blk.0.attn_q.weight" (list emb emb) 8 (q8-mat emb emb 42))
+               (gs/make-ggufwritetensor "blk.0.attn_k.weight" (list emb hd) 8 (q8-mat hd emb 43))
+               (gs/make-ggufwritetensor "blk.0.attn_v.weight" (list emb hd) 8 (q8-mat hd emb 44))
+               (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list emb emb) 8 (q8-mat emb emb 45))
+               (gs/make-ggufwritetensor "blk.0.attn_q_norm.weight" (list hd) 30 (studio-bf16-norms hd nil))
+               (gs/make-ggufwritetensor "blk.0.attn_k_norm.weight" (list hd) 30 (studio-bf16-norms hd nil))
+               (gs/make-ggufwritetensor "blk.0.ffn_norm.weight" (list emb) 30 (studio-bf16-norms emb nil))
+               (gs/make-ggufwritetensor "blk.0.ffn_gate.weight" (list emb ffn) 8 (q8-mat ffn emb 46))
+               (gs/make-ggufwritetensor "blk.0.ffn_up.weight" (list emb ffn) 8 (q8-mat ffn emb 47))
+               (gs/make-ggufwritetensor "blk.0.ffn_down.weight" (list ffn emb) 8 (q8-mat emb ffn 48))))
+         (gguf (gs/gguf-write-v3 kvs ts))
+         (hr (gs/gguf-parse-header gguf))
+         (hdr (cdr (cdr hr))))
+    (need (and (car hr) (not (null hdr))) (cat "qwen3 gguf parse failed: " (car (cdr hr))))
+    (let* ((fetch (lambda ((off i64) (n i64)) (sub gguf off (fx+ off n))))
+           (packed (if (null hdr) (cons nil "nil hdr") (pp/pack-gguf-llama hdr fetch nil 1 8 2 64))))
+      (need (car packed) (cat "pack-gguf-llama qwen3 failed: " (cdr packed)))
+      (print (cat "[OK] studio ml_mobile Wave 2 Track 3 GGUF->AMPK Qwen3 (Q/K HEAD_RMSNORM + qwen2 BPE) packed: "
                   (str (len (cdr packed))) " B"))
       (cdr packed))))
 
@@ -503,6 +574,28 @@
                    (str (len src)) " B"))
        src))))
 
+;; Pillar 3e (audio_rt Wave 2 Slice 4b): compile certified graph-level delayed feedback cycle
+;; (`adsp_studio_delay_fb`: NDelayInt delay=4, fb=0.25 with in-loop crossfaded biquad L=8, H_w=8).
+(def- build-studio-delay-fb-c11 () -> str !io
+  (let* ((ps (list (agr/make-gparam 0 "d" 1.0 16.0 4.0 0.0)
+                   (agr/make-gparam 1 "fb" -0.9 0.9 0.25 1.0)))
+         (bk (agr/make-gbank 0 "fbq" 1 t 100.0 0.001 (list 0.5 0.0 0.0 0.0 0.0) 8 8))
+         (g (agr/make-graph "adsp_studio_delay_fb" 64 1 1 (list 48000) 6 32 8 t 131072 ps (list bk)
+                            (list (agr/make-gnode 0 "dl" (agr/NDelayInt 1 16 0 1) (list (agr/GNodePort 2 0)))
+                                  (agr/make-gnode 1 "bq" (agr/NBiquad 1 1 0) (list (agr/GNodePort 0 0)))
+                                  (agr/make-gnode 2 "mx" (agr/NMix 2 1) (list (agr/GIn 0) (agr/GNodePort 1 0))))
+                            (list (agr/GNodePort 2 0)))))
+    (match (alw/lower-graph g)
+      ((res/Err m) (need nil (cat "audio_rt delay-fb lower-graph failed: " m)) "")
+      ((res/Ok prog)
+       (match (ac11/emit-c11 prog)
+         ((res/Err e) (need nil (cat "audio_rt delay-fb emit-c11 failed: " e)) "")
+         ((res/Ok src)
+          (need (> (len src) 4096) "emitted adsp_studio_delay_fb C11 source non-empty")
+          (print (cat "[OK] studio audio_rt Wave 2 Slice 4b adsp_studio_delay_fb (graph-level delayed feedback cycle) emitted: "
+                      (str (len src)) " B"))
+          src))))))
+
 ;; Return t iff needle appears anywhere inside hay (pure builtin, --strict-types clean without lib/str.aln).
 (def- has-substr ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
@@ -559,9 +652,11 @@
   (let* ((args (cdr (sys-argv)))
          (ampk-out (parse-opt args "--emit-ampk"))
          (cap-out (parse-opt args "--emit-captioner-ampk"))
+         (qwen3-out (parse-opt args "--emit-qwen3-ampk"))
          (audio-out (parse-opt args "--emit-audio-c"))
          (limiter-out (parse-opt args "--emit-limiter-c"))
          (biquad-out (parse-opt args "--emit-biquad-c"))
+         (delay-fb-out (parse-opt args "--emit-delay-fb-c"))
          (photo-arg (parse-opt args "--photo"))
          (photo-path (if (equal photo-arg "") "examples/alienpic/assets/photo_0.jpg" photo-arg))
          (ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
@@ -574,14 +669,19 @@
     (check-bridge "db_mobile" db-res (br/BRIDGE-KIND-DB))
     (let ((ampk-bytes (build-studio-ampk))
           (cap-bytes (build-studio-captioner-ampk))
+          (qwen3-bytes (build-studio-qwen3-ampk))
           (audio-c11 (build-studio-audio-c11))
           (limiter-c11 (build-studio-limiter-c11))
-          (biquad-c11 (build-studio-biquad-c11)))
+          (biquad-c11 (build-studio-biquad-c11))
+          (delay-fb-c11 (build-studio-delay-fb-c11)))
       (if (not (equal ampk-out ""))
         (need (sh/write-atomic ampk-out ampk-bytes 420) "write studio_tagger.ampk")
         0)
       (if (not (equal cap-out ""))
         (need (sh/write-atomic cap-out cap-bytes 420) "write studio_captioner.ampk")
+        0)
+      (if (not (equal qwen3-out ""))
+        (need (sh/write-atomic qwen3-out qwen3-bytes 420) "write studio_qwen3.ampk")
         0)
       (if (not (equal audio-out ""))
         (need (sh/write-atomic audio-out audio-c11 420) "write studio_shutter_dsp.c")
@@ -592,10 +692,13 @@
       (if (not (equal biquad-out ""))
         (need (sh/write-atomic biquad-out biquad-c11 420) "write studio_biquad_dsp.c")
         0)
+      (if (not (equal delay-fb-out ""))
+        (need (sh/write-atomic delay-fb-out delay-fb-c11 420) "write studio_delay_fb_dsp.c")
+        0)
       (verify-studio-db-mobile)
       (verify-studio-db-mobile-wave1)
       (verify-studio-db-mobile-sync)
       (verify-studio-audio-web)
       (verify-studio-mobile-media photo-path)
-      (print "[PASS] AlienPic Studio v6: all 4 companion pillars (ml_mobile + db_mobile ADMC v1 sync + audio_rt comp-lim/biquad8-xfade/WebWorklet + mobile_media) verified")
+      (print "[PASS] AlienPic Studio v7: all 4 companion pillars (ml_mobile Llama3+Qwen3 BPE + db_mobile ADMC v1 sync + audio_rt comp-lim/biquad8-xfade/delay-fb/WebWorklet + mobile_media) verified")
       0)))
