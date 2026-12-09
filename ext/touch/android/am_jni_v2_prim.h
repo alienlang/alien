@@ -193,6 +193,7 @@ Java_com_alien_touch_AlienJniBridge_nativeAmbsAdmitDirect(JNIEnv *env, jclass cl
         return (jint)AM_ERR_OOM;
     }
     uint32_t epoch = 0U, seq = 0U;
+    /* am_ambp_parse_header reads only hdr_bytes[0, 20); the full array length only bounds op_count. */
     rc = am_ambs_gate_admit_direct(g, (const uint8_t *)hdr_bytes, (size_t)len, &epoch, &seq);
     if (rc == AM_OK && outEpochSeq != NULL && (*env)->GetArrayLength(env, outEpochSeq) >= 2 &&
         !(*env)->ExceptionCheck(env)) {
