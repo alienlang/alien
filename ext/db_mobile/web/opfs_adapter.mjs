@@ -37,6 +37,7 @@ import {
 
 export const OPFS_ROOT_DIR = 'alien-db-mobile-v1';
 export const SPACE_SAMPLE_TTL_MS = 1000;
+export const ADAPTER_RECORD_MAX_BYTES = 512;
 
 export const ED_STATE = Object.freeze({
   DESTROYING: 'destroying',
@@ -230,6 +231,7 @@ export class OpfsDbSession {
     /** @type {Set<string>} */
     this._earlyFlushed = new Set(); // Insertion order = oldest first, max 448
     this._activeLogName = null;
+    this.onLogFlushed = null;
     this._poisoned = false;
     this._closed = false;
   }
@@ -321,6 +323,9 @@ export class OpfsDbSession {
         if (oldEnt.dirty && this.durMode !== DUR_MODE_NONE && !this._poisoned) {
           oldEnt.handle.flush();
           oldEnt.dirty = false;
+          if (typeof this.onLogFlushed === 'function') {
+            this.onLogFlushed(oldName);
+          }
         }
       } catch (err) {
         try { oldEnt.handle.close(); } catch { /* ignore */ }
@@ -396,11 +401,12 @@ export class OpfsDbSession {
     try {
       written = ent.handle.write(frameBytes, { at });
     } catch (err) {
-      await this.poisonAndQuarantine(false);
+      // Plain write/append failure poisons this handle only; quarantine is reserved for flush failures (§3.4, §6.4).
+      this._poisoned = true;
       throw new AlienDBError('persist-failed', `log append failed for ${logName}: ${err?.message || err}`);
     }
     if (written !== frameBytes.byteLength) {
-      await this.poisonAndQuarantine(false);
+      this._poisoned = true;
       throw new AlienDBError('persist-failed', `short log append for ${logName}: ${written} !== ${frameBytes.byteLength}`);
     }
     ent.size = at + written;
@@ -424,11 +430,12 @@ export class OpfsDbSession {
       }
       written = bytes.byteLength === 0 ? 0 : ent.handle.write(bytes, { at: 0 });
     } catch (err) {
-      await this.poisonAndQuarantine(false);
+      // Plain write failure poisons this handle only; quarantine is reserved for flush failures (§3.4, §6.4).
+      this._poisoned = true;
       throw new AlienDBError('persist-failed', `write failed for ${fname}: ${err?.message || err}`);
     }
     if (written !== bytes.byteLength) {
-      await this.poisonAndQuarantine(false);
+      this._poisoned = true;
       throw new AlienDBError('persist-failed', `short write for ${fname}: ${written} !== ${bytes.byteLength}`);
     }
     ent.size = written;
@@ -448,12 +455,16 @@ export class OpfsDbSession {
 
   /**
    * Flush a file (no-op in `none` mode; uses succeeded early-flush table when already cleanly flushed).
-   * Note: allowWhenPoisoned is used ONLY by Section 9 trap drain on pinned logs!
+   * If `this._poisoned` is already true (prior failed write/flush), ALWAYS fails immediately even during
+   * trap drain so we never re-flush clean cached pages and suppress `durability-lost` (§3.4, §6.4).
    */
   async flushFile(fname, { allowDuringDrain = false } = {}) {
     if (this.durMode === DUR_MODE_NONE) return false;
-    if (this._poisoned && !allowDuringDrain) {
-      throw new AlienDBError('persist-failed', `handle poisoned before flush of ${fname}`);
+    if (this._poisoned) {
+      throw new AlienDBError(
+        'persist-failed',
+        `handle poisoned before ${allowDuringDrain ? 'drain ' : ''}flush of ${fname}`,
+      );
     }
     const ent = this._pinned.get(fname) || this._cache.get(fname);
     if (!ent && this._earlyFlushed.has(fname)) {
@@ -705,7 +716,9 @@ export class OpfsAdapter {
     }
   }
 
-  async _readFileVal(dirHandle, fname, maxBytes = null) {
+  async _readFileVal(dirHandle, fname, opts = null) {
+    const exactBytes = typeof opts === 'number' ? opts : (opts?.exactBytes ?? null);
+    const maxBytes = typeof opts === 'object' && opts !== null ? (opts.maxBytes ?? null) : null;
     let fh;
     try {
       fh = await dirHandle.getFileHandle(fname, { create: false });
@@ -725,8 +738,8 @@ export class OpfsAdapter {
     }
     try {
       const sz = sh.getSize();
-      if (maxBytes !== null && sz !== maxBytes) {
-        // Bounded check for fixed-size slots: return invalid short marker without giant alloc.
+      if ((exactBytes !== null && sz !== exactBytes) || (maxBytes !== null && sz > maxBytes)) {
+        // Bounded check for fixed-size slots and small adapter records: avoid giant allocations.
         return { kind: 'ok', bytes: new Uint8Array(0), actualSize: sz };
       }
       const buf = new Uint8Array(sz);
@@ -889,7 +902,8 @@ export class OpfsAdapter {
   /** Classify one edition directory under Storage Design §3.2. */
   async inspectEdition(edDirHandle, edDirName, encName) {
     const edId = edDirName.slice(3);
-    const destRv = await this._readFileVal(edDirHandle, '.destroying');
+    const recBound = { maxBytes: ADAPTER_RECORD_MAX_BYTES };
+    const destRv = await this._readFileVal(edDirHandle, '.destroying', recBound);
     const destOk = destRv.kind === 'ok' ? admdDecode(destRv.bytes, edId, encName) : null;
     if (destOk !== null) {
       return {
@@ -907,8 +921,8 @@ export class OpfsAdapter {
       };
     }
 
-    const creRv = await this._readFileVal(edDirHandle, '.created');
-    const stbRv = await this._readFileVal(edDirHandle, '.stable');
+    const creRv = await this._readFileVal(edDirHandle, '.created', recBound);
+    const stbRv = await this._readFileVal(edDirHandle, '.stable', recBound);
     const slot0Rv = await this._readFileVal(edDirHandle, 'manifest.0', ADMN_SLOT_BYTES);
     const slot1Rv = await this._readFileVal(edDirHandle, 'manifest.1', ADMN_SLOT_BYTES);
     const log1Stat = await this._statFileVal(edDirHandle, 'log-1.adml');
@@ -969,20 +983,35 @@ export class OpfsAdapter {
   /**
    * Delete every entry inside dirHandle, restarting directory iteration after EACH removal (Storage Design §7.1).
    * If `keepName` is provided, skips removing that file during the sweep.
+   * Stray subdirectories / wrong-type entries inside an edition directory fail with `database-corrupt` (§3.2).
    */
   async _removeDirEntriesRestarting(dirHandle, keepName = null) {
     for (;;) {
       let target = null;
-      for await (const [entryName] of dirHandle.entries()) {
+      let targetKind = 'file';
+      for await (const [entryName, handle] of dirHandle.entries()) {
         if (keepName !== null && entryName === keepName) continue;
         target = entryName;
+        targetKind = handle?.kind ?? 'file';
         break;
       }
       if (target === null) break;
+      if (targetKind !== 'file') {
+        throw new AlienDBError(
+          'database-corrupt',
+          `unexpected non-file entry ${target} inside edition directory`,
+        );
+      }
       try {
         await dirHandle.removeEntry(target, { recursive: false });
       } catch (err) {
         if (!isNotFoundErr(err)) {
+          if (err?.name === 'InvalidModificationError' || isTypeMismatchErr(err)) {
+            throw new AlienDBError(
+              'database-corrupt',
+              `unexpected non-file entry ${target}: ${err?.message || err}`,
+            );
+          }
           throw new AlienDBError('persist-failed', `removeEntry(${target}) failed: ${err?.message || err}`);
         }
       }
@@ -1103,12 +1132,19 @@ export class OpfsAdapter {
       await this._writeOneShot(edDir, 'manifest.0', initialFiles.manifest0Bytes, { flush: doFlush });
       await this._writeOneShot(edDir, 'manifest.1', new Uint8Array(0), { flush: doFlush });
 
-      // Step 5: write .created (ADMK) and flush (except none).
+      // Step 5 & 6: write .created (ADMK) and .stable (ADMT) and flush (except none).
+      // Any creation flush failure after .created is written MUST quarantine the edition (§6.4).
       const creRec = { mode, cls, heapBudget, edId, encName };
-      await this._writeOneShot(edDir, '.created', admkEncode(creRec), { flush: doFlush });
-
-      // Step 6: write .stable (ADMT) and flush (except none).
-      await this._writeOneShot(edDir, '.stable', admtEncode(creRec), { flush: doFlush });
+      try {
+        await this._writeOneShot(edDir, '.created', admkEncode(creRec), { flush: doFlush });
+        await this._writeOneShot(edDir, '.stable', admtEncode(creRec), { flush: doFlush });
+      } catch (err) {
+        if (err?.details?.flushFailed) {
+          this.quarantineRegistry.mark(`${encName}/${edId}`);
+          await this.bestEffortWriteFailed(edDir, edId, encName);
+        }
+        throw err;
+      }
 
       return { edId, encName };
     } finally {
@@ -1170,7 +1206,7 @@ export class OpfsAdapter {
       // Check `.write-failed` quarantine (Storage Design §3.2 exception 2 & §6.4):
       // On Web there is no boot identifier, so ANY existing `.write-failed` (valid, invalid, or unreadable)
       // quarantines open until destroyed!
-      const wfRv = await this._readFileVal(ed.edDir, '.write-failed');
+      const wfRv = await this._readFileVal(ed.edDir, '.write-failed', { maxBytes: ADAPTER_RECORD_MAX_BYTES });
       const wfQuarantined = wfRv.kind !== 'absent';
       const quarKey = `${encName}/${ed.edId}`;
       const memQuarantined = this.quarantineRegistry.has(quarKey);

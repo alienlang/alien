@@ -20,12 +20,23 @@ import {
   ADMQ_MAX_BYTES,
   ADMR_MAX_BYTES,
   AlienDBError,
+  PROFILE_CORE,
+  PROFILE_FULL,
+  PROFILE_SEARCH,
   admqEncode,
   admqWasmBudget,
   admrDecode,
   assertI61,
   errorCodeFromStatus,
 } from './admp_codec.mjs';
+
+/** Map a profile name ('core'|'search'|'full') to its numeric profile level (1|2|3). */
+export function profileLevelFromName(profile) {
+  if (profile === 'core') return PROFILE_CORE;
+  if (profile === 'search') return PROFILE_SEARCH;
+  if (profile === 'full') return PROFILE_FULL;
+  throw new AlienDBError('unsupported-profile', `unknown profile: ${String(profile)}`);
+}
 
 function mapAbiError(rc, context) {
   if (rc === ABI_ERR.BAD_HANDLE) return new AlienDBError('handle-poisoned', `${context}: bad handle`, -1);
@@ -120,6 +131,24 @@ export class WasmBridge {
     this._respPtr = respPtr;
     this._profileLevel = Number(e.adm_profile_level());
 
+    const expectedLevel =
+      options.expectedProfileLevel !== undefined
+        ? options.expectedProfileLevel
+        : options.profile !== undefined
+          ? profileLevelFromName(options.profile)
+          : null;
+    if (expectedLevel !== null && this._profileLevel !== expectedLevel) {
+      e.alien_wasm_free(respPtr);
+      e.alien_wasm_free(reqPtr);
+      this._disposed = true;
+      this._instance = null;
+      this._exports = null;
+      throw new AlienDBError(
+        'unsupported-profile',
+        `wasm module profile level ${this._profileLevel} does not match requested profile level ${expectedLevel}`,
+      );
+    }
+
     const h = e.adm_open();
     if (typeof h !== 'bigint' || h < 1n) {
       e.alien_wasm_free(respPtr);
@@ -194,6 +223,15 @@ export class WasmBridge {
     );
   }
 
+  /** Poison and discard the instance on an ABI violation so it can never remain stuck in ResponsePending. */
+  _onAbiViolation(message) {
+    this._poisoned = true;
+    this._disposed = true;
+    this._instance = null;
+    this._exports = null;
+    return new AlienDBError('protocol-error', message);
+  }
+
   /**
    * Execute one raw ADMQ binary request through the fixed exchange buffers.
    * Returns a detached Uint8Array containing the raw ADMR response.
@@ -239,12 +277,15 @@ export class WasmBridge {
     if (typeof rlen !== 'bigint') {
       throw this._onTrap(new Error(`non-bigint adm_exec return: ${typeof rlen}`), 'adm_exec');
     }
+    if (rlen === 0n) {
+      throw this._onTrap(new Error('adm_exec returned 0 trap sentinel'), 'adm_exec');
+    }
     if (rlen < 0n) {
       if (rlen === ABI_ERR.POISONED) this._poisoned = true;
       throw mapAbiError(rlen, 'adm_exec');
     }
     if (rlen < BigInt(ADMP_MIN_BYTES) || rlen > BigInt(this._respCap)) {
-      throw new AlienDBError('protocol-error', `response length ${rlen} exceeds buffer cap ${this._respCap}`);
+      throw this._onAbiViolation(`response length ${rlen} outside [${ADMP_MIN_BYTES}, ${this._respCap}]`);
     }
 
     let readRc;
@@ -261,9 +302,19 @@ export class WasmBridge {
       if (readRc === ABI_ERR.POISONED) this._poisoned = true;
       throw mapAbiError(readRc, 'adm_read_response');
     }
+    if (readRc !== rlen || readRc < BigInt(ADMP_MIN_BYTES) || readRc > BigInt(this._respCap)) {
+      throw this._onAbiViolation(
+        `adm_read_response length mismatch: got ${readRc}, expected ${rlen} (cap ${this._respCap})`,
+      );
+    }
 
     // Always re-create view over memory.buffer AFTER Wasm calls (memory may have grown!).
     const outLen = Number(readRc);
+    if (this._respPtr + outLen > e.memory.buffer.byteLength) {
+      throw this._onAbiViolation(
+        `response span [${this._respPtr}, ${this._respPtr + outLen}) exceeds linear memory (${e.memory.buffer.byteLength})`,
+      );
+    }
     return new Uint8Array(e.memory.buffer, this._respPtr, outLen).slice();
   }
 
