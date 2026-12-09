@@ -28,7 +28,9 @@
     DmaDesc make-dmadesc dmadesc-p dmadesc-src dmadesc-dst dmadesc-len dmadesc-dir
     DmaRegSpec make-dmaregspec dmaregspec-p dmaregspec-off dmaregspec-width
     dmaregspec-rw dmaregspec-readback
-    dma-cfg-ok-p dma-desc-ok-p dma-reg-table dma-init-begin dma-xfer-begin dma-abort-begin dma-step)
+    DmaBound dmabound-p dmabound-cfg-fp dmabound-gen dmabound-qualified
+    dma-cfg-ok-p dma-desc-ok-p dma-reg-table dma-bind-from-init dma-bound-ok-p
+    dma-init-begin dma-xfer-begin dma-xfer-begin-bound dma-abort-begin dma-step)
 
   (import result :as res)
   (import os_hal_core :as core)
@@ -129,6 +131,16 @@
   ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
   (struct DmaRegSpec (off i64) (width i64) (rw i64) (readback bool))
 
+  ;; Identity-qualified PL080 controller attachment produced from dma-init-begin (constructor is private).
+  (struct DmaBound (cfg-fp i64) (gen i64) (qualified bool))
+
+  ;; Compute deterministic 31-bit fingerprint of DmaCfg controller identity (kind, win, ch, dma-offset).
+  (def- dma-cfg-fp ((cfg DmaCfg)) -> i64
+    (let* ((h0 (fxand (fx+ (fx* (dmacfg-kind cfg) 33) (dmacfg-win cfg)) 2147483647))
+           (h1 (fxand (fx+ (fx* h0 33) (dmacfg-ch cfg)) 2147483647))
+           (h2 (fxand (fx+ (fx* h1 33) (fxand (dmacfg-dma-offset cfg) 2147483647)) 2147483647)))
+      (fxand (fx+ (fx* h2 33) (fxand (fxshr (dmacfg-dma-offset cfg) 31) 2147483647)) 2147483647)))
+
   ;; Frozen PL080 register table for channel ch (0..7).
   (def dma-reg-table ((ch i64)) -> (list DmaRegSpec)
     (list (make-dmaregspec (PL080-INT-STAT) 4 1 nil)
@@ -199,12 +211,14 @@
   (def- forbidden-ok-p ((rs (list DmaRange))) -> bool
     (cond ((null rs) t) ((range-ok-p (car rs)) (forbidden-ok-p (cdr rs))) (t nil)))
 
-  ;; True iff DMA bus range [bus-a, bus-a + sz) overlaps any translated CPU range in rs.
+  ;; True iff DMA bus range [bus-a, bus-a + sz) overlaps any translated CPU range in rs clipped to [0, 2^32).
   (def- bus-overlaps-any-p ((bus-a i64) (sz i64) (rs (list DmaRange)) (doff i64)) -> bool
     (if (null rs)
       nil
-      (let* ((r (car rs)) (rb (fx+ (dmarange-base r) doff)) (rsz (dmarange-size r)))
-        (if (and (fx>= rb 0) (fx<= rb (fx- (MAX-DMA32) rsz)) (overlap-p bus-a sz rb rsz))
+      (let* ((r (car rs)) (rb (fx+ (dmarange-base r) doff)) (rend (fx+ rb (dmarange-size r)))
+             (lo (if (fx< rb 0) 0 rb))
+             (hi (if (fx> rend 4294967296) 4294967296 rend)))
+        (if (and (fx< lo hi) (overlap-p bus-a sz lo (fx- hi lo)))
           t
           (bus-overlaps-any-p bus-a sz (cdr rs) doff)))))
 
@@ -234,6 +248,7 @@
            (fx>= mx 1) (fx<= mx (DMA-MAX-XFER))
            (fx>= pu 1) (fx<= pu 1000000)
            (fx>= mp 1) (fx<= mp (DMA-POLL-MAX))
+           (fx>= doff (fx- 0 (MAX-PHYS))) (fx<= doff (MAX-PHYS))
            (forbidden-ok-p (dmacfg-forbidden cfg))
            (bounces-ok-p (dmacfg-bounces cfg) cl doff (dmacfg-forbidden cfg))
            (fifos-ok-p (dmacfg-fifos cfg) (dmacfg-bounces cfg) (dmacfg-forbidden cfg) doff))))
@@ -328,19 +343,45 @@
   (def- bad-state ((code-id i64)) -> ht/DrvState
     (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 code-id) ""))
 
-  ;; Map refusal token string to numeric code-id.
-  (def- err-id ((tok str)) -> i64
-    (cond ((equal tok "ERR_RIGHTS") 2) ((equal tok "ERR_LIMIT") 3) (t 1)))
+  ;; Verify that bound is a qualified PL080 init attachment bound to cfg and live epoch gen.
+  (def dma-bound-ok-p ((cfg DmaCfg) (bound DmaBound) (gen i64)) -> bool
+    (and (dma-cfg-ok-p cfg) (dmabound-qualified bound) (fx> gen 0)
+         (fx= (dmabound-gen bound) gen) (fx= (dmabound-cfg-fp bound) (dma-cfg-fp cfg))))
 
-  ;; Begin PL080 controller initialization: verifies Peripheral/PrimeCell IDs and enables DMAC.
+  ;; Build a qualified DmaBound from a successful dma-init-begin DevOutcome (kernel adapter trust boundary).
+  (def dma-bind-from-init ((cfg DmaCfg) (out ht/DevOutcome) (gen i64)) -> (res/Result DmaBound str)
+    (if (or (not (dma-cfg-ok-p cfg)) (fx<= gen 0) (not (fx= (ht/dev-outcome-tag out) 0)))
+      (res/Err "ERR_ARG")
+      (match (ht/dev-outcome-value out)
+        ((ht/DvBytes bs)
+         (if (not (fx= (len bs) 8))
+           (res/Err "ERR_CORRUPT")
+           (let ((fp (bytes-u32-at bs 0)) (magic (bytes-u32-at bs 4)))
+             (cond
+               ((not (fx= magic 1347170384)) (res/Err "ERR_CORRUPT"))
+               ((not (fx= fp (dma-cfg-fp cfg))) (res/Err "ERR_RIGHTS"))
+               (t (res/Ok (make-dmabound fp gen t)))))))
+        (_ (res/Err "ERR_ARG")))))
+
+  ;; Map refusal token string to numeric code-id (1 ERR_ARG, 2 ERR_RIGHTS, 3 ERR_LIMIT, 4 ERR_KIND).
+  (def- err-id ((tok str)) -> i64
+    (cond ((equal tok "ERR_RIGHTS") 2) ((equal tok "ERR_LIMIT") 3) ((equal tok "ERR_KIND") 4) (t 1)))
+
+  ;; Begin PL080 controller initialization: verifies all 8 Peripheral/PrimeCell IDs and enables DMAC.
   (def dma-init-begin ((cfg DmaCfg)) -> ht/DrvState
     (if (not (dma-cfg-ok-p cfg))
       (bad-state 1)
       (ht/make-drvstate 0
                         (vec 3 (dmacfg-win cfg) (dmacfg-ch cfg) (dmacfg-cache-line cfg)
                              0 0 0 0 (dmacfg-poll-us cfg) (dmacfg-max-polls cfg)
-                             0 0 0 0 0 0 0)
+                             0 0 0 0 (dma-cfg-fp cfg) 0 0)
                         "")))
+
+  ;; Begin a validated PL080 DMA transfer bound to an identity-verified DmaBound attachment and live gen.
+  (def dma-xfer-begin-bound ((cfg DmaCfg) (bound DmaBound) (gen i64) (desc DmaDesc)) -> ht/DrvState
+    (if (not (dma-bound-ok-p cfg bound gen))
+      (bad-state 4)
+      (dma-xfer-begin cfg desc)))
 
   ;; Begin a validated PL080 DMA transfer (LLI = 0, chunked to 4095 transfers); invalid descriptors emit 0 ops.
   ;; Words: [0]=op [1]=win [2]=ch [3]=cl [4]=cpu-src [5]=cpu-dst [6]=full-len [7]=dir
@@ -470,7 +511,7 @@
         ((ht/EvStart)
          (if (not (fx= ph 0))
            (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
-           (ht/drv-continue (next-st 30 ws 0 0 0 0)
+           (ht/drv-continue (next-st 30 ws 0 (at ws 14) 0 0)
                             (list (ht/MmioRd w (PL080-PERIPH-ID0) 4 30)
                                   (ht/MmioRd w (PL080-PERIPH-ID1) 4 31)
                                   (ht/MmioRd w (PL080-PERIPH-ID2) 4 32)
@@ -481,74 +522,66 @@
                                   (ht/MmioRd w (PL080-PCELL-ID3) 4 37)))))
         ((ht/EvRead tg lo _)
          (cond
-           ((and (fx= ph 30) (fx= tg 30)) (if (fx= (fxand lo 255) 128) (ht/drv-continue (next-st 31 ws 0 0 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
-           ((and (fx= ph 31) (fx= tg 31)) (if (fx= (fxand lo 255) 16) (ht/drv-continue (next-st 32 ws 0 0 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
-           ((and (fx= ph 32) (fx= tg 32)) (if (fx= (fxand lo 15) 4) (ht/drv-continue (next-st 33 ws 0 0 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
-           ((and (fx= ph 33) (fx= tg 33)) (if (fx= (fxand lo 255) 0) (ht/drv-continue (next-st 34 ws 0 0 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
-           ((and (fx= ph 34) (fx= tg 34)) (if (fx= (fxand lo 255) 13) (ht/drv-continue (next-st 35 ws 0 0 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
-           ((and (fx= ph 35) (fx= tg 35)) (if (fx= (fxand lo 255) 240) (ht/drv-continue (next-st 36 ws 0 0 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
-           ((and (fx= ph 36) (fx= tg 36)) (if (fx= (fxand lo 255) 5) (ht/drv-continue (next-st 37 ws 0 0 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
+           ((and (fx= ph 30) (fx= tg 30)) (if (fx= (fxand lo 255) 128) (ht/drv-continue (next-st 31 ws 0 (at ws 14) 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
+           ((and (fx= ph 31) (fx= tg 31)) (if (fx= (fxand lo 255) 16) (ht/drv-continue (next-st 32 ws 0 (at ws 14) 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
+           ((and (fx= ph 32) (fx= tg 32)) (if (fx= (fxand lo 15) 4) (ht/drv-continue (next-st 33 ws 0 (at ws 14) 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
+           ((and (fx= ph 33) (fx= tg 33)) (if (fx= (fxand lo 255) 0) (ht/drv-continue (next-st 34 ws 0 (at ws 14) 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
+           ((and (fx= ph 34) (fx= tg 34)) (if (fx= (fxand lo 255) 13) (ht/drv-continue (next-st 35 ws 0 (at ws 14) 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
+           ((and (fx= ph 35) (fx= tg 35)) (if (fx= (fxand lo 255) 240) (ht/drv-continue (next-st 36 ws 0 (at ws 14) 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
+           ((and (fx= ph 36) (fx= tg 36)) (if (fx= (fxand lo 255) 5) (ht/drv-continue (next-st 37 ws 0 (at ws 14) 0 0) nil) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
            ((and (fx= ph 37) (fx= tg 37))
             (if (fx= (fxand lo 255) 177)
-              (ht/drv-continue (next-st 38 ws 0 0 0 0)
+              (ht/drv-continue (next-st 38 ws 0 (at ws 14) 0 0)
                                (list (ht/MmioWr w (PL080-CONFIG) 4 1 0)
                                      (ht/Fence (ht/FENCE-WRITE))
                                      (ht/MmioRd w (PL080-CONFIG) 4 38)))
               (ht/drv-finish st (core/hal-err 1 "ERR_KIND" lo))))
            ((and (fx= ph 38) (fx= tg 38))
             (if (fx= (fxand lo 1) 1)
-              (ht/drv-finish (next-st 99 ws 0 0 0 0) (core/hal-ok (ht/DvNone) 0))
+              (let ((proof (cat (bytes-u32 (at ws 14)) (bytes-u32 1347170384))))
+                (ht/drv-finish (next-st 99 ws 0 0 0 0) (core/hal-ok (ht/DvBytes proof) 0)))
               (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
            (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg)))))
         ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
 
-  ;; Step retirement phases (19: RMW halt if E=1, 20/21: poll Active==0, 22: disable, 23: post-sync verified).
+  ;; Step retirement phases per ARM DDI 0196 Section 3.3.13: NEVER writes E=1 (clears E=0 directly to avoid
+  ;; autonomous-completion re-enable TOCTOU), polls E==0 && Active==0, clears IRQs, runs post-sync, checks ENBLD_CHNS.
   (def- step-retire-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (w (at ws 1)) (ch (at ws 2)) (pu (at ws 8))
-          (mp (at ws 9)) (db (at ws 13)) (polls (at ws 15)) (fs (at ws 16)) (cbit (fxshl 1 (at ws 2))))
+          (mp (at ws 9)) (db (at ws 13)) (polls (at ws 15)) (fs (at ws 16)) (cbit (fxshl 1 (at ws 2)))
+          (ea-mask (fxor (PL080-CFG-EN) (PL080-CFG-ACTIVE))))
       (cond
         ((and (fx= ph 19) (fx= tg 19))
          (cond
+           ((fx= (fxand lo ea-mask) 0)
+            (ht/drv-continue (next-st 23 ws db 0 polls fs) (finish-clear-sync-ops ws)))
            ((fx= (fxand lo (PL080-CFG-EN)) 0)
-            (if (fx= (fxand lo (PL080-CFG-ACTIVE)) 0)
-              (ht/drv-continue (next-st 23 ws db 0 polls fs) (finish-clear-sync-ops ws))
-              (ht/drv-continue (next-st 21 ws db 0 0 fs)
-                               (list (ht/WaitEvent (ht/WAIT-POLL) pu)
-                                     (ht/MmioRd w (pl080-ch-cfg ch) 4 21)))))
+            (ht/drv-continue (next-st 21 ws db 0 0 fs)
+                             (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                   (ht/MmioRd w (pl080-ch-cfg ch) 4 21))))
            (t
-            (let ((hval (fxor (fxand lo (fx- 4294967295 (PL080-CFG-ACTIVE))) (PL080-CFG-HALT))))
-              (ht/drv-continue (next-st 20 ws db 0 0 fs)
-                               (list (ht/MmioWr w (pl080-ch-cfg ch) 4 hval 0)
-                                     (ht/Fence (ht/FENCE-WRITE))
-                                     (ht/MmioRd w (pl080-ch-cfg ch) 4 20)))))))
+            (ht/drv-continue (next-st 20 ws db 0 0 fs)
+                             (list (ht/MmioWr w (pl080-ch-cfg ch) 4 0 0)
+                                   (ht/Fence (ht/FENCE-WRITE))
+                                   (ht/MmioRd w (pl080-ch-cfg ch) 4 20))))))
         ((and (fx= ph 20) (fx= tg 20))
-         (if (fx= (fxand lo (PL080-CFG-ACTIVE)) 0)
-           (ht/drv-continue (next-st 22 ws db 0 polls fs)
-                            (list (ht/MmioWr w (pl080-ch-cfg ch) 4 0 0)
-                                  (ht/Fence (ht/FENCE-WRITE))
-                                  (ht/MmioRd w (pl080-ch-cfg ch) 4 22)))
+         (if (fx= (fxand lo ea-mask) 0)
+           (ht/drv-continue (next-st 23 ws db 0 polls fs) (finish-clear-sync-ops ws))
            (ht/drv-continue (next-st 21 ws db 0 0 fs)
                             (list (ht/WaitEvent (ht/WAIT-POLL) pu)
                                   (ht/MmioRd w (pl080-ch-cfg ch) 4 21)))))
         ((and (fx= ph 21) (fx= tg 21))
          (cond
-           ((fx= (fxand lo (PL080-CFG-ACTIVE)) 0)
-            (ht/drv-continue (next-st 22 ws db 0 polls fs)
-                             (list (ht/MmioWr w (pl080-ch-cfg ch) 4 0 0)
-                                   (ht/Fence (ht/FENCE-WRITE))
-                                   (ht/MmioRd w (pl080-ch-cfg ch) 4 22))))
+           ((fx= (fxand lo ea-mask) 0)
+            (ht/drv-continue (next-st 23 ws db 0 polls fs) (finish-clear-sync-ops ws)))
            ((fx>= polls mp)
             (ht/drv-finish st (core/hal-err 3 "ERR_DEV_TIMEOUT" (DMA-DIAG-QUARANTINED))))
            (t
             (ht/drv-continue (next-st 21 ws db 0 (fx+ polls 1) fs)
                              (list (ht/WaitEvent (ht/WAIT-POLL) pu)
                                    (ht/MmioRd w (pl080-ch-cfg ch) 4 21))))))
-        ((and (fx= ph 22) (fx= tg 22))
-         (if (fx= (fxand lo (fxor (PL080-CFG-EN) (PL080-CFG-ACTIVE))) 0)
-           (ht/drv-continue (next-st 23 ws db 0 polls fs) (finish-clear-sync-ops ws))
-           (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" (DMA-DIAG-QUARANTINED)))))
         ((and (fx= ph 23) (fx= tg 23))
          (if (fx= (fxand lo cbit) 0)
            (ht/drv-finish (next-st 99 ws db 0 polls fs) (retired-outcome ws))
@@ -575,8 +608,24 @@
              (ht/drv-continue (next-st 2 ws 0 chb 0 0)
                               (append (pre-sync-ops cl csrc cdst sz dir) (chunk-start-ops ws 0 chb))))))
         ((and (fx= ph 2) (fx= tg 2))
-         (if (fx= (fxand lo 65534) (pl080-cfg-base dir req))
-           (ht/drv-continue (next-st 3 ws db cb 0 0) (list (ht/MmioRd w (PL080-RAW-INT-ERR) 4 3)))
+         (cond
+           ((or (not (fx= (fxand lo 65534) (pl080-cfg-base dir req)))
+                (not (fx= (fxand lo (PL080-CFG-HALT)) 0)))
+            (enter-retire ws db 2))
+           ((not (fx= (fxand lo (PL080-CFG-EN)) 0))
+            (ht/drv-continue (next-st 3 ws db cb 0 0) (list (ht/MmioRd w (PL080-RAW-INT-ERR) 4 3))))
+           (t
+            (ht/drv-continue (next-st 6 ws db cb 0 0) (list (ht/MmioRd w (PL080-RAW-INT-ERR) 4 6))))))
+        ((and (fx= ph 6) (fx= tg 6))
+         (if (not (fx= (fxand lo cbit) 0))
+           (enter-retire ws db 2)
+           (ht/drv-continue (next-st 7 ws db cb polls 0) (list (ht/MmioRd w (PL080-RAW-INT-TC) 4 7)))))
+        ((and (fx= ph 7) (fx= tg 7))
+         (if (not (fx= (fxand lo cbit) 0))
+           (let ((ndb (fx+ db cb)))
+             (if (fx>= ndb sz)
+               (enter-retire ws ndb 0)
+               (ht/drv-continue (next-st 5 ws ndb 0 0 0) (list (ht/MmioRd w (pl080-ch-cfg ch) 4 5)))))
            (enter-retire ws db 2)))
         ((and (fx= ph 3) (fx= tg 3))
          (if (not (fx= (fxand lo cbit) 0))
@@ -638,6 +687,7 @@
                               (core/hal-err 1
                                             (cond ((fx= cid 2) "ERR_RIGHTS")
                                                   ((fx= cid 3) "ERR_LIMIT")
+                                                  ((fx= cid 4) "ERR_KIND")
                                                   (t "ERR_ARG"))
                                             0))))
             ((fx= op 3) (step-init st ws ev))

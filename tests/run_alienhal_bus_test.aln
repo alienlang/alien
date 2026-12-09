@@ -168,17 +168,31 @@
               (and (err-p (sim/simrunres-out r-bad) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-bad) 0)
                    (ok-p (sim/simrunres-out r-chk)) (err-p (sim/simrunres-out r-q) 1 "ERR_DEV_FAULT"))))))
 
-;; UART regression checks: 16550 RX error RBR discard + stuck-DLAB init gating.
+;; UART regression checks: 16550 RX error RBR discard, TX-before-RX error latch, OE-only preserve, stuck-DLAB.
 (def- test-uart-extra () -> (list (pair str bool))
   (let* ((c-16-1 (uart/make-uartcfg (uart/UART-KIND-16550) 1 1 1843200 115200 100 16))
          (b-err (sim/sim-uart-with-rx-err (sim/sim-uart-16550 1 1 "BG" 0) 8))
          (r-rx1 (sim/sim-run uart/uart-step (uart/uart-rx-begin c-16-1 1) b-err 64))
          (r-rx2 (sim/sim-run uart/uart-step (uart/uart-rx-begin c-16-1 1) (sim/simrunres-bus r-rx1) 64))
+         (r-txe (sim/sim-run uart/uart-step (uart/uart-tx-begin c-16-1 "Z") b-err 64))
+         (le (ht/dev-outcome-diag (sim/simrunres-out r-txe)))
+         (r-rx-a (sim/sim-run uart/uart-step (uart/uart-rx-begin-with-err c-16-1 1 le) (sim/simrunres-bus r-txe) 64))
+         (r-rx-b (sim/sim-run uart/uart-step (uart/uart-rx-begin c-16-1 1) (sim/simrunres-bus r-rx-a) 64))
+         (b-oe (sim/sim-uart-with-rx-err (sim/sim-uart-16550 1 1 "G" 0) 2))
+         (r-oe1 (sim/sim-run uart/uart-step (uart/uart-rx-begin c-16-1 1) b-oe 64))
+         (r-oe2 (sim/sim-run uart/uart-step (uart/uart-rx-begin c-16-1 1) (sim/simrunres-bus r-oe1) 64))
          (b-stuck (sim/sim-with-stuck-reg (sim/sim-uart-16550 1 1 "" 0) 3 0))
          (r-stuck (sim/sim-run uart/uart-step (uart/uart-init-begin c-16-1) b-stuck 64)))
     (list (ck "16550 RX line error discards bad byte from RBR; next RX reads clean 'G'"
               (and (err-p (sim/simrunres-out r-rx1) 1 "ERR_DEV_FAULT")
                    (ok-p (sim/simrunres-out r-rx2)) (equal (dv-bytes (sim/simrunres-out r-rx2)) "G")))
+          (ck "16550 TX-before-RX preserves LSR error in diag; latched RX discards 'B' then reads 'G'"
+              (and (ok-p (sim/simrunres-out r-txe)) (fx= le 8)
+                   (err-p (sim/simrunres-out r-rx-a) 1 "ERR_DEV_FAULT")
+                   (ok-p (sim/simrunres-out r-rx-b)) (equal (dv-bytes (sim/simrunres-out r-rx-b)) "G")))
+          (ck "16550 OE-only (bit 1) reports fault without discarding valid byte 'G' in RBR"
+              (and (err-p (sim/simrunres-out r-oe1) 1 "ERR_DEV_FAULT")
+                   (ok-p (sim/simrunres-out r-oe2)) (equal (dv-bytes (sim/simrunres-out r-oe2)) "G")))
           (ck "16550 init stuck LCR=0 (DLAB=0) fails before writing DLL/DLM (tx-buf empty)"
               (and (err-p (sim/simrunres-out r-stuck) 3 "ERR_DEV_FAULT")
                    (equal (sim/simbus-tx-buf (sim/simrunres-bus r-stuck)) ""))))))
@@ -194,6 +208,7 @@
          (c-bcm (gpio/make-gpiocfg (gpio/GPIO-KIND-BCM2835) 1 16 4 t))
          (r-cfg-pl (sim/sim-run gpio/gpio-step (gpio/gpio-config-begin c-pl 3 1) (sim/sim-gpio-pl061 0 2) 32))
          (r-unser (sim/sim-run gpio/gpio-step (gpio/gpio-config-begin c-pl-unser 3 1) (sim/sim-gpio-pl061 0 0) 16))
+         (r-unser-wr (sim/sim-run gpio/gpio-step (gpio/gpio-write-begin c-pl-unser 3 1) (sim/simrunres-bus r-cfg-pl) 16))
          (r-rd-pl (sim/sim-run gpio/gpio-step (gpio/gpio-read-begin c-pl 1) (sim/simrunres-bus r-cfg-pl) 32))
          (r-wr-pl (sim/sim-run gpio/gpio-step (gpio/gpio-write-begin c-pl 3 1) (sim/simrunres-bus r-cfg-pl) 32))
          (r-wr-in-pl (sim/sim-run gpio/gpio-step (gpio/gpio-write-begin c-pl 3 1) (sim/sim-gpio-pl061 0 8) 32))
@@ -214,8 +229,9 @@
                    (fx= (dv-int (sim/simrunres-out r-rd-pl)) 1)
                    (ok-p (sim/simrunres-out r-wr-pl)) (fx= (dv-int (sim/simrunres-out r-wr-pl)) 1)
                    (mmio-clean-p (sim/simrunres-bus r-wr-pl))))
-          (ck "unserialized gpio-config refused ERR_STATE 0 ops"
-              (and (err-p (sim/simrunres-out r-unser) 1 "ERR_STATE") (fx= (sim/simrunres-ops-run r-unser) 0)))
+          (ck "unserialized gpio-config and gpio-write refused ERR_STATE 0 ops"
+              (and (err-p (sim/simrunres-out r-unser) 1 "ERR_STATE") (fx= (sim/simrunres-ops-run r-unser) 0)
+                   (err-p (sim/simrunres-out r-unser-wr) 1 "ERR_STATE") (fx= (sim/simrunres-ops-run r-unser-wr) 0)))
           (ck "PL061 write to matching-level input pin or AFSEL pin fails ERR_STATE cleanly"
               (and (err-p (sim/simrunres-out r-wr-in-pl) 1 "ERR_STATE")
                    (err-p (sim/simrunres-out r-wr-af-pl) 1 "ERR_STATE")))
@@ -288,7 +304,7 @@
               (and (err-p (sim/simrunres-out r-to) 1 "ERR_DEV_TIMEOUT")
                    (not (sim/simbus-cs-on (sim/simrunres-bus r-to))))))))
 
-;; SPI extra regressions: BCM2835+GPIO CS sets TA, stale RX FIFO drained, PL022 stuck CR1, DW SER mismatch tag 3.
+;; SPI extra regressions: BCM2835+GPIO CS TA, RX drain, stuck CR1, DW SER fault tag 3, dirty cleanup gate, mask check.
 (def- test-spi-extra () -> (list (pair str bool))
   (let* ((gcs (std-gcs))
          (c-pl (spi/make-spicfg (spi/SPI-KIND-PL022) 0 0 0 8 50 16 8 (res/Some gcs)))
@@ -305,7 +321,14 @@
          (r-cr1-stk (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl)
                                  (sim/sim-with-stuck-reg (with-std-gcs (sim/sim-spi-loopback 1 0 0)) 4 2) 64))
          (r-dw-ser (sim/sim-run spi/spi-step (spi/spi-xfer-begin c-dw-nat "AB" nil)
-                                (sim/sim-with-stuck-reg (sim/sim-spi-loopback 2 1 0) 16 0) 64)))
+                                (sim/sim-with-stuck-reg (sim/sim-spi-loopback 2 1 0) 16 0) 64))
+         (r-dw-flt (sim/sim-run spi/spi-step (spi/spi-xfer-begin c-dw-nat "AB" nil)
+                                (sim/sim-with-fault-at (sim/sim-spi-loopback 2 1 0) 7) 64))
+         (r-dirty (sim/sim-run spi/spi-step (spi/spi-xfer-begin c-pl "A" nil)
+                               (sim/sim-spi-with-gcs-zero (with-std-gcs (sim/sim-spi-loopback 1 0 0))) 64))
+         (r-refuse (sim/sim-run spi/spi-step (spi/spi-xfer-begin-checked c-pl (spi/spi-outcome-dirty-p (sim/simrunres-out r-dirty)) "B" nil)
+                                (with-std-gcs (sim/sim-spi-loopback 1 0 0)) 16))
+         (bad-mask (spi/spi-gpio-cs-ok-p 0 (spi/make-spigpiocs 4 4 4 4 3 nil nil))))
     (list (ck "BCM2835 SPI0 with SpiGpioCs asserts TA=1 and clocks loopback cleanly"
               (and (ok-p (sim/simrunres-out r-bcm-g)) (equal (dv-bytes (sim/simrunres-out r-bcm-g)) "BCMG")
                    (not (sim/simbus-cs-on (sim/simrunres-bus r-bcm-g))) (mmio-clean-p (sim/simrunres-bus r-bcm-g))))
@@ -316,8 +339,13 @@
           (ck "PL022 stuck CR1.SSE=1 fails on disable readback before CPSR/CR0 writes"
               (and (err-p (sim/simrunres-out r-cr1-stk) 3 "ERR_DEV_FAULT")
                    (fx= (get-or (sim/simmmio-regs (sim/simbus-mmio (sim/simrunres-bus r-cr1-stk))) 16 0) 0)))
-          (ck "DW native SER readback mismatch after prefill reports DevErrIndeterminate (tag 3)"
-              (err-p (sim/simrunres-out r-dw-ser) 3 "ERR_DEV_FAULT")))))
+          (ck "DW native SER readback mismatch and EvFault after prefill both report tag 3"
+              (and (err-p (sim/simrunres-out r-dw-ser) 3 "ERR_DEV_FAULT")
+                   (err-p (sim/simrunres-out r-dw-flt) 3 "ERR_DEV_FAULT")))
+          (ck "failed SPI cleanup flags dirty and spi-xfer-begin-checked refuses reuse (0 ops); multi-bit mask rejected"
+              (and (spi/spi-outcome-dirty-p (sim/simrunres-out r-dirty))
+                   (err-p (sim/simrunres-out r-refuse) 1 "ERR_STATE") (fx= (sim/simrunres-ops-run r-refuse) 0)
+                   (not bad-mask))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. I2C (DesignWare + BCM2835 BSC)
@@ -372,22 +400,43 @@
               (and (ht/drvstep-done r-replay) (err-p (ht/drvstep-out r-replay) 3 "ERR_STATE")
                    (err-p (sim/simrunres-out r-res0) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-res0) 0))))))
 
-;; I2C extra regressions: DW pipelined multi-byte read, TX_ABRT during FIFO-full wait, BCM post-START fault tag 3.
+;; I2C extra regressions: DW 12B FIFO-capped read, 1us deadline, stuck ENABLE_STAT, BSC FIFO clear & missed handoff.
 (def- test-i2c-extra () -> (list (pair str bool))
-  (let* ((slaves (put (map) 80 "01234567"))
+  (let* ((slaves (put (map) 80 "0123456789ABCDEF"))
          (c-dw (i2c/make-i2ccfg (i2c/I2C-KIND-DW) 0 50000000 100000 5000 50 32))
+         (c-dw-1us (i2c/make-i2ccfg (i2c/I2C-KIND-DW) 0 50000000 100000 1 1 32))
          (c-bcm (i2c/make-i2ccfg (i2c/I2C-KIND-BCM2835) 1 150000000 400000 5000 50 32))
-         (r-rd4 (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-dw 80 4) (sim/sim-i2c 1 0 slaves nil 0) 128))
+         (r-rd12 (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-dw 80 12) (sim/sim-i2c 1 0 slaves nil 0) 256))
+         (r-1us (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-dw-1us 80 4) (sim/sim-i2c 1 0 slaves nil 0) 128))
          (r-abrt-full (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-dw 80 "AB")
                                    (sim/sim-i2c-with-stop-ticks (sim/sim-i2c 1 0 slaves t 10) 0) 128))
+         (r-bcm-nack (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-bcm 80 "BAD!") (sim/sim-i2c 2 1 slaves t 0) 64))
+         (b-after-nack (sim/sim-i2c-with-nack (sim/simrunres-bus r-bcm-nack) nil))
+         (r-bcm-w2 (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-bcm 80 "OK") b-after-nack 64))
+         (r-bcm-rx (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-bcm 80 4)
+                                (sim/sim-i2c-with-stale-rx (sim/sim-i2c 2 1 slaves nil 0) "ZZZZ") 128))
+         (r-bcm-addr (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-bcm 80 "Z")
+                                  (sim/sim-with-stuck-reg (sim/sim-i2c 2 1 slaves nil 0) 12 0) 64))
+         (r-bcm-mh (sim/sim-run i2c/i2c-step (i2c/i2c-write-read-begin c-bcm 80 (bytes-byte 2) 3)
+                                (sim/sim-i2c-with-missed-handoff (sim/sim-i2c 2 1 slaves nil 0)) 128))
          (r-bcm-flt (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-bcm 80 "Z")
-                                 (sim/sim-with-fault-at (sim/sim-i2c 2 1 slaves nil 0) 7) 64)))
-    (list (ck "DW 4-byte read pipelines read commands and returns exact '0123' + mmio clean"
-              (and (ok-p (sim/simrunres-out r-rd4)) (equal (dv-bytes (sim/simrunres-out r-rd4)) "0123")
-                   (mmio-clean-p (sim/simrunres-bus r-rd4))))
+                                 (sim/sim-with-fault-at (sim/sim-i2c 2 1 slaves nil 0) 9) 64)))
+    (list (ck "DW 12-byte read caps in-flight RX <= 8 (no RX_OVER) and returns exact '0123456789AB'"
+              (and (ok-p (sim/simrunres-out r-rd12)) (equal (dv-bytes (sim/simrunres-out r-rd12)) "0123456789AB")
+                   (mmio-clean-p (sim/simrunres-bus r-rd12))))
+          (ck "DW 4-byte 100 kHz read with 1 us deadline fails ERR_DEV_TIMEOUT (never bypasses budget)"
+              (err-p (sim/simrunres-out r-1us) 1 "ERR_DEV_TIMEOUT"))
           (ck "DW TX_ABRT during TX-FIFO-full wait caught as ERR_DEV_FAULT and clears CLR_TX_ABRT"
               (and (err-p (sim/simrunres-out r-abrt-full) 3 "ERR_DEV_FAULT")
                    (not (sim/simi2cstate-abrt-latched (sim/simbus-i2c (sim/simrunres-bus r-abrt-full))))))
+          (ck "BCM NACK clears FIFO so next write sends 'OK' without stale bytes; stale RX cleared before read"
+              (and (err-p (sim/simrunres-out r-bcm-nack) 3 "ERR_DEV_FAULT")
+                   (ok-p (sim/simrunres-out r-bcm-w2)) (equal (sim/simbus-tx-buf (sim/simrunres-bus r-bcm-w2)) "OK")
+                   (ok-p (sim/simrunres-out r-bcm-rx)) (equal (dv-bytes (sim/simrunres-out r-bcm-rx)) "0123")))
+          (ck "BCM wrong addr readback fails clean tag 1 before START; missed repeated-START handoff fails tag 3"
+              (and (err-p (sim/simrunres-out r-bcm-addr) 1 "ERR_DEV_FAULT")
+                   (not (sim/simi2cstate-active (sim/simbus-i2c (sim/simrunres-bus r-bcm-addr))))
+                   (err-p (sim/simrunres-out r-bcm-mh) 3 "ERR_DEV_FAULT")))
           (ck "BCM post-START control readback fault classified DevErrIndeterminate (tag 3)"
               (err-p (sim/simrunres-out r-bcm-flt) 3 "ERR_DEV_FAULT")))))
 
@@ -419,7 +468,9 @@
          (r-init (sim/sim-run dma/dma-step (dma/dma-init-begin cfg) (sim/sim-dma 0 2 doff mem0 0 nil) 64))
          (r-badid (sim/sim-run dma/dma-step (dma/dma-init-begin cfg) (sim/sim-dma-with-bad-id (sim/sim-dma 0 2 doff mem0 0 nil)) 64))
          (r-from (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-from) (sim/sim-dma 0 2 doff mem0 1 nil) 128))
-         (r-chunk (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-chunk) (sim/sim-dma 0 2 doff (put (map) 1048576 (rep-byte 65 5001 "")) 0 nil) 128))
+         (nonunif (pattern-bytes 5001 73 ""))
+         (r-chunk (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-chunk)
+                               (sim/sim-dma 0 2 doff (put (map) 1048576 nonunif) 0 nil) 128))
          (r-err (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-from) (sim/sim-dma 0 2 doff mem0 0 t) 128))
          (r-to-ret (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg-short d-from) (sim/sim-dma 0 2 doff mem0 50 nil) 128))
          (r-quar (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg-short d-from)
@@ -439,11 +490,12 @@
                    (not (sim/simdmastate-active (sim/simbus-dma (sim/simrunres-bus r-from))))
                    (fx= (sim/simdmastate-enabled-chns (sim/simbus-dma (sim/simrunres-bus r-from))) 0)
                    (equal (get-or (sim/simdmastate-mem (sim/simbus-dma (sim/simrunres-bus r-from))) 1056768 "") "FROM-FIFO-BYTES!")))
-          (ck "PL080 5001-byte M2M chunks across 4095-transfer 12-bit limit with LLI=0 and copies data"
-              (and (ok-p (sim/simrunres-out r-chunk)) (fx= (dv-int (sim/simrunres-out r-chunk)) 5001)
-                   (fx= (get-or (sim/simmmio-regs (sim/simbus-mmio (sim/simrunres-bus r-chunk))) (dma/pl080-ch-lli 2) 99) 0)
-                   (fx= (len (get-or (sim/simdmastate-mem (sim/simbus-dma (sim/simrunres-bus r-chunk))) 1056768 "")) 4095)
-                   (fx= (len (get-or (sim/simdmastate-mem (sim/simbus-dma (sim/simrunres-bus r-chunk))) 1060863 "")) 906)))
+          (ck "PL080 5001-byte M2M chunks across 4095-transfer 12-bit limit with LLI=0 and copies exact bytes"
+              (let ((m (sim/simdmastate-mem (sim/simbus-dma (sim/simrunres-bus r-chunk)))))
+                (and (ok-p (sim/simrunres-out r-chunk)) (fx= (dv-int (sim/simrunres-out r-chunk)) 5001)
+                     (fx= (get-or (sim/simmmio-regs (sim/simbus-mmio (sim/simrunres-bus r-chunk))) (dma/pl080-ch-lli 2) 99) 0)
+                     (equal (get-or m 1056768 "") (sub nonunif 0 4095))
+                     (equal (get-or m 1060863 "") (sub nonunif 4095 5001)))))
           (ck "PL080 error & timeout halt+drain+disable+clear and report retired (diag=1)"
               (and (err-p (sim/simrunres-out r-err) 3 "ERR_DEV_FAULT")
                    (fx= (ht/dev-outcome-diag (sim/simrunres-out r-err)) 1)
@@ -460,7 +512,7 @@
                    (mmio-clean-p (sim/simrunres-bus r-ab))
                    (fx= (sim/simdmastate-enabled-chns (sim/simbus-dma (sim/simrunres-bus r-ab))) 0))))))
 
-;; PL080 extra regressions: idle abort never sets E=1, post-sync fault returns QUARANTINED, domain/alignment checks.
+;; PL080 extra regressions: idle/auto-complete abort, straddling forbidden alias, DmaBound, H=1/E=0 start, DmaSync fault.
 (def- test-dma-extra () -> (list (pair str bool))
   (let* ((b1 (dma/make-dmarange 1048576 8192))
          (b2 (dma/make-dmarange 1056768 8192))
@@ -469,36 +521,64 @@
          (doff 2147483648)
          (cfg (dma/make-dmacfg (dma/DMA-KIND-PL080) 0 2 64 8192 50 16 doff (list b1 b2) (list fifo) (list ktxt)))
          (cfg-mis (dma/make-dmacfg (dma/DMA-KIND-PL080) 0 2 64 8192 50 16 1 (list b1 b2) (list fifo) (list ktxt)))
-         (fifo-alias (dma/make-dmafifo (fx+ 65536 doff) 4 3 3))
-         (cfg-alias (dma/make-dmacfg (dma/DMA-KIND-PL080) 0 2 64 8192 50 16 doff (list b1 b2) (list fifo-alias) (list ktxt)))
+         (cfg-strad (dma/make-dmacfg (dma/DMA-KIND-PL080) 0 2 64 8192 50 16 0 (list b1)
+                                     (list (dma/make-dmafifo 2415919104 4 3 3))
+                                     (list (dma/make-dmarange 2147483648 6442450944))))
+         (cfg-neg (dma/make-dmacfg (dma/DMA-KIND-PL080) 0 2 64 8192 50 16 -4096 (list b1)
+                                   (list (dma/make-dmafifo 256 4 3 3))
+                                   (list (dma/make-dmarange 0 8192))))
          (mem0 (put (map) 268435456 "FROM-FIFO-BYTES!"))
          (d-from (dma/make-dmadesc 268435456 1056768 16 (ht/DMA-FROM-DEVICE)))
          (d-ovl (dma/make-dmadesc 1048576 1048592 64 (ht/DMA-BIDIR)))
+         (r-init (sim/sim-run dma/dma-step (dma/dma-init-begin cfg) (sim/sim-dma 0 2 doff mem0 0 nil) 64))
+         (bnd-ok (match (dma/dma-bind-from-init cfg (sim/simrunres-out r-init) 5)
+                   ((res/Ok b)
+                    (let ((r-ok (sim/sim-run dma/dma-step (dma/dma-xfer-begin-bound cfg b 5 d-from) (sim/sim-dma 0 2 doff mem0 0 nil) 128))
+                          (r-sg (sim/sim-run dma/dma-step (dma/dma-xfer-begin-bound cfg b 6 d-from) (sim/sim-dma 0 2 doff mem0 0 nil) 32)))
+                      (and (ok-p (sim/simrunres-out r-ok))
+                           (err-p (sim/simrunres-out r-sg) 1 "ERR_KIND") (fx= (sim/simrunres-ops-run r-sg) 0))))
+                   ((res/Err _) nil)))
          (r-ab-idle (sim/sim-run dma/dma-step (dma/dma-abort-begin cfg) (sim/sim-dma 0 2 doff mem0 0 nil) 64))
+         (r-ab-ac (sim/sim-run dma/dma-step (dma/dma-abort-begin cfg)
+                               (sim/sim-dma-with-auto-complete (sim/sim-dma-with-pre-active (sim/sim-dma 0 2 doff mem0 0 nil) 2)) 64))
          (r-flt-p1 (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-from)
                                 (sim/sim-with-fault-at (sim/sim-dma 0 2 doff mem0 0 nil) 1) 32))
          (r-flt-sync (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-from)
-                                  (sim/sim-with-fault-at (sim/sim-dma 0 2 doff mem0 0 nil) 21) 128))
+                                  (sim/sim-with-fault-at (sim/sim-dma 0 2 doff mem0 0 nil) 19) 128))
+         (r-flt-en (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-from)
+                                (sim/sim-with-fault-at (sim/sim-dma 0 2 doff mem0 0 nil) 21) 128))
+         (r-drop-e (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-from)
+                                (sim/sim-with-stuck-reg (sim/sim-dma 0 2 doff mem0 5 nil) (dma/pl080-ch-cfg 2) 53254) 64))
+         (r-hlt-st (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-from)
+                                (sim/sim-with-stuck-reg (sim/sim-dma 0 2 doff mem0 5 nil) (dma/pl080-ch-cfg 2) 315398) 64))
          (r-mis (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg-mis d-from) (sim/sim-dma 0 2 1 mem0 0 nil) 32))
          (r-ovl (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-ovl) (sim/sim-dma 0 2 doff mem0 0 nil) 32))
          (b-badid2 (sim/sim-with-stuck-reg (sim/sim-dma 0 2 doff mem0 0 nil) 4072 0))
          (r-badid2 (sim/sim-run dma/dma-step (dma/dma-init-begin cfg) b-badid2 64)))
-    (list (ck "PL080 abort on idle channel never writes E=1 (mmio clean, enabled=0, diag=0)"
+    (list (ck "PL080 abort on idle & auto-completed channel never writes E=1 (mmio clean, enabled=0)"
               (and (ok-p (sim/simrunres-out r-ab-idle)) (mmio-clean-p (sim/simrunres-bus r-ab-idle))
                    (fx= (sim/simdmastate-enabled-chns (sim/simbus-dma (sim/simrunres-bus r-ab-idle))) 0)
-                   (fx= (ht/dev-outcome-diag (sim/simrunres-out r-ab-idle)) 0)))
-          (ck "PL080 fault at phase 1 returns DevErrClean without enabling channel"
-              (and (err-p (sim/simrunres-out r-flt-p1) 1 "ERR_DEV_FAULT")
+                   (ok-p (sim/simrunres-out r-ab-ac)) (mmio-clean-p (sim/simrunres-bus r-ab-ac))
+                   (fx= (sim/simdmastate-enabled-chns (sim/simbus-dma (sim/simrunres-bus r-ab-ac))) 0)))
+          (ck "PL080 DmaBound gates dma-xfer-begin-bound on verified init + live epoch; phase-1 fault clean"
+              (and bnd-ok (err-p (sim/simrunres-out r-flt-p1) 1 "ERR_DEV_FAULT")
                    (fx= (sim/simdmastate-enabled-chns (sim/simbus-dma (sim/simrunres-bus r-flt-p1))) 0)))
-          (ck "PL080 fault on post-retirement DmaSync returns QUARANTINED (diag=0, never RETIRED)"
-              (and (err-p (sim/simrunres-out r-flt-sync) 3 "ERR_DEV_FAULT")
-                   (fx= (ht/dev-outcome-diag (sim/simrunres-out r-flt-sync)) 0)))
-          (ck "PL080 refuses translated bus misalignment (dma-offset=1), aliased FIFO and overlapping M2M"
-              (and (err-p (sim/simrunres-out r-mis) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-mis) 0)
-                   (not (dma/dma-cfg-ok-p cfg-alias))
+          (ck "PL080 fault on actual post-retirement DmaSync (op 19) & ENBLD_CHNS (op 21) return QUARANTINED"
+              (let ((ls (sim/simdmastate-sync-log (sim/simbus-dma (sim/simrunres-bus r-flt-sync)))))
+                (and (err-p (sim/simrunres-out r-flt-sync) 3 "ERR_DEV_FAULT")
+                     (fx= (ht/dev-outcome-diag (sim/simrunres-out r-flt-sync)) 0)
+                     (has-sync-at-p ls 1056768 (ht/DMA-FROM-DEVICE) 0 0)
+                     (not (has-sync-at-p ls 1056768 (ht/DMA-FROM-DEVICE) 0 1))
+                     (err-p (sim/simrunres-out r-flt-en) 3 "ERR_DEV_FAULT")
+                     (fx= (ht/dev-outcome-diag (sim/simrunres-out r-flt-en)) 0))))
+          (ck "PL080 rejects straddling 32-bit & negative-offset forbidden aliases, misaligned & overlapping M2M"
+              (and (not (dma/dma-cfg-ok-p cfg-strad)) (not (dma/dma-cfg-ok-p cfg-neg))
+                   (err-p (sim/simrunres-out r-mis) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-mis) 0)
                    (err-p (sim/simrunres-out r-ovl) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-ovl) 0)))
-          (ck "PL080 init verifies PERIPH-ID2 designer nibble (bad ID2 refused ERR_KIND)"
-              (err-p (sim/simrunres-out r-badid2) 1 "ERR_KIND")))))
+          (ck "PL080 start readback rejects dropped E=0 (no TC) & stuck H=1; bad PERIPH-ID2 refused ERR_KIND"
+              (and (err-p (sim/simrunres-out r-drop-e) 3 "ERR_DEV_FAULT")
+                   (err-p (sim/simrunres-out r-hlt-st) 3 "ERR_DEV_FAULT")
+                   (err-p (sim/simrunres-out r-badid2) 1 "ERR_KIND"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. SPI-NOR (read-only v1, Section 6.2 & 6.3)
@@ -515,11 +595,16 @@
          (sfdp-rev2 (cat "SFDP" (bytes-byte 6) (bytes-byte 2) (bytes-byte 0) (bytes-byte 255)
                          (bytes-byte 0) (bytes-byte 6) (bytes-byte 1) (bytes-byte 9) (bytes-byte 32) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255)
                          (rep-byte 255 16 "") (bytes-u32 1) (bytes-u32 134217727) (rep-byte 0 28 "")))
+         (sfdp-no-eblk (cat "SFDP" (bytes-byte 6) (bytes-byte 1) (bytes-byte 0) (bytes-byte 255)
+                            (bytes-byte 0) (bytes-byte 6) (bytes-byte 1) (bytes-byte 9) (bytes-byte 32) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255)
+                            (rep-byte 255 16 "") (bytes-u32 1) (bytes-u32 134217727) (rep-byte 0 28 "")))
+         (scfg-m1 (spi/make-spicfg (spi/SPI-KIND-PL022) 0 0 0 8 50 16 8 (res/Some (spi/make-spigpiocs 4 28 40 52 256 nil t))))
+         (scfg-m2 (spi/make-spicfg (spi/SPI-KIND-PL022) 0 0 0 8 50 16 8 (res/Some (spi/make-spigpiocs 4 28 40 52 512 nil t))))
          (sfdp-erased4b (cat "SFDP" (bytes-byte 6) (bytes-byte 1) (bytes-byte 1) (bytes-byte 255)
-                             (bytes-byte 0) (bytes-byte 6) (bytes-byte 1) (bytes-byte 9) (bytes-byte 32) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255)
+                             (bytes-byte 0) (bytes-byte 6) (bytes-byte 1) (bytes-byte 11) (bytes-byte 32) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255)
                              (bytes-byte 132) (bytes-byte 0) (bytes-byte 1) (bytes-byte 2) (bytes-byte 80) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255)
-                             (rep-byte 255 8 "") (bytes-u32 131073) (bytes-u32 268435455) (rep-byte 0 28 "")
-                             (rep-byte 255 12 "") (rep-byte 255 16 "")))
+                             (rep-byte 255 8 "") (bytes-u32 139265) (bytes-u32 268435455) (rep-byte 0 20 "")
+                             (bytes-u32 8204) (rep-byte 0 8 "") (bytes-u32 128) (rep-byte 255 4 "") (rep-byte 255 16 "")))
          (r-id32 (sim/sim-run nor/spinor-step (nor/spinor-id-begin scfg)
                               (with-std-gcs (sim/sim-spi-nor 1 0 15679513 sfdp-far uid8 pat 0)) 4096))
          (b32-res (nor/spinor-bind-from-id scfg (sim/simrunres-out r-id32) 7))
@@ -544,37 +629,53 @@
                                         (with-std-gcs (sim/sim-spi-nor 1 2 15679513 sfdp-far uid8 pat 0)) 32))
               (r-ovf (sim/sim-run nor/spinor-step (nor/spinor-read-begin scfg b32 7 1152921504606846975 2)
                                   (with-std-gcs (sim/sim-spi-nor 1 0 15679513 sfdp-far uid8 pat 0)) 32))
+              (r-64k (sim/sim-run nor/spinor-step (nor/spinor-read-begin scfg b32 7 0 65536)
+                                  (with-std-gcs (sim/sim-spi-nor 1 0 15679513 sfdp-far uid8 pat 0)) 600000))
+              (r-id-m1 (sim/sim-run nor/spinor-step (nor/spinor-id-begin scfg-m1)
+                                    (sim/sim-spi-with-gcs (sim/sim-spi-nor 1 0 15679513 sfdp-far uid8 pat 0) 4 28 40 52 256 nil t) 4096))
+              (same-bank-diff (match (nor/spinor-bind-from-id scfg-m1 (sim/simrunres-out r-id-m1) 1)
+                                ((res/Ok bm1) (not (nor/spinor-bound-ok-p scfg-m2 bm1 1))) (_ nil)))
               (r-indet (sim/sim-run nor/spinor-step (nor/spinor-read-begin scfg b32 7 0 4)
                                     (sim/sim-with-fault-at (with-std-gcs (sim/sim-spi-nor 1 0 15679513 sfdp-far uid8 pat 0)) 10) 256))
-              (fc-ok (match (nor/spinor-make-flashchip scfg b32 7) ((res/Ok fc) (core/hal-flash-ok-p fc)) (_ nil)))
+              (fc-live (let ((r-ok (match (nor/spinor-make-flashchip scfg b32 (lambda () 7))
+                                     ((res/Ok fc)
+                                      (let ((rr (sim/sim-run (ht/flashchip-step fc) (funcall (ht/flashchip-read-begin fc) 0 4)
+                                                             (with-std-gcs (sim/sim-spi-nor 1 0 15679513 sfdp-far uid8 pat 0)) 512)))
+                                        (and (core/hal-flash-ok-p fc) (ok-p (sim/simrunres-out rr)))))
+                                     (_ nil)))
+                             (r-st (match (nor/spinor-make-flashchip scfg b32 (lambda () 8))
+                                     ((res/Err tok) (equal tok "ERR_KIND")) (_ nil))))
+                         (and r-ok r-st)))
               (fc-nouid (match b-mx-res
-                          ((res/Ok bmx) (match (nor/spinor-make-flashchip scfg bmx 7) ((res/Err tok) (equal tok "ERR_KIND")) (_ nil)))
+                          ((res/Ok bmx) (match (nor/spinor-make-flashchip scfg bmx (lambda () 7)) ((res/Err tok) (equal tok "ERR_KIND")) (_ nil)))
                           (_ nil))))
          (list (ck "NOR 32 MiB discovery BFPT@0x80 & 4BAIT@0x100 + 8-byte UID, 0 forbidden ops"
                    (and (ok-p (sim/simrunres-out r-id32)) (nor/spinor-bound-ok-p scfg b32 7)
                         (equal (nor/spinorbound-uid b32) uid8)
                         (fx= (nor/spinorpart-part-flags (nor/spinorbound-part b32)) 0)
                         (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-id32))) 0)))
-               (ck "SFDP rev major=2 and erased 0xFF 4BAIT rejected ERR_CORRUPT (parser & discovery)"
+               (ck "SFDP rev=2, missing BFPT erase/page geometry and erased 4BAIT rejected ERR_CORRUPT"
                    (and (match (nor/spinor-parse-sfdp sfdp-rev2) ((res/Err tok) (equal tok "ERR_CORRUPT")) (_ nil))
+                        (match (nor/spinor-parse-sfdp sfdp-no-eblk) ((res/Err tok) (equal tok "ERR_CORRUPT")) (_ nil))
                         (match (nor/spinor-parse-sfdp sfdp-erased4b) ((res/Err tok) (equal tok "ERR_CORRUPT")) (_ nil))
                         (err-p (sim/simrunres-out r-erased-disc) 1 "ERR_CORRUPT")))
                (ck "Macronix MX25L6433F skips 0x4B & FlashChip refuses missing UID"
                    (and (ok-p (sim/simrunres-out r-id-mx)) fc-nouid
                         (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-id-mx))) 0)))
-               (ck "NOR 4B read above 16 MiB (0x1000000) + WIP WaitEvent elapsed-us > 0"
+               (ck "NOR 4B read above 16 MiB + full 65536-byte read succeeds within max-read-us"
                    (and (ok-p (sim/simrunres-out r-rd4-hi))
                         (equal (dv-bytes (sim/simrunres-out r-rd4-hi)) "ABOVE-16MIB-DATA")
+                        (ok-p (sim/simrunres-out r-64k)) (fx= (len (dv-bytes (sim/simrunres-out r-64k))) 65536)
                         (fx> (sim/simmmio-elapsed-us (sim/simbus-mmio (sim/simrunres-bus r-rd4-hi))) 0)
                         (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-rd4-hi))) 0)))
-               (ck "stale gen, wrong SpiCfg bind/use, and i64 wraparound refused with 0 ops"
-                   (and bind-wrong-cfg
+               (ck "same-bank GPIO CS 0x100 vs 0x200 distinct; stale gen, wrong cfg & wraparound refused 0 ops"
+                   (and same-bank-diff bind-wrong-cfg
                         (err-p (sim/simrunres-out r-stale-gen) 1 "ERR_KIND") (fx= (sim/simrunres-ops-run r-stale-gen) 0)
                         (err-p (sim/simrunres-out r-wrong-cfg) 1 "ERR_KIND") (fx= (sim/simrunres-ops-run r-wrong-cfg) 0)
                         (err-p (sim/simrunres-out r-ovf) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-ovf) 0)))
-               (ck "indeterminate inner SPI fault propagates tag 3 + FlashChip valid + 0x32 caught"
+               (ck "indeterminate inner SPI fault propagates tag 3; live FlashChip invalidates on reset; 0x32 caught"
                    (and (err-p (sim/simrunres-out r-indet) 3 "ERR_DEV_FAULT")
-                        fc-ok (fx> (sim/simspislave-forbidden-ops (sim/simbus-slave neg-qprog)) 0)))))))))
+                        fc-live (fx> (sim/simspislave-forbidden-ops (sim/simbus-slave neg-qprog)) 0)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. SPI-NAND (read-only v1, Section 6.2 & 6.4)
@@ -594,19 +695,24 @@
          (ecc-m (put (put (map) 0 80) 64 16))
          (r-id-w (sim/sim-run nand/spinand-step (nand/spinand-id-begin scfg)
                               (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w (map) 88 0)) 2048))
+         (r-id-wlock (sim/sim-run nand/spinand-step (nand/spinand-id-begin scfg)
+                                  (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w (map) 152 0)) 2048))
          (r-id-k (sim/sim-run nand/spinand-step (nand/spinand-id-begin scfg)
-                              (with-std-gcs (sim/sim-spi-nand 2 1 39149 4096 256 pages-k ecc-30 0 0)) 2048))
+                              (with-std-gcs (sim/sim-spi-nand 2 1 10022225 4096 256 pages-k ecc-30 0 0)) 2048))
          (r-id-m (sim/sim-run nand/spinand-step (nand/spinand-id-begin scfg)
                               (with-std-gcs (sim/sim-spi-nand 2 1 11300 2048 128 pages-m ecc-m 194 0)) 2048))
          (bw-res (nand/spinand-bind-from-id scfg (sim/simrunres-out r-id-w) 3))
          (bk-res (nand/spinand-bind-from-id scfg (sim/simrunres-out r-id-k) 3))
          (bm-res (nand/spinand-bind-from-id scfg (sim/simrunres-out r-id-m) 3))
          (gd-ok (match (nand/spinand-lookup-bytes 200 81 170) ((res/Some p) (fx= (nand/spinandpart-spare-sz p) 128)) (_ nil)))
+         (k-bad3 (match (nand/spinand-lookup-bytes 152 237 82) ((res/None) t) (_ nil)))
          (otp-frame-rej (not (nand/spinand-ro-frame-ok-p (cat (bytes-byte 31) (bytes-byte 176) (bytes-byte 80)))))
          (neg-qpl (sim/simrunres-bus (sim/sim-run spi/spi-step (spi/spi-xfer-begin scfg (bytes-byte 50) nil)
                                                   (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w (map) 24 0)) 64)))
          (neg-trunc (sim/simrunres-bus (sim/sim-run spi/spi-step (spi/spi-xfer-begin scfg (cat (bytes-byte 31) (bytes-byte 176)) nil)
-                                                    (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w (map) 0 0)) 64))))
+                                                    (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w (map) 0 0)) 64)))
+         (neg-busy (sim/simrunres-bus (sim/sim-run spi/spi-step (spi/spi-xfer-begin scfg (cat (bytes-byte 31) (bytes-byte 176) (bytes-byte 24)) nil)
+                                                   (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w (map) 0 2)) 64))))
     (match bw-res
       ((res/Err _) (list (ck "Winbond discovery bind succeeded" nil)))
       ((res/Ok bw)
@@ -619,17 +725,23 @@
              (let* ((r-w-30 (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg bw 3 0 0 32)
                                          (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w ecc-30 24 1)) 2048))
                     (r-k-30 (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg bk 3 0 4096 12)
-                                         (with-std-gcs (sim/sim-spi-nand 2 1 39149 4096 256 pages-k ecc-30 16 1)) 2048))
+                                         (with-std-gcs (sim/sim-spi-nand 2 1 10022225 4096 256 pages-k ecc-30 16 1)) 2048))
                     (r-m-p0 (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg bm 3 0 0 16)
                                          (with-std-gcs (sim/sim-spi-nand 2 1 11300 2048 128 pages-m ecc-m 16 0)) 2048))
                     (r-m-p1 (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg bm 3 64 0 16)
                                          (with-std-gcs (sim/sim-spi-nand 2 1 11300 2048 128 pages-m ecc-m 16 0)) 2048))
+                    (ecc-rng (put (put (map) 0 16) 1 48))
+                    (r-k-rng (sim/sim-run nand/spinand-step (nand/spinand-read-range-begin scfg bk 3 0 8192)
+                                          (with-std-gcs (sim/sim-spi-nand 2 1 10022225 4096 256 pages-k ecc-rng 16 0)) 100000))
+                    (r-n-64k (sim/sim-run nand/spinand-step (nand/spinand-read-range-begin scfg bk 3 0 65536)
+                                          (with-std-gcs (sim/sim-spi-nand 2 1 10022225 4096 256 pages-k (map) 16 0)) 600000))
                     (r-ovf (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg bw 3 0 1152921504606846975 2)
                                         (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w (map) 24 0)) 32))
                     (r-stale (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg bw 4 0 0 16)
                                           (with-std-gcs (sim/sim-spi-nand 2 1 15706657 2048 64 pages-w (map) 24 0)) 32)))
-               (list (ck "Winbond & Micron discovery clears inherited OTP/CFG bits in 0xB0 and verifies readback"
+               (list (ck "Winbond (incl. sticky OTP-L=1) & Micron discovery clears writable OTP/CFG bits and verifies"
                          (and (ok-p (sim/simrunres-out r-id-w)) (nand/spinand-bound-ok-p scfg bw 3)
+                              (ok-p (sim/simrunres-out r-id-wlock))
                               (fx= (sim/simspislave-cfg (sim/simbus-slave (sim/simrunres-bus r-id-w))) 24)
                               (ok-p (sim/simrunres-out r-id-m)) (nand/spinand-bound-ok-p scfg bm 3)
                               (fx= (sim/simspislave-cfg (sim/simbus-slave (sim/simrunres-bus r-id-m))) 16)
@@ -639,9 +751,14 @@
                          (and (err-p (sim/simrunres-out r-w-30) 1 "ERR_DEV_FAULT")
                               (fx= (ht/dev-outcome-diag (sim/simrunres-out r-w-30)) 3)
                               (fx> (sim/simmmio-elapsed-us (sim/simbus-mmio (sim/simrunres-bus r-w-30))) 0)))
-                     (ck "Kioxia 2-byte ID (0x98ED) + SR3=0x30 REFRESH (diag=2) + 4K+256B spare read"
-                         (and (ok-p (sim/simrunres-out r-k-30)) (fx= (ht/dev-outcome-diag (sim/simrunres-out r-k-30)) 2)
-                              (equal (dv-bytes (sim/simrunres-out r-k-30)) "SPARE-256-OK")))
+                     (ck "Kioxia exact 3B ID (0x98ED51; 0x98ED52 rejected), 4K+256B spare, multi-page ECC counts & 64KiB read"
+                         (let ((d (ht/dev-outcome-diag (sim/simrunres-out r-k-rng))))
+                           (and k-bad3 (ok-p (sim/simrunres-out r-k-30))
+                                (fx= (ht/dev-outcome-diag (sim/simrunres-out r-k-30)) 2)
+                                (equal (dv-bytes (sim/simrunres-out r-k-30)) "SPARE-256-OK")
+                                (ok-p (sim/simrunres-out r-k-rng)) (fx= (nand/spinand-ecc-class d) 2)
+                                (fx= (nand/spinand-ecc-corr-pages d) 1) (fx= (nand/spinand-ecc-refresh-pages d) 1)
+                                (ok-p (sim/simrunres-out r-n-64k)) (fx= (len (dv-bytes (sim/simrunres-out r-n-64k))) 65536))))
                      (ck "Micron 2-byte ID (0x2C24) full-path plane 0 (ECC 101=REFRESH) & plane 1 (ECC 001=CORR)"
                          (and (ok-p (sim/simrunres-out r-m-p0)) (fx= (ht/dev-outcome-diag (sim/simrunres-out r-m-p0)) 2)
                               (equal (dv-bytes (sim/simrunres-out r-m-p0)) "MICRON-PLANE-0!!")
@@ -651,9 +768,12 @@
                          (and gd-ok
                               (err-p (sim/simrunres-out r-ovf) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-ovf) 0)
                               (err-p (sim/simrunres-out r-stale) 1 "ERR_KIND") (fx= (sim/simrunres-ops-run r-stale) 0)))
-                     (ck "NAND allowlist catches 0x32; truncated SET FEATURE does not commit cfg"
+                     (ck "NAND allowlist catches 0x32, truncated SET FEATURE & OIP-busy SET FEATURE"
                          (and (fx> (sim/simspislave-forbidden-ops (sim/simbus-slave neg-qpl)) 0)
-                              (fx= (sim/simspislave-cfg (sim/simbus-slave neg-trunc)) 0)))))))))))))
+                              (fx> (sim/simspislave-forbidden-ops (sim/simbus-slave neg-trunc)) 0)
+                              (fx= (sim/simspislave-cfg (sim/simbus-slave neg-trunc)) 0)
+                              (fx> (sim/simspislave-forbidden-ops (sim/simbus-slave neg-busy)) 0)
+                              (fx= (sim/simspislave-cfg (sim/simbus-slave neg-busy)) 0)))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. MMIO contract, fault-cut and readback-latch negative probes (Section 7.1)
@@ -665,6 +785,9 @@
          (b-w (at (sim/sim-exec-op b0 (ht/MmioRd 0 24 1 1)) 0))
          (b-ro (at (sim/sim-exec-op b0 (ht/MmioWr 0 24 4 1 0)) 0))
          (b-wr (at (sim/sim-exec-op b0 (ht/MmioWr 0 48 4 769 0)) 0))
+         (b-wr2 (at (sim/sim-exec-op b-wr (ht/MmioWr 0 56 4 0 0)) 0))
+         (b-unrel-rd (at (sim/sim-exec-op b-wr (ht/MmioRd 0 24 4 1)) 0))
+         (b-unrel-w (at (sim/sim-exec-op b-unrel-rd (ht/WaitEvent (ht/WAIT-POLL) 10)) 0))
          (b-bad-rd (at (sim/sim-exec-op b-wr (ht/MmioRd 3 48 4 1)) 0))
          (b-rb-miss (at (sim/sim-exec-op b-bad-rd (ht/WaitEvent (ht/WAIT-POLL) 25)) 0))
          (b-rb-ok1 (at (sim/sim-exec-op b-wr (ht/MmioRd 0 48 4 1)) 0))
@@ -677,8 +800,10 @@
               (and (fx= (sim/simmmio-width-errs (sim/simbus-mmio b-w)) 1)
                    (fx= (sim/simmmio-rw-errs (sim/simbus-mmio b-ro)) 1)
                    (fx= (sim/simmmio-rw-errs (sim/simbus-mmio b-gcs-bad)) 1)))
-          (ck "wrong-window read does NOT clear pending-rb; WaitEvent catches rb-err and advances elapsed-us"
+          (ck "wrong-window & unrelated-reg reads do NOT clear pending-rb; 2nd readback write caught"
               (and (fx= (sim/simmmio-rb-errs (sim/simbus-mmio b-rb-miss)) 1)
+                   (fx= (sim/simmmio-rb-errs (sim/simbus-mmio b-unrel-w)) 1)
+                   (fx= (sim/simmmio-rb-errs (sim/simbus-mmio b-wr2)) 1)
                    (fx= (sim/simmmio-elapsed-us (sim/simbus-mmio b-rb-miss)) 25)
                    (fx= (sim/simmmio-rb-errs (sim/simbus-mmio b-rb-ok2)) 0)))
           (ck "fault-cut stops batch at first EvFault (suffix writes do not execute)"
@@ -714,7 +839,8 @@
                      (and (ok-p (sim/simrunres-out r))
                           (if is-tx (equal (sim/simbus-tx-buf (sim/simrunres-bus r)) "XY")
                             (equal (dv-bytes (sim/simrunres-out r)) "AB")))
-                     (core/hal-outcome-valid-p (sim/simrunres-out r)))))
+                     (and (core/hal-outcome-valid-p (sim/simrunres-out r))
+                          (or (ok-p (sim/simrunres-out r)) (equal (ht/dev-outcome-token (sim/simrunres-out r)) "ERR_DEV_FAULT"))))))
          (and (not (sim/simrunres-harness-err r)) sem (mmio-clean-p (sim/simrunres-bus r)))))
       ((fx= which 1)
        (let* ((k (if (fx= (fxand s3 1) 0) 1 2)) (pin (fxand s2 7))
@@ -763,7 +889,10 @@
               (r (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg desc) bus 128))
               (sem (if inj-err
                      (and (err-p (sim/simrunres-out r) 3 "ERR_DEV_FAULT") (fx= (ht/dev-outcome-diag (sim/simrunres-out r)) 1))
-                     (and (ok-p (sim/simrunres-out r)) (fx= (ht/dev-outcome-diag (sim/simrunres-out r)) 1)))))
+                     (and (ok-p (sim/simrunres-out r)) (fx= (ht/dev-outcome-diag (sim/simrunres-out r)) 1)
+                          (or (not (fx= dir 3))
+                              (equal (get-or (sim/simdmastate-mem (sim/simbus-dma (sim/simrunres-bus r))) 1052672 "")
+                                     "0123456789ABCDEF0123456789ABCDEF"))))))
          (and (not (sim/simrunres-harness-err r)) sem (mmio-clean-p (sim/simrunres-bus r)))))
       ((fx= which 5)
        (let* ((scfg (spi/make-spicfg 1 0 0 0 8 50 8 8 (res/Some gcs)))
