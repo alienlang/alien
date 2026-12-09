@@ -382,7 +382,7 @@ def xav_amir_jtbl_bounds_err(ins: list[Any], st: XaiAmirSt, tlbl: str, span: int
 # Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 # Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 # raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-# rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+# rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 # local
 def xav_amir_rt_core_allow_p(lbl: str) -> bool:
     if (al_len(lbl) < 6):
@@ -1136,7 +1136,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_to_f32_vec") or
             al_equal(nm, "rt_b_bytes_crc32c") or
             al_equal(nm, "rt_b_bytes_keccak_absorb") or
-            al_equal(nm, "rt_b_bytes_blake2b")):
+            al_equal(nm, "rt_b_bytes_blake2b") or
+            al_equal(nm, "rt_b_bytes_modexp_ct")):
             return 3
         elif (al_equal(nm, "rt_b_bytes_find_byte_in") or
             al_equal(nm, "rt_b_bytes_xxh32") or
@@ -1927,7 +1928,8 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_str_range_to_str") or
         al_equal(tgt, "rt_str_range_to_sym") or
         al_equal(tgt, "rt_crc32c_hw") or
-        al_equal(tgt, "rt_sha256_blocks_shani")):
+        al_equal(tgt, "rt_sha256_blocks_shani") or
+        al_equal(tgt, "rt_sha1_blocks_shani")):
         return 3
     elif (al_equal(tgt, "rt_map_get_str_range") or
         al_equal(tgt, "rt_str_range_eq") or

@@ -736,8 +736,22 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
         int64_t{4},
         ((o == int64_t{2}) ? "udiv (variable-latency divide)" : "sdiv (variable-latency divide)")
       );
-    } else if (((o >= int64_t{8}) && (o <= int64_t{11})) || ((o >= int64_t{16}) && (o <= int64_t{23}))) {
-      return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "shiftv/crc32");
+    } else if ((o >= int64_t{8}) && (o <= int64_t{11})) {
+      if (rm == int64_t{31}) {
+        return xcl_a4(xcl_az(rd), xcl_az(rn), "shiftv");
+      } else {
+        return al_vec_set(xcl_ins(
+          int64_t{4},
+          int64_t{17},
+          xcl_az(rd),
+          xav_append_fast(xcl_az(rn), al_list(rm)),
+          nullptr,
+          int64_t{-1},
+          "shiftv"
+        ), int64_t{9}, rm);
+      }
+    } else if ((o >= int64_t{16}) && (o <= int64_t{23})) {
+      return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "crc32");
     } else {
       return xcl_bad(int64_t{4}, "unmodeled 2-source");
     }
@@ -950,10 +964,14 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
       al_if((xcl_ab(w, int64_t{12}, int64_t{5}) < int64_t{6}), [&]() { return al_list(rd, rn); }, [&]() { return al_list(rn); }),
       "aes"
     );
-  } else if ((w & int64_t{4280323072LL}) == int64_t{1577058304}) {
-    return xcl_a4(al_list(rd), al_list(rd, rn, rm), "sha256 3-reg");
-  } else if ((w & int64_t{4294839296LL}) == int64_t{1579681792}) {
-    return xcl_a4(al_list(rd), al_list(rd, rn), "sha256su0");
+  } else if (((w & int64_t{4292905984LL}) == int64_t{1577058304}) &&
+    (xcl_ab(w, int64_t{12}, int64_t{3}) <= int64_t{6})) {
+    return xcl_a4(al_list(rd), al_list(rd, rn, rm), "sha 3-reg");
+  } else if ((w & int64_t{4294966272LL}) == int64_t{1579681792}) {
+    return xcl_a4(al_list(rd), al_list(rn), "sha1h");
+  } else if (((w & int64_t{4294966272LL}) == int64_t{1579685888}) ||
+    ((w & int64_t{4294966272LL}) == int64_t{1579689984})) {
+    return xcl_a4(al_list(rd), al_list(rd, rn), "sha1su1/sha256su0");
   } else if ((w & int64_t{4292934656LL}) == int64_t{3462433792LL}) {
     return xcl_a4(al_list(rd), al_list(rn, rm), "rax1");
   } else if (((w & int64_t{4292931584LL}) == int64_t{3462430720LL}) &&
@@ -1527,7 +1545,11 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     al_list("x86-64", "66eb00 c3", nullptr, "operand-size prefixed"),
     al_list("x86-64", "66c3", nullptr, "operand-size prefixed"),
     al_list("x86-64", "f3c3", true, ""),
-    al_list("x86-64", "31c9 480f8500000000 c3", true, "")
+    al_list("x86-64", "31c9 480f8500000000 c3", true, ""),
+    al_list("x86-64", "488b0f 48d3e0 c3", nullptr, "secret variable shift count"),
+    al_list("x86-64", "b903000000 488b07 48d3e0 c3", true, ""),
+    al_list("aarch64", "020040f9 2020c29a c0035fd6", nullptr, "secret variable shift count"),
+    al_list("aarch64", "010040f9 620080d2 2020c29a c0035fd6", true, "")
   );
 }
 

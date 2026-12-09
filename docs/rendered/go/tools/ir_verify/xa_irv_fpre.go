@@ -2155,6 +2155,16 @@ func xavFpKnownStubP(nm string) bool {
 		alEqual(nm, "rt_fe25519_sub_hw") ||
 		alEqual(nm, "rt_p256_add_hw") ||
 		alEqual(nm, "rt_p256_sub_hw") ||
+		alEqual(nm, "rt_p256_dbl_hw") ||
+		alEqual(nm, "rt_p256_madd_hw") ||
+		alEqual(nm, "rt_fe25519_ed_dbl_hw") ||
+		alEqual(nm, "rt_fe25519_ed_add_hw") ||
+		alEqual(nm, "rt_ecc_lookup_hw") ||
+		alEqual(nm, "rt_modexp_hw_probe") ||
+		alEqual(nm, "rt_mont_mul_hw") ||
+		alEqual(nm, "rt_mont_sqr_hw") ||
+		alEqual(nm, "rt_mont_gather_hw") ||
+		alEqual(nm, "rt_mont_rmodn_hw") ||
 		alEqual(nm, "rt_ffi_bmi2_probe") ||
 		alEqual(nm, "rt_ffi_leb128_dec_bmi2") ||
 		alEqual(nm, "rt_ffi_leb128_enc_bmi2") ||

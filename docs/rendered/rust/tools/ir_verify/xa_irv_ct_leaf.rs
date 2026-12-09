@@ -683,6 +683,8 @@ pub fn xcl_step(st: Val, ins: Val, av: Val) -> Val {
             xcl_finish(st, ins, xcl_norm(gv), av, (if (gv == 2) { cons("bit scan of a secret operand", e0) } else { e0 }))
         } else if (op == 16) {
             xcl_finish(st, ins, (if (xcl_k(gv) == 1) { xcl_pv(al_at(ins, 9)) } else { xcl_norm(gv) }), av, e0)
+        } else if (op == 17) {
+            xcl_finish(st, ins, xcl_norm(gv), av, (if (xcl_rv(st, al_at(ins, 9)) == 2) { cons("secret variable shift count", e0) } else { e0 }))
         } else {
             xcl_finish(st, ins, xcl_add2_v(xcl_rv(st, head(al_at(ins, 3))), xcl_rv(st, nth(1, al_at(ins, 3)))), av, e0)
         }
@@ -1100,7 +1102,16 @@ pub fn xcl_x64_ecc_leaves() -> Val {
         "rt_p256_mont_mul_hw",
         "rt_p256_mont_sq_hw",
         "rt_p256_add_hw",
-        "rt_p256_sub_hw"
+        "rt_p256_sub_hw",
+        "rt_p256_dbl_hw",
+        "rt_p256_madd_hw",
+        "rt_fe25519_ed_dbl_hw",
+        "rt_fe25519_ed_add_hw",
+        "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw"
     ]
 }
 
@@ -1120,6 +1131,7 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_sha512_blocks_hw", 2, 0],
             vec!["rt_keccak1x_hw", 2, 0],
             vec!["rt_sha256_blocks_shani", 2, 0],
+            vec!["rt_sha1_blocks_shani", 2, 0],
             vec!["rt_ntt_a64", 2, 0],
             vec!["rt_pqmul_a64", 2, 0]
         ]
@@ -1137,10 +1149,11 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_keccak4x_hw", 2, 0],
             vec!["rt_ntt_avx2", 2, 4],
             vec!["rt_pqmul_avx2", 2, 2],
-            vec!["rt_sha256_blocks_shani", 2, 0]
+            vec!["rt_sha256_blocks_shani", 2, 0],
+            vec!["rt_sha1_blocks_shani", 2, 0]
         ]
     };
-    if ((arch == "x86-64") && (name == "rt_ecc_hw_probe")) {
+    if ((arch == "x86-64") && ((name == "rt_ecc_hw_probe") || (name == "rt_modexp_hw_probe"))) {
         vec![0, 0]
     } else if ((arch == "x86-64") && al_truthy(&(member(name, xcl_x64_ecc_leaves())))) {
         vec![3, 0]
@@ -1179,6 +1192,7 @@ pub fn xcl_known_leaves(arch: String) -> Val {
             "rt_sha512_blocks_hw",
             "rt_keccak1x_hw",
             "rt_sha256_blocks_shani",
+            "rt_sha1_blocks_shani",
             "rt_ntt_a64",
             "rt_pqmul_a64"
         ]
@@ -1198,7 +1212,9 @@ pub fn xcl_known_leaves(arch: String) -> Val {
                 "rt_ntt_avx2",
                 "rt_pqmul_avx2",
                 "rt_sha256_blocks_shani",
-                "rt_ecc_hw_probe"
+                "rt_sha1_blocks_shani",
+                "rt_ecc_hw_probe",
+                "rt_modexp_hw_probe"
             ],
             xcl_x64_ecc_leaves()
         )
@@ -1289,7 +1305,11 @@ pub fn xcl_audit(code: String, p: i64, size: i64, addr: i64, arch: String, sym_2
     let pk = al_at(pol, 0);
     let av = xcl_av(arch, pk);
     let ctxk = (if (arch == "aarch64") { 0 } else { 7 });
-    let st0 = xcl_init_st(al_at(av, 0), (if (pk == 1) { vec![cons(ctxk, 3)] } else { None }));
+    let init_regs = (if (pk == 1) { vec![cons(ctxk, 3)] } else { (if ((arch == "x86-64") &&
+        ((sym_2 == "rt_p256_madd_hw") ||
+            (sym_2 == "rt_fe25519_ed_add_hw") ||
+            (sym_2 == "rt_mont_gather_hw"))) { vec![cons(2, 2)] } else { (if ((arch == "x86-64") && (sym_2 == "rt_ecc_lookup_hw")) { vec![cons(8, 2)] } else { None }) }) });
+    let st0 = xcl_init_st(al_at(av, 0), init_regs);
     let extra = (if (pol.len() > 2) { al_at(pol, 2) } else { None });
     let strict_cc = al_eq(extra, sym("strict-cc"));
     let cc_sig = if al_truthy(&(strict_cc)) {
@@ -1677,7 +1697,12 @@ pub fn xcl_x86_grp2(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, 
         if (al_wrap((p0 + n)) > end) {
             xcl_bad(0, "truncated")
         } else {
-            xcl_eop(n, 0, mr, vec![ek], (if al_truthy(&(byte)) { 1 } else { xcl_ow(pf, rex) }), true, true, vec![80], (if (b >= 210) { vec![1, 80] } else { vec![80] }), "shift")
+            let ins = xcl_eop(n, (if (b >= 210) { 17 } else { 0 }), mr, vec![ek], (if al_truthy(&(byte)) { 1 } else { xcl_ow(pf, rex) }), true, true, vec![80], (if (b >= 210) { vec![1, 80] } else { vec![80] }), "shift");
+            if (b >= 210) {
+                vec_set(ins, 9, 1)
+            } else {
+                ins
+            }
         }
     }
 }
@@ -2049,7 +2074,7 @@ pub fn xcl_x86_adx(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) -
     }
 }
 
-/// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+/// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 pub fn xcl_x86_0f38(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) -> Val {
     if (q >= end) {
         xcl_bad(0, "truncated")
@@ -2063,6 +2088,8 @@ pub fn xcl_x86_0f38(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) 
             xcl_xop(code, p0, q, end, rex, 1, 16, 0, "aesimc", None, None, None)
         } else if ((pf == 1) && (b == 23)) {
             xcl_xop(code, p0, q, end, rex, 3, 16, 0, "ptest", None, None, None)
+        } else if ((pf == 0) && ((b == 200) || (b == 201) || (b == 202))) {
+            xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sha1", None, None, None)
         } else if ((pf == 0) && (b == 203)) {
             xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sha256rnds2", None, None, vec![16])
         } else if ((pf == 0) && ((b == 204) || (b == 205))) {
@@ -2073,7 +2100,7 @@ pub fn xcl_x86_0f38(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) 
     }
 }
 
-/// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw).
+/// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
 pub fn xcl_x86_0f3a(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) -> Val {
     if (q >= end) {
         xcl_bad(0, "truncated")
@@ -2083,6 +2110,8 @@ pub fn xcl_x86_0f3a(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) 
             xcl_xop(code, p0, q, end, rex, 0, 16, 1, "sse3a", None, None, None)
         } else if ((pf == 1) && (b == 223)) {
             xcl_xop(code, p0, q, end, rex, 1, 16, 1, "aeskeygenassist", None, None, None)
+        } else if ((pf == 0) && (b == 204)) {
+            xcl_xop(code, p0, q, end, rex, 0, 16, 1, "sha1rnds4", None, None, None)
         } else {
             xcl_bad(al_wrap((al_wrap((q - p0)) + 1)), concat("unknown opcode 0x0f 0x3a 0x", xcl_hex(b)))
         }

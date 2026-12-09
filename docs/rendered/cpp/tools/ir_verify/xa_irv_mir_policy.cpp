@@ -1001,7 +1001,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 /// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 /// raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 // local
 [[nodiscard]] bool xav_amir_rt_core_allow_p(std::string lbl) {
   if (al_len(lbl) < int64_t{6}) {
@@ -1881,7 +1881,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_to_f32_vec") ||
         al_equal(nm, "rt_b_bytes_crc32c") ||
         al_equal(nm, "rt_b_bytes_keccak_absorb") ||
-        al_equal(nm, "rt_b_bytes_blake2b")) {
+        al_equal(nm, "rt_b_bytes_blake2b") ||
+        al_equal(nm, "rt_b_bytes_modexp_ct")) {
         return int64_t{3};
       } else if (al_equal(nm, "rt_b_bytes_find_byte_in") ||
         al_equal(nm, "rt_b_bytes_xxh32") ||
@@ -2798,7 +2799,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(tgt, "rt_str_range_to_str") ||
     al_equal(tgt, "rt_str_range_to_sym") ||
     al_equal(tgt, "rt_crc32c_hw") ||
-    al_equal(tgt, "rt_sha256_blocks_shani")) {
+    al_equal(tgt, "rt_sha256_blocks_shani") ||
+    al_equal(tgt, "rt_sha1_blocks_shani")) {
     return int64_t{3};
   } else if (al_equal(tgt, "rt_map_get_str_range") ||
     al_equal(tgt, "rt_str_range_eq") ||

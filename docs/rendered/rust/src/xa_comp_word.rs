@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -102,6 +102,8 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
     } else if (name == "bytes-blake2b-param") {
         vec![5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"]
+    } else if (name == "bytes-modexp-ct") {
+        vec![3, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"]
     } else if (name == "bytes-keccak-absorb") {
         vec![3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     } else if (name == "bytes-keccak-sponge") {
@@ -251,6 +253,11 @@ pub fn xa_word_hmac_keyed_p(hn: Val, argc: Val) -> Val {
     }
 }
 
+/// The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
+pub fn xa_word_modexp_p(hn: Val, argc: Val) -> Val {
+    ((hn == "bytes-modexp-ct") && (argc == 3))
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 /// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 /// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -299,6 +306,8 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
     } else if al_truthy(&(xa_word_sha1_p(hn, argc))) {
         "str"
     } else if al_truthy(&(xa_word_hmac_keyed_p(hn, argc))) {
+        "str"
+    } else if al_truthy(&(xa_word_modexp_p(hn, argc))) {
         "str"
     } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
         "i64-vec"
@@ -361,6 +370,8 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
     } else if al_truthy(&(xa_word_sha1_p(hn, argc))) {
         "str"
     } else if al_truthy(&(xa_word_hmac_keyed_p(hn, argc))) {
+        "str"
+    } else if al_truthy(&(xa_word_modexp_p(hn, argc))) {
         "str"
     } else if ((argc == 4) && (hn == "i64-vec-ntt")) {
         if (idx == 0) {
@@ -468,6 +479,7 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_hmac_sha256_mac",
         "rt_b_bytes_blake2b",
         "rt_b_bytes_blake2b_param",
+        "rt_b_bytes_modexp_ct",
         "rt_b_bytes_keccak_f1600_4x",
         "rt_b_bytes_keccak_xof4x"
     ))) {
@@ -650,13 +662,14 @@ pub fn xa_word_ntt_rt_p(rtn: Val) -> Val {
     )
 }
 
-/// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+/// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
 /// Adler-32 combine, and the IEEE CRC-32 HW leaf.
 pub fn xa_word_rt_arity3_p(rtn: Val) -> Val {
     xa_str_in(
         rtn,
         "rt_b_bytes_keccak_absorb",
         "rt_b_bytes_blake2b",
+        "rt_b_bytes_modexp_ct",
         "rt_b_adler32_combine",
         "rt_crc32_ieee_hw"
     )
@@ -727,6 +740,7 @@ pub fn xa_word_abi_selftest() -> Val {
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", 2))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_init", 1))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", 2))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_modexp_ct", 3))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", 4))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", 4))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_adler32_update", 4))) &&

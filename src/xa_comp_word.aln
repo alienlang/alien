@@ -56,6 +56,7 @@
     ((equal name "bytes-hmac-sha256-mac") (list 2 "rt_b_bytes_hmac_sha256_mac" "rt_clo_bytes_hmac_sha256_mac"))
     ((equal name "bytes-blake2b") (list 3 "rt_b_bytes_blake2b" "rt_clo_bytes_blake2b"))
     ((equal name "bytes-blake2b-param") (list 5 "rt_b_bytes_blake2b_param" "rt_clo_bytes_blake2b_param"))
+    ((equal name "bytes-modexp-ct") (list 3 "rt_b_bytes_modexp_ct" "rt_clo_bytes_modexp_ct"))
     ((equal name "bytes-keccak-absorb") (list 3 "rt_b_bytes_keccak_absorb" "rt_clo_bytes_keccak_absorb"))
     ((equal name "bytes-keccak-sponge") (list 4 "rt_b_bytes_keccak_sponge" "rt_clo_bytes_keccak_sponge"))
     ((equal name "bytes-keccak-f1600-4x") (list 1 "rt_b_bytes_keccak_f1600_4x" "rt_clo_bytes_keccak_f1600_4x"))
@@ -142,6 +143,10 @@
     ((equal hn "bytes-hmac-sha256-mac") (equal argc 2))
     (t nil)))
 
+;; The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
+(def xa-word-modexp-p (hn argc)
+  (and (equal hn "bytes-modexp-ct") (equal argc 3)))
+
 ;; Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 ;; f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 ;; XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -167,6 +172,7 @@
     ((xa-word-blake2b-p hn argc) "str")
     ((xa-word-sha1-p hn argc) "str")
     ((xa-word-hmac-keyed-p hn argc) "str")
+    ((xa-word-modexp-p hn argc) "str")
     ((and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul" "i64-vec-ecc")) "i64-vec")
     ((or (and (equal argc 4) (xa-str-in hn "crc32-ieee-str" "crc32-ieee-u8-vec" "adler32-update"))
          (and (equal argc 3) (equal hn "adler32-combine"))) 1)
@@ -190,6 +196,7 @@
     ((xa-word-blake2b-p hn argc) (if (equal idx 1) 1 "str"))
     ((xa-word-sha1-p hn argc) "str")
     ((xa-word-hmac-keyed-p hn argc) "str")
+    ((xa-word-modexp-p hn argc) "str")
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) (if (equal idx 0) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-pqmul")) (if (fx< idx 3) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-ecc")) (cond ((equal idx 0) "i64-vec") ((equal idx 1) "str") (t 1)))
@@ -234,7 +241,7 @@
                     "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge"
                     "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_sha1" "rt_b_bytes_hmac_sha1"
                     "rt_b_bytes_hmac_sha256_init" "rt_b_bytes_hmac_sha256_mac"
-                    "rt_b_bytes_blake2b" "rt_b_bytes_blake2b_param"
+                    "rt_b_bytes_blake2b" "rt_b_bytes_blake2b_param" "rt_b_bytes_modexp_ct"
                     "rt_b_bytes_keccak_f1600_4x" "rt_b_bytes_keccak_xof4x")
      "string")
     ((or (xa-word-rt-bitop-p rtn)
@@ -303,10 +310,11 @@
   (xa-str-in rtn "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul"
              "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
 
-;; Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+;; Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
 ;; Adler-32 combine, and the IEEE CRC-32 HW leaf.
 (def xa-word-rt-arity3-p (rtn)
-  (xa-str-in rtn "rt_b_bytes_keccak_absorb" "rt_b_bytes_blake2b" "rt_b_adler32_combine" "rt_crc32_ieee_hw"))
+  (xa-str-in rtn "rt_b_bytes_keccak_absorb" "rt_b_bytes_blake2b" "rt_b_bytes_modexp_ct" "rt_b_adler32_combine"
+                 "rt_crc32_ieee_hw"))
 
 ;; Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
 (def xa-word-rt-arity5-p (rtn)
@@ -346,6 +354,7 @@
            (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha1" 2)
            (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha256_init" 1)
            (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha256_mac" 2)
+           (xa-word-abi-arity-ok-p "rt_b_bytes_modexp_ct" 3)
            (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_str" 4)
            (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_u8_vec" 4)
            (xa-word-abi-arity-ok-p "rt_b_adler32_update" 4)

@@ -3310,6 +3310,8 @@ function xaBeA64TrampCpuDetectIr(): unknown {
     [sym("cbnz"), 9n, ".La_cpu_sha_off"],
     [sym("cbz"), 6n, ".La_cpu_sha_st"],
     [sym("tbz"), 8n, 6n, ".La_cpu_sha_off"],
+    [sym("movz"), 6n, 2n, 0n],
+    [sym("tbz"), 8n, 5n, ".La_cpu_sha_st"],
     [sym("movz"), 6n, 1n, 0n],
     [sym("b"), ".La_cpu_sha_st"],
     [sym("lbl"), ".La_cpu_sha_off"],
