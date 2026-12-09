@@ -684,7 +684,9 @@ private func xaRtShaniNeededP(_ rtNames: Any?) -> Any? {
     return ((xaSbHasP("rt_w1d_sha256_block", rtNames)) != nil ||
         (xaSbHasP("rt_w1d_sha_update", rtNames)) != nil ||
         (xaSbHasP("rt_sha256_raw", rtNames)) != nil ||
-        (xaSbHasP("rt_hmac_sha256_raw", rtNames)) != nil)
+        (xaSbHasP("rt_hmac_sha256_raw", rtNames)) != nil ||
+        (xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames)) != nil ||
+        (xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames)) != nil)
 }
 
 /// Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.

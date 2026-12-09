@@ -1,0 +1,179 @@
+;;; Constant-time reusable keyed HMAC-SHA256 midstate builtin verification
+;;; (`bytes-hmac-sha256-init` and `bytes-hmac-sha256-mac`): all 7 RFC 4231 test vectors,
+;;; 330 boundary-length pairs + 400 deterministic random `(key_len 0..192, msg_len 0..2048)` pairs
+;;; verified equal to single-shot `hmac-sha256`, 64 KiB inputs, arena/GC paths, closures, and error checks.
+(import crypto :as c)
+
+;; Non-periodic binary pattern for differential length and key sweeps.
+(def- pattern ((buf !strbuf) (i i64) (n i64)) -> str
+  (if (fx= i n)
+    (strbuf-to-str buf)
+    (pattern (strbuf-push-byte! buf (fxand (fx+ (fx+ (fx* i 73) (fx* (fxshr i 8) 19)) 37) 255)) (fx+ i 1) n)))
+
+;; Construct a byte string of consecutive bytes [lo, lo + n).
+(def- range-bytes ((buf !strbuf) (lo i64) (i i64) (n i64)) -> str
+  (if (fx= i n) (strbuf-to-str buf) (range-bytes (strbuf-push-byte! buf (fx+ lo i)) lo (fx+ i 1) n)))
+
+;; Construct a string of n copies of byte b.
+(def- rep-byte ((buf !strbuf) (b i64) (n i64)) -> str
+  (if (fx= n 0) (strbuf-to-str buf) (rep-byte (strbuf-push-byte! buf b) b (fx- n 1))))
+
+;; Deterministic 30-bit LCG step for reproducible fuzzing.
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))
+
+;; Assert exact equality of two strings, failing immediately with label on mismatch.
+(def- check ((label str) (want str) (got str)) -> bool
+  (if (equal want got) t (error (cat label ": HMAC-SHA256 keyed mismatch want=" want " got=" got))))
+
+;; Verify one (key, msg) pair using a precomputed midstate st against single-shot hmac-sha256 and optional hex KAT.
+(def- check-pair ((label str) (key str) (st str) (msg str) (want-hex str)) -> bool
+  (let ((got (bytes-hmac-sha256-mac st msg))
+        (ref (hmac-sha256 key msg)))
+    (check (cat label "-stlen") "64" (str (len st)))
+    (check (cat label "-maclen") "32" (str (len got)))
+    (check (cat label "-eq") ref got)
+    (if (fx> (len want-hex) 0)
+      (check (cat label "-kat") want-hex (c/hex-encode got))
+      t)))
+
+;; Verify all 7 RFC 4231 HMAC-SHA256 known-answer test vectors, midstate reuse, and first-class closures.
+(def- check-rfc4231 () -> bool
+  (let* ((k1 (rep-byte (strbuf-new 20) 11 20))
+         (st1 (bytes-hmac-sha256-init k1))
+         (st2 (bytes-hmac-sha256-init "Jefe"))
+         (k3 (rep-byte (strbuf-new 20) 170 20))
+         (d3 (rep-byte (strbuf-new 50) 221 50))
+         (k4 (range-bytes (strbuf-new 25) 1 0 25))
+         (d4 (rep-byte (strbuf-new 50) 205 50))
+         (k5 (rep-byte (strbuf-new 20) 12 20))
+         (st5 (bytes-hmac-sha256-init k5))
+         (k6 (rep-byte (strbuf-new 131) 170 131))
+         (st6 (bytes-hmac-sha256-init k6))
+         (m6 "Test Using Larger Than Block-Size Key - Hash Key First")
+         (m7
+           "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."))
+    (check-pair "rfc4231-tc1" k1 st1 "Hi There" "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+    (check-pair "rfc4231-tc2" "Jefe" st2 "what do ya want for nothing?"
+      "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    (check-pair "rfc4231-tc3" k3 (bytes-hmac-sha256-init k3) d3
+      "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+    (check-pair "rfc4231-tc4" k4 (bytes-hmac-sha256-init k4) d4
+      "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")
+    (check "rfc4231-tc5-trunc" "a3b6167473100ee06e0c796c2955552b"
+      (sub (c/hex-encode (bytes-hmac-sha256-mac st5 "Test With Truncation")) 0 32))
+    (check-pair "rfc4231-tc5-eq" k5 st5 "Test With Truncation" "")
+    (check-pair "rfc4231-tc6" k6 st6 m6 "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    (check-pair "rfc4231-tc7-reuse" k6 st6 m7 "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+    (check-pair "rfc4231-tc6-recheck" k6 st6 m6 "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    (check-pair "alias-state-eq-msg" k1 st1 st1 "")
+    (check "closure-init" st1 (funcall bytes-hmac-sha256-init k1))
+    (check "closure-mac" (bytes-hmac-sha256-mac st1 "Hi There") (funcall bytes-hmac-sha256-mac st1 "Hi There"))))
+
+;; Sweep all boundary message lengths for one key and its precomputed midstate.
+(def- sweep-msgs ((p2048 str) (k str) (st str) (mlens (list i64)) (cnt i64)) -> i64
+  (if (null mlens)
+    cnt
+    (let* ((ml (car mlens))
+           (m (if (fx= ml 0) "" (sub p2048 (fx- 2048 ml) 2048)))
+           (got (bytes-hmac-sha256-mac st m))
+           (ref (hmac-sha256 k m)))
+      (if (and (fx= (len got) 32) (equal got ref))
+        (sweep-msgs p2048 k st (cdr mlens) (fx+ cnt 1))
+        (error (cat "boundary mismatch klen=" (str (len k)) " mlen=" (str ml)))))))
+
+;; Sweep all boundary key lengths across all boundary message lengths.
+(def- sweep-keys ((p2048 str) (klens (list i64)) (mlens (list i64)) (cnt i64)) -> i64
+  (if (null klens)
+    cnt
+    (let* ((kl (car klens))
+           (k (sub p2048 0 kl))
+           (st (bytes-hmac-sha256-init k)))
+      (if (not (fx= (len st) 64))
+        (error (cat "init state len mismatch for klen=" (str kl)))
+        (sweep-keys p2048 (cdr klens) mlens (sweep-msgs p2048 k st mlens cnt))))))
+
+;; Run n deterministic PRNG pairs reusing each midstate over two messages (2*n checks total).
+(def- sweep-random ((p2048 str) (seed i64) (i i64) (n i64) (cnt i64)) -> i64
+  (if (fx= i n)
+    cnt
+    (let* ((s1 (rng-next seed))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (kl (fxmod s1 193))
+           (koff (fxmod s2 (fx- 2048 kl)))
+           (ml1 (fxmod s3 2049))
+           (ml2 (fxmod s4 2049))
+           (k (sub p2048 koff (fx+ koff kl)))
+           (st (bytes-hmac-sha256-init k))
+           (m1 (sub p2048 (fx- 2048 ml1) 2048))
+           (m2 (sub p2048 0 ml2))
+           (g1 (bytes-hmac-sha256-mac st m1))
+           (g2 (bytes-hmac-sha256-mac st m2)))
+      (if (and (fx= (len st) 64) (equal g1 (hmac-sha256 k m1)) (equal g2 (hmac-sha256 k m2)))
+        (sweep-random p2048 s4 (fx+ i 1) n (fx+ cnt 2))
+        (error (cat "random mismatch iter=" (str i) " kl=" (str kl) " ml1=" (str ml1) " ml2=" (str ml2)))))))
+
+;; Verify 64 KiB+ inputs and with-arena allocation paths against single-shot hmac-sha256.
+(def- check-large-and-arena () -> bool
+  (let* ((p65537 (pattern (strbuf-new 65537) 0 65537))
+         (p65536 (sub p65537 0 65536))
+         (p65535 (sub p65537 0 65535))
+         (k32 (sub p65537 0 32))
+         (k131 (sub p65537 0 131))
+         (st32 (bytes-hmac-sha256-init k32))
+         (st131 (bytes-hmac-sha256-init k131)))
+    (check-pair "large-k32-65535" k32 st32 p65535 "")
+    (check-pair "large-k32-65536" k32 st32 p65536 "")
+    (check-pair "large-k32-65537" k32 st32 p65537 "")
+    (check-pair "large-k131-65536" k131 st131 p65536 "")
+    (check-pair "large-k131-65537" k131 st131 p65537 "")
+    (let ((ok (with-arena
+                (let* ((ast (bytes-hmac-sha256-init k131))
+                       (amac (bytes-hmac-sha256-mac ast p65536)))
+                  (if (and (fx= (len ast) 64) (equal amac (hmac-sha256 k131 p65536))) "ok" "bad")))))
+      (check "arena-path" "ok" ok))))
+
+;; Assert that a thunk raises a runtime error via xa-try whose formatted message contains needle.
+(def- assert-fails ((label str) (needle str) (thunk (fn () str))) -> bool !try
+  (let* ((r (xa-try thunk))
+         (txt (format-sexp r)))
+    (if (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find txt needle 0) 0))
+      t
+      (error (cat label ": expected error containing " needle ", got " txt)))))
+
+;; Verify invalid midstate lengths and non-string dynamic arguments fail cleanly.
+(def- check-errors () -> bool !try
+  (let ((st (bytes-hmac-sha256-init "key"))
+        (s32 (rep-byte (strbuf-new 32) 1 32))
+        (s63 (rep-byte (strbuf-new 63) 2 63))
+        (s65 (rep-byte (strbuf-new 65) 3 65))
+        (s128 (rep-byte (strbuf-new 128) 4 128)))
+    (assert-fails "st-len-0" "state must be 64 bytes" (lambda () -> str (bytes-hmac-sha256-mac "" "msg")))
+    (assert-fails "st-len-32" "state must be 64 bytes" (lambda () -> str (bytes-hmac-sha256-mac s32 "msg")))
+    (assert-fails "st-len-63" "state must be 64 bytes" (lambda () -> str (bytes-hmac-sha256-mac s63 "msg")))
+    (assert-fails "st-len-65" "state must be 64 bytes" (lambda () -> str (bytes-hmac-sha256-mac s65 "msg")))
+    (assert-fails "st-len-128" "state must be 64 bytes" (lambda () -> str (bytes-hmac-sha256-mac s128 "msg")))
+    (assert-fails "init-not-str" "Expected string"
+      (lambda () -> str (str (apply bytes-hmac-sha256-init (list 42)))))
+    (assert-fails "mac-st-not-str" "Expected string"
+      (lambda () -> str (str (apply bytes-hmac-sha256-mac (list 42 "msg")))))
+    (assert-fails "mac-msg-not-str" "Expected string"
+      (lambda () -> str (str (apply bytes-hmac-sha256-mac (list st 42)))))))
+
+;; Run all RFC 4231 KATs, boundary/random differential sweeps, 64 KiB + arena tests, and error checks.
+(def main () -> str !try
+  (let* ((p2048 (pattern (strbuf-new 2048) 0 2048))
+         (klens (list 0 1 16 31 32 33 55 56 63 64 65 127 128 131 192))
+         (mlens (list 0 1 31 32 54 55 56 57 63 64 65 119 120 121 127 128 129 255 256 512 1024 2048))
+         (nb (sweep-keys p2048 klens mlens 0))
+         (nr (sweep-random p2048 1337 0 200 0)))
+    (check-rfc4231)
+    (check-large-and-arena)
+    (check-errors)
+    (if (and (fx= nb 330) (fx= nr 400))
+      "PASS HMAC-SHA256 keyed: RFC 4231 7/7, 330 boundary + 400 random pairs, 64 KiB/arena, closures, and 8 error checks"
+      (error (cat "unexpected sweep counts nb=" (str nb) " nr=" (str nr))))))
+
+(print (main))
