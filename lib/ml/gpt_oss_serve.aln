@@ -42,7 +42,7 @@
           mx-sink-attn-prefill! mx-sink-attn-decode!
           mx-moe-route! mx-moe-gate-up! mx-moe-down! mx-moe-combine!
           mx-add-rmsnorm! mx-step-prep! mx-bf16-gemv! mx-slice-last!
-          gptoss-make-synthetic-ckpt!)
+          gptoss-slide-cap gptoss-make-synthetic-ckpt!)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration
@@ -471,6 +471,10 @@
   (def- decode-splits ((b i64)) -> i64
     (cond ((fx= b 1) 32) ((fx<= b 4) 8) ((fx<= b 8) 4) ((fx<= b 16) 4) (t 4)))
 
+  ;; Computes sliding-window KV ring capacity so a chunk of up to pref-m tokens never overwrites live window slots.
+  (def gptoss-slide-cap ((pref-m i64) (window i64) (max-ctx i64)) -> i64
+    (if (fx> window 0) (fx+ pref-m (fx* 2 window)) max-ctx))
+
   (def- layer-cap ((win i64) (slide-cap i64) (max-ctx i64)) -> i64
     (if (and (fx> win 0) (fx< slide-cap max-ctx)) slide-cap max-ctx))
 
@@ -609,7 +613,7 @@
            (qw (q-width c)) (qkvw (qkv-width c)) (ffn (gptossconfig-ffn c))
            (ne (gptossconfig-n-experts c)) (tk (gptossconfig-top-k c)) (v (gptossconfig-vocab c))
            (pref-m (if (fx> b 512) b 512))
-           (slide-cap (if (fx> (gptossconfig-window c) 0) (fx+ 256 (fx* 2 (gptossconfig-window c))) max-ctx))
+           (slide-cap (gptoss-slide-cap pref-m (gptossconfig-window c) max-ctx))
            (nsp (decode-splits b))
            (kv-res (alloc-kv-layers! sess (gptossmodel-layers md) b kvw slide-cap max-ctx nil nil 0))
            (kc (nth 0 kv-res)) (vc (nth 1 kv-res)) (kv-bytes (nth 2 kv-res))
