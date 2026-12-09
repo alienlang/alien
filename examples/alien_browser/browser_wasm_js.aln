@@ -1,0 +1,384 @@
+;;; examples/alien_browser/browser_wasm_js.aln -- Standalone Zero-Import Lazy Wasm32 JS-DOM V13 Worker
+;;; Loaded on demand by the web/mobile shell only for interactive JS pages and DevTools REPL,
+;;; keeping the primary rendering Wasm module lean with zero raster/font/media dependencies.
+;;; Zero Wasm imports. Exports:
+;;;   - `alien_wasm_alloc`, `alien_wasm_free`, `alien_wasm_reset` (emitted by wasm32-web runtime)
+;;;   - `browser_js_version` -> 13
+;;;   - `browser_js_exec_page_json` -> executes `<script>` tags or dispatches DOM events + async drain
+;;;   - `browser_js_eval_repl_json` -> evaluates a DevTools JS console expression against HTML + state
+;;; Build: build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib \
+;;;          --file examples/alien_browser/browser_wasm_js.aln --out-obj /tmp/v13_l4_js.wasm
+
+(import result :as res)
+(import json :as json)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import html5 :as h5)
+(import browser.legacy_html :as lh)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
+(import browser.js_dom_v13 :as d13)
+
+;; Maximum HTML/state input bytes accepted by Wasm JS FFI entrypoints (4 MiB).
+(def- max-js-input-bytes () -> i64 4194304)
+
+;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+;; Read an optional caller string pointer (empty string when ptr is null or len <= 0).
+(def- read-opt-str ((ptr any) (n i64)) -> str !ffi
+  (if (or (ffi-ptr-null? ptr) (fx<= n 0)) "" (ffi-read-str ptr n)))
+
+;; --- Build Mediated `JsDomNode` Map from Parsed `LegacyDoc` ---
+
+;; Concatenate direct `#text` child text of a `LegacyNode` into a strbuf.
+(def- collect-direct-text ((cs (list lh/LegacyNode)) (sb !strbuf)) -> str
+  (if (null cs)
+    (strbuf-to-str sb)
+    (let ((c (car cs)))
+      (collect-direct-text (cdr cs)
+        (if (equal (lh/legacynode-tag c) "#text")
+          (strbuf-push-str! sb (lh/legacynode-text c))
+          sb)))))
+
+;; Read raw inline `onclick` attribute from `hdoc` for DOM node `nid`, or `""` when absent.
+(def- raw-onclick ((hdoc (? h5/HtmlDoc)) (nid i64)) -> str
+  (if (or (null hdoc) (fx< nid 0))
+    ""
+    (match (h5/html-attr hdoc nid "onclick") ((res/Some v) v) (_ ""))))
+
+;; Recursively lower a `LegacyNode` tree into `(tuple cids dom clicks rem)`, capped at `rem` nodes.
+(def- lower-children ((hdoc (? h5/HtmlDoc)) (cs (list lh/LegacyNode)) (dom (map str js/JsDomNode))
+                      (clicks (list (pair str str))) (rem i64) (cids (list str)))
+    -> (tuple (list str) (map str js/JsDomNode) (list (pair str str)) i64)
+  (if (or (null cs) (fx<= rem 0))
+    (vec (reverse cids) dom clicks rem)
+    (let* ((c (car cs)) (tg (lh/legacynode-tag c)))
+      (if (equal tg "#text")
+        (lower-children hdoc (cdr cs) dom clicks rem cids)
+        (let* ((sub-r (lower-node hdoc c dom clicks rem))
+               (cid (at sub-r 0)))
+          (lower-children hdoc (cdr cs) (at sub-r 1) (at sub-r 2) (at sub-r 3)
+            (if (fx> (len cid) 0) (cons cid cids) cids)))))))
+
+;; Lower one element `LegacyNode` into `dom`, collecting inline `onclick` handlers, returning `(tuple id dom clicks rem)`.
+(def- lower-node ((hdoc (? h5/HtmlDoc)) (nd lh/LegacyNode) (dom (map str js/JsDomNode))
+                  (clicks (list (pair str str))) (rem i64))
+    -> (tuple str (map str js/JsDomNode) (list (pair str str)) i64)
+  (if (fx<= rem 0)
+    (vec "" dom clicks 0)
+    (let* ((tg (lh/legacynode-tag nd))
+           (attrs (lh/legacynode-attrs nd))
+           (raw-id (get-or attrs "id" ""))
+           (dom-id (lh/legacynode-dom-id nd))
+           (nid (cond
+                  ((and (fx> (len raw-id) 0) (not (has dom raw-id))) raw-id)
+                  ((and (equal tg "body") (not (has dom "__body"))) "__body")
+                  (t (cat "__n" (str dom-id)))))
+           (oc (raw-onclick hdoc dom-id))
+           (clicks1 (if (fx> (len oc) 0) (cons (cons nid oc) clicks) clicks))
+           (txt0 (lh/legacynode-text nd))
+           (txt (if (fx> (len txt0) 0) txt0 (collect-direct-text (lh/legacynode-children nd) (strbuf-new 32))))
+           (ch-r (lower-children hdoc (lh/legacynode-children nd) dom clicks1 (fx- rem 1) nil))
+           (jnode (js/make-jsdomnode nid tg txt attrs (at ch-r 0))))
+      (vec nid (put (at ch-r 1) nid jnode) (at ch-r 2) (at ch-r 3)))))
+
+;; Build mediated `JsDomNode` map and inline `onclick` list from a parsed `LegacyDoc`.
+(def- doc-to-dom-and-clicks ((doc lh/LegacyDoc)) -> (pair (map str js/JsDomNode) (list (pair str str)))
+  (let ((r (lower-node (lh/legacydoc-raw-doc doc) (lh/legacydoc-root doc) (map) nil 2048)))
+    (cons (at r 1) (reverse (at r 2)))))
+
+;; Register inline `onclick="..."` handlers on `r` without duplicating restored click listeners.
+(def- register-onclicks ((cs (list (pair str str))) (r js/JsRealm)) -> js/JsRealm
+  (if (null cs)
+    r
+    (let* ((p (car cs)) (k (car p)) (src (cdr p))
+           (r1 (if (null (js/js-listeners-for r k "click")) (js/js-add-listener r k "click" src) r)))
+      (register-onclicks (cdr cs) r1))))
+
+;; Linear JSON nesting-depth pre-check (`<= max-d`), ignoring brackets inside quoted strings.
+(def- json-depth-ok? ((s str) (i i64) (n i64) (depth i64) (max-d i64) (in-str? bool) (esc? bool)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (cond
+        (in-str?
+         (cond
+           (esc? (json-depth-ok? s (fx+ i 1) n depth max-d t nil))
+           ((fx= b 92) (json-depth-ok? s (fx+ i 1) n depth max-d t t))
+           ((fx= b 34) (json-depth-ok? s (fx+ i 1) n depth max-d nil nil))
+           (t (json-depth-ok? s (fx+ i 1) n depth max-d t nil))))
+        ((fx= b 34) (json-depth-ok? s (fx+ i 1) n depth max-d t nil))
+        ((or (fx= b 123) (fx= b 91))
+         (let ((d1 (fx+ depth 1)))
+           (if (fx> d1 max-d) nil (json-depth-ok? s (fx+ i 1) n d1 max-d nil nil))))
+        ((or (fx= b 125) (fx= b 93))
+         (json-depth-ok? s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) max-d nil nil))
+        (t (json-depth-ok? s (fx+ i 1) n depth max-d nil nil))))))
+
+;; Copy string entries from a parsed JSON map into `(map str str)`.
+(def- json-map-to-smap ((m (map str any)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks)
+    acc
+    (let* ((k (car ks)) (v (get m k)))
+      (json-map-to-smap m (cdr ks) (if (stringp v) (put acc k v) acc)))))
+
+;; Parse host-trusted flat JSON object (`depth <= 2`, `<= max-js-input-bytes`) into `(map str str)`.
+(def- parse-host-smap ((raw str)) -> (map str str)
+  (let ((n (len raw)))
+    (if (or (fx<= n 0) (fx> n (max-js-input-bytes)) (not (json-depth-ok? raw 0 n 0 2 nil nil)))
+      (map)
+      (let ((pr (json/parse raw)))
+        (if (and (car pr) (mapp (cdr pr)))
+          (json-map-to-smap (cdr pr) (map-keys (cdr pr)) (map))
+          (map))))))
+
+;; --- Persist & Restore DOM Mutations Alongside `js-realm-snapshot` ---
+
+;; Parse decimal prefix in `s[i, end)`, or -1 on invalid digit or overflow (> 1_000_000).
+(def- parse-dec ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (if (fx> acc 1000000)
+          -1
+          (parse-dec s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48))))
+        -1))))
+
+;; Apply saved `"d:t:<id>"` and `"d:a:<len>:<id>:<attr>"` entries from `snap` onto `dom`.
+(def- apply-dom-snap ((snap (map str str)) (ks (list str)) (dom (map str js/JsDomNode))) -> (map str js/JsDomNode)
+  (if (null ks)
+    dom
+    (let* ((k (car ks)) (v (get snap k)) (kl (len k)))
+      (cond
+        ((and (fx> kl 4) (equal (sub k 0 4) "d:t:"))
+         (let ((id (sub k 4 kl)))
+           (apply-dom-snap snap (cdr ks)
+             (if (has dom id)
+               (let ((nd (get dom id)))
+                 (put dom id (js/make-jsdomnode id (js/jsdomnode-tag nd) v (js/jsdomnode-attrs nd) (js/jsdomnode-children nd))))
+               dom))))
+        ((and (fx> kl 5) (equal (sub k 0 4) "d:a:"))
+         (let* ((c1 (string-find k ":" 4))
+                (idlen (if (fx> c1 4) (parse-dec k 4 c1 0) -1))
+                (id-end (fx+ (fx+ c1 1) idlen)))
+           (if (or (fx<= idlen 0) (fx< id-end (fx+ c1 1)) (fx>= (fx+ id-end 1) kl))
+             (apply-dom-snap snap (cdr ks) dom)
+             (let ((id (sub k (fx+ c1 1) id-end)) (ak (sub k (fx+ id-end 1) kl)))
+               (apply-dom-snap snap (cdr ks)
+                 (if (has dom id)
+                   (let ((nd (get dom id)))
+                     (put dom id (js/make-jsdomnode id (js/jsdomnode-tag nd) (js/jsdomnode-text nd)
+                                                    (put (js/jsdomnode-attrs nd) ak v) (js/jsdomnode-children nd))))
+                   dom))))))
+        (t (apply-dom-snap snap (cdr ks) dom))))))
+
+;; Record changed attributes of one node into `acc` under `"d:a:<len(id)>:<id>:<attr>"`.
+(def- diff-attrs ((id str) (a0 (map str str)) (a1 (map str str)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks)
+    acc
+    (let* ((ak (car ks)) (v1 (get a1 ak)) (v0 (get-or a0 ak "")))
+      (diff-attrs id a0 a1 (cdr ks)
+        (if (and (has a0 ak) (equal v0 v1))
+          acc
+          (put acc (cat "d:a:" (str (len id)) ":" id ":" ak) v1))))))
+
+;; Record changed DOM node text & attributes between `dom0` and `dom1` into `acc`.
+(def- diff-dom-snap ((dom0 (map str js/JsDomNode)) (dom1 (map str js/JsDomNode)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks)
+    acc
+    (let* ((id (car ks))
+           (n1 (get dom1 id))
+           (has0 (has dom0 id))
+           (t0 (if has0 (js/jsdomnode-text (get dom0 id)) ""))
+           (a0 (if has0 (js/jsdomnode-attrs (get dom0 id)) (map))))
+      (->> (if (and has0 (equal t0 (js/jsdomnode-text n1))) acc (put acc (cat "d:t:" id) (js/jsdomnode-text n1)))
+        (diff-attrs id
+          a0
+          (js/jsdomnode-attrs n1)
+          (map-keys (js/jsdomnode-attrs n1)))
+        (diff-dom-snap dom0 dom1 (cdr ks))))))
+
+;; --- JSON Serialization Helpers ---
+
+;; Serialize a `(list str)` as a JSON string array.
+(def- str-list-json-go ((xs (list str)) (first? bool) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* (((s1 !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (json/quote-str (car xs)))))
+      (str-list-json-go (cdr xs) nil s2))))
+
+;; Encode a string list as JSON `["a","b"]`.
+(def- str-list-to-json ((xs (list str))) -> str
+  (str-list-json-go xs t (strbuf-push-byte! (strbuf-new 32) 91)))
+
+;; Serialize a `(map str str)` as a JSON object `{"k":"v",...}`.
+(def- smap-json-go ((m (map str str)) (ks (list str)) (first? bool) (sb !strbuf)) -> str
+  (if (null ks)
+    (strbuf-to-str (strbuf-push-byte! sb 125))
+    (let* ((k (car ks))
+           ((s1 !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (json/quote-str k)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 58))
+           ((s4 !strbuf) (strbuf-push-str! s3 (json/quote-str (get m k)))))
+      (smap-json-go m (cdr ks) nil s4))))
+
+;; Encode a flat string map as JSON object.
+(def- smap-to-json ((m (map str str))) -> str
+  (smap-json-go m (map-keys m) t (strbuf-push-byte! (strbuf-new 64) 123)))
+
+;; Extract unique node IDs from length-prefixed listener keys `len:id:event`.
+(def- listener-ids-go ((ks (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null ks)
+    (reverse acc)
+    (let* ((k (car ks)) (c1 (string-find k ":" 0))
+           (idlen (if (fx> c1 0) (parse-dec k 0 c1 0) -1))
+           (id-end (fx+ (fx+ c1 1) idlen)))
+      (if (or (fx<= idlen 0) (fx< id-end (fx+ c1 1)) (fx> id-end (len k)))
+        (listener-ids-go (cdr ks) seen acc)
+        (let ((id (sub k (fx+ c1 1) id-end)))
+          (if (has seen id)
+            (listener-ids-go (cdr ks) seen acc)
+            (listener-ids-go (cdr ks) (put seen id t) (cons id acc))))))))
+
+;; Collect pending `"fetch"` URLs from realm effects in chronological order.
+(def- pending-fetches-go ((es (list js/JsEffect)) (acc (list str))) -> (list str)
+  (if (null es)
+    (reverse acc)
+    (let ((e (car es)))
+      (pending-fetches-go (cdr es)
+        (if (equal (js/jseffect-kind e) "fetch") (cons (js/jseffect-url e) acc) acc)))))
+
+;; Execute all inline `<script>` sources in order via forgiving runner; returns `(pair realm scripts-ran)`.
+(def- run-scripts-go ((ss (list str)) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64)) -> (pair js/JsRealm i64)
+  (if (null ss)
+    (cons r ran)
+    (let* ((res0 (jc/js-exec-forgiving (car ss) r lims))
+           (r1 (at res0 0)))
+      (run-scripts-go (cdr ss) r1 lims (if (fx> (at res0 1) 0) (fx+ ran 1) ran)))))
+
+;; Prepare an isolated web realm from HTML, base URL, state JSON, fetch cache JSON, and CSP `connect-src`.
+(def- prepare-realm ((html str) (base-url str) (state-json str) (fcache-json str) (csp-connect str)
+                     (lims lim/BrowserLimits)) -> (tuple js/JsRealm (map str js/JsDomNode) (list str))
+  (let* ((doc (lh/legacy-parse-html-forgiving html lims))
+         (dc (doc-to-dom-and-clicks doc))
+         (dom0 (car dc))
+         (clicks (cdr dc))
+         (snap (parse-host-smap state-json))
+         (dom1 (if (fx= (len (map-keys snap)) 0) dom0 (apply-dom-snap snap (map-keys snap) dom0)))
+         (r0 (if (fx= (len (map-keys snap)) 0)
+               (jc/js-install-builtins (js/js-realm-new-web dom1))
+               (jc/js-realm-restore dom1 snap lims)))
+         (r1 (register-onclicks clicks (js/js-realm-with-origin r0 base-url)))
+         (r2 (js/js-realm-with-csp-connect r1 (if (fx> (len csp-connect) 0) csp-connect "'self'")))
+         (fcache (parse-host-smap fcache-json))
+         (r3 (if (fx= (len (map-keys fcache)) 0) r2 (js/js-realm-with-fetch-cache r2 fcache))))
+    (vec r3 dom0 (lh/legacydoc-scripts doc))))
+
+;; --- Exported Wasm32 C-ABI Entrypoints ---
+
+;; Return the AlienBrowser lazy JS-DOM worker ABI version (13).
+(def browser-js-version () -> i64 13)
+
+;; Split optional `"kind:val"` event spec into `(pair kind val)`.
+(def- split-event-spec ((s str)) -> (pair str str)
+  (let ((c (string-find s ":" 0)))
+    (if (fx< c 0) (cons s "") (cons (sub s 0 c) (sub s (fx+ c 1) (len s))))))
+
+;; Execute page `<script>` tags on initial load OR dispatch a DOM event (`click_key`, `event_spec` `"kind"` or `"kind:val"`),
+;; drain microtasks + timers, and write compact JSON `{ok, state, logs, scripts_ran, mutations, default_prevented, click_keys, pending_fetches}`.
+(def browser-js-exec-page-json ((html-ptr any) (html-len i64) (url-ptr any) (url-len i64)
+                                (state-ptr any) (state-len i64) (click-ptr any) (click-len i64)
+                                (ev-ptr any) (ev-len i64) (fcache-ptr any) (fcache-len i64)
+                                (csp-ptr any) (csp-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< html-len 0) (fx> html-len (max-js-input-bytes)) (fx< url-len 0) (fx> url-len 8192)
+         (fx< state-len 0) (fx> state-len (max-js-input-bytes)) (fx< click-len 0) (fx> click-len 4096)
+         (fx< ev-len 0) (fx> ev-len 65536) (fx< fcache-len 0) (fx> fcache-len (max-js-input-bytes))
+         (fx< csp-len 0) (fx> csp-len 8192) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let* ((html (read-opt-str html-ptr html-len))
+              (base-url (read-opt-str url-ptr url-len))
+              (state-json (read-opt-str state-ptr state-len))
+              (click-key (read-opt-str click-ptr click-len))
+              (ev-pr (split-event-spec (read-opt-str ev-ptr ev-len)))
+              (ev-kind (car ev-pr)) (ev-val (cdr ev-pr))
+              (fcache-json (read-opt-str fcache-ptr fcache-len))
+              (csp-connect (read-opt-str csp-ptr csp-len))
+              (lims (lim/browser-default-limits))
+              (prep (prepare-realm html base-url state-json fcache-json csp-connect lims))
+              (r0 (at prep 0)) (dom0 (at prep 1)) (scripts (at prep 2))
+              (is-ev? (or (fx> (len click-key) 0) (fx> (len ev-kind) 0)))
+              (res-pr
+                (if is-ev?
+                  (let* ((ev (if (fx> (len ev-kind) 0) ev-kind "click"))
+                         (r-ev (js/js-bind-event-v12 r0 click-key ev ev-val ev-val))
+                         (dr (jc/js-dispatch-forgiving r-ev click-key ev lims)))
+                    (cons (at dr 0) (at dr 1)))
+                  (run-scripts-go scripts r0 lims 0)))
+              (r-raw (car res-pr))
+              (ran (cdr res-pr))
+              (r-fin (match (js/js-drain-async r-raw lims) ((res/Ok rf) rf) ((res/Err _) r-raw)))
+              (snap1 (diff-dom-snap dom0 (js/jsrealm-dom r-fin) (map-keys (js/jsrealm-dom r-fin)) (jc/js-realm-snapshot r-fin)))
+              (ckeys (listener-ids-go (map-keys (js/jsrealm-listeners r-fin)) (map) nil))
+              (pfetches (pending-fetches-go (js/jsrealm-effects r-fin) nil))
+              (out (cat "{\"ok\":true,\"state\":" (smap-to-json snap1)
+                        ",\"logs\":" (str-list-to-json (js/jsrealm-logs r-fin))
+                        ",\"scripts_ran\":" (str ran)
+                        ",\"mutations\":" (str (js/jsrealm-dom-mutations r-fin))
+                        ",\"default_prevented\":" (if (js/js-event-default-prevented? r-fin) "true" "false")
+                        ",\"click_keys\":" (str-list-to-json ckeys)
+                        ",\"pending_fetches\":" (str-list-to-json pfetches) "}")))
+         (write-out out out-buf out-cap))))))
+
+;; Evaluate a DevTools JS console expression against HTML + saved `state_json` and return `{ok, value, logs, state}`.
+(def browser-js-eval-repl-json ((html-ptr any) (html-len i64) (url-ptr any) (url-len i64)
+                                (state-ptr any) (state-len i64) (expr-ptr any) (expr-len i64)
+                                (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< html-len 0) (fx> html-len (max-js-input-bytes)) (fx< url-len 0) (fx> url-len 8192)
+         (fx< state-len 0) (fx> state-len (max-js-input-bytes)) (fx< expr-len 0) (fx> expr-len 65536)
+         (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let* ((html (read-opt-str html-ptr html-len))
+              (base-url (read-opt-str url-ptr url-len))
+              (state-json (read-opt-str state-ptr state-len))
+              (expr (read-opt-str expr-ptr expr-len))
+              (lims (lim/browser-default-limits))
+              (prep (prepare-realm html base-url state-json "" "'self'" lims))
+              (r0 (at prep 0)) (dom0 (at prep 1))
+              (out
+                (match (js/js-exec-source expr r0 lims)
+                  ((res/Ok pr)
+                   (let* ((val (car pr)) (r1 (cdr pr))
+                          (snap1 (diff-dom-snap dom0 (js/jsrealm-dom r1) (map-keys (js/jsrealm-dom r1)) (jc/js-realm-snapshot r1))))
+                     (cat "{\"ok\":true,\"value\":" (json/quote-str (js/js-val-to-str val))
+                          ",\"logs\":" (str-list-to-json (js/jsrealm-logs r1))
+                          ",\"state\":" (smap-to-json snap1) "}")))
+                  ((res/Err e)
+                   (let ((snap1 (diff-dom-snap dom0 (js/jsrealm-dom r0) (map-keys (js/jsrealm-dom r0)) (jc/js-realm-snapshot r0))))
+                     (cat "{\"ok\":false,\"value\":" (json/quote-str e)
+                          ",\"logs\":" (str-list-to-json (js/jsrealm-logs r0))
+                          ",\"state\":" (smap-to-json snap1) "}"))))))
+         (write-out out out-buf out-cap))))))
+
+(export-c "browser_js_version" browser-js-version () -> i64)
+
+(export-c "browser_js_exec_page_json" browser-js-exec-page-json
+  ((html-ptr c-ptr) (html-len i64) (url-ptr c-ptr) (url-len i64)
+   (state-ptr c-ptr) (state-len i64) (click-ptr c-ptr) (click-len i64)
+   (ev-ptr c-ptr) (ev-len i64) (fcache-ptr c-ptr) (fcache-len i64)
+   (csp-ptr c-ptr) (csp-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_js_eval_repl_json" browser-js-eval-repl-json
+  ((html-ptr c-ptr) (html-len i64) (url-ptr c-ptr) (url-len i64)
+   (state-ptr c-ptr) (state-len i64) (expr-ptr c-ptr) (expr-len i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)

@@ -12,6 +12,7 @@
           css-rule-bucket-key css-index-rules css-cascade-decls-for-html-node css-cascade-decls-for-elem
           css-compile-sheet-selectors
           css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node
+          css-match-html-node css-apply-rules-decls
           css-ws? css-trim-l css-trim-r css-trim css-side-idx css-milli css-opacity-q8
           css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls)
 
@@ -1015,31 +1016,52 @@
              (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil))))))))
 
   ;; Collect rules matching a real WHATWG HtmlDoc element via pre-compiled CSS Selectors Level 4, sorted by
-  ;; `rule-before?` (acc holds the matches reversed).
+  ;; `rule-before?` (acc holds the matches reversed; 0-1 matches skip reverse and merge sort).
   (def- collect-matched-h5 ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
                              (work i64) (max-work i64) (acc (list CssRule))) -> (res/Result (list CssRule) str)
     (cond
-      ((null crs) (res/Ok (sort-rules (reverse acc) (len acc))))
-      ((>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
+      ((null crs)
+       (res/Ok (if (or (null acc) (null (cdr acc))) acc (sort-rules (reverse acc) (len acc)))))
+      ((fx>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
       (t
        (let* ((cr (car crs))
               (r (compiledrule-rule cr))
               (csel (compiledrule-sel cr))
               (hit (if (null csel) nil (cs/css-matches-compiled? doc node-id csel))))
-         (collect-matched-h5 (cdr crs) doc node-id (+ work 1) max-work (if hit (cons r acc) acc))))))
+         (collect-matched-h5 (cdr crs) doc node-id (fx+ work 1) max-work (if hit (cons r acc) acc))))))
+
+  ;; Match candidate compiled rules against a WHATWG HtmlDoc element, returning matched rules sorted by cascade order.
+  (def css-match-html-node ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
+                            (max-work i64)) -> (res/Result (list CssRule) str)
+    (if (null compiled-rules)
+      (res/Ok nil)
+      (collect-matched-h5 compiled-rules doc node-id 0 max-work nil)))
+
+  ;; Apply already-sorted matched rules and inline declarations into a final `(ComputedStyle . display-none?)` pair.
+  (def css-apply-rules-decls ((sorted-rules (list CssRule)) (inline-decls (list CssDecl)))
+      -> (pair ast/ComputedStyle bool)
+    (cond
+      ((and (null sorted-rules) (null inline-decls)) (cons (ast/default-computed-style) nil))
+      ((null inline-decls)
+       (let* ((pr (flatten-rule-decls sorted-rules nil nil))
+              (all-decls (if (null (cdr pr)) (car pr) (append (car pr) (cdr pr)))))
+         (apply-decls all-decls (map) (ast/default-computed-style) nil)))
+      (t
+       (let* ((pr (flatten-rule-decls sorted-rules nil nil))
+              (isp (split-imp inline-decls))
+              (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
+         (apply-decls all-decls (map) (ast/default-computed-style) nil)))))
 
   ;; Resolve ComputedStyle + display:none for a WHATWG HtmlDoc element using full CSS Selectors Level 4.
   (def css-resolve-style-for-html-node ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
                                         (inline-decls (list CssDecl)) (limits lim/BrowserLimits))
       -> (res/Result (pair ast/ComputedStyle bool) str)
-    (let ((l (lim/browser-clamp-limits limits)))
-      (match (collect-matched-h5 compiled-rules doc node-id 0 (lim/browserlimits-max-selector-work l) nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok sorted-rules)
-         (let* ((pr (flatten-rule-decls sorted-rules nil nil))
-                (isp (split-imp inline-decls))
-                (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
-           (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil)))))))
+    (if (and (null compiled-rules) (null inline-decls))
+      (res/Ok (cons (ast/default-computed-style) nil))
+      (let ((l (lim/browser-clamp-limits limits)))
+        (match (collect-matched-h5 compiled-rules doc node-id 0 (lim/browserlimits-max-selector-work l) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok sorted-rules) (res/Ok (css-apply-rules-decls sorted-rules inline-decls)))))))
   ;; --- Forgiving real-world CSS value helpers (colors, lengths, box shorthands, grid templates, cascade) ---
 
   ;; Value in thousandths of a unitless CSS number (`1.5` -> 1500), or -1 when unparsable.
