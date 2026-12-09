@@ -53,7 +53,7 @@
     mv-encoded-size mv-heap-charge admq-encode admr-encode admq-decode admr-decode)
 
   (import result :as res)
-  (import db.types :as dbt)
+  (import db_mobile.scalar :as sc)
 
   ;; Format version written by this codec and the only one it reads.
   (def ADMP-VERSION () -> i64 1)
@@ -246,9 +246,9 @@
                (t (match v
                     ((MvNull) 1)
                     ((MvBool _) 1)
-                    ((MvInt n) (if (dbt/db-i61-valid-p n) 9 -1))
-                    ((MvReal r) (if (dbt/db-f64-finite-p r) 9 -1))
-                    ((MvStr s) (cond ((fx> (fx+ 5 (len s)) room) -2) ((dbt/utf8-valid-p s) (fx+ 5 (len s))) (t -1)))
+                    ((MvInt n) (if (sc/dbm-i61-valid-p n) 9 -1))
+                    ((MvReal r) (if (sc/dbm-f64-finite-p r) 9 -1))
+                    ((MvStr s) (cond ((fx> (fx+ 5 (len s)) room) -2) ((sc/dbm-utf8-valid-p s) (fx+ 5 (len s))) (t -1)))
                     ((MvBytes b) (if (fx> (fx+ 5 (len b)) room) -2 (fx+ 5 (len b))))
                     ((MvList xs) (cond
                                    ((fx> (vec-len xs) (ADMP-MAX-LIST-ITEMS)) -4)
@@ -404,42 +404,8 @@
                    (rest (fx- left (blob-charge n))))
                (cond
                  ((not text?) (values (MvBytes s) (fx+ start n) rest 0))
-                 ((dbt/utf8-valid-p s) (values (MvStr s) (fx+ start n) rest 0))
+                 ((sc/dbm-utf8-valid-p s) (values (MvStr s) (fx+ start n) rest 0))
                  (t (values (consts-v-null cs) off left 11)))))))))
-
-  ;; Strict RFC 3629 UTF-8 validation directly over slice raw[i..end) without allocating a substring.
-  (def- utf8-range-p ((raw str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b0 (at raw i)))
-        (cond
-          ((fx< b0 128) (utf8-range-p raw (fx+ i 1) end))
-          ((and (fx>= b0 194) (fx<= b0 223))
-           (if (and (fx< (fx+ i 1) end) (fx= (fxand (at raw (fx+ i 1)) 192) 128))
-             (utf8-range-p raw (fx+ i 2) end)
-             nil))
-          ((and (fx>= b0 224) (fx<= b0 239))
-           (if (fx< (fx+ i 2) end)
-             (let ((b1 (at raw (fx+ i 1)))
-                   (b2 (at raw (fx+ i 2))))
-               (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
-                        (not (and (fx= b0 224) (fx< b1 160)))
-                        (not (and (fx= b0 237) (fx>= b1 160))))
-                 (utf8-range-p raw (fx+ i 3) end)
-                 nil))
-             nil))
-          ((and (fx>= b0 240) (fx<= b0 244))
-           (if (fx< (fx+ i 3) end)
-             (let ((b1 (at raw (fx+ i 1)))
-                   (b2 (at raw (fx+ i 2)))
-                   (b3 (at raw (fx+ i 3))))
-               (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
-                        (not (and (fx= b0 240) (fx< b1 144)))
-                        (not (and (fx= b0 244) (fx>= b1 144))))
-                 (utf8-range-p raw (fx+ i 4) end)
-                 nil))
-             nil))
-          (t nil)))))
 
   ;; Zero-allocation pre-scan of count list items starting at off; returns (values next left err-code).
   (def- scan-items ((raw str) (end i64) (off i64) (depth i64) (i i64) (count i64) (left i64) (rsv i64))
@@ -460,7 +426,7 @@
         (cond
           ((fx> n (fx- (fx- end start) rsv)) (values off left 7))
           ((fx> (blob-charge n) left) (values off left 14))
-          ((and text? (not (utf8-range-p raw start (fx+ start n)))) (values off left 11))
+          ((and text? (not (sc/dbm-utf8-range-p raw start (fx+ start n)))) (values off left 11))
           (t (values (fx+ start n) (fx- left (blob-charge n)) 0))))))
 
   ;; Zero-allocation pre-scan of an 8-byte scalar (i61 or finite f64) at off; checks IEEE-754 finiteness directly on
@@ -524,7 +490,7 @@
              ((fx= top4 0) (values (MvInt (fxor lo (fxshl hi 32))) (fx+ off 8) left 0))
              ((fx= top4 4026531840)
               (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
-                (values (MvInt (fx+ (dbt/DB-I61-MIN) low60)) (fx+ off 8) left 0)))
+                (values (MvInt (fx+ (sc/DBM-I61-MIN) low60)) (fx+ off 8) left 0)))
              (t (values (consts-v-null cs) off left 9)))))))
 
   ;; Decode a list header at off and its values. The count is checked against the list limit, the bytes left after
