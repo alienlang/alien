@@ -1001,7 +1001,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 /// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 /// raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 // local
 [[nodiscard]] bool xav_amir_rt_core_allow_p(std::string lbl) {
   if (al_len(lbl) < int64_t{6}) {
@@ -1827,6 +1827,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return int64_t{2};
       } else if (al_equal(nm, "rt_b_at")) {
         return int64_t{2};
+      } else if (al_equal(nm, "rt_b_adler32_combine")) {
+        return int64_t{3};
+      } else if (al_equal(nm, "rt_b_adler32_update")) {
+        return int64_t{4};
       } else {
         return int64_t{-1};
       }
@@ -1844,6 +1848,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_sha512") ||
         al_equal(nm, "rt_b_bytes_sha384") ||
         al_equal(nm, "rt_b_bytes_sha1") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha256_init") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600_4x")) {
         return int64_t{1};
       } else if (al_equal(nm, "rt_b_bytes_u32_at") ||
@@ -1861,7 +1866,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_scan_atom") ||
         al_equal(nm, "rt_b_bytes_find_html_special") ||
         al_equal(nm, "rt_b_bytes_aes128_ecb_block") ||
-        al_equal(nm, "rt_b_bytes_hmac_sha1")) {
+        al_equal(nm, "rt_b_bytes_hmac_sha1") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha256_mac")) {
         return int64_t{2};
       } else if (al_equal(nm, "rt_b_bytes_patch_u32") ||
         al_equal(nm, "rt_b_bytes_write_file") ||
@@ -1875,7 +1881,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_to_f32_vec") ||
         al_equal(nm, "rt_b_bytes_crc32c") ||
         al_equal(nm, "rt_b_bytes_keccak_absorb") ||
-        al_equal(nm, "rt_b_bytes_blake2b")) {
+        al_equal(nm, "rt_b_bytes_blake2b") ||
+        al_equal(nm, "rt_b_bytes_modexp_ct")) {
         return int64_t{3};
       } else if (al_equal(nm, "rt_b_bytes_find_byte_in") ||
         al_equal(nm, "rt_b_bytes_xxh32") ||
@@ -1891,6 +1898,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_aes256_gcm_open_iv") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") ||
+        al_equal(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
+        al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
         al_equal(nm, "rt_b_bytes_keccak_xof4x")) {
         return int64_t{4};
@@ -1916,7 +1925,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_cdar") ||
         al_equal(nm, "rt_b_char_code")) {
         return int64_t{1};
-      } else if (al_equal(nm, "rt_b_crc32c_str") || al_equal(nm, "rt_b_crc32c_u8_vec")) {
+      } else if (al_equal(nm, "rt_b_crc32c_str") ||
+        al_equal(nm, "rt_b_crc32c_u8_vec") ||
+        al_equal(nm, "rt_b_crc32_ieee_str") ||
+        al_equal(nm, "rt_b_crc32_ieee_u8_vec")) {
         return int64_t{4};
       } else {
         return int64_t{-1};
@@ -2204,7 +2216,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_sys_getcwd") ||
         al_equal(nm, "rt_b_self")) {
         return int64_t{0};
-      } else if (al_equal(nm, "rt_b_sys_fd_write_bytes")) {
+      } else if (al_equal(nm, "rt_b_secret_slot_aead_seal") || al_equal(nm, "rt_b_secret_slot_aead_open")) {
+        return int64_t{5};
+      } else if (al_equal(nm, "rt_b_sys_fd_write_bytes") || al_equal(nm, "rt_b_secret_slot_hkdf_expand")) {
         return int64_t{4};
       } else if (al_equal(nm, "rt_b_strbuf_push_slice")) {
         return int64_t{4};
@@ -2216,7 +2230,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_sys_fd_read_ptr") ||
         al_equal(nm, "rt_b_sys_fd_read_exact_ptr") ||
         al_equal(nm, "rt_b_sys_fd_write_ptr") ||
-        al_equal(nm, "rt_b_strbuf_push_backref")) {
+        al_equal(nm, "rt_b_strbuf_push_backref") ||
+        al_equal(nm, "rt_b_secret_slot_hmac_into") ||
+        al_equal(nm, "rt_b_secret_slot_hkdf_iv12")) {
         return int64_t{3};
       } else if (al_equal(nm, "rt_b_string_ref") ||
         al_equal(nm, "rt_b_string_join") ||
@@ -2227,6 +2243,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_sys_fd_read_bytes") ||
         al_equal(nm, "rt_b_slice_ref") ||
         al_equal(nm, "rt_b_slice_eq") ||
+        al_equal(nm, "rt_b_secret_slot_aes128_ecb") ||
+        al_equal(nm, "rt_b_secret_slot_ct_eq") ||
         al_truthy(xav_str_starts_with_p(nm, "rt_b_strbuf_push_"))) {
         return int64_t{2};
       } else if (al_equal(nm, "rt_b_symbolp") ||
@@ -2254,6 +2272,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_shm_ring_close") ||
         al_equal(nm, "rt_b_strbuf_new") ||
         al_equal(nm, "rt_b_sys_random_bytes") ||
+        al_equal(nm, "rt_b_secret_slot_from_bytes") ||
+        al_equal(nm, "rt_b_secret_slot_random") ||
+        al_equal(nm, "rt_b_secret_slot_len") ||
+        al_equal(nm, "rt_b_secret_slot_wipe") ||
         al_equal(nm, "rt_b_strbuf_len") ||
         al_equal(nm, "rt_b_strbuf_to_str") ||
         al_equal(nm, "rt_b_strbuf_clear")) {
@@ -2789,7 +2811,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(tgt, "rt_str_range_to_str") ||
     al_equal(tgt, "rt_str_range_to_sym") ||
     al_equal(tgt, "rt_crc32c_hw") ||
-    al_equal(tgt, "rt_sha256_blocks_shani")) {
+    al_equal(tgt, "rt_sha256_blocks_shani") ||
+    al_equal(tgt, "rt_sha1_blocks_shani")) {
     return int64_t{3};
   } else if (al_equal(tgt, "rt_map_get_str_range") ||
     al_equal(tgt, "rt_str_range_eq") ||

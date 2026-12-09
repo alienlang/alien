@@ -6796,7 +6796,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return e0a;
     }
   }();
-  const auto e1a = xa_air_v_check_fn_rets(frets, int64_t{0}, fn_name, e0b);
+  const auto e0c = [&]() -> AlVal {
+    if (al_is_null(priv_p) &&
+      (al_truthy(xa_air_v_has_attr_p(fattrs, "hw-sha1")) ||
+        al_truthy(xa_air_v_has_attr_p(fattrs, "a64-aead-hw")))) {
+      return xa_air_v_push_err(
+        e0b,
+        fn_name,
+        nullptr,
+        nullptr,
+        "Function attr hw-sha1/a64-aead-hw requires privileged module"
+      );
+    } else {
+      return e0b;
+    }
+  }();
+  const auto e1a = xa_air_v_check_fn_rets(frets, int64_t{0}, fn_name, e0c);
   const auto rmvc = xa_air_v_count_mv_types(frets, int64_t{0}, int64_t{0});
   const auto e1b = [&]() -> AlVal {
     if (al_truthy(xa_air_v_has_attr_p(fattrs, "var-results")) &&

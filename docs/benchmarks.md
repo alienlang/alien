@@ -700,7 +700,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
-  - In a separate [6M-row direct-on-disk Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln) (20 interleaved runs on CPUs 0–7, exact cell and scan parity across all 5 queries), Snappy PQ4 runs in **33.51 ms** (down from 37.85 ms, `-11.4%`).
+  - In the [6M-row direct-on-disk `io_uring` Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln) (pinned quiet Genoa cores, exact cell and scan parity across all 5 queries), Snappy PQ4 runs in **20.50 ms** (down from `37.85 ms`, `-45.8%`; beating DuckDB `24.84 ms`) and PQ3 runs in **5.15 ms**. Full 22-query TPC-H SF1 Dynamic AQL (`T=8`) completes in **489.1 ms** (**2.57x** faster than DuckDB `1,258 ms`, **1.35x** faster than DataFusion `660 ms`).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -732,6 +732,19 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - Selective dirty-page warm reset: **203.5 us** to banner, **221.2 us** to `ps`, **78.3 us** restore-only.
     - Full warm reset: **761.5 us**; cold KVM boot: **1.67 ms**.
   - **SMP + `virtio-net`:** **7/7** direct-call leaves beat GCC `-O3` (`0.933x` 31-round geomean; [SMP + Net guide](ALIEN-OS-SMP-NET.md), [`smp_net_results.json`](../bench/alien_os/smp_net_results.json), [`bench-os-smp-net.svg`](assets/bench-os-smp-net.svg)).
+  - **AlienNet (`-O2` native scalar roots, codec, HTTP/1.1, broker & T0/T1 footprint):**
+    - `os-net-zone-v4`: **5.11 ns** p50 (`10.54 ns` p99, target `< 10 ns`).
+    - `os-net-zone-v6`: **7.19 ns** p50 (`12.19 ns` p99, target `< 20 ns`).
+    - `os-net-tx-chunk-ok`: **20.33 ns** p50 (`35.44 ns` p99, target `< 30 ns`).
+    - `os-net-dial-allowed-core`: **42.08 ns** p50 (`56.70 ns` p99, target `< 60 ns` / `< 150 ns`).
+    - `l2l3-eth-build-padded` (50 B to 60 B): **24.24 ns** p50 (`36.15 ns` p99).
+    - `os-net-url-parse`: **81.46 ns** p50 (`133.60 ns` p99).
+    - `os-net-policy-validate` (`aosn1_demo_t2h`): **529.72 ns** p50 (`581.70 ns` p99).
+    - `os-net-http1-resp-feed` (200 OK head + body): **893.27 ns** p50 (`950.36 ns` p99).
+    - `net-broker-admit` (`S0..S1` request and name-gate admission): **1.66 us** p50 (`1.88 us` p99).
+    - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `3,051.5 KiB` `.text` / `527.2 KiB` `.data+.bss` (including Alien runtime, broker, FS store, and demo).
+    - Reproduce: `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`.
+    - Source & runner: [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln), [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json).
   - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)).
   - **Reports:**
     - IPC & KVM: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
@@ -759,34 +772,37 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-4-light.svg"><img src="assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
 </p>
 
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-light.svg"><img src="assets/bench-aliennet-light.svg" alt="AlienNet Native -O2 Benchmarks" width="390"></picture>
+</p>
+
 #### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
 
-Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 7`, 5 interleaved rounds, SHA-256 digest-matched across all 16 OpenSSL and 15 Go workloads). See [`bench/crypto/results.json`](../bench/crypto/results.json), [`bench/crypto/README.md`](../bench/crypto/README.md), and [`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md):
+Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 140`, 5 interleaved rounds, SHA-256 digest-matched across all 16 OpenSSL and 15 Go workloads). Alien ranks strict `#1` faster than both OpenSSL 3.5.9 and Go 1.27.3 on **10/16** workloads (5/5 ECC + 5/5 PQC), matches or beats OpenSSL on **12/16**, and matches or beats Go on **15/15**. See [`bench/crypto/results.json`](../bench/crypto/results.json), [`bench/crypto/README.md`](../bench/crypto/README.md), and [`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md):
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto-1-light.svg"><img src="assets/bench/crypto-1-light.svg" alt="Alien Crypto: Post-Quantum ML-KEM-768 and ML-DSA-65 vs OpenSSL and Go (ops/s)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto-2-light.svg"><img src="assets/bench/crypto-2-light.svg" alt="Alien Crypto: Classical Hashes and AEAD vs OpenSSL and Go (MB/s)" width="390"></picture>
 </p>
 
-- **Post-quantum ML-KEM-768 & ML-DSA-65 (ops/s, expanded keys matching OpenSSL `EVP_PKEY` and Go key objects):**
-  - ML-KEM-768 keygen: **35,646 ops/s**
-  - ML-KEM-768 encapsulation: **67,549 ops/s**
-  - ML-KEM-768 decapsulation: **42,317 ops/s** (**1.78x-2.30x** OpenSSL, **2.36x-4.60x** Go across all three)
-  - ML-DSA-65 sign: **1,823 ops/s** (**1.80x** OpenSSL, **1.32x** Go)
-  - ML-DSA-65 verify: **16,692 ops/s** (**3.07x** OpenSSL, **3.49x** Go)
+- **Post-quantum ML-KEM-768, ML-DSA-65 & FIPS 205 SLH-DSA (ops/s, expanded keys matching OpenSSL `EVP_PKEY` and Go key objects):**
+  - ML-KEM-768 keygen: **35,530 ops/s** (**1.77x** OpenSSL, **2.36x** Go)
+  - ML-KEM-768 encapsulation: **67,099 ops/s** (**2.28x** OpenSSL, **4.55x** Go)
+  - ML-KEM-768 decapsulation: **42,801 ops/s** (**2.19x** OpenSSL, **2.87x** Go)
+  - ML-DSA-65 sign: **1,821 ops/s** (**1.80x** OpenSSL, **1.31x** Go)
+  - ML-DSA-65 verify: **17,186 ops/s** (**3.16x** OpenSSL, **3.59x** Go)
+  - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **666 ops/s** keygen (**1.30x** OpenSSL), **25.7 ops/s** sign (**1.13x** OpenSSL), **286 ops/s** verify (`0.79x`)
 - **Classical hashes, AEAD & ECC (MB/s or ops/s; AEAD rows time 16 KiB seal + open pairs):**
-  - SHA-256: **1,447 MB/s**
-  - SHA3-256: **384 MB/s**
-  - SHA-512: **642 MB/s**
-  - AES-128-GCM: **5,999 MB/s**
-  - AES-256-GCM: **5,436 MB/s**
-  - ChaCha20-Poly1305: **1,195 MB/s**
-  - X25519: **16,211 ops/s** (**1.07x** OpenSSL, **1.43x** Go)
-  - Ed25519: **36,867 ops/s** sign, **15,281 ops/s** verify (ahead of OpenSSL, behind Go)
-  - P-256: **28,868 ops/s** sign, **10,404 ops/s** verify (behind both baselines)
+  - AES-256-GCM-SIV (16 KiB, RFC 8452, ZMM VAES + VPCLMULQDQ): **7,743 MB/s** (**22.6x** faster than OpenSSL 3.5.9's 342 MB/s)
+  - AES-128-GCM / AES-256-GCM: **5,989 / 5,392 MB/s** (**2.54x / 2.53x** Go; `0.80x / 0.82x` OpenSSL)
+  - ChaCha20-Poly1305: **1,457 MB/s** (`0.89x` OpenSSL)
+  - SHA-256 / SHA-512 / SHA3-256: **1,445 / 824 / 383 MB/s** (SHA-256 & SHA-512 at OpenSSL parity; SHA-512 **1.15x** and SHA3-256 **1.22x** Go)
+  - X25519: **16,532 ops/s** (**1.10x** OpenSSL, **1.46x** Go)
+  - Ed25519: **65,672 ops/s** sign (**2.13x** OpenSSL, **1.41x** Go) and **23,049 ops/s** verify (**2.02x** OpenSSL, **1.17x** Go)
+  - P-256: **45,290 ops/s** sign (**1.08x** OpenSSL, **1.22x** Go) and **17,295 ops/s** verify (**1.02x** OpenSSL, **1.18x** Go)
 - **Security disclaimer (new & still hardening):**
   - Alien's built-in cryptography stack is new and still hardening. It has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
-  - Internally verified with **1,328** deduplicated public (**1,579** total across `AlienPrelude.lean` + 26 crypto files) Lean 4 `0 sorry` proofs, **86,437** OpenSSL 3.5.9 differential checks, and two-level constant-time taint analysis (`make verify-crypto`).
+  - Internally verified with **27** Lean 4.36.0 crypto proof files (`0 sorry`, `0 axiom`, `#print axioms` audited), `158` `--ct-leaf` machine-code leaf checks, `932` + `20` two-level CT-taint checks, `SecretSlot` non-moving `MADV_DONTDUMP`/`MADV_WIPEONFORK` key storage, and OpenSSL 3.5.9 differential parity (`make verify-crypto`).
 
 #### Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)
 
@@ -1153,40 +1169,33 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-4-light.svg"><img src="assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactivity" width="390"></picture>
 </p>
 
-- **Full-Fidelity 720p Paint** (200 cards, rounded + glyphs):
-  - **AlienBrowser (`-O2`):** **104 us** (`9,615 FPS`)
-  - **C11 (`-O3`):** 222 us (**2.13x** faster)
-  - **Rust (`-O3`):** 279 us (**2.68x** faster)
-  - **Bun (JSC):** 1,322 us (**12.7x** faster)
-  - **Node.js (V8):** 1,623 us (**15.6x** faster)
+- **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
+  - **AlienBrowser (`-O2`):** **103 us** (`9,709 FPS`)
+  - **C11 (`-O3`):** 222 us | **Rust (`-O3`):** 279 us | **Bun (JSC):** 1,322 us | **Node.js (V8):** 1,623 us
+  - **Result:** **#1** (**2.16x** C11, **2.71x** Rust, **12.8x** Bun, **15.8x** Node)
 - **Dirty-Tile Repaint** (1/15 tile, full fidelity):
-  - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`, **1.38x** faster than flat `11 us`)
-  - **C11 (`-O3`):** 30 us (**3.75x** faster; `11 us` flat)
-  - **Rust (`-O3`):** 35 us (**4.38x** faster; `11 us` flat)
-  - **Bun (JSC):** 106 us (**13.3x** faster)
-  - **Node.js (V8):** 213 us (**26.6x** faster)
+  - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`)
+  - **C11 (`-O3`):** 30 us (`11 us` flat) | **Rust (`-O3`):** 35 us (`11 us` flat) | **Bun (JSC):** 106 us | **Node.js (V8):** 213 us
+  - **Result:** **#1** (**3.75x** C11, **4.38x** Rust, **13.3x** Bun, **26.6x** Node; **1.38x** faster than flat `11 us`)
 - **20-Domain Tab Recycle** (`DRAIN_SLOT` vs OS proc/VM ctx):
   - **AlienBrowser (`-O2`):** **8 us**
-  - **Bun (JSC):** 124 us (**15.5x** faster)
-  - **C11 (`-O3`):** 125 us (**15.6x** faster)
-  - **Rust (`-O3`):** 378 us (**47.3x** faster)
-  - **Node.js (V8):** 509 us (**63.6x** faster)
+  - **Bun (JSC):** 124 us | **C11 (`-O3`):** 125 us | **Rust (`-O3`):** 378 us | **Node.js (V8):** 509 us
+  - **Result:** **#1** (**15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node)
 - **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
-  - **AlienBrowser (`-O2`):** **55 ns** / **68 ns**
-  - **C11 (`-O3`):** 42 ns (unsandboxed)
-  - **Rust (`-O3`):** 33 ns (unsandboxed)
-  - **Node.js (V8):** 297 ns (`AMLV1` **5.40x**, `JBC` **4.37x**)
-  - **Bun (JSC):** 480 ns (`AMLV1` **8.73x**)
+  - **AlienBrowser (`-O2`):** **56 ns** (`AMLV1`) / **70 ns** (`JBC`)
+  - **C11 (`-O3`):** 42 ns (unsandboxed) | **Rust (`-O3`):** 33 ns (unsandboxed) | **Node.js (V8):** 297 ns | **Bun (JSC):** 480 ns
+  - **Result:** **#1 vs VMs** (`AMLV1` **5.30x** V8 & **8.57x** JSC; `JBC` **4.24x** V8 & **6.86x** JSC)
 - **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
-  - **AlienBrowser (`-O2`):** **206 us** (`35 us` parse, `33 us` layout)
-  - **Speedup vs Legacy (`1,278 us`):** **6.20x faster** cold frame, **32.8x faster** parse
+  - **AlienBrowser (`-O2`):** **202 us** (`35 us` parse, `30 us` layout, `103 us` paint) vs Legacy `1,342 us` (`19 us` layout, `79 us` paint)
+  - **Result:** **6.64x faster** cold frame & **32.8x faster** parse vs Legacy
 - **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
-  - **AlienBrowser (`-O2`):** **3.29 ms** (`3.08 ms` H3 + `207 us` frame; full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame)
+  - **AlienBrowser (`-O2`):** **3.29 ms** (`3.08 ms` H3 + `202 us` frame)
+  - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
 - **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
   - **AlienBrowser (`-O2`):** **1 us** layout / **9 us** E2E (**111,111 live DOM+pixel updates/sec**)
-- **Stripped Zero-Import Wasm32 Profiles:**
-  - **AlienBrowser (`-O2`):** **4.82 MiB** Full / **1.04 MiB** Slim / **534 KiB** Core (`220 KiB` gz)
-  - **Details:** `0` Wasm imports, `35` Full exports, `8.5 ms` cold 3-TTF boot, `0.00 MB` soak drift
+- **5 Stripped Zero-Import Wasm32 Profiles:**
+  - **Sizes (`python3 zlib` level 9 gzip):** **3.98 MiB** (`1.56 MiB` gz) Lean Web (+**1.01 MiB** / `413 KiB` gz Lazy Media) / **5.13 MiB** (`2.02 MiB` gz) Full / **1.04 MiB** (`421 KiB` gz) Slim / **535 KiB** (`221 KiB` gz) Core
+  - **Runtime:** `0` Wasm imports (`39` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; `0.00 MB` soak drift, `48.69 MB` peak)
 
 
 ## 9. Additional A/B Harnesses

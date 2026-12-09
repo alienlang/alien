@@ -567,6 +567,80 @@ body.loading .progress .bar { opacity: 1; transition: width 0.22s ease-out, opac
 #dt-console { flex: 0 1 auto; max-height: 28%; min-height: 44px; }
 #dt-json { flex: 1 1 auto; min-height: 0; }
 
+/* ---------- V11 bookmarks & history library drawer ---------- */
+#btn-star[aria-pressed="true"] svg { fill: #f59e0b; stroke: #f59e0b; }
+#btn-reader[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.lib-section {
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.lib-list {
+  flex: 1 1 0;
+  min-height: 64px;
+  overflow: auto;
+  padding: 4px 0;
+}
+.lib-empty {
+  padding: 10px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.lib-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+}
+.lib-item:hover { background: var(--hover); }
+.lib-link {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+.lib-title {
+  width: 100%;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lib-url {
+  width: 100%;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lib-del {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+.lib-del:hover { background: var(--pill); color: var(--fg); }
+
 /* ---------- small screens: drawers become bottom sheets ---------- */
 @media (max-width: 720px) {
   :root { --chrome-h: 48px; }

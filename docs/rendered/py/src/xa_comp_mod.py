@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 198 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 200 fns, 0 structs | 15 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1680,6 +1680,25 @@ def xa_par_add_event_defs(evts, tbl, acc):
         else:
             return xa_par_add_event_defs(tail(evts), tbl, acc)
 
+# Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+# local
+def xa_par_pack_str_word(s, lo, hi, shift, acc):
+    if (lo >= hi):
+        return acc
+    else:
+        return xa_par_pack_str_word(s, al_wrap((lo + 1)), hi, al_wrap((shift + 8)), (acc | al_wrap((al_at(s, lo) << (shift & 63)))))
+
+# Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+# local
+def xa_par_pack_str(s, pos, cacc, rev_idx, pk_fwd, rels_fwd):
+    if (pos <= 0):
+        return xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd)
+    else:
+        k = (6 if (pos >= 6) else pos)
+        lo = al_wrap((pos - k))
+        w = xa_par_pack_str_word(s, lo, pos, 0, al_wrap((k << 56)))
+        return xa_par_pack_str(s, lo, cacc, al_wrap((rev_idx + 1)), cons(w, pk_fwd), rels_fwd)
+
 # Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 def xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd):
     if (cacc is None):
@@ -1688,6 +1707,8 @@ def xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd):
         el = head(cacc)
         if pairp(el):
             return xa_par_pack_cacc(tail(cacc), al_wrap((rev_idx + 1)), cons(0, pk_fwd), cons(cons(rev_idx, el), rels_fwd))
+        elif stringp(el):
+            return xa_par_pack_str(el, al_len(el), tail(cacc), rev_idx, pk_fwd, rels_fwd)
         else:
             return xa_par_pack_cacc(tail(cacc), al_wrap((rev_idx + 1)), cons(el, pk_fwd), rels_fwd)
 

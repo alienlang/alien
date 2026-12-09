@@ -697,7 +697,13 @@ def xa_rt_shani_needed_p(rt_names):
             al_bool((not (xa_sb_has_p("rt_w1d_sha_update", rt_names) is None))) or
             (
                 al_bool((not (xa_sb_has_p("rt_sha256_raw", rt_names) is None))) or
-                al_bool((not (xa_sb_has_p("rt_hmac_sha256_raw", rt_names) is None)))
+                (
+                    al_bool((not (xa_sb_has_p("rt_hmac_sha256_raw", rt_names) is None))) or
+                    (
+                        al_bool((not (xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names) is None))) or
+                        al_bool((not (xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names) is None)))
+                    )
+                )
             )
         )
     )
@@ -738,10 +744,15 @@ def xa_air_m4b_nonjit_stubs_ir(rt_names):
         if al_truthy(xa_rt_ecc_needed_p(rt_names))
         else with_aead
     )
+    with_modexp = (
+        xa_append_fast(with_ecc, xa_rt_modexp_x64_ir())
+        if al_truthy(xa_rt_modexp_needed_p(rt_names))
+        else with_ecc
+    )
     if al_truthy(xa_rt_ffi_bmi2_needed_p(rt_names)):
-        return xa_append_fast(with_ecc, xa_rt_ffi_bmi2_x64_ir())
+        return xa_append_fast(with_modexp, xa_rt_ffi_bmi2_x64_ir())
     else:
-        return with_ecc
+        return with_modexp
 
 # Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
 def xa_air_m4b_jit_err_i64_stubs(i, acc):
@@ -779,7 +790,10 @@ def xa_air_m4b_jit_compat_ir():
         ),
         xa_append_fast(
             reverse(xa_air_m4b_tramp_shani_only_ir(None)),
-            xa_append_fast(xa_rt_aead_x64_ir(), xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
+            xa_append_fast(
+                xa_rt_aead_x64_ir(),
+                xa_append_fast(xa_rt_ecc_x64_ir(), xa_append_fast(xa_rt_modexp_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
+            )
         )
     )
 

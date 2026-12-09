@@ -1960,7 +1960,7 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
         if ((al_equal(argc, 2n) && al_equal(idx, 1n) && al_equal(hn, "at"))) {
           return 1n;
         } else {
-          return 0n;
+          return xaWordArgType(hn, argc, idx);
         }
       }
       default:

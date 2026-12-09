@@ -232,6 +232,14 @@ def xao_pure_op_p(sym_2):
         return True
     elif al_equal(__xar_case_k, sym("u8-vec-sum")):
         return True
+    elif al_equal(__xar_case_k, sym("crc32-ieee-str")):
+        return True
+    elif al_equal(__xar_case_k, sym("crc32-ieee-u8-vec")):
+        return True
+    elif al_equal(__xar_case_k, sym("adler32-update")):
+        return True
+    elif al_equal(__xar_case_k, sym("adler32-combine")):
+        return True
     else:
         return None
 

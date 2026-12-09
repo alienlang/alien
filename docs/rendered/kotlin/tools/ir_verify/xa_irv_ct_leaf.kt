@@ -827,6 +827,15 @@ fun xclStep(st: Any?, ins: Any?, av: Any?): Any? {
                 op == 16L -> {
                     return xclFinish(st, ins, if (xclK(gv) == 1L) xclPv(ins[9]) else xclNorm(gv), av, e0)
                 }
+                op == 17L -> {
+                    return xclFinish(
+                        st,
+                        ins,
+                        xclNorm(gv),
+                        av,
+                        if (xclRv(st, ins[9]) == 2L) Pair("secret variable shift count", e0) else e0
+                    )
+                }
                 else -> {
                     return xclFinish(st, ins, xclAdd2V(xclRv(st, ins[3].first), xclRv(st, nth(1L, ins[3]))), av, e0)
                 }
@@ -1276,7 +1285,9 @@ fun xclX64EccLeaves(): Any? {
     return listOf(
         "rt_fe25519_mul_hw", "rt_fe25519_sq_hw", "rt_fe25519_add_hw",
         "rt_fe25519_sub_hw", "rt_p256_mont_mul_hw", "rt_p256_mont_sq_hw",
-        "rt_p256_add_hw", "rt_p256_sub_hw"
+        "rt_p256_add_hw", "rt_p256_sub_hw", "rt_p256_dbl_hw", "rt_p256_madd_hw",
+        "rt_fe25519_ed_dbl_hw", "rt_fe25519_ed_add_hw", "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw", "rt_mont_sqr_hw", "rt_mont_gather_hw", "rt_mont_rmodn_hw"
     )
 }
 
@@ -1297,6 +1308,7 @@ fun xclPolicy(arch: String, name: String): Any? {
                 listOf("rt_sha512_blocks_hw", 2L, 0L),
                 listOf("rt_keccak1x_hw", 2L, 0L),
                 listOf("rt_sha256_blocks_shani", 2L, 0L),
+                listOf("rt_sha1_blocks_shani", 2L, 0L),
                 listOf("rt_ntt_a64", 2L, 0L),
                 listOf("rt_pqmul_a64", 2L, 0L)
             )
@@ -1309,17 +1321,21 @@ fun xclPolicy(arch: String, name: String): Any? {
                 listOf("rt_aead_aes128_gcm_hw", 1L, 1L),
                 listOf("rt_aead_aes256_gcm_hw", 1L, 1L),
                 listOf("rt_aead_chacha20_avx2", 1L, 1L),
+                listOf("rt_aead_chacha20_avx512", 1L, 1L),
+                listOf("rt_aead_aes256_gcm_siv_hw", 1L, 1L),
                 listOf("rt_sha512_blocks_hw", 2L, 0L),
+                listOf("rt_sha512_blocks_avx512", 2L, 0L),
                 listOf("rt_keccak1x_hw", 2L, 0L),
                 listOf("rt_keccak4x_hw", 2L, 0L),
                 listOf("rt_ntt_avx2", 2L, 4L),
                 listOf("rt_pqmul_avx2", 2L, 2L),
-                listOf("rt_sha256_blocks_shani", 2L, 0L)
+                listOf("rt_sha256_blocks_shani", 2L, 0L),
+                listOf("rt_sha1_blocks_shani", 2L, 0L)
             )
         }
     }
     when {
-        (arch == "x86-64" && name == "rt_ecc_hw_probe") -> {
+        (arch == "x86-64" && (name == "rt_ecc_hw_probe" || name == "rt_modexp_hw_probe")) -> {
             return listOf(0L, 0L)
         }
         (arch == "x86-64" && member(name, xclX64EccLeaves()) != null) -> {
@@ -1358,16 +1374,31 @@ fun xclKnownLeaves(arch: String): Any? {
             "rt_aead_hw_probe", "rt_sha512_hw_probe", "rt_pqc_hw_probe",
             "rt_aead_aes128_ecb_hw", "rt_aead_aes128_gcm_hw", "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2", "rt_sha512_blocks_hw", "rt_keccak1x_hw",
-            "rt_sha256_blocks_shani", "rt_ntt_a64", "rt_pqmul_a64"
+            "rt_sha256_blocks_shani", "rt_sha1_blocks_shani", "rt_ntt_a64",
+            "rt_pqmul_a64"
         )
     } else {
         return xavAppendFast(
             listOf(
-                "rt_aead_hw_probe", "rt_sha512_hw_probe", "rt_pqc_hw_probe",
-                "rt_aead_aes128_ecb_hw", "rt_aead_aes128_gcm_hw", "rt_aead_aes256_gcm_hw",
-                "rt_aead_chacha20_avx2", "rt_sha512_blocks_hw", "rt_keccak1x_hw",
-                "rt_keccak4x_hw", "rt_ntt_avx2", "rt_pqmul_avx2", "rt_sha256_blocks_shani",
-                "rt_ecc_hw_probe"
+                "rt_aead_hw_probe",
+                "rt_sha512_hw_probe",
+                "rt_pqc_hw_probe",
+                "rt_aead_aes128_ecb_hw",
+                "rt_aead_aes128_gcm_hw",
+                "rt_aead_aes256_gcm_hw",
+                "rt_aead_chacha20_avx2",
+                "rt_aead_chacha20_avx512",
+                "rt_aead_aes256_gcm_siv_hw",
+                "rt_sha512_blocks_hw",
+                "rt_sha512_blocks_avx512",
+                "rt_keccak1x_hw",
+                "rt_keccak4x_hw",
+                "rt_ntt_avx2",
+                "rt_pqmul_avx2",
+                "rt_sha256_blocks_shani",
+                "rt_sha1_blocks_shani",
+                "rt_ecc_hw_probe",
+                "rt_modexp_hw_probe"
             ),
             xclX64EccLeaves()
         )
@@ -1467,7 +1498,24 @@ fun xclAudit(code: String, p: Long, size: Long, addr: Long, arch: String, sym: S
     val pk = pol[0]
     val av = xclAv(arch, pk)
     val ctxk = if (arch == "aarch64") 0L else 7L
-    val st0 = xclInitSt(av[0], if (pk == 1L) listOf(Pair(ctxk, 3L)) else null)
+    val initRegs = run {
+        when {
+            pk == 1L -> {
+                listOf(Pair(ctxk, 3L))
+            }
+            (arch == "x86-64" &&
+                (sym == "rt_p256_madd_hw" || sym == "rt_fe25519_ed_add_hw" || sym == "rt_mont_gather_hw")) -> {
+                listOf(Pair(2L, 2L))
+            }
+            (arch == "x86-64" && sym == "rt_ecc_lookup_hw") -> {
+                listOf(Pair(8L, 2L))
+            }
+            else -> {
+                null
+            }
+        }
+    }
+    val st0 = xclInitSt(av[0], initRegs)
     val extra = if (pol.size > 2L) pol[2] else null
     val strictCc = extra == "strict-cc"
     val ccSig = if (strictCc != null) xclUnhex("ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa", 0L, null) else null
@@ -1962,9 +2010,9 @@ fun xclX86Grp2(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long, 
         if ((p0 + n) > end) {
             return xclBad(0L, "truncated")
         } else {
-            return xclEop(
+            val ins = xclEop(
                 n,
-                0L,
+                if (b >= 210L) 17L else 0L,
                 mr,
                 listOf(ek),
                 if (byte != null) 1L else xclOw(pf, rex),
@@ -1974,6 +2022,11 @@ fun xclX86Grp2(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long, 
                 if (b >= 210L) listOf(1L, 80L) else listOf(80L),
                 "shift"
             )
+            if (b >= 210L) {
+                return vecSet(ins, 9L, 1L)
+            } else {
+                return ins
+            }
         }
     }
 }
@@ -2546,7 +2599,7 @@ fun xclX86Adx(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long): 
     }
 }
 
-// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 fun xclX860f38(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long): Any? {
     if (q >= end) {
         return xclBad(0L, "truncated")
@@ -2565,6 +2618,9 @@ fun xclX860f38(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long):
             (pf == 1L && b == 23L) -> {
                 return xclXop(code, p0, q, end, rex, 3L, 16L, 0L, "ptest", null, null, null)
             }
+            (pf == 0L && (b == 200L || b == 201L || b == 202L)) -> {
+                return xclXop(code, p0, q, end, rex, 0L, 16L, 0L, "sha1", null, null, null)
+            }
             (pf == 0L && b == 203L) -> {
                 return xclXop(code, p0, q, end, rex, 0L, 16L, 0L, "sha256rnds2", null, null, listOf(16L))
             }
@@ -2578,7 +2634,7 @@ fun xclX860f38(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long):
     }
 }
 
-// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw).
+// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
 fun xclX860f3a(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long): Any? {
     if (q >= end) {
         return xclBad(0L, "truncated")
@@ -2590,6 +2646,9 @@ fun xclX860f3a(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long):
             }
             (pf == 1L && b == 223L) -> {
                 return xclXop(code, p0, q, end, rex, 1L, 16L, 1L, "aeskeygenassist", null, null, null)
+            }
+            (pf == 0L && b == 204L) -> {
+                return xclXop(code, p0, q, end, rex, 0L, 16L, 1L, "sha1rnds4", null, null, null)
             }
             else -> {
                 return xclBad((q - p0) + 1L, "unknown opcode 0x0f 0x3a 0x" + xclHex(b))

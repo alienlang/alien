@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 179 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -939,8 +939,9 @@ function xaBeA64CcswSetupOkP(xs, d16, d17, df) {
 
 /**
  * Split a cold block starting right after `(lbl L_cold)` into a cold-block spec:
- * - `(list 'trap lbl setup callee rest-after)` for noreturn trap blocks, or
- * - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after)` for single cold-call blocks, or nil.
+ * - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
+ * - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
+ * (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
  */
 function xaBeA64CcswParseColdBlk(lbl, xs, seenBl, setupRev, callee, postRev, usesFp, k) {
   if (((xs === null) || (k > 26n))) {
@@ -958,14 +959,14 @@ function xaBeA64CcswParseColdBlk(lbl, xs, seenBl, setupRev, callee, postRev, use
         pairp(r1) &&
         al_eq(head(head(r1)), sym("brk")))) {
         if (al_truthy(xaBeA64CcswSetupOkP(reverse(setupRev), null, null, null))) {
-          return [sym("trap"), lbl, reverse(setupRev), tgt, tail(r1)];
+          return [sym("trap"), lbl, reverse(setupRev), tgt, tail(r1), ins];
         } else {
           return null;
         }
       } else if (al_truthy(xaBeA64CcswColdCalleeP(tgt))) {
         const setup = reverse(setupRev);
         if (al_truthy(xaBeA64CcswSetupOkP(setup, null, null, null))) {
-          return xaBeA64CcswParseColdBlk(lbl, r1, true, setup, tgt, null, usesFp, al_wrap((k + 1n)));
+          return xaBeA64CcswParseColdBlk(lbl, r1, true, setup, ins, null, usesFp, al_wrap((k + 1n)));
         } else {
           return null;
         }
@@ -973,7 +974,7 @@ function xaBeA64CcswParseColdBlk(lbl, xs, seenBl, setupRev, callee, postRev, use
         return null;
       }
     } else if ((al_truthy(seenBl) && al_eq(op, sym("b")) && al_truthy(xaBeA64PeepLocalLblP(nth(1n, ins))))) {
-      return [sym("cold"), lbl, setupRev, callee, reverse(postRev), ins, usesFp, r1];
+      return [sym("cold"), lbl, setupRev, nth(1n, callee), reverse(postRev), ins, usesFp, r1, callee];
     } else if ((al_truthy(seenBl) &&
       al_equal(ins, [sym("mov-rr"), 31n, 29n]) &&
       pairp(r1) &&
@@ -982,7 +983,17 @@ function xaBeA64CcswParseColdBlk(lbl, xs, seenBl, setupRev, callee, postRev, use
       (al_eq(head(nth(1n, r1)), sym("ret")) ||
         (al_eq(head(nth(1n, r1)), sym("b")) &&
           (!(al_truthy(xaBeA64PeepLocalLblP(nth(1n, nth(1n, r1)))))))))) {
-      return [sym("cold"), lbl, setupRev, callee, reverse(postRev), nth(1n, r1), usesFp, tail(tail(r1))];
+      return [
+        sym("cold"),
+        lbl,
+        setupRev,
+        nth(1n, callee),
+        reverse(postRev),
+        nth(1n, r1),
+        usesFp,
+        tail(tail(r1)),
+        callee
+      ];
     } else if (al_truthy((() => {
       switch (op) {
         case sym("bl"):
@@ -1465,13 +1476,26 @@ function xaBeA64CcswEmitBridgeA(cb, fr, csGc, csRaw, remapM, liveAfter, acc) {
   const __th_1 = ((nNil > 0n) ? xaBeA64CcswEmitNils(nNil, tail(gcPr), cons([sym("movz"), 16n, 7n, 0n], a2)) : a2);
   const __th_2 = xaBeA64CcswEmitSaves(rawSaves, __th_1);
   const __th_3 = xaBeA64CcswSubstList(setup, remapM, __th_2);
-  const __th_4 = cons([sym("bl"), callee], __th_3);
+  const __th_4 = cons(xaBeA64CcswBl(cb, 8n), __th_3);
   const __th_5 = xaBeA64CcswEmitLoads(gcSaves, __th_4);
   const __th_6 = xaBeA64CcswEmitLoads(rawSaves, __th_5);
   const __th_7 = xaBeA64CcswSubstList(post, remapM, __th_6);
   const __th_8 = cons([sym("mov-rr"), 31n, 29n], __th_7);
   const __th_9 = cons([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_8);
   return cons(term, __th_9);
+}
+
+/**
+ * The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
+ * `bl callee` (the dump evidence binds calls by object identity).
+ */
+function xaBeA64CcswBl(cb, k) {
+  const o = ((xaListLen(cb) > k) ? nth(k, cb) : null);
+  if (pairp(o)) {
+    return o;
+  } else {
+    return [sym("bl"), nth(3n, cb)];
+  }
 }
 
 /** Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`. */
@@ -1486,7 +1510,7 @@ function xaBeA64CcswEmitItems(items, fr, pro, anyFp, csGc, csRaw, remapM, coldLi
       const a1 = cons(
         [sym("brk"), 0n],
         cons(
-          [sym("bl"), nth(3n, it)],
+          xaBeA64CcswBl(it, 5n),
           cons([sym("mov-rr"), 29n, 31n], cons([sym("stp-pre"), 29n, 30n, 31n, -2n], a0))
         )
       );
@@ -1495,7 +1519,7 @@ function xaBeA64CcswEmitItems(items, fr, pro, anyFp, csGc, csRaw, remapM, coldLi
       if (al_truthy(anyFp)) {
         const a0 = xaRevPrepend(pro, cons([sym("lbl"), nth(1n, it)], acc));
         const a1 = xaRevPrepend(nth(2n, it), a0);
-        const a2 = cons([sym("bl"), nth(3n, it)], a1);
+        const a2 = cons(xaBeA64CcswBl(it, 8n), a1);
         const a3 = xaRevPrepend(nth(4n, it), a2);
         const a4 = cons(nth(5n, it), cons([sym("ldp-post"), 29n, 30n, 31n, 2n], cons([sym("mov-rr"), 31n, 29n], a3)));
         return xaBeA64CcswEmitItems(tail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a4);
@@ -1837,7 +1861,7 @@ function xaBeA64FindSharedEpi(ord, blks, rets, valtbl, hotBid, firstCold, coldM)
 }
 
 /** Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs. */
-function xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSwP, cmod1) {
+function xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSwP, cmod1, evP) {
   const fname = xaAirFnName(airLFn);
   const fnLbl = xaBeA64FnLbl(fname, fnLblMap);
   const fattrs = xaAirFnAttrs(airLFn);
@@ -1875,19 +1899,21 @@ function xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVid
     head(jres),
     epiInfo,
     cmod1,
-    noTcP
+    noTcP,
+    evP
   ];
   const st0 = [null, null, tail(epiR)];
   const st1 = xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0);
   const st2 = xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1);
   const st3 = xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2);
-  const irList = xaRevPrepend(nth(0n, st3), reverse(nth(1n, st3)));
+  const cold = reverse(nth(1n, st3));
+  const irList = xaRevPrepend(nth(0n, st3), (al_truthy(evP) ? cons([sym("air-mark"), sym("cold")], cold) : cold));
   return cons(irList, nth(2n, st3));
 }
 
 /** Emit one function's lowered AArch64 IR using default switch and bool-join settings. */
 function xaBeA64EmitFnBody(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, emitOrd, cmod1) {
-  return xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, null, emitOrd, true, cmod1);
+  return xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, null, emitOrd, true, cmod1, null);
 }
 
 /** Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`. */
@@ -4202,10 +4228,10 @@ function xaBeA64FmlsCombine(fn) {
  * after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
  * vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
  */
-function xaBeA64RaRematNhrIpra(airFn00, fastRaP, checkP, target, fnLblMap, nhrM, ipraM) {
+function xaBeA64RaRematNhrIpra(airFn00, fastRaP, checkP, target, fnLblMap, nhrM, ipraM, cspOn) {
   const airFn0 = xaBeA64FmlsCombine(xaAirLR1wFn(xaAirOptLvAvx2StripFn(airFn00)));
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
-  const mir0 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM), airFn, ipraM);
+  const mir0 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhrCsp(airFn, target, fnLblMap, nhrM, cspOn), airFn, ipraM);
   const ra0 = (
     al_truthy(fastRaP)
       ? xaAirRaAllocateFastOpts(nth(0n, mir0), target, checkP)
@@ -4215,7 +4241,7 @@ function xaBeA64RaRematNhrIpra(airFn00, fastRaP, checkP, target, fnLblMap, nhrM,
   if ((fn1 === null)) {
     return [airFn, mir0, ra0];
   } else {
-    const mir1 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(fn1, target, fnLblMap, nhrM), fn1, ipraM);
+    const mir1 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhrCsp(fn1, target, fnLblMap, nhrM, cspOn), fn1, ipraM);
     const ra1 = xaAirRaAllocateOpts(nth(0n, mir1), target, checkP);
     if (al_truthy(xaAirRaRematBetterP(ra0, ra1))) {
       return [fn1, mir1, ra1];
@@ -4227,12 +4253,12 @@ function xaBeA64RaRematNhrIpra(airFn00, fastRaP, checkP, target, fnLblMap, nhrM,
 
 /** `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls. */
 function xaBeA64RaRematNhr(airFn0, fastRaP, checkP, target, fnLblMap, nhrM) {
-  return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nhrM, null);
+  return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nhrM, null, true);
 }
 
 /** MIR build plus allocation `(air-fn mir-res ra-res)` with optional AArch64 IPRA narrowed leaf call clobbers. */
 function xaBeA64RaRematIpra(airFn0, fastRaP, checkP, target, fnLblMap, ipraM) {
-  return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, null, ipraM);
+  return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, null, ipraM, true);
 }
 
 /**
@@ -4273,11 +4299,44 @@ function xaBeA64RematSelftest() {
 
 /** `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`. */
 function xaBeA64CompileFnWithTgtSvNhrIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra) {
-  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw"))) {
+  const fattrs = xaAirFnAttrs(airLFn0);
+  if (al_truthy(xaAirVHasAttrP(fattrs, "a64-aead-hw"))) {
     const fname = xaAirFnName(airLFn0);
     return xaAirOk([xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else if (al_truthy(xaAirVHasAttrP(fattrs, "a64-media-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    return xaAirOk([xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else if ((al_truthy(xaAirVHasAttrP(fattrs, "hw-sha1")) &&
+    al_truthy(xaAirVHasAttrP(fattrs, "noguard")) &&
+    al_equal(xaAirFnName(airLFn0), "rt_sha1_blocks_shani"))) {
+    return xaAirOk([xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
   } else {
-    return xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra);
+    return xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra, null);
+  }
+}
+
+/**
+ * Dump-evidence compile of one AIR-L function (checked, no IPRA): the payload of xa-be-a64-compile-fn-with-tgt-sv-nhr
+ * extended with the entry's ` (ev 1 ...)` text bound to the compiled AIR-L function (xa-be-a64-csp-bind-ev) and that
+ * function itself, which the dump prints as its AIR-L.
+ */
+function xaBeA64CompileFnEv(airLFn0, fnLblMap, dataMap, cmod, target, svM, nhr) {
+  const fattrs = xaAirFnAttrs(airLFn0);
+  if (al_truthy(xaAirVHasAttrP(fattrs, "a64-aead-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    const ir = xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap));
+    return xaAirOk([ir, cmod, [0n, 0n, 0n, sym("fast")], xaBeA64MirDumpEv(airLFn0, ir), airLFn0]);
+  } else if (al_truthy(xaAirVHasAttrP(fattrs, "a64-media-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    const ir = xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap));
+    return xaAirOk([ir, cmod, [0n, 0n, 0n, sym("fast")], xaBeA64MirDumpEv(airLFn0, ir), airLFn0]);
+  } else if ((al_truthy(xaAirVHasAttrP(fattrs, "hw-sha1")) &&
+    al_truthy(xaAirVHasAttrP(fattrs, "noguard")) &&
+    al_equal(xaAirFnName(airLFn0), "rt_sha1_blocks_shani"))) {
+    const ir = xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap));
+    return xaAirOk([ir, cmod, [0n, 0n, 0n, sym("fast")], xaBeA64MirDumpEv(airLFn0, ir), airLFn0]);
+  } else {
+    return xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, null, true, target, svM, nhr, null, true);
   }
 }
 
@@ -4293,11 +4352,11 @@ function xaBeA64CompileFnWithTgtIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, 
 
 /** Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state. */
 // local
-function xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra) {
+function xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra, evP) {
   const airLFn0b = (al_truthy(fastRaP) ? airLFn0 : xaBeA64HoistLoopConsts(airLFn0));
   const ipraM = ((ipra === null) ? null : al_vec_ref(ipra, 1n));
   const ipraLblM = ((ipra === null) ? null : al_vec_ref(ipra, 2n));
-  const rm = xaBeA64RaRematNhrIpra(airLFn0b, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0b, cmod, fastRaP), ipraM);
+  const rm = xaBeA64RaRematNhrIpra(airLFn0b, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0b, cmod, fastRaP), ipraM, xaBeA64CspModeOkP(cmod, fastRaP, fnLblMap));
   const airLFn = nth(0n, rm);
   const mirRes = nth(1n, rm);
   const mfn = nth(0n, mirRes);
@@ -4328,25 +4387,24 @@ function xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
     const emitOrd0 = xaBeA64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null);
     const emitOrd = head(xaAirOptLoopLayout(emitOrd0, blks, bmap, null, null));
     const fr0 = xaBeA64BuildFrameWithScan(airLFn, mfn, raRes, nth(2n, mirRes), fscan, null);
-    const em0 = xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr0, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSw, cmod1);
+    const em0r = xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr0, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSw, cmod1, evP);
+    const em0 = xaBeA64EvStripEm(evP, em0r);
     const needRetry = (al_truthy(xaBeA64FrFramelessP(fr0)) ? xaBeA64IrUsesNegFpP(head(em0)) : null);
     const fr = (
       al_truthy(needRetry)
         ? xaBeA64BuildFrameWithScan(airLFn, mfn, raRes, nth(2n, mirRes), fscan, true)
         : fr0
     );
-    const em = (
+    const emr = (
       al_truthy(needRetry)
-        ? xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSw, cmod1)
-        : em0
+        ? xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSw, cmod1, evP)
+        : em0r
     );
+    const em = (al_truthy(needRetry) ? xaBeA64EvStripEm(evP, emr) : em0);
     const safeSlotMin = (al_truthy(hasFp) ? 0n : ((xaBeA64FrAllocaBase(fr) < 0n) ? xaBeA64FrTmp3(fr) : -1000000000n));
     const isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr");
-    const irPeep = (
-      al_truthy(isrP)
-        ? head(em)
-        : xaBeA64PeepholeCoreSv(xaBeA64PeepPre(head(em)), safeSlotMin, hasSw, callUseM, svM)
-    );
+    const irPre = (al_truthy(isrP) ? head(em) : xaBeA64PeepPre(head(em)));
+    const irPeep = (al_truthy(isrP) ? irPre : xaBeA64PeepholeCoreSv(irPre, safeSlotMin, hasSw, callUseM, svM));
     const irTco = (al_truthy(isrP) ? irPeep : xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM));
     const irRcs = (al_truthy(isrP) ? irTco : xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM));
     const irDss = (al_truthy(isrP) ? irRcs : xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp));
@@ -4364,7 +4422,8 @@ function xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
     const irScm = xaBeA64PeepSinkColdMov(head(swRes));
     const irThr = xaBeA64PeepThreadJmpsLate(irScm);
     const hasVol = xaBeA64FnHasVolP(blks, 0n, nblks);
-    const irPair = xaBeA64PeepPairLdstEx(xaBeA64PeepPost(irThr), null, hasVol);
+    const irPost = xaBeA64PeepPost(irThr);
+    const irPair = xaBeA64PeepPairLdstEx(irPost, null, hasVol);
     const irRelo = xaBeA64PeepFinalReloads(irPair, safeSlotMin, null);
     const noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc");
     const singleRetP = (
@@ -4390,7 +4449,50 @@ function xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
     if ((head(chk) === null)) {
       return xaAirErr(("Post-emission A64 IR check failed in " + (fname + (": " + xaBeA64JoinErrs(tail(chk))))));
     } else {
-      return xaAirOk([irList, newCmod, [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)]]);
+      return xaAirOk(
+        xaBeA64EvPayload(
+          evP,
+          irList,
+          newCmod,
+          [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)],
+          [
+            airLFn,
+            mfn,
+            raRes,
+            emitOrd,
+            fnLblMap,
+            head(emr),
+            head(em),
+            vmap,
+            locMap,
+            blkLblMap,
+            xaBeA64OwnChain(
+              evP,
+              (al_truthy(evP) ? tail(xaBeA64EvSplit(head(emr), -1n, -1n, null, null, null, null)) : null),
+              [
+                head(em),
+                irPre,
+                irPeep,
+                irTco,
+                irRcs,
+                irDss,
+                irTrim,
+                irCcsw,
+                head(swRes),
+                irScm,
+                irThr,
+                irPost,
+                irPair,
+                irRelo,
+                irPp,
+                irList
+              ]
+            ),
+            null,
+            fr
+          ]
+        )
+      );
     }
   }
 }

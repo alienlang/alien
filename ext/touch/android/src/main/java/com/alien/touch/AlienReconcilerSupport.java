@@ -412,7 +412,10 @@ final class AlienReconcilerSupport {
                 if (revOp == null) {
                     throw new AlienViewReconciler.PatchValidationException("TEXT_FIELD " + id + " emitted PROP_TEXT without paired PROP_TEXT_REV");
                 }
-                AlienViewReconciler.ShadowNode next = stagedNodes.get(id);
+                AlienViewReconciler.ShadowNode next = overlayGet(baseNodes, stagedNodes, id);
+                if (next == null) {
+                    throw new AlienViewReconciler.PatchValidationException("TEXT_FIELD " + id + " missing staged state");
+                }
                 AlienViewReconciler.ShadowNode old = baseNodes != null ? baseNodes.get(id) : null;
                 if (old != null && old.incarnation != next.incarnation) old = null;
                 long oldRev = old != null ? old.textRev : 0L;

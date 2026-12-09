@@ -115,8 +115,11 @@
     (xa-sb-put "rt_aead_aes128_gcm_hw" (list "rt_aead_aes128_gcm_hw" nil 1))
     (xa-sb-put "rt_aead_aes256_gcm_hw" (list "rt_aead_aes256_gcm_hw" nil 1))
     (xa-sb-put "rt_aead_chacha20_avx2" (list "rt_aead_chacha20_avx2" nil 1))
+    (xa-sb-put "rt_aead_chacha20_avx512" (list "rt_aead_chacha20_avx512" nil 1))
+    (xa-sb-put "rt_aead_aes256_gcm_siv_hw" (list "rt_aead_aes256_gcm_siv_hw" nil 1))
     (xa-sb-put "rt_sha512_hw_probe" (list "rt_sha512_hw_probe" nil 1))
     (xa-sb-put "rt_sha512_blocks_hw" (list "rt_sha512_blocks_hw" nil 4))
+    (xa-sb-put "rt_sha512_blocks_avx512" (list "rt_sha512_blocks_avx512" nil 4))
     (xa-sb-put "rt_pqc_hw_probe" (list "rt_pqc_hw_probe" nil 1))
     (xa-sb-put "rt_keccak4x_hw" (list "rt_keccak4x_hw" nil 2))
     (xa-sb-put "rt_keccak1x_hw" (list "rt_keccak1x_hw" nil 2))
@@ -131,6 +134,16 @@
     (xa-sb-put "rt_fe25519_sub_hw" (list "rt_fe25519_sub_hw" nil 3))
     (xa-sb-put "rt_p256_add_hw" (list "rt_p256_add_hw" nil 3))
     (xa-sb-put "rt_p256_sub_hw" (list "rt_p256_sub_hw" nil 3))
+    (xa-sb-put "rt_p256_dbl_hw" (list "rt_p256_dbl_hw" nil 2))
+    (xa-sb-put "rt_p256_madd_hw" (list "rt_p256_madd_hw" nil 4))
+    (xa-sb-put "rt_fe25519_ed_dbl_hw" (list "rt_fe25519_ed_dbl_hw" nil 3))
+    (xa-sb-put "rt_fe25519_ed_add_hw" (list "rt_fe25519_ed_add_hw" nil 4))
+    (xa-sb-put "rt_ecc_lookup_hw" (list "rt_ecc_lookup_hw" nil 5))
+    (xa-sb-put "rt_modexp_hw_probe" (list "rt_modexp_hw_probe" nil 1))
+    (xa-sb-put "rt_mont_mul_hw" (list "rt_mont_mul_hw" nil 6))
+    (xa-sb-put "rt_mont_sqr_hw" (list "rt_mont_sqr_hw" nil 6))
+    (xa-sb-put "rt_mont_gather_hw" (list "rt_mont_gather_hw" nil 4))
+    (xa-sb-put "rt_mont_rmodn_hw" (list "rt_mont_rmodn_hw" nil 4))
     (xa-sb-put "rt_ffi_bmi2_probe" (list "rt_ffi_bmi2_probe" nil 1))
     (xa-sb-put "rt_ffi_leb128_dec_bmi2" (list "rt_ffi_leb128_dec_bmi2" nil 5))
     (xa-sb-put "rt_ffi_leb128_enc_bmi2" (list "rt_ffi_leb128_enc_bmi2" nil 5))))
@@ -171,6 +184,7 @@
                                  (xa-air-rt-w1n-routines)
                                  (xa-air-rt-w1d-routines)
                                  (xa-air-rt-w1d-aead-nonx64-stubs)
+                                 (xa-air-rt-w1d-modexp-nonx64-stubs)
                                  (xa-air-rt-w1s-routines)
                                  (xa-air-rt-w1f-routines)
                                  (xa-air-rt-w1u-routines)
@@ -186,8 +200,9 @@
      (let* ((f0 (xa-air-rt-full-merged-forms))
             (f1 (cond
                   ((xa-air-rt-target-x64-sysv-p target) f0)
-                  ((xa-air-rt-target-a64-hw-aead-p target) (xa-append-fast f0 (xa-air-rt-w1d-aead-a64-stubs)))
-                  (t (xa-append-fast f0 (xa-air-rt-w1d-aead-nonx64-stubs))))))
+                  ((xa-air-rt-target-a64-hw-aead-p target)
+                   (xa-append-fast (xa-append-fast f0 (xa-air-rt-w1d-aead-a64-stubs)) (xa-air-rt-w1d-modexp-nonx64-stubs)))
+                  (t (xa-append-fast (xa-append-fast f0 (xa-air-rt-w1d-aead-nonx64-stubs)) (xa-air-rt-w1d-modexp-nonx64-stubs))))))
        (if (xa-air-rt-target-x64-sysv-bmi2-p target) f1 (xa-append-fast f1 (xa-air-rt-pal-ffi-bmi2-nonx64-stubs)))))))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -297,6 +312,9 @@
         ("i32_vec_sum" 1) ("u8_vec_make" 2) ("u8_vec_from_list" 1) ("u8_vecp" 1)
         ("u8_vec_len" 1) ("u8_vec_ref" 2) ("u8_vec_set" 3) ("u8_vec_find" 3) ("u8_vec_copy_str" 3)
         ("u8_vec_copy_str_2d" 5) ("u8_vec_blit_2d" 8)
+        ("u8_vec_u16_at" 2) ("u8_vec_u32_at" 2) ("u8_vec_u56_at" 2)
+        ("u8_vec_set_u16" 3) ("u8_vec_set_u32" 3) ("u8_vec_set_u56" 3)
+        ("u8_vec_copy" 5) ("u8_vec_fill" 4)
         ("u8_vec_sum" 1) ("pmap_vec" 2) ("pfold" 4) ("par_run" 1) ("future" 1)
         ("force" 1) ("futurep" 1) ("sha256" 1) ("hmac_sha256" 2)
         ("xa_jit_sandbox_isolated" -1))
@@ -355,6 +373,7 @@
         ("fd_pread_u8" 3) ("fd_pwrite_u8" 5)
         ("fd_fdatasync" 1) ("fd_ftruncate" 2) ("fd_fallocate" 3) ("fd_fallocate_keep_size" 3)
         ("fd_pwrite_u8_slice" 5 "rt_b_fd_pwrite_u8") ("crc32c_u8_vec" 4) ("crc32c_str" 4)
+        ("crc32_ieee_u8_vec" 4) ("crc32_ieee_str" 4) ("adler32_update" 4) ("adler32_combine" 3)
         ("fd_fsync_dir" 1) ("fd_flock" 2)
         ("fd_mmap_ro" 3) ("fd_munmap" 1) ("fd_mmap_len" 1)
         ("fd_mmap_read_u8" 3) ("fd_mmap_read_i64" 2)
@@ -388,7 +407,7 @@
         ("bytes_aes128_gcm_seal_iv" 4) ("bytes_aes128_gcm_open_iv" 4)
         ("bytes_aes256_gcm_seal_iv" 4) ("bytes_aes256_gcm_open_iv" 4)
         ("bytes_chacha20_poly1305_seal" 4) ("bytes_chacha20_poly1305_open" 4)
-        ("bytes_sha512" 1) ("bytes_sha384" 1) ("bytes_sha1" 1) ("bytes_hmac_sha1" 2) ("bytes_blake2b" 3) ("bytes_blake2b_param" 5) ("bytes_keccak_f1600" 1) ("bytes_keccak_absorb" 3) ("bytes_keccak_sponge" 4) ("i64_vec_ntt" 4)
+        ("bytes_sha512" 1) ("bytes_sha384" 1) ("bytes_sha1" 1) ("bytes_hmac_sha1" 2) ("bytes_hmac_sha256_init" 1) ("bytes_hmac_sha256_mac" 2) ("bytes_blake2b" 3) ("bytes_blake2b_param" 5) ("bytes_modexp_ct" 3) ("bytes_keccak_f1600" 1) ("bytes_keccak_absorb" 3) ("bytes_keccak_sponge" 4) ("i64_vec_ntt" 4)
         ("bytes_keccak_f1600_4x" 1) ("bytes_keccak_xof4x" 4) ("i64_vec_pqmul" 4) ("i64_vec_ecc" 4)
         ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1) ("i64_popcnt" 1) ("i64_ctz" 1) ("i64_clz" 1)
         ("f64_fma" 3) ("f32_fma" 3) ("f16_bits_to_f32" 1) ("f32_to_f16_bits" 1)
@@ -1434,11 +1453,14 @@
                        "rt_sha256_blocks_shani" "rt_crc32c_hw"
                        "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                        "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
-                       "rt_sha512_hw_probe" "rt_sha512_blocks_hw"
+                       "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+                       "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
                        "rt_pqc_hw_probe" "rt_keccak4x_hw" "rt_keccak1x_hw" "rt_ntt_avx2"
                        "rt_pqmul_avx2" "rt_ecc_hw_probe" "rt_fe25519_mul_hw" "rt_fe25519_sq_hw"
                        "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
-                       "rt_p256_add_hw" "rt_p256_sub_hw"
+                       "rt_p256_add_hw" "rt_p256_sub_hw" "rt_p256_dbl_hw" "rt_p256_madd_hw"
+                       "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"
+                       "rt_modexp_hw_probe" "rt_mont_mul_hw" "rt_mont_sqr_hw" "rt_mont_gather_hw" "rt_mont_rmodn_hw"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"

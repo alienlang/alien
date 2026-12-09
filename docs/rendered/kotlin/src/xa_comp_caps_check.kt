@@ -1944,7 +1944,7 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                                 (argc == 2L && xaUqRo2argP(bhn) != null) ||
                                 (argc == 3L &&
                                     xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != null) ||
-                                (argc == 4L && bhn == "crc32c-u8-vec") ||
+                                (argc == 4L && xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update") != null) ||
                                 (argc == 5L && xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at") != null)) -> {
                                 return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
                             }

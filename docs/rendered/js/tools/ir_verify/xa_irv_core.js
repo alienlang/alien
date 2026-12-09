@@ -1654,6 +1654,10 @@ function xavRtStrictNoallocSet() {
     "rt_b_bytes_byte",
     "rt_b_bytes_find_non_ascii",
     "rt_b_bytes_find_byte_in",
+    "rt_b_crc32_ieee_str",
+    "rt_b_crc32_ieee_u8_vec",
+    "rt_b_adler32_update",
+    "rt_b_adler32_combine",
     "rt_b_bytes_find_json_special",
     "rt_b_bytes_skip_json_ws",
     "rt_b_bytes_find_html_special",
@@ -1692,6 +1696,7 @@ function xavRtStrictNoallocSet() {
     "rt_ryu_ent_mv",
     "rt_slice_chk",
     "rt_sha256_blocks_shani",
+    "rt_sha1_blocks_shani",
     "rt_ffi_find_json_special",
     "rt_ffi_skip_json_ws",
     "rt_ffi_span_eq",
@@ -3283,7 +3288,8 @@ function xavX64LowerEdgeNonEdges() {
     "rt_b_fx_add",
     "rt_b_equal",
     "rt_w1d_strbuf_writable",
-    "rt_w2s_jit_init_freeze"
+    "rt_w2s_jit_init_freeze",
+    "rt_sha1_blocks_shani"
   ];
 }
 

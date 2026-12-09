@@ -73,7 +73,8 @@ xav_a64_tc_plain_load_p(Ins, Toff) ->
 %% or 0 otherwise.
 % -spec xav_t2_fn_in_bytes(any(), any()) -> integer().
 xav_t2_fn_in_bytes(Fent, Lmod) ->
-    case ((Lmod =:= nil orelse Lmod =:= []) orelse
+    RawLmod = xav_a64_csp_raw_lmod(Lmod),
+    case ((RawLmod =:= nil orelse RawLmod =:= []) orelse
         (not ((is_list(Fent) andalso Fent =/= []) andalso (xav_list_len(Fent) =:= 7)))) of
         true -> 0;
         false ->

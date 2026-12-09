@@ -20,14 +20,21 @@
           aml-style-to-touch aml-doc-to-touch-vnode aml-doc-to-touch-vnode-with-state
           aml-doc-touch-summary browser-shell-to-touch-vnode
           touch-tab-surface-confined? touch-v10-transport-label browser-shell-to-touch-vnode-v10
+          TouchA11yAudit make-toucha11yaudit toucha11yaudit-p
+          toucha11yaudit-issues toucha11yaudit-focus-order toucha11yaudit-ok
+          touch-wal-bookmarks-encode touch-wal-bookmarks-summary
+          browser-shell-to-touch-vnode-v11 touch-browser-a11y-audit
           touch-bridge-new touch-bridge-from-session touch-bridge-dispatch)
 
   (import result :as res)
   (import os_ui_access :as oua)
   (import browser.verify_sec :as vs)
   (import touch.ui :as tui)
+  (import touch.dsl :as dsl)
+  (import touch.primitives :as prim)
   (import touch.proto_ids :as p)
   (import touch.layout :as tl)
+  (import browser.storage_wal :as wal)
   (import unicode :as uc)
   (import browser.browser_shell :as sh)
   (import browser.reader :as rdr)
@@ -70,6 +77,12 @@
     (dirty bool)
     (summary TouchBridgeSummary)
     (effects (list vm/AmlEffect)))
+
+  ;; Result of auditing a rendered AlienTouch browser chrome tree with Wave 14C/14D a11y primitives.
+  (struct TouchA11yAudit
+    (issues (list prim/A11yIssue))
+    (focus-order (list i64))
+    (ok bool))
 
   ;; Convert an AML Q4 ComputedStyle into an AlienTouch Style (preserving exact Q4 geometry & padding).
   (def aml-style-to-touch ((cs ast/ComputedStyle)) -> tui/Style
@@ -441,6 +454,192 @@
             root
             (shell-root gap dark (append chrome
               (list (shell-content tab (shell-label 100007 nil "Document unavailable"))))))))))
+
+  ;; Fixed 8-byte ADML v1 salt for mobile browser bookmark WAL frames (corruption/truncation detection).
+  (def- wal-bm-salt () -> str "ABV11BM!")
+
+  ;; Recursively add bookmark URLs into a BrowserWalState.
+  (def- wal-add-bms ((bms (list str)) (st wal/BrowserWalState)) -> (res/Result wal/BrowserWalState str)
+    (if (null bms)
+      (res/Ok st)
+      (match (wal/browser-wal-append-bookmark st (car bms) (car bms))
+        ((res/Err e) (res/Err e))
+        ((res/Ok st1) (wal-add-bms (cdr bms) st1)))))
+
+  ;; Encode browser bookmarks into a commit-trailer-framed ADML v1 WAL via browser.storage_wal (lib/db_mobile/log.aln).
+  (def touch-wal-bookmarks-encode ((bookmarks (list str))) -> (res/Result str str)
+    (match (wal-add-bms bookmarks (wal/browser-wal-empty))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st) (wal/browser-wal-encode st (wal-bm-salt)))))
+
+  ;; Summarize a commit-trailer-framed ADML v1 bookmark WAL, failing closed on corruption or whole-frame truncation.
+  (def touch-wal-bookmarks-summary ((wal-bytes str)) -> str
+    (if (equal wal-bytes "")
+      "Bookmarks: 0 (ADML v1 WAL empty)"
+      (match (wal/browser-wal-decode wal-bytes (wal-bm-salt))
+        ((res/Ok st)
+         (let ((nb (len (wal/browserwalstate-bookmarks st))))
+           (cat "Bookmarks: " (str nb) " (ADML v1 WAL LSN " (str nb) ")")))
+        ((res/Err e)
+         (cat "Bookmarks: WAL err (" (chrome-text e 40) ")")))))
+
+  ;; Attach Wave 14C/14D accessibility role, label, test-id, and optional traits to a VNode.
+  (def- annotate-a11y ((vn tui/VNode) (role str) (label str) (tid str) (traits i64)) -> tui/VNode
+    (let* ((n1 (dsl/p-a11y-role vn role))
+           (n2 (dsl/p-a11y-label n1 label))
+           (n3 (dsl/p-test-id n2 tid)))
+      (if (fx> traits 0) (dsl/p-a11y-traits n3 traits) n3)))
+
+  ;; Build a theme- and direction-aware V11 chrome label with Wave 14C/14D a11y metadata.
+  (def- shell-label-v11 ((key i64) (dark bool) (rtl bool) (text str) (role str)
+                         (label str) (tid str) (traits i64)) -> tui/VNode
+    (let ((base (dsl/p-text-align (shell-label key dark text) (if rtl 2 0))))
+      (annotate-a11y base role label tid traits)))
+
+  ;; Project tabs as accessible 44pt+ touch targets with canonical native role="button", label, test-id, and selected trait.
+  (def- shell-tab-items-v11 ((tabs (vec sh/BrowserTab)) (active-id i64) (dark bool) (rtl bool)
+                             (i i64) (acc (list tui/VNode))) -> (list tui/VNode)
+    (if (fx>= i (len tabs))
+      (reverse acc)
+      (let* ((tab (at tabs i))
+             (slot (sh/browsertab-slot-idx tab))
+             (active (fx= (sh/browsertab-tab-id tab) active-id))
+             (title (chrome-text (sh/browsertab-title tab) 12))
+             (txt (cat (if active "Active: " "Tab: ") title))
+             (st (tui/style-with-min (tui/default-style) 704 704))
+             (btn (dsl/p-text-align (tui/v-button (fx+ 100016 slot) st txt (fx+ slot 1)) (if rtl 2 0)))
+             (fg (dsl/p-fg btn (if dark -252380161 320017151)))
+             (node (annotate-a11y fg "button" (cat "Tab " title) (cat "ab-tab-" (str slot)) (if active 2 0))))
+        (shell-tab-items-v11 tabs active-id dark rtl (fx+ i 1) (cons node acc)))))
+
+  ;; V11 AlienTouch bridge projection: adds Wave 14C/14D accessibility roles/labels/test-ids,
+  ;; LTR/RTL direction indicator, Reader Mode badge, and ADML v1 WAL bookmark persistence summary.
+  (def browser-shell-to-touch-vnode-v11 ((sh sh/BrowserShell) (dark bool) (reader-mode bool)
+                                         (rtl bool) (find-query str) (media-pill str)
+                                         (wal-bytes str)) -> tui/VNode
+    (let* ((all-tabs (sh/browsershell-tabs sh))
+           (nt (len all-tabs))
+           (aidx (sh/browsershell-active-idx sh))
+           (base (tui/default-style))
+           (gap (tui/style-with-gap base 128))
+           (title-nd (shell-label-v11 100008 dark rtl "AlienBrowser V11" "header"
+                       "AlienBrowser V11" "ab-v11-title" 1)))
+      (if (or (fx<= nt 0) (fx> nt 1000000) (fx< aidx -1000000) (fx> aidx 1000000)
+              (not (fx= (vs/sec-tab-slot-ok nt aidx) 1)))
+        (shell-root gap dark
+          (list title-nd
+                (shell-label-v11 100003 dark rtl "Address: (unavailable)" "text" "Address unavailable" "ab-v11-url" 0)
+                (shell-label-v11 100004 dark rtl "AlienOS Shield: tab unavailable" "text" "Shield unavailable" "ab-v11-shield" 0)
+                (shell-label-v11 100007 dark rtl "Tab unavailable" "text" "Tab unavailable" "ab-v11-body" 0)))
+        (let* ((tab (sh/shell-active-tab sh))
+               (bs (sh/browsertab-session tab))
+               (url (sh/browsertab-url tab))
+               (crashed (sh/browsertab-crashed tab))
+               (confined (touch-tab-surface-confined?
+                           (sh/browsertab-slot-idx tab) (sh/browsertab-slot-gen tab) crashed))
+               (reader-on (and reader-mode (sh/browsertab-reader-mode tab)))
+               (shield (v10-shield-text confined url reader-on))
+               (pill (if confined (v10-media-pill-text url media-pill) "Media: unavailable"))
+               (dir-txt (if rtl "Dir: RTL" "Dir: LTR"))
+               (rdr-txt (if reader-on "Reader Mode: Active" "Reader Mode: Off"))
+               (wal-txt (touch-wal-bookmarks-summary wal-bytes))
+               (tabs (shell-tab-items-v11 all-tabs (sh/browsertab-tab-id tab) dark rtl 0 nil))
+               (rows (group-grid-rows tabs 4 gap 100032 4 nil))
+               (url-txt (if (equal url "") "Address: (empty)" (cat "Address: " (chrome-text url 80))))
+               (chrome (list title-nd
+                             (tui/v-vstack 100002 base (lowerkidsres-nodes rows))
+                             (shell-label-v11 100003 dark rtl url-txt "text" url-txt "ab-v11-url" 0)
+                             (shell-label-v11 100009 dark rtl dir-txt "text" dir-txt "ab-v11-dir" 0)
+                             (shell-label-v11 100010 dark rtl rdr-txt "text" rdr-txt "ab-v11-reader" 0)
+                             (shell-label-v11 100011 dark rtl wal-txt "text" wal-txt "ab-v11-wal" 0)
+                             (shell-label-v11 100004 dark rtl shield "text" shield "ab-v11-shield" 0)
+                             (shell-label-v11 100006 dark rtl pill "text" pill "ab-v11-media" 0)))
+               (body-node (if confined (shell-document tab)
+                            (shell-label-v11 100007 dark rtl "Tab unavailable" "text" "Tab unavailable" "ab-v11-body" 0)))
+               (content (shell-content tab body-node))
+               (tail (if (or (equal find-query "") (not confined))
+                       (list content)
+                       (let ((ft (shell-find-label bs find-query)))
+                         (list (shell-label-v11 100005 dark rtl ft "text" ft "ab-v11-find" 0) content))))
+               (root (shell-root gap dark (append chrome tail))))
+          (if (fx= (tl/view-admit-err (p/AM-PROFILE-WAVE3-V1) (tui/make-view-tree (res/Some root) nil)) 0)
+            root
+            (shell-root gap dark (append chrome
+              (list (shell-content tab (shell-label 100007 nil "Document unavailable"))))))))))
+
+  ;; Look up a string property by prop-id on a VNode prop list, returning "" when absent.
+  (def- vnode-str-prop ((ps (list tui/PropStr)) (pid i64)) -> str
+    (cond
+      ((null ps) "")
+      ((fx= (tui/propstr-prop-id (car ps)) pid) (tui/propstr-val (car ps)))
+      (t (vnode-str-prop (cdr ps) pid))))
+
+  ;; Look up an i32 property by prop-id on a VNode prop list, returning fallback when absent.
+  (def- vnode-i32-prop ((ps (list tui/PropI32)) (pid i64) (fallback i64)) -> i64
+    (cond
+      ((null ps) fallback)
+      ((fx= (tui/propi32-prop-id (car ps)) pid) (tui/propi32-val (car ps)))
+      (t (vnode-i32-prop (cdr ps) pid fallback))))
+
+  ;; Map an explicit a11y role string (canonical native AlienTouch roles) or VNode view kind to A11yNode role symbol.
+  (def- vnode-a11y-role ((kind i64) (rstr str)) -> sym
+    (cond
+      ((or (equal rstr "header") (equal rstr "heading")) 'heading)
+      ((equal rstr "button") 'button)
+      ((equal rstr "tab") 'tab)
+      ((equal rstr "textbox") 'textbox)
+      ((equal rstr "switch") 'switch)
+      ((equal rstr "link") 'link)
+      ((equal rstr "searchbox") 'searchbox)
+      ((equal rstr "dialog") 'dialog)
+      ((fx= kind (p/AM-VIEW-BUTTON)) 'button)
+      ((fx= kind (p/AM-VIEW-TEXT-FIELD)) 'textbox)
+      ((fx= kind (p/AM-VIEW-TOGGLE)) 'switch)
+      ((fx= kind (p/AM-VIEW-TEXT)) 'text)
+      (t 'group)))
+
+  ;; True when a VNode kind is an interactive native control.
+  (def- interactive-kind? ((k i64)) -> bool
+    (or (fx= k (p/AM-VIEW-BUTTON)) (fx= k (p/AM-VIEW-TEXT-FIELD)) (fx= k (p/AM-VIEW-TOGGLE))))
+
+  ;; Convert a VNode subtree into a touch.primitives A11yNode tree preserving reading order and target geometry.
+  (def- vnode-to-a11y ((vn tui/VNode) (ord i64)) -> prim/A11yNode
+    (let* ((kind (tui/vnode-kind vn))
+           (ps (tui/vnode-props-str vn))
+           (pi (tui/vnode-props-i32 vn))
+           (role (vnode-a11y-role kind (vnode-str-prop ps (p/AM-PROP-A11Y-ROLE))))
+           (lbl0 (vnode-str-prop ps (p/AM-PROP-A11Y-LABEL)))
+           (lbl (if (equal lbl0 "") (vnode-str-prop ps (p/AM-PROP-TEXT)) lbl0))
+           (traits (vnode-i32-prop pi (p/AM-PROP-A11Y-TRAITS) 0))
+           (hidden (not (fx= (fxand traits 4) 0)))
+           (heading? (or (eq role 'heading) (not (fx= (fxand traits 1) 0))))
+           (role1 (if heading? 'heading role))
+           (hlevel (if heading? 1 0))
+           (inter (or (interactive-kind? kind) (not (null (tui/vnode-binds vn)))))
+           (st (tui/vnode-style vn))
+           (w0 (tui/style-w-q4 st))
+           (mw (tui/style-min-w-q4 st))
+           (h0 (tui/style-h-q4 st))
+           (mh (tui/style-min-h-q4 st))
+           (w-q4 (if (fx> w0 mw) w0 mw))
+           (h-q4 (if (fx> h0 mh) h0 mh))
+           (z (vnode-i32-prop pi (p/AM-PROP-Z-INDEX) 0))
+           (kids (vnodes-to-a11y (tui/vnode-children vn) 0 nil)))
+      (prim/make-A11yNode (tui/vnode-key vn) role1 lbl inter (or inter heading?) hidden nil nil nil
+        hlevel z ord w-q4 h-q4 kids)))
+
+  ;; Project sibling VNodes to A11yNodes in source order.
+  (def- vnodes-to-a11y ((vs (list tui/VNode)) (idx i64) (acc (list prim/A11yNode))) -> (list prim/A11yNode)
+    (if (null vs)
+      (reverse acc)
+      (vnodes-to-a11y (cdr vs) (fx+ idx 1) (cons (vnode-to-a11y (car vs) idx) acc))))
+
+  ;; Run touch.primitives lint-a11y and focus-order on a rendered AlienTouch browser VNode tree.
+  (def touch-browser-a11y-audit ((root tui/VNode)) -> TouchA11yAudit
+    (let* ((aroot (vnode-to-a11y root 0))
+           (issues (prim/lint-a11y aroot))
+           (order (prim/focus-order aroot)))
+      (make-toucha11yaudit issues order (and (null issues) (not (null order))))))
 
   ;; Collect structural metrics & zero-ambient-authority attestation over a lowered AmlDoc,
   ;; using identical depth=0 start & max-nodes budget as lower-node (Opus R2 LOW fix!).

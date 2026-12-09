@@ -2831,7 +2831,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             (al_equal(argc, int64_t{2}) && al_truthy(xa_uq_ro_2arg_p(bhn))) ||
             (al_equal(argc, int64_t{3}) &&
               al_truthy(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
-            (al_equal(argc, int64_t{4}) && al_equal(bhn, "crc32c-u8-vec")) ||
+            (al_equal(argc, int64_t{4}) &&
+              al_truthy(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
             (al_equal(argc, int64_t{5}) &&
               al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) {
             return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state);

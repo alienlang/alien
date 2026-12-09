@@ -20,6 +20,7 @@
   (import audio_rt.work :as wk)
   (import audio_rt.sched :as sc)
   (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
 
   ;; Join non-empty propositions with ` ∧ `, or `"True"` when empty.
   (def- join-and ((ps (list str)) (first bool) (acc str)) -> str
@@ -280,6 +281,13 @@
     (if (fx>= i n) acc
       (step-have-names (fx+ i 1) n (cat acc (if (fx= i 0) "" ", ") "hs" (str i)))))
 
+  ;; Format crossfade segment-split terms ` + ((frames + L - 1) / L + 1)` across `bs` (section 6.3).
+  (def- xf-seg-terms ((bs (list sc/BankSpec)) (acc str)) -> str
+    (if (null bs) acc
+      (let ((fl (sc/bankspec-fade-len (car bs))))
+        (xf-seg-terms (cdr bs)
+          (if (fx> fl 0) (cat acc " + ((frames + " (str (fx- fl 1)) ") / " (str fl) " + 1)") acc)))))
+
   ;; Emit `<k>_step_*_prog` definitions and `<k>_work_bound` theorem proved directly via `staticBound`.
   (def- emit-work-thm ((p sc/Program)) -> str
     (let* ((k (sc/program-kernel p))
@@ -288,7 +296,7 @@
            (sts (ir/kernel-steps k))
            (wt (work-terms nm sts 0 "" "" "" ""))
            (fr-terms (car (car wt)))
-           (runs-terms (cdr (car wt)))
+           (runs-terms (cat (cdr (car wt)) (xf-seg-terms (sc/program-banks p) "")))
            (pcost-terms (car (cdr wt)))
            (eb (ir/kernel-budget-e k))
            (segs (cat "(" (str eb) " + 1" runs-terms ")"))
@@ -334,12 +342,15 @@
         ((res/Ok s) (emit-all (cdr ps) (cons s acc)))
         ((res/Err m) (error m)))))
 
-  ;; The four checked-in Wave 1 kernel certificate sections (fused profile), in file order.
-  (def wave1-kernel-sections () -> (list str) (emit-all (kw1/wave1-certified-programs) nil))
+  ;; The six checked-in Wave 1 & Wave 2 kernel certificate sections (fused profile), in file order.
+  (def wave1-kernel-sections () -> (list str)
+    (emit-all (append (kw1/wave1-certified-programs) (kw2/wave2-certified-programs)) nil))
 
-  ;; Required theorem names (layout, access, work) for the four checked-in Wave 1 certified kernels.
+  ;; Required theorem names (layout, access, work) for all six checked-in certified kernels.
   (def wave1-required-kernel-theorems () -> (list str)
     (list "adsp_w1_gain_mix_layout_ok" "adsp_w1_gain_mix_access_in_bounds" "adsp_w1_gain_mix_work_bound"
           "adsp_w1_biquad8_layout_ok" "adsp_w1_biquad8_access_in_bounds" "adsp_w1_biquad8_work_bound"
           "adsp_w2_svf16_layout_ok" "adsp_w2_svf16_access_in_bounds" "adsp_w2_svf16_work_bound"
-          "adsp_w1_delay_layout_ok" "adsp_w1_delay_access_in_bounds" "adsp_w1_delay_work_bound")))
+          "adsp_w1_delay_layout_ok" "adsp_w1_delay_access_in_bounds" "adsp_w1_delay_work_bound"
+          "adsp_w3_synth64_layout_ok" "adsp_w3_synth64_access_in_bounds" "adsp_w3_synth64_work_bound"
+          "adsp_w6_comp_lim_layout_ok" "adsp_w6_comp_lim_access_in_bounds" "adsp_w6_comp_lim_work_bound")))

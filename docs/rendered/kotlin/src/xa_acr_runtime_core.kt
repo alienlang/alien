@@ -5407,21 +5407,29 @@ private fun xaAcrRtCorePeerWake(): Any? {
                     ),
                     listOf("tailcall", "rt_acr_signal_sleeping_peer", "w")
                 ),
-                listOf("if", listOf("<=", "ql", 1L), listOf("ret"))
-            ),
-            listOf(
-                "let",
+                listOf("if", listOf("<=", "ql", 1L), listOf("ret")),
                 listOf(
-                    listOf("ep", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 160L)),
-                    listOf("slot", "i64", listOf("+", listOf("load", "i64", listOf("i64->ptr", "w"), 48L), 124120L))
+                    "let",
+                    listOf(
+                        listOf("ep", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 160L)),
+                        listOf("slot", "i64", listOf("+", listOf("load", "i64", listOf("i64->ptr", "w"), 48L), 124120L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", "ep", listOf("load", "i64", listOf("i64->ptr", "slot"), 0L)),
+                        listOf("progn", listOf("store", "i64", listOf("i64->ptr", "slot"), 0L, "ep"), listOf("ret"))
+                    )
                 ),
                 listOf(
                     "if",
-                    listOf("!=", "ep", listOf("load", "i64", listOf("i64->ptr", "slot"), 0L)),
-                    listOf("progn", listOf("store", "i64", listOf("i64->ptr", "slot"), 0L, "ep"), listOf("ret"))
+                    listOf(
+                        "or",
+                        listOf("==", "ql", 2L),
+                        listOf("and", listOf(">=", "ql", 256L), listOf("==", listOf("and", "ql", 255L), 0L))
+                    ),
+                    listOf("tailcall", "rt_acr_signal_sleeping_peer", "w")
                 )
-            ),
-            listOf("tailcall", "rt_acr_wake_sleeping_peer", "w")
+            )
         ),
         listOf(
             "routine",
@@ -6084,8 +6092,7 @@ private fun xaAcrRtCoreIoWake(): Any? {
                 listOf("progn", listOf("call-void", "rt_spin_unlock", "w"), listOf("ret", 0L))
             ),
             listOf("store-rel", "i64", listOf("i64->ptr", "waiter"), 56L, 1L),
-            listOf("store-rel", "i64", listOf("i64->ptr", "act"), 216L, 1L),
-            listOf("store", "i64", listOf("i64->ptr", "act"), 128L, 0L),
+            listOf("store", "i64", listOf("i64->ptr", "act"), 128L, 1L),
             listOf(
                 "store",
                 "i64",
@@ -6162,8 +6169,7 @@ private fun xaAcrRtCoreIoWakeBatch(): Any? {
                                     )
                                 ),
                                 listOf("store-rel", "i64", listOf("i64->ptr", "cur"), 56L, 1L),
-                                listOf("store-rel", "i64", listOf("i64->ptr", "act"), 216L, 1L),
-                                listOf("store", "i64", listOf("i64->ptr", "act"), 128L, 0L),
+                                listOf("store", "i64", listOf("i64->ptr", "act"), 128L, 1L),
                                 listOf("store", "i64", listOf("i64->ptr", "act"), 16L, "take"),
                                 listOf(
                                     "if",

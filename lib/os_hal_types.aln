@@ -41,8 +41,11 @@
     PlatformOps make-platformops platformops-p platformops-arch platformops-reset-methods
     platformops-off-methods platformops-psci-conduit platformops-psci-version platformops-slp-typa
     platformops-slp-typb platformops-dma-reset-qualified platformops-cpu-count platformops-reset-begin
-    platformops-off-begin platformops-cpu-on-begin platformops-step platformops-with-reset-methods
+    platformops-off-begin platformops-cpu-on-begin platformops-step
+    platformops-with-reset-methods
     platformops-with-psci-conduit platformops-with-psci-version platformops-with-slp-typa
+    PlatformOpsBound make-platformopsbound platformopsbound-p platformopsbound-base
+    platformopsbound-cpu-on-begin-bound
     SensorOps make-sensorops sensorops-p sensorops-sensor-id sensorops-kind sensorops-led-class
     sensorops-flags sensorops-power-on-begin sensorops-power-off-begin sensorops-capture-begin
     sensorops-led-set-begin sensorops-led-readback-begin sensorops-step sensorops-with-kind sensorops-with-led-class
@@ -282,12 +285,17 @@
   ;; Platform reset, power-off and CPU bring-up (Sections 5.4 step 7, 7.1, 7.6): arch 1 x86-64, 2 aarch64,
   ;; 3 wasm32; reset-methods bits 1 PSCI SYSTEM_RESET, 2 FADT RESET_REG, 4 0xCF9, 8 triple fault, 16 VMM port;
   ;; off-methods bits 1 PSCI SYSTEM_OFF, 2 SLEEP_CONTROL_REG, 4 PM1 control, 8 VMM port; psci-conduit 0 none,
-  ;; 1 hvc, 2 smc; psci-version major << 16 | minor; slp-typa/b 0..7 or -1 absent; cpu-on-begin (mpidr, entry).
+  ;; 1 hvc, 2 smc; psci-version major << 16 | minor; slp-typa/b 0..7 or -1 absent; frozen 13-field layout.
   (struct PlatformOps
     (arch i64) (reset-methods i64) (off-methods i64) (psci-conduit i64) (psci-version i64) (slp-typa i64)
     (slp-typb i64) (dma-reset-qualified bool) (cpu-count i64)
     (reset-begin (fn (i64) DrvState)) (off-begin (fn (i64) DrvState)) (cpu-on-begin (fn (i64 i64) DrvState))
     (step (fn (DrvState DevEvent) DrvStep)))
+
+  ;; Companion record extending PlatformOps with 3-arg ctx-id-bound CPU bring-up (Section 7.6, Appendix A.1):
+  ;; keeps the frozen 13-field PlatformOps constructor unbroken while binding monotonic ctx-id (1..2^32-1).
+  (struct PlatformOpsBound
+    (base PlatformOps) (cpu-on-begin-bound (fn (i64 i64 i64) DrvState)))
 
   ;; Sensor or speaker endpoint (Section 5.6): kind 1 SENSOR, 2 SPEAKER; led-class 0 NONE, 1 SOFTWARE,
   ;; 2 HARDWIRED; flags bit 0 capture_cut_qualified, bit 1 indicator_takeover_qualified, bit 2

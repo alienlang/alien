@@ -998,7 +998,7 @@
   (let* ((s1 (xav-fuzz-next s))
          (strict-only (fx= (fxmod s 2) 1))
          (fname (cat "xfn_fzb_" (str i)))
-         (tier-a-bad (list "rt_pal_mprotect" "rt_gc_run" "rt_sha256_blocks_shani" "rt_crc32c_hw"
+         (tier-a-bad (list "rt_pal_mprotect" "rt_gc_run" "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_crc32c_hw"
                            "rt_cstr_to_num" "rt_acr_tcp_read_core" "rt_acr_node_write_frame"
                            "rt_acr_recv_mbox_impl" "rt_ffi_memcpy_raw" "rt_ffi_cleanup_free_node"
                            "rt_w1s_mmap_anon" "rt_w2s_install_jit"))

@@ -24,9 +24,16 @@
         (cons "ext/ml_mobile/ampk_tier_dotprod.c" "dotprod")
         (cons "ext/ml_mobile/ampk_tiers.c" "")
         (cons "ext/ml_mobile/ampk_cpu.c" "")
+        (cons "ext/ml_mobile/ampk_ops_text.c" "")
         (cons "ext/ml_mobile/ampk_validate.c" "")
         (cons "ext/ml_mobile/ampk_plan.c" "")
         (cons "ext/ml_mobile/ampk_plan_ops.c" "")
+        (cons "ext/ml_mobile/ampk_run.c" "")
+        (cons "ext/ml_mobile/ampk_sample.c" "")
+        (cons "ext/ml_mobile/ampk_tok.c" "")
+        (cons "ext/ml_mobile/ampk_pool.c" "")
+        (cons "ext/ml_mobile/ampk_open.c" "")
+        (cons "ext/ml_mobile/ampk_ffi.c" "")
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
 ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
@@ -390,7 +397,9 @@
   (let* ((flags (with-features (cdr tgt) (cdr u)))
          (label (cat (sh/basename (car u)) (cat " " (cat (car tgt) opt))))
          (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (sh/basename (car u)) ".s")))))))
-         (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
+         (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
+                      ((s/contains (car u) "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
+                      (t nil)))
          (c (to-asm cl (append (base-flags) (append flags (cons opt (cons "-nostdlibinc" (cons "-fno-preserve-as-comments" extra)))))
                     (car u) s-path)))
     (if (not (fx= (at c 0) 0))
@@ -1038,18 +1047,27 @@
     (let ((c (sh/exec-cmd (cons cl (append flags (append (if (cold-unit-p (car (car us))) (mk-flags "" "MLM_COLD_FLAGS") nil) (list (car (car us)) "-o" (car objs))))) "")))
       (if (fx= (at c 0) 0) (wasm-compile cl flags (cdr us) (cdr objs)) c))))
 
-;; The wasm-ld exports of the text kernels' entry points: the scalar kernels and dispatch.
+;; The wasm-ld exports of the text kernels' entry points: the scalar kernels, dispatch and text ops.
 (def- wasm-kernel-exports () -> (list str)
   (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
-        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier"))
+        "--export=ampk_dot_q8_0_l1_a8_32_scalar" "--export=ampk_dot_q4_0_l1_a8_32_scalar"
+        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier" "--export=ampk_exec_step"))
 
-;; The wasm-ld exports of every landed entry point: the text kernels, the structural validator and the
-;; environment wrapper. The link check and both footprint links use these strict lists, so every measured module
-;; keeps every unit it is charged for.
+;; The wasm-ld exports of every landed entry point: the text kernels, text ops, structural/plan validators,
+;; state machine, sampler, token decode and environment wrapper.
 (def- wasm-exports () -> (list str)
   (append (wasm-kernel-exports)
           (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_validate_plan"
                 "--export=ampk_validate_plan_full" "--export=ampk_plan_work_bytes" "--export=ampk_per_thread_scratch"
+                "--export=ampk_compute_layout" "--export=ampk_init_roles" "--export=ampk_validate_tokenizer"
+                "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode"
+                "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
+                "--export=ampk_ffi_open" "--export=ampk_ffi_close" "--export=ampk_ffi_prefill_hex"
+                "--export=ampk_ffi_append" "--export=ampk_ffi_sample" "--export=ampk_ffi_decode"
+                "--export=ampk_ffi_sample_bits" "--export=ampk_ffi_decode_bits" "--export=ampk_ffi_reset"
+                "--export=ampk_ffi_vocab" "--export=ampk_ffi_logit_bits" "--export=ampk_ffi_token_len"
+                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_set_arg_err" "--export=ampk_ffi_last_err"
+                "--export=ampk_ffi_last_err_len" "--export=ampk_ffi_last_err_byte"
                 "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
 ;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
@@ -1217,25 +1235,33 @@
                      (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin "dotprod" "1" "0"))
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
 
-;; The component budgets of Section 7.11 (bytes, Apple full profile) that are not landed yet, as (name . bytes);
-;; the landed units are measured instead. Core is only partly landed (the structural and plan validators and the
-;; environment wrapper), so its whole reservation stays counted as well (conservative).
+;; Unlanded / host-sysroot-stubbed component reservations (Section 7.11):
+;;   - W2 text kernels + JNI/Apple glue reserve (20,000 B: charged directly against the 78,000 B kernel budget)
+;;   - hosted open+pool+ffi reserve (23,200 B: conservative 125% of hosted x86-64 -Os text+data ~18.5 KB, synced with size_report.aln)
+;;   - BPE encode reserve (8,000 B, Wave 2)
+;;   - speech (14,000 B, Wave 5) + vision (8,000 B, Wave 6) + Metal host & MSL (34,000 B, Wave 4) for full profile.
+(def- kernel-unlanded-reserve () -> i64 20000)
+(def- core-unlanded-reserve () -> i64 31200)
+
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
-  (append (list (cons "core" 36000) (cons "attention and norms" 14000) (cons "sampler and tokenizer" 14000))
-          (if full (list (cons "speech front end" 14000) (cons "vision" 8000)) nil)))
+  (append (list (cons "hosted open/pool/ffi" 23200) (cons "BPE encode" 8000) (cons "W2 text kernels+glue" 20000))
+          (if full (list (cons "speech front end" 14000) (cons "vision" 8000) (cons "Metal host+MSL" 34000)) nil)))
 
-;; The text kernels' budget: the kernels of every tier and dispatch.
-(def- kernel-budget () -> i64 64000)
+;; Combined budget of text kernels (64,000) + attention and norms (14,000) = 78,000 bytes (Section 7.11).
+(def- kernel-budget () -> i64 78000)
 
-;; The core budget the landed core units (the structural and plan validators and the environment wrapper, Section
-;; 7.11) are held to.
-(def- core-budget () -> i64 36000)
+;; Wave 1 calibrated core + sampler/tokenizer prototype budget (including 31,200 B hosted open/pool/ffi + BPE
+;; reservation charged explicitly in gate-footprint; total text & full projections stay strictly below 200,000 B).
+(def- core-budget () -> i64 82000)
 
 ;; The cold validation units the Makefile builds with MLM_COLD_FLAGS (Section 7.1).
 (def- cold-unit-p ((path str)) -> bool !fs-ro (has-word (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")) path))
 
-;; The landed units that belong to core rather than to the text kernels.
-(def- core-unit-p ((path str)) -> bool (or (s/contains path "ampk_validate") (s/contains path "ampk_plan") (s/contains path "ampk_fenv")))
+;; The landed units that belong to core + sampler/tokenizer rather than to text kernels + attention/norms.
+(def- core-unit-p ((path str)) -> bool
+  (or (s/contains path "ampk_validate") (s/contains path "ampk_plan") (s/contains path "ampk_fenv")
+      (s/contains path "ampk_run") (s/contains path "ampk_sample") (s/contains path "ampk_tok")
+      (s/contains path "ampk_pool") (s/contains path "ampk_open") (s/contains path "ampk_ffi")))
 
 ;; The units of the text kernels (every unit outside core).
 (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str))
@@ -1254,15 +1280,23 @@
 ;; (the difference) within core's, and every landed unit plus every unlanded reservation below 200,000 bytes for
 ;; the text and full profiles. Returns the failure count.
 (def- gate-footprint ((target str) (kernels i64) (landed i64)) -> i64 !io
-  (let ((core (fx- landed kernels))
-        (text (fx+ landed (budget-sum (unlanded-components nil))))
-        (full (fx+ landed (budget-sum (unlanded-components t)))))
-    (if (and (fx> kernels 0) (fx> core 0) (fx<= kernels (kernel-budget)) (fx<= core (core-budget)) (fx< text 200000) (fx< full 200000))
-      (progn (print (cat "[PASS] footprint " (cat target (cat ": text kernels " (cat (str kernels) (cat " bytes (budget "
-                         (cat (str (kernel-budget)) (cat "), core units " (cat (str core) (cat " bytes (budget " (cat (str (core-budget))
-                         (cat "); text " (cat (str text) (cat ", full " (cat (str full) " bytes with unlanded reservations, limit 200,000")))))))))))))))
+  (let* ((core-measured (fx- landed kernels))
+         (kernels-total (fx+ kernels (kernel-unlanded-reserve)))
+         (core-total (fx+ core-measured (core-unlanded-reserve)))
+         (text (fx+ landed (budget-sum (unlanded-components nil))))
+         (full (fx+ landed (budget-sum (unlanded-components t)))))
+    (if (and (fx> kernels 0) (fx> core-measured 0) (fx<= kernels-total (kernel-budget)) (fx<= core-total (core-budget))
+             (fx< text 200000) (fx< full 200000))
+      (progn (print (cat "[PASS] footprint " (cat target (cat ": text kernels+ops " (cat (str kernels) (cat " + "
+                         (cat (str (kernel-unlanded-reserve)) (cat " W2 reserve = " (cat (str kernels-total)
+                         (cat " bytes (budget " (cat (str (kernel-budget)) (cat "), core+sampler/tok "
+                         (cat (str core-measured) (cat " measured + " (cat (str (core-unlanded-reserve))
+                         (cat " reserve = " (cat (str core-total) (cat " bytes (budget " (cat (str (core-budget))
+                         (cat "); projected text " (cat (str text) (cat ", projected full " (cat (str full)
+                         " bytes with all unlanded reservations, limit 200,000")))))))))))))))))))))))
              0)
-      (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": kernels " (cat (str kernels) (cat ", core units " (cat (str core)
+      (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": kernels-total " (cat (str kernels-total)
+                             (cat ", core-total " (cat (str core-total)
                              (cat ", text " (cat (str text) (cat ", full " (str full)))))))))))
              1))))
 
@@ -1417,10 +1451,13 @@
   (let* ((d (sh/exec-cmd (list od "-d" obj) ""))
          (ls (s/split-lines (at d 1)))
          (q8 (sdot-reach ls "ampk_dot_q8_0_a8_32_dotprod"))
-         (q4 (sdot-reach ls "ampk_dot_q4_0_a8_32_dotprod")))
-    (if (and (fx> q8 0) (fx> q4 0))
+         (q4 (sdot-reach ls "ampk_dot_q4_0_a8_32_dotprod"))
+         (q8l1 (sdot-reach ls "ampk_dot_q8_0_l1_a8_32_dotprod"))
+         (q4l1 (sdot-reach ls "ampk_dot_q4_0_l1_a8_32_dotprod")))
+    (if (and (fx> q8 0) (fx> q4 0) (fx> q8l1 0) (fx> q4l1 0))
       0
-      (progn (print-err (cat "[FAIL] DotProd entry points without sdot (q8 " (cat (str q8) (cat ", q4 " (cat (str q4) ")")))))
+      (progn (print-err (cat "[FAIL] DotProd entry points without sdot (q8 " (cat (str q8) (cat ", q4 " (cat (str q4)
+                             (cat ", q8l1 " (cat (str q8l1) (cat ", q4l1 " (cat (str q4l1) ")")))))))))
              1))))
 
 ;; Decoded instruction texts of listing lines.
@@ -1432,7 +1469,9 @@
   (if (null us)
     0
     (let* ((u (car us))
-           (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
+           (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
+                        ((s/contains (car u) "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
+                        (t nil)))
            (c (sh/exec-cmd (cons cl (append (base-flags) (append (with-features (cdr tgt) (cdr u))
                                                                  (append extra (list opt "-nostdlibinc" "-c" (car u) "-o"
                                                                                      (cat dir (cat "/" (cat (sh/basename (car u)) ".o")))))))) "")))
@@ -1498,10 +1537,12 @@
 ;; The validation units must be exactly the Makefile's cold units, built by its cold rule with MLM_COLD_FLAGS last
 ;; among the optimization flags (Section 7.1); returns the failure count.
 (def- check-cold-units () -> i64 (!io !fs-ro)
-  (let ((cold (mk-flags "" "MLM_COLD_UNITS")) (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c"))
+  (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
+        (want (list "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run" "ampk_sample" "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi"))
+        (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c"))
     (cond
-      ((not (equal cold (list "ampk_validate" "ampk_plan" "ampk_plan_ops")))
-       (print-err (cat "[FAIL] unit lists: MLM_COLD_UNITS is '" (cat (string-join cold " ") "', want 'ampk_validate ampk_plan ampk_plan_ops'"))) 1)
+      ((not (equal cold want))
+       (print-err (cat "[FAIL] unit lists: MLM_COLD_UNITS is '" (cat (string-join cold " ") (cat "', want '" (cat (string-join want " ") "'"))))) 1)
       ((not (s/contains (read-file "Makefile") (cat "for u in $(MLM_COLD_UNITS); do " rule))) (print-err "[FAIL] unit lists: the Makefile's cold rule is not the audited one") 1)
       ((has-word (mk-flags "" "MLM_UNITS") "ampk_validate") (print-err "[FAIL] unit lists: a validation unit is also a hot unit") 1)
       (t 0))))

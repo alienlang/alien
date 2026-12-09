@@ -1298,6 +1298,15 @@ CUresult cuDeviceGet(CUdevice *device, int ordinal) {
     return CUDA_SUCCESS;
 }
 
+CUresult cuCtxGetDevice(CUdevice *device) {
+    mock_log_call("cuCtxGetDevice");
+    if (!device) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *device = g_primary_ctx.dev;
+    return CUDA_SUCCESS;
+}
+
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
     mock_log_call("cuDeviceGetName");
     if (!name || len <= 0 || dev < 0 || dev >= mock_num_gpus()) {
@@ -1319,9 +1328,14 @@ CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (attrib == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR) {
-        *pi = 8;
+        const char *env_maj = getenv("ALIEN_ML_MOCK_CC_MAJOR");
+        *pi = (env_maj && env_maj[0] != '\0') ? (int)strtol(env_maj, NULL, 10) : 8;
     } else if (attrib == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR) {
-        *pi = 0;
+        const char *env_min = getenv("ALIEN_ML_MOCK_CC_MINOR");
+        *pi = (env_min && env_min[0] != '\0') ? (int)strtol(env_min, NULL, 10) : 0;
+    } else if (attrib == 16) { /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */
+        const char *env_sms = getenv("ALIEN_ML_MOCK_SM_COUNT");
+        *pi = (env_sms && env_sms[0] != '\0') ? (int)strtol(env_sms, NULL, 10) : 108;
     } else if (attrib == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK) {
         *pi = MOCK_DEFAULT_MAX_DYNAMIC_SMEM;
     } else if (attrib == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) {
@@ -1995,6 +2009,34 @@ CUresult cuEventQuery(CUevent hEvent) {
     if (mock_fault("ALIEN_ML_MOCK_CUDA_EVENT_NOT_READY")) {
         return (CUresult)600; /* CUDA_ERROR_NOT_READY */
     }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuTensorMapEncodeTiled(
+    void *tensorMap, int tensorDataType, uint32_t tensorRank, void *globalAddress,
+    const uint64_t *globalDim, const uint64_t *globalStrides, const uint32_t *boxDim,
+    const uint32_t *elementStrides, int interleave, int swizzle, int l2Promotion, int oobFill
+) {
+    (void)tensorDataType;
+    (void)globalStrides;
+    (void)interleave;
+    (void)swizzle;
+    (void)l2Promotion;
+    (void)oobFill;
+    mock_log_call("cuTensorMapEncodeTiled");
+    if (!tensorMap || !globalAddress || !globalDim || !boxDim || !elementStrides ||
+        tensorRank < 1u || tensorRank > 5u) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if ((((uintptr_t)globalAddress) & 15u) != 0u) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (uint32_t i = 0; i < tensorRank; ++i) {
+        if (globalDim[i] == 0 || boxDim[i] == 0 || elementStrides[i] == 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    memset(tensorMap, 0, 128u);
     return CUDA_SUCCESS;
 }
 

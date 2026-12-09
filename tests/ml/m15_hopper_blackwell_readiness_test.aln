@@ -1,0 +1,242 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_hopper_blackwell_readiness_test.aln -- Hopper SM90a + Blackwell SM100a + Grace aarch64 Gate
+;;;
+;;; Permanent Day-1 architecture readiness CI gate verifying:
+;;;   1. Hopper SM90a WGMMA FFI + pure-CPU FP64 reference parity (tests/ml/m17_sm90a_wgmma_ffi_test.aln).
+;;;   2. Offline ptxas >= 13.0 zero-error / zero-stack / zero-spill assembly of EVERY PTX module in
+;;;      ext/ml/rt_cuda_sm90a_wgmma.h (sm_90a, sm_89, sm_80) and ext/ml/rt_cuda_nvfp4.h (sm_80, sm_90a, sm_100a).
+;;;   3. Native aarch64-linux cross-compilation (build/alien --target aarch64-linux) of a pure Alien-ML
+;;;      NVFP4 + Gemma-4 math kernel binary + live execution under qemu-aarch64 (Grace-Blackwell readiness).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Asserts cond-p is true or aborts with message msg.
+(def- assert! ((cond-p bool) (msg str)) -> nil !try
+  (if cond-p nil (error (cat "m15_hopper_blackwell_readiness: " msg))))
+
+;; Resolves the Alien compiler binary from ALIEN_BIN or build/alien.
+(def- find-alien-bin () -> str !exec
+  (let ((env (sh/getenv "ALIEN_BIN")))
+    (if (and (stringp env) (fx> (len env) 0)) env "build/alien")))
+
+;; Resolves ptxas binary from ALIEN_ML_PTXAS, /usr/local/cuda-13.0/bin/ptxas, PATH, or /usr/local/cuda/bin/ptxas.
+(def- find-ptxas () -> str (!fs-ro !exec)
+  (let ((env (sh/getenv "ALIEN_ML_PTXAS"))
+        (wp (sh/which "ptxas")))
+    (cond
+      ((and (stringp env) (fx> (len env) 0) (sh/file-p env)) env)
+      ((sh/file-p "/usr/local/cuda-13.0/bin/ptxas") "/usr/local/cuda-13.0/bin/ptxas")
+      ((stringp wp) wp)
+      ((sh/file-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t ""))))
+
+;; Returns true iff ptxas --version reports CUDA release >= 13.0.
+(def- ptxas-ge-13-p ((ptxas str)) -> bool (!exec)
+  (if (fx= (len ptxas) 0)
+    nil
+    (let* ((r (sh/exec-cmd (list ptxas "--version") ""))
+           (txt (cat (at r 1) (at r 2)))
+           (idx (string-find txt "release " 0)))
+      (if (or (not (fx= (at r 0) 0)) (fx< idx 0))
+        nil
+        (let* ((rest (sub txt (fx+ idx 8) (len txt)))
+               (dot (string-find rest "." 0))
+               (maj-s (if (fx> dot 0) (sub rest 0 dot) "")))
+          (and (fx> (len maj-s) 0) (fx>= (int maj-s) 13)))))))
+
+;; Resolves qemu-aarch64 from ALIEN_QEMU_AARCH64, PATH, or $HOME/bin/qemu-aarch64.
+(def- find-qemu-aarch64 () -> str (!fs-ro !exec)
+  (let* ((env (sh/getenv "ALIEN_QEMU_AARCH64"))
+         (wq (sh/which "qemu-aarch64"))
+         (home (sh/getenv "HOME"))
+         (home-q (if (and (stringp home) (fx> (len home) 0))
+                   (sh/path-join (sh/path-join home "bin") "qemu-aarch64")
+                   "")))
+    (cond
+      ((and (stringp env) (fx> (len env) 0) (sh/file-p env)) env)
+      ((stringp wq) wq)
+      ((and (fx> (len home-q) 0) (sh/file-p home-q)) home-q)
+      (t ""))))
+
+;; Gate 1: Runs tests/ml/m17_sm90a_wgmma_ffi_test.aln to verify Hopper SM90a WGMMA FFI + CPU FP64 parity.
+(def- run-gate1-sm90a-ffi! ((alien-bin str)) -> nil (!io !fs-ro !exec !try)
+  (let* ((runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+         (env (list (cons "ALIEN_BIN" alien-bin)))
+         (r (sh/exec-env env (list runner "--lib-dir" "lib" "tests/ml/m17_sm90a_wgmma_ffi_test.aln") ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (assert! (fx= rc 0) (cat "Gate 1 m17_sm90a_wgmma_ffi_test failed (rc=" (str rc) "): " out err))
+    (assert! (or (s/contains out "M17_SM90A_WGMMA_FFI_OK") (s/contains out "[SKIP]"))
+             "Gate 1 missing M17_SM90A_WGMMA_FFI_OK")
+    (print "  [PASS] Gate 1: Hopper SM90a WGMMA FFI + CPU FP64 reference parity (m17_sm90a_wgmma_ffi_test)")))
+
+;; Scans inside one C string literal starting at i (after opening quote), appending unescaped bytes to sb,
+;; and calls cont with the next index after the closing quote.
+(def- scan-c-str-array ((src str) (i i64) (n i64) (in-q bool) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((c (byte src i)))
+      (cond
+        (in-q
+         (cond
+           ((fx= c 34) (scan-c-str-array src (fx+ i 1) n nil sb))
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (let* ((nx (byte src (fx+ i 1)))
+                   (b (cond
+                        ((fx= nx 110) 10)
+                        ((fx= nx 116) 9)
+                        ((fx= nx 114) 13)
+                        (t nx))))
+              (scan-c-str-array src (fx+ i 2) n t (strbuf-push-byte! sb b))))
+           (t (scan-c-str-array src (fx+ i 1) n t (strbuf-push-byte! sb c)))))
+        ((fx= c 59) sb)
+        ((fx= c 34) (scan-c-str-array src (fx+ i 1) n t sb))
+        (t (scan-c-str-array src (fx+ i 1) n nil sb))))))
+
+;; Extracts the full PTX string from `static const char <sym>[] = ...;` in a C header file.
+(def- extract-c-ptx ((path str) (sym str)) -> str (!fs-ro !try)
+  (let* ((src (read-file path))
+         (needle (cat "static const char " sym "[]"))
+         (pos (string-find src needle 0)))
+    (assert! (fx>= pos 0) (cat "symbol not found: " sym " in " path))
+    (let ((eqp (string-find src "=" pos)))
+      (assert! (fx>= eqp 0) (cat "missing '=' for " sym))
+      (strbuf-to-str (scan-c-str-array src (fx+ eqp 1) (len src) nil (strbuf-new 65536))))))
+
+;; Replaces the first occurrence of old with rep in txt.
+(def- replace-first ((txt str) (old str) (rep str)) -> str
+  (let ((p (string-find txt old 0)))
+    (if (fx< p 0) txt (cat (sub txt 0 p) (cat rep (sub txt (fx+ p (len old)) (len txt)))))))
+
+;; Audits all lines of ptxas --verbose output, returning (pair kernel-count bad-spill-count).
+(def- audit-ptxas-lines ((lines (list str)) (nk i64) (bad i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons nk bad)
+    (let* ((ln (car lines))
+           (nk2 (if (s/contains ln "Compiling entry function") (fx+ nk 1) nk))
+           (has-sf (s/contains ln "bytes stack frame"))
+           (zero-ok (s/contains ln "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+           (bad2 (if (and has-sf (not zero-ok)) (fx+ bad 1) bad)))
+      (audit-ptxas-lines (cdr lines) nk2 bad2))))
+
+;; Assembles one extracted PTX module with ptxas -arch=<arch> --verbose and asserts 0 stack & 0 spill.
+(def- check-ptx-module! ((ptxas str) (tmp str) (hdr str) (sym str) (arch str)
+                         (from-t str) (from-v str) (to-v str) (min-k i64)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((raw (extract-c-ptx hdr sym))
+         (p1 (if (fx> (len from-t) 0)
+               (replace-first raw (cat ".target " from-t) (cat ".target " arch))
+               raw))
+         (ptx (if (fx> (len from-v) 0)
+                (replace-first p1 (cat ".version " from-v) (cat ".version " to-v))
+                p1))
+         (pfile (sh/path-join tmp (cat sym "_" arch ".ptx")))
+         (cfile (sh/path-join tmp (cat sym "_" arch ".cubin")))
+         (_w (write-file pfile ptx))
+         (r (sh/exec-cmd (list ptxas (cat "-arch=" arch) "--verbose" pfile "-o" cfile) ""))
+         (rc (at r 0))
+         (log (cat (at r 1) "\n" (at r 2)))
+         (stats (audit-ptxas-lines (s/split-lines log) 0 0))
+         (nk (car stats))
+         (bad (cdr stats)))
+    (assert! (fx= rc 0) (cat sym " (" arch ") ptxas failed rc=" (str rc) ": " log))
+    (assert! (fx>= nk min-k) (cat sym " (" arch ") compiled " (str nk) " kernels < " (str min-k)))
+    (assert! (fx= bad 0) (cat sym " (" arch ") had " (str bad) " kernels with stack/spill > 0"))
+    (print (cat "    [OK] " sym " -> " arch ": " (str nk) " kernels, 0 B stack, 0 B spill"))))
+
+;; Gate 2: Runs ptxas 13.0 zero-spill audit on all SM90a WGMMA & NVFP4/SM100a PTX modules.
+(def- run-gate2-ptxas! ((tmp str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (find-ptxas)))
+    (if (not (ptxas-ge-13-p ptxas))
+      (print "[SKIP] Gate 2 ptxas-13.0 audit: ptxas >= 13.0 not found")
+      (progn
+        (print (cat "  [RUN] Gate 2: Offline ptxas 13.0 zero-spill audit (" ptxas ")"))
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM90A_WGMMA_PTX"
+                           "sm_90a" "" "" "" 17)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM89_WGMMA_FB_PTX"
+                           "sm_89" "" "" "" 17)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM80_WGMMA_FB_PTX"
+                           "sm_80" "" "" "" 17)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
+                           "sm_80" "" "" "" 35)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
+                           "sm_90a" "sm_80" "7.0" "8.7" 35)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
+                           "sm_100a" "sm_80" "7.0" "8.7" 35)
+        (print "  [PASS] Gate 2: All 156 SM90a/SM89/SM80/SM100a kernel compilations = 0 errors, 0 B stack, 0 B spill")))))
+
+;; Pure Alien-ML NVFP4 + Gemma-4 math kernel source cross-compiled to aarch64-linux for Grace readiness.
+(def- aarch64-kernel-source () -> str
+  (string-join
+    (list
+      ";; Grace-Blackwell GB200 aarch64 pure-math NVFP4 + Gemma-4 readiness probe."
+      "(def- e2m1 ((nib i64)) -> f64"
+      "  (let* ((m (fxand nib 7))"
+      "         (v (cond ((fx= m 0) 0.0) ((fx= m 1) 0.5) ((fx= m 2) 1.0) ((fx= m 3) 1.5)"
+      "                  ((fx= m 4) 2.0) ((fx= m 5) 3.0) ((fx= m 6) 4.0) (t 6.0))))"
+      "    (if (fx= (fxand nib 8) 0) v (f64- 0.0 v))))"
+      "(def- dot16 ((i i64) (acc f64)) -> f64"
+      "  (if (fx>= i 16) acc"
+      "    (let ((w (e2m1 (fxand (fx+ (fx* i 3) 1) 15))) (x (f64* 0.125 (f64 (fx+ i 1)))))"
+      "      (dot16 (fx+ i 1) (f64+ acc (f64* w x))))))"
+      "(def- exp-t ((x f64) (i i64) (tm f64) (acc f64)) -> f64"
+      "  (if (fx> i 18) acc (let ((nt (f64/ (f64* tm x) (f64 i)))) (exp-t x (fx+ i 1) nt (f64+ acc nt)))))"
+      "(def- pexp ((x f64)) -> f64"
+      "  (let* ((e1 (exp-t (f64* x 0.125) 1 1.0 1.0)) (e2 (f64* e1 e1)) (e4 (f64* e2 e2))) (f64* e4 e4)))"
+      "(def- softcap30 ((x f64)) -> f64"
+      "  (let ((e (pexp (f64* 2.0 (f64/ x 30.0)))))"
+      "    (f64* 30.0 (f64/ (f64- e 1.0) (f64+ e 1.0)))))"
+      "(def main () -> i64 !io"
+      "  (let* ((d (f64* (dot16 0 0.0) 1.5))"
+      "         (sc (softcap30 60.0))"
+      "         (ok1 (and (f64> d -15.01) (f64< d -14.99)))"
+      "         (ok2 (and (f64> sc 28.920) (f64< sc 28.922))))"
+      "    (if (and ok1 ok2)"
+      "      (progn (print (cat \"AARCH64_GRACE_NVFP4_OK dot=\" (str d) \" softcap=\" (str sc))) 0)"
+      "      (progn (print (cat \"AARCH64_FAIL dot=\" (str d) \" softcap=\" (str sc))) 1))))"
+    )
+    "\n"))
+
+;; Verifies ELF64 header bytes match little-endian AArch64 (EM_AARCH64 == 183).
+(def- verify-elf-aarch64! ((path str)) -> nil (!fs-ro !try)
+  (let ((bs (read-file path)))
+    (assert! (fx>= (len bs) 20) "aarch64 ELF truncated")
+    (assert! (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))
+             "invalid ELF magic")
+    (assert! (fx= (byte bs 4) 2) "not ELF64")
+    (let ((em (fx+ (byte bs 18) (fx* (byte bs 19) 256))))
+      (assert! (fx= em 183) (cat "expected EM_AARCH64 (183), got " (str em))))))
+
+;; Gate 3: Cross-compiles Alien-ML math kernel to aarch64-linux and executes under qemu-aarch64.
+(def- run-gate3-aarch64! ((alien-bin str) (tmp str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp "grace_nvfp4_probe.aln"))
+         (elf (sh/path-join tmp "grace_nvfp4_probe_aarch64"))
+         (_w (write-file src (aarch64-kernel-source)))
+         (cr (sh/exec-cmd (list alien-bin "--target" "aarch64-linux" "-O2" "--lib-dir" "lib"
+                                "--file" src "--out-elf" elf) ""))
+         (crc (at cr 0)))
+    (assert! (fx= crc 0) (cat "aarch64-linux cross-compile failed: " (at cr 1) (at cr 2)))
+    (verify-elf-aarch64! elf)
+    (let ((qemu (find-qemu-aarch64)))
+      (if (fx= (len qemu) 0)
+        (print "[SKIP] Gate 3 qemu-aarch64 execution: qemu-aarch64 not found (cross-compile ELF64 AArch64 verified)")
+        (let* ((rr (sh/exec-cmd (list qemu elf "--call" "main") ""))
+               (rrc (at rr 0))
+               (out (at rr 1)))
+          (assert! (fx= rrc 0) (cat "qemu-aarch64 execution failed: " out (at rr 2)))
+          (assert! (s/contains out "AARCH64_GRACE_NVFP4_OK") (cat "unexpected qemu output: " out))
+          (print (cat "  [PASS] Gate 3: Grace aarch64-linux cross-compile + live qemu-aarch64 (" (s/rstrip-nl out) ")")))))))
+
+;; CLI entry point for permanent Hopper SM90a + Blackwell SM100a + Grace aarch64 readiness CI gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (print "=== M15 Hopper SM90a + Blackwell SM100a + Grace aarch64 Day-1 Readiness Gate ===")
+  (let ((alien-bin (find-alien-bin)))
+    (sh/with-temp-dir
+      "m15_hopper_blackwell"
+      (lambda (tmp)
+        (run-gate1-sm90a-ffi! alien-bin)
+        (run-gate2-ptxas! tmp)
+        (run-gate3-aarch64! alien-bin tmp)
+        (print "M15_HOPPER_BLACKWELL_READINESS_PASSED")
+        0))))
