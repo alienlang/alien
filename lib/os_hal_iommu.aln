@@ -98,7 +98,7 @@
     iommu-vtd-remove-rmrr iommu-ack-rmrr-removal
     iommu-smmu-stream-2level-p iommu-smmu-strtab-cfg iommu-smmu-strtab-bytes iommu-smmu-bringup
     ;; Runtime mapping, unmapping, teardown, faults & os_hal_core integration
-    iommu-attach-group iommu-map iommu-unmap iommu-abort-group
+    iommu-attach-group iommu-ack-attach iommu-map iommu-unmap iommu-abort-group
     iommu-inv-complete iommu-handle-fault iommu-vtd-decode-fault iommu-vtd-consume-fault
     iommu-smmu-decode-event iommu-smmu-consume-event iommu-smmu-handle-gerror)
 
@@ -853,15 +853,13 @@
               (strip-rmrr-exact (cdr rs) seg rid base limit)
               (cons (iommurmrr-with-rids r nr) (strip-rmrr-exact (cdr rs) seg rid base limit))))))))
 
-  ;; Post-USB-handoff RMRR removal bound to unit's own segment, (rid, rmrr-base, rmrr-limit),
-  ;; usb-handoff-acked = t, context abort clear, and hardware wait-seq + expected-q-tail (Section 7.1 step 4).
   ;; Post-USB-handoff RMRR removal bound to a verified UsbHandoffReceipt (matching seg, rid, bme-cleared,
   ;; reset-done, handoff-done), ring slot reservation, context abort clear & wait-seq (Section 7.1 step 4).
   (def iommu-vtd-remove-rmrr ((u IommuUnit) (seg i64) (rid i64) (handoff UsbHandoffReceipt))
       -> (res/Result IommuPlan str)
     (cond
       ((not (fx= (iommuunit-kind u) (IOMMU-VTD))) (res/Err "ERR_KIND"))
-      ((not (iommuunit-enabled u)) (res/Err "ERR_STATE"))
+      ((or (not (iommuunit-enabled u)) (iommuunit-admit-disabled u)) (res/Err "ERR_STATE"))
       ((not (fx= seg (iommuunit-seg u))) (res/Err "ERR_RIGHTS"))
       ((not (and (fx= (usbhandoffreceipt-seg handoff) seg)
                  (fx= (usbhandoffreceipt-rid handoff) rid)
@@ -1144,9 +1142,9 @@
         (t
          (let* ((is-vtd (fx= (iommuunit-kind u) (IOMMU-VTD)))
                 (q-adv (if is-vtd 3 (fx+ (length rids) 1)))
-                ;; Reserve headroom so BOTH attach AND iommu-abort-group fit against live q-inflight!
+                ;; Reserve attach slots in q-inflight and verify abort-adv fits on an empty 256-entry ring!
                 (abort-adv (if is-vtd 3 (fx+ (length rids) 2))))
-           (if (or (fx> abort-adv 255) (fx> (fx+ (iommuunit-q-inflight u) abort-adv) 255))
+           (if (or (fx> abort-adv 255) (fx> (fx+ (iommuunit-q-inflight u) q-adv) 255))
              (res/Err "ERR_LIMIT")
              (let* ((dom-id (iommuunit-next-dom-id u))
                     (tk (fx+ (iommuunit-inv-seq u) 1))
@@ -1154,15 +1152,20 @@
                     (uid (iommuunit-unit-id u))
                     (caps (iommuunit-caps u))
                     (sp (iommuunit-status-paddr u))
-                    (u2 (iommuunit-with-q-tail
-                          (iommuunit-with-inv-seq
-                            (iommuunit-with-next-dom-id
-                              (iommuunit-with-rid-to-group
-                                (iommuunit-with-group-domains u (put (iommuunit-group-domains u) group-id dom-id))
-                                (bind-rids (iommuunit-rid-to-group u) rids group-id))
-                              (fx+ dom-id 1))
-                            tk)
-                          (fx+ qt q-adv)))
+                    (pinv (make-pendinginv uid tk 0 group-id 0 0 nil q-adv))
+                    (u2 (iommuunit-with-q-inflight
+                          (iommuunit-with-q-tail
+                            (iommuunit-with-pending-invs
+                              (iommuunit-with-inv-seq
+                                (iommuunit-with-next-dom-id
+                                  (iommuunit-with-rid-to-group
+                                    (iommuunit-with-group-domains u (put (iommuunit-group-domains u) group-id dom-id))
+                                    (bind-rids (iommuunit-rid-to-group u) rids group-id))
+                                  (fx+ dom-id 1))
+                                tk)
+                              (cons pinv (iommuunit-pending-invs u)))
+                            (fx+ qt q-adv))
+                          (fx+ (iommuunit-q-inflight u) q-adv)))
                     (setup (attach-rid-ops u rids dom-id))
                     (inv (if is-vtd
                            (list (IopQiInv uid (VTD-QI-CC-INV) (VTD-INV-DOMAIN) dom-id 0 nil nil)
@@ -1178,6 +1181,33 @@
                             (append (smmu-cfgi-bops rids qt)
                                     (smmu-sync-bops (fx+ qt (length rids)) 230)))))
                (res/Ok (make-iommuplan u2 (append setup inv) bops)))))))))
+
+  ;; Acknowledge completion of an attach-group invalidation barrier: verifies monotonic FIFO wait-status
+  ;; in [inv-seq, u.inv-seq] (VT-d) or drained CMDQ_CONS == CMDQ_PROD == (q-tail & 511) (SMMUv3),
+  ;; pops the attach PendingInv, and releases its reserved ring slots from q-inflight.
+  (def iommu-ack-attach ((u IommuUnit) (group-id i64) (inv-seq i64)
+                         (observed-wait-status i64) (q-head i64) (q-tail i64)) -> (res/Result IommuUnit str)
+    (let ((is-vtd (fx= (iommuunit-kind u) (IOMMU-VTD))))
+      (cond
+        ((not (has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
+        ((has-earlier-pending-p (iommuunit-pending-invs u) group-id inv-seq) (res/Err "ERR_STATE"))
+        ((and is-vtd (fx> observed-wait-status (iommuunit-inv-seq u))) (res/Err "ERR_STATE"))
+        ((and is-vtd (fx< observed-wait-status inv-seq)) (res/Err "ERR_AGAIN"))
+        ((and (not is-vtd)
+              (not (and (fx= q-head q-tail) (fx= q-tail (fxand (iommuunit-q-tail u) 511)))))
+         (res/Err "ERR_AGAIN"))
+        (t
+         (let ((pr (pop-pending-inv (iommuunit-pending-invs u) (iommuunit-unit-id u) inv-seq group-id)))
+           (match (car pr)
+             ((res/None) (res/Err "ERR_ARG"))
+             ((res/Some p)
+              (if (or (not (fx= (pendinginv-hal-ticket p) 0)) (pendinginv-is-abort p)
+                      (not (fx= (pendinginv-len p) 0)))
+                (res/Err "ERR_ARG")
+                (let ((rem (fx- (iommuunit-q-inflight u) (pendinginv-q-slots p))))
+                  (res/Ok (iommuunit-with-q-inflight
+                            (iommuunit-with-pending-invs u (cdr pr))
+                            (if (fx> rem 0) rem 0))))))))))))
 
   ;; True iff [iova, iova + len) overlaps any existing mapping in es.
   (def- map-overlap-p ((es (list IommuMapEntry)) (iova i64) (len i64)) -> bool
@@ -1468,8 +1498,20 @@
       (group-rids-of m (cdr ks) group-id
                      (if (fx= (get m (car ks)) group-id) (cons (car ks) acc) acc))))
 
+  ;; True iff HalReg still has a live unbarriered HalRetire for (group-id, tk) with non-empty IOVAs.
+  (def- ticket-live-p ((rs (list hc/HalRetire)) (group-id i64) (tk i64)) -> bool
+    (cond
+      ((null rs) nil)
+      ((and (fx= (hc/halretire-group (car rs)) group-id)
+            (fx= (hc/halretire-ticket (car rs)) tk)
+            (not (hc/halretire-barrier (car rs)))
+            (not (null (hc/halretire-iovas (car rs)))))
+       t)
+      (t (ticket-live-p (cdr rs) group-id tk))))
+
   ;; Abort a group's context/stream-table entries, bind PendingInv abort ticket to hal-ticket (refusing
-  ;; hal-ticket == 0 whenever group-id has live HalRetires!), reserve ring slots, and emit teardown order.
+  ;; hal-ticket == 0 whenever group-id has live HalRetires and rejecting non-live hal-ticket > 0!),
+  ;; reserve ring slots, and emit teardown order.
   (def iommu-abort-group ((u IommuUnit) (reg hc/HalReg) (group-id i64) (hal-ticket i64))
       -> (res/Result IommuPlan str)
     (cond
@@ -1479,6 +1521,8 @@
        (res/Err "ERR_RIGHTS"))
       ((and (fx> hal-ticket 0) (member hal-ticket (iommuunit-lost-tickets u)))
        (res/Err "ERR_STATE"))
+      ((and (fx> hal-ticket 0) (not (ticket-live-p (hc/halreg-retiring reg) group-id hal-ticket)))
+       (res/Err "ERR_RIGHTS"))
       ((and (fx> hal-ticket 0) (fx< hal-ticket (max-pending-htk (iommuunit-pending-invs u) group-id 0)))
        (res/Err "ERR_RIGHTS"))
       (t
@@ -1542,11 +1586,10 @@
             (cons (car r) (cons p (cdr r))))))))
 
   ;; Report invalidation barrier completion to os_hal_core using ONLY the HalRetire ticket bound inside
-  ;; PendingInv. Single-status-word sequential FIFO QI drain: each wait writes a unique monotonic inv-seq,
-  ;; so observed-wait-status in [inv-seq, u.inv-seq] proves FIFO completion even if a later wait already
-  ;; overwrote the status word; observed < inv-seq returns ERR_AGAIN without wedging. Requires table-cleared=t
-  ;; (executed IopClearPte / IopSetContext(0)), blocks premature release while any other PendingInv covers a
-  ;; retiring IOVA, and on timeout drops ALL sibling PendingInvs for that hal-ticket so the ring never wedges!
+  ;; PendingInv. Single-status-word sequential FIFO QI drain: observed-wait-status in [inv-seq, u.inv-seq]
+  ;; proves FIFO completion; observed < inv-seq returns ERR_AGAIN without wedging. If a ticket was already
+  ;; settled/lost externally in HalReg, retires the PendingInv cleanly without calling HAL again. On timeout,
+  ;; drops sibling PendingInvs, keeps q-inflight slots reserved & latches admit-disabled = t until unit reset.
   (def iommu-inv-complete ((u IommuUnit) (reg hc/HalReg) (group-id i64) (inv-seq i64)
                            (observed-wait-status i64) (table-cleared bool) (timed-out bool))
       -> (res/Result (pair IommuUnit hc/HalRes) str)
@@ -1568,24 +1611,35 @@
                    (u-pop (iommuunit-with-q-inflight
                             (iommuunit-with-pending-invs u rest-invs)
                             (if (fx> rem1 0) rem1 0)))
+                   (u-to-base (iommuunit-with-admit-disabled
+                                (iommuunit-with-pending-invs u rest-invs) t))
                    (qual (and (not timed-out) (not (iommuunit-bounce-mode u))
-                              (not (iommuunit-admit-disabled u)))))
+                              (not (iommuunit-admit-disabled u))))
+                   (live-p (and (fx> htk 0) (ticket-live-p (hc/halreg-retiring reg) group-id htk))))
               (cond
-                ((fx= htk 0)
-                 (res/Ok (cons u-pop (hc/make-halres reg (not timed-out)
-                                                     (if timed-out "ERR_DEV_TIMEOUT" "") nil))))
-                ((member htk (iommuunit-lost-tickets u))
-                 (res/Ok (cons u-pop (hc/make-halres reg t "" nil))))
                 (timed-out
-                 (let* ((hres (hc/hal-iommu-barrier-done reg group-id htk nil))
-                        (dr (drop-pending-htk rest-invs group-id htk))
-                        (rem2 (fx- (iommuunit-q-inflight u-pop) (car dr)))
-                        (u-to (iommuunit-with-lost-tickets
-                                (iommuunit-with-q-inflight
-                                  (iommuunit-with-pending-invs u-pop (cdr dr))
-                                  (if (fx> rem2 0) rem2 0))
-                                (cons htk (iommuunit-lost-tickets u-pop)))))
-                   (res/Ok (cons (if (hc/halres-ok hres) u-to u) hres))))
+                 (cond
+                   ((fx= htk 0)
+                    (res/Ok (cons u-to-base (hc/make-halres reg nil "ERR_DEV_TIMEOUT" nil))))
+                   ((not live-p)
+                    (let* ((dr (drop-pending-htk rest-invs group-id htk))
+                           (lt (iommuunit-lost-tickets u-to-base))
+                           (lt2 (if (member htk lt) lt (cons htk lt)))
+                           (u-to (iommuunit-with-lost-tickets
+                                   (iommuunit-with-pending-invs u-to-base (cdr dr)) lt2)))
+                      (res/Ok (cons u-to (hc/make-halres reg nil "ERR_DEV_TIMEOUT" nil)))))
+                   (t
+                    (let* ((hres (hc/hal-iommu-barrier-done reg group-id htk nil))
+                           (dr (drop-pending-htk rest-invs group-id htk))
+                           (lt (iommuunit-lost-tickets u-to-base))
+                           (lt2 (if (member htk lt) lt (cons htk lt)))
+                           (u-to (iommuunit-with-lost-tickets
+                                   (iommuunit-with-pending-invs u-to-base (cdr dr)) lt2)))
+                      (res/Ok (cons (if (hc/halres-ok hres) u-to u) hres))))))
+                ((fx= htk 0)
+                 (res/Ok (cons u-pop (hc/make-halres reg t "" nil))))
+                ((or (member htk (iommuunit-lost-tickets u)) (not live-p))
+                 (res/Ok (cons u-pop (hc/make-halres reg t "" nil))))
                 ;; Refuse if any strictly earlier HalRetire (< htk) still has live mappings!
                 ((not (retires-upto-unmapped-p (hc/halreg-retiring reg) group-id (fx- htk 1) cur-maps))
                  (res/Err "ERR_STATE"))
