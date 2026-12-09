@@ -8993,10 +8993,11 @@ static int rt_flx_softmax(RtState *st, char **a, char *errcode, char *errbuf, si
     int64_t d[2];
     double sc = 0.0;
     RtFlxPtr S, P;
-    if (!rt_flx_dims(a + 2, 2, d, 1, 1 << 24) || (d[1] & 3) || !rt_flx_float(a[4], &sc) ||
+    if (!rt_flx_dims(a + 2, 2, d, 1, 1 << 24) || (d[1] & 3) || !rt_flx_float(a[4], &sc) || !(sc > 0.0) ||
+        !isfinite((float)sc) || !((float)sc > 0.0f) || !isfinite((float)sc * 1.4426950408889634f) ||
         !rt_flx_ptr(st, a[0], false, DT_F32, (uint64_t)d[0] * d[1], &S) ||
         !rt_flx_ptr(st, a[1], false, DT_BF16, (uint64_t)d[0] * d[1], &P) || ((rt_flx_dev(&S) | rt_flx_dev(&P)) & 15u)) {
-        RT_FLX_ERR("ERR_INVALID_ARG", "FX_SOFTMAX expects s(f32) p(bf16) rows cols(%%4) scale");
+        RT_FLX_ERR("ERR_INVALID_ARG", "FX_SOFTMAX expects s(f32) p(bf16) rows cols(%%4) scale(>0)");
         return -1;
     }
     CUdeviceptr ps = rt_flx_dev(&S), pp = rt_flx_dev(&P);
@@ -9289,7 +9290,8 @@ static int rt_flx_attn_tok(RtState *st, char **a, char *errcode, char *errbuf, s
     RtFlxPtr Q, K, V, Out;
     uint64_t hs = 0, need_qkv = 0, need_out = 0;
     if (!rt_flx_dims(a + 4, 3, d, 1, 16777215) || d[1] > 256 || (d[0] & 7) || d[0] < 128 * d[1] ||
-        !rt_flx_float(a[7], &sc) || !isfinite(sc) || !(sc > 0.0) || !((float)sc > 0.0f) ||
+        !rt_flx_float(a[7], &sc) || !isfinite(sc) || !(sc > 0.0) ||
+        !isfinite((float)sc) || !((float)sc > 0.0f) || !isfinite((float)sc * 1.4426950408889634f) ||
         __builtin_mul_overflow((uint64_t)d[1], (uint64_t)d[2], &hs) ||
         __builtin_mul_overflow(hs, 128u, &need_qkv) ||
         __builtin_mul_overflow((uint64_t)(d[2] - 1), (uint64_t)d[0], &need_out) ||

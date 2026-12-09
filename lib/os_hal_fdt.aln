@@ -556,7 +556,8 @@
                  (res/Err "ERR_CORRUPT: fdt: range exceeds 1-cell parent address space"))
                 (t (res/Ok (cons (if (fx= pac 3) space -1) rng))))
               (let ((stride (fx+ (fx+ cac pac) csc)))
-                (if (fx= stride 0) (res/Err "ERR_CORRUPT: fdt: ranges with zero stride")
+                (if (or (fx<= cac 0) (fx<= pac 0) (fx<= csc 0))
+                  (res/Err "ERR_CORRUPT: fdt: ranges with zero cell count")
                   (match (fdt-prop-u32-vec raw) ((res/Err e) (res/Err e))
                     ((res/Ok cells)
                      (if (not (fx= (fxmod (len cells) stride) 0))
@@ -613,7 +614,13 @@
   ;; Recursive upward walk for fdt-translate-addr and fdt-translate-pci-addr.
   (def- translate-up ((nodes (vec FdtNode)) (bus-id i64) (space i64) (rng FdtRange)) -> (res/Result FdtRange str)
     (if (fx<= bus-id 0)
-      (if (fx= (fdtnode-addr-cells (at nodes 0)) 3) (res/Err "ERR_CORRUPT: fdt: 3-cell root address space unsupported") (res/Ok rng))
+      (let ((rac (fdtnode-addr-cells (at nodes 0))))
+        (cond
+          ((fx<= rac 0) (res/Err "ERR_CORRUPT: fdt: 0-cell root address space unsupported"))
+          ((fx= rac 3) (res/Err "ERR_CORRUPT: fdt: 3-cell root address space unsupported"))
+          ((and (fx= rac 1) (fx> (fx+ (fdtrange-base rng) (fdtrange-size rng)) 4294967296))
+           (res/Err "ERR_CORRUPT: fdt: range exceeds 1-cell root address space"))
+          (t (res/Ok rng))))
       (let* ((bus (at nodes bus-id)) (gid (fdtnode-parent bus)))
         (if (fx< gid 0) (res/Ok rng)
           (match (translate-one-bus bus (at nodes gid) space rng) ((res/Err e) (res/Err e))
@@ -641,12 +648,16 @@
           (if (and (fx>= ab 0) (fx> as 0) (fx>= rb ab) (fx>= as rs) (fx<= (fx- rb ab) (fx- as rs)))
             t (range-in-apertures-p r aps (fx+ i 1)))))))
 
-  ;; True when range r overlaps any range in rs[i..).
-  (def- range-overlaps-any-p ((r FdtRange) (rs (vec FdtRange)) (i i64)) -> bool
-    (if (fx>= i (len rs)) nil
+  ;; True when range r overlaps any already-validated range in rs[i..hi).
+  (def- range-overlaps-prefix-p ((r FdtRange) (rs (vec FdtRange)) (i i64) (hi i64)) -> bool
+    (if (fx>= i hi) nil
       (let* ((o (at rs i)) (rb (fdtrange-base r)) (re (fx+ rb (fdtrange-size r)))
              (ob (fdtrange-base o)) (oe (fx+ ob (fdtrange-size o))))
-        (if (not (ranges-disjoint-p rb re ob oe)) t (range-overlaps-any-p r rs (fx+ i 1))))))
+        (if (not (ranges-disjoint-p rb re ob oe)) t (range-overlaps-prefix-p r rs (fx+ i 1) hi)))))
+
+  ;; True when range r overlaps any range in rs[i..).
+  (def- range-overlaps-any-p ((r FdtRange) (rs (vec FdtRange)) (i i64)) -> bool
+    (range-overlaps-prefix-p r rs i (len rs)))
 
   ;; Validate that resolved ranges fit below 2^52, lie inside permitted apertures, and do not overlap.
   (def fdt-check-apertures ((ranges (vec FdtRange)) (apertures (vec FdtRange))) -> (res/Result bool str)
@@ -660,7 +671,7 @@
           ((or (fx<= sz 0) (fx< base 0) (fx> base (MAX-PHYS)) (fx> sz (fx- (fx+ (MAX-PHYS) 1) base)))
            (res/Err "ERR_CORRUPT: fdt: range outside 52-bit physical space"))
           ((not (range-in-apertures-p r aps 0)) (res/Err "ERR_ARG: fdt: range outside permitted apertures"))
-          ((range-overlaps-any-p r rs (fx+ i 1)) (res/Err "ERR_CORRUPT: fdt: overlapping or duplicate range"))
+          ((range-overlaps-prefix-p r rs 0 i) (res/Err "ERR_CORRUPT: fdt: overlapping or duplicate range"))
           (t (check-apertures-loop rs aps (fx+ i 1)))))))
 
   ;; -- 7. Interrupt-parent inheritance, GICv3 decoding & PCI interrupt-map --
