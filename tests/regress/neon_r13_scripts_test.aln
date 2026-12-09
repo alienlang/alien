@@ -484,6 +484,7 @@
                          "Mention `<!-- BENCH:FOO:START -->` in inline code.\n"
                          "Escaped backslash before inline code: \\\\`<!-- BENCH:ESC:START -->` and \\\\`" em "`.\n"
                          "<!-- Regular comment mentioning bench: nothing -->\n"
+                         "<!-- Regular multiline comment\n<!-- BENCH:SPOOF:START -->\n"
                          "<!-- BENCH:DEMO:START -->\n- ok\n<!-- BENCH:DEMO:END -->\n"
                          "<!-- BENCH:INLINE:START -->ok<!-- BENCH:INLINE:END -->\n"
                          "```markdown\n<!-- BENCH:FENCED:START -->\n```\n")))
@@ -523,13 +524,13 @@
                           "<!-- BENCH:B:START -->\n"
                           "<!-- BENCH:WRONG:END -->\n"
                           "<!-- BENCH:BAD NAME:START -->\n"
-                          "<!-- BENCH:NO_CLOSE:START\n"
                           "<!-- BENCH:DUP:START -->\n<!-- BENCH:DUP:END -->\n"
                           "<!-- BENCH:DUP:START -->\n<!-- BENCH:DUP:END -->\n"
                           "<!--BENCH:NOSPACE:START -->\n"
                           "<!--  BENCH:TWOSPACE:START -->\n"
                           "<!-- bench:LOWER:START -->\n"
-                          "unclosed ` backtick <!-- BENCH:UNCLOSED:START -->\n")))
+                          "unclosed ` backtick <!-- BENCH:UNCLOSED:START -->\n"
+                          "<!-- BENCH:NO_CLOSE:START\n")))
          (r-bm-bad (r13-exec (list runner script "--root" repo "--check")))
          (bm-err (nth 2 r-bm-bad))
          (_6 (r13-assert (and (fx= (nth 0 r-bm-bad) 1)
@@ -537,12 +538,12 @@
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:5: nested BENCH:START 'B'")
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:6: mismatched BENCH:END 'WRONG'")
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:7: malformed BENCH marker 'BAD NAME:START'")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:8: malformed BENCH marker (missing closing '-->')")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:11: duplicate BENCH block 'DUP' (first seen at line 9)")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:13: malformed BENCH marker 'BENCH:NOSPACE:START'")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:14: malformed BENCH marker 'BENCH:TWOSPACE:START'")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:15: malformed BENCH marker 'bench:LOWER:START'")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:16: unclosed BENCH:START 'UNCLOSED'"))
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:10: duplicate BENCH block 'DUP' (first seen at line 8)")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:12: malformed BENCH marker 'BENCH:NOSPACE:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:13: malformed BENCH marker 'BENCH:TWOSPACE:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:14: malformed BENCH marker 'bench:LOWER:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:15: unclosed BENCH:START 'UNCLOSED'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:16: malformed BENCH marker (missing closing '-->')"))
                "sync-doc-hygiene rejects unmatched, nested, mismatched, malformed, duplicate, bad-prefix, unclosed-comment, and unclosed BENCH markers"
                (cat (nth 1 r-bm-bad) bm-err)))
          ;; [README-TIMELESS] guard: code spans, link URLs, HTML comments/tags, fenced blocks, 2-phase compounds, and non-README docs pass; prose Wave/Phase/Cycle labels in README.md fail.
@@ -1624,7 +1625,7 @@
                (cat (nth 1 r-dup) (nth 2 r-dup)))))
     t))
 
-;; Verify [GUIDE-TIMELESS] catches sprint/wave prose labels in user guides while allowing fences, inline code, BENCH blocks, and design docs.
+;; Verify [GUIDE-TIMELESS] catches sprint/wave prose labels (including inside BENCH blocks and after '<a') while allowing fences, inline code, HTML comments, and design docs.
 (def- test-sync-guide-timeless ((root str) (work str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
          (script (cat root "/tools/scripts/sync-doc-links.aln"))
@@ -1641,26 +1642,31 @@
                   (cat "# AlienDB Guide\n\n"
                        "Added in Wave 14 for WAL tuning.\n"
                        "Hardened in Phase 6 benchmarks.\n"
-                       "Shipped in Cycle 10 release.\n")))
+                       "Shipped in Cycle 10 release.\n"
+                       "<!-- BENCH:FAKE:START -->\n"
+                       "Generated Wave 14 bench summary.\n"
+                       "<!-- BENCH:FAKE:END -->\n"
+                       "Check x <a and Wave 14 > 0 boundary.\n")))
          (r-bad (r13-exec (list runner script "--root" repo "--check")))
          (e-bad (nth 2 r-bad))
          (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
                               (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:3: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
                               (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:4: sprint/wave label 'Phase 6' in user guide prose (describe only the latest state per AGENTS.md)")
                               (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:5: sprint/wave label 'Cycle 10' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:7: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:9: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
                               (not (r13-contains e-bad "docs/ALIEN-DB-DESIGN.md")))
-               "sync-doc-hygiene [GUIDE-TIMELESS] catches Wave/Phase/Cycle prose in user guides while skipping design docs"
+               "sync-doc-hygiene [GUIDE-TIMELESS] catches Wave/Phase/Cycle prose including inside BENCH blocks and '<a ... Wave 14 >' while skipping design docs"
                (cat (nth 1 r-bad) e-bad)))
          (_wok (write-file (cat repo "/docs/ALIEN-DB-GUIDE.md")
                  (cat "# AlienDB Guide\n\n"
                       "Artifact `results_wasm_wal_w14.json` and inline `Wave 14` / `Phase 6` / `Cycle 10` stay allowed.\n\n"
-                      "```text\nWave 14\nPhase 6\nCycle 10\n```\n\n"
-                      "<!-- BENCH:DEMO:START -->\n"
-                      "Generated Wave 14 / Phase 6 / Cycle 10 bench summary.\n"
-                      "<!-- BENCH:DEMO:END -->\n")))
+                      "<img src=\"a.svg\" alt=\"Wave 14 > 0\" width=\"440\">\n\n"
+                      "<!--\n<!-- BENCH:SPOOF:START\n-->\n\n"
+                      "```text\nWave 14\nPhase 6\nCycle 10\n```\n")))
          (r-ok (r13-exec (list runner script "--root" repo "--check")))
          (_2 (r13-assert (fx= (nth 0 r-ok) 0)
-               "sync-doc-hygiene [GUIDE-TIMELESS] allows fenced code, inline backticks, BENCH blocks, and design docs"
+               "sync-doc-hygiene [GUIDE-TIMELESS] allows fenced code, inline backticks, quoted HTML attrs, multiline comment BENCH spoofs, and design docs"
                (cat (nth 1 r-ok) (nth 2 r-ok)))))
     t))
 
