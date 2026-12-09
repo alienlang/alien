@@ -58,7 +58,45 @@
                    "export class AlienWebHost {}\nexport async function boot() { return 0; }\n"))
          (tmpl-src (cat "// lead comment `odd\nconst s = `line1\n  // keep-inside-template\n\nline4`;\n// tail comment\n"))
          (tmpl-out (wb/strip-js-comments tmpl-src))
-         (min-js (wb/minify-glue-js (cat "/* block */ const re = /^a\\/b$/;\nconst x = a + +b; // tail\nconst y = c + /**/ +d;\nconst f = () => {}\nf();\nfunction g(){ return/*\n*/42; }\nif (true) /[/*]/.test(\"/\");\nif (true) {} /[/*]/.test(\"/\");\nlet r = 0; // cr-cmt" (bytes-byte 13) "r = 1;\nconst z = x < ! --y;\nconst t = `keep  ${a + b}  spaces`;\n")))
+         (min-js (wb/minify-glue-js (cat "/* block */ const re = /^a\\/b$/;\nconst x = a + +b; // tail\nconst y = c + /**/ +d;\nconst f = () => {}\nf();\nfunction g(){ return/*\n*/42; }\nif (true) /[/*]/.test(\"/\");\nif (true) {} /[/*]/.test(\"/\");\nlet r = 0; // cr-cmt" (bytes-byte 13) "r = 1;\nconst z = x < ! --y;\nconst d = tx / 16 + (a + b) / (c + 1);\nconst q = /foo/ in obj;\nconst t = `keep  ${a + b}  spaces`;\n")))
+         (canon-meta "const meta = (n) => globalThis.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n")
+         (canon-guard "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));\n")
+         (slim-host (cat "import { G } from \"./am_web_gestures.mjs\";\nexport class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return G;\n}\n" canon-guard))
+         (slim-out (wb/bundle-core-js-slim proto codec meas nat gest rec slim-host))
+         (slim-bad-quote (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                           (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n}\nif (meta('alien-wasm')) boot().catch((e) => console.error(e));\n") t))
+         (slim-bad-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                           (cat "export class AlienWebHost {}\n" canon-meta "export async function boot()\n{\n  return 1;\n}\n" canon-guard) t))
+         (slim-bad-trail (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                           (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n} const leaked = 1;\n" canon-guard) t))
+         (slim-bad-unclosed (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                              (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n") t))
+         (slim-bad-guard-extra (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                 (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n}\nif (meta(\"alien-wasm\")) boot().catch((e) => console.error(e)); globalThis.hostReady = true;\n") t))
+         (slim-bad-meta-extra (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                (cat "export class AlienWebHost {}\nconst meta = (n) => n, hostReady = (globalThis.hostReady = true);\nexport async function boot() {\n  return 1;\n}\n" canon-guard) t))
+         (slim-bad-fn-extra (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                              (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {} export function extra() {\n  return 1;\n}\n" canon-guard) t))
+         (slim-bad-midclose (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                              (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n} export function extra() {\n  return 2;\n}\n" canon-guard) t))
+         (slim-bad-blkcmt (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                            (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  /* { */\n}\nif (true) { /* } */\n  globalThis.hostReady = true;\n}\n" canon-guard) t))
+         (slim-bad-re-after-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                    (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  if (true) {} /[{]x/;\n}\nif (true) {\n  if (true) {} /[}]x/;\n  globalThis.hostReady = true;\n}\n" canon-guard) t))
+         (slim-bad-div-after-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                     (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  const x = {} / 2; } if (true) { globalThis.hostReady = 1 / 2; }\n" canon-guard) t))
+         (slim-bad-nl-re-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                 (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  if (true) {}\n  /[}]/;\n}\n" canon-guard) t))
+         (slim-bad-nl-div-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                  (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  const x = {}\n  / 2;\n}\n" canon-guard) t))
+         (slim-bad-ff-div-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                  (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  const x = {}" (bytes-byte 12) "/ 2;\n}\n" canon-guard) t))
+         (slim-bad-u2028-cmt (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                               (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  // comment" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) "} if (true) {\n  sideEffect();\n}\n" canon-guard) t))
+         (slim-bad-lead-ff (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                             (cat "export class AlienWebHost {}\n" canon-meta (bytes-byte 12) "export async function boot() {\n  return 1;\n}\n" canon-guard) t))
+         (slim-bad-trail-ff (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                              (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n}\n" canon-guard (bytes-byte 12)) t))
          (min-css (wb/minify-css "/* comment */\n@supports (width: 1/**/px) { .a { color: #fff; background: url(/img/foo\\)/*keep*/c.svg); width: calc(100% - 8px); } }\n"))
          (rw-app (wb/rewrite-core-imports "import { AlienWebHost } from \"./am_web_host.mjs\";\nimport { TextMeasurer } from \"./am_web_measure.mjs\";\n"))
          (bad-imp (wb/bundle-core-js-checked "import foo from \"./other.mjs\";\n" "" "" "" "" "" ""))
@@ -91,9 +129,32 @@
                (s/contains min-js "()=>{}\nf();") (s/contains min-js "return\n42;")
                (s/contains min-js "if(true)/[/*]/.test(\"/\");")
                (s/contains min-js "if(true){}/[/*]/.test(\"/\");") (s/contains min-js "r=1;")
+               (s/contains min-js "d=tx/16+(a+b)/(c+1);") (s/contains min-js "/foo/ in obj;")
                (not (s/contains min-js "<!--")) (s/contains min-js "`keep  ${a + b}  spaces`")
                (not (s/contains min-js "block")) (not (s/contains min-js "tail")))
-          "minify-glue-js preserves ASI after }, /*\\n*/, CR comments, control/block regexes, + + & <! spacing")
+          "minify-glue-js preserves ASI after }, /*\\n*/, CR comments, control/block regexes, /foo/ in obj, binary / compaction, + + & <! spacing")
+    (need (and (s/contains slim-out "export const{AlienWebHost}=_h;")
+               (s/contains slim-out "export const{TextMeasurer}=_m;")
+               (not (s/contains slim-out "async function boot"))
+               (not (s/contains slim-out "alien-wasm")))
+          "bundle-core-js-slim strips legacy boot() tail while preserving AlienWebHost & TextMeasurer")
+    (need (is-err? slim-bad-quote) "slim bundler rejects non-canonical single-quoted auto-boot guard")
+    (need (is-err? slim-bad-brace) "slim bundler rejects newline before boot() opening brace")
+    (need (is-err? slim-bad-trail) "slim bundler rejects trailing code on boot() closing brace line")
+    (need (is-err? slim-bad-unclosed) "slim bundler rejects unclosed boot() block")
+    (need (is-err? slim-bad-guard-extra) "slim bundler rejects trailing statement on auto-boot guard line")
+    (need (is-err? slim-bad-meta-extra) "slim bundler rejects trailing statement on meta line")
+    (need (is-err? slim-bad-fn-extra) "slim bundler rejects extra declaration on boot() header line")
+    (need (is-err? slim-bad-midclose) "slim bundler rejects mid-line close-then-reopen inside boot()")
+    (need (is-err? slim-bad-blkcmt) "slim bundler skips /* { */ block comments and rejects extra code after boot()")
+    (need (is-err? slim-bad-re-after-brace) "slim bundler fails closed on ambiguous regex after }")
+    (need (is-err? slim-bad-div-after-brace) "slim bundler fails closed on ambiguous division after }")
+    (need (is-err? slim-bad-nl-re-brace) "slim bundler fails closed on newline-separated regex after }")
+    (need (is-err? slim-bad-nl-div-brace) "slim bundler fails closed on newline-separated division after }")
+    (need (is-err? slim-bad-ff-div-brace) "slim bundler fails closed on form-feed / non-ASCII whitespace")
+    (need (is-err? slim-bad-u2028-cmt) "slim bundler fails closed on U+2028 line separator inside // comment")
+    (need (is-err? slim-bad-lead-ff) "slim bundler validates raw untrimmed suffix before boot() header")
+    (need (is-err? slim-bad-trail-ff) "slim bundler validates raw untrimmed suffix after auto-boot guard")
     (need (and (s/contains min-css "width:1 px") (s/contains min-css "url(/img/foo\\)/*keep*/c.svg)")
                (s/contains min-css "calc(100% - 8px)") (not (s/contains min-css "comment")))
           "minify-css preserves 1/**/px token separation, escaped url(...) and calc() spacing")

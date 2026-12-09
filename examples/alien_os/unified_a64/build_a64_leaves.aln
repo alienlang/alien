@@ -336,6 +336,7 @@
                           (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
                           (read-file "examples/alien_os/smp_net_x64/net_emit.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/capstone_net_leaves.aln") "\n"
+                          (read-file "examples/alien_os/unified_x64/capstone_v21_leaves.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/capstone_leaves.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/virtio_gpu_input.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/kernel_emit.aln") "\n"

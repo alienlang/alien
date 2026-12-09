@@ -553,11 +553,12 @@
                   nil)
                 0))))))))
 
-;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when results_a100_recsys.json exists.
+;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when A100 RecSys or Tabular JSONs exist.
 (def- sync-recsys-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((json-p (sh/path-join root "bench/ml/results_a100_recsys.json"))
+  (let ((rec-p (sh/path-join root "bench/ml/results_a100_recsys.json"))
+        (tab-p (sh/path-join root "bench/ml/results_a100_tabular.json"))
         (scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln")))
-    (if (not (and (sh/file-p json-p) (sh/file-p scr-p)))
+    (if (not (and (or (sh/file-p rec-p) (sh/file-p tab-p)) (sh/file-p scr-p)))
       0
       (let* ((local-ar (sh/path-join root "build/alien-run"))
              (ar (if (sh/file-p local-ar) local-ar "alien-run"))
@@ -567,7 +568,7 @@
              (rc (at res 0)))
         (if (not (fx= rc 0))
           (progn
-            (print-err (cat "ERROR: A100 RecSys SVG check/update failed: " (str (at res 2))))
+            (print-err (cat "ERROR: A100 RecSys/Tabular SVG check/update failed: " (str (at res 2))))
             1)
           (progn
             (if (not quiet)

@@ -37,6 +37,7 @@
 #define OBJ_GPU 10u
 #define OBJ_INP 11u
 #define OBJ_FLOOR 13u
+#define OBJ_KEYSTORE 14u
 #define OBJ_SVC_EP_BASE 32u /* 32..37 for service endpoints if needed */
 
 /* ReplyTicket pending provenance flags (R14-03 dependency-publication invariant). */

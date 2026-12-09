@@ -12,6 +12,8 @@
 #define G_BOOT_INFO 0x6200ull
 #define G_BOOT_INFO_FLAG_CAPSTONE 1u
 #define G_BOOT_INFO_FLAG_FLOOR 2u
+#define G_BOOT_INFO_FLAG_TPM 4u
+#define G_BOOT_INFO_FLAG_PQ_STAGE1 8u
 #define G_PVH_END 0x7000ull
 #define G_POOL 0x1000000ull       /* 4096 frames for page tables and user pages */
 #define G_POOL_FRAMES 4096u
@@ -53,6 +55,20 @@
 #define G_VDEV_MMIO_SIZE 0x200ull
 #define G_FLOOR_MMIO 0xd0004000ull
 #define G_FLOOR_MMIO_SIZE 0x100ull
+#define G_TPM_CRB_MMIO 0xd0005000ull
+#define G_TPM_CRB_SIZE 0x1000ull
+#define TPM_LOC_STATE_0 0x00u
+#define TPM_LOC_CTRL_0 0x08u
+#define TPM_CRB_CTRL_REQ_0 0x40u
+#define TPM_CRB_CTRL_STS_0 0x44u
+#define TPM_CRB_CTRL_START_0 0x4cu
+#define TPM_CRB_CTRL_CMD_SIZE_0 0x58u
+#define TPM_CRB_CTRL_CMD_LADDR_0 0x5cu
+#define TPM_CRB_CTRL_CMD_HADDR_0 0x60u
+#define TPM_CRB_CTRL_RSP_SIZE_0 0x64u
+#define TPM_CRB_CTRL_RSP_ADDR_0 0x68u
+#define TPM_CRB_DATA_BUFFER_0 0x80u
+#define TPM_CRB_DATA_BUFFER_SIZE 3968u
 #define FLOOR_REG_MAGIC 0x00u
 #define FLOOR_REG_VERSION 0x04u
 #define FLOOR_REG_CUR_SVN 0x08u

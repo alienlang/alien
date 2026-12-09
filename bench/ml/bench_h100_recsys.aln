@@ -1,0 +1,988 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_h100_recsys.aln -- Self-contained OSS H100 / A100 RecSys benchmark suite.
+;;;
+;;; Auto-dispatches Hopper sm_90a WGMMA + native FP8 E4M3FN kernels on H100/H200 (sm_90 / sm_90a)
+;;; and Ampere sm_80 Tensor Core / software E4M3FN kernels on A100 (sm_80), with live FP64
+;;; numerical parity verification on every workload and structured JSON output (--out <path>).
+;;;
+;;; Workloads:
+;;;   1. DCN-V2 (infer + train params-only, bf16; + sm_90a WGMMA bf16/fp8_e4m3 on Hopper)
+;;;   2. Flash-HSTU (dense + Zipf jagged, bf16)
+;;;   3. DLRM-V2 (fused dot-interact + bias-relu, bf16)
+;;;   4. Packed MMoE / PLE (8-warp packed gate+combine, bf16)
+;;;   5. Sparse MoE V2 (count-skipping SwiGLU, bf16; + sm_90a WGMMA on Hopper)
+;;;   6. 1-Pass Swish-LN backward (single-pass fused dx + dw/db partials, bf16)
+;;;   7. FP8 E4M3FN row-wise dynamic quant + dequant (sm_80 software / sm_90a hardware)
+;;;
+;;; Usage:
+;;;   build/alien-run -O2 --lib-dir lib bench/ml/bench_h100_recsys.aln \
+;;;     --windows 11 --warmup 3 --k 10 --out /tmp/h100_recsys.json
+;;;   build/alien-run --lib-dir lib bench/ml/bench_h100_recsys.aln --quick --out /tmp/h100_quick.json
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import ml.num :as num)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_recsys_sm90a :as s90)
+(import ml.cuda_dcn_tc_dyn :as dcn)
+(import ml.plan_jagged_wire :as pw)
+(import ml.cuda_jagged_plan :as jp)
+(import ml.cuda_jagged_attn :as ja)
+(import ml.cuda_dlrm_fused :as dl)
+(import ml.cuda_mmoe_ple_packed :as mmp)
+(import ml.cuda_moe_route_fused :as mr)
+(import ml.cuda_moe_v2 :as v2)
+(import ml.cuda_ln_bwd_warp :as lnb)
+
+;; Unwraps (ok . v) or raises with label.
+(def- ok ((lab str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res)
+    (error (cat "bench_h100_recsys: " lab ": " (format-sexp res)))))
+
+;; Returns value after key in argv or default.
+(def- flag-or ((argv (list str)) (key str) (dflt str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) dflt)
+    ((equal (car argv) key) (car (cdr argv)))
+    (t (flag-or (cdr argv) key dflt))))
+
+;; True when flag is present in argv.
+(def- has-flag-p ((argv (list str)) (key str)) -> bool
+  (cond
+    ((null argv) nil)
+    ((equal (car argv) key) t)
+    (t (has-flag-p (cdr argv) key))))
+
+;; Parses positive integer flag or raises.
+(def- flag-int ((argv (list str)) (key str) (dflt i64)) -> i64
+  (let* ((sv (flag-or argv key (str dflt)))
+         (v (s/parse-int-strict sv)))
+    (if (or (null v) (fx<= v 0)) (error (cat "bad " key ": " sv)) v)))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills v[i..n) with deterministic values in (-scale, scale).
+(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+           ((v1 !f32-vec) (put v i (f64* scale u))))
+      (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+;; Generates n deterministic f32 values in (-scale, scale).
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) scale))
+
+;; Positive f64 square root via ml.math_pure/rsqrt.
+(def- my-sqrt ((x f64)) -> f64
+  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
+
+;; FP64 SiLU(x) = x / (1 + exp(-x)).
+(def- silu64 ((x f64)) -> f64
+  (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+;; Clamps i64 x to [lo, hi].
+(def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
+(def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+  (if (fx>= i n)
+    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+    (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
+      (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
+
+;; Inserts x into sorted ascending f64 list.
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+;; Insertion-sorts a short f64 list.
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (ins-f64 (car xs) (sort-f64 (cdr xs)))))
+
+;; Returns element at index i of a non-empty f64 list.
+(def- nth-f64 ((xs (list f64)) (i i64)) -> f64
+  (if (or (fx<= i 0) (null (cdr xs))) (car xs) (nth-f64 (cdr xs) (fx- i 1))))
+
+;; Formats non-negative f64 to 4 decimal places.
+(def- f4 ((x f64)) -> str
+  (let* ((ax (if (f64< x 0.0) 0.0 x))
+         (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ sc 10000))
+         (f (fxmod sc 10000))
+         (pad (cond ((fx< f 10) "000") ((fx< f 100) "00") ((fx< f 1000) "0") (t ""))))
+    (cat (str w) "." pad (str f))))
+
+;; Escapes quotes and backslashes for JSON string literals.
+(def- jesc ((v str)) -> str
+  (s/replace-all (s/replace-all v "\\" "\\\\") "\"" "\\\""))
+
+;; Runs a compiled plan k times and frees outputs each iteration.
+(def- run-plan-n! ((sess rt/RtSession) (pid i64) (ins (list i64)) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t
+    (progn (free-hs! sess (ok "pr" (rt/rt-plan-run sess pid ins nil)))
+           (run-plan-n! sess pid ins (fx- n 1)))))
+
+;; Benchmarks a compiled plan across w windows of k synchronized calls.
+(def- bench-plan-w! ((sess rt/RtSession) (pid i64) (ins (list i64)) (w i64) (k i64) (acc (list f64)))
+  -> (list f64) (!io !net !try)
+  (if (fx<= w 0) (sort-f64 acc)
+    (let* ((_s0 (ok "sync0" (rt/rt-sync sess))) (t0 (sys-time-ns))
+           (_r (run-plan-n! sess pid ins k))
+           (_s1 (ok "sync1" (rt/rt-sync sess))) (t1 (sys-time-ns))
+           (ms (f64/ (f64 (fx- t1 t0)) (f64* (f64 k) 1000000.0))))
+      (bench-plan-w! sess pid ins (fx- w 1) k (cons ms acc)))))
+
+;; Runs a single kernel launch n times.
+(def- run-kern-n! ((sess rt/RtSession) (kid i64) (grid (list i64)) (blk (list i64))
+                   (args (list any)) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t
+    (progn (ok "kl" (rt/rt-kernel-launch sess kid grid blk nil args))
+           (run-kern-n! sess kid grid blk args (fx- n 1)))))
+
+;; Benchmarks a kernel launch across w windows of k synchronized calls.
+(def- bench-kern-w! ((sess rt/RtSession) (kid i64) (grid (list i64)) (blk (list i64))
+                     (args (list any)) (w i64) (k i64) (acc (list f64))) -> (list f64) (!io !net !try)
+  (if (fx<= w 0) (sort-f64 acc)
+    (let* ((_s0 (ok "sync0" (rt/rt-sync sess))) (t0 (sys-time-ns))
+           (_r (run-kern-n! sess kid grid blk args k))
+           (_s1 (ok "sync1" (rt/rt-sync sess))) (t1 (sys-time-ns))
+           (ms (f64/ (f64 (fx- t1 t0)) (f64* (f64 k) 1000000.0))))
+      (bench-kern-w! sess kid grid blk args (fx- w 1) k (cons ms acc)))))
+
+;; Runs a Jagged HSTU stack n times.
+(def- run-hstu-n! ((sess rt/RtSession) (stk jp/JaggedHstuStack) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t
+    (progn (ok "hr" (jp/jagged-hstu-stack-run! sess stk t n)) t)))
+
+;; Benchmarks a Jagged HSTU stack across w windows of k synchronized calls.
+(def- bench-hstu-w! ((sess rt/RtSession) (stk jp/JaggedHstuStack) (w i64) (k i64) (acc (list f64)))
+  -> (list f64) (!io !net !try)
+  (if (fx<= w 0) (sort-f64 acc)
+    (let* ((_s0 (ok "sync0" (rt/rt-sync sess))) (t0 (sys-time-ns))
+           (_r (ok "hr" (jp/jagged-hstu-stack-run! sess stk t k)))
+           (t1 (sys-time-ns))
+           (ms (f64/ (f64 (fx- t1 t0)) (f64* (f64 k) 1000000.0))))
+      (bench-hstu-w! sess stk (fx- w 1) k (cons ms acc)))))
+
+;; Runs FP8 quant+dequant pair n times.
+(def- run-fp8-n! ((sess rt/RtSession) (kq i64) (kd i64) (m i64)
+                  (qa (list any)) (da (list any)) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t
+    (progn (ok "fq" (rt/rt-kernel-launch sess kq (list m 1 1) (list 128 1 1) nil qa))
+           (ok "fd" (rt/rt-kernel-launch sess kd (list m 1 1) (list 128 1 1) nil da))
+           (run-fp8-n! sess kq kd m qa da (fx- n 1)))))
+
+;; Benchmarks FP8 quant+dequant pair across w windows of k synchronized calls.
+(def- bench-fp8-w! ((sess rt/RtSession) (kq i64) (kd i64) (m i64)
+                    (qa (list any)) (da (list any)) (w i64) (k i64) (acc (list f64)))
+  -> (list f64) (!io !net !try)
+  (if (fx<= w 0) (sort-f64 acc)
+    (let* ((_s0 (ok "sync0" (rt/rt-sync sess))) (t0 (sys-time-ns))
+           (_r (run-fp8-n! sess kq kd m qa da k))
+           (_s1 (ok "sync1" (rt/rt-sync sess))) (t1 (sys-time-ns))
+           (ms (f64/ (f64 (fx- t1 t0)) (f64* (f64 k) 1000000.0))))
+      (bench-fp8-w! sess kq kd m qa da (fx- w 1) k (cons ms acc)))))
+
+;; Formats one benchmark row as a compact JSON object string.
+(def- row-json ((name str) (backend str) (shape str) (med f64) (p95 f64) (rel f64) (ok-p bool)) -> str
+  (cat "{\"workload\":\"" (jesc name)
+       "\",\"backend\":\"" (jesc backend)
+       "\",\"shape\":\"" (jesc shape)
+       "\",\"median_ms\":" (f4 med)
+       ",\"p95_ms\":" (f4 p95)
+       ",\"fp64_rel_l2\":" (f4 rel)
+       ",\"parity_ok\":" (if ok-p "true" "false") "}"))
+
+;; Computes median and p95 from a sorted list and emits a formatted JSON row + stdout summary.
+(def- finish-row! ((name str) (backend str) (shape str) (ts (list f64)) (rel f64) (tol f64)) -> str !io
+  (let* ((n (length ts))
+         (med (nth-f64 ts (fx/ n 2)))
+         (p95 (nth-f64 ts (fx/ (fx* (fx- n 1) 95) 100)))
+         (ok-p (and (f64= rel rel) (not (f64> rel tol)))))
+    (print (cat "  [BENCH] " name " [" backend "] (" shape "): med=" (f4 med)
+                " ms p95=" (f4 p95) " ms rel_l2=" (f4 rel)
+                (if ok-p " PASS" " FAIL")))
+    (if (not ok-p) (error (cat "bench_h100_recsys parity failed for " name ": rel_l2=" (f4 rel))) t)
+    (row-json name backend shape med p95 rel ok-p)))
+
+;; Uploads an f32-vec and converts to target dtype (returns handle; caller frees).
+(def- up-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
+  (if (eq dt 'bf16)
+    (ok "up-bf16" (rt/rt-upload-bf16 sess v))
+    (ok "up-f32" (rt/rt-upload-f32 sess v))))
+
+;; Downloads handle of dtype dt as f32-vec.
+(def- dl-as-f32! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'bf16)
+    (ok "dl-bf16" (rt/rt-download-bf16 sess h))
+    (ok "dl-f32" (rt/rt-download-f32 sess h))))
+
+;; Frees a list of runtime tensor handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (progn (ok "free" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+;; ---------------------------------------------------------------------------
+;; Workload 1: DCN-V2 (infer + train params-only, bf16)
+;; ---------------------------------------------------------------------------
+
+;; Computes exact FP64 reference for 1-layer DCN-V2: out[r,c] = x0[r,c] * (dot(x[r], W[c]) + b[c]) + x[r,c].
+(def- ref-dcn1-loop ((x f32-vec) (w f32-vec) (b f32-vec) (m i64) (d i64) (r i64) (c i64)
+                     (out !f64-vec)) -> !f64-vec
+  (cond
+    ((fx>= r m) out)
+    ((fx>= c d) (ref-dcn1-loop x w b m d (fx+ r 1) 0 out))
+    (t (let* ((acc (ref-dot-k x (fx* r d) w (fx* c d) 0 d (at b c)))
+              (xv (at x (fx+ (fx* r d) c)))
+              ((o1 !f64-vec) (put out (fx+ (fx* r d) c) (f64+ (f64* xv acc) xv))))
+         (ref-dcn1-loop x w b m d r (fx+ c 1) o1)))))
+
+;; Dot product of a[ao..ao+k) and b[bo..bo+k) in FP64.
+(def- ref-dot-k ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
+  (if (fx>= i k) acc
+    (ref-dot-k a ao b bo (fx+ i 1) k (f64+ acc (f64* (at a (fx+ ao i)) (at b (fx+ bo i)))))))
+
+;; Loads a list of DcnTcDynKSpec kernels into sess and returns name -> kid map.
+(def- load-dcn-ks! ((sess rt/RtSession) (ks (list dcn/DcnTcDynKSpec)) (acc (map str i64)))
+  -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (nm (dcn/dcntcdynkspec-name k))
+           (kid (ok (cat "ld-" nm) (rt/rt-kernel-load-ptx sess nm (dcn/dcntcdynkspec-ptx k) (dcn/dcntcdynkspec-block k)))))
+      (load-dcn-ks! sess (cdr ks) (put acc nm kid)))))
+
+;; Builds "p:0", "p:1", ... ref map for a list of input keys.
+(def- p-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (p-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+;; Computes FP64 reference for DCN-V2 dW[0..chk_c, 0..d]: dW[c,k] = sum_r (dy[r,c] * x[r,c]) * x[r,k].
+(def- ref-dcn1-dw-dot ((x f32-vec) (dy f32-vec) (b i64) (d i64) (c i64) (k i64) (r i64) (acc f64)) -> f64
+  (if (fx>= r b) acc
+    (let* ((rc (fx+ (fx* r d) c))
+           (rk (fx+ (fx* r d) k))
+           (dz (f64* (at dy rc) (at x rc))))
+      (ref-dcn1-dw-dot x dy b d c k (fx+ r 1) (f64+ acc (f64* dz (at x rk)))))))
+
+;; Fills FP64 reference dW[0..chk_c, 0..d] for 1-layer DCN-V2 backward params-only.
+(def- ref-dcn1-dw-loop ((x f32-vec) (dy f32-vec) (b i64) (d i64) (chk-c i64) (c i64) (k i64)
+                        (out !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= c chk-c) out)
+    ((fx>= k d) (ref-dcn1-dw-loop x dy b d chk-c (fx+ c 1) 0 out))
+    (t (let* ((v (ref-dcn1-dw-dot x dy b d c k 0 0.0))
+              ((o1 !f64-vec) (put out (fx+ (fx* c d) k) v)))
+         (ref-dcn1-dw-loop x dy b d chk-c c (fx+ k 1) o1)))))
+
+;; Benchmarks DCN-V2 infer + train params-only via ml.cuda_dcn_tc_dyn with FP64 parity.
+(def- bench-dcn! ((sess rt/RtSession) (quick bool) (w i64) (warm i64) (k i64))
+  -> (list str) (!io !fs !net !try)
+  (let* ((b (if quick 128 2048))
+         (d (if quick 128 512))
+         (xv (gen-f32 (fx* b d) 101 0.5))
+         (wv (gen-f32 (fx* d d) 102 0.05))
+         (bv (gen-f32 d 103 0.1))
+         (gv (gen-f32 (fx* b d) 104 0.5))
+         (hx (up-dt! sess xv 'bf16))
+         (hw (up-dt! sess wv 'bf16))
+         (hb (ok "up-b" (rt/rt-upload-f32 sess bv)))
+         (hg (up-dt! sess gv 'bf16))
+         (cfg-inf (dcn/make-dcntcdyncfg b d 1 'bf16 nil t 'f32))
+         (cfg-trn (dcn/make-dcntcdyncfg b d 1 'bf16 t t 'f32))
+         (ki (load-dcn-ks! sess (dcn/dcn-tc-dyn-kernels cfg-inf) (map)))
+         (kt (load-dcn-ks! sess (dcn/dcn-tc-dyn-kernels-params-only cfg-trn) (map)))
+         (refs-i (p-refs (dcn/dcn-tc-dyn-input-keys cfg-inf) 0 (map)))
+         (refs-t (p-refs (dcn/dcn-tc-dyn-input-keys cfg-trn) 0 (map)))
+         (pli (dcn/dcn-tc-dyn-plan-compile! cfg-inf ki refs-i))
+         (plt (dcn/dcn-tc-dyn-plan-compile-params-only! cfg-trn kt refs-t))
+         (pi (ok "dcn-inf-plan" (rt/rt-plan-create sess 3 (dcn/dcntcdynplan-out-regs pli) (dcn/dcntcdynplan-lines pli))))
+         (pt (ok "dcn-trn-plan" (rt/rt-plan-create sess 4 (dcn/dcntcdynplan-out-regs plt) (dcn/dcntcdynplan-lines plt))))
+         (ins-i (list hx hw hb))
+         (ins-t (list hx hg hw hb))
+         (oi (ok "dcn-inf-0" (rt/rt-plan-run sess pi ins-i nil)))
+         (out-v (dl-as-f32! sess (car oi) 'bf16))
+         (chk-rows (if (fx< b 32) b 32))
+         (ref-v (ref-dcn1-loop xv wv bv chk-rows d 0 0 (f64-vec-make (fx* chk-rows d) 0.0)))
+         (rel-i (rel-l2-f64 out-v ref-v 0 (fx* chk-rows d) 0.0 0.0))
+         (_fi0 (free-hs! sess oi))
+         (_wi (run-plan-n! sess pi ins-i warm))
+         (ts-i (bench-plan-w! sess pi ins-i w k nil))
+         (ot (ok "dcn-trn-0" (rt/rt-plan-run sess pt ins-t nil)))
+         (dw-v (dl-as-f32! sess (car (cdr ot)) 'bf16))
+         (chk-c (if (fx< d 16) d 16))
+         (ref-dw (ref-dcn1-dw-loop xv gv b d chk-c 0 0 (f64-vec-make (fx* chk-c d) 0.0)))
+         (rel-t (rel-l2-f64 dw-v ref-dw 0 (fx* chk-c d) 0.0 0.0))
+         (_ft0 (free-hs! sess ot))
+         (_wt (run-plan-n! sess pt ins-t warm))
+         (ts-t (bench-plan-w! sess pt ins-t w k nil))
+         (_fp (progn (ok "fp-i" (rt/rt-plan-free sess pi)) (ok "fp-t" (rt/rt-plan-free sess pt))))
+         (_fh (free-hs! sess (list hx hw hb hg)))
+         (shp (cat "B=" (str b) ",D=" (str d) ",L=1,bf16")))
+    (list
+      (finish-row! "dcn_v2_infer" "ampere_mma_sync" shp ts-i rel-i 0.06)
+      (finish-row! "dcn_v2_train_params_only" "ampere_mma_sync" shp ts-t rel-t 0.06))))
+
+;; ---------------------------------------------------------------------------
+;; Workload 2: Flash-HSTU (dense + Zipf jagged, bf16)
+;; ---------------------------------------------------------------------------
+
+;; Builds cumulative offsets [0, s0, s0+s1, ...] for dense or Zipf-skewed jagged batch.
+(def- build-cu-loop ((b i64) (smax i64) (zipf bool) (i i64) (acc i64) (v !i32-vec)) -> !i32-vec
+  (if (fx> i b) v
+    (let* (((v1 !i32-vec) (put v i acc))
+           (slen (if (not zipf) smax
+                   (let ((d (fx/ smax (fx+ 1 (fxmod i 8)))))
+                     (if (fx< d 8) 8 d)))))
+      (build-cu-loop b smax zipf (fx+ i 1) (fx+ acc slen) v1))))
+
+;; FP64 GEMM-NT + bias (+ optional residual) for M x N x K.
+(def- ref-gemm-nt ((a f32-vec) (w f32-vec) (bias f32-vec) (res f32-vec) (has-res bool)
+                   (m i64) (n i64) (k i64) (r i64) (c i64) (out !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= r m) out)
+    ((fx>= c n) (ref-gemm-nt a w bias res has-res m n k (fx+ r 1) 0 out))
+    (t (let* ((v0 (ref-dot-k a (fx* r k) w (fx* c k) 0 k (at bias c)))
+              (v (if has-res (f64+ v0 (at res (fx+ (fx* r n) c))) v0))
+              ((o1 !f64-vec) (put out (fx+ (fx* r n) c) v)))
+         (ref-gemm-nt a w bias res has-res m n k r (fx+ c 1) o1)))))
+
+;; FP64 dot product over f64-vec slices a[ao..ao+k) and b[bo..bo+k).
+(def- dot64-f64 ((a f64-vec) (ao i64) (b f64-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
+  (if (fx>= i k) acc
+    (dot64-f64 a ao b bo (fx+ i 1) k (f64+ acc (f64* (at a (fx+ ao i)) (at b (fx+ bo i)))))))
+
+;; Computes one causal HSTU attention element for sequence 0 [0, slen), query i, head h, dim d.
+(def- ref-hstu-attn-elem ((qkvu f64-vec) (pw f32-vec) (p i64) (slen i64) (i i64) (h i64) (d i64)
+                          (dm i64) (hd i64) (alpha f64) (inv-n f64) (j i64) (acc f64)) -> f64
+  (if (fx> j i) (f64* acc inv-n)
+    (let* ((qo (fx+ (fx* i (fx* 4 dm)) (fx* h hd)))
+           (ko (fx+ (fx* j (fx* 4 dm)) (fx+ dm (fx* h hd))))
+           (vo (fx+ (fx* j (fx* 4 dm)) (fx+ (fx* 2 dm) (fx* h hd))))
+           (sc (f64* alpha (dot64-f64 qkvu qo qkvu ko 0 hd 0.0)))
+           (pidx (fx+ (fx* h (fx- (fx* 2 p) 1))
+                      (fx+ (clamp-i64 (fx- j i) (fx- 1 p) (fx- p 1)) (fx- p 1))))
+           (w (silu64 (f64+ sc (at pw pidx))))
+           (vv (at qkvu (fx+ vo d))))
+      (ref-hstu-attn-elem qkvu pw p slen i h d dm hd alpha inv-n (fx+ j 1) (f64+ acc (f64* w vv))))))
+
+;; Computes FP64 HSTU attention for sequence 0 [0, slen).
+(def- ref-hstu-attn-seq0 ((qkvu f64-vec) (pw f32-vec) (p i64) (slen i64) (hh i64) (hd i64)
+                          (alpha f64) (inv-n f64) (i i64) (h i64) (d i64) (out !f64-vec)) -> f64-vec
+  (let ((dm (fx* hh hd)))
+    (cond
+      ((fx>= i slen) out)
+      ((fx>= h hh) (ref-hstu-attn-seq0 qkvu pw p slen hh hd alpha inv-n (fx+ i 1) 0 0 out))
+      ((fx>= d hd) (ref-hstu-attn-seq0 qkvu pw p slen hh hd alpha inv-n i (fx+ h 1) 0 out))
+      (t (let* ((v (ref-hstu-attn-elem qkvu pw p slen i h d dm hd alpha inv-n 0 0.0))
+                ((o1 !f64-vec) (put out (fx+ (fx* i dm) (fx+ (fx* h hd) d)) v)))
+           (ref-hstu-attn-seq0 qkvu pw p slen hh hd alpha inv-n i h (fx+ d 1) o1))))))
+
+;; Computes mean or variance sum over f64-vec row [off..off+dm).
+(def- f64-row-stat ((v f64-vec) (off i64) (dm i64) (mu f64) (sq bool) (c i64) (acc f64)) -> f64
+  (if (fx>= c dm) acc
+    (let* ((d (f64- (at v (fx+ off c)) mu)))
+      (f64-row-stat v off dm mu sq (fx+ c 1) (f64+ acc (if sq (f64* d d) d))))))
+
+;; Computes FP64 (LN(attn) * gamma + beta) * SiLU(U) for sequence 0 rows [0, slen).
+(def- ref-hstu-ln-gate ((attn f64-vec) (qkvu f64-vec) (gam f32-vec) (bet f32-vec)
+                        (slen i64) (dm i64) (r i64) (c i64) (mu f64) (rstd f64) (out !f32-vec)) -> f32-vec
+  (cond
+    ((fx>= r slen) out)
+    ((fx= c 0)
+     (let* ((off (fx* r dm))
+            (m0 (f64/ (f64-row-stat attn off dm 0.0 nil 0 0.0) (f64 dm)))
+            (v0 (f64/ (f64-row-stat attn off dm m0 t 0 0.0) (f64 dm)))
+            (rs (mp/rsqrt (f64+ v0 1.0e-5)))
+            (u0 (at qkvu (fx+ (fx* r (fx* 4 dm)) (fx* 3 dm))))
+            (g0 (f64* (f64+ (f64* (f64* (f64- (at attn off) m0) rs) (at gam 0)) (at bet 0)) (silu64 u0)))
+            ((o1 !f32-vec) (put out off g0)))
+       (ref-hstu-ln-gate attn qkvu gam bet slen dm r 1 m0 rs o1)))
+    ((fx>= c dm) (ref-hstu-ln-gate attn qkvu gam bet slen dm (fx+ r 1) 0 0.0 0.0 out))
+    (t (let* ((off (fx* r dm))
+              (uc (at qkvu (fx+ (fx* r (fx* 4 dm)) (fx+ (fx* 3 dm) c))))
+              (gc (f64* (f64+ (f64* (f64* (f64- (at attn (fx+ off c)) mu) rstd) (at gam c)) (at bet c)) (silu64 uc)))
+              ((o1 !f32-vec) (put out (fx+ off c) gc)))
+         (ref-hstu-ln-gate attn qkvu gam bet slen dm r (fx+ c 1) mu rstd o1)))))
+
+;; Computes exact FP64 reference for sequence 0 [0, seq0) of 1-layer Jagged HSTU.
+(def- ref-hstu-seq0 ((xv f32-vec) (wq f32-vec) (bq f32-vec) (pw-v f32-vec) (gm f32-vec)
+                     (bt f32-vec) (wo f32-vec) (bo f32-vec) (seq0 i64) (smax i64)
+                     (hh i64) (dh i64)) -> f64-vec
+  (let* ((dm (fx* hh dh))
+         (qkvu (ref-gemm-nt xv wq bq xv nil seq0 (fx* 4 dm) dm 0 0 (f64-vec-make (fx* seq0 (fx* 4 dm)) 0.0)))
+         (attn (ref-hstu-attn-seq0 qkvu pw-v smax seq0 hh dh
+                                   (ja/ja-hstu-alpha dh) (ja/ja-hstu-inv-n smax)
+                                   0 0 0 (f64-vec-make (fx* seq0 dm) 0.0)))
+         (gated (ref-hstu-ln-gate attn qkvu gm bt seq0 dm 0 0 0.0 0.0 (f32-vec-make (fx* seq0 dm) 0.0))))
+    (ref-gemm-nt gated wo bo xv t seq0 dm dm 0 0 (f64-vec-make (fx* seq0 dm) 0.0))))
+
+;; Runs one Flash-HSTU benchmark (dense or Zipf jagged) via ml.cuda_jagged_plan with FP64 parity.
+(def- bench-hstu-one! ((sess rt/RtSession) (label str) (zipf bool)
+                       (b i64) (smax i64) (w i64) (warm i64) (k i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((hh 4) (dh 64) (dm (fx* hh dh))
+         (cu (build-cu-loop b smax zipf 0 0 (i32-vec-make (fx+ b 1) 0)))
+         (ntok (at cu b))
+         (seq0 (at cu 1))
+         (xv (gen-f32 (fx* ntok dm) 201 0.3))
+         (wq (gen-f32 (fx* (fx* 4 dm) dm) 202 0.05))
+         (bq (gen-f32 (fx* 4 dm) 203 0.01))
+         (pw-v (gen-f32 (fx* hh (fx- (fx* 2 smax) 1)) 204 0.02))
+         (gm (gen-f32 dm 205 1.0))
+         (bt (gen-f32 dm 206 0.0))
+         (wo (gen-f32 (fx* dm dm) 207 0.05))
+         (bo (gen-f32 dm 208 0.01))
+         (hx (up-dt! sess xv 'bf16))
+         (hcu (ok "up-cu" (rt/rt-upload-i32 sess cu)))
+         (hwq (up-dt! sess wq 'bf16))
+         (hbq (up-dt! sess bq 'bf16))
+         (hpw (ok "up-pw" (rt/rt-upload-f32 sess pw-v)))
+         (hgm (ok "up-gm" (rt/rt-upload-f32 sess gm)))
+         (hbt (ok "up-bt" (rt/rt-upload-f32 sess bt)))
+         (hwo (up-dt! sess wo 'bf16))
+         (hbo (up-dt! sess bo 'bf16))
+         (lw (jp/make-jaggedhstulayerweights hwq hbq hpw hgm hbt hwo hbo))
+         (cfg (pw/make-jaggedhstucfg 'bf16 ntok hh dh 1 smax t smax 1e-5 t t))
+         (cs (ok "hstu-cmp" (jp/jagged-hstu-stack-compile! sess cfg (list lw) hx hcu (map))))
+         (stk (car cs))
+         (_r0 (ok "hstu-r0" (jp/jagged-hstu-stack-run! sess stk t 1)))
+         (out-v (dl-as-f32! sess (jp/jaggedhstustack-x-out stk) 'bf16))
+         (ref0 (ref-hstu-seq0 xv wq bq pw-v gm bt wo bo seq0 smax hh dh))
+         (rel (rel-l2-f64 out-v ref0 0 (fx* seq0 dm) 0.0 0.0))
+         (_w (run-hstu-n! sess stk warm))
+         (ts (bench-hstu-w! sess stk w k nil))
+         (_fs (ok "hstu-free" (jp/jagged-hstu-stack-free! sess stk)))
+         (_fh (free-hs! sess (list hx hcu hwq hbq hpw hgm hbt hwo hbo)))
+         (shp (cat "B=" (str b) ",Smax=" (str smax) ",T=" (str ntok) ",Dm=256,bf16")))
+    (finish-row! label "ampere_mma_sync" shp ts rel 0.05)))
+
+;; Benchmarks Flash-HSTU dense + Zipf jagged.
+(def- bench-hstu! ((sess rt/RtSession) (quick bool) (w i64) (warm i64) (k i64))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (let ((b (if quick 8 32))
+        (smax (if quick 64 128)))
+    (list
+      (bench-hstu-one! sess "flash_hstu_dense" nil b smax w warm k)
+      (bench-hstu-one! sess "flash_hstu_zipf_jagged" t b smax w warm k))))
+
+;; ---------------------------------------------------------------------------
+;; Workload 3: DLRM-V2 Fused Dot-Interact (bf16)
+;; ---------------------------------------------------------------------------
+
+;; Computes exact FP64 dot-interact output for row r: bottom[r] ++ upper-tri pairwise dots.
+(def- ref-dlrm-pair-loop ((bv f32-vec) (sv f32-vec) (r i64) (tt i64) (d i64) (ost i64)
+                          (i i64) (j i64) (p-idx i64) (out !f64-vec)) -> !f64-vec
+  (cond
+    ((fx> i tt) out)
+    ((fx> j tt) (ref-dlrm-pair-loop bv sv r tt d ost (fx+ i 1) (fx+ i 2) p-idx out))
+    (t (let* ((a-vec (if (fx= i 0) bv sv))
+              (a-off (if (fx= i 0) (fx* r d) (fx* (fx+ (fx* r tt) (fx- i 1)) d)))
+              (b-off (fx* (fx+ (fx* r tt) (fx- j 1)) d))
+              (dot (ref-dot-k a-vec a-off sv b-off 0 d 0.0))
+              ((o1 !f64-vec) (put out (fx+ (fx* r ost) (fx+ d p-idx)) dot)))
+         (ref-dlrm-pair-loop bv sv r tt d ost i (fx+ j 1) (fx+ p-idx 1) o1)))))
+
+;; Copies bottom[r, 0..d) into out[r*ost .. r*ost+d) in FP64.
+(def- ref-dlrm-bot-loop ((bv f32-vec) (r i64) (d i64) (ost i64) (c i64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= c d) out
+    (let (((o1 !f64-vec) (put out (fx+ (fx* r ost) c) (at bv (fx+ (fx* r d) c)))))
+      (ref-dlrm-bot-loop bv r d ost (fx+ c 1) o1))))
+
+;; Computes FP64 reference for DLRM-V2 dot-interact across rows [0, chk-b).
+(def- ref-dlrm-rows ((bv f32-vec) (sv f32-vec) (chk-b i64) (tt i64) (d i64) (ost i64)
+                     (r i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= r chk-b) out
+    (let* (((o1 !f64-vec) (ref-dlrm-bot-loop bv r d ost 0 out))
+           ((o2 !f64-vec) (ref-dlrm-pair-loop bv sv r tt d ost 0 1 0 o1)))
+      (ref-dlrm-rows bv sv chk-b tt d ost (fx+ r 1) o2))))
+
+;; Benchmarks DLRM-V2 fused dot-interact kernel with full per-element FP64 parity.
+(def- bench-dlrm! ((sess rt/RtSession) (quick bool) (w i64) (warm i64) (k i64))
+  -> str (!io !fs !net !try)
+  (let* ((b (if quick 128 2048))
+         (tt 8) (d 64)
+         (p (fx/ (fx* (fx+ tt 1) tt) 2))
+         (ost (fx* (fx/ (fx+ (fx+ d p) 7) 8) 8))
+         (bv (gen-f32 (fx* b d) 301 0.5))
+         (sv (gen-f32 (fx* (fx* b tt) d) 302 0.5))
+         (hb (up-dt! sess bv 'bf16))
+         (hs (up-dt! sess sv 'bf16))
+         (ho (up-dt! sess (f32-vec-make (fx* b ost) 0.0) 'bf16))
+         (nm (dl/dlrm-dot-interact-concat-name 'bf16 'bf16 'bf16))
+         (ptx (dl/dlrm-dot-interact-concat-ptx 'bf16 'bf16 'bf16))
+         (kid (ok "dlrm-load" (rt/rt-kernel-load-ptx sess nm ptx 256)))
+         (args (list (list 'ro 'bf16 hb) (list 'ro 'bf16 hs) (list 'mut 'bf16 ho)
+                     (list 's 'u32 b) (list 's 'u32 tt) (list 's 'u32 d) (list 's 'u32 ost)))
+         (_r0 (ok "dlrm-run" (rt/rt-kernel-launch sess kid (list b 1 1) (list 256 1 1) nil args)))
+         (ov (dl-as-f32! sess ho 'bf16))
+         (chk-b (if (fx< b 32) b 32))
+         (ref-v (ref-dlrm-rows bv sv chk-b tt d ost 0 (f64-vec-make (fx* chk-b ost) 0.0)))
+         (rel (rel-l2-f64 ov ref-v 0 (fx* chk-b ost) 0.0 0.0))
+         (_w (run-kern-n! sess kid (list b 1 1) (list 256 1 1) args warm))
+         (ts (bench-kern-w! sess kid (list b 1 1) (list 256 1 1) args w k nil))
+         (_fh (free-hs! sess (list hb hs ho)))
+         (shp (cat "B=" (str b) ",T=8,D=64,bf16")))
+    (finish-row! "dlrm_v2_dot_interact" "ampere_mma_sync" shp ts rel 0.05)))
+
+;; ---------------------------------------------------------------------------
+;; Workload 4: Packed MMoE / PLE (8-warp packed gate+combine, bf16)
+;; ---------------------------------------------------------------------------
+
+;; Computes max over gv[off..off+ee) in FP64.
+(def- mmoe-max-e ((gv f32-vec) (off i64) (ee i64) (e i64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (let ((v (at gv (fx+ off e))))
+      (mmoe-max-e gv off ee (fx+ e 1) (if (f64> v acc) v acc)))))
+
+;; Computes sum(exp(gv[off+e] - mx)) in FP64.
+(def- mmoe-sum-exp ((gv f32-vec) (off i64) (ee i64) (mx f64) (e i64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (mmoe-sum-exp gv off ee mx (fx+ e 1) (f64+ acc (mp/exp (f64- (at gv (fx+ off e)) mx))))))
+
+;; Computes sum_e softmax(gv[g-off+e]) * max(ev[e-base + e*d + c], 0) in FP64.
+(def- mmoe-comb-elem ((gv f32-vec) (g-off i64) (ev f32-vec) (e-base i64)
+                      (ee i64) (d i64) (c i64) (mx f64) (z f64) (e i64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (let* ((p (f64/ (mp/exp (f64- (at gv (fx+ g-off e)) mx)) z))
+           (evv (at ev (fx+ e-base (fx+ (fx* e d) c))))
+           (rv (if (f64> evv 0.0) evv 0.0)))
+      (mmoe-comb-elem gv g-off ev e-base ee d c mx z (fx+ e 1) (f64+ acc (f64* p rv))))))
+
+;; Computes FP64 reference for Packed MMoE output[t, bi, c] for t in [0, tt), bi in [0, chk-b).
+(def- ref-mmoe-loop ((gv f32-vec) (ev f32-vec) (ov f32-vec) (b i64) (tt i64) (ee i64) (d i64)
+                     (chk-b i64) (t-i i64) (bi i64) (c i64) (mx f64) (z f64) (d2 f64) (r2 f64)) -> f64
+  (cond
+    ((fx>= t-i tt) (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2))))
+    ((fx>= bi chk-b) (ref-mmoe-loop gv ev ov b tt ee d chk-b (fx+ t-i 1) 0 0 0.0 1.0 d2 r2))
+    ((fx= c 0)
+     (let* ((goff (fx* (fx+ (fx* bi tt) t-i) ee))
+            (m0 (mmoe-max-e gv goff ee 1 (at gv goff)))
+            (z0 (mmoe-sum-exp gv goff ee m0 0 0.0))
+            (rv (mmoe-comb-elem gv goff ev (fx* (fx* bi ee) d) ee d 0 m0 z0 0 0.0))
+            (got (at ov (fx+ (fx* (fx+ (fx* t-i b) bi) d) 0)))
+            (df (f64- got rv)))
+       (ref-mmoe-loop gv ev ov b tt ee d chk-b t-i bi 1 m0 z0
+                      (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv)))))
+    ((fx>= c d) (ref-mmoe-loop gv ev ov b tt ee d chk-b t-i (fx+ bi 1) 0 0.0 1.0 d2 r2))
+    (t (let* ((goff (fx* (fx+ (fx* bi tt) t-i) ee))
+              (rv (mmoe-comb-elem gv goff ev (fx* (fx* bi ee) d) ee d c mx z 0 0.0))
+              (got (at ov (fx+ (fx* (fx+ (fx* t-i b) bi) d) c)))
+              (df (f64- got rv)))
+         (ref-mmoe-loop gv ev ov b tt ee d chk-b t-i bi (fx+ c 1) mx z
+                        (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv)))))))
+
+;; Benchmarks Packed MMoE / PLE fused gate-combine kernel with full per-element FP64 parity.
+(def- bench-mmoe-packed! ((sess rt/RtSession) (quick bool) (w i64) (warm i64) (k i64))
+  -> str (!io !fs !net !try)
+  (let* ((b (if quick 128 2048))
+         (ee 8) (tt 4) (d 128)
+         (ev (gen-f32 (fx* (fx* b ee) d) 401 0.5))
+         (gv (gen-f32 (fx* (fx* tt b) ee) 402 0.5))
+         (he (up-dt! sess ev 'bf16))
+         (hg (up-dt! sess gv 'bf16))
+         (ho (up-dt! sess (f32-vec-make (fx* (fx* tt b) d) 0.0) 'bf16))
+         (hpr (ok "up-pr" (rt/rt-upload-f32 sess (f32-vec-make (fx* (fx* tt b) ee) 0.0))))
+         (nm (mmp/mmoe-gate-combine-packed-name 'bf16))
+         (ptx (mmp/mmoe-gate-combine-packed-ptx 'bf16))
+         (gx (mmp/mmoe-gate-combine-packed-grid b))
+         (kid (ok "mmoe-load" (rt/rt-kernel-load-ptx sess nm ptx 256)))
+         (args (list (list 'ro 'bf16 hg) (list 'ro 'bf16 he) (list 'mut 'bf16 ho)
+                     (list 'mut 'f32 hpr)
+                     (list 's 'u32 b) (list 's 'u32 d) (list 's 'u32 tt) (list 's 'u32 ee)
+                     (list 's 'u32 0)))
+         (_r0 (ok "mmoe-run" (rt/rt-kernel-launch sess kid gx (list 256 1 1) nil args)))
+         (ov (dl-as-f32! sess ho 'bf16))
+         (chk-b (if (fx< b 32) b 32))
+         (rel (ref-mmoe-loop gv ev ov b tt ee d chk-b 0 0 0 0.0 1.0 0.0 0.0))
+         (_w (run-kern-n! sess kid gx (list 256 1 1) args warm))
+         (ts (bench-kern-w! sess kid gx (list 256 1 1) args w k nil))
+         (_fh (free-hs! sess (list he hg ho hpr)))
+         (shp (cat "B=" (str b) ",E=8,T=4,D=128,bf16")))
+    (finish-row! "packed_mmoe_ple" "ampere_mma_sync" shp ts rel 0.05)))
+
+;; ---------------------------------------------------------------------------
+;; Workload 5: Sparse MoE V2 (count-skipping SwiGLU, bf16)
+;; ---------------------------------------------------------------------------
+
+;; Loads a list of MoeRouteKSpec kernels into sess and returns name -> kid map.
+(def- load-moe-ks! ((sess rt/RtSession) (ks (list mr/MoeRouteKSpec)) (acc (map str i64)))
+  -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (nm (mr/moeroutekspec-name k))
+           (kid (ok (cat "ld-" nm) (rt/rt-kernel-load-ptx sess nm (mr/moeroutekspec-ptx k) (mr/moeroutekspec-threads k)))))
+      (load-moe-ks! sess (cdr ks) (put acc nm kid)))))
+
+;; Finds top-2 expert indices (e0, e1) and softmax weights (w0, w1) for token ti in FP64.
+(def- moe-top2-loop ((lv f32-vec) (off i64) (ee i64) (e i64)
+                     (e0 i64) (v0 f64) (e1 i64) (v1 f64)) -> (list any)
+  (if (fx>= e ee)
+    (let* ((mx (if (f64> v0 v1) v0 v1))
+           (a0 (mp/exp (f64- v0 mx)))
+           (a1 (mp/exp (f64- v1 mx)))
+           (z (f64+ a0 a1)))
+      (list e0 (f64/ a0 z) e1 (f64/ a1 z)))
+    (let ((v (at lv (fx+ off e))))
+      (cond
+        ((f64> v v0) (moe-top2-loop lv off ee (fx+ e 1) e v e0 v0))
+        ((f64> v v1) (moe-top2-loop lv off ee (fx+ e 1) e0 v0 e v))
+        (t (moe-top2-loop lv off ee (fx+ e 1) e0 v0 e1 v1))))))
+
+;; Dot product of x[xoff..xoff+dd) with column col of w[wbase + i*nw + col] in FP64.
+(def- moe-dot-col ((x f32-vec) (xoff i64) (w f32-vec) (wbase i64) (col i64) (nw i64)
+                   (dd i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i dd) acc
+    (moe-dot-col x xoff w wbase col nw dd (fx+ i 1)
+                 (f64+ acc (f64* (at x (fx+ xoff i)) (at w (fx+ wbase (fx+ (fx* i nw) col))))))))
+
+;; Computes SwiGLU hidden vector h[0..hh) for expert eid and token ti in FP64 (non-transposed W_gu [D, 2*H]).
+(def- moe-expert-h-loop ((xv f32-vec) (xoff i64) (wgv f32-vec) (e-base i64)
+                         (dd i64) (hh i64) (j i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= j hh) out
+    (let* ((nw (fx* 2 hh))
+           (g (moe-dot-col xv xoff wgv e-base j nw dd 0 0.0))
+           (u (moe-dot-col xv xoff wgv e-base (fx+ hh j) nw dd 0 0.0))
+           ((o1 !f64-vec) (put out j (f64* (silu64 g) u))))
+      (moe-expert-h-loop xv xoff wgv e-base dd hh (fx+ j 1) o1))))
+
+;; Dot product of f64-vec hv[0..hh) with column c of wdv[w-base + h*dd + c] in FP64.
+(def- dot-f64-col ((hv f64-vec) (wdv f32-vec) (w-base i64) (c i64) (dd i64) (hh i64)
+                   (h i64) (acc f64)) -> f64
+  (if (fx>= h hh) acc
+    (dot-f64-col hv wdv w-base c dd hh (fx+ h 1)
+                 (f64+ acc (f64* (at hv h) (at wdv (fx+ w-base (fx+ (fx* h dd) c))))))))
+
+;; Accumulates wt * (hv @ wd[eid]) into out[ti*dd .. ti*dd+dd) in FP64 (non-transposed W_down [H, D]).
+(def- moe-expert-down-loop ((hv f64-vec) (wdv f32-vec) (w-base i64) (wt f64)
+                            (dd i64) (hh i64) (o-off i64) (c i64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= c dd) out
+    (let* ((dot (dot-f64-col hv wdv w-base c dd hh 0 0.0))
+           ((o1 !f64-vec) (put out (fx+ o-off c) (f64+ (at out (fx+ o-off c)) (f64* wt dot)))))
+      (moe-expert-down-loop hv wdv w-base wt dd hh o-off (fx+ c 1) o1))))
+
+;; Computes FP64 reference for Sparse MoE V2 SwiGLU across first chk-t tokens.
+(def- ref-moe-v2-loop ((xv f32-vec) (lv f32-vec) (wgv f32-vec) (wdv f32-vec)
+                       (ee i64) (dd i64) (hh i64) (cap i64) (chk-t i64) (ti i64)
+                       (seen !i32-vec) (out !f64-vec)) -> f64-vec
+  (if (fx>= ti chk-t) out
+    (let* ((t2 (moe-top2-loop lv (fx* ti ee) ee 0 -1 -1.0e30 -1 -1.0e30))
+           (e0 (car t2)) (w0 (car (cdr t2)))
+           (e1 (car (cdr (cdr t2)))) (w1 (car (cdr (cdr (cdr t2)))))
+           (c0 (at seen e0))
+           ((seen1 !i32-vec) (put seen e0 (fx+ c0 1)))
+           ((o1 !f64-vec) (if (or (fx= cap 0) (fx< c0 cap))
+                            (let ((hv (moe-expert-h-loop xv (fx* ti dd) wgv (fx* e0 (fx* (fx* 2 hh) dd))
+                                                         dd hh 0 (f64-vec-make hh 0.0))))
+                              (moe-expert-down-loop hv wdv (fx* e0 (fx* dd hh)) w0 dd hh (fx* ti dd) 0 out))
+                            out))
+           (c1 (at seen1 e1))
+           ((seen2 !i32-vec) (put seen1 e1 (fx+ c1 1)))
+           ((o2 !f64-vec) (if (or (fx= cap 0) (fx< c1 cap))
+                            (let ((hv (moe-expert-h-loop xv (fx* ti dd) wgv (fx* e1 (fx* (fx* 2 hh) dd))
+                                                         dd hh 0 (f64-vec-make hh 0.0))))
+                              (moe-expert-down-loop hv wdv (fx* e1 (fx* dd hh)) w1 dd hh (fx* ti dd) 0 o1))
+                            o1)))
+      (ref-moe-v2-loop xv lv wgv wdv ee dd hh cap chk-t (fx+ ti 1) seen2 o2))))
+
+;; Benchmarks Sparse MoE V2 count-skipping fused SwiGLU plan with full per-element FP64 parity.
+(def- bench-moe-v2! ((sess rt/RtSession) (quick bool) (w i64) (warm i64) (k i64))
+  -> str (!io !fs !net !try)
+  (let* ((tt (if quick 128 1024))
+         (d (if quick 128 256))
+         (h (if quick 256 512))
+         (ee 8) (kk 2) (cap (fx/ (fx* tt kk) 4))
+         (xv (gen-f32 (fx* tt d) 501 0.4))
+         (lv (gen-f32 (fx* tt ee) 502 1.0))
+         (wgv (gen-f32 (fx* (fx* ee (fx* 2 h)) d) 503 0.05))
+         (wuv (gen-f32 (fx* (fx* ee d) h) 504 0.05))
+         (hx (up-dt! sess xv 'bf16))
+         (hl (ok "up-lg" (rt/rt-upload-f32 sess lv)))
+         (hwg (up-dt! sess wgv 'bf16))
+         (hwu (up-dt! sess wuv 'bf16))
+         (cfg (mr/make-moeroutecfg 'bf16 'swiglu tt d ee kk h cap))
+         (km (load-moe-ks! sess (v2/moe-v2-kernels cfg) (map)))
+         (refs (p-refs (v2/moe-v2-input-keys) 0 (map)))
+         (pl (v2/moe-v2-plan-build cfg km refs))
+         (pid (ok "moe-v2-plan" (rt/rt-plan-create sess 4 (mr/moerouteplan-out-regs pl) (mr/moerouteplan-lines pl))))
+         (ins (list hx hl hwg hwu))
+         (o0 (ok "moe-r0" (rt/rt-plan-run sess pid ins nil)))
+         (ov (dl-as-f32! sess (car o0) 'bf16))
+         (chk-t (if (fx< tt 16) tt 16))
+         (ref-v (ref-moe-v2-loop xv lv wgv wuv ee d h cap chk-t 0
+                                 (i32-vec-make ee 0) (f64-vec-make (fx* chk-t d) 0.0)))
+         (rel (rel-l2-f64 ov ref-v 0 (fx* chk-t d) 0.0 0.0))
+         (_f0 (free-hs! sess o0))
+         (_w (run-plan-n! sess pid ins warm))
+         (ts (bench-plan-w! sess pid ins w k nil))
+         (_fp (ok "moe-pf" (rt/rt-plan-free sess pid)))
+         (_fh (free-hs! sess (list hx hl hwg hwu)))
+         (shp (cat "T=" (str tt) ",D=" (str d) ",H=" (str h) ",E=8,K=2,bf16")))
+    (finish-row! "sparse_moe_v2_swiglu" "ampere_mma_sync" shp ts rel 0.06)))
+
+;; ---------------------------------------------------------------------------
+;; Workload 6: 1-Pass Swish-LN Backward (bf16)
+;; ---------------------------------------------------------------------------
+
+;; Computes FP64 reference dx for 1 row of LayerNorm(SiLU(x)).
+(def- ref-swish-ln-row! ((xv f32-vec) (dyv f32-vec) (gmv f32-vec) (off i64) (cols i64)
+                         (eps f64) (out !f64-vec)) -> !f64-vec
+  (let* ((svec (swish-row-fill xv off cols 0 (f64-vec-make cols 0.0)))
+         (mu (f64/ (f64-row-stat svec 0 cols 0.0 nil 0 0.0) (f64 cols)))
+         (var (f64/ (f64-row-stat svec 0 cols mu t 0 0.0) (f64 cols)))
+         (rstd (mp/rsqrt (f64+ var eps)))
+         (m12 (swish-ln-m12 svec dyv gmv off cols mu rstd 0 0.0 0.0))
+         (m1 (f64/ (car m12) (f64 cols)))
+         (m2 (f64/ (cdr m12) (f64 cols))))
+    (swish-ln-dx-fill xv svec dyv gmv off cols mu rstd m1 m2 0 out)))
+
+;; Fills s[0..cols) = SiLU(x[off..off+cols)) in FP64.
+(def- swish-row-fill ((xv f32-vec) (off i64) (cols i64) (c i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= c cols) out
+    (let (((o1 !f64-vec) (put out c (silu64 (at xv (fx+ off c))))))
+      (swish-row-fill xv off cols (fx+ c 1) o1))))
+
+;; Computes (sum(g*dy) . sum(g*dy*s_hat)) over one row in FP64.
+(def- swish-ln-m12 ((svec f64-vec) (dyv f32-vec) (gmv f32-vec) (off i64) (cols i64)
+                    (mu f64) (rstd f64) (c i64) (a1 f64) (a2 f64)) -> (pair f64 f64)
+  (if (fx>= c cols) (cons a1 a2)
+    (let* ((gdy (f64* (at gmv c) (at dyv (fx+ off c))))
+           (sh (f64* (f64- (at svec c) mu) rstd)))
+      (swish-ln-m12 svec dyv gmv off cols mu rstd (fx+ c 1) (f64+ a1 gdy) (f64+ a2 (f64* gdy sh))))))
+
+;; Fills dx[off..off+cols) = ds * d(SiLU)/dx in FP64.
+(def- swish-ln-dx-fill ((xv f32-vec) (svec f64-vec) (dyv f32-vec) (gmv f32-vec) (off i64) (cols i64)
+                        (mu f64) (rstd f64) (m1 f64) (m2 f64) (c i64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= c cols) out
+    (let* ((x (at xv (fx+ off c)))
+           (sig (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+           (dsilu (f64* sig (f64+ 1.0 (f64* x (f64- 1.0 sig)))))
+           (gdy (f64* (at gmv c) (at dyv (fx+ off c))))
+           (sh (f64* (f64- (at svec c) mu) rstd))
+           (ds (f64* rstd (f64- (f64- gdy m1) (f64* sh m2))))
+           ((o1 !f64-vec) (put out (fx+ off c) (f64* ds dsilu))))
+      (swish-ln-dx-fill xv svec dyv gmv off cols mu rstd m1 m2 (fx+ c 1) o1))))
+
+;; Computes FP64 reference dx over rows [0, chk-r).
+(def- ref-swish-ln-rows ((xv f32-vec) (dyv f32-vec) (gmv f32-vec) (chk-r i64) (cols i64)
+                         (eps f64) (r i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= r chk-r) out
+    (let (((o1 !f64-vec) (ref-swish-ln-row! xv dyv gmv (fx* r cols) cols eps out)))
+      (ref-swish-ln-rows xv dyv gmv chk-r cols eps (fx+ r 1) o1))))
+
+;; Benchmarks single-pass fused Swish-LN backward kernel (dx + dw/db partials) with FP64 parity.
+(def- bench-swish-ln-bwd! ((sess rt/RtSession) (quick bool) (w i64) (warm i64) (k i64))
+  -> str (!io !fs !net !try)
+  (let* ((rows (if quick 512 16384))
+         (cols 384)
+         (splits (lnb/ln-bwd-pk-splits rows cols))
+         (rps (lnb/ln-bwd-pk-rps rows cols))
+         (xv (gen-f32 (fx* rows cols) 601 0.5))
+         (dyv (gen-f32 (fx* rows cols) 602 0.5))
+         (gmv (gen-f32 cols 603 1.0))
+         (hx (up-dt! sess xv 'bf16))
+         (hdy (up-dt! sess dyv 'bf16))
+         (hgm (up-dt! sess gmv 'bf16))
+         (hdx (up-dt! sess (f32-vec-make (fx* rows cols) 0.0) 'bf16))
+         (hdw (ok "up-dw" (rt/rt-upload-f32 sess (f32-vec-make (fx* splits cols) 0.0))))
+         (hdb (ok "up-db" (rt/rt-upload-f32 sess (f32-vec-make (fx* splits cols) 0.0))))
+         (nm (lnb/ln-bwd-pk-s1-name 'bf16 cols t))
+         (ptx (lnb/ln-bwd-pk-s1-module 'bf16 cols t))
+         (gx (lnb/ln-bwd-pk-s1-grid rows cols))
+         (blk (lnb/ln-bwd-pk-s1-block))
+         (kid (ok "lnb-load" (rt/rt-kernel-load-ptx sess nm ptx (car blk))))
+         (args (list (list 'ro 'bf16 hdy) (list 'ro 'bf16 hx) (list 'ro 'bf16 hgm)
+                     (list 'mut 'bf16 hdx) (list 'mut 'f32 hdw) (list 'mut 'f32 hdb)
+                     (list 's 'u32 rows) (list 's 'u32 cols) (list 's 'u32 rps)
+                     (list 's 'f32 1e-5)))
+         (_r0 (ok "lnb-run" (rt/rt-kernel-launch sess kid gx blk nil args)))
+         (ov (dl-as-f32! sess hdx 'bf16))
+         (chk-r (if (fx< rows 32) rows 32))
+         (ref-v (ref-swish-ln-rows xv dyv gmv chk-r cols 1e-5 0 (f64-vec-make (fx* chk-r cols) 0.0)))
+         (rel (rel-l2-f64 ov ref-v 0 (fx* chk-r cols) 0.0 0.0))
+         (_w (run-kern-n! sess kid gx blk args warm))
+         (ts (bench-kern-w! sess kid gx blk args w k nil))
+         (_fh (free-hs! sess (list hx hdy hgm hdx hdw hdb)))
+         (shp (cat "R=" (str rows) ",C=384,bf16")))
+    (finish-row! "swish_ln_1pass_bwd" "ampere_mma_sync" shp ts rel 0.05)))
+
+;; ---------------------------------------------------------------------------
+;; Workload 7: FP8 E4M3FN Row-Wise Dynamic Quant + Dequant (sm_80 + sm_89+)
+;; ---------------------------------------------------------------------------
+
+;; Benchmarks FP8 E4M3FN row-wise dynamic quant + dequant roundtrip with live FP64 parity.
+(def- bench-fp8-quant! ((sess rt/RtSession) (sm-arch str) (quick bool) (w i64) (warm i64) (k i64))
+  -> str (!io !fs !net !try)
+  (let* ((target (s90/recsys-fp8-target-for-arch sm-arch))
+         (btag (if (s90/recsys-fp8-hw-available-p sm-arch) "sm_89_fp8_hw" "sm_80_fp8_sw"))
+         (m (if quick 256 4096))
+         (kk (if quick 256 1024))
+         (xv (gen-f32 (fx* m kk) 701 3.0))
+         (hx (ok "up-x" (rt/rt-upload-f32 sess xv)))
+         (hq (ok "up-q" (rt/rt-upload-bytes sess "u8" (fx* m kk) (u8-vec-make (fx* m kk) 0))))
+         (hsc (ok "up-sc" (rt/rt-upload-f32 sess (f32-vec-make m 0.0))))
+         (ho (ok "up-o" (rt/rt-upload-f32 sess (f32-vec-make (fx* m kk) 0.0))))
+         (kq (ok "fp8q-ld" (rt/rt-kernel-load-ptx sess (s90/recsys-fp8-quant-name target)
+                                                  (s90/recsys-fp8-quant-ptx target) 128)))
+         (kd (ok "fp8d-ld" (rt/rt-kernel-load-ptx sess (s90/recsys-fp8-dequant-name target)
+                                                  (s90/recsys-fp8-dequant-ptx target) 128)))
+         (qa (list (list 'ro 'f32 hx) (list 'mut 'u8 hq) (list 'mut 'f32 hsc)
+                   (list 's 'u32 m) (list 's 'u32 kk)))
+         (da (list (list 'ro 'u8 hq) (list 'ro 'f32 hsc) (list 'mut 'f32 ho)
+                   (list 's 'u32 m) (list 's 'u32 kk)))
+         (_r0 (progn (ok "fp8q" (rt/rt-kernel-launch sess kq (list m 1 1) (list 128 1 1) nil qa))
+                     (ok "fp8d" (rt/rt-kernel-launch sess kd (list m 1 1) (list 128 1 1) nil da))))
+         (ov (ok "dl-o" (rt/rt-download-f32 sess ho)))
+         (chk-n (if (fx< (fx* m kk) 4096) (fx* m kk) 4096))
+         (ref-v (f32-to-f64-vec xv 0 chk-n (f64-vec-make chk-n 0.0)))
+         (rel (rel-l2-f64 ov ref-v 0 chk-n 0.0 0.0))
+         (_w (run-fp8-n! sess kq kd m qa da warm))
+         (ts (bench-fp8-w! sess kq kd m qa da w k nil))
+         (_fh (free-hs! sess (list hx hq hsc ho)))
+         (shp (cat "M=" (str m) ",K=" (str kk) ",e4m3fn")))
+    (finish-row! "fp8_e4m3_quant_dequant" btag shp ts rel 0.08)))
+
+;; Copies first n elements of f32-vec into f64-vec.
+(def- f32-to-f64-vec ((v f32-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let (((o1 !f64-vec) (put out i (at v i))))
+      (f32-to-f64-vec v (fx+ i 1) n o1))))
+
+;; FP64 reference for 1-expert MoE Gate+Up SwiGLU over [chk-m, n].
+(def- ref-wgmma-moe-gu ((x f32-vec) (wg f32-vec) (wu f32-vec) (chk-m i64) (k i64) (n i64)
+                        (r i64) (c i64) (out !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= r chk-m) out)
+    ((fx>= c n) (ref-wgmma-moe-gu x wg wu chk-m k n (fx+ r 1) 0 out))
+    (t (let* ((g (ref-dot-k x (fx* r k) wg (fx* c k) 0 k 0.0))
+              (u (ref-dot-k x (fx* r k) wu (fx* c k) 0 k 0.0))
+              ((o1 !f64-vec) (put out (fx+ (fx* r n) c) (f64* (silu64 g) u))))
+         (ref-wgmma-moe-gu x wg wu chk-m k n r (fx+ c 1) o1)))))
+
+;; FP64 reference for 1-expert MoE Down y = a @ Wd^T over [chk-m, n].
+(def- ref-wgmma-moe-dn ((a f32-vec) (wd f32-vec) (chk-m i64) (k i64) (n i64)
+                        (r i64) (c i64) (out !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= r chk-m) out)
+    ((fx>= c n) (ref-wgmma-moe-dn a wd chk-m k n (fx+ r 1) 0 out))
+    (t (let* ((v (ref-dot-k a (fx* r k) wd (fx* c k) 0 k 0.0))
+              ((o1 !f64-vec) (put out (fx+ (fx* r n) c) v)))
+         (ref-wgmma-moe-dn a wd chk-m k n r (fx+ c 1) o1)))))
+
+;; Benchmarks native Hopper sm_90a WGMMA DCN-V2 + MoE GateUp + MoE Down with FP64 parity on sm_90.
+(def- bench-hopper-wgmma! ((sess rt/RtSession) (quick bool) (w i64) (warm i64) (k i64))
+  -> (list str) (!io !fs !net !try)
+  (let* ((m (if quick 128 2048))
+         (n (if quick 128 512))
+         (kk (if quick 128 512))
+         (chk-m (if (fx< m 32) m 32))
+         (xv (gen-f32 (fx* m kk) 801 0.5))
+         (wv (gen-f32 (fx* n kk) 802 0.05))
+         (w2v (gen-f32 (fx* n kk) 804 0.05))
+         (bv (gen-f32 n 803 0.1))
+         (hx (up-dt! sess xv 'bf16))
+         (hw (up-dt! sess wv 'bf16))
+         (hw2 (up-dt! sess w2v 'bf16))
+         (hb (ok "up-b" (rt/rt-upload-f32 sess bv)))
+         (hcnt (ok "up-cnt" (rt/rt-upload-i32 sess (put (i32-vec-make 1 0) 0 m))))
+         (ho (ok "up-o" (rt/rt-upload-f32 sess (f32-vec-make (fx* m n) 0.0))))
+         (kdcn (ok "wgmma-dcn" (rt/rt-kernel-load-ptx sess (s90/dcn-sm90a-wgmma-fwd-name 'bf16)
+                                                      (s90/dcn-sm90a-wgmma-fwd-ptx 'bf16) 128)))
+         (kgu (ok "wgmma-gu" (rt/rt-kernel-load-ptx sess (s90/moe-sm90a-wgmma-gateup-name 'bf16 'swiglu)
+                                                    (s90/moe-sm90a-wgmma-gateup-ptx 'bf16 'swiglu) 128)))
+         (kdn (ok "wgmma-dn" (rt/rt-kernel-load-ptx sess (s90/moe-sm90a-wgmma-down-name 'bf16)
+                                                    (s90/moe-sm90a-wgmma-down-ptx 'bf16) 128)))
+         (grid (list (fx/ (fx+ n 63) 64) (fx/ (fx+ m 63) 64) 1))
+         (a-dcn (list (list 'ro 'bf16 hx) (list 'ro 'bf16 hx) (list 'ro 'bf16 hw)
+                      (list 'ro 'f32 hb) (list 'mut 'f32 ho)
+                      (list 's 'f32 1.0) (list 's 'f32 1.0)
+                      (list 's 'u32 m) (list 's 'u32 n) (list 's 'u32 kk)))
+         (a-gu (list (list 'ro 'bf16 hx) (list 'ro 'bf16 hw) (list 'ro 'bf16 hw2)
+                     (list 'ro 'i32 hcnt) (list 'mut 'f32 ho)
+                     (list 's 'f32 1.0) (list 's 'f32 1.0)
+                     (list 's 'u32 1) (list 's 'u32 m) (list 's 'u32 m) (list 's 'u32 kk) (list 's 'u32 n)))
+         (a-dn (list (list 'ro 'bf16 hx) (list 'ro 'bf16 hw)
+                     (list 'ro 'i32 hcnt) (list 'mut 'f32 ho)
+                     (list 's 'f32 1.0) (list 's 'f32 1.0)
+                     (list 's 'u32 1) (list 's 'u32 m) (list 's 'u32 m) (list 's 'u32 kk) (list 's 'u32 n)))
+         (_rd (ok "dcn0" (rt/rt-kernel-launch sess kdcn grid (list 128 1 1) nil a-dcn)))
+         (od (ok "dl-d" (rt/rt-download-f32 sess ho)))
+         (rel-d (rel-l2-f64 od (ref-dcn1-loop xv wv bv chk-m n 0 0 (f64-vec-make (fx* chk-m n) 0.0)) 0 (fx* chk-m n) 0.0 0.0))
+         (_wd (run-kern-n! sess kdcn grid (list 128 1 1) a-dcn warm))
+         (ts-d (bench-kern-w! sess kdcn grid (list 128 1 1) a-dcn w k nil))
+         (_rg (ok "gu0" (rt/rt-kernel-launch sess kgu grid (list 128 1 1) nil a-gu)))
+         (og (ok "dl-g" (rt/rt-download-f32 sess ho)))
+         (rel-g (rel-l2-f64 og (ref-wgmma-moe-gu xv wv w2v chk-m kk n 0 0 (f64-vec-make (fx* chk-m n) 0.0)) 0 (fx* chk-m n) 0.0 0.0))
+         (_wg (run-kern-n! sess kgu grid (list 128 1 1) a-gu warm))
+         (ts-g (bench-kern-w! sess kgu grid (list 128 1 1) a-gu w k nil))
+         (_rn (ok "dn0" (rt/rt-kernel-launch sess kdn grid (list 128 1 1) nil a-dn)))
+         (on (ok "dl-n" (rt/rt-download-f32 sess ho)))
+         (rel-n (rel-l2-f64 on (ref-wgmma-moe-dn xv wv chk-m kk n 0 0 (f64-vec-make (fx* chk-m n) 0.0)) 0 (fx* chk-m n) 0.0 0.0))
+         (_wn (run-kern-n! sess kdn grid (list 128 1 1) a-dn warm))
+         (ts-n (bench-kern-w! sess kdn grid (list 128 1 1) a-dn w k nil))
+         (_fh (free-hs! sess (list hx hw hw2 hb hcnt ho)))
+         (shp (cat "M=" (str m) ",N=" (str n) ",K=" (str kk) ",bf16")))
+    (list
+      (finish-row! "dcn_sm90a" "sm_90a_wgmma" shp ts-d rel-d 0.06)
+      (finish-row! "moe_sm90a_gateup" "sm_90a_wgmma" shp ts-g rel-g 0.06)
+      (finish-row! "moe_sm90a_down" "sm_90a_wgmma" shp ts-n rel-n 0.06))))
+
+;; ---------------------------------------------------------------------------
+;; Main Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; CLI entrypoint: auto-dispatches sm_90a vs sm_89 vs sm_80, runs all workloads, writes JSON if --out set.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (quick (has-flag-p argv "--quick"))
+         (windows (flag-int argv "--windows" (if quick 3 11)))
+         (warmup (flag-int argv "--warmup" (if quick 1 3)))
+         (kk (flag-int argv "--k" (if quick 2 10)))
+         (out-path (flag-or argv "--out" ""))
+         (rt-bin (let ((e (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+                   (if (equal e "")
+                     (ok "rt-build-daemon" (rt/rt-build-daemon "." nil))
+                     e)))
+         (sess-r (rt/rt-start rt-bin "cuda")))
+    (if (not (and (pairp sess-r) (eq (car sess-r) 'ok)))
+      (progn (print (cat "[SKIP] bench_h100_recsys: CUDA unavailable: " (format-sexp sess-r))) 0)
+      (let* ((sess (cdr sess-r))
+             (res (xa-try
+                    (lambda ()
+                      (let* ((info (ok "info" (rt/rt-info sess)))
+                             (sm-arch (map-get-or info "sm_arch" "sm_80"))
+                             (dev-name (map-get-or info "device_name" "CUDA GPU"))
+                             (backend (symbol-to-string (s90/recsys-sm90a-dispatch-backend sm-arch)))
+                             (_hd (print (cat "=== Alien H100/A100 RecSys Suite: " dev-name
+                                              " (" sm-arch ", dispatch=" backend ") ===")))
+                             (r-dcn (bench-dcn! sess quick windows warmup kk))
+                             (r-hstu (bench-hstu! sess quick windows warmup kk))
+                             (r-dlrm (bench-dlrm! sess quick windows warmup kk))
+                             (r-mmoe (bench-mmoe-packed! sess quick windows warmup kk))
+                             (r-moe (bench-moe-v2! sess quick windows warmup kk))
+                             (r-lnb (bench-swish-ln-bwd! sess quick windows warmup kk))
+                             (r-fp8 (bench-fp8-quant! sess sm-arch quick windows warmup kk))
+                             (r-hop (if (s90/recsys-sm90a-wgmma-available-p sm-arch)
+                                      (bench-hopper-wgmma! sess quick windows warmup kk)
+                                      nil))
+                             (rows (append r-dcn r-hstu (list r-dlrm r-mmoe r-moe r-lnb r-fp8) r-hop))
+                             (doc (cat "{\"device\":\"" (jesc dev-name)
+                                       "\",\"sm_arch\":\"" (jesc sm-arch)
+                                       "\",\"dispatch_backend\":\"" (jesc backend)
+                                       "\",\"sm90a_wgmma_available\":"
+                                       (if (s90/recsys-sm90a-wgmma-available-p sm-arch) "true" "false")
+                                       ",\"fp8_hw_available\":"
+                                       (if (s90/recsys-fp8-hw-available-p sm-arch) "true" "false")
+                                       ",\"results\":[" (string-join rows ",") "]}\n")))
+                        (if (not (equal out-path ""))
+                          (progn (write-file out-path doc)
+                                 (print (cat "Wrote " out-path)))
+                          t)
+                        0)))))
+        (rt/rt-stop sess)
+        (if (eq (at res 0) 'ok) (at res 1) (error (str (at res 1))))))))
