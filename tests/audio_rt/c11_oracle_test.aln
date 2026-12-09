@@ -969,7 +969,11 @@
        "H int32_t neg_position(const void *s, uint32_t *p) { (void)s; (void)p; return 0; }\n"
        "H int32_t neg_ring_push_n(void *s, const void *e, uint32_t n) { (void)s; (void)e; (void)n; return 0; }\n"
        (if alias-entry
-         "H int32_t neg_process(void *s, const float *const *i, float *const *o, uint32_t f) __attribute__((alias(\"neg_process_interleaved\")));\n"
+         (cat "#pragma clang diagnostic push\n"
+              "#pragma clang diagnostic ignored \"-Wunknown-warning-option\"\n"
+              "#pragma clang diagnostic ignored \"-Wattribute-alias\"\n"
+              "H int32_t neg_process(void *s, const float *const *i, float *const *o, uint32_t f) __attribute__((alias(\"neg_process_interleaved\")));\n"
+              "#pragma clang diagnostic pop\n")
          (cat process-vis " int32_t neg_process(void *s, const float *const *i, float *const *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; " process-body " }\n"))
        "H int32_t neg_process_interleaved(void *s, const float *i, float *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; return 0; }\n"))
 

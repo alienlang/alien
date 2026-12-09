@@ -141,6 +141,7 @@ typedef struct {
     void *p2p_shm_host;
     size_t p2p_shm_bytes;
     CUstream p2p_last_stream;
+    bool p2p_has_last_stream;
     CUevent p2p_order_ev;
     /* Fast schedule exchange, verified graph collectives, and one-shot/two-shot all-reduce */
     uint32_t fx_mode_cap;
@@ -170,11 +171,17 @@ typedef struct {
     CUevent nccl_ev_done[RT_NCCL_COMM_EV_SLOTS];
     bool nccl_ev_done_recorded[RT_NCCL_COMM_EV_SLOTS];
     int nccl_last_done_slot_plus1; /* 0 = none, 1..RT_NCCL_COMM_EV_SLOTS = last recorded slot + 1 */
-    bool nccl_compute_waited;      /* true after st->cu.stream waited on an event from nccl_comm_stream */
+    bool nccl_compute_waited;      /* true after a compute stream waited on an event from nccl_comm_stream */
+    uint8_t nccl_waited_mask;      /* bitmask of comm_done slots waited on by any compute stream */
+    CUstream nccl_waited_streams[RT_NCCL_COMM_EV_SLOTS][16]; /* exact compute streams waiting on each slot */
+    uint8_t nccl_waited_nstreams[RT_NCCL_COMM_EV_SLOTS];     /* count of distinct streams waiting on each slot */
     CUdeviceptr bf16_send_buf;
     size_t bf16_send_cap;
     CUdeviceptr bf16_recv_buf;
     size_t bf16_recv_cap;
+    CUmodule bf16_cast_mod;
+    CUfunction fn_f32_to_bf16;
+    CUfunction fn_bf16_to_f32;
 } RtDistGroup;
 
 static bool rt_streams_comm_idle(RtState *st);
@@ -1135,10 +1142,17 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
 /* Collectives synchronize the stream and stage through host memory; inside a CUDA Graph
  * capture that sync fails and permanently poisons the session (and an NCCL peer that is
  * not capturing would block forever). Reject before touching the stream. */
-static bool dist_reject_capture(const RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st && st->is_cuda && st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
+static bool dist_reject_capture(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    int cap_st = rt_cuda_capture_state(st);
+    if (cap_st > 0) {
+        strcpy(errcode, "ERR_CAPTURE");
         snprintf(errbuf, errsz, "dist operations cannot run during CUDA Graph capture");
+        return true;
+    }
+    if (cap_st < 0) {
+        st->poisoned = true;
+        strcpy(errcode, "ERR_SESSION_POISONED");
+        snprintf(errbuf, errsz, "CUDA stream fault detected during capture query");
         return true;
     }
     return false;

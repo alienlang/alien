@@ -981,6 +981,19 @@ def xa_air_rt_w1d_helper_part_01():
             [sym("attrs"), sym("noreturn")],
             [sym("call-void"), "rt_restore_heap_regs"],
             [
+                sym("if"),
+                [
+                    sym("not"),
+                    [
+                        sym("or"),
+                        [sym("=="), sym("mx"), 33554432],
+                        [sym("=="), sym("mx"), 134217724],
+                        [sym("=="), sym("mx"), 268435456]
+                    ]
+                ],
+                [sym("tailcall"), "rt_prim_oob"]
+            ],
+            [
                 sym("let*"),
                 [
                     [

@@ -996,7 +996,7 @@ static int32_t ffi_rpc_locked(FfiCtxSlot *slot, RtState *st, const char *cmd, ui
     if (bad != NULL) {
         return ffi_text_reply(st, out, cap32, bad, out_len);
     }
-    if (!ffi_join_async_if_pending(st)) {
+    if (!rt_qm_stream_is_capturing(st) && !ffi_join_async_if_pending(st)) {
         return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before rpc");
     }
     uint64_t shm_req_id = 0;
@@ -1738,7 +1738,8 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_fast(RtFfiState *handle, int32_t g
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     char errcode[64] = {0}, errbuf[256] = {0};
-    if (!rt_cgraph_run(st, (int)graph_id, false, 1, false, errcode, errbuf, sizeof(errbuf))) {
+    if (!rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_cgraph_run(st, (int)graph_id, false, 1, false, errcode, errbuf, sizeof(errbuf))) {
         const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_CUDA");
         return ffi_leave(ffi_fail(ffi_gpu_code_status(code), "%s %s", code, errbuf));
     }
@@ -1755,7 +1756,8 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_ex(RtFfiState *handle, int32_t gra
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     char errcode[64] = {0}, errbuf[256] = {0};
-    if (!rt_cgraph_run(st, (int)graph_id, do_sync != 0, (int)repeat, false, errcode, errbuf, sizeof(errbuf))) {
+    if (!rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_cgraph_run(st, (int)graph_id, do_sync != 0, (int)repeat, false, errcode, errbuf, sizeof(errbuf))) {
         const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_CUDA");
         return ffi_leave(ffi_fail(ffi_gpu_code_status(code), "%s %s", code, errbuf));
     }
@@ -2707,6 +2709,8 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
 
 #include "alien_ml_dlpack.c"
 #include "rt_ffi_shampoo.h"
+#include "rt_ffi_quant.h"
+#include "rt_ffi_dist.h"
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
 #if defined(__linux__)

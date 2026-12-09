@@ -105,7 +105,9 @@ Run all four platforms and their cross-platform `mvc-delta-v1` sync test:
 
 **What stays unchanged:** All Level-1 schemas, tables, and routes continue working untouched. Level 2 imports **zero** warehouse (`dw.*`) and **zero** ML (`ml.*`) code; `privacy.policy` and `mvc.privacy` compile cleanly under `--caps none --strict-types` and `wasm32-web`.
 
-**What you add (~20 lines, see [`examples/alienpic/mvc/alienpic_privacy.aln`](../examples/alienpic/mvc/alienpic_privacy.aln)):** Declare one `PrivacyPolicy` per table stating field visibility (`VIS-PUBLIC`, `VIS-AUTH`, `VIS-OWNER`, `VIS-OWNER-OR-ROLE`, `VIS-ROLE`, `VIS-DENY`) and allowed purposes (`PURP-CORE`, `PURP-ANALYTICS`, `PURP-ML-RANKING`, `PURP-ML-TRAINING`, `PURP-AI-ASSIST`):
+**What you add (~20 lines, see [`examples/alienpic/mvc/alienpic_privacy.aln`](../examples/alienpic/mvc/alienpic_privacy.aln)):**
+
+Declare one `PrivacyPolicy` per table stating field visibility (`VIS-PUBLIC`, `VIS-AUTH`, `VIS-OWNER`, `VIS-OWNER-OR-ROLE`, `VIS-ROLE`, `VIS-DENY`) and allowed purposes (`PURP-CORE`, `PURP-ANALYTICS`, `PURP-ML-RANKING`, `PURP-ML-TRAINING`, `PURP-AI-ASSIST`):
 
 ```lisp
 (pol/privacy-policy-new "alienpic_photo" (aps/AP-TBL-PHOTOS) "creator-id"
@@ -124,7 +126,9 @@ Run all four platforms and their cross-platform `mvc-delta-v1` sync test:
 2. **SyncDelta Protection**: `mvc-privacy-guard-sync-delta` parses via `parse-unique`, rejects nested containers, enforces an independent owner-channel audience gate, strips private fields, and re-serializes clean JSON.
 3. **Startup Sink Leak Checks**: `mvc-privacy-audit-sink` fails closed if a public view, warehouse CDC projection, ML feature spec, or AI prompt asks for `private_notes` or `email`.
 4. **Durable, Crash-Resumable Erasure**: `privacy-begin-erasure-disk` commits `_privacy_erased_subjects` (table `65510`, immediate logical deny fence surviving restarts) and `_privacy_cleanup_journal` (table `65511`) atomically inside AlienDB, tracking per-sink acknowledgments (`SINK-SYNC`, `SINK-DW`, `SINK-ML`) and per-purpose consent revocations.
-5. **Free Machine-Checked Lean 4 Proofs**: `build/alien-lean` extracts the actual executable checker in `lib/privacy/policy.aln` into `PrivacyPolicyExtracted.lean`, `PrivacySafety.lean` proves universal isolation theorems (`P1`-`P10`) directly on the extracted Alien code, and `privacy-emit-lean-cert` generates concrete per-app theorems (like `alienpic_photo_private_notes_only_owner`, `alienpic_photo_private_notes_blocks_non_owner`, and `alienpic_user_email_never_in_warehouse_or_ml_train`) checked by `make verify-mvc`!
+5. **Free Machine-Checked Lean 4 Proofs**:
+   - `build/alien-lean` extracts the actual executable checker in `lib/privacy/policy.aln` into `PrivacyPolicyExtracted.lean`, and `PrivacySafety.lean` proves universal isolation theorems (`P1`-`P10`) directly on that extracted Alien code.
+   - `privacy-emit-lean-cert` generates concrete per-app theorems (such as `alienpic_photo_private_notes_only_owner`, `alienpic_photo_private_notes_blocks_non_owner`, and `alienpic_user_email_never_in_warehouse_or_ml_train`) checked by `make verify-mvc`.
 
 See the **[Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)** for full details and honest scope boundaries (we intentionally omit differential privacy and hermetic OS isolation to keep adoption effortless).
 
@@ -160,7 +164,9 @@ See the **[Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)** for full details an
 1. **Validated Feature Specs (`MvcFeatureSpec`)**: Declare `input-fields` by name (`("world-id" "likes-count")`) and purpose (`PURP-ML-RANKING` or `PURP-ML-TRAINING`). Attempting to add `"private_notes"` or `"email"` fails closed immediately!
 2. **Offline WH -> ML Training Export (`mvc-ml-export-dw-matrix`)**: Enforces the warehouse analytics fence *first*, then live `PURP-ML-TRAINING` consent, resolves column ordinals internally by name, and exports a dense `[N, D]` `DwMlTensor` via `dw.ml_bridge/dw-table-export-f32-matrix`.
 3. **Consent- & Erasure-Filtered Feed Ranking (`mvc-ml-rank-candidates`)**: Filters out erased and non-consented subjects before calling `dw.ml_bridge/dw-ann-exact-simd-topk` and formatting responses via `ml.recsys_serve/format-recommend-response` (sharing the exact same authorized candidate list for chronological fallback).
-4. **Policy-Checked AI Prompt Projection & SSE (`mvc-ai-build-chat-prompt`, `mvc-ai-stream-tokens`)**: Only fields tagged with `PURP-AI-ASSIST` (e.g., `"title"`, `"caption"`) can enter the formatted Llama-3 / ChatML prompt; `"private_notes"` and `"email"` fail closed even for the photo owner. Streams tokens through `ml.infer_openai`'s UTF-8-safe stop buffer into OpenAI SSE chunks.
+4. **Policy-Checked AI Prompt Projection & SSE (`mvc-ai-build-chat-prompt`, `mvc-ai-stream-tokens`)**:
+   - Only fields tagged with `PURP-AI-ASSIST` (e.g., `"title"`, `"caption"`) can enter the formatted Llama-3 / ChatML prompt; `"private_notes"` and `"email"` fail closed even for the photo owner.
+   - Streams tokens through `ml.infer_openai`'s UTF-8-safe stop buffer into OpenAI SSE chunks.
 
 Run the complete Level 1 through Level 4 E2E suite and verify all Lean 4 proofs (including the extracted privacy kernel and auto-generated AlienPic certificate):
 
