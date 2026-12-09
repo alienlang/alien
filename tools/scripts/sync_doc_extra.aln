@@ -7,7 +7,7 @@
 ;;;      summary stays in exact sync with Makefile `verify:` prerequisites.
 
 (module sync_doc_extra
-  (export sde-check-dup-lines sde-check-verify-brace-groups)
+  (export sde-check-dup-lines sde-check-verify-brace-groups sde-check-code-home-line)
 
   ;; ===========================================================================
   ;; Shared Pure Scanning Helpers
@@ -249,20 +249,177 @@
             t
             (sde-has-make-verify-loop line (fx+ hit 11) n))))))
 
-  ;; Walks visible lines of a doc (skipping fenced code blocks) to verify `make verify` brace summaries.
+  ;; Returns t when target token tok appears in line with non-target boundaries on both sides.
+  (def- sde-line-has-target-loop ((line str) (tok str) (pos i64) (tn i64) (n i64)) -> bool
+    (let ((hit (string-find line tok pos)))
+      (if (fx< hit 0)
+        nil
+        (let* ((end (fx+ hit tn))
+               (prev-ok (or (fx= hit 0) (not (sde-target-ch-p (byte line (fx- hit 1))))))
+               (next-ok (or (fx>= end n) (not (sde-target-ch-p (byte line end))))))
+          (if (and prev-ok next-ok)
+            t
+            (sde-line-has-target-loop line tok (fx+ hit 1) tn n))))))
+
+  ;; Verifies every Makefile verify prerequisite appears in a prerequisite-list summary line.
+  (def- sde-check-prereq-list-loop ((doc-rel str) (ln i64) (line str) (n i64)
+                                    (toks (list str)) (errs-rev (list str))) -> (list str)
+    (if (null toks)
+      errs-rev
+      (let* ((tok (car toks))
+             (e1 (if (sde-line-has-target-loop line tok 0 (len tok) n)
+                   errs-rev
+                   (cons (cat "[VERIFY-TARGET-DOC] " doc-rel ":" (str ln)
+                              ": prerequisite list is missing Makefile verify prerequisite '" tok "'")
+                         errs-rev))))
+        (sde-check-prereq-list-loop doc-rel ln line n (cdr toks) e1))))
+
+  ;; Walks visible lines of a doc (skipping fenced code blocks) to verify `make verify` brace and prerequisite summaries.
   (def- sde-verify-braces-loop ((doc-rel str) (lines (list str)) (ln i64) (fstate (? (pair i64 i64)))
                                 (toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
       (reverse errs-rev)
       (let* ((line (sde-strip-cr (car lines)))
+             (n (len line))
              (fr (sde-step-fence line fstate))
              (in-fence (car fr))
              (next-fstate (cdr fr))
-             (e2 (if (and (not in-fence) (sde-has-make-verify-loop line 0 (len line)))
+             (e1 (if (and (not in-fence) (sde-has-make-verify-loop line 0 n))
                    (sde-scan-line-braces doc-rel ln line 0 toks errs-rev)
-                   errs-rev)))
+                   errs-rev))
+             (e2 (if (and (not in-fence)
+                          (fx>= (string-find line "Runs all subsystem Make prerequisites" 0) 0))
+                   (sde-check-prereq-list-loop doc-rel ln line n toks e1)
+                   e1)))
         (sde-verify-braces-loop doc-rel (cdr lines) (fx+ ln 1) next-fstate toks e2))))
 
-  ;; Verifies that any `make verify` (`verify-{...}`) brace summary in visible doc text matches Makefile prerequisites.
+  ;; Verifies that `make verify` brace and prerequisite-list summaries match Makefile prerequisites.
   (def sde-check-verify-brace-groups ((doc-rel str) (vis str) (toks (list str))) -> (list str)
-    (sde-verify-braces-loop doc-rel (sde-split-byte vis 10) 1 nil toks nil)))
+    (sde-verify-braces-loop doc-rel (sde-split-byte vis 10) 1 nil toks nil))
+
+  ;; ===========================================================================
+  ;; Guard 3: [CODE-HOME-LEAK] Hardcoded Developer Home Paths in Code/Tests
+  ;; ===========================================================================
+
+  ;; Converts an ASCII uppercase byte to lowercase.
+  (def- sde-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Lowercases ASCII letters in txt[i..n).
+  (def- sde-ascii-lower-loop ((txt str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (sde-ascii-lower-loop txt (fx+ i 1) n (cons (bytes-byte (sde-lower-byte (byte txt i))) acc))))
+
+  ;; Lowercases ASCII letters in txt.
+  (def- sde-ascii-lower ((txt str)) -> str
+    (sde-ascii-lower-loop txt 0 (len txt) nil))
+
+  ;; Tests whether byte b terminates a path or URL token around /home/ or /Users/.
+  (def- sde-path-delim-p ((b i64)) -> bool
+    (or (fx<= b 32) (fx= b 34) (fx= b 39) (fx= b 96)
+        (fx= b 40) (fx= b 41) (fx= b 91) (fx= b 93)
+        (fx= b 123) (fx= b 125) (fx= b 60) (fx= b 62)
+        (fx= b 44) (fx= b 59) (fx= b 92)))
+
+  ;; Scans a path segment starting at j until "/", whitespace, or a delimiter.
+  (def- sde-path-seg-end ((hay str) (j i64) (n i64)) -> i64
+    (if (fx>= j n)
+      n
+      (let ((b (byte hay j)))
+        (if (or (fx= b 47) (sde-path-delim-p b)) j (sde-path-seg-end hay (fx+ j 1) n)))))
+
+  ;; Walks backward from i to find the start of the enclosing non-delimiter token.
+  (def- sde-tok-start ((hay str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) 0)
+      ((sde-path-delim-p (byte hay i)) (fx+ i 1))
+      (t (sde-tok-start hay (fx- i 1)))))
+
+  ;; Returns t when hit sits inside a non-file:// URL scheme (e.g., https:// or aml://).
+  (def- sde-in-nonfile-url-p ((hay str) (hit i64)) -> bool
+    (let* ((ts (sde-tok-start hay (fx- hit 1)))
+           (pfx (sde-ascii-lower (sub hay ts hit))))
+      (and (fx>= (string-find pfx "://" 0) 0)
+           (fx< (string-find pfx "file://" 0) 0))))
+
+  ;; Matches generic placeholder segments allowed under /home/<seg>/<subpath> or /Users/<seg>/<subpath>.
+  (def- sde-code-home-placeholder-p ((lseg str)) -> bool
+    (or (equal lseg "<user>") (equal lseg "<name>") (equal lseg "{user}")
+        (equal lseg "user") (equal lseg "u") (equal lseg "dev")
+        (equal lseg "alice") (equal lseg "bob") (equal lseg "ubuntu")
+        (equal lseg "runner") (equal lseg "app") (equal lseg "workspace")
+        (equal lseg "docs") (equal lseg "feed") (equal lseg "page")
+        (equal lseg "index") (equal lseg "shared")))
+
+  ;; Case-insensitive match of needle at hay[pos..).
+  (def- sde-ci-at-p ((hay str) (pos i64) (needle str) (j i64) (nl i64)) -> bool
+    (cond
+      ((fx>= j nl) t)
+      ((fx= (sde-lower-byte (byte hay (fx+ pos j))) (sde-lower-byte (byte needle j)))
+       (sde-ci-at-p hay pos needle (fx+ j 1) nl))
+      (t nil)))
+
+  ;; Finds next case-insensitive occurrence of /home/ in hay[pos..n), or -1.
+  (def- sde-find-home-ci ((hay str) (pos i64) (n i64)) -> i64
+    (let ((sl (bytes-find-byte hay pos 47)))
+      (cond
+        ((or (fx< sl 0) (fx> (fx+ sl 6) n)) -1)
+        ((sde-ci-at-p hay sl "/home/" 0 6) sl)
+        (t (sde-find-home-ci hay (fx+ sl 1) n)))))
+
+  ;; Returns t when hay[pos..n) contains a hardcoded /home/<user>/<subpath> developer path.
+  (def- sde-code-home-leak-loop ((hay str) (pos i64) (n i64)) -> bool
+    (let ((hit (sde-find-home-ci hay pos n)))
+      (if (fx< hit 0)
+        nil
+        (let ((s0 (fx+ hit 6)))
+          (if (fx>= s0 n)
+            nil
+            (let* ((s1 (sde-path-seg-end hay s0 n))
+                   (lseg (if (fx> s1 s0) (sde-ascii-lower (sub hay s0 s1)) "")))
+              (cond
+                ((or (fx<= s1 s0) (sde-in-nonfile-url-p hay hit))
+                 (sde-code-home-leak-loop hay s0 n))
+                ((and (fx< s1 n) (fx= (byte hay s1) 47) (fx< (fx+ s1 1) n)
+                      (not (sde-path-delim-p (byte hay (fx+ s1 1))))
+                      (not (sde-code-home-placeholder-p lseg)))
+                 t)
+                (t (sde-code-home-leak-loop hay s0 n)))))))))
+
+  ;; Checks whether byte before /Users/ starts a standalone path token or file:// URI.
+  (def- sde-users-start-p ((hay str) (hit i64)) -> bool
+    (if (fx= hit 0)
+      t
+      (let ((prev (byte hay (fx- hit 1))))
+        (or (sde-path-delim-p prev) (fx= prev 61) (fx= prev 58)
+            (and (fx>= hit 7) (sde-ci-at-p hay (fx- hit 7) "file://" 0 7))))))
+
+  ;; Returns t when hay[pos..n) contains a hardcoded /Users/<user>/<subpath> developer path.
+  (def- sde-code-users-leak-loop ((hay str) (pos i64) (n i64)) -> bool
+    (let ((hit (string-find hay "/Users/" pos)))
+      (if (fx< hit 0)
+        nil
+        (let ((s0 (fx+ hit 7)))
+          (if (fx>= s0 n)
+            nil
+            (let* ((s1 (sde-path-seg-end hay s0 n))
+                   (lseg (if (fx> s1 s0) (sde-ascii-lower (sub hay s0 s1)) "")))
+              (cond
+                ((or (fx<= s1 s0) (not (sde-users-start-p hay hit)) (sde-in-nonfile-url-p hay hit))
+                 (sde-code-users-leak-loop hay s0 n))
+                ((and (fx< s1 n) (fx= (byte hay s1) 47) (fx< (fx+ s1 1) n)
+                      (not (sde-path-delim-p (byte hay (fx+ s1 1))))
+                      (not (sde-code-home-placeholder-p lseg)))
+                 t)
+                (t (sde-code-users-leak-loop hay s0 n)))))))))
+
+  ;; Checks one source/test line for hardcoded local /home/<user>/ or /Users/<user>/ developer paths.
+  (def sde-check-code-home-line ((rel str) (ln i64) (line str) (errs-rev (list str))) -> (list str)
+    (let* ((n (len line))
+           (e1 (if (sde-code-home-leak-loop line 0 n)
+                 (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln) ": hardcoded local home path '/home/'") errs-rev)
+                 errs-rev)))
+      (if (sde-code-users-leak-loop line 0 n)
+        (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln) ": hardcoded local home path '/Users/'") e1)
+        e1))))
