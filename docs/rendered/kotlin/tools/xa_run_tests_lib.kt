@@ -724,6 +724,7 @@ object XaRunTestsLib {
             "tests/media/golden_test.aln",
             "tests/media/png_mutants_test.aln",
             "tests/media/vp8l_mutants_test.aln",
+            "tests/media/routing_scale_test.aln",
             "tests/raft_test.aln",
             "tests/raft_hostile_test.aln",
             "tests/rope_crdt_test.aln",
