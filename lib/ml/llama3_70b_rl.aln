@@ -57,7 +57,7 @@
     (events (list i64))
     (handles (list i64)))
 
-  ;; Batched shared-prefix TP rollout generator for P_loc prompts x G completions up to max-seq tokens.
+  ;; Batched shared-prefix TP rollout generator with CUDA-Graphed 80-layer decode step.
   (struct Rl70RolloutEngine
     (model ql70/Qlora70Model)
     (p-batch i64)
@@ -67,6 +67,7 @@
     (vcs (list i64))
     (buf (map str i64))
     (events (list i64))
+    (dec-graph i64)
     (handles (list i64)))
 
   ;; Field accessors matching the exported rollout engine prefix.
@@ -213,6 +214,12 @@
         (must "tp ar" (xf/xf-call! sess "PT_AR_RANGE"
                                    (list (str (ql70/qloramesh-tp-pg mesh)) (str h) (str numel) "sum" "0")))
         t)
+      t))
+
+  ;; Graph-capturable TP AllReduce using DIST_ALLREDUCE (supports CUDA Graph capture).
+  (def- tp-ar-dist! ((sess rt/RtSession) (mesh ql70/QloraMesh) (h i64)) -> bool (!io !net !try)
+    (if (fx> (ql70/qloramesh-tp mesh) 1)
+      (progn (must "dist ar" (rt/rt-dist-allreduce-into sess (ql70/qloramesh-tp-pg mesh) 0 "sum" h h)) t)
       t))
 
   ;; Enqueues stream-ordered DP AllReduce(op) on numel elements of slot h when dp > 1.
@@ -752,7 +759,8 @@
   (def rl70-dpo-fwd-bwd! ((sess rt/RtSession) (eng Rl70Engine) (tokens (list i64)) (targets (list i64))
                           (beta f64) (compute-ref bool) (do-step bool) (lr f64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((r (xa-try (lambda ()
+    (let ((_ipc (cg/cg-enable-fast-ipc! sess))
+          (r (xa-try (lambda ()
                        (let* ((b (rl70engine-batch eng)) (seq (rl70engine-seq eng)) (m (fx* b seq))
                               (buf (rl70engine-buf eng)))
                          (if (and (fx>= b 2) (fx= (fxmod b 2) 0) (fx= (length tokens) m) (fx= (length targets) m))
@@ -890,7 +898,8 @@
                            (adv-per-tok (list f64)) (clip-eps f64) (beta-kl f64)
                            (compute-ref bool) (old-mode sym) (do-step bool) (lr f64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((r (xa-try (lambda ()
+    (let ((_ipc (cg/cg-enable-fast-ipc! sess))
+          (r (xa-try (lambda ()
                        (let* ((m (fx* (rl70engine-batch eng) (rl70engine-seq eng)))
                               (buf (rl70engine-buf eng))
                               (mesh (ql70/qlora70model-mesh (rl70engine-model eng))))
@@ -1018,14 +1027,14 @@
       (must "dec attn" (xf/xf-decode-attn! sess (get buf "qrot") kc vc (get buf "mrg") (get buf "pos")
                                            b-gen 1 h-loc kv-loc dh mseq (f64/ 1.0 (f64sqrt (f64 dh)))))
       (dec-proj! sess buf qcfg (nth 3 ps) (get buf "mrg") (get buf "do") (get buf "yf-d") b-gen)
-      (tp-ar-sum! sess mesh (get buf "do") (fx* b-gen d))
+      (tp-ar-dist! sess mesh (get buf "do"))
       (add! sess x (get buf "do") (get buf "dres") b-gen d)
       (must "dec norm2" (xf/xf-rmsnorm-fwd! sess (get buf "dres") (ql70/qlora70layer-ffn-norm ly) z1 nil b-gen d eps))
       (dec-proj! sess buf qcfg (nth 4 ps) z1 (get buf "dg") (get buf "yf-f") b-gen)
       (dec-proj! sess buf qcfg (nth 5 ps) z1 (get buf "du") (get buf "yf-f") b-gen)
       (must "dec swiglu" (xf/xf-swiglu-fwd! sess (get buf "dg") (get buf "du") (get buf "da") b-gen f-loc f-loc))
       (dec-proj! sess buf qcfg (nth 6 ps) (get buf "da") (get buf "do") (get buf "yf-d") b-gen)
-      (tp-ar-sum! sess mesh (get buf "do") (fx* b-gen d))
+      (tp-ar-dist! sess mesh (get buf "do"))
       (add! sess (get buf "dres") (get buf "do") x b-gen d)))
 
   ;; Runs batched decode across all layers [i, ln).
@@ -1052,9 +1061,16 @@
            (_e (must "ro epoch push" (rt/rt-epoch-push sess)))
            (res (xa-try (lambda ()
                           (warmup-rl70! sess c qcfg tp (max2 b-gen max-seq))
+                          ;; Enable CUDA-Graph-compatible NCCL for TP group.
+                          (if (fx> tp 1)
+                            (progn
+                              (must "dist graph en" (rt/rt-rpc sess (cat "DIST_GRAPH_ENABLE "
+                                (str (ql70/qloramesh-tp-pg (ql70/qlora70model-mesh model))) " 1")))
+                              t)
+                            nil)
                           (let* ((rope (make-rope-tables! sess c (ql70/qlora70model-rope-scaling model) max-seq))
                                  (pos (alloc! sess "i32" 1))
-                                 (_sp (must "ro pos0" (xf/xf-pos-set! sess pos 1)))
+                                 (_sp (must "ro pos0" (xf/xf-pos-set! sess pos 0)))
                                  (step (must "ro step" (cs/cs-new-step! sess 0)))
                                  (kv-elems (safe-mul "kv-cache" b-gen (safe-mul "kv*seq" kv-loc-w max-seq)))
                                  (kcs (alloc-bf16-list! sess ln kv-elems nil))
@@ -1075,8 +1091,33 @@
                                              (list "toks" "i32" b-gen) (list "gen-ids" "i32" (safe-mul "mseq*bgen" max-seq b-gen)))
                                        (put (put (put (put (map) "cos" (car rope)) "sin" (cdr rope)) "pos" pos) "step" step)
                                        (append (list (car rope) (cdr rope) pos step) (append kcs vcs))))
-                                 (evs (alloc-events! sess 2 nil)))
-                            (make-rl70rolloutengine model p-batch g-size max-seq kcs vcs (car ws) evs (cdr ws)))))))
+                                 (evs (alloc-events! sess 2 nil))
+                                 (ro-tmp (make-rl70rolloutengine model p-batch g-size max-seq kcs vcs (car ws) evs 0 (cdr ws)))
+                                 ;; Zero toks and gen-ids and init pos=0 so kv-append initializes KV slot 0 before decode-attn reads it.
+                                 (_zt (must "ro zero toks" (xf/xf-zero! sess (get (car ws) "toks") b-gen)))
+                                 (_zg (must "ro zero gen-ids" (xf/xf-zero! sess (get (car ws) "gen-ids") (safe-mul "mseq*bgen" max-seq b-gen))))
+                                 (_wu-embed (must "ro wu embed" (xf/xf-embed-fwd-v! sess (ql70/qlora70model-embed model)
+                                              (get (car ws) "toks") nil (get (car ws) "dx") b-gen d 1 1 nil v 0)))
+                                 (_wu-dec (emit-dec-all! sess ro-tmp (ql70/qlora70model-layers model) kcs vcs))
+                                 (_wu-pos (must "ro wu pos" (xf/xf-pos-advance! sess pos 1)))
+                                 (_wu-sync (must "ro wu sync" (rt/rt-sync sess)))
+                                 ;; Reset position to 0 before graph capture so warmup/capture both read initialized KV slot 0.
+                                 (_wu-rp (must "ro wu reset" (xf/xf-pos-set! sess pos 0)))
+                                 ;; Capture CUDA Graph of one decode step (embed + 80 layers + pos advance).
+                                 (gid (let ((cap-res (xa-try (lambda ()
+                                                        (must "ro cg begin" (cg/cg-begin! sess))
+                                                        (must "ro cg embed" (xf/xf-embed-fwd-v! sess (ql70/qlora70model-embed model)
+                                                          (get (car ws) "toks") nil (get (car ws) "dx") b-gen d 1 1 nil v 0))
+                                                        (emit-dec-all! sess ro-tmp (ql70/qlora70model-layers model) kcs vcs)
+                                                        (must "ro cg pos" (xf/xf-pos-advance! sess pos 1))
+                                                        (must "ro cg end" (cg/cg-end! sess))))))
+                                        (if (eq (at cap-res 0) 'ok)
+                                          (at cap-res 1)
+                                          (progn
+                                            (let ((_ab (xa-try (lambda () (cg/cg-end! sess))))) nil)
+                                            (let ((_fe (xa-try (lambda () (free-events! sess evs))))) nil)
+                                            (error (str (at cap-res 1))))))))
+                            (make-rl70rolloutengine model p-batch g-size max-seq kcs vcs (car ws) evs gid (cdr ws)))))))
       (if (eq (at res 0) 'ok)
         (let* ((ro (at res 1))
                (p (rt/rt-epoch-pop sess (rl70rolloutengine-handles ro))))
@@ -1084,8 +1125,10 @@
         (let ((_p (rt/rt-epoch-pop sess nil)))
           (cons 'err (str (at res 1)))))))
 
-  ;; Releases all events, KV caches, and workspace slots owned by ro.
+  ;; Releases the CUDA Graph, events, KV caches, and workspace slots owned by ro.
   (def rl70-rollout-free! ((sess rt/RtSession) (ro Rl70RolloutEngine)) -> bool (!io !net !try)
+    (let ((gid (rl70rolloutengine-dec-graph ro)))
+      (if (fx> gid 0) (cg/cg-free! sess gid) nil))
     (free-events! sess (rl70rolloutengine-events ro))
     (free-handles! sess (rl70rolloutengine-handles ro)))
 
@@ -1170,18 +1213,23 @@
       (l3/l3-call! sess (jn (list "L3_COPY_I32" toks (get buf "gen-ids") (fx* t-idx b-gen) b-gen)))
       t))
 
-  ;; Runs GPU-pipelined decode loop for steps [t-idx, max-new) with zero per-token host sync.
+  ;; Runs CUDA-Graphed decode loop for steps [t-idx, max-new) with 1 RPC per token.
+  ;; The captured graph covers embed + 80 layers + pos advance. Sampling + TP broadcast
+  ;; + gen-ids store run outside the graph (they need dynamic t-idx or seed).
   (def- rollout-dec-loop! ((sess rt/RtSession) (ro Rl70RolloutEngine) (t-idx i64) (max-new i64)
                           (temp f64) (top-p f64) (top-k i64) (seed i64)) -> bool (!io !net !try)
     (if (fx>= t-idx max-new)
       t
-      (let* ((model (rl70rolloutengine-model ro)) (c (ql70/qlora70model-cfg model))
-             (b-gen (fx* (rl70rolloutengine-p-batch ro) (rl70rolloutengine-g-size ro)))
-             (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (buf (rl70rolloutengine-buf ro)))
-        (must "ro embed" (xf/xf-embed-fwd-v! sess (ql70/qlora70model-embed model) (get buf "toks") nil
-                                             (get buf "dx") b-gen d 1 1 nil v 0))
-        (emit-dec-all! sess ro (ql70/qlora70model-layers model) (rl70rolloutengine-kcs ro) (rl70rolloutengine-vcs ro))
-        (must "ro pos++" (xf/xf-pos-advance! sess (get buf "pos") 1))
+      (let ((gid (rl70rolloutengine-dec-graph ro)))
+        (if (fx> gid 0)
+          (must "ro cg replay" (cg/cg-run! sess gid t 1))
+          (let* ((model (rl70rolloutengine-model ro)) (c (ql70/qlora70model-cfg model))
+                 (b-gen (fx* (rl70rolloutengine-p-batch ro) (rl70rolloutengine-g-size ro)))
+                 (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (buf (rl70rolloutengine-buf ro)))
+            (must "ro embed" (xf/xf-embed-fwd-v! sess (ql70/qlora70model-embed model) (get buf "toks") nil
+                                                 (get buf "dx") b-gen d 1 1 nil v 0))
+            (emit-dec-all! sess ro (ql70/qlora70model-layers model) (rl70rolloutengine-kcs ro) (rl70rolloutengine-vcs ro))
+            (must "ro pos++" (xf/xf-pos-advance! sess (get buf "pos") 1))))
         (sample-store! sess ro t-idx temp top-p top-k seed)
         (rollout-dec-loop! sess ro (fx+ t-idx 1) max-new temp top-p top-k seed))))
 
@@ -1209,7 +1257,8 @@
   (def rl70-rollout-generate! ((sess rt/RtSession) (ro Rl70RolloutEngine) (prompts (list (list i64)))
                                (max-new i64) (temp f64) (top-p f64) (top-k i64) (seed i64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let* ((p (rl70rolloutengine-p-batch ro)) (g (rl70rolloutengine-g-size ro)) (b-gen (fx* p g))
+    (let* ((_ipc (cg/cg-enable-fast-ipc! sess))
+           (p (rl70rolloutengine-p-batch ro)) (g (rl70rolloutengine-g-size ro)) (b-gen (fx* p g))
            (plen (if (null prompts) 0 (length (car prompts))))
            (mseq (rl70rolloutengine-max-seq ro))
            (model (rl70rolloutengine-model ro)) (c (ql70/qlora70model-cfg model))

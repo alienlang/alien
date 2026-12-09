@@ -144,31 +144,48 @@
       (make-stubchunk id ws (reverse (stubb-relocs s)))))
 
   ;; Shared provenance scan over ctx->spaces[0..nspaces-1].
+  ;; Peels spaces[0] (nursery, >99% hit rate) before entering the general loop
+  ;; and fuses (cmp + sub) into a single subs instruction.
   ;; Input:  x19 = ctx, x9 = raw 8B-aligned object pointer.
-  ;; Output: branches to hit-lbl with x9 = p, x14 = (used - off) >= 8;
+  ;; Output: branches to hit-lbl with x9 = p, x12 = matching AmArena*, x14 = (used - off) >= 8;
   ;;         or branches to slow-lbl if p is not inside any space.
   (def- emit-spaces-scan ((s StubB) (loop-lbl i64) (next-lbl i64)
                           (hit-lbl i64) (slow-lbl i64)) -> StubB
     (let* ((s1 (sb-w s (enc/ins-ldr-w 10 19 20))) ; w10 = ctx->nspaces (offset 80)
            (s2 (sb-cbz s1 10 nil slow-lbl))
-           (s3 (sb-w s2 (enc/ins-add-imm 11 19 16))) ; x11 = &ctx->spaces[0]
-           (s4 (sb-lbl s3 loop-lbl))
-           (s5 (sb-w s4 (enc/ins-ldr-x-post8 12 11))) ; x12 = *sp++
-           (s6 (sb-cbz s5 12 t next-lbl))
-           (s7 (sb-w s6 (enc/ins-ldr-x 13 12 0))) ; x13 = s->base
-           (s8 (sb-cbz s7 13 t next-lbl))
-           (s9 (sb-w s8 (enc/ins-ldr-x 14 12 2))) ; x14 = s->used (offset 16)
-           (s10 (sb-w s9 (enc/ins-cmp-reg 9 13)))
+           ;; Fast path: check spaces[0] directly without loop pointer/counter setup.
+           (s3 (sb-w s2 (enc/ins-ldr-x 12 19 2))) ; x12 = ctx->spaces[0] (offset 16)
+           (s4 (sb-cbz s3 12 t next-lbl))
+           (s5 (sb-w s4 (enc/ins-ldr-x 13 12 0))) ; x13 = s0->base
+           (s6 (sb-cbz s5 13 t next-lbl))
+           (s7 (sb-w s6 (enc/ins-ldr-x 14 12 2))) ; x14 = s0->used (offset 16)
+           (s8 (sb-w s7 (enc/ins-subs-reg 15 9 13))) ; off = p - base (carry clear if p < base)
+           (s9 (sb-bcond s8 (enc/cc-lo) next-lbl))
+           (s10 (sb-w s9 (enc/ins-subs-reg 14 14 15))) ; rem = used - off
            (s11 (sb-bcond s10 (enc/cc-lo) next-lbl))
-           (s12 (sb-w s11 (enc/ins-sub-reg 15 9 13))) ; off = p - base
-           (s13 (sb-w s12 (enc/ins-subs-reg 14 14 15))) ; rem = used - off
-           (s14 (sb-bcond s13 (enc/cc-lo) next-lbl))
-           (s16 (sb-w s14 (enc/ins-cmp-imm 14 8)))
-           (s17 (sb-bcond s16 (enc/cc-hs) hit-lbl))
-           (s18 (sb-lbl s17 next-lbl))
-           (s19 (sb-w s18 (enc/ins-subs-w-imm 10 10 1)))
-           (s20 (sb-bcond s19 (enc/cc-ne) loop-lbl)))
-      (sb-b s20 slow-lbl)))
+           (s12 (sb-w s11 (enc/ins-cmp-imm 14 8)))
+           (s13 (sb-bcond s12 (enc/cc-hs) hit-lbl))
+           ;; Fallback scan over spaces[1..nspaces-1].
+           (s14 (sb-lbl s13 next-lbl))
+           (s15 (sb-w s14 (enc/ins-subs-w-imm 10 10 1)))
+           (s16 (sb-bcond s15 (enc/cc-eq) slow-lbl))
+           (s17 (sb-w s16 (enc/ins-add-imm 11 19 24))) ; x11 = &ctx->spaces[1]
+           (s18 (sb-lbl s17 loop-lbl))
+           (s19 (sb-w s18 (enc/ins-ldr-x-post8 12 11))) ; x12 = *sp++
+           (s20 (sb-cbz s19 12 t (+ loop-lbl 100)))
+           (s21 (sb-w s20 (enc/ins-ldr-x 13 12 0))) ; x13 = s->base
+           (s22 (sb-cbz s21 13 t (+ loop-lbl 100)))
+           (s23 (sb-w s22 (enc/ins-ldr-x 14 12 2))) ; x14 = s->used
+           (s24 (sb-w s23 (enc/ins-subs-reg 15 9 13)))
+           (s25 (sb-bcond s24 (enc/cc-lo) (+ loop-lbl 100)))
+           (s26 (sb-w s25 (enc/ins-subs-reg 14 14 15)))
+           (s27 (sb-bcond s26 (enc/cc-lo) (+ loop-lbl 100)))
+           (s28 (sb-w s27 (enc/ins-cmp-imm 14 8)))
+           (s29 (sb-bcond s28 (enc/cc-hs) hit-lbl))
+           (s30 (sb-lbl s29 (+ loop-lbl 100)))
+           (s31 (sb-w s30 (enc/ins-subs-w-imm 10 10 1)))
+           (s32 (sb-bcond s31 (enc/cc-ne) loop-lbl)))
+      (sb-b s32 slow-lbl)))
 
   ;; Validate the kind and arena ID against the first space containing the header.
   (def- emit-obj-kind ((s StubB) (tag i64)) -> StubB
@@ -546,6 +563,132 @@
   (def- sb-words ((s StubB) (words (list i64))) -> StubB
     (if (null words) s (sb-words (sb-w s (car words)) (cdr words))))
 
+  ;; -16: __a64_mk_struct(x1=type_tag, x2=fields_ptr, x3=count) -> x0=AM_TAG_STRUCT (or AM_NIL on err).
+  ;; Leaf nursery bump-alloc + 64B LDP/STP copy loop; tail-calls am_rt_mk_struct on OOM/fuel/large.
+  (def- build-mk-struct () -> StubChunk
+    (let* ((s0 (sb-new))
+           (s1 (sb-w s0 (enc/ins-cmp-imm 3 4094)))
+           (s2 (sb-bcond s1 (enc/cc-hi) 1))
+           (s3 (sb-cbz s2 3 t 2))
+           (s4 (sb-cbz s3 2 t 1))
+           (s5 (sb-lbl s4 2))
+           (s6 (sb-w s5 (enc/ins-add-imm 9 3 1))) ; work = 1 + count
+           (s7 (sb-w s6 (enc/ins-ldr-x 10 19 12))) ; ctx->work
+           (s8 (sb-w s7 (enc/ins-subs-reg 10 10 9)))
+           (s9 (sb-bcond s8 (enc/cc-lt) 1))
+           (s10 (sb-w s9 (enc/ins-ldr-x 11 19 1))) ; ctx->arena
+           (s11 (sb-cbz s10 11 t 1))
+           (s12 (sb-w s11 (enc/ins-ldp 12 13 11 0))) ; base, cap
+           (s13 (sb-cbz s12 12 t 1))
+           (s14 (sb-w s13 (enc/ins-ldr-x 14 11 2))) ; used
+           (s15 (sb-w s14 (enc/ins-subs-reg 15 13 14))) ; avail = cap - used
+           (s16 (sb-bcond s15 (enc/cc-lo) 1))
+           (s17 (sb-w s16 (enc/ins-lsl3 9 3))) ; count * 8
+           (s18 (sb-w s17 (enc/ins-add-imm 9 9 8))) ; payload = 8 + count * 8
+           (s19 (sb-w s18 (enc/ins-add-imm 16 9 8))) ; total = 8 + payload
+           (s20 (sb-w s19 (enc/ins-cmp-reg 15 16)))
+           (s21 (sb-bcond s20 (enc/cc-lo) 1))
+           ;; Commit work & arena->used (x1, x2, x3 still untouched up to this point!).
+           (s22 (sb-w s21 (enc/ins-str-x 10 19 12)))
+           (s23 (sb-w s22 (enc/ins-add-reg 15 14 16)))
+           (s24 (sb-w s23 (enc/ins-str-x 15 11 2)))
+           (s25 (sb-w s24 (enc/ins-add-reg 0 12 14))) ; h = base + old_used
+           (s26 (sb-w s25 (enc/ins-ldrb 15 11 24))) ; arena_id
+           (s27 (sb-w s26 (enc/ins-movz 13 4 0))) ; AM_TAG_STRUCT (4)
+           (s28 (sb-w s27 (enc/ins-orr-lsl 13 13 15 8)))
+           (s29 (sb-w s28 (enc/ins-orr-lsl 13 13 9 32)))
+           (s30 (sb-w s29 (enc/ins-str-x 13 0 0))) ; AmObjHdr
+           (s31 (sb-w s30 (enc/ins-orr-lsl 13 1 3 32))) ; type_tag | (count << 32)
+           (s32 (sb-w s31 (enc/ins-str-x 13 0 1))) ; AmStructObj header at h + 8
+           (s33 (sb-w s32 (enc/ins-mov 17 2))) ; src = fields_ptr
+           (s34 (sb-w s33 (enc/ins-mov 2 3))) ; x2 = count for emit-vec-copy
+           (s35 (sb-w s34 (enc/ins-add-imm 12 0 16))) ; dst = h + 16
+           (s36 (emit-vec-copy s35 17 12))
+           (s37 (sb-w s36 (enc/ins-add-imm 0 0 4))) ; AM_TAG_STRUCT
+           (s38 (sb-w s37 (enc/ins-ret 30)))
+           ;; Slow path: tail-call am_rt_mk_struct(ctx=x19, type_tag=x1, fields=x2, count=x3, err=x20)
+           (s39 (sb-lbl s38 1))
+           (s40 (sb-w s39 (enc/ins-mov 0 19)))
+           (s41 (sb-w s40 (enc/ins-mov 4 20)))
+           (s42 (sb-ext s41 "am_rt_mk_struct" t)))
+      (sb-finish (STUB-MK-STRUCT) s42)))
+
+  ;; -17: __a64_vec_set(x1=vec_val, x2=idx_unboxed, x3=new_val) -> x0=AM_TAG_VEC (or AM_NIL on err).
+  ;; Leaf nursery bump-alloc + 64B copy + element overwrite; tail-calls am_rt_vec_set on old_gen/OOM/err.
+  (def- build-vec-set () -> StubChunk
+    (let* ((s0 (sb-new))
+           (s1 (sb-w s0 (enc/ins-cmp-imm 2 0)))
+           (s2 (sb-bcond s1 (enc/cc-lt) 1))
+           (s3 (sb-w s2 (enc/ins-and-7 9 1)))
+           (s4 (sb-w s3 (enc/ins-cmp-imm 9 3))) ; AM_TAG_VEC
+           (s5 (sb-bcond s4 (enc/cc-ne) 1))
+           (s6 (sb-w s5 (enc/ins-and-not7 9 1))) ; src_hdr = vec & ~7
+           (s7 (sb-w s6 (enc/ins-ldr-x 10 19 1))) ; ctx->arena
+           (s8 (sb-cbz s7 10 t 1))
+           (s9 (sb-w s8 (enc/ins-ldp 11 12 10 0))) ; x11=base, x12=cap
+           (s10 (sb-cbz s9 11 t 1))
+           (s11 (sb-w s10 (enc/ins-ldr-x 13 10 2))) ; x13=used
+           (s12 (sb-w s11 (enc/ins-subs-reg 14 9 11))) ; off = src_hdr - base
+           (s13 (sb-bcond s12 (enc/cc-lo) 1))
+           (s14 (sb-w s13 (enc/ins-subs-reg 15 13 14))) ; rem = used - off
+           (s15 (sb-bcond s14 (enc/cc-lo) 1))
+           (s16 (sb-w s15 (enc/ins-cmp-imm 15 8)))
+           (s17 (sb-bcond s16 (enc/cc-lo) 1))
+           (s18 (sb-w s17 (enc/ins-ldrb 14 9 0)))
+           (s19 (sb-w s18 (enc/ins-cmp-w-imm 14 3)))
+           (s20 (sb-bcond s19 (enc/cc-ne) 1))
+           (s21 (sb-w s20 (enc/ins-ldrb 14 9 1)))
+           (s22 (sb-w s21 (enc/ins-ldrb 16 10 24)))
+           (s23 (sb-w s22 (enc/ins-cmp-w-reg 14 16)))
+           (s24 (sb-bcond s23 (enc/cc-ne) 1))
+           (s25 (sb-w s24 (enc/ins-ldr-w 14 9 1))) ; payload_len
+           (s26 (sb-w s25 (enc/ins-tst-7 14)))
+           (s27 (sb-bcond s26 (enc/cc-ne) 1))
+           (s28 (sb-w s27 (enc/ins-add-imm 17 14 8))) ; total = 8 + payload_len
+           (s29 (sb-w s28 (enc/ins-cmp-reg 17 15)))
+           (s30 (sb-bcond s29 (enc/cc-hi) 1))
+           (s31 (sb-w s30 (enc/ins-lsr3 15 14))) ; count = payload_len >> 3
+           (s32 (sb-w s31 (enc/ins-cmp-imm 15 4095)))
+           (s33 (sb-bcond s32 (enc/cc-hi) 1))
+           (s34 (sb-w s33 (enc/ins-cmp-reg 2 15))) ; idx < count
+           (s35 (sb-bcond s34 (enc/cc-hs) 1))
+           ;; Charge work = 1 + count
+           (s36 (sb-w s35 (enc/ins-add-imm 0 15 1)))
+           (s37 (sb-w s36 (enc/ins-ldr-x 4 19 12))) ; ctx->work (x4 is scratch before slow path!)
+           (s38 (sb-w s37 (enc/ins-subs-reg 4 4 0)))
+           (s39 (sb-bcond s38 (enc/cc-lt) 1))
+           ;; Check arena room: avail = cap - used >= total (x17)
+           (s40 (sb-w s39 (enc/ins-subs-reg 0 12 13)))
+           (s41 (sb-bcond s40 (enc/cc-lo) 1))
+           (s42 (sb-w s41 (enc/ins-cmp-reg 0 17)))
+           (s43 (sb-bcond s42 (enc/cc-lo) 1))
+           ;; Commit work & arena->used (x1, x2, x3 still untouched up to this point!).
+           (s44 (sb-w s43 (enc/ins-str-x 4 19 12)))
+           (s45 (sb-w s44 (enc/ins-add-reg 0 13 17)))
+           (s46 (sb-w s45 (enc/ins-str-x 0 10 2)))
+           (s47 (sb-w s46 (enc/ins-add-reg 11 11 13))) ; new_h = base + old_used
+           (s48 (sb-w s47 (enc/ins-movz 13 3 0))) ; AM_TAG_VEC
+           (s49 (sb-w s48 (enc/ins-orr-lsl 13 13 16 8))) ; arena_id
+           (s50 (sb-w s49 (enc/ins-orr-lsl 13 13 14 32))) ; payload_len
+           (s51 (sb-w s50 (enc/ins-str-x 13 11 0))) ; AmObjHdr
+           (s52 (sb-w s51 (enc/ins-lsl3 17 2))) ; x17 = idx * 8
+           (s53 (sb-w s52 (enc/ins-mov 2 15))) ; x2 = count for emit-vec-copy
+           (s54 (sb-w s53 (enc/ins-add-imm 9 9 8))) ; src_elems
+           (s55 (sb-w s54 (enc/ins-add-imm 12 11 8))) ; dst_elems
+           (s56 (emit-vec-copy s55 9 12))
+           ;; Overwrite dst_elems[idx] = x3: base is (new_h + 8) + idx*8
+           (s57 (sb-w s56 (enc/ins-add-imm 12 11 8)))
+           (s58 (sb-w s57 (enc/ins-add-reg 12 12 17)))
+           (s59 (sb-w s58 (enc/ins-str-x 3 12 0)))
+           (s60 (sb-w s59 (enc/ins-add-imm 0 11 3))) ; AM_TAG_VEC
+           (s61 (sb-w s60 (enc/ins-ret 30)))
+           ;; Slow path: tail-call am_rt_vec_set(ctx=x19, v=x1, idx=x2, val=x3, err=x20)
+           (s62 (sb-lbl s61 1))
+           (s63 (sb-w s62 (enc/ins-mov 0 19)))
+           (s64 (sb-w s63 (enc/ins-mov 4 20)))
+           (s65 (sb-ext s64 "am_rt_vec_set" t)))
+      (sb-finish (STUB-VEC-SET) s65)))
+
   ;; Select the instruction template for each referenced module-local stub.
   (def- build-one-stub ((id i64)) -> StubChunk
     (cond
@@ -564,9 +707,9 @@
       ((= id (STUB-STR-EQ)) (build-adapter id "am_rt_str_eq" (list (enc/ins-mov 2 0)) 3))
       ((= id (STUB-STR-FROM-INT)) (build-adapter id "am_rt_str_from_int" nil 2))
       ((= id (STUB-MK-EFFECT)) (build-adapter id "am_rt_mk_effect" (list (enc/ins-mov 2 0)) 3))
-      ((= id (STUB-MK-STRUCT)) (build-adapter id "am_rt_mk_struct" nil 4))
+      ((= id (STUB-MK-STRUCT)) (build-mk-struct))
       ((= id (STUB-VEC-PUSH)) (build-vec-push))
-      (t (build-adapter id "am_rt_vec_set" nil 4))))
+      (t (build-vec-set))))
 
   (def- emit-stubs-loop ((ids (list i64)) (used (map i64 i64))
                          (acc (list StubChunk))) -> (list StubChunk)
