@@ -91,12 +91,12 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 1. **Full Light/Dark horizontal banner (`width="440"`) + Section Heading (`## N. ...`).**
 2. **Intro paragraph:** 1–2 crisp sentences explaining what the pillar is and its mission.
 3. **Single concise bullet group:** What it does paired with its headline big-picture numbers (broken onto clean sub-bullets; no second speed list later in the section).
-   - In **§2 AlienDB**, place **Built for anything from mobile apps to web-scale services** as the final bullet right above the charts.
+   - In **§5 AlienDB**, place **Built for anything from mobile apps to web-scale services** as the final bullet right above the charts.
 4. **Visual showcase immediately following the bullets:**
    - A uniform **2x2 Light/Dark SVG benchmark grid** (`<p align="center">` with 4 `width="390"` cards):
      - **§1 Language:** 1 representative chart each for compile time, runtime, concurrency (HTTP/1.1), and built-in crypto.
-     - **§5 Alien-ML:** 4 whole-model GPU inference and multi-GPU training charts.
-   - Or in **§4 Mobile (AlienTouch)**, the combined live-capture GIF with a crisp horizontal divider between the stacked iOS and Android captures.
+     - **§4 Alien-ML:** 4 whole-model GPU inference and multi-GPU training charts.
+   - Or in **§3 Mobile (AlienTouch)**, the combined live-capture GIF with a crisp horizontal divider between the stacked iOS and Android captures.
    - Optional collapsible `<details>` breakdown sits directly under the visual grid.
 5. **`**Start here:**` + Code samples:**
    - Show the **Alien** sample first, then complete, idiomatic **rendered target language** output (TypeScript, complete PostgreSQL SQL including functions, Python, Swift & Kotlin, PyTorch, SQL export, Rust).
