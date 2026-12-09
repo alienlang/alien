@@ -620,7 +620,7 @@
 ;; their i64-vec state) and the whole fixed-base comb scalar multiplication.
 (def- x509-pass-specs () -> (list str)
   (list "crypto_p256/ct-sel:0x,1x,2x" "crypto_p256/borrow52:0x" "crypto_p256/ct-eq-mask:0x,1x"
-        "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/vm-load-digits:3x,4x,5x,6x,7x"
+        "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/vm-load-digits:2x,3x,4x,5x,6x"
         "crypto_p256/limb-at:1x,2x,3x,4x,5x" "crypto_p256/odd-digit:0x,1x,2x,3x,4x" "crypto_p256/even-mask:0s"
         "crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
         "crypto_p256/fe-wide:0x,1x,2x,3x,4x" "crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
@@ -724,12 +724,12 @@
     (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                             "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
          (mutate (mutate p256 "(module crypto_p256" "(module mut1_p256")
-                 "(put (put st (fx+ 220 jj) a) (fx+ 236 jj) (fxand s 1))"
-                 "(if (fx< d 0) (put (put st (fx+ 220 jj) a) (fx+ 236 jj) 1) (put (put st (fx+ 220 jj) a) (fx+ 236 jj) 0))")
+                 "(put (put st (fx+ 220 jj) a) (fx+ 284 jj) (fxand s 1))"
+                 "(if (fx< d 0) (put (put st (fx+ 220 jj) a) (fx+ 284 jj) 1) (put (put st (fx+ 220 jj) a) (fx+ 284 jj) 0))")
          "\n"
          (mutate (mutate p256 "(module crypto_p256" "(module mut2_p256")
-                 "(put (put st (fx+ 220 jj) a) (fx+ 236 jj) (fxand s 1))"
-                 "(put (put st (fx+ 220 a) a) (fx+ 236 jj) (fxand s 1))")
+                 "(put (put st (fx+ 220 jj) a) (fx+ 284 jj) (fxand s 1))"
+                 "(put (put st (fx+ 220 a) a) (fx+ 284 jj) (fxand s 1))")
          "\n"
          (mutate (mutate aes "(module crypto_aes_ct" "(module mut_aes_ct")
                  "(fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk))" "(if (fx= rk 0) xt (fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk)))")
@@ -755,8 +755,8 @@
 ;; Mutants that must FAIL: a secret branch and a secret index in the P-256 comb scan, a secret branch in the AES
 ;; MixColumns output plane and a secret-length allocation in ML-DSA decompose-ct.
 (def- mut-findings () -> (list (list str))
-  (list (list "mut1_p256/vm-load-digits:3x,4x,5x,6x,7x" "secret branch")
-        (list "mut2_p256/vm-load-digits:3x,4x,5x,6x,7x" "secret index")
+  (list (list "mut1_p256/vm-load-digits:2x,3x,4x,5x,6x" "secret branch")
+        (list "mut2_p256/vm-load-digits:2x,3x,4x,5x,6x" "secret index")
         (list "mut_aes_ct/mix-out:0x,1x,2x,3x" "secret branch")
         (list "mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")))
 
