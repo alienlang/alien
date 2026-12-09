@@ -1802,7 +1802,7 @@ func xaObjWasmNosimdCheckCli() any {
 }
 
 // Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nurseryBytes any, checkP any) any {
+func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nurseryBytes any, checkP any, shk any) any {
 	isa := xaTgtIsa(td)
 	if alEqual(isa, "x86-64") {
 		return xaObjFinishX64(
@@ -1837,7 +1837,7 @@ func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nur
 			checkP,
 		)
 	} else if alEqual(isa, "wasm32") {
-		return xaBeWasmCompileMod(
+		return xaBeWasmCompileModOpts(
 			nth(0, prep),
 			nth(1, prep),
 			nth(2, prep),
@@ -1849,6 +1849,7 @@ func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nur
 			nth(6, prep),
 			td,
 			nurseryBytes,
+			shk,
 		)
 	} else {
 		panic(alCat("xa-compile-air-obj: unsupported target ISA: ", alStr(isa)))
@@ -1933,7 +1934,7 @@ func xaCompileAirObjOptsIrFpc(forms any, tgtDesc any, outObjPath any, libP any, 
 	)
 	ffi := func() any { if alTruthy(hasHdr) { return alCons(nth(5, prep), nth(6, prep)) }; return nil }()
 	_verify := func() any { if alTruthy(checkP) { return xaAirM4bVerifyUser(nth(1, prep)) }; return true }()
-	objBytes := xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP)
+	objBytes := xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk)
 	if alTruthy(hasHdr) {
 		writeFile(hdrPath, xaFfiEmitHeaderExt(alHead(ffi), alTail(ffi), pfx))
 	}
