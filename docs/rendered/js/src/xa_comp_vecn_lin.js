@@ -1118,7 +1118,18 @@ function xaVlinSvSetSubtag(rtn) {
     return 88n;
   } else if ((al_equal(rtn, "rt_b_i32_vec_set") || al_equal(rtn, "rt_fbip_i32_vec_set"))) {
     return 184n;
-  } else if ((al_equal(rtn, "rt_b_u8_vec_set") || al_equal(rtn, "rt_fbip_u8_vec_set"))) {
+  } else if ((al_equal(rtn, "rt_b_u8_vec_set") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u16") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u32") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u56") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
+    al_equal(rtn, "rt_b_u8_vec_copy") ||
+    al_equal(rtn, "rt_fbip_u8_vec_copy") ||
+    al_equal(rtn, "rt_b_u8_vec_fill") ||
+    al_equal(rtn, "rt_fbip_u8_vec_fill"))) {
     return 248n;
   } else if ((al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set"))) {
     return 104n;

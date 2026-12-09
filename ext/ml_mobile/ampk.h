@@ -70,7 +70,7 @@ typedef struct {
     uint32_t disable_avail_check;   /* off-iOS only, requires memory_ceiling > 0 */
     uint32_t disable_thread_pinning;/* 1 => leave worker placement/QoS to host */
     uint32_t max_input;             /* vision WASM ingress max edge (0 => 2048, up to 4096) */
-    const char *force_tier;         /* NULL => auto CPU dispatch; or "scalar"/"neon"/"dotprod" */
+    const char *force_tier;         /* NULL => auto CPU dispatch; or "scalar"/"neon"/"dotprod"/"i8mm" (requires CPU features; i8mm requires DotProd + I8MM) */
 } ampk_open_opts;
 
 /* Memory budget breakdown reported by ampk_budget (Section 7.4). */

@@ -659,9 +659,11 @@ xav_t2_check_air_abi_body(Fnm, Forms, Fmap) ->
                             false -> case (Abi =:= nil orelse Abi =:= []) of
                                 true -> xav_t2_check_air_abi_body(Fnm, al_cdr(Forms), Fmap);
                                 false -> case (not ((is_list(Abi) andalso Abi =/= []) andalso
-                                    (xav_list_len(Abi) >= 3) andalso
+                                    (xav_list_len(Abi) =:= 3) andalso
                                     al_pairp(al_nth(1, Abi)) andalso
-                                    al_pairp(al_nth(2, Abi)))) of
+                                    (xav_air_id(al_car(al_nth(1, Abi))) =:= "params") andalso
+                                    al_pairp(al_nth(2, Abi)) andalso
+                                    (xav_air_id(al_car(al_nth(2, Abi))) =:= "rets"))) of
                                     true -> {values, nil, (Fnm ++ ": malformed (abi ...) clause on call to " ++ Cname)};
                                     false -> case (not al_truthy(xav_t2_conv_eq_p(al_nth(0, Abi), Fconv))) of
                                         true -> {values, nil, (Fnm ++ ": (abi ...) CONVS disagrees with callee " ++ Cname ++ " header")};
@@ -768,7 +770,8 @@ xav_t2_scan_air_body(Arch, Forms, Acc, Maxm, BadTc) ->
                     end,
                     Preps = case ((is_list(Abi) andalso Abi =/= []) andalso
                         al_pairp(al_cdr(Abi)) andalso
-                        al_pairp(al_nth(1, Abi))) of
+                        al_pairp(al_nth(1, Abi)) andalso
+                        (xav_air_id(al_car(al_nth(1, Abi))) =:= "params")) of
                         true -> al_cdr(al_nth(1, Abi));
                         false -> nil
                     end,

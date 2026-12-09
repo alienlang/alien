@@ -1172,9 +1172,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else if (al_is_null(abi)) {
         return xav_t2_check_air_abi_body(fnm, al_tail(forms), fmap);
       } else if (!(al_is_pair(abi) &&
-        (xav_list_len(abi) >= int64_t{3}) &&
+        (xav_list_len(abi) == int64_t{3}) &&
         al_is_pair(al_nth(int64_t{1}, abi)) &&
-        al_is_pair(al_nth(int64_t{2}, abi)))) {
+        al_equal(xav_air_id(al_head(al_nth(int64_t{1}, abi))), "params") &&
+        al_is_pair(al_nth(int64_t{2}, abi)) &&
+        al_equal(xav_air_id(al_head(al_nth(int64_t{2}, abi))), "rets"))) {
         return std::make_tuple(false, al_cat(fnm, ": malformed (abi ...) clause on call to ", cname));
       } else if (!(xav_t2_conv_eq_p(al_nth(int64_t{0}, abi), fconv))) {
         return std::make_tuple(false, al_cat(fnm, ": (abi ...) CONVS disagrees with callee ", cname, " header"));
@@ -1275,7 +1277,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xav_t2_scan_air_body(arch, al_tail(forms), acc, maxm, bad_tc);
     } else {
       const auto convs = al_if(al_is_pair(abi), [&]() { return al_nth(int64_t{0}, abi); }, [&]() { return nullptr; });
-      const auto preps = al_if((al_is_pair(abi) && al_is_pair(al_tail(abi)) && al_is_pair(al_nth(int64_t{1}, abi))), [&]() { return al_tail(al_nth(int64_t{1}, abi)); }, [&]() { return nullptr; });
+      const auto preps = [&]() -> AlVal {
+        if (al_is_pair(abi) &&
+          al_is_pair(al_tail(abi)) &&
+          al_is_pair(al_nth(int64_t{1}, abi)) &&
+          al_equal(xav_air_id(al_head(al_nth(int64_t{1}, abi))), "params")) {
+          return al_tail(al_nth(int64_t{1}, abi));
+        } else {
+          return nullptr;
+        }
+      }();
       const auto rc = xav_t2_recompute_layout(arch, convs, preps);
       const auto rows = al_head(rc);
       const auto m = al_tail(rc);

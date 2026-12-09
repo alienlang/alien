@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 188 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1603,6 +1603,11 @@ export function xalBuiltinQuaternary(op: unknown): unknown {
   return xalBytesBuiltinQuaternary(op);
 }
 
+/** Maps 5-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names. */
+export function xalBuiltinQuinary(op: unknown): unknown {
+  return xalBytesBuiltinQuinary(op);
+}
+
 /** Emits deduplicated in-scope bound variable values so distinct closures carry distinct captured environments. */
 export function xalEmitLambdaCaptureVals(bvars: unknown, seen: unknown, intVars: unknown, acc: unknown): unknown {
   if ((bvars === null)) {
@@ -1843,6 +1848,8 @@ function xalEmitExprCall(hd: unknown, args: unknown, nf: unknown, intVars: unkno
     return ("(" + xalBuiltinTernary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars) + ")");
   } else if (((!(xalBuiltinQuaternary(hd) === null)) && (xalProperListLen(args) === 4n))) {
     return ("(" + xalBuiltinQuaternary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(3n, args), nf, intVars, tenv, bvars) + ")");
+  } else if (((!(xalBuiltinQuinary(hd) === null)) && (xalProperListLen(args) === 5n))) {
+    return ("(" + xalBuiltinQuinary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(3n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(4n, args), nf, intVars, tenv, bvars) + ")");
   } else if (al_truthy((() => {
     const vmap = xalTenvVmap(tenv);
     return (

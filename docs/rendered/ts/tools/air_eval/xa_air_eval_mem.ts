@@ -3157,6 +3157,43 @@ export function xairePackedRtSpec(rname: string): unknown {
     {
       return cons(3n, u8VecSet);
     }
+    case "rt_b_u8_vec_u16_at":
+    {
+      return cons(2n, u8VecU16At);
+    }
+    case "rt_b_u8_vec_u32_at":
+    {
+      return cons(2n, u8VecU32At);
+    }
+    case "rt_b_u8_vec_u56_at":
+    {
+      return cons(2n, u8VecU56At);
+    }
+    case "rt_b_u8_vec_set_u16":
+    case "rt_fbip_u8_vec_set_u16":
+    {
+      return cons(3n, u8VecSetU16);
+    }
+    case "rt_b_u8_vec_set_u32":
+    case "rt_fbip_u8_vec_set_u32":
+    {
+      return cons(3n, u8VecSetU32);
+    }
+    case "rt_b_u8_vec_set_u56":
+    case "rt_fbip_u8_vec_set_u56":
+    {
+      return cons(3n, u8VecSetU56);
+    }
+    case "rt_b_u8_vec_copy":
+    case "rt_fbip_u8_vec_copy":
+    {
+      return cons(5n, u8VecCopy);
+    }
+    case "rt_b_u8_vec_fill":
+    case "rt_fbip_u8_vec_fill":
+    {
+      return cons(4n, u8VecFill);
+    }
     case "rt_b_u8_vec_sum":
     {
       return cons(1n, u8VecSum);

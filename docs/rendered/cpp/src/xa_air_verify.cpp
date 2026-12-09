@@ -7245,7 +7245,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     funcs,
     xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
   );
-  const auto errs = al_reverse(e2);
+  const auto abi_err = xa_air_w13b_verify_abi_mod(mod);
+  const auto e3 = al_if(al_is_null(abi_err), [&]() { return e2; }, [&]() { return al_cons(al_cat("[AIR verify] ", al_cat(al_str(xa_air_mod_name(mod)), al_cat(": ", abi_err))), e2); });
+  const auto errs = al_reverse(e3);
   return al_list(al_is_null(errs), errs);
 }
 

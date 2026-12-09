@@ -10,6 +10,7 @@
 (import san_probe :as sp)
 (import str :as s)
 (import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.ref_layout :as rl)
 (import mlm_test_common :as tc)
 
 ;; One xorshift32 step on a 32-bit state.
@@ -441,13 +442,295 @@
 (def- concat-all ((xss (list (list str)))) -> (list str)
   (if (null xss) nil (append (car xss) (concat-all (cdr xss)))))
 
+;; First n bytes of a byte list.
+(def- take-b ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-b (cdr xs) (fx- n 1)))))
+
+;; Byte list without its first n elements.
+(def- drop-b ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) xs (drop-b (cdr xs) (fx- n 1))))
+
+;; Convert a list of byte values (0..255) to a binary string.
+(def- bytes->str ((bs (list i64)) (acc (list str))) -> str
+  (if (null bs) (bytes-concat (reverse acc)) (bytes->str (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Convert a binary string to lowercase hex.
+(def- str->hex ((s str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len s)) (string-join (reverse acc) "") (str->hex s (fx+ i 1) (cons (hexn (byte s i) 2) acc))))
+
+;; Pad bit patterns with +0 to 256 lanes.
+(def- lanes256 ((us (list i64))) -> (list i64)
+  (append us (rep-b (fx- 256 (len us)) 0 nil)))
+
+;; One A8_256 quantization record for input bit patterns us.
+(def- qa256-line ((us (list i64))) -> str
+  (let ((r (rn/quant-a8-256 (bits->fs us))))
+    (cat "QA256 " (cat (str (len us)) (cat (hex-words us)
+         (cat " " (cat (hexn (car r) 1) (cat " " (if (fx= (car r) 0) (hex-bytes (cdr r)) "-")))))))))
+
+;; A8_256 boundary and adversarial records: exact 2^-80 threshold (0x177fffff -> zero vs 0x17800000 -> nonzero),
+;; exact 2^64 threshold (0x5f800000 -> ok vs 0x5f800001 -> RANGE), -0 all, NaN/sNaN/Inf, error-on-block-1,
+;; and random blocks across subnormal/normal/extreme exponents.
+(def- qa256-lines ((n i64) (s i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    acc
+    (let* ((k (if (fx= (fxand n 1) 0) 256 512))
+           (cls (fxmod n 6))
+           (r (cond ((fx= cls 0) (rand-bits k s 100 140))
+                    ((fx= cls 1) (rand-bits k s 1 45))
+                    ((fx= cls 2) (rand-bits k s 47 65))
+                    ((fx= cls 3) (rand-bits k s 170 190))
+                    ((fx= cls 4) (let ((t0 (rand-bits (fx- k 1) s 110 130))) (cons (append (car t0) (list 2141192193)) (cdr t0))))
+                    (t (rand-bits k s 80 120)))))
+      (qa256-lines (fx- n 1) (xs32 (cdr r)) (cons (qa256-line (car r)) acc)))))
+
+;; Fixed A8_256 edge vectors.
+(def- qa256-edge-lines () -> (list str)
+  (let ((below-min (lanes256 (list 394264575)))   ;; 0x177fffff < 2^-80 -> all zero
+        (at-min (lanes256 (list 394264576)))      ;; 0x17800000 == 2^-80 -> nonzero
+        (at-max (lanes256 (list 1602224128)))     ;; 0x5f800000 == 2^64 -> OK
+        (above-max (lanes256 (list 1602224129)))  ;; 0x5f800001 > 2^64 -> RANGE
+        (snan-blk (lanes256 (list 1065353216 2141192193)))
+        (neg0-blk (rep-b 256 2147483648 nil)))
+    (list (qa256-line below-min) (qa256-line at-min) (qa256-line at-max) (qa256-line above-max)
+          (qa256-line snan-blk) (qa256-line neg0-blk)
+          (qa256-line (append at-max above-max))
+          (qa256-line (append above-max snan-blk))
+          (qa256-line (append snan-blk above-max)))))
+
+;; nb random A8_256 activation blocks from the reference.
+(def- rand-a256-blocks ((nb i64) (s i64)) -> (pair (list i64) i64)
+  (let* ((c (fxand s 3))
+         (elo (cond ((fx= c 0) 30) ((fx= c 1) 48) (t 110)))
+         (r (rand-fs (fx* 256 nb) s elo (fx+ elo 20) nil))
+         (q (rn/quant-a8-256 (car r))))
+    (cons (cdr q) (cdr r))))
+
+;; nb random Q4_K super-blocks (144 B each: f16 d, f16 dmin, u8 scales[12], u8 qs[128]).
+(def- rand-q4k-blocks ((nb i64) (s i64) (acc (list i64))) -> (pair (list i64) i64)
+  (if (fx<= nb 0)
+    (cons acc s)
+    (let* ((s1 (xs32 s)) (hd (rand-scale s1))
+           (s2 (xs32 s1)) (hm (rand-scale s2))
+           (body (rand-bytes 140 s2 nil)))
+      (rand-q4k-blocks (fx- nb 1) (cdr body)
+                       (append acc (append (list (fxand hd 255) (fxshr hd 8) (fxand hm 255) (fxshr hm 8)) (car body)))))))
+
+;; nb random Q6_K super-blocks (210 B each: u8 ql[128], u8 qh[64], i8 scales[16], f16 d).
+(def- rand-q6k-blocks ((nb i64) (s i64) (acc (list i64))) -> (pair (list i64) i64)
+  (if (fx<= nb 0)
+    (cons acc s)
+    (let* ((s1 (xs32 s)) (hd (rand-scale s1))
+           (body (rand-bytes 208 s1 nil)))
+      (rand-q6k-blocks (fx- nb 1) (cdr body)
+                       (append acc (append (car body) (list (fxand hd 255) (fxshr hd 8))))))))
+
+;; One DQ4K or DQ6K record (harness verifies BOTH Layout 0 and Layout 3 split arrays).
+(def- dqk-line ((q6 bool) (nb i64) (w (list i64)) (a (list i64))) -> str
+  (let ((r (if q6 (rn/dot-q6-k-a8-256 w a nb) (rn/dot-q4-k-a8-256 w a nb))))
+    (cat (if q6 "DQ6K " "DQ4K ")
+         (cat (str nb) (cat " " (cat (hex-bytes w) (cat " " (cat (hex-bytes a) (cat " " (hexn (rn/f32-bits r) 8))))))))))
+
+;; Random DQ4K / DQ6K records across super-block counts 1..4.
+(def- dqk-lines ((n i64) (s i64) (q6 bool) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    acc
+    (let* ((nb (at (vec 1 2 3 4) (fxmod n 4)))
+           (w (if q6 (rand-q6k-blocks nb s nil) (rand-q4k-blocks nb s nil)))
+           (a (rand-a256-blocks nb (cdr w))))
+      (dqk-lines (fx- n 1) (xs32 (cdr a)) q6 (cons (dqk-line q6 nb (car w) (car a)) acc)))))
+
+;; Build a Q4_K super-block with constant 6-bit scale code sc (0..63), min code mc (0..63), d, dmin, qbyte.
+(def- mk-q4k-const ((hd i64) (hm i64) (sc i64) (mc i64) (qbyte i64)) -> (list i64)
+  (let* ((lo-s (fxand sc 15)) (hi-s (fxshr sc 4))
+         (lo-m (fxand mc 15)) (hi-m (fxshr mc 4))
+         (b0 (fxor sc (fxshl hi-s 6)))
+         (b4 (fxor mc (fxshl hi-m 6)))
+         (b8 (fxor lo-s (fxshl lo-m 4)))
+         (scs (list b0 b0 b0 b0 b4 b4 b4 b4 b8 b8 b8 b8)))
+    (append (list (fxand hd 255) (fxshr hd 8) (fxand hm 255) (fxshr hm 8)) (append scs (rep-b 128 qbyte nil)))))
+
+;; Sweep all 64 6-bit Q4_K scale/min codes 0..63 (Section 10.2).
+(def- q4k-scale-sweep ((code i64) (a (list i64)) (acc (list str))) -> (list str)
+  (if (fx>= code 64)
+    acc
+    (let ((w (mk-q4k-const 15360 14336 code (fx- 63 code) 165)))
+      (q4k-scale-sweep (fx+ code 1) a (cons (dqk-line nil 1 w a) acc)))))
+
+;; Build an A8_256 block by hand: f32 d bits, 8 i16 bsums, 256 quants.
+(def- hand-a256 ((dbits i64) (bsum0 i64) (q0 i64) (n0 i64)) -> (list i64)
+  (let* ((d (list (fxand dbits 255) (fxand (fxshr dbits 8) 255) (fxand (fxshr dbits 16) 255) (fxand (fxshr dbits 24) 255)))
+         (bs (append (list (fxand bsum0 255) (fxand (fxshr bsum0 8) 255)) (rep-b 14 0 nil)))
+         (qs (append (rep-b n0 (fxand q0 255) nil) (rep-b (fx- 256 n0) 0 nil))))
+    (append d (append bs qs))))
+
+;; Adversarial Q4_K and Q6_K edge vectors (Section 8.4 subnormal cancellation, B6/B7/B9 extremes, 64 scale codes).
+(def- dqk-edge-lines () -> (list str)
+  (let* ((a-pos (cdr (rn/quant-a8-256 (rep-f 256 1.0 nil))))
+         (a-neg (cdr (rn/quant-a8-256 (rep-f 256 -1.0 nil))))
+         ;; Max Q4_K: sc=63, m=63, q=15 (0xff), qa=127 -> S=30,723,840, M=2,048,256.
+         (w4k-max (mk-q4k-const 15360 15360 63 63 255))
+         ;; Section 8.4 subnormal difference: d=3*2^-24 (0x0003), dmin=5*2^-24 (0x0005), S=5, M=3,
+         ;; da=8454661*2^-110 (0x14010205: exp=40=127-87 -> 2^-87 * (1 + 66053/2^23) = 8454661 * 2^-110).
+         (w4k-sub (append (list 3 0 5 0 1 0 0 0 1 0 0 0 0 0 0 0) (append (list 5) (rep-b 127 0 nil))))
+         (a-sub (hand-a256 335610373 3 1 3))
+         ;; Max Q6_K: ql=0, qh=0 (q-32=-32), scales=-128 (0x80), qa=-127 -> S=133,169,152.
+         (w6k-max (append (rep-b 192 0 nil) (append (rep-b 16 128 nil) (list 0 60))))
+         (w6k-pos (append (rep-b 192 255 nil) (append (rep-b 16 127 nil) (list 0 60)))))
+    (append (list (dqk-line nil 1 w4k-max a-pos)
+                  (dqk-line nil 1 w4k-max a-neg)
+                  (dqk-line nil 1 w4k-sub a-sub)
+                  (dqk-line t 1 w6k-max a-neg)
+                  (dqk-line t 1 w6k-max a-pos)
+                  (dqk-line t 1 w6k-pos a-pos))
+            (q4k-scale-sweep 0 a-pos nil))))
+
+;; Generate m random A8_32 activation rows (nb blocks each).
+(def- rand-a-rows ((m i64) (nb i64) (s i64) (acc (list (list i64)))) -> (pair (list (list i64)) i64)
+  (if (fx<= m 0)
+    (cons (reverse acc) s)
+    (let ((r (rand-ablocks nb s)))
+      (rand-a-rows (fx- m 1) nb (xs32 (cdr r)) (cons (car r) acc)))))
+
+;; Compute 8 reference dot products for token activation row `a` against 8 layout-0 rows `raw-rows`.
+(def- ref-8rows ((q4 bool) (raw-rows (list i64)) (a (list i64)) (nb i64) (r i64) (acc (list str))) -> (list str)
+  (if (fx>= r 8)
+    (reverse acc)
+    (let* ((rb (fx* nb (if q4 18 34)))
+           (row (take-b (drop-b raw-rows (fx* r rb)) rb))
+           (v (if q4 (rn/dot-q4-0-a8-32 row a nb) (rn/dot-q8-0-a8-32 row a nb))))
+      (ref-8rows q4 raw-rows a nb (fx+ r 1) (cons (hexn (rn/f32-bits v) 8) acc)))))
+
+;; Compute 8 * m expected hex outputs across all m activation rows.
+(def- ref-m-rows ((q4 bool) (raw-rows (list i64)) (as (list (list i64))) (nb i64) (acc (list str))) -> (list str)
+  (if (null as)
+    acc
+    (ref-m-rows q4 raw-rows (cdr as) nb (append acc (ref-8rows q4 raw-rows (car as) nb 0 nil)))))
+
+;; Hex-encode list of activation byte lists separated by spaces.
+(def- hex-a-list ((as (list (list i64))) (acc (list str))) -> str
+  (if (null as) (string-join (reverse acc) " ") (hex-a-list (cdr as) (cons (hex-bytes (car as)) acc))))
+
+;; Layout-2 (R=8, C=8) multi-token records for m in {1, 2, 3, 5, 8, 9} across Q8_0 and XOR-0x88 Q4_0,
+;; packed via ml_mobile.ref_layout (also checking exact pack/unpack roundtrip!).
+(def- dl2-lines ((q4 bool) (ms (list i64)) (s i64) (acc (list str))) -> (list str)
+  (if (null ms)
+    (reverse acc)
+    (let* ((m (car ms))
+           (nb (if (fx= (fxand m 1) 1) 3 4))
+           (w (rand-wblocks (fx* 8 nb) (if q4 18 34) s nil))
+           (raw-str (bytes->str (car w) nil))
+           (pk (if q4 (rl/pack-layout2-q4-0 raw-str 8 nb) (rl/pack-layout2-q8-0 raw-str 8 nb)))
+           (ar (rand-a-rows m nb (cdr w) nil))
+           (wants (ref-m-rows q4 (car w) (car ar) nb nil))
+           (line (cat (if q4 "DL24 " "DL28 ")
+                      (cat (str m) (cat " " (cat (str nb) (cat " " (cat (str->hex (car pk) 0 nil)
+                           (cat " " (cat (str->hex (cdr pk) 0 nil) (cat " " (cat (hex-a-list (car ar) nil)
+                                (cat " " (string-join wants " "))))))))))))))
+      (dl2-lines q4 (cdr ms) (xs32 (cdr ar)) (cons line acc)))))
+
+;; Check ref_layout roundtrips for Layout 2 (R=8, C=8) and Layout 3 (Q4_K / Q6_K) on odd & even row counts.
+(def- check-layout-roundtrips () -> i64 !io
+  (let* ((w4 (bytes->str (car (rand-wblocks (fx* 11 3) 18 77711 nil)) nil))
+         (p4 (rl/pack-layout2-q4-0 w4 11 3))
+         (u4 (rl/unpack-layout2-q4-0 (car p4) (cdr p4) 11 3))
+         (w8 (bytes->str (car (rand-wblocks (fx* 13 2) 34 88822 nil)) nil))
+         (p8 (rl/pack-layout2-q8-0 w8 13 2))
+         (u8 (rl/unpack-layout2-q8-0 (car p8) (cdr p8) 13 2))
+         (w4k (bytes->str (car (rand-q4k-blocks 6 99933 nil)) nil))
+         (p4k (rl/pack-layout3-q4-k w4k 3 2))
+         (u4k (rl/unpack-layout3-q4-k (car p4k) (cdr p4k) 3 2))
+         (w6k (bytes->str (car (rand-q6k-blocks 6 55544 nil)) nil))
+         (p6k (rl/pack-layout3-q6-k w6k 3 2))
+         (u6k (rl/unpack-layout3-q6-k (car p6k) (cdr p6k) 3 2))
+         (ok (and (equal u4 w4) (equal u8 w8) (equal u4k w4k) (equal u6k w6k)
+                  (fx= (len (car p4)) (fx* 16 (fx* 3 16))) (fx= (len (cdr p4)) (fx* 16 (fx* 3 2)))
+                  (fx= (len (car p8)) (fx* 16 (fx* 2 32))) (fx= (len (cdr p8)) (fx* 16 (fx* 2 2)))
+                  (fx= (fx+ (len (car p4k)) (len (cdr p4k))) (len w4k))
+                  (fx= (fx+ (len (car p6k)) (len (cdr p6k))) (len w6k)))))
+    (if ok 0 (progn (print-err "[FAIL] ref_layout Layout 2/3 roundtrip mismatch") 1))))
+
+;; Set byte at index idx of a byte list.
+(def- set-b ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
+  (cond ((null xs) nil) ((fx= idx 0) (cons val (cdr xs))) (t (cons (car xs) (set-b (cdr xs) (fx- idx 1) val)))))
+
+;; Apply a list of (idx . val) byte updates to a byte list.
+(def- patch-b ((xs (list i64)) (ps (list (pair i64 i64)))) -> (list i64)
+  (if (null ps) xs (patch-b (set-b xs (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+;; Hand-worked independent GGML Q4_K golden block: d=1.0 (0x3C00), dmin=0.5 (0x3800),
+;; scales=[65,130,195,68,133,198,71,136,0x15,0x26,0x37,0x48] -> sc=[1,2,3,4,21,38,55,24], m=[5,6,7,8,33,50,19,36];
+;; qs[0]=0x21, qs[32]=0x43, qs[64]=0x65, qs[96]=0x87 (other qs=0); activation da=1.0, q[32*i]=i+1 -> bsum[i]=i+1.
+;; Exact GGML dot: S = 1*1+2*4+3*9+4*16+21*25+38*36+55*49+24*64 = 6224; M = 5*1+6*2+7*3+8*4+33*5+50*6+19*7+36*8 = 956;
+;; result = 6224*1.0 - 956*0.5 = 5746.0f = 0x45B39000 (1169395712).
+(def- hand-q4k-pair () -> (list any)
+  (let* ((hdr (list 0 60 0 56 65 130 195 68 133 198 71 136 21 38 55 72))
+         (qs (patch-b (rep-b 128 0 nil) (list (cons 0 33) (cons 32 67) (cons 64 101) (cons 96 135))))
+         (bs (list 1 0 2 0 3 0 4 0 5 0 6 0 7 0 8 0))
+         (aq (patch-b (rep-b 256 0 nil)
+                      (list (cons 0 1) (cons 32 2) (cons 64 3) (cons 96 4)
+                            (cons 128 5) (cons 160 6) (cons 192 7) (cons 224 8))))
+         (ab (append (list 0 0 128 63) (append bs aq))))
+    (list nil 1 (append hdr qs) ab 1169395712)))
+
+;; Hand-worked independent GGML Q6_K golden block exercising all 16 sub-blocks, both halves, all 4 qh bit-pairs:
+;; default ql=0, qh=0xAA makes q-32=0 everywhere; 16 distinct probes with scales=[1,-2,3,-4,...,15,-16] and
+;; activations q[pos]=k+1 give exact S = -31-84-126-96+75+324+980+1536-567-1300-2662-4320+4563+3332+2700+4096 = 8420;
+;; result = 8420.0f = 0x46039000 (1174638592).
+(def- hand-q6k-pair () -> (list any)
+  (let* ((ql (patch-b (rep-b 128 0 nil)
+                      (list (cons 0 49) (cons 32 66) (cons 16 117) (cons 48 134)
+                            (cons 65 185) (cons 97 202) (cons 81 253) (cons 113 14))))
+         (qh (patch-b (rep-b 64 170 nil)
+                      (list (cons 0 228) (cons 16 27) (cons 33 177) (cons 49 78))))
+         (scs (list 1 254 3 252 5 250 7 248 9 246 11 244 13 242 15 240))
+         (wb (append ql (append qh (append scs (list 0 60)))))
+         (aq (patch-b (rep-b 256 0 nil)
+                      (list (cons 0 1) (cons 16 2) (cons 32 3) (cons 48 4)
+                            (cons 64 5) (cons 80 6) (cons 96 7) (cons 112 8)
+                            (cons 129 9) (cons 145 10) (cons 161 11) (cons 177 12)
+                            (cons 193 13) (cons 209 14) (cons 225 15) (cons 241 16))))
+         (ab (append (list 0 0 128 63) (append (rep-b 16 0 nil) aq))))
+    (list t 1 wb ab 1174638592)))
+
+;; Independent hand-worked K-quant golden items: (q6 nb weights activations expected-bits).
+(def- hand-dqk () -> (list (list any))
+  (list (hand-q4k-pair) (hand-q6k-pair)))
+
+;; Check reference against hand-worked GGML Q4_K & Q6_K golden expectations; returns failure count.
+(def- check-hand-dqk ((items (list (list any)))) -> i64 !io
+  (if (null items)
+    0
+    (let* ((it (car items))
+           (r (if (at it 0) (rn/dot-q6-k-a8-256 (at it 2) (at it 3) (at it 1))
+                            (rn/dot-q4-k-a8-256 (at it 2) (at it 3) (at it 1))))
+           (ok (fx= (rn/f32-bits r) (at it 4))))
+      (if ok
+        (check-hand-dqk (cdr items))
+        (progn (print-err (cat "[FAIL] reference K-quant dot " (cat (hexn (rn/f32-bits r) 8)
+                               (cat " differs from independent GGML golden " (hexn (at it 4) 8)))))
+               (fx+ 1 (check-hand-dqk (cdr items))))))))
+
+;; Emit DQ4K/DQ6K lines for the independent GGML golden items.
+(def- hand-dqk-lines ((items (list (list any)))) -> (list str)
+  (if (null items)
+    nil
+    (let ((it (car items)))
+      (cons (dqk-line (at it 0) (at it 1) (at it 2) (at it 3)) (hand-dqk-lines (cdr items))))))
+
 ;; Every vector record, in a fixed order with fixed seeds.
 (def- all-lines () -> (list str)
   (concat-all
     (list (h2f-lines 0 nil) (f2h-edge-lines (f2h-edges)) (f2h-random 20000 2463534242 nil)
-          (qa8-edge-lines (all-edges)) (qa8-lines 336 88675123 nil) (dq-edge-lines) (plus-zero-lines)
-          (hand-dq-lines (hand-dq))
-          (dq-lines 300 123456789 nil nil) (dq-lines 300 362436069 t nil) (df32-lines 390 521288629 nil)
+          (qa8-edge-lines (all-edges)) (qa8-lines 336 88675123 nil)
+          (qa256-edge-lines) (qa256-lines 48 112233445 nil)
+          (dq-edge-lines) (plus-zero-lines) (hand-dq-lines (hand-dq))
+          (dq-lines 300 123456789 nil nil) (dq-lines 300 362436069 t nil)
+          (hand-dqk-lines (hand-dqk)) (dqk-edge-lines)
+          (dqk-lines 60 777666555 nil nil) (dqk-lines 60 444333222 t nil)
+          (dl2-lines nil (list 1 2 3 5 8 9) 918273645 nil)
+          (dl2-lines t (list 1 2 3 5 8 9) 546372819 nil)
+          (df32-lines 390 521288629 nil)
           (cmp-pairs (cmp-values) (cmp-values) (cmp-values) nil) (relu-lines (cmp-values))
           (list (cat "DF32 1 80000000 3f800000 " (hexn (rn/f32-bits (rn/dot-f32 (list -0.0) (list 1.0))) 8))))))
 
@@ -478,21 +761,25 @@
 (def- harness-srcs () -> (list str)
   (append (kernel-srcs) (inputs-of "harness-hosted")))
 
-;; Build the hosted harness with cc and extra flags into bin: the compile result #(rc out err). The FP wrapper
-;; adds -frounding-math and the DotProd unit its own architecture flags, as the Makefile builds them.
+;; Build the hosted harness with cc and extra flags into bin: the compile result #(rc out err).
 (def- build-harness ((cc str) (extra (list str)) (dir str) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((obj (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
+         (i8 (cat bin "-i8mm.o"))
          (flags (tc/base-flags))
          (base (append flags (append (tc/host-isa nil) extra)))
          (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj))) ""))
          (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cc (append flags (append (tc/host-isa t) (append extra (list "-c"
+               (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "dotprod") (append extra (list "-c"
                                              "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "")
-               c1)))
-    (if (fx= (at c2 0) 0)
-      (sh/exec-cmd (cons cc (append base (append (harness-srcs) (list dp obj "-o" bin)))) "")
-      c2)))
+               c1))
+         (c3 (if (fx= (at c2 0) 0)
+               (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "i8mm") (append extra (list "-c"
+                                             "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
+               c2)))
+    (if (fx= (at c3 0) 0)
+      (sh/exec-cmd (cons cc (append base (append (harness-srcs) (list dp i8 obj "-o" bin)))) "")
+      c3)))
 
 ;; Run a built harness binary (argv prefix pre, then the vector file, then post) and report it under label.
 ;; vec-path is (vector file . success marker): the run passes only with exit 0, the marker (which names
@@ -607,23 +894,24 @@
 (def- build-a64 ((cl str) (lld str) (opt str) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (build-a64-with cl lld (list opt) bin))
 
-;; build-a64 with extra compile flags (an optimization level first, then for example trapping UBSan, which
-;; needs no runtime in a freestanding build).
+;; build-a64 with extra compile flags (an optimization level first, then for example trapping UBSan).
 (def- build-a64-with ((cl str) (lld str) (flags (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((fenv (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
+         (i8 (cat bin "-i8mm.o"))
          (c1 (a64-obj cl "-march=armv8-a" (list "-frounding-math") flags "ext/ml_mobile/ampk_fenv.c" fenv))
-         (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_dotprod.c" dp) c1)))
-    (if (not (fx= (at c2 0) 0))
-      c2
+         (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_dotprod.c" dp) c1))
+         (c3 (if (fx= (at c2 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod+i8mm" nil flags "ext/ml_mobile/ampk_tier_i8mm.c" i8) c2)))
+    (if (not (fx= (at c3 0) 0))
+      c3
       (sh/exec-cmd (cons cl (append (tc/base-flags) (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                                     "-fno-stack-protector") (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld))))
-                                    (append (kernel-srcs) (append (inputs-of "harness-nolibc") (list dp fenv "-o" bin))))))
+                                    (append (kernel-srcs) (append (inputs-of "harness-nolibc") (list dp i8 fenv "-o" bin))))))
                    ""))))
 
 ;; The AArch64 tiers every harness run covers.
 (def- a64-tiers () -> (list str)
-  (list "scalar" "neon" "dotprod"))
+  (list "scalar" "neon" "dotprod" "i8mm"))
 
 ;; Run one built AArch64 harness for each tier, with post arguments after the tier name.
 (def- run-a64-tiers ((label str) (c (vec any)) (pre (list str)) (vec-path (pair str str)) (tiers (list str)) (post (list str))) -> i64 (!io !exec)
@@ -689,7 +977,7 @@
 
 ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
 (def- wasm-srcs () -> (list str)
-  (append (kernel-srcs) (append (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_fenv.c")
+  (append (kernel-srcs) (append (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_fenv.c")
                                 (inputs-of "harness-wasm"))))
 
 ;; Compile each source for wasm32 at opt into dir; returns (objects . first failing result or nil).
@@ -780,7 +1068,9 @@
          (_ (sh/mkdir-p dir))
          (vfile (cat dir "/kernel_vectors.txt"))
          (edges (all-edges))
-         (ref-fails (fx+ (fx+ (check-edges edges 0) (check-hand-dq (hand-dq))) (fx+ (check-zero-rules) (check-plus-zero-start))))
+         (ref-fails (fx+ (fx+ (fx+ (check-edges edges 0) (check-hand-dq (hand-dq)))
+                              (fx+ (check-hand-dqk (hand-dqk)) (check-layout-roundtrips)))
+                         (fx+ (check-zero-rules) (check-plus-zero-start))))
          (lines (all-lines))
          (_ (write-file vfile (cat "COUNT " (cat (str (len lines)) (cat "\n" (cat (string-join lines "\n") "\n"))))))
          (_ (print (cat "[INFO] wrote " (cat (str (len lines)) (cat " vector records to " vfile)))))

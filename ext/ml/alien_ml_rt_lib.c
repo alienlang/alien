@@ -921,6 +921,12 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
         (void)rt_plan_join_async_all(st);
         (void)rt_cuda_sync(st);
     }
+    /* Destroy live CUDA Graphs before unloading FFI PTX modules or freeing captured scratch
+     * (rt_cgraph_shutdown_all is idempotent and rt_cuda_shutdown will observe 0 live graphs). */
+    if (!g_ffi_bind_failed && st->is_cuda && st->cu.loaded) {
+        rt_cgraph_shutdown_all_prepare(st);
+        rt_cgraph_shutdown_all(st);
+    }
     ffi_pinned_cleanup_session(st, slot->session_id);
     ffi_shampoo_cleanup_session(st, slot->session_id, g_ffi_bind_failed || st->poisoned);
     ffi_swish_ln_cleanup_session(st, slot->session_id, g_ffi_bind_failed);

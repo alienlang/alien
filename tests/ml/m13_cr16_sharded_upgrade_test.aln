@@ -103,6 +103,17 @@
 ;; Gate 1: Pure validation & spec checks (runs on CPU CI)
 ;; ---------------------------------------------------------------------------
 
+;; Returns ptx[from-marker .. to-marker), or "" if either marker is absent or out of order.
+(def- ptx-span ((ptx str) (from str) (to str)) -> str
+  (let ((a (string-find ptx from 0))
+        (b (string-find ptx to 0)))
+    (if (or (fx< a 0) (fx< b a)) "" (substring ptx a b))))
+
+;; Guarded-Adam bias-correction loads plus update math (weight decay FMA through L_STORE).
+(def- adam-math-body ((ptx str)) -> str
+  (cat (ptx-span ptx "ld.global.f32 %f5, [%rd4];" "L_LOOP:")
+       (ptx-span ptx "fma.rn.f32 %f8, %f4, %f7, %f8;" "L_STORE:")))
+
 ;; Tests ml.recsys_sharded_opts pure validators, i64->i32 narrowing, and PTX emission sanity.
 (def- gate-1-pure! () -> bool !io
   (let* ((d (sopt/sharded-opts-default))
@@ -144,9 +155,29 @@
     (check "CSR offsets[nb]!=nnz rejected" (not (equal (sopt/sharded-csr-validate-i32 c-offs-badn c-idx-ok 2 '(8 8)) "")))
     (check "CSR negative index rejected" (not (equal (sopt/sharded-csr-validate-i32 c-offs-ok c-idx-neg 2 '(8 8)) "")))
     (check "CSR OOB index rejected" (not (equal (sopt/sharded-csr-validate-i32 c-offs-ok c-idx-oob 2 '(8 8)) "")))
+    (check "CSR b-global fixnum wraparound rejected cleanly"
+           (not (equal (sopt/sharded-csr-validate-i32 (i32-vec-make 1 0) (i32-vec-make 0 0)
+                                                      576460752303423488 '(10 10 10 10)) "")))
+    (check "CSR wrapped t_local*b_global equal to olen-1 rejected"
+           (and (not (equal (sopt/sharded-csr-validate-i32 (i32-vec-make 5 0) (i32-vec-make 0 0)
+                                                           576460752303423489 '(10 10 10 10)) ""))
+                (not (equal (sopt/sharded-csr-validate-i32 (i32-vec-make 9 0) (i32-vec-make 0 0)
+                                                           288230376151711745 '(3 3 3 3 3 3 3 3)) ""))))
+    (check "jagged-lens total above INT32_MAX rejected"
+           (not (equal (sopt/sharded-opts-validate (sopt/sharded-opts-with-jagged d '(2147483647 1)) 2 t 0) "")))
+    (check "jagged-lens fixnum wraparound rejected cleanly"
+           (not (equal (sopt/sharded-opts-validate
+                         (sopt/sharded-opts-with-jagged d '(576460752303423488 576460752303423488
+                                                            576460752303423488 576460752303423489))
+                         4 t 0) "")))
     (check "i32 CSR payload is exactly 50% of i64" (fx= (fx* b32 2) b64))
     (check "poison f32 PTX clean" (and (s/contains pf32 "alien_sharded_guard_poison_f32") (not (s/contains pf32 "bra.uni"))))
     (check "poison bf16 PTX clean" (and (s/contains pbf16 "alien_sharded_guard_poison_bf16") (not (s/contains pbf16 "bra.uni"))))
+    (let ((abf16 (sopt/sharded-guard-adam-ptx t)))
+      (check "adam bf16 PTX has g^2 overflow and wide f64 guards"
+             (and (s/contains abf16 "L_SCALE_SQ:") (s/contains abf16 "L_WIDE:")))
+      (check "adam bf16 update math is identical to the f32 kernel"
+             (equal (adam-math-body abf16) (adam-math-body (sopt/sharded-guard-adam-ptx nil)))))
     (print "[PASS] Gate 1: pure recsys_sharded_opts validators, i64->i32 narrowing, 50% CSR payload & poison PTX")
     t))
 
