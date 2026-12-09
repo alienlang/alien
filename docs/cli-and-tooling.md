@@ -1059,6 +1059,9 @@ All major subsystem and formal-verification runners support parallel execution a
 - **`make test-os-capstone`:**
   - **Runner / Behavior:** `tests/run_os_capstone_test.aln --require-kvm` (AlienOS Capstone certified boot, `FloorPort`, two-cut quiescence reaper, `IpcDesc32` / `ReplyTicket`, AlienFS-on-VirtIO-Blk persistence, and `NEG-1`/`NEG-2`/`NEG-3`/`NEG-7D`/`NEG-8` live 4-vCPU `/dev/kvm` suite)
   - **Parallelism & Tier Knobs:** none
+- **`make test-os-unified-a64`:**
+  - **Runner / Behavior:** `tests/run_os_unified_a64_test.aln --require-a64-user` (AlienOS Unified AArch64 Tier-1 `--strict-unpriv` MIR verification, byte-for-byte provenance, bit-for-bit x86-64 vs `qemu-aarch64` leaf parity, Tier-2 freestanding `EM_AARCH64` compile gate, and `A64-T8` honest gating)
+  - **Parallelism & Tier Knobs:** `--require-a64-user`, `--require-a64-qemu`, `--require-a64-kvm`
 - **`make test-sanitizers`:**
   - **Runner / Behavior:** `tests/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c`, AlienTouch C11 core and the `ext/ml_mobile/` units)
   - **Parallelism & Tier Knobs:** `SAN_STRICT_FLAG=--strict`
