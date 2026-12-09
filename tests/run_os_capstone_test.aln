@@ -929,8 +929,24 @@
                       (ppm-px-eq raw 251 186 0 37 26)
                       (ppm-px-eq raw 0 199 255 255 255)))
          (st3 (report ppm-ok "w3-pos: w3_pos.ppm scanout oracle (192,015 B P6 320x200 + green success bar + trusted overlay)"
-                      (if ppm-ok "192015 B verified" (cat "len=" (str (len raw)))))))
-    (list st1 st-gpa st2 st3)))
+                      (if ppm-ok "192015 B verified" (cat "len=" (str (len raw))))))
+         (r2 (run-vmm work w3-img flp
+                      (list "--input-event" "1:18:1" "--input-event" "1:18:0"
+                            "--input-event" "1:15:1" "--input-event" "1:15:0"
+                            "--input-event" "1:28:1" "--input-event" "1:28:0"
+                            "--input-delay-ms" "450" "--net-udp-peer" "10.42.0.1:4242")))
+         (rv2 (sh/exec-timeout 60 nil
+                (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln" "--verify-fs-region" w3-img) ""))
+         (ok-r2 (and (fx= (at r2 0) 0)
+                     (has-sub (at r2 1) "CAPSTONE_W3_OK handle=")
+                     (has-sub (at r2 1) "receipt_len=48")
+                     (has-sub (at r2 2) "udp_rx=1")
+                     (fx= (at rv2 0) 0)
+                     (has-sub (at rv2 1) "label=export.log")
+                     (has-sub (at rv2 1) "label=export2.log")))
+         (st4 (report ok-r2 "w3-pos: second cold boot of w3_pos.img succeeds & persists export2.log alongside export.log"
+                      (if ok-r2 "" (cat (why r2) " / " (why rv2))))))
+    (list st1 st-gpa st2 st3 st4)))
 
 ;; Run Wave-3 NEG-5C/0x0302 and NEG-6A/B/C kernel adversarial suites on unified_test.elf.
 (def- check-wave3-neg56 ((work str) (neg-probe-img str) (cls2-img str)) -> (list sym) (!io !fs !fs-ro !exec)
