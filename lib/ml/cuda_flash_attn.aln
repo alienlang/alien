@@ -6,7 +6,8 @@
 
 (module ml.cuda_flash_attn
   (import ml.runtime :as rt)
-  (export flash-attn-prepare! flash-attn-fwd! flash-attn-bwd!)
+  (export flash-attn-prepare! flash-attn-fwd! flash-attn-bwd!
+          flash-attn-train-fwd! flash-attn-train-bwd!)
 
   ;; Sends an attention command and checks the empty success reply and request ID.
   (def- rpc! ((sess rt/RtSession) (args (list str))) -> (pair sym any) (!io !net !try)
@@ -43,5 +44,23 @@
                         (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)
                         (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
     (rpc! sess (append (list "FLASH_ATTN_BWD" (str q) (str k) (str v) (str o) (str dout)
+                            (str norm) (str delta) (str dq) (str dk) (str dv))
+                       (shape-args b hq hkv sq sk d scale causal))))
+
+  ;; Enqueues fused BF16 Tensor-Core training forward (D in {64, 128}, double-buffered cp.async).
+  ;; Requires a non-zero norm slot ([2*B*Hq*Sq] f32) and Sq == Sk when causal is true.
+  (def flash-attn-train-fwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (o i64) (lse i64) (norm i64)
+                              (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)
+                              (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (append (list "FLASH_ATTN_TRAIN_FWD" (str q) (str k) (str v) (str o) (str lse) (str norm))
+                       (shape-args b hq hkv sq sk d scale causal))))
+
+  ;; Enqueues single-pass fused BF16 Tensor-Core training backward (D in {64, 128}) computing dQ, dK, dV.
+  ;; Requires Sq == Sk when causal is true and norm = (m, 1/l) in natural-log domain.
+  (def flash-attn-train-bwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (o i64) (dout i64)
+                              (norm i64) (delta i64) (dq i64) (dk i64) (dv i64)
+                              (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)
+                              (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (append (list "FLASH_ATTN_TRAIN_BWD" (str q) (str k) (str v) (str o) (str dout)
                             (str norm) (str delta) (str dq) (str dk) (str dv))
                        (shape-args b hq hkv sq sk d scale causal)))))
