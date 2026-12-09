@@ -141,6 +141,8 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     private int failAfterMutations = -1;
     private String failMessage = "injected backend fault";
     private Runnable onNextMutationHook;
+    private Runnable onClearAllHook;
+    private Runnable onCandidateAbortedHook;
 
     @Override
     public void setTapListener(TapListener listener) {
@@ -287,6 +289,16 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     /** Install a one-shot Runnable executed inside the next backend mutation (e.g., reentrant close). */
     public void setOnNextMutationHook(Runnable hook) {
         this.onNextMutationHook = hook;
+    }
+
+    /** Install a one-shot Runnable executed inside clearAll() (e.g., failure-cleanup reentrancy). */
+    public void setOnClearAllHook(Runnable hook) {
+        this.onClearAllHook = hook;
+    }
+
+    /** Install a one-shot Runnable executed inside onCandidateAborted() (e.g., error-precedence testing). */
+    public void setOnCandidateAbortedHook(Runnable hook) {
+        this.onCandidateAbortedHook = hook;
     }
 
     private void recordMutation() {
@@ -515,6 +527,11 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     @Override
     public void clearAll() {
         mutationCount++;
+        if (onClearAllHook != null) {
+            Runnable hook = onClearAllHook;
+            onClearAllHook = null;
+            hook.run();
+        }
         for (HeadlessNode n : nodes.values()) {
             cancelAndUnpinNodeImage(n);
         }
@@ -634,6 +651,11 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
             n.imageDirty = false;
         }
         pendingFocusRootId = 0L;
+        if (onCandidateAbortedHook != null) {
+            Runnable hook = onCandidateAbortedHook;
+            onCandidateAbortedHook = null;
+            hook.run();
+        }
     }
 
     @Override

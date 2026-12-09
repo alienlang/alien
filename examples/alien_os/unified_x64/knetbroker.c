@@ -62,41 +62,7 @@ struct net_pool_slot {
     u64 owner_tx_gen;
 };
 
-struct net_grant_desc {
-    u32 grant_id;
-    u32 dom_id;
-    u32 dest_ip;
-    u16 dest_port;
-    u16 max_conns;
-    u32 cap_zones;
-    u32 cap_sinks;
-    u32 cap_schemes;
-    u32 cap_ops;
-    u32 cap_flags;
-    u32 cap_tls;
-    u32 max_req_bytes;
-    u32 ingress_cls;
-    u32 ingress_sinks;
-};
-
-static const struct net_grant_desc g_net_grants[1] = {
-    {
-        .grant_id = 1u,
-        .dom_id = DOM_ALIEN_PIC,
-        .dest_ip = 0x0a2a0001u, /* 10.42.0.1 */
-        .dest_port = 4242u,
-        .max_conns = 1u,
-        .cap_zones = 2u,    /* ZONE-LAN */
-        .cap_sinks = 16u,   /* SINK-NET-LAN */
-        .cap_schemes = 32u, /* UDP */
-        .cap_ops = 1u,      /* NET-OP-REQUEST */
-        .cap_flags = 0u,
-        .cap_tls = 0u,
-        .max_req_bytes = 1400u,
-        .ingress_cls = 1u,
-        .ingress_sinks = 23u,
-    },
-};
+/* Net grant descriptors come directly from generated CAP_NET_GRANTS[] in capstone_policy_tables.h. */
 
 struct nb_tx {
     u16 id;
@@ -159,6 +125,7 @@ static u64 g_next_wire_op_id;
 static u64 g_live_net_ep = 1;
 static u64 g_live_q_epoch = 1;
 static volatile int g_nic_live;
+static volatile int g_nic_resetting;
 static volatile int g_nic_terminal_fault;
 static volatile u64 g_nic_owner_gen;
 static volatile u64 g_nic_closed_gen;
@@ -203,19 +170,19 @@ static void nb_wake_loop(void) {
     kick_cpu(0);
 }
 
-static const struct net_grant_desc *find_net_grant(u32 dom_id, u32 dest_ip, u16 dest_port) {
-    for (unsigned i = 0; i < 1; ++i) {
-        int dom_ok = (g_net_grants[i].dom_id == dom_id);
+static const struct cap_net_grant_row *find_net_grant(u32 dom_id, u32 dest_ip, u16 dest_port) {
+    for (unsigned i = 0; i < CAP_NET_GRANTS_LEN; ++i) {
+        int dom_ok = (CAP_NET_GRANTS[i].dom_id == dom_id);
 #ifdef CAPSTONE_W1_TESTS
         if (g_test_extra_grant_dom && dom_id == g_test_extra_grant_dom) dom_ok = 1;
 #endif
-        if (dom_ok && g_net_grants[i].dest_ip == dest_ip && g_net_grants[i].dest_port == dest_port)
-            return &g_net_grants[i];
+        if (dom_ok && CAP_NET_GRANTS[i].dest_ip == dest_ip && CAP_NET_GRANTS[i].dest_port == dest_port)
+            return &CAP_NET_GRANTS[i];
     }
     return 0;
 }
 
-static u16 grant_max_conns(const struct net_grant_desc *gr) {
+static u16 grant_max_conns(const struct cap_net_grant_row *gr) {
 #ifdef CAPSTONE_W1_TESTS
     if (g_test_max_conns_override > 0) return g_test_max_conns_override;
 #endif
@@ -421,6 +388,7 @@ static void nb_tx_detach_locked(struct nb_tx *tx, u64 expected_tx_gen, u64 *out_
         tx->reply_t_idx = -1;
     } else {
         tx->state = NB_DRAINING;
+        tx->stage_deadline_ns = clock_ns() + 500000000ull;
     }
 }
 
@@ -444,20 +412,25 @@ static void nb_tx_release(struct nb_tx *tx, u64 expected_tx_gen) {
 
 /* ---- Incarnation-bound provenance merge before exposing any dependent outcome to requester ---- */
 static int nb_merge_pending_prov_for_tx(const struct nb_tx *tx) {
-    if (tx->pending_prov_flags == 0) return 1;
     spin_lock(&prov_lock);
     u64 rf = spin_lock_irqsave(&frame_lock);
+    u8 pflags = tx->pending_prov_flags;
+    if (pflags == 0) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&prov_lock);
+        return 1;
+    }
     int rs = cap_find_live_slot_by_dom_id(tx->req_dom_id);
     if (rs < 0 || doms[rs].dom_gen != tx->req_dom_gen) {
         spin_unlock_irqrestore(&frame_lock, rf);
         spin_unlock(&prov_lock);
         return 0;
     }
-    if (tx->pending_prov_flags & PROV_PEND_OBJ) {
+    if (pflags & PROV_PEND_OBJ) {
         u32 fhwm = tx->obj_origin_foreign ? tx->obj_conf_cls : 0u;
         cap_merge_prov_locked((unsigned)rs, tx->obj_conf_cls, fhwm, tx->obj_allowed_sinks);
     }
-    if (tx->pending_prov_flags & PROV_PEND_PEER) {
+    if (pflags & PROV_PEND_PEER) {
         cap_merge_prov_locked((unsigned)rs, 1u, 1u, 23u);
     }
     spin_unlock_irqrestore(&frame_lock, rf);
@@ -1141,6 +1114,10 @@ i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg) {
     if (slot_idx >= G_DMA_NET_POOL_FRAMES || arg_gen == 0 || arg_gen >= NET_SLOT_GEN_MAX) return AOS_EPERM;
 
     u64 rf = spin_lock_irqsave(&frame_lock);
+    if (g_nic_resetting) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EAGAIN;
+    }
     if (capstone_dma_quarantined() || !netbroker_nic_is_live_locked(caller_dom_gen)) {
         spin_unlock_irqrestore(&frame_lock, rf);
         return AOS_EPERM;
@@ -1228,6 +1205,10 @@ i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg) {
 void netbroker_on_irq(void) {
     int woke = 0;
     u64 rf = spin_lock_irqsave(&frame_lock);
+    if (g_nic_resetting) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return;
+    }
     for (unsigned iter = 0; iter < VQ_N * 2u; ++iter) {
         i64 u = vq_take(TXQ, VQ_LEN);
         if (u == -1) break;
@@ -1270,6 +1251,12 @@ void netbroker_on_irq(void) {
         }
         u32 si = (u32)g_rx_desc_slot[desc_id];
         g_rx_desc_slot[desc_id] = -1;
+        if (used_len > PG) {
+            capstone_blk_quarantine_latch_locked();
+            g_nic_live = 0;
+            woke = 1;
+            break;
+        }
         if (si < G_DMA_NET_POOL_FRAMES && g_net_slots[si].state == NET_SLOT_RX_INFLIGHT) {
             g_net_slots[si].rx_len = (u16)(used_len & 0xffffu);
             g_net_slots[si].state = NET_SLOT_RX_DONE;
@@ -1417,7 +1404,7 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
     u8 a = (u8)(tx->dest_ip >> 24), b = (u8)((tx->dest_ip >> 16) & 0xffu),
        c = (u8)((tx->dest_ip >> 8) & 0xffu), d_oct = (u8)(tx->dest_ip & 0xffu);
     i64 zone = os_net_zone_v4(a, b, c, d_oct);
-    const struct net_grant_desc *gr = find_net_grant(tx->req_dom_id, tx->dest_ip, tx->dest_port);
+    const struct cap_net_grant_row *gr = find_net_grant(tx->req_dom_id, tx->dest_ip, tx->dest_port);
 
     if (capstone_dma_quarantined() || !g_nic_live) {
         deny_err = CAP_ERR_NET_RESET;
@@ -1513,7 +1500,10 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
                 break;
             }
         }
-        if (conn_room < 1u || g_next_wire_op_id >= NET_GEN52_MAX || free_slot < 0) {
+        if (g_nic_resetting || capstone_dma_quarantined() || !g_nic_live) {
+            deny_err = CAP_ERR_NET_RESET;
+            deny_stage = NB_STAGE_TRANSPORT;
+        } else if (conn_room < 1u || g_next_wire_op_id >= NET_GEN52_MAX || free_slot < 0) {
             deny_err = CAP_ERR_LIMIT;
             deny_stage = NB_STAGE_LIMIT;
         } else {
@@ -1716,12 +1706,64 @@ static void nb_process_rx_done_slot(u32 si) {
     nb_tx_release(tx, cap_tx_gen);
 }
 
+/* Gated VirtIO-Net reset + queue reinit + in-flight slot drain (never races netbroker_sys_net_idx). */
+static void nb_gated_nic_reset_and_drain(void) {
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    g_nic_resetting = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    int ok = (capstone_net_reset_sync(500) == 0 && capstone_net_reinit_queues() != 0);
+    if (ok) {
+        spin_lock(&net_slot_lock);
+        rf = spin_lock_irqsave(&frame_lock);
+        g_live_q_epoch++;
+        nb_reset_desc_maps_locked();
+        for (u32 s = 0; s < G_DMA_NET_POOL_FRAMES; ++s) {
+            u8 ss = g_net_slots[s].state;
+            if (ss == NET_SLOT_RX_INFLIGHT || ss == NET_SLOT_TX_INFLIGHT || ss == NET_SLOT_RX_DONE ||
+                ss == NET_SLOT_TX_DONE) {
+                u16 otid = g_net_slots[s].owner_tx_id;
+                u64 otgen = g_net_slots[s].owner_tx_gen;
+                slot_retire_or_free_locked(s);
+                if (otid < MAX_NET_TX && g_nb_tx[otid].active && g_nb_tx[otid].tx_gen == otgen) {
+                    if (g_nb_tx[otid].transport_inflight_refs > 0) g_nb_tx[otid].transport_inflight_refs--;
+                    nb_tx_finalize_drained_locked(&g_nb_tx[otid]);
+                }
+            }
+        }
+        g_nic_resetting = 0;
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&net_slot_lock);
+    } else {
+        spin_lock(&net_slot_lock);
+        rf = spin_lock_irqsave(&frame_lock);
+        capstone_blk_quarantine_latch_locked();
+        g_nic_live = 0;
+        g_nic_resetting = 0;
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&net_slot_lock);
+    }
+    for (unsigned j = 0; j < MAX_NET_TX; ++j) {
+        struct nb_tx *otx = &g_nb_tx[j];
+        if (!__atomic_load_n(&otx->active, __ATOMIC_ACQUIRE)) continue;
+        u8 ost = __atomic_load_n(&otx->state, __ATOMIC_ACQUIRE);
+        if (ost == NB_WAIT_TX || ost == NB_WAIT_RX) {
+            u64 ogen = otx->tx_gen;
+            k_ipc_reply_from_kernel(otx, CAP_ERR_NET_RESET, OUTCOME_SPENT_INDETERMINATE, NB_STAGE_TRANSPORT, 0, 0, 1);
+            nb_tx_release(otx, ogen);
+        }
+    }
+}
+
 /* ---- Deferred Event-Driven NetBroker Step (called from BSP reaper loop, ZERO locks held at entry) ---- */
 int netbroker_step(void) {
     if (!__atomic_load_n(&g_net_pending, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_exchange_n(&g_nb_step_busy, 1u, __ATOMIC_ACQUIRE) != 0u) return 0;
     if (!__atomic_exchange_n(&g_net_pending, 0u, __ATOMIC_ACQ_REL)) {
         __atomic_store_n(&g_nb_step_busy, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_net_pending, __ATOMIC_ACQUIRE)) kick_cpu(0);
         return 0;
     }
     int did_work = 0;
@@ -1941,19 +1983,35 @@ int netbroker_step(void) {
 
         if (st == NB_WAIT_FILES) {
             int kt_expired = 0;
+            int still_wait = 0;
             u8 kt_err = CAP_ERR_NET_TIMEOUT;
             rf = spin_lock_irqsave(&frame_lock);
-            if (tx->fetch_t_idx >= (int)REPLY_TICKET_SHARED && tx->fetch_t_idx < (int)REPLY_TICKET_CAP &&
-                g_tickets[tx->fetch_t_idx].state == TICKET_EXPIRED_PENDING) {
-                kt_expired = 1;
-                kt_err = g_tickets[tx->fetch_t_idx].err_code == CAP_ERR_DEV_FAULT ? CAP_ERR_NET_RESET
-                                                                                  : CAP_ERR_NET_TIMEOUT;
+            if (tx->active && tx->tx_gen == tx_gen && tx->state == NB_WAIT_FILES) {
+                still_wait = 1;
+                if (tx->fetch_t_idx >= (int)REPLY_TICKET_SHARED && tx->fetch_t_idx < (int)REPLY_TICKET_CAP &&
+                    g_tickets[tx->fetch_t_idx].state == TICKET_EXPIRED_PENDING) {
+                    kt_expired = 1;
+                    kt_err = g_tickets[tx->fetch_t_idx].err_code == CAP_ERR_DEV_FAULT ? CAP_ERR_NET_RESET
+                                                                                      : CAP_ERR_NET_TIMEOUT;
+                }
             }
             spin_unlock_irqrestore(&frame_lock, rf);
-            if (kt_expired || (tx->stage_deadline_ns != 0 && now_ns >= tx->stage_deadline_ns)) {
+            if (still_wait && (kt_expired || (tx->stage_deadline_ns != 0 && now_ns >= tx->stage_deadline_ns))) {
                 did_work = 1;
                 k_ipc_reply_from_kernel(tx, kt_err, OUTCOME_ISSUED_INDETERMINATE, NB_STAGE_NONE, 0, 0, 0);
                 nb_tx_release(tx, tx_gen);
+            }
+            continue;
+        }
+
+        if (st == NB_DRAINING) {
+            if (tx->stage_deadline_ns != 0 && now_ns >= tx->stage_deadline_ns) {
+                did_work = 1;
+                if (g_nic_live && !capstone_dma_quarantined()) {
+                    nb_gated_nic_reset_and_drain();
+                } else {
+                    tx->stage_deadline_ns = 0;
+                }
             }
             continue;
         }
@@ -1967,65 +2025,9 @@ int netbroker_step(void) {
                 k_ipc_reply_from_kernel(tx, errc, OUTCOME_SPENT_INDETERMINATE, NB_STAGE_TRANSPORT, 0, 0, 1);
                 nb_tx_release(tx, tx_gen);
                 /* On silent NB_WAIT_RX peer timeout with RX_INFLIGHT still held in NB_DRAINING,
-                 * invoke bounded vdev_reset(VNET) outside FrameLock to retire the silent RX descriptor cleanly! */
+                 * invoke gated vdev_reset(VNET) + queue reinit to retire the silent RX descriptor cleanly! */
                 if (st == NB_WAIT_RX && !nic_dead && tx->active && tx->tx_gen == tx_gen && tx->state == NB_DRAINING) {
-                    if (capstone_net_reset_sync(500) == 0) {
-                        spin_lock(&net_slot_lock);
-                        rf = spin_lock_irqsave(&frame_lock);
-                        g_live_q_epoch++;
-                        nb_reset_desc_maps_locked();
-                        for (u32 s = 0; s < G_DMA_NET_POOL_FRAMES; ++s) {
-                            u8 ss = g_net_slots[s].state;
-                            if (ss == NET_SLOT_RX_INFLIGHT || ss == NET_SLOT_TX_INFLIGHT || ss == NET_SLOT_RX_DONE ||
-                                ss == NET_SLOT_TX_DONE) {
-                                u16 otid = g_net_slots[s].owner_tx_id;
-                                u64 otgen = g_net_slots[s].owner_tx_gen;
-                                slot_retire_or_free_locked(s);
-                                if (otid < MAX_NET_TX && g_nb_tx[otid].active && g_nb_tx[otid].tx_gen == otgen) {
-                                    if (g_nb_tx[otid].transport_inflight_refs > 0)
-                                        g_nb_tx[otid].transport_inflight_refs--;
-                                    nb_tx_finalize_drained_locked(&g_nb_tx[otid]);
-                                }
-                            }
-                        }
-                        spin_unlock_irqrestore(&frame_lock, rf);
-                        spin_unlock(&net_slot_lock);
-                        int reinit_ok = capstone_net_reinit_queues();
-                        if (!reinit_ok) {
-                            rf = spin_lock_irqsave(&frame_lock);
-                            capstone_blk_quarantine_latch_locked();
-                            g_nic_live = 0;
-                            spin_unlock_irqrestore(&frame_lock, rf);
-                        }
-                        /* Any other active TX/RX transaction had its descriptor wiped or q_epoch invalidated by VNET reset. */
-                        for (unsigned j = 0; j < MAX_NET_TX; ++j) {
-                            struct nb_tx *otx = &g_nb_tx[j];
-                            if (!__atomic_load_n(&otx->active, __ATOMIC_ACQUIRE)) continue;
-                            u8 ost = __atomic_load_n(&otx->state, __ATOMIC_ACQUIRE);
-                            if (ost == NB_WAIT_TX || ost == NB_WAIT_RX) {
-                                u64 ogen = otx->tx_gen;
-                                k_ipc_reply_from_kernel(otx, CAP_ERR_NET_RESET, OUTCOME_SPENT_INDETERMINATE,
-                                                        NB_STAGE_TRANSPORT, 0, 0, 1);
-                                nb_tx_release(otx, ogen);
-                            }
-                        }
-                    } else {
-                        rf = spin_lock_irqsave(&frame_lock);
-                        capstone_blk_quarantine_latch_locked();
-                        g_nic_live = 0;
-                        spin_unlock_irqrestore(&frame_lock, rf);
-                        for (unsigned j = 0; j < MAX_NET_TX; ++j) {
-                            struct nb_tx *otx = &g_nb_tx[j];
-                            if (!__atomic_load_n(&otx->active, __ATOMIC_ACQUIRE)) continue;
-                            u8 ost = __atomic_load_n(&otx->state, __ATOMIC_ACQUIRE);
-                            if (ost == NB_WAIT_TX || ost == NB_WAIT_RX) {
-                                u64 ogen = otx->tx_gen;
-                                k_ipc_reply_from_kernel(otx, CAP_ERR_NET_RESET, OUTCOME_SPENT_INDETERMINATE,
-                                                        NB_STAGE_TRANSPORT, 0, 0, 1);
-                                nb_tx_release(otx, ogen);
-                            }
-                        }
-                    }
+                    nb_gated_nic_reset_and_drain();
                 }
             }
             continue;
@@ -2033,6 +2035,7 @@ int netbroker_step(void) {
     }
 
     __atomic_store_n(&g_nb_step_busy, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_net_pending, __ATOMIC_ACQUIRE)) kick_cpu(0);
     return did_work;
 }
 
