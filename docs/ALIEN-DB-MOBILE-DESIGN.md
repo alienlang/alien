@@ -890,10 +890,12 @@ Raw results go to `bench/db_mobile/results*.json`. Charts follow [`docs/WRITING-
 
 Phase 0 (`./build/alien-test --only 0`), `make check-test-hygiene`, `alien-fmt --check` on new `.aln` files, `./tools/scripts/sync-doc-links.aln --check`, `./tools/scripts/update-bench-docs.aln --check` when results or charts change, the open-source boundary scan of the diff, and an independent adversarial review.
 
-### 13.4 Lean 4 proof obligations (planned)
+### 13.4 Lean 4 proof obligations
 
-- **Wiring**: all files live in `bench/verify/db_mobile/`, are Init-only with `0 sorry` and `#print axioms` on every public theorem, run through `bench/verify/run_verify.aln --verify-acr-file`, and join `VERIFY_DOMAIN_FILES`, which `make verify` and `make check` both run through `verify-domains`. One shared freshness prerequisite (re-extraction and a drift check for theorems over extracted code, plus a `lean` preflight that fails the gate when `lean` is missing) runs before both `verify-domains` and the standalone `make verify-db-mobile`, so every path checks freshness and Lean runs once per path. The targets are documented in [`cli-and-tooling.md`](cli-and-tooling.md) and the proofs in [`verification-and-security.md`](verification-and-security.md).
-- **Model versus extracted**: where `alien-lean` cannot model an operation (for example byte-string comparison), the theorem is a model theorem tied to the code by differential tests, and is labeled as such.
+The Init-only executable model-theorem suite for obligations P1 through P6 is implemented in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean) (`make verify-db-mobile`, wired into `verify-domains` and `make check`).
+
+- **Wiring**: `bench/verify/db_mobile/DbMobileProofs.lean` is Init-only with `0 sorry` and `#print axioms` on every public theorem, runs through `bench/verify/run_verify.aln --verify-acr-file`, and joins `VERIFY_DOMAIN_FILES`, which `make verify` and `make check` run through `verify-domains` (both paths fail closed if `lean` is missing). The targets are documented in [`cli-and-tooling.md`](cli-and-tooling.md) and the proofs in [`verification-and-security.md`](verification-and-security.md).
+- **Model versus extracted**: because `alien-lean` does not directly model byte-string operations and runtime builtins (`bytes-crc32c`, `bytes-u32-at`, little-endian byte comparison), P1 through P6 are proved as Init-only executable model theorems matching the shipped layouts and state machines of `lib/db_mobile/{registers,sync_tree,sync,sync_codec,log,segment,proto,recover,engine,sim}.aln` and exercised against the shipped code by the `tests/db_mobile/*_test.aln` suites. (In the P3 model, total accepted prefix requests are bounded by `<= 34 * d`: `<= 17 * d` expanded/leaf prefixes plus at most one `too-many` fallback per prefix; in a stable interval the shipped `sync.aln` requester issues `keys` only when local/remote counts are `<= 64`, avoiding `too-many` fallbacks.)
 
 Obligations:
 
