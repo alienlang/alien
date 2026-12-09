@@ -555,15 +555,19 @@
           (xa-xao-prescan-mods (cdr units) (car mr) (cdr mr)))
         (xa-xao-prescan-mods (cdr units) seen acc)))))
 
-;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-(def xa-xao-other-mods-for-unit (forms all-mods acc)
+;; Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
+(def xa-xao-other-mod-metas (forms all-mods acc)
   (if (null all-mods)
-    (xa-mod-ifm-mods (reverse acc) nil)
+    (reverse acc)
     (let* ((m (car all-mods))
            (mnm (string-downcase (nth 1 m))))
       (if (xa-xao-unit-defines-mod-p forms mnm)
-        (xa-xao-other-mods-for-unit forms (cdr all-mods) acc)
-        (xa-xao-other-mods-for-unit forms (cdr all-mods) (cons m acc))))))
+        (xa-xao-other-mod-metas forms (cdr all-mods) acc)
+        (xa-xao-other-mod-metas forms (cdr all-mods) (cons m acc))))))
+
+;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+(def xa-xao-other-mods-for-unit (forms all-mods acc)
+  (xa-mod-ifm-mods (xa-xao-other-mod-metas forms all-mods acc) nil))
 
 ;; Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
 (def xa-xao-unit-defines-mod-p (forms mnm)
@@ -820,7 +824,8 @@
       (let* ((mmap (xa-xao-index-mac-map pmacs nil))
              (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
              (helpers (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
-             (ext0 (xa-xao-collect-todo-ext-refs todo hmap tmap mmap nil))
+             (ext0 (xa-xao-collect-mac-type-ext-refs pmacs hmap tmap
+                     (xa-xao-collect-todo-ext-refs todo hmap tmap mmap nil)))
              (ext-refs (xa-xao-collect-helpers-ext-refs helpers hmap tmap mmap ext0))
              (need-full (and (not (null ext-refs)) (xa-xao-unit-has-unqual-import-stk (list u0)))))
         (cons ext-refs need-full)))))
@@ -961,9 +966,14 @@
             (let ((mhit (xa-avl-get nm mmap)))
               (if (and (not (null mhit)) (null (xa-avl-get nm mseen)))
                 (let* ((mf (cdr mhit))
-                       (msyms (xa-umac-tag-val-syms (xa-umac-all-syms-loop (list (cdr (cdr (cdr mf)))) nil) nil)))
-                  (xa-xao-reach-all (xa-rev-prepend msyms rem) hmap tmap mmap
-                    (cons (xa-avl-put nm t vvis) vemit) tseen (xa-avl-put nm t mseen) facc))
+                       (msyms (xa-umac-tag-val-syms (xa-umac-all-syms-loop (list (cdr (cdr (cdr mf)))) nil) nil))
+                       (dhit (xa-avl-get nm hmap))
+                       (is-data (and (not (null dhit)) (pairp (cdr dhit)) (pairp (cdr (cdr dhit)))
+                                     (symbolp (car (cdr (cdr dhit))))
+                                     (equal (string-downcase (str (car (cdr (cdr dhit))))) "data")))
+                       (todo1 (xa-rev-prepend msyms rem)))
+                  (xa-xao-reach-all (if is-data (cons it todo1) todo1) hmap tmap mmap
+                    (if is-data vseen (cons (xa-avl-put nm t vvis) vemit)) tseen (xa-avl-put nm t mseen) facc))
                 (let ((hit (xa-avl-get nm hmap)))
                   (if (null hit)
                     (xa-xao-reach-all rem hmap tmap mmap (cons (xa-avl-put nm t vvis) vemit) tseen mseen facc)
@@ -1465,7 +1475,8 @@
          (_chk3p (xa-umac-chk-no-xam-in pitems t))
          (_nchk (xa-mod-chk-nested-modimp uforms))
          (hasm (xa-mod-has-forms-p uforms))
-         (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit uforms outer-mods nil) nil))
+         (other-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mod-metas uforms outer-mods nil) nil))
+         (seed-mods (if (null other-mods) nil (xa-mod-ifm-mods other-mods nil)))
          (mres (if hasm (xa-expand-modules-with-mods-ext uforms outer-types seed-mods nil nil) (cons uforms nil)))
          (umforms (car mres))
          (top-unqual (cdr mres))
@@ -1478,7 +1489,7 @@
     (if (and (null (xa-umac-has-defmacro-p uforms))
              (null hasm)
              (null (xa-umac-mentions-any uforms pmset)))
-      (list uforms nil nil (if hasm (cdr (xa-mod-unit-iface uforms nil)) nil))
+      (list uforms nil nil nil nil)
       (let* ((_clash0 (xa-umac-chk-fn-macro-clash umforms (xa-umac-top-macro-names umforms nil)))
              (start-id (+ (xa-umac-max-mg-loop (list other-p umforms) 0) 1))
              (combined (xa-append-fast other-p (cons (list '__xa_xao_unit_sep__) umforms)))
@@ -1492,7 +1503,44 @@
                  (uout1 (if hasm (xa-mod-enforce-privs (xa-mh-strip uout0)) uout0))
                  (_chk4 (xa-check-no-internal-ops uout1)))
             (list (xa-umac-prune-dead-helpers uout1 hset) mac-names imp-names
-              (xa-umac-out-privmap hasm uout0))))))))
+              (xa-umac-out-privmap hasm uout0)
+              (if hasm (car (xa-mod-unit-iface uforms other-mods)) nil))))))))
+
+;; Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+;; special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+;; A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+(def xa-xao-put-type-ext-syms (syms hmap tmap acc)
+  (if (null syms)
+    acc
+    (let* ((nm (car syms))
+           (thit (xa-avl-get nm tmap))
+           (tag (cond
+                  ((not (null (xa-avl-get nm hmap))) nil)
+                  ((null thit) (cat "@t:" nm))
+                  ((xa-xao-alias-hit-p thit) (cat "@c:" nm))
+                  (t nil))))
+      (xa-xao-put-type-ext-syms (cdr syms) hmap tmap (if (null tag) acc (xa-avl-put tag t acc))))))
+
+;; True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
+(def xa-xao-alias-hit-p (hit)
+  (and (pairp hit) (pairp (cdr hit)) (pairp (cdr (cdr hit))) (symbolp (car (cdr (cdr hit))))
+       (equal (string-downcase (str (car (cdr (cdr hit))))) "type")))
+
+;; Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching.
+(def xa-xao-collect-mac-type-ext-refs (tmacs hmap tmap acc)
+  (if (null tmacs)
+    acc
+    (let ((all-s (xa-umac-all-syms-loop (list (cdr (cdr (cdr (cdr (car tmacs)))))) nil)))
+      (xa-xao-collect-mac-type-ext-refs (cdr tmacs) hmap tmap
+        (xa-xao-put-type-ext-syms all-s hmap tmap acc)))))
+
+;; Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form.
+(def xa-xao-add-data-type-tags (vars acc)
+  (if (null vars)
+    acc
+    (let* ((v (car vars))
+           (vn (string-downcase (str (if (pairp v) (car v) v)))))
+      (xa-xao-add-data-type-tags (cdr vars) (xa-avl-put (cat "@c:" vn) t (xa-avl-put (cat "@t:" vn) t acc))))))
 
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 (def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
