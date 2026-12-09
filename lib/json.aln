@@ -31,9 +31,6 @@
   ;; Decoded JSON arrays store heterogeneous children without copying their representations.
   (type (JsonArr v) (vec v))
 
-  ;; Accumulated string fragments joined during JSON string serialization.
-  (type StrParts (list str))
-
   ;; String key membership set used for duplicate-key tracking during parsing.
   (type KeySet (map str bool))
 
@@ -52,15 +49,13 @@
   ;; Internal character & string utilities
   ;; ---------------------------------------------------------------------------
 
-  ;; Expands to the next index outside the four RFC 8259 whitespace bytes, never reading at or past n: the inline
-  ;; whole-string skip when n is the string's end; inside a range (parse-range) a byte above space returns at once
-  ;; and only a whitespace run takes the bounded SIMD scan.
+  ;; Expands to the next index outside the four RFC 8259 whitespace bytes, never reading at or past n: returns i
+  ;; immediately on any byte above space (compact JSON fast path), then delegates runs to skip-ws-slow.
   (defmacro skip-ws (s i n)
     `(let ((ws-s ,s) (ws-i ,i) (ws-n ,n))
-       (cond
-         ((fx= ws-n (len ws-s)) (bytes-skip-ws ws-s ws-i))
-         ((and (fx< ws-i ws-n) (fx> (byte ws-s ws-i) 32)) ws-i)
-         (t (bytes-skip-json-ws ws-s ws-i ws-n)))))
+       (if (and (fx< ws-i ws-n) (fx> (byte ws-s ws-i) 32))
+         ws-i
+         (skip-ws-slow ws-s ws-i ws-n))))
 
   ;; Decodes a hex character byte to its 0..15 integer value, returning -1 on invalid hex.
   (def- hex-val ((b i64)) -> i64
@@ -82,98 +77,44 @@
           -1
           (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
 
-  ;; Encodes a Unicode scalar value into a 1-to-4 byte UTF-8 string chunk.
-  (def- utf8-encode ((cp i64)) -> str
+  ;; Encodes a Unicode scalar value directly into out in 1..4 UTF-8 bytes via inline strbuf word pushes, avoiding
+  ;; intermediate byte strings and list allocations.
+  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
     (cond
-      ((fx< cp 128) (bytes-byte cp))
+      ((fx< cp 128) (strbuf-push-byte! out cp))
       ((fx< cp 2048)
-       (bytes-concat (list (bytes-byte (fxor 192 (fxshr cp 6)))
-                           (bytes-byte (fxor 128 (fxand cp 63))))))
+       (strbuf-push-u16! out (fxor (fxor 192 (fxshr cp 6))
+                                   (fxshl (fxor 128 (fxand cp 63)) 8))))
       ((fx< cp 65536)
-       (bytes-concat (list (bytes-byte (fxor 224 (fxshr cp 12)))
-                           (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-                           (bytes-byte (fxor 128 (fxand cp 63))))))
+       (strbuf-push-byte!
+         (strbuf-push-u16! out (fxor (fxor 224 (fxshr cp 12))
+                                     (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8)))
+         (fxor 128 (fxand cp 63))))
       (t
-       (bytes-concat (list (bytes-byte (fxor 240 (fxshr cp 18)))
-                           (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
-                           (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-                           (bytes-byte (fxor 128 (fxand cp 63))))))))
-
-  ;; Joins the k newest chunks of acc (newest first) into one chunk, so an escape-heavy string keeps one list cell
-  ;; per 64 chunks instead of one or two per escape (out collects the popped chunks back in order).
-  (def- collapse-top ((acc StrParts) (k i64) (out StrParts)) -> StrParts
-    (if (or (fx<= k 0) (null acc))
-      (cons (bytes-concat out) acc)
-      (collapse-top (cdr acc) (fx- k 1) (cons (car acc) out))))
+       (strbuf-push-u32! out
+         (fxor (fxor 240 (fxshr cp 18))
+               (fxor (fxshl (fxor 128 (fxand (fxshr cp 12) 63)) 8)
+                     (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16)
+                           (fxshl (fxor 128 (fxand cp 63)) 24))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; String parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Scans the next unescaped span after an escape or a bounded chunk-list collapse.
-  (def- parse-str-loop ((s str) (i i64) (n i64) (acc StrParts) (k i64)) -> (values bool str i64)
-    (parse-str-at s i (scan/scan-plain s i n) n acc k))
-  ;; Handles a previously scanned string stop without changing its offset or chunk budget.
-  (def- parse-str-at ((s str) (i i64) (j i64) (n i64) (acc StrParts) (k i64)) -> (values bool str i64)
-    (if (fx>= j n)
-        (values nil "unterminated JSON string" j)
-        (let ((b (byte s j)))
-          (cond
-            ((fx= b 34)
-             (let ((body (if (null acc)
-                           (sub s i j)
-                           (bytes-concat (reverse (if (fx> j i) (cons (sub s i j) acc) acc))))))
-               (values t body (fx+ j 1))))
-            ((fx< b 32)
-             (values nil "unescaped control character in JSON string" j))
-            ((fx>= b 128)
-             (values nil "invalid UTF-8 in JSON string" j))
-            ((fx>= (fx+ j 1) n)
-             (values nil "unterminated escape in JSON string" j))
-            ((fx>= k 62) (parse-str-loop s i n (collapse-top acc k nil) 0))
-            (t
-             (let ((e (byte s (fx+ j 1)))
-                   (acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
-                   (k1 (if (fx> j i) (fx+ k 2) (fx+ k 1))))
-               (case e
-                 (34  (parse-str-loop s (fx+ j 2) n (cons "\"" acc1) k1))
-                 (92  (parse-str-loop s (fx+ j 2) n (cons "\\" acc1) k1))
-                 (47  (parse-str-loop s (fx+ j 2) n (cons "/" acc1) k1))
-                 (98  (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 8) acc1) k1))
-                 (102 (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 12) acc1) k1))
-                 (110 (parse-str-loop s (fx+ j 2) n (cons "\n" acc1) k1))
-                 (114 (parse-str-loop s (fx+ j 2) n (cons "\r" acc1) k1))
-                 (116 (parse-str-loop s (fx+ j 2) n (cons "\t" acc1) k1))
-                 (117
-                  (let ((u1 (parse-hex4 s (fx+ j 2) n)))
-                    (cond
-                      ((fx< u1 0)
-                       (values nil "invalid \\uXXXX escape" j))
-                      ;; High surrogate: MUST be paired with valid low surrogate
-                      ((and (fx>= u1 55296) (fx<= u1 56319))
-                       (if (and (fx<= (fx+ j 12) n)
-                                (fx= (byte s (fx+ j 6)) 92)
-                                (fx= (byte s (fx+ j 7)) 117))
-                         (let ((u2 (parse-hex4 s (fx+ j 8) n)))
-                           (if (and (fx>= u2 56320) (fx<= u2 57343))
-                             (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
-                               (parse-str-loop s (fx+ j 12) n (cons (utf8-encode cp) acc1) k1))
-                             (values nil "invalid low surrogate in JSON string" j)))
-                         (values nil "unpaired high surrogate in JSON string" j)))
-                      ;; Lone low surrogate is invalid UTF-8
-                      ((and (fx>= u1 56320) (fx<= u1 57343))
-                       (values nil "unpaired low surrogate in JSON string" j))
-                      (t
-                       (parse-str-loop s (fx+ j 6) n (cons (utf8-encode u1) acc1) k1)))))
-                 (else (values nil "unknown escape in JSON string" j)))))))))
-
-  ;; Parses a quoted JSON string starting at its opening quote, without rescanning the initial span on escape.
+  ;; Parses a quoted JSON string starting at its opening quote, returning a direct sub on unescaped ASCII/UTF-8
+  ;; strings and allocating a single affine !strbuf only when a backslash escape is encountered.
   (def- parse-string ((s str) (i i64) (n i64)) -> (values bool str i64)
     (let* ((i1 (fx+ i 1)) (j (bytes-find-json-special s i1 n)))
       (cond ((fx>= j n) (values nil "unterminated JSON string" j))
             ((fx= (byte s j) 34) (values t (sub s i1 j) (fx+ j 1)))
-            ((fx< (byte s j) 128) (parse-str-at s i1 j n nil 0))
-            (t (let ((k (scan/scan-plain s j n))) (parse-str-at s i1 k n nil 0))))))
+            ((fx= (byte s j) 92) (parse-str-sb s i1 j n (strbuf-new (fx+ (fx- j i1) 64))))
+            ((fx< (byte s j) 32) (values nil "unescaped control character in JSON string" j))
+            (t (let ((k (scan/scan-plain s j n)))
+                 (cond ((fx>= k n) (values nil "unterminated JSON string" k))
+                       ((fx= (byte s k) 34) (values t (sub s i1 k) (fx+ k 1)))
+                       ((fx= (byte s k) 92) (parse-str-sb s i1 k n (strbuf-new (fx+ (fx- k i1) 64))))
+                       ((fx< (byte s k) 32) (values nil "unescaped control character in JSON string" k))
+                       (t (values nil "invalid UTF-8 in JSON string" k))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Number parser (RFC 8259 strict)
@@ -258,9 +199,22 @@
             (let ((fv (f64/ (f64 m) (pow10-f64 (fx- e f0)))))
               (values t (json-node (if neg (f64* -1.0 fv) fv)) e)))))))
 
-  ;; Parses an RFC 8259 strict numeric token in one pass on the <=18-digit integer fast path (and short decimals on
-  ;; the Clinger path), rejecting leading zeros, non-finite floats, and integer literals over 4300 digits (keeping
-  ;; BigInt parsing linear in input size).
+  ;; Expands the post-digit dispatch after scanning an integer prefix acc ending at pos: returns fixnum directly on
+  ;; delimiters, or dispatches to Clinger float / slow number parser on '.', 'e', 'E', or overflow digit.
+  (defmacro finish-num (s start i1 pos acc n neg)
+    `(let ((fn-p ,pos) (fn-a ,acc))
+       (if (fx>= fn-p ,n)
+         (values t (json-node (if ,neg (fx- 0 fn-a) fn-a)) fn-p)
+         (let ((fn-b (byte ,s fn-p)))
+           (cond
+             ((fx= fn-b 46) (parse-float-fast ,s ,start ,i1 fn-p fn-a ,n ,neg))
+             ((or (fx= fn-b 101) (fx= fn-b 69) (and (fx>= fn-b 48) (fx<= fn-b 57)))
+              (parse-number-slow ,s ,start ,i1 fn-p ,n))
+             (t (values t (json-node (if ,neg (fx- 0 fn-a) fn-a)) fn-p)))))))
+
+  ;; Parses an RFC 8259 strict numeric token in one pass: peels 1-2 digit integers inline without a helper call,
+  ;; handles <=18-digit fixnums via scan-int-fast and short decimals via Clinger's fast path, rejecting leading zeros,
+  ;; non-finite floats, and integer literals over 4300 digits.
   (def- (parse-number v) ((s str) (i i64) (n i64)) -> (values bool v i64)
     (let* ((neg (fx= (byte s i) 45))
            (i1 (if neg (fx+ i 1) i)))
@@ -284,17 +238,34 @@
                       (parse-number-slow s i i1 next n))
                      (t (values t (json-node 0) next)))))))
             (t
-             (let* ((cap (fx+ i1 18))
-                    (lim (if (fx< cap n) cap n)))
-               (bind ((acc i64) (i2 i64)) (scan-int-fast s (fx+ i1 1) lim d0)
-                 (if (fx>= i2 n)
-                   (values t (json-node (if neg (fx- 0 acc) acc)) i2)
-                   (let ((nb (byte s i2)))
-                     (cond
-                       ((fx= nb 46) (parse-float-fast s i i1 i2 acc n neg))
-                       ((or (fx= nb 101) (fx= nb 69) (and (fx>= nb 48) (fx<= nb 57)))
-                        (parse-number-slow s i i1 i2 n))
-                       (t (values t (json-node (if neg (fx- 0 acc) acc)) i2)))))))))))))
+             (let ((p1 (fx+ i1 1)))
+               (if (fx>= p1 n)
+                 (values t (json-node (if neg (fx- 0 d0) d0)) p1)
+                 (let ((b1 (byte s p1)))
+                   (cond
+                     ((or (fx< b1 48) (fx> b1 57))
+                      (cond
+                        ((fx= b1 46) (parse-float-fast s i i1 p1 d0 n neg))
+                        ((or (fx= b1 101) (fx= b1 69)) (parse-number-slow s i i1 p1 n))
+                        (t (values t (json-node (if neg (fx- 0 d0) d0)) p1))))
+                     (t
+                      (let ((acc1 (fx+ (fx* d0 10) (fx- b1 48)))
+                            (p2 (fx+ i1 2)))
+                        (if (fx>= p2 n)
+                          (values t (json-node (if neg (fx- 0 acc1) acc1)) p2)
+                          (let ((b2 (byte s p2)))
+                            (cond
+                              ((or (fx< b2 48) (fx> b2 57))
+                               (cond
+                                 ((fx= b2 46) (parse-float-fast s i i1 p2 acc1 n neg))
+                                 ((or (fx= b2 101) (fx= b2 69)) (parse-number-slow s i i1 p2 n))
+                                 (t (values t (json-node (if neg (fx- 0 acc1) acc1)) p2))))
+                              (t
+                               (let* ((cap (fx+ i1 18))
+                                      (lim (if (fx< cap n) cap n)))
+                                 (bind ((acc i64) (i2 i64))
+                                       (scan-int-fast s (fx+ i1 3) lim (fx+ (fx* acc1 10) (fx- b2 48)))
+                                   (finish-num s i i1 i2 acc n neg)))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Array & Object parser
@@ -315,16 +286,25 @@
                 ((fx= b 44) (values t val (skip-ws s (fx+ j 1) n) t))
                 (t (values nil (json-node "expected ',' or ']' in JSON array") j nil)))))))))
 
-  ;; Parses the elements after the first four, consing them onto acc (newest first) until the closing bracket.
-  (def- (parse-array-loop v) ((s str) (i i64) (n i64) (acc (list v)) (depth i64) (unique-keys bool)) -> (values bool v i64)
+  ;; Fills fresh unique dst[idx..0] backwards from reversed element list acc in one zero-alloc pass (no reverse, no
+  ;; apply vec, no old-gen write barriers).
+  (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
+    (if (fx< idx 0)
+      (let ((done dst)) done)
+      (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+  ;; Parses the elements after the first six, consing them onto acc (newest first) while counting cnt, then fills the
+  ;; exact final vector in a single backwards pass at ']'.
+  (def- (parse-array-loop v) ((s str) (i i64) (n i64) (acc (list v)) (cnt i64) (depth i64) (unique-keys bool))
+    -> (values bool v i64)
     (bind ((ok bool) val (next i64) (more bool)) (array-item s i n depth unique-keys)
       (cond
         ((not ok) (values nil val next))
-        (more (parse-array-loop s next n (cons val acc) depth unique-keys))
-        (t (values t (json-node (apply vec (reverse (cons val acc)))) next)))))
+        (more (parse-array-loop s next n (cons val acc) (fx+ cnt 1) depth unique-keys))
+        (t (values t (json-node (fill-rev-vec acc (vec-make (fx+ cnt 1) val) (fx- cnt 1))) next)))))
 
-  ;; Parses a non-empty array whose first element starts at i. Up to four elements are built with one direct vec call
-  ;; (most JSON arrays are that short); longer arrays continue through the list accumulator.
+  ;; Parses a non-empty array whose first element starts at i. Up to six elements are built with one direct inlined
+  ;; vec call; longer arrays cons onto a counted list and finish in one backwards pass via fill-rev-vec.
   (def- (parse-array v) ((s str) (i i64) (n i64) (depth i64) (unique-keys bool)) -> (values bool v i64)
     (bind ((ok0 bool) v0 (n0 i64) (m0 bool)) (array-item s i n depth unique-keys)
       (cond
@@ -345,10 +325,23 @@
                      (cond
                        ((not ok3) (values nil v3 n3))
                        ((not m3) (values t (json-node (vec v0 v1 v2 v3)) n3))
-                       (t (parse-array-loop s n3 n (list v3 v2 v1 v0) depth unique-keys))))))))))))))
+                       (t
+                        (bind ((ok4 bool) v4 (n4 i64) (m4 bool)) (array-item s n3 n depth unique-keys)
+                          (cond
+                            ((not ok4) (values nil v4 n4))
+                            ((not m4) (values t (json-node (vec v0 v1 v2 v3 v4)) n4))
+                            (t
+                             (bind ((ok5 bool) v5 (n5 i64) (m5 bool)) (array-item s n4 n depth unique-keys)
+                               (cond
+                                 ((not ok5) (values nil v5 n5))
+                                 ((not m5) (values t (json-node (vec v0 v1 v2 v3 v4 v5)) n5))
+                                 (t
+                                  (parse-array-loop s n5 n (list v5 v4 v3 v2 v1 v0) 6 depth unique-keys))))))))))))))))))))
 
-  ;; Parses object members into a HAMT, optionally rejecting repeated decoded names before inserting.
-  (def- (parse-object-loop v) ((s str) (i i64) (n i64) (m (JsonObj v)) (depth i64) (unique-keys bool)) -> (values bool v i64)
+  ;; Parses object members into a HAMT via direct map-put (frameless single-pass root insert), optionally rejecting
+  ;; repeated decoded names before inserting.
+  (def- (parse-object-loop v) ((s str) (i i64) (n i64) (m (JsonObj v)) (depth i64) (unique-keys bool))
+    -> (values bool v i64)
     (if (or (fx>= i n) (not (fx= (byte s i) 34)))
       (values nil (json-node "expected string key in JSON object") i)
       (bind ((kok bool) (key str) (k-next i64)) (parse-string s i n)
@@ -358,14 +351,15 @@
             (cond
               ((or (fx>= cpos n) (not (fx= (byte s cpos) 58)))
                (values nil (json-node "expected ':' after JSON object key") cpos))
-              ((and unique-keys (has m key))
+              ((and unique-keys (map-has m key))
                (values nil (json-node (cat "duplicate JSON object key at offset " (str i))) i))
               (t
-               (bind ((vok bool) val (v-next i64)) (parse-value s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1) unique-keys)
+               (bind ((vok bool) val (v-next i64))
+                     (parse-value s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1) unique-keys)
                  (if (not vok)
                    (values nil val v-next)
                    (let* ((j (skip-ws s v-next n))
-                          (m1 (put m key val)))
+                          (m1 (map-put m key val)))
                      (if (fx>= j n)
                        (values nil (json-node "unterminated JSON object") j)
                        (let ((b (byte s j)))
@@ -386,7 +380,7 @@
     (values nil (json-node (cat "unexpected character at offset " (str p))) p))
 
   ;; Dispatches a value after whitespace has been skipped (a jump table on its first byte); depth counts enclosing
-  ;; containers.
+  ;; containers. Uses inline 32-bit word loads for true/false/null and builds non-empty objects as JsonObj maps.
   (def- (parse-value v) ((s str) (p i64) (n i64) (depth i64) (unique-keys bool)) -> (values bool v i64)
     (if (fx>= p n)
       (values nil (json-node "unexpected end of JSON input") p)
@@ -398,7 +392,7 @@
            (let ((p1 (skip-ws s (fx+ p 1) n)))
              (if (and (fx< p1 n) (fx= (byte s p1) 125))
                (values t (json-node (map)) (fx+ p1 1))
-               (let (((m0 (JsonObj v)) (map)))
+               (let (((m0 (JsonObj v)) (make-map)))
                  (parse-object-loop s p1 n m0 depth unique-keys))))))
         (91
          (if (fx>= depth 128)
@@ -407,9 +401,15 @@
              (if (and (fx< p1 n) (fx= (byte s p1) 93))
                (values t (json-node #()) (fx+ p1 1))
                (parse-array s p1 n depth unique-keys)))))
-        (116 (if (and (fx<= (fx+ p 4) n) (string-eq-at s p "true")) (values t (json-node 'json-true) (fx+ p 4)) (unexpected-char p)))
-        (102 (if (and (fx<= (fx+ p 5) n) (string-eq-at s p "false")) (values t (json-node 'json-false) (fx+ p 5)) (unexpected-char p)))
-        (110 (if (and (fx<= (fx+ p 4) n) (string-eq-at s p "null")) (values t (json-node 'json-null) (fx+ p 4)) (unexpected-char p)))
+        (116 (if (and (fx<= (fx+ p 4) n) (fx= (bytes-u32-at s p) 1702195828))
+               (values t (json-node 'json-true) (fx+ p 4))
+               (unexpected-char p)))
+        (102 (if (and (fx<= (fx+ p 5) n) (fx= (bytes-u32-at s p) 1936482662) (fx= (byte s (fx+ p 4)) 101))
+               (values t (json-node 'json-false) (fx+ p 5))
+               (unexpected-char p)))
+        (110 (if (and (fx<= (fx+ p 4) n) (fx= (bytes-u32-at s p) 1819047278))
+               (values t (json-node 'json-null) (fx+ p 4))
+               (unexpected-char p)))
         ((45 48 49 50 51 52 53 54 55 56 57) (parse-number s p n))
         (else (unexpected-char p)))))
 
@@ -462,66 +462,62 @@
               (cons nil (json-node (cat "trailing characters at offset " (str (fx- e start)))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; JSON Serializer (flat chunk accumulator + single-pass UTF-8 map path)
+  ;; JSON Serializer (single !strbuf writer + SWAR/SIMD string fast paths)
   ;; ---------------------------------------------------------------------------
 
-  ;; Converts a 4-bit nibble value 0..15 to lowercase hex ASCII character byte.
-  (def- hex-nibble ((v i64)) -> str
-    (if (fx< v 10) (bytes-byte (fx+ 48 v)) (bytes-byte (fx+ 87 v))))
+  ;; Cold whitespace-run scanner shared by skip-ws so call sites stay compact in L1i and Wasm32 while delegating
+  ;; multi-byte runs to SIMD bytes-skip-ws / bytes-skip-json-ws.
+  (def- skip-ws-slow ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) i)
+      ((fx= n (len s)) (bytes-skip-ws s i))
+      (t (bytes-skip-json-ws s i n))))
 
-  ;; Converts control or special characters to standard JSON \-escapes or \u00XX hex escapes.
-  (def- esc-byte ((b i64)) -> str
-    (case b
-      (34 "\\\"")
-      (92 "\\\\")
-      (8  "\\b")
-      (12 "\\f")
-      (10 "\\n")
-      (13 "\\r")
-      (9  "\\t")
-      (else
-       (cat "\\u00"
-            (hex-nibble (fxand (fxshr b 4) 15))
-            (hex-nibble (fxand b 15))))))
+  ;; Scans plain UTF-8 bytes in s[i..n) via SIMD bytes-find-json-special, short-circuiting immediately when s[i] is
+  ;; already a stop byte ('"', '\', or control) so consecutive escapes (\r\n, \"\\, \uXXXX\uYYYY) avoid the SIMD call.
+  (def- scan-str-stop ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b0 (byte s i)))
+        (if (or (fx< b0 32) (fx= b0 34) (fx= b0 92))
+          i
+          (let ((j (bytes-find-json-special s i n)))
+            (if (or (fx>= j n) (fx< (byte s j) 128)) j (scan/scan-plain s j n)))))))
 
-  ;; Appends escaped segments and closing quote directly onto the reversed chunk accumulator; k counts this string's
-  ;; chunks since the last collapse, so every 64 of them become one chunk.
-  (def- emit-escape-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts) (k i64)) -> StrParts
-    (let* ((run (fx> j i))
-           (chunks (if run (cons (sub s i j) acc) acc)))
-      (if (fx>= j n)
-        (cons "\"" chunks)
-        (let ((next (fx+ j 1))
-              (c2 (cons (esc-byte (byte s j)) chunks))
-              (k1 (if run (fx+ k 2) (fx+ k 1))))
-          (if (fx< k1 64)
-            (emit-escape-loop s next (scan/scan-plain s next n) n c2 k1)
-            (emit-escape-loop s next (scan/scan-plain s next n) n (collapse-top c2 k1 nil) 0))))))
+  ;; Escapes s[0..n) starting from its first special byte j into a single affine !strbuf under the 64 MiB limit.
+  (def- quote-str-slow ((s str) (j i64) (n i64)) -> str
+    (let (((out !strbuf) (write-escape-loop s 0 j n (fx> n 65536)
+                           (strbuf-push-byte! (strbuf-new (if (fx< n 65536) (fx+ n 32) (fx+ n 4096))) 34))))
+      (if (or (fx= (strbuf-len out) 1) (fx> (strbuf-len out) (max-str-bytes)))
+        (error "String length limit exceeded (limit 67108864 bytes)\n")
+        (strbuf-to-str out))))
 
-  ;; Quotes a raw string as JSON, writing invalid UTF-8 bytes as lossy Latin-1 \u00XX escapes.
+  ;; scan-plain from 0 over a whole string: one SIMD scan, and the validating scanner only past a non-ASCII stop.
+  (defmacro plain-end (s n)
+    `(let ((pe-s ,s) (pe-n ,n))
+       (let ((pe-j (bytes-find-json-special pe-s 0 pe-n)))
+         (if (or (fx>= pe-j pe-n) (fx< (byte pe-s pe-j) 128)) pe-j (scan/scan-plain pe-s pe-j pe-n)))))
+
+  ;; Quotes a raw string as JSON, writing invalid UTF-8 bytes as lossy Latin-1 \u00XX escapes directly into !strbuf.
   (def quote-str ((s str)) -> str
     (let* ((n (len s))
-           (j (scan/scan-plain s 0 n)))
+           (j (plain-end s n)))
       (if (fx= j n)
         (cat "\"" s "\"")
-        (bytes-concat (reverse (emit-escape-loop s 0 j n (list "\"") 0))))))
+        (quote-str-slow s j n))))
 
   ;; Serializes a raw string into double-quoted JSON string literal (alias for quote-str).
   (def json-quote-str ((s str)) -> str (quote-str s))
 
-  ;; Rebuilds string s replacing each invalid UTF-8 byte b with its 2-byte UTF-8 encoding of U+00XX (matching
-  ;; quote-str); k counts the chunks since the last collapse, so every 64 of them become one chunk.
-  (def- canonical-json-key-loop ((s str) (i i64) (n i64) (acc StrParts) (k i64)) -> str
+  ;; Rebuilds string s into affine !strbuf out replacing each invalid UTF-8 byte b with its 2-byte UTF-8 encoding of
+  ;; U+00XX (matching quote-str) without intermediate chunk lists.
+  (def- canonical-json-key-sb ((s str) (i i64) (n i64) (out !strbuf)) -> str
     (let ((j (scan/scan-utf8 s i n)))
       (if (fx>= j n)
-        (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
-          (bytes-concat (reverse acc1)))
-        (let* ((run (fx> j i))
-               (acc1 (cons (utf8-encode (byte s j)) (if run (cons (sub s i j) acc) acc)))
-               (k1 (if run (fx+ k 2) (fx+ k 1))))
-          (if (fx< k1 64)
-            (canonical-json-key-loop s (fx+ j 1) n acc1 k1)
-            (canonical-json-key-loop s (fx+ j 1) n (collapse-top acc1 k1 nil) 0))))))
+        (strbuf-to-str (if (fx> j i) (strbuf-push-slice! out s i j) out))
+        (let* (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out))
+               ((o2 !strbuf) (push-utf8 o1 (byte s j))))
+          (canonical-json-key-sb s (fx+ j 1) n o2)))))
 
   ;; Returns the exact decoded UTF-8 member name that quote-str produces (zero-copy when s is already valid UTF-8).
   (def- canonical-json-key ((s str)) -> str
@@ -529,10 +525,9 @@
            (j (scan/scan-utf8 s 0 n)))
       (if (fx>= j n)
         s
-        (canonical-json-key-loop s (fx+ j 1) n
-                                 (cons (utf8-encode (byte s j))
-                                       (if (fx> j 0) (list (sub s 0 j)) nil))
-                                 (if (fx> j 0) 2 1)))))
+        (let* (((o0 !strbuf) (strbuf-new (fx+ n 32)))
+               ((o1 !strbuf) (if (fx> j 0) (strbuf-push-slice! o0 s 0 j) o0)))
+          (canonical-json-key-sb s (fx+ j 1) n (push-utf8 o1 (byte s j)))))))
 
   ;; Precomputes (cons valid-utf8-string-keys all-canonical-string-keys) so valid UTF-8 keys take precedence over
   ;; colliding invalid-UTF-8 string keys and all string keys take precedence over colliding coerced non-string keys.
@@ -545,10 +540,9 @@
               (j (scan/scan-utf8 k 0 n)))
          (if (fx>= j n)
            (string-key-sets (cdr keys) (put valid k t) (put all k t))
-           (let ((ck (canonical-json-key-loop k (fx+ j 1) n
-                                              (cons (utf8-encode (byte k j))
-                                                    (if (fx> j 0) (list (sub k 0 j)) nil))
-                                              (if (fx> j 0) 2 1))))
+           (let* (((o0 !strbuf) (strbuf-new (fx+ n 32)))
+                  ((o1 !strbuf) (if (fx> j 0) (strbuf-push-slice! o0 k 0 j) o0))
+                  (ck (canonical-json-key-sb k (fx+ j 1) n (push-utf8 o1 (byte k j)))))
              (string-key-sets (cdr keys) valid (put all ck t))))))
       (t (string-key-sets (cdr keys) valid all))))
 
@@ -620,20 +614,23 @@
     `(let ((child-len (strbuf-len ,o)))
        (cond ((fx= child-len 1) ,o) ((fx> child-len 67108864) (fail-with ,o 3)) (t ,next))))
 
-  ;; Appends the RFC 8259 escape of one special byte, or the lossy Latin-1 \u00XX of an invalid UTF-8 byte.
+  ;; Appends the RFC 8259 escape of one special byte, or the lossy Latin-1 \u00XX of an invalid UTF-8 byte, using
+  ;; inline 16-bit and 32-bit strbuf word stores (zero rt_fbip_strbuf_push_str calls).
   (def- push-esc ((out !strbuf) (b i64)) -> !strbuf
     (case b
-      (34 (strbuf-push-str! out "\\\""))
-      (92 (strbuf-push-str! out "\\\\"))
-      (8  (strbuf-push-str! out "\\b"))
-      (12 (strbuf-push-str! out "\\f"))
-      (10 (strbuf-push-str! out "\\n"))
-      (13 (strbuf-push-str! out "\\r"))
-      (9  (strbuf-push-str! out "\\t"))
-      (else (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! out "\\u00") (byte "0123456789abcdef" (fxshr b 4)))
-                               (byte "0123456789abcdef" (fxand b 15))))))
+      (34 (strbuf-push-u16! out 8796))
+      (92 (strbuf-push-u16! out 23644))
+      (8  (strbuf-push-u16! out 25180))
+      (12 (strbuf-push-u16! out 26204))
+      (10 (strbuf-push-u16! out 28252))
+      (13 (strbuf-push-u16! out 29276))
+      (9  (strbuf-push-u16! out 29788))
+      (else
+       (let ((hi (byte "0123456789abcdef" (fxshr b 4)))
+             (lo (byte "0123456789abcdef" (fxand b 15))))
+         (strbuf-push-u16! (strbuf-push-u32! out 808482140) (fxor hi (fxshl lo 8)))))))
 
-  ;; Appends s[i..n) given its first special byte at j (from scan-plain), escaping each one, then the closing quote.
+  ;; Appends s[i..n) given its first special byte at j, escaping each one, then the closing quote.
   ;; checked (strings over 64 KiB) fails with code 3 as soon as the builder passes the size limit, since escapes can
   ;; grow a string sixfold.
   (def- write-escape-loop ((s str) (i i64) (j i64) (n i64) (checked bool) (out !strbuf)) -> !strbuf
@@ -644,24 +641,22 @@
                ((o2 !strbuf) (push-esc o1 (byte s j))))
           (if (and checked (fx> (strbuf-len o2) (max-str-bytes)))
             (fail-with o2 3)
-            (write-escape-loop s next (scan/scan-plain s next n) n checked o2))))))
-
-  ;; scan-plain from 0 over a whole string: one SIMD scan, and the validating scanner only past a non-ASCII stop.
-  (def- plain-end ((s str) (n i64)) -> i64
-    (let ((j (bytes-find-json-special s 0 n)))
-      (if (or (fx>= j n) (fx< (byte s j) 128)) j (scan/scan-plain s j n))))
+            (write-escape-loop s next (scan-str-stop s next n) n checked o2))))))
 
   ;; Appends s as a JSON string literal, copying plain runs and escaping only special bytes (as quote-str does). A
   ;; string over 64 KiB that alone overflows the result size fails early (code 3) instead of being copied, and one
   ;; that fits is escaped under the size check.
   (def- write-quoted ((s str) (out !strbuf)) -> !strbuf
     (let ((n (len s)))
-      (if (and (fx> n 65536) (fx> (fx+ n (strbuf-len out)) (max-str-bytes)))
-        (fail-with out 3)
-        (let ((j (plain-end s n)))
-          (if (fx= j n)
-            (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) s) 34)
-            (write-escape-loop s 0 j n (fx> n 65536) (strbuf-push-byte! out 34)))))))
+      (cond
+        ((fx= n 0) (strbuf-push-u16! out 8738))
+        ((and (fx> n 65536) (fx> (fx+ n (strbuf-len out)) (max-str-bytes)))
+         (fail-with out 3))
+        (t
+         (let ((j (plain-end s n)))
+           (if (fx= j n)
+             (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) s) 34)
+             (write-escape-loop s 0 j n (fx> n 65536) (strbuf-push-byte! out 34))))))))
 
   ;; Appends a quoted member name and its colon; a failed name write leaves only its code byte.
   (def- write-key ((key str) (out !strbuf)) -> !strbuf
@@ -695,8 +690,8 @@
              ((o2 !strbuf) (write-val (at v i) depth eshape o1)))
         (after-child o2 (write-vec-loop v (fx+ i 1) n depth eshape o2)))))
 
-  ;; Classifies map keys for one pass: 0 when every key is a string needing no escape (copied as is), 1 when every
-  ;; key is valid UTF-8 text, 2 when a non-string or invalid UTF-8 key needs the coercing writer.
+  ;; Classifies map keys for one pass: 0 when every key is a plain <=64 KiB string needing no escape (copied as is),
+  ;; 1 when every key is valid UTF-8 text, 2 when a non-string or invalid UTF-8 key needs the coercing writer.
   (def- (keys-class k) ((keys (list k)) (cls i64)) -> i64
     (if (null keys)
       cls
@@ -705,7 +700,7 @@
           2
           (let ((n (len key)))
             (cond
-              ((fx= (plain-end key n) n) (keys-class (cdr keys) cls))
+              ((and (fx<= n 65536) (fx= (plain-end key n) n)) (keys-class (cdr keys) cls))
               ((fx= (scan/scan-utf8 key 0 n) n) (keys-class (cdr keys) 1))
               (t 2)))))))
 
@@ -764,29 +759,29 @@
     (let ((sv (json-node shape)))
       (if (and (vecp sv) (fx= (at sv 0) 1)) (json-node (at sv 1)) (json-node nil))))
 
-  ;; Writes members in key order; plain keys up to 64 KiB are copied between quotes, other keys go through
-  ;; write-key. kids is the list of value shapes when keys came from a same-sized sibling's shape: each key is then
-  ;; confirmed present as it is written, failing with code 4 when one is missing. Otherwise kids is nil or off,
-  ;; which every value inherits.
+  ;; Writes members in key order; plain keys (guaranteed <= 64 KiB by keys-class 0) are copied between quotes, other
+  ;; keys go through write-key. kids is the list of value shapes when keys came from a same-sized sibling's shape:
+  ;; each key is then confirmed present as it is written, failing with code 4 when one is missing. Otherwise kids is
+  ;; nil or off, which every value inherits.
   (def- (write-members k v kd) ((m (map k v)) (keys (list k)) (kids kd) (first bool) (plain bool) (depth i64) (out !strbuf)) -> !strbuf
     (if (null keys)
       (strbuf-push-byte! out 125)
-      (let* ((key (json-node (car keys)))
+      (let* ((raw-k (car keys))
+             (key (json-node raw-k))
              (kl (json-node kids))
              (hinted (pairp kl))
-             (val (get m (car keys)))
-             (raw (and plain (fx<= (len key) 65536)))
+             (val (get m raw-k))
              ;; 8748 is `,"` and 14882 is `":` as little-endian 16-bit words.
              ((o1 !strbuf)
                (cond
-                 (raw (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)))
+                 (plain (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)))
                  (first out)
                  (t (strbuf-push-byte! out 44))))
-             ((o2 !strbuf) (if raw (strbuf-push-u16! (strbuf-push-str! o1 key) 14882) (write-key key o1)))
+             ((o2 !strbuf) (if plain (strbuf-push-u16! (strbuf-push-str! o1 key) 14882) (write-key key o1)))
              ((o3 !strbuf)
                (cond
-                 ((and (not raw) (fx= (strbuf-len o2) 1)) o2)
-                 ((and hinted (null val) (not (has m (car keys)))) (fail-with o2 4))
+                 ((and (not plain) (fx= (strbuf-len o2) 1)) o2)
+                 ((and hinted (null val) (not (has m raw-k))) (fail-with o2 4))
                  (t (write-val val depth (if hinted (car kl) kl) o2)))))
         (after-child o3 (write-members m (cdr keys) (if hinted (cdr kl) kl) nil plain depth o3)))))
 
@@ -855,7 +850,7 @@
         ((vecp val)
          (cond
            ((fx>= depth 128) (fail-with out 1))
-           ((fx= (len val) 0) (strbuf-push-str! out "[]"))
+           ((fx= (len val) 0) (strbuf-push-u16! out 23899))
            (t (write-vec-loop val 0 (len val) (fx+ depth 1) (vec-elem-shape val shape depth) (strbuf-push-byte! out 91)))))
         ((mapp val)
          (cond
@@ -866,14 +861,14 @@
            (t
             (let ((keys (map-keys val)))
               (if (null keys)
-                (strbuf-push-str! out "{}")
+                (strbuf-push-u16! out 32123)
                 (write-map val keys (inherit-off shape) (fx+ depth 1) (strbuf-push-byte! out 123)))))))
-        ((eq val 'json-null) (strbuf-push-str! out "null"))
-        ((eq val 'json-true) (strbuf-push-str! out "true"))
-        ((eq val 'json-false) (strbuf-push-str! out "false"))
-        ((null val) (strbuf-push-str! out "null"))
-        ((eq val t) (strbuf-push-str! out "true"))
-        ((f64p val) (strbuf-push-str! out (if (f64-finite-p val) (f64->str val) "null")))
+        ((eq val 'json-null) (strbuf-push-u32! out 1819047278))
+        ((eq val 'json-true) (strbuf-push-u32! out 1702195828))
+        ((eq val 'json-false) (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101))
+        ((null val) (strbuf-push-u32! out 1819047278))
+        ((eq val t) (strbuf-push-u32! out 1702195828))
+        ((f64p val) (if (f64-finite-p val) (strbuf-push-str! out (f64->str val)) (strbuf-push-u32! out 1819047278)))
         ((symbolp val) (write-quoted (str val) out))
         (t (write-quoted (format-sexp val) out)))))
 
@@ -887,7 +882,12 @@
   ;; first pass takes sibling shape hints; any depth, digit or shape (code 4) failure in it reruns the writer with
   ;; hints off (plain), whose traversal and errors are exactly the hint-free writer's.
   (def- (write-top a) ((val a) (start-depth i64) (plain bool)) -> (pair bool str)
-    (let (((out !strbuf) (write-val val start-depth (json-node (if plain 'off nil)) (strbuf-new 256))))
+    (let* ((v0 (json-node val))
+           (init-cap (cond
+                       ((and (vecp v0) (fx> (len v0) 8)) 4096)
+                       ((and (mapp v0) (fx> (len v0) 4)) 1024)
+                       (t 256)))
+           ((out !strbuf) (write-val val start-depth (json-node (if plain 'off nil)) (strbuf-new init-cap))))
       (if (fx> (strbuf-len out) (max-str-bytes))
         (size-failure val start-depth)
         (let* ((s (strbuf-to-str out))
@@ -1008,4 +1008,58 @@
 
   ;; parse-unique whose containers nest at most cap (clamped to 0..128) levels.
   (def (parse-unique-capped v) ((s str) (cap i64)) -> (ParseResult v)
-    (parse-at-depth s (fx- 128 (cond ((fx< cap 0) 0) ((fx> cap 128) 128) (t cap))) t)))
+    (parse-at-depth s (fx- 128 (cond ((fx< cap 0) 0) ((fx> cap 128) 128) (t cap))) t))
+
+  ;; Decodes an escaped JSON string directly into affine !strbuf out starting from plain span [i..j), using
+  ;; strbuf-push-slice! for plain runs and zero-copy strbuf-to-str at the closing quote.
+  (def- parse-str-sb ((s str) (i i64) (j i64) (n i64) (out !strbuf)) -> (values bool str i64)
+    (if (fx>= j n)
+      (values nil "unterminated JSON string" j)
+      (let ((b (byte s j)))
+        (cond
+          ((fx= b 34)
+           (let (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out)))
+             (values t (strbuf-to-str o1) (fx+ j 1))))
+          ((fx< b 32)
+           (values nil "unescaped control character in JSON string" j))
+          ((fx>= b 128)
+           (values nil "invalid UTF-8 in JSON string" j))
+          ((fx>= (fx+ j 1) n)
+           (values nil "unterminated escape in JSON string" j))
+          (t
+           (let* ((e (byte s (fx+ j 1)))
+                  ((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out))
+                  (nx (fx+ j 2)))
+             (case e
+               (34  (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 34)))
+               (92  (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 92)))
+               (47  (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 47)))
+               (98  (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 8)))
+               (102 (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 12)))
+               (110 (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 10)))
+               (114 (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 13)))
+               (116 (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 9)))
+               (117
+                (let ((u1 (parse-hex4 s nx n)))
+                  (cond
+                    ((fx< u1 0)
+                     (values nil "invalid \\uXXXX escape" j))
+                    ;; High surrogate: MUST be paired with valid low surrogate
+                    ((and (fx>= u1 55296) (fx<= u1 56319))
+                     (if (and (fx<= (fx+ j 12) n)
+                              (fx= (byte s (fx+ j 6)) 92)
+                              (fx= (byte s (fx+ j 7)) 117))
+                       (let ((u2 (parse-hex4 s (fx+ j 8) n)))
+                         (if (and (fx>= u2 56320) (fx<= u2 57343))
+                           (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320))))
+                                 (nx2 (fx+ j 12)))
+                             (parse-str-sb s nx2 (scan-str-stop s nx2 n) n (push-utf8 o1 cp)))
+                           (values nil "invalid low surrogate in JSON string" j)))
+                       (values nil "unpaired high surrogate in JSON string" j)))
+                    ;; Lone low surrogate is invalid UTF-8
+                    ((and (fx>= u1 56320) (fx<= u1 57343))
+                     (values nil "unpaired low surrogate in JSON string" j))
+                    (t
+                     (let ((nx6 (fx+ j 6)))
+                       (parse-str-sb s nx6 (scan-str-stop s nx6 n) n (push-utf8 o1 u1)))))))
+               (else (values nil "unknown escape in JSON string" j))))))))))
