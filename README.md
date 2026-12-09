@@ -50,7 +50,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#3-web-alienweb">3. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
-      • <strong>58.1k req/s</strong> full-stack SSR (11.6x Go, 1.71x Bun), <strong>169.5k req/s</strong> MVCC writes (1.16x Go), <strong>5/5 #1</strong> TechEmpower, <strong>574.8k RPC/s</strong> (beats C), <strong>925</strong> public Lean proofs.
+      • <strong>58.1k req/s</strong> full-stack SSR (11.6x Go, 1.71x Bun), <strong>169.5k req/s</strong> MVCC writes (1.16x Go), <strong>5/5 #1</strong> TechEmpower, <strong>623.1k RPC/s</strong> & <strong>4/4</strong> core sweep vs C, <strong>925</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -140,7 +140,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **15x** smaller than Go (`5.65 MB`) and **28x** smaller than Rust (`10.78 MB`), second only to dynamic C (`66 KB`).
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - **191-module** compiler (**171** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
+  - **192-module** compiler (**172** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 - **Built-in Cryptography:**
   - Zero-dependency post-quantum stack (ML-KEM-768, ML-DSA-65, TLS 1.3) with **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - **1.8x-3.1x** faster than OpenSSL 3.5.9 (up to **4.6x** Go) on 1-core ML-KEM/ML-DSA ([benchmarks](bench/crypto/README.md)).
@@ -433,9 +433,10 @@ $$;
 - **TechEmpower-style 5-endpoint HTTP + AlienDB suite (5/5 #1, [benchmarks](bench/web/techempower/README.md)):**
   - `/json` **357.9k req/s** (**1.60x** Bun, **2.47x** Go), `/db` **276.7k** (**1.45x** Bun), `/fortunes` **215.4k** (**1.90x** Bun, **4.21x** Go), `/queries` **174.8k** (**1.43x** Bun), `/updates` **151.9k** (**1.33x** Bun & Go)
 - **Core API, RPC, SSR, CDC & TLS 1.3 throughput ([benchmarks](bench/web/README.md)):**
-  - **474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node)
-  - **574.8k RPC/s** typed binary RPC (**4.1%** faster than C, **1.17x** Go)
-  - **110.4k pages/s** escaped SSR (**1.23x** C, **18.0x** Go)
+  - **567.0k req/s** JSON API (**1.03x** C, **2.62x** Go, **5.01x** Node)
+  - **623.1k RPC/s** typed binary RPC (**1.11x** C, **1.27x** Go)
+  - **123.8k pages/s** escaped SSR (**1.40x** C, **19.1x** Go; **103.1k** at default 16 KiB nursery, **1.17x** C)
+  - **580.7k req/s** HTTP + 10k KV (**1.14x** C in `RUNS=5` sweep; **630.4k** vs C `653.3k` in sustained 320k A/B)
   - **773.5k patches/s** live CDC (**44%** lower p99 than Go)
   - **105k-114k req/s** direct MVCC reader leases (**30%** less RAM than Go)
   - Native TLS 1.3 + HTTP/2 (**1.28x** Go at **2.64x** less RAM)
@@ -663,7 +664,7 @@ fun view(s: State): Any? {
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 232 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 233 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
@@ -1030,13 +1031,13 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
-- **[Compiler Internals](docs/internals.md):** 191-module compiler (`171` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
+- **[Compiler Internals](docs/internals.md):** 192-module compiler (`172` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 191 Stage-0 compiler sources (`171` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 192 Stage-0 compiler sources (`172` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 15 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
