@@ -26,6 +26,7 @@
   (import ml.exec_rt_cuda :as erc)
   (import ml.plan_lt_fuse :as plf)
   (import ml.plan_recsys_wire :as prw)
+  (import ml.recsys_auto_lower :as ral)
   (import ml.plan_dcn_fuse :as pdf)
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
@@ -893,8 +894,74 @@
               ((eq (car r) 'skip) (lower-dwdb-groups! sess (cdr gs) (cdr r)))
               (t (lower-dwdb-groups! sess (cdr gs) (cdr (cdr r))))))))))
 
-  ;; Pre-lowers the graph outputs that tile one tensor (ml.plan_recsys_wire split groups) and paired
-  ;; LayerNorm dw/db reductions on CUDA.
+  ;; Memoizes one optional f32 Stage-2 gradient output (dw or db), inserting CAST when target dtype is 16-bit.
+  (def- memo-ln-bwd-grad ((st erl/LowerState) (g any) (f32-ref str)) -> erl/LowerState
+    (if (null g)
+      st
+      (let ((gdt (ten/tensor-dtype g)) (gid (ten/tensor-id g)))
+        (if (eq gdt 'f32)
+          (erl/memo-put st gid f32-ref)
+          (let ((ec (erl/emit-op st (cat "CAST " (str gdt) " " f32-ref))))
+            (erl/memo-put (cdr ec) gid (car ec)))))))
+
+  ;; Lowers one 1-pass 16-bit (Swish-)LayerNorm backward match (dx + optional dw, db) via ml.cuda_ln_bwd_warp.
+  (def- lower-ln-bwd-pk-one! ((sess rt/RtSession) (m ral/LnBwdPkMatch) (st erl/LowerState)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let ((rk1 (ensure-wired-ptx! sess st (ral/ln-bwd-pk-s1-key m) (ral/ln-bwd-pk-s1-ptx m) 256)))
+      (if (not (eq (car rk1) 'ok))
+        rk1
+        (let* ((dw (ral/lnbwdpkmatch-dw m))
+               (db (ral/lnbwdpkmatch-db m))
+               (need-s2 (or (not (null dw)) (not (null db))))
+               (rk2 (if need-s2
+                      (ensure-wired-ptx! sess (cdr (cdr rk1)) (ral/ln-bwd-pk-s2-key) (ral/ln-bwd-pk-s2-ptx) 512)
+                      (cons 'ok (cons -1 (cdr (cdr rk1)))))))
+          (if (not (eq (car rk2) 'ok))
+            rk2
+            (let ((ri (lower-tensor-list! sess (list (ral/lnbwdpkmatch-dy m) (ral/lnbwdpkmatch-x m)
+                                                     (ral/lnbwdpkmatch-w m))
+                                          (cdr (cdr rk2)) nil)))
+              (if (eq (car ri) 'err)
+                ri
+                (let* ((refs (car (cdr ri)))
+                       (dt (ral/lnbwdpkmatch-dt m))
+                       (rows (ral/lnbwdpkmatch-rows m))
+                       (cols (ral/lnbwdpkmatch-cols m))
+                       (pn (fx* (ral/ln-bwd-pk-splits m) cols))
+                       (edx (erl/emit-op (cdr (cdr ri)) (cat "ALLOC " (str dt) " " (str (fx* rows cols)) " UNINIT")))
+                       (epw (erl/emit-op (cdr edx) (cat "ALLOC f32 " (str pn) " UNINIT")))
+                       (epb (erl/emit-op (cdr epw) (cat "ALLOC f32 " (str pn) " UNINIT")))
+                       (l1 (erc/fmt-cuda-launch (car (cdr rk1)) (ral/ln-bwd-pk-s1-grid m) '(256 1 1)
+                                                (ral/ln-bwd-pk-s1-args m (car refs) (cadr refs) (at refs 2)
+                                                                       (car edx) (car epw) (car epb))))
+                       (st1 (erl/memo-put (cdr (erl/emit-op (cdr epb) l1))
+                                          (ten/tensor-id (ral/lnbwdpkmatch-dx m)) (car edx))))
+                  (if (not need-s2)
+                    (cons 'ok (cons (car edx) st1))
+                    (let* ((edw (erl/emit-op st1 (cat "ALLOC f32 " (str cols) " UNINIT")))
+                           (edb (erl/emit-op (cdr edw) (cat "ALLOC f32 " (str cols) " UNINIT")))
+                           (l2 (erc/fmt-cuda-launch (car (cdr rk2)) (ral/ln-bwd-pk-s2-grid m) '(512 1 1)
+                                                    (ral/ln-bwd-pk-s2-args m (car epw) (car epb) (car edw) (car edb))))
+                           (st2 (cdr (erl/emit-op (cdr edb) l2)))
+                           (st3 (memo-ln-bwd-grad (memo-ln-bwd-grad st2 dw (car edw)) db (car edb))))
+                      (cons 'ok (cons (car edx) st3))))))))))))
+
+  ;; Lowers every 1-pass (Swish-)LayerNorm backward group in gs (skipping any dx already memoized).
+  (def- lower-ln-bwd-pk-groups! ((sess rt/RtSession) (gs (list ral/LnBwdPkMatch)) (st erl/LowerState))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null gs)
+      (cons 'ok (cons nil st))
+      (let ((g (car gs)))
+        (if (has (erl/lowerstate-memo st) (ten/tensor-id (ral/lnbwdpkmatch-dx g)))
+          (lower-ln-bwd-pk-groups! sess (cdr gs) st)
+          (let ((r (lower-ln-bwd-pk-one! sess g st)))
+            (cond
+              ((eq (car r) 'err) r)
+              ((eq (car r) 'skip) (lower-ln-bwd-pk-groups! sess (cdr gs) (cdr r)))
+              (t (lower-ln-bwd-pk-groups! sess (cdr gs) (cdr (cdr r))))))))))
+
+  ;; Pre-lowers the graph outputs that tile one tensor (ml.plan_recsys_wire split groups), 1-pass 16-bit
+  ;; (Swish-)LayerNorm backward groups, and paired LayerNorm dw/db reductions on CUDA.
   (def- lower-output-splits! ((sess rt/RtSession) (outputs (list ten/Tensor)) (st erl/LowerState)) -> (pair sym any)
     (!io !fs !net !try)
     (if (erl/lowerstate-is-cuda st)
@@ -903,7 +970,11 @@
           rs
           (let* ((st1 (cdr (cdr rs))) (fz (erl/lowerstate-fz st1)))
             (if (pairp fz)
-              (lower-dwdb-groups! sess (prw/dwdb-groups outputs fz (erl/lowerstate-memo st1)) st1)
+              (let ((rl (lower-ln-bwd-pk-groups! sess (ral/ln-bwd-pk-groups outputs fz (erl/lowerstate-memo st1)) st1)))
+                (if (eq (car rl) 'err)
+                  rl
+                  (let ((st2 (cdr (cdr rl))))
+                    (lower-dwdb-groups! sess (prw/dwdb-groups outputs fz (erl/lowerstate-memo st2)) st2))))
               (cons 'ok (cons nil st1))))))
       (cons 'ok (cons nil st))))
 
