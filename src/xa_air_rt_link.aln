@@ -360,6 +360,7 @@
         ("fd_pread_u8" 3) ("fd_pwrite_u8" 5)
         ("fd_fdatasync" 1) ("fd_ftruncate" 2) ("fd_fallocate" 3) ("fd_fallocate_keep_size" 3)
         ("fd_pwrite_u8_slice" 5 "rt_b_fd_pwrite_u8") ("crc32c_u8_vec" 4) ("crc32c_str" 4)
+        ("crc32_ieee_u8_vec" 4) ("crc32_ieee_str" 4) ("adler32_update" 4) ("adler32_combine" 3)
         ("fd_fsync_dir" 1) ("fd_flock" 2)
         ("fd_mmap_ro" 3) ("fd_munmap" 1) ("fd_mmap_len" 1)
         ("fd_mmap_read_u8" 3) ("fd_mmap_read_i64" 2)

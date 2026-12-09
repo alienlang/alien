@@ -25357,6 +25357,10 @@
     ((equal hn "fd-pwrite-u8-slice") (list 5 5  "rt_b_fd_pwrite_u8" "fs-rw"))
     ((equal hn "crc32c-u8-vec")    (list 4 4  "rt_b_crc32c_u8_vec" nil))
     ((equal hn "crc32c-str")       (list 4 4  "rt_b_crc32c_str" nil))
+    ((equal hn "crc32-ieee-u8-vec") (list 4 4 "rt_b_crc32_ieee_u8_vec" nil))
+    ((equal hn "crc32-ieee-str")    (list 4 4 "rt_b_crc32_ieee_str" nil))
+    ((equal hn "adler32-update")    (list 4 4 "rt_b_adler32_update" nil))
+    ((equal hn "adler32-combine")   (list 3 3 "rt_b_adler32_combine" nil))
     ((equal hn "fd-fdatasync")     (list 1 1  "rt_b_fd_fdatasync" "fs-rw"))
     ((equal hn "fd-ftruncate")     (list 2 2  "rt_b_fd_ftruncate" "fs-rw"))
     ((equal hn "fd-fallocate")     (list 3 3  "rt_b_fd_fallocate" "fs-rw"))
@@ -57844,6 +57848,7 @@
         ("fd_pread_u8" 3) ("fd_pwrite_u8" 5)
         ("fd_fdatasync" 1) ("fd_ftruncate" 2) ("fd_fallocate" 3) ("fd_fallocate_keep_size" 3)
         ("fd_pwrite_u8_slice" 5 "rt_b_fd_pwrite_u8") ("crc32c_u8_vec" 4) ("crc32c_str" 4)
+        ("crc32_ieee_u8_vec" 4) ("crc32_ieee_str" 4) ("adler32_update" 4) ("adler32_combine" 3)
         ("fd_fsync_dir" 1) ("fd_flock" 2)
         ("fd_mmap_ro" 3) ("fd_munmap" 1) ("fd_mmap_len" 1)
         ("fd_mmap_read_u8" 3) ("fd_mmap_read_i64" 2)
@@ -102257,11 +102262,17 @@
 ;;;   (xa-air-rt-w1f-data)     -> list of Alien-S v2 (data ...) forms
 ;;;   (xa-air-rt-w1f-routines) -> list of Alien-S v2 (routine ...) forms
 
-;; Returns static data forms: the fd I/O error message and the 4 KiB CRC32C slicing table.
+;; Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
+;; 8 KiB native slicing-by-8 IEEE CRC-32 table, and the lazy media HW capability flag word.
 (def xa-air-rt-w1f-data ()
   (list
     '(data "rt_d_w1f_bad_u8v" "string" "fd-*: expected u8-vec")
-    (list 'data "rt_d_w1f_crc32c_tab" "raw" (xa-air-rt-w1f-crc-table-bytes))))
+    '(data "rt_d_w1f_bad_adler_state" "string" "adler32-*: non-canonical state (expected a, b in 0..65520)")
+    '(data "rt_d_w1f_bad_adler_len" "string" "adler32-combine: len2 must be non-negative")
+    '(data "rt_d_w1f_media_hw_flags" "raw" (0 0 0 0 0 0 0 0))
+    (list 'data "rt_d_w1f_crc32c_tab" "raw" (xa-air-rt-w1f-crc-table-bytes))
+    (list 'data "rt_d_w1f_crc32_ieee_t0" "raw" (xa-air-rt-w1f-crc-ieee-t0-bytes))
+    (list 'data "rt_d_w1f_crc32_ieee_s8" "raw" (xa-air-rt-w1f-crc-ieee-s8-bytes))))
 
 ;; Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
 ;; Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
@@ -102677,7 +102688,339 @@
            (let ((crc i64 (call "rt_crc32c_raw" seed base blen)))
              (ret (fix-word (shl crc 3)))))))))
 
-;; Assembles all fd I/O and CRC32C routines into one flat list for the runtime linker.
+;; Fold 8 reflected IEEE 802.3 CRC-32 (polynomial 0xEDB88320) shift steps into c, for build-time tables.
+(def xa-air-rt-w1f-crc-ieee-steps (c k)
+  (if (fx>= k 8)
+    c
+    (xa-air-rt-w1f-crc-ieee-steps (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx+ k 1))))
+
+;; Build the 256-entry base IEEE CRC-32 table T0 (byte -> CRC) as a list, accumulating in reverse.
+(def xa-air-rt-w1f-crc-ieee-t0 (i acc)
+  (if (fx>= i 256)
+    (reverse acc)
+    (xa-air-rt-w1f-crc-ieee-t0 (fx+ i 1) (cons (xa-air-rt-w1f-crc-ieee-steps i 0) acc))))
+
+;; Return the compact 1 KiB IEEE CRC-32 table T0 (256 LE u32s) for wasm32 so web/WASI bundles stay lean.
+(def xa-air-rt-w1f-crc-ieee-t0-bytes ()
+  (reverse (xa-air-rt-w1f-crc-le-bytes (xa-air-rt-w1f-crc-ieee-t0 0 nil) nil)))
+
+;; Return the 8 KiB slicing-by-8 IEEE CRC-32 table (T0..T7, 256 LE u32 each) for the native portable fallback.
+(def xa-air-rt-w1f-crc-ieee-s8-bytes ()
+  (let* ((t0 (xa-air-rt-w1f-crc-ieee-t0 0 nil))
+         (t0v (apply vec t0))
+         (t1 (xa-air-rt-w1f-crc-next t0 t0v nil))
+         (t2 (xa-air-rt-w1f-crc-next t1 t0v nil))
+         (t3 (xa-air-rt-w1f-crc-next t2 t0v nil))
+         (t4 (xa-air-rt-w1f-crc-next t3 t0v nil))
+         (t5 (xa-air-rt-w1f-crc-next t4 t0v nil))
+         (t6 (xa-air-rt-w1f-crc-next t5 t0v nil))
+         (t7 (xa-air-rt-w1f-crc-next t6 t0v nil)))
+    (->> nil
+      (xa-air-rt-w1f-crc-le-bytes t0)
+      (xa-air-rt-w1f-crc-le-bytes t1)
+      (xa-air-rt-w1f-crc-le-bytes t2)
+      (xa-air-rt-w1f-crc-le-bytes t3)
+      (xa-air-rt-w1f-crc-le-bytes t4)
+      (xa-air-rt-w1f-crc-le-bytes t5)
+      (xa-air-rt-w1f-crc-le-bytes t6)
+      (xa-air-rt-w1f-crc-le-bytes t7)
+      reverse)))
+
+;; Hardware leaf stubs for IEEE CRC-32 and Adler-32: replaced by hand-assembled PCLMULQDQ / AVX2 / SSSE3 leaves on
+;; x86-64 SysV (`x64-hw-leaf`) and PMULL / NEON leaves on AArch64 (`a64-media-hw`); portable stubs elsewhere.
+(def xa-air-rt-w1f-media-hw-probe-routine ()
+  '(routine "rt_media_hw_probe" ((envp i64)) -> (i64)
+     (attrs noguard noinline x64-hw-leaf a64-media-hw)
+     (ret 1)))
+
+;; Hardware IEEE CRC-32 leaf stub (len >= 64, len % 16 == 0): PCLMULQDQ on x86-64 SysV, PMULL on AArch64.
+(def xa-air-rt-w1f-crc32-ieee-hw-routine ()
+  '(routine "rt_crc32_ieee_hw" ((seed i64) (base i64) (len i64)) -> (i64)
+     (attrs noguard noinline x64-hw-leaf a64-media-hw)
+     (ret 0)))
+
+;; Hardware Adler-32 leaf stub (len % 32 == 0 for AVX2 mode 2; len % 16 == 0 for SSSE3/NEON mode 1).
+(def xa-air-rt-w1f-adler32-hw-routine ()
+  '(routine "rt_adler32_hw" ((state i64) (base i64) (len i64) (mode i64)) -> (i64)
+     (attrs noguard noinline x64-hw-leaf a64-media-hw)
+     (ret 0)))
+
+;; Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
+;; bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+(def xa-air-rt-w1f-media-hw-flags-routine ()
+  '(routine "rt_w1f_media_hw_flags" () -> (i64)
+     (attrs noguard)
+     (impl
+       (wasm32 (ret 1))
+       (windows (ret 1))
+       (apple (ret (if (== (arch-id) 1) 7 1)))
+       (portable
+         (let* ((p ptr (i64->ptr (val->i64 (data "rt_d_w1f_media_hw_flags"))))
+                (f i64 (load i64 p 0)))
+           (if (!= f 0) (ret f))
+           (let ((v i64 (call "rt_media_hw_probe" (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))))
+             (store i64 p 0 v)
+             (ret v)))))))
+
+;; Portable IEEE 802.3 CRC-32 over raw bytes: compact 1 KiB T0 table on wasm32 (4-byte unrolled Sarwate loop),
+;; 8 KiB slicing-by-8 table on native targets, followed by a byte tail loop.
+(def xa-air-rt-w1f-crc32-ieee-sw-routine ()
+  '(routine "rt_crc32_ieee_sw" ((seed i64) (base i64) (len i64)) -> (i64)
+     (attrs noguard)
+     (impl
+       (wasm32
+         (let* ((crc i64 (xor (and seed 4294967295) 4294967295))
+                (tab i64 (val->i64 (data "rt_d_w1f_crc32_ieee_t0")))
+                (p i64 base)
+                (end i64 (+ base len))
+                (lim4 i64 (- end 3)))
+           (while (< p lim4)
+             (set! crc (xor crc (zext i64 (load i32 (i64->ptr p) 0))))
+             (set! crc (xor (shr crc 8) (zext i64 (load i32 (i64->ptr tab) (shl (and crc 255) 2)))))
+             (set! crc (xor (shr crc 8) (zext i64 (load i32 (i64->ptr tab) (shl (and crc 255) 2)))))
+             (set! crc (xor (shr crc 8) (zext i64 (load i32 (i64->ptr tab) (shl (and crc 255) 2)))))
+             (set! crc (xor (shr crc 8) (zext i64 (load i32 (i64->ptr tab) (shl (and crc 255) 2)))))
+             (set! p (+ p 4)))
+           (while (< p end)
+             (let ((b i64 (zext i64 (load i8 (i64->ptr p) 0))))
+               (set! crc (xor (shr crc 8) (zext i64 (load i32 (i64->ptr tab) (shl (and (xor crc b) 255) 2)))))
+               (set! p (+ p 1))))
+           (ret (xor (and crc 4294967295) 4294967295))))
+       (portable
+         (let* ((crc i64 (xor (and seed 4294967295) 4294967295))
+                (tbase i64 (val->i64 (data "rt_d_w1f_crc32_ieee_s8")))
+                (p i64 base)
+                (end i64 (+ base len))
+                (lim8 i64 (- end 7)))
+           (while (< p lim8)
+             (let* ((w i64 (load i64 (i64->ptr p) 0))
+                    (lo i64 (xor crc (and w 4294967295)))
+                    (hi i64 (shr w 32))
+                    (c7 i64 (zext i64 (load i32 (i64->ptr (+ tbase (shl (and lo 255) 2))) 7168)))
+                    (c6 i64 (zext i64 (load i32 (i64->ptr (+ tbase (shl (and (shr lo 8) 255) 2))) 6144)))
+                    (c5 i64 (zext i64 (load i32 (i64->ptr (+ tbase (shl (and (shr lo 16) 255) 2))) 5120)))
+                    (c4 i64 (zext i64 (load i32 (i64->ptr (+ tbase (shl (and (shr lo 24) 255) 2))) 4096)))
+                    (c3 i64 (zext i64 (load i32 (i64->ptr (+ tbase (shl (and hi 255) 2))) 3072)))
+                    (c2 i64 (zext i64 (load i32 (i64->ptr (+ tbase (shl (and (shr hi 8) 255) 2))) 2048)))
+                    (c1 i64 (zext i64 (load i32 (i64->ptr (+ tbase (shl (and (shr hi 16) 255) 2))) 1024)))
+                    (c0 i64 (zext i64 (load i32 (i64->ptr (+ tbase (shl (and (shr hi 24) 255) 2))) 0))))
+               (set! crc (xor (xor (xor c7 c6) (xor c5 c4)) (xor (xor c3 c2) (xor c1 c0))))
+               (set! p (+ p 8))))
+           (while (< p end)
+             (let ((b i64 (zext i64 (load i8 (i64->ptr p) 0))))
+               (set! crc (xor (shr crc 8) (zext i64 (load i32 (i64->ptr (+ tbase (shl (and (xor crc b) 255) 2))) 0))))
+               (set! p (+ p 1))))
+           (ret (xor (and crc 4294967295) 4294967295)))))))
+
+;; IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ / PMULL leaf for >= 64 B spans (processing a
+;; multiple of 16 bytes) plus portable tail, or portable slicing-by-8 / wasm32 table directly.
+(def xa-air-rt-w1f-crc32-ieee-raw-routine ()
+  '(routine "rt_crc32_ieee_raw" ((seed i64) (base i64) (len i64)) -> (i64)
+     (attrs noguard)
+     (impl
+       (wasm32 (tailcall "rt_crc32_ieee_sw" seed base len))
+       (windows (tailcall "rt_crc32_ieee_sw" seed base len))
+       (portable
+         (if (< len 64)
+           (tailcall "rt_crc32_ieee_sw" seed base len))
+         (let ((f i64 (call "rt_w1f_media_hw_flags")))
+           (if (!= (and f 2) 0)
+             (let* ((n16 i64 (and len -16))
+                    (crc i64 (call "rt_crc32_ieee_hw" (and seed 4294967295) base n16))
+                    (rem i64 (- len n16)))
+               (if (== rem 0) (ret crc))
+               (tailcall "rt_crc32_ieee_sw" crc (+ base n16) rem)))
+           (tailcall "rt_crc32_ieee_sw" seed base len))))))
+
+;; Pure IEEE 802.3 CRC-32 builtin for u8-vec: (crc32-ieee-u8-vec seed buf off len) -> i64.
+(def xa-air-rt-w1f-crc32-ieee-u8-vec-routine ()
+  '(routine "rt_b_crc32_ieee_u8_vec" ((seed_v val) (buf_v val) (off_v val) (len_v val)) -> (val)
+     (attrs noguard)
+     (let ((bw i64 (val->i64 buf_v)))
+       (if (!= (and bw 7) 5)
+         (progn (call-void "rt_fatal_str" (data "rt_d_w1f_bad_u8v")) (ret (nil))))
+       (let ((vp ptr (i64->ptr (- bw 5))))
+         (if (!= (and (load i64 vp 0) 248) 248)
+           (progn (call-void "rt_fatal_str" (data "rt_d_w1f_bad_u8v")) (ret (nil))))
+         (if (or (!= (and (val->i64 seed_v) 7) 0) (!= (and (val->i64 off_v) 7) 0)
+                 (!= (and (val->i64 len_v) 7) 0))
+           (progn (call-void "rt_err_not_num") (ret (nil))))
+         (let* ((vlen i64 (load i64 vp 8))
+                (seed i64 (sar (val->i64 seed_v) 3))
+                (off i64 (sar (val->i64 off_v) 3))
+                (blen i64 (sar (val->i64 len_v) 3)))
+           (if (or (< off 0) (< blen 0) (u> (+ off blen) vlen))
+             (progn (call-void "rt_prim_oob") (ret (nil))))
+           (if (== blen 0)
+             (ret (fix-word (shl (and seed 4294967295) 3))))
+           (if (== (tc-load sandbox) 2)
+             (call-void "rt_w1d_sb_charge" (+ 1 (shr blen 6))))
+           (let* ((base i64 (+ (- (val->i64 buf_v) 5) 16 off))
+                  (crc i64 (call "rt_crc32_ieee_raw" seed base blen)))
+             (ret (fix-word (shl crc 3)))))))))
+
+;; Pure IEEE 802.3 CRC-32 builtin for str: (crc32-ieee-str seed s off len) -> i64.
+(def xa-air-rt-w1f-crc32-ieee-str-routine ()
+  '(routine "rt_b_crc32_ieee_str" ((seed_v val) (s_v val) (off_v val) (len_v val)) -> (val)
+     (attrs noguard)
+     (let ((sw i64 (val->i64 s_v)))
+       (if (!= (and sw 7) 2)
+         (progn (call-void "rt_err_not_str") (ret (nil))))
+       (if (or (!= (and (val->i64 seed_v) 7) 0) (!= (and (val->i64 off_v) 7) 0)
+               (!= (and (val->i64 len_v) 7) 0))
+         (progn (call-void "rt_err_not_num") (ret (nil))))
+       (let* ((sp ptr (i64->ptr (- sw 2)))
+              (slen i64 (load i64 sp 8))
+              (seed i64 (sar (val->i64 seed_v) 3))
+              (off i64 (sar (val->i64 off_v) 3))
+              (blen i64 (sar (val->i64 len_v) 3)))
+         (if (or (< off 0) (< blen 0) (u> (+ off blen) slen))
+           (progn (call-void "rt_prim_oob") (ret (nil))))
+         (if (== blen 0)
+           (ret (fix-word (shl (and seed 4294967295) 3))))
+         (if (== (tc-load sandbox) 2)
+           (call-void "rt_w1d_sb_charge" (+ 1 (shr blen 6))))
+         (let* ((base i64 (+ (- (val->i64 s_v) 2) 16 off))
+                (crc i64 (call "rt_crc32_ieee_raw" seed base blen)))
+           (ret (fix-word (shl crc 3))))))))
+
+;; Portable RFC 1950 Adler-32 over raw bytes with NMAX=5552 deferred modulo and 16-byte unrolled inner loop.
+(def xa-air-rt-w1f-adler32-sw-routine ()
+  '(routine "rt_adler32_sw" ((state i64) (base i64) (len i64)) -> (i64)
+     (attrs noguard)
+     (let ((a i64 (and state 65535))
+           (b i64 (shr state 16))
+           (p i64 base)
+           (rem i64 len))
+       (while (> rem 0)
+         (let ((k i64 (if (< rem 5552) rem 5552)))
+           (set! rem (- rem k))
+           (while (>= k 16)
+             (let ((q ptr (i64->ptr p)))
+               (set! a (+ a (zext i64 (load i8 q 0)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 1)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 2)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 3)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 4)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 5)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 6)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 7)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 8)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 9)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 10)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 11)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 12)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 13)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 14)))) (set! b (+ b a))
+               (set! a (+ a (zext i64 (load i8 q 15)))) (set! b (+ b a)))
+             (set! p (+ p 16))
+             (set! k (- k 16)))
+           (while (> k 0)
+             (set! a (+ a (zext i64 (load i8 (i64->ptr p) 0))))
+             (set! b (+ b a))
+             (set! p (+ p 1))
+             (set! k (- k 1)))
+           (set! a (urem a 65521))
+           (set! b (urem b 65521))))
+       (ret (or (shl b 16) a)))))
+
+;; Adler-32 dispatcher over raw bytes: AVX2 32B/iter or SSSE3 16B/iter on x86-64 SysV, NEON 16B/iter on AArch64,
+;; and portable 16-unrolled NMAX=5552 loop for tails and other targets.
+(def xa-air-rt-w1f-adler32-raw-routine ()
+  '(routine "rt_adler32_raw" ((state i64) (base i64) (len i64)) -> (i64)
+     (attrs noguard)
+     (impl
+       (wasm32 (tailcall "rt_adler32_sw" state base len))
+       (windows (tailcall "rt_adler32_sw" state base len))
+       (aarch64
+         (if (< len 16)
+           (tailcall "rt_adler32_sw" state base len))
+         (let ((f i64 (call "rt_w1f_media_hw_flags")))
+           (if (!= (and f 4) 0)
+             (let* ((n16 i64 (and len -16))
+                    (st i64 (call "rt_adler32_hw" state base n16 1))
+                    (rem i64 (- len n16)))
+               (if (== rem 0) (ret st))
+               (tailcall "rt_adler32_sw" st (+ base n16) rem)))
+           (tailcall "rt_adler32_sw" state base len)))
+       (portable
+         (if (< len 16)
+           (tailcall "rt_adler32_sw" state base len))
+         (let ((f i64 (call "rt_w1f_media_hw_flags")))
+           (if (and (!= (and f 4) 0) (>= len 32))
+             (let* ((n32 i64 (and len -32))
+                    (st i64 (call "rt_adler32_hw" state base n32 2))
+                    (rem i64 (- len n32)))
+               (if (== rem 0) (ret st))
+               (tailcall "rt_adler32_sw" st (+ base n32) rem)))
+           (if (!= (and f 8) 0)
+             (let* ((n16 i64 (and len -16))
+                    (st i64 (call "rt_adler32_hw" state base n16 1))
+                    (rem i64 (- len n16)))
+               (if (== rem 0) (ret st))
+               (tailcall "rt_adler32_sw" st (+ base n16) rem)))
+           (tailcall "rt_adler32_sw" state base len))))))
+
+;; Pure RFC 1950 Adler-32 update builtin for str and u8-vec slices: (adler32-update adler s off len) -> i64.
+;; Validates canonical state (a, b in 0..65520, no stray high bits) and bounds even when len == 0.
+(def xa-air-rt-w1f-adler32-update-routine ()
+  '(routine "rt_b_adler32_update" ((adler_v val) (s_v val) (off_v val) (len_v val)) -> (val)
+     (attrs noguard)
+     (let* ((sw i64 (val->i64 s_v))
+            (tg i64 (and sw 7))
+            (slen i64 0)
+            (poff i64 14))
+       (if (== tg 2)
+         (set! slen (load i64 (i64->ptr (- sw 2)) 8))
+         (if (and (== tg 5) (== (and (load i64 (i64->ptr (- sw 5)) 0) 248) 248))
+           (progn (set! slen (load i64 (i64->ptr (- sw 5)) 8)) (set! poff 11))
+           (progn (call-void "rt_err_type") (ret (nil)))))
+       (if (or (!= (and (val->i64 adler_v) 7) 0) (!= (and (val->i64 off_v) 7) 0)
+               (!= (and (val->i64 len_v) 7) 0))
+         (progn (call-void "rt_err_not_num") (ret (nil))))
+       (let* ((state i64 (sar (val->i64 adler_v) 3))
+              (off i64 (sar (val->i64 off_v) 3))
+              (blen i64 (sar (val->i64 len_v) 3)))
+         (if (or (u> state 4294967295) (>= (and state 65535) 65521) (>= (shr state 16) 65521))
+           (progn (call-void "rt_fatal_str" (data "rt_d_w1f_bad_adler_state")) (ret (nil))))
+         (if (or (< off 0) (< blen 0) (u> (+ off blen) slen))
+           (progn (call-void "rt_prim_oob") (ret (nil))))
+         (if (== blen 0)
+           (ret adler_v))
+         (if (== (tc-load sandbox) 2)
+           (call-void "rt_w1d_sb_charge" (+ 1 (shr blen 6))))
+         (let* ((base i64 (+ (+ (val->i64 s_v) poff) off))
+                (res i64 (call "rt_adler32_raw" state base blen)))
+           (ret (fix-word (shl res 3))))))))
+
+;; Pure RFC 1950 Adler-32 combine builtin: (adler32-combine adler1 adler2 len2) -> i64.
+;; Requires canonical adler1/adler2 (a, b in 0..65520) and non-negative fixnum len2 (no 0xffffffff sentinel).
+(def xa-air-rt-w1f-adler32-combine-routine ()
+  '(routine "rt_b_adler32_combine" ((a1_v val) (a2_v val) (len2_v val)) -> (val)
+     (attrs noguard)
+     (if (or (!= (and (val->i64 a1_v) 7) 0) (!= (and (val->i64 a2_v) 7) 0)
+             (!= (and (val->i64 len2_v) 7) 0))
+       (progn (call-void "rt_err_not_num") (ret (nil))))
+     (let* ((s1 i64 (sar (val->i64 a1_v) 3))
+            (s2 i64 (sar (val->i64 a2_v) 3))
+            (len2 i64 (sar (val->i64 len2_v) 3)))
+       (if (or (u> s1 4294967295) (>= (and s1 65535) 65521) (>= (shr s1 16) 65521)
+               (u> s2 4294967295) (>= (and s2 65535) 65521) (>= (shr s2 16) 65521))
+         (progn (call-void "rt_fatal_str" (data "rt_d_w1f_bad_adler_state")) (ret (nil))))
+       (if (< len2 0)
+         (progn (call-void "rt_fatal_str" (data "rt_d_w1f_bad_adler_len")) (ret (nil))))
+       (let* ((rem i64 (urem len2 65521))
+              (a1 i64 (and s1 65535))
+              (sum2 i64 (urem (* rem a1) 65521))
+              (sum1 i64 (+ (+ a1 (and s2 65535)) 65520)))
+         (set! sum2 (- (+ (+ (+ sum2 (shr s1 16)) (shr s2 16)) 65521) rem))
+         (if (>= sum1 131042) (set! sum1 (- sum1 131042)))
+         (if (>= sum1 65521) (set! sum1 (- sum1 65521)))
+         (if (>= sum2 131042) (set! sum2 (- sum2 131042)))
+         (if (>= sum2 65521) (set! sum2 (- sum2 65521)))
+         (ret (fix-word (shl (or (shl sum2 16) sum1) 3)))))))
+
+;; Assembles all fd I/O, CRC32C, IEEE CRC-32, and Adler-32 routines into one flat list for the runtime linker.
 (def xa-air-rt-w1f-routines ()
   (list (xa-air-rt-w1f-open-flags-routine)
         (xa-air-rt-w1f-fd-open-routine)
@@ -102698,7 +103041,19 @@
         (xa-air-rt-w1f-crc32c-sw-routine)
         (xa-air-rt-w1f-crc32c-raw-routine)
         (xa-air-rt-w1f-crc32c-u8-vec-routine)
-        (xa-air-rt-w1f-crc32c-str-routine)))
+        (xa-air-rt-w1f-crc32c-str-routine)
+        (xa-air-rt-w1f-media-hw-probe-routine)
+        (xa-air-rt-w1f-crc32-ieee-hw-routine)
+        (xa-air-rt-w1f-adler32-hw-routine)
+        (xa-air-rt-w1f-media-hw-flags-routine)
+        (xa-air-rt-w1f-crc32-ieee-sw-routine)
+        (xa-air-rt-w1f-crc32-ieee-raw-routine)
+        (xa-air-rt-w1f-crc32-ieee-u8-vec-routine)
+        (xa-air-rt-w1f-crc32-ieee-str-routine)
+        (xa-air-rt-w1f-adler32-sw-routine)
+        (xa-air-rt-w1f-adler32-raw-routine)
+        (xa-air-rt-w1f-adler32-update-routine)
+        (xa-air-rt-w1f-adler32-combine-routine)))
 
 ;;; xa_air_rt_w1_uring.aln -- Wave 1 read-only mmap handles and io_uring batch I/O primitives
 ;;; Pure vanilla Stage-0 English32 ALIEN (xa-air-rt-w1u-* prefix, zero non-tail self-recursion)
@@ -118709,12 +119064,12 @@ cF A11 ^5CmB !cF0 #RA @cB VhUilrGAINI7YgUi9BPSJmPuBAAAAsuHm9wHEBAAI1IcBE0uKAAAAg
 
 ;; BEGIN GENERATED AIR-M4B RUNTIME sys
 ;; Regenerate with make templates (tests/run_air_m4b_gen_templates.aln); never edit or merge by hand.
-;; Templates for 304 of 304 sys portable runtime routines (4 with an -O2 variant).
+;; Templates for 316 of 316 sys portable runtime routines (4 with an -O2 variant).
 ;; Returns the x86-64 template table for the sys portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-sys ()
-  "rt_rem_slot rt_w1s_rem_grow_and_push rt_arena_unwind_to rt_gc_scan_obj rt_w1s_gc_scan_obj_2gen rt_gc_run rt_w1s_ring_ok rt_w1s_ring_leave rt_gc_oom rt_w1s_sync_arenas rt_w1s_thp_hint_heap rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_sweep_syms_2gen rt_w1s_fut_weak_sweep rt_w1s_nursery_unmap rt_w1s_nursery_next_end rt_w1s_gc_scan_minor_loop rt_w1s_ring_cap rt_w1s_gc_scan_all_roots rt_w1s_sbin_sweep rt_w1s_nursery_soft_end rt_w1s_old_trim rt_w1s_old_keep rt_w1s_gc_scan_major_loop rt_w1s_gc_scan_major_loop_sbin rt_w1s_req_room rt_gc_grow_for rt_gc_entry rt_alloc_clo rt_alloc rt_prim_oob rt_sb_stack_err rt_w1s_err_arity_val rt_err_arity rt_b_funcall rt_call_clo rt_b_apply rt_w1s_apply rt_w1s_large_apply_kind rt_err_notfn rt_b_add rt_b_mul rt_b_list rt_b_vec rt_b_append rt_b_string_append rt_d_w1s_ap_post rt_str_append2 rt_fatal_str rt_clo_name rt_d_w1s_ap_pre xstr_16 xstr_17 rt_w1s_apply_slow rt_w1s_sb_tick rt_d_ef_aplist rt_err_expects rt_variadic_add rt_variadic_mul rt_variadic_list rt_variadic_append rt_variadic_string_append rt_call_clo_vec xstr_71 rt_apply_tp rt_b_caar rt_b_car rt_b_cadr rt_b_cdr rt_b_cdar rt_b_cddr rt_w1s_member_slow rt_w1d_key_eq rt_b_member rt_w1s_assoc_slow rt_b_assoc rt_w1s_rev_copy_slow rt_sandbox_tick rt_b_cons rt_w1s_rev_copy rt_fbip_reverse rt_b_reverse rt_fbip_vec_set rt_b_vec_set rt_w1s_fbip_vec_set_old rt_prim_oob_val rt_err_arena_depth rt_d_w1s_arena_depth xstr_2 rt_w1s_fatal_sb_mem rt_d_w1s_sb_mem rt_w1s_rem_try_grow rt_arena_enter rt_arena_unwind_to_depth rt_w1s_rlim_inf rt_w1s_thp_hint rt_opt_sbworker rt_w1s_map_nursery rt_nur_rsv_base rt_nur_rsv_end rt_w1s_init_heap rt_sym_buckets rt_w1s_prefault_init rt_hash_seed rt_w1s_arena_grow rt_w1s_nursery_shrink rt_w1s_arena_do_reset rt_w1s_old_try_init rt_old_alloc rt_w1s_arena_evac_copy rt_w1s_arena_evac_val rt_w1s_arena_evac_abort rt_w1s_evac_slots rt_w1s_evac_unfwd rt_w1s_remset_ptr_obj_p rt_arena_exit_mv rt_w1s_arena_reset_ret rt_w1s_arena_exit_evac rt_w1s_arena_exit_remchk rt_w1s_arena_exit_dirty rt_w1s_arena_shrink_ret rt_arena_exit rt_w1s_sbin_bytes rt_w1s_sbin_slot rt_w1s_sbin_reindex rt_w1s_sbin_mark_in rt_w1s_sbin_mark rt_w2p_sbin_drop rt_w1s_fut_release_blk rt_w1s_fut_weak_reg_tc rt_div_zero rt_w1s_fut_weak_reg rt_w1s_fut_weak_unreg rt_w1s_fut_drain_final rt_w1s_fut_weak_release_all rt_w1s_fut_weak_unmap_tab rt_w1s_gc_copy_2gen rt_w1s_gc_scan_range_2gen rt_w1s_gc_copy_nursery rt_w1s_gc_scan_range_minor rt_w1s_gc_scan_obj_minor rt_static_roots_start rt_static_roots_end xa_mut_globals_start xa_mut_globals_end rt_const_frozen xa_const_globals_start xa_const_globals_end rt_weak_swept rt_multicore_active rt_w2p_sym_sweep_table rt_w1s_perm_alloc rt_perm_ptr rt_perm_end rt_perm_lock rt_w1s_perm_alloc_grow_try_nolock rt_w1s_perm_alloc_grow_nolock rt_w1s_freeze_xf_leaf rt_w1s_freeze_copy_nolock rt_w1s_freeze_wl_grow rt_w1s_freeze_val_nolock rt_w1s_freeze_val rt_w1s_fwd_range rt_w1s_fwd_all_roots rt_w1s_fwd_obj rt_w1s_promote_init_prefix rt_w2s_nursery_soft_init rt_w2p_sym_young_clear rt_freeze_const_globals rt_val_t rt_w1s_prefault_nursery rt_sigaction_ign_pipe rt_w1s_sig_dfl_child rt_init_main_stk rt_cli_argv rt_main_stk_limit rt_cli_envp rt_b_cli_args rt_user_cli_list rt_w1s_chk_cap rt_b_sys_argv rt_w1s_str_from_cstr rt_cli_argc rt_w1s_env_old_va_cap rt_semi_size rt_w1s_io_err rt_d_w1s_io rt_sb_cap_err rt_w1s_str_check_no_nul rt_err_not_str rt_w1s_file_str_storage rt_w1s_str_alloc_large rt_d_empty rt_val_empty_str rt_w1s_str_from_buf rt_str_alloc rt_w1s_write_all_chk rt_w1s_out_oflags rt_w1s_trunc_tail rt_w1s_stat_fd rt_w1s_mmap_anon rt_w1s_grow_buf rt_w1s_read_stream rt_d_w1s_rf_toolarge xstr_35 rt_w1s_stat_at rt_w1s_fstatat_out rt_w1s_stat_path rt_b_read_file rt_b_write_file rt_b_append_file rt_b_mmap_file rt_d_w1s_mmf_notreg rt_d_w1s_sb_mmap xstr_30 xstr_31 rt_w1s_rl_lookahead rt_w1s_rl_poison rt_w1s_proc_unlock rt_rl_stdin_poison rt_proc_tab rt_w1s_proc_lock rt_w1s_fd_read_line rt_d_w1s_rl_toolarge rt_sandbox_mem_err xstr_60 rt_b_read_line rt_w1s_unpack_i64pair rt_w1s_unpack_chunks rt_b_write_elf_raw rt_err_not_num rt_err_pair rt_b_sys_stat rt_i64_to_val rt_b_sys_lstat rt_b_sys_readlink rt_b_sys_getcwd rt_b_write_stdout rt_b_sys_fd_read_bytes rt_pal_read rt_pal_munmap rt_pal_mmap_anon rt_val_to_raw_i64 rt_b_sys_fd_write_bytes rt_err_type rt_pal_write rt_b_sys_mkdir rt_b_sys_rename rt_b_sys_unlink rt_b_sys_readdir rt_w1s_close_gt2 rt_w1s_exec_fail_p rt_w1s_exec_fail_text rt_d_w1s_sexec_pre rt_d_w1s_sexec_post2 rt_d_w1s_sexec_post xstr_18 rt_w1s_exec_try_pfx rt_w1s_argv_build rt_d_w1s_argv_big rt_d_w1s_argv_bytes xstr_19 rt_b_sys_exec rt_d_w1s_usrbin rt_d_w1s_bin rt_d_w1s_usrlocbin rt_write_cstr rt_write_all rt_d_nl xstr_186 xstr_187 xstr_188 xstr_189 xstr_190 xstr_191 xstr_192 rt_b_sys_random_bytes rt_w1s_ux_sb_chk rt_w1s_ux_lock rt_ux_fd_lock rt_w1s_ux_unlock rt_w1s_ux_fd_publish rt_unix_fd_tab rt_ux_fd_generation rt_w1s_ux_fd_get rt_w1s_fill_sockaddr rt_w1s_now_ns rt_w1s_ppoll_fd rt_b_unix_listen rt_b_unix_connect rt_b_unix_accept rt_w1s_helper_reap rt_w1s_ux_read_line_impl rt_b_unix_read_line rt_b_unix_read_line_bounded rt_b_unix_write rt_b_unix_write_bounded rt_b_unix_close rt_w1s_shm_sb_chk rt_w1s_shm_unmap rt_w1s_shm_peer_dead rt_w1s_shm_release rt_shm_tab rt_b_shm_ring_attach rt_shm_generation rt_w1s_shm_classify rt_w1s_shm_deadline rt_w1s_shm_call_begin rt_w1s_shm_call_wait rt_w1s_shm_call_finish rt_b_shm_ring_call rt_b_shm_ring_close rt_proc_lock rt_b_proc_spawn rt_d_w1s_proc_full rt_proc_generation rt_d_w1s_pspawn_pre xstr_47 xstr_48 xstr_49 xstr_50 xstr_51 xstr_52 xstr_53 xstr_54 rt_b_proc_write rt_d_w1s_proc_handle xstr_23 rt_b_proc_read_line xstr_14 xstr_15 rt_b_proc_wait rt_w1s_str_join_rev rt_w1s_pl_unesc rt_w1s_pl_is_fl rt_w1s_pl_cache_syms rt_d_w1s_quote rt_b_string_to_symbol rt_d_w1s_qq rt_d_w1s_unq rt_d_w1s_unqs rt_d_w1s_dot rt_d_w1s_veclit xstr_3 xstr_4 xstr_5 xstr_6 xstr_7 rt_w1s_pl_err rt_b_error rt_w1s_pl_err_suffix rt_w1d_find_byte_short rt_d_w1s_pl_ustr rt_d_w1s_pl_ubar rt_d_w1s_pl_delim xbx_dr_ xbx_dr_40 xstr_42 xstr_43 rt_w1s_parse_lisp_core rt_sandbox_fuel_err rt_d_w1s_pl_unexp rt_d_w1s_pl_dang rt_d_w1s_pl_vdot rt_intern_buf_ptr rt_b_substring rt_b_string_to_number rt_b_f64 rt_d_w1s_pl_uncl xbx_dr_249 xstr_243 xstr_244 xstr_245 xstr_246 xstr_247 xstr_248 xstr_253 xstr_255 xstr_256 xstr_258 xstr_259 xstr_262 rt_b_parse_lisp rt_parse_lisp_val rt_parse_lisp rt_w1s_spaces rt_w1s_list_len rt_w1s_proper_list_p rt_cli_args_list rt_d_w1s_cli_args rt_w1s_fmt_prog_push_rev rt_w1s_fmt_flat_list rt_d_sp rt_b_format_sexp xstr_9 rt_w1s_fmt_one_form rt_d_rparen rt_d_w1s_fp_empty_p rt_d_lparen rt_d_w1s_fp_defun_p rt_d_w1s_fp_let_p rt_d_w1s_fp_if_p rt_d_w1s_fp_while_p rt_b_symbol_to_string rt_d_w1s_defun_k rt_d_w1s_let_k rt_d_w1s_if_k rt_d_w1s_list_k rt_d_w1s_catch_k rt_d_w1s_while_k rt_d_w1s_progn_k rt_d_w1s_and_k rt_d_w1s_or_k xstr_65 xstr_66 xstr_67 xstr_68 xstr_69 xstr_70 xstr_72 xstr_73 xstr_75 xstr_76 xstr_77 xstr_78 xstr_79 xstr_80 xstr_81 xstr_82 xstr_83 rt_b_format_program rt_d_w1s_fp_nl2 rt_d_w1s_fp_nl xstr_20 xstr_21 rt_cli_file_arg rt_cli_aln_file_arg rt_cli_aln_manifest_val rt_cli_aln_manifest rt_cli_cstr_eq_str rt_cli_validate_u64 rt_cli_validate_int rt_cli_vcf_die_missing rt_d_w1s_vcf_miss2 rt_prof_write_cstr_raw rt_d_w1s_vcf_miss rt_d_w1s_vcf_err rt_cli_vcf_die_invalid rt_d_w1s_vcf_inv2 rt_d_w1s_vcf_inv rt_cli_vcf_die_unknown rt_d_w1s_vcf_unk2 rt_d_w1s_vcf_unk rt_cli_is_val_flag rt_d_w1s_fl_sfile rt_d_w1s_fl_tsep rt_d_w1s_fl_rreply rt_d_w1s_fl_rstep rt_d_w1s_fl_rinit rt_d_w1s_fl_jitaln rt_d_w1s_fl_outhex rt_d_w1s_fl_outelf rt_d_w1s_fl_out rt_d_w1s_fl_alnman rt_d_w1s_fl_alnfile rt_d_w1s_fl_filearg2 rt_d_w1s_fl_filearg rt_d_w1s_fl_args rt_d_w1s_fl_arg rt_d_w1s_fl_call xstr_34 xstr_36 xstr_37 xstr_38 xstr_39 xstr_40 xstr_41 xstr_44 xstr_45 xstr_46 rt_cli_is_bool_flag rt_d_w1s_fl_strict rt_d_w1s_fl_notc rt_d_w1s_fl_compd rt_d_w1s_fl_sbw rt_d_w1s_fl_profj rt_d_w1s_fl_prof rt_d_w1s_fl_gcst rt_d_w1s_fl_fmtp rt_d_w1s_fl_raw xstr_22 xstr_24 xstr_25 xstr_26 xstr_27 xstr_28 rt_cli_validate_flags rt_d_w1s_fl_dd rt_d_w1s_fl_gcsz rt_d_w1s_fl_gcth rt_d_w1s_vcf_invgc rt_d_w1s_fl_s rt_d_w1s_vcf_invs rt_d_w1s_fl_bench rt_d_w1s_vcf_invb rt_d_w1s_fl_intarg rt_d_w1s_vcf_invint xstr_55 xstr_56 xstr_57 xstr_58 xstr_59 xstr_61 rt_cli_repl_cstr_eq rt_cli_repl_readline rt_cli_run_repl rt_d_w1s_bad_call rt_apply_list rt_d_w1s_turn_h1 rt_prof_write_u64 rt_d_w1s_turn_h2 rt_d_w1s_turn_e1 rt_find_export xa_exports_table xstr_122 xstr_123 xstr_124 xstr_125 xstr_126 rt_cli_run_comp_daemon rt_d_w1s_ok_pfx rt_d_w1s_dmn_pfx rt_d_w1s_dmn_comp xstr_32 xstr_33 rt_w1s_hex_decode_chunk rt_cli_write_elf_hex rt_b_bytes_write_file rt_w1s_env_flag1 rt_cli_env_prefix_eq1 rt_w1s_helper_spawn rt_w1s_helper_fork rt_w1s_helper_main rt_w1s_helper_exit rt_w1s_helper_fault rt_w1s_init_code_span xa_init_program rt_d_w1s_env_noprefault rt_w1s_nursery_soft0 xstr_13 rt_w1s_compile_run_p xstr_11 xstr_12 rt_w1s_exit_detach rt_d_w1s_env_syncexit rt_cli_emit_result rt_w2s_thp_advise rt_w1s_nursery_grow_pf rt_w1s_nursery_lift rt_w1s_nursery_unsoft rt_w1f_flags rt_b_fd_open rt_b_fd_close rt_b_fd_size rt_b_fd_pread rt_b_fd_pwrite rt_b_fd_write_append rt_b_fd_pread_u8 rt_b_u8_vec_make rt_b_fd_pwrite_u8 rt_d_w1f_bad_u8v rt_b_fd_fdatasync rt_b_fd_ftruncate rt_b_fd_fsync_dir rt_b_fd_flock rt_w1f_fallocate rt_b_fd_fallocate rt_b_fd_fallocate_keep_size rt_crc32c_sw rt_d_w1f_crc32c_tab xbx_dr_8 rt_crc32c_raw rt_crc32c_hw rt_has_sse42 rt_b_crc32c_u8_vec rt_b_crc32c_str rt_w1u_lock rt_mmap_tab rt_w1u_unlock rt_w1u_slot_addr rt_b_fd_mmap_ro rt_w1u_handle_decode rt_b_fd_munmap rt_b_fd_mmap_len rt_w1u_check_range rt_w1u_acquire_reader rt_w1u_release_reader rt_b_fd_mmap_read_u8 rt_b_fd_mmap_read_i64 rt_b_fd_mmap_read_i64_vec rt_b_i64_vec_make rt_b_fd_mmap_read_f64_vec rt_w1u_mmap_read_vec4 rt_b_fd_mmap_read_i32_vec rt_b_fd_mmap_read_f32_vec rt_b_uring_probe rt_w1u_pwrite_fallback rt_w1u_pread_fallback rt_w1u_ring_setup rt_w1u_ring_unmap rt_w1u_uring_submit rt_w1u_ring_exec_mapped rt_w1u_check_vec rt_w1u_pwrite_impl rt_d_w1u_bad_vec rt_d_w1u_max_batch rt_d_w1u_bad_strv rt_w1u_ring_acquire_exec rt_b_uring_batch_pwrite_sync rt_w1u_pread_impl rt_b_uring_batch_pread_u8 rt_w1u_uring_lock rt_uring_tab rt_w1u_uring_unlock rt_w1u_uring_slot_addr rt_b_uring_open rt_b_uring_close rt_w1u_ring_reap rt_w1u_ring_chunk rt_b_uring_ring_pwrite_sync rt_b_uring_ring_pread_u8
-4eAAAAQZIdMBlAOAAAAAAAAADD 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM lh0xEUCYAAAAAAAAAgO lx0icUC+BAAAMlD3PYI 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrGAINI7IgO xAcZIlIBlAOAAAASJyeXDD 4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM VhUilrGBTFkV Ml49ItYdAHj0ItYXwz0i1hOTL2H4IlI7dlO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IN4/HQHTI14R/j6B1xDSL+3BIN4/HQ3HI14R/j6B0VQ6 It4RHUGSHTQJgDAAAAAAAAww IN4/HQHTI14R/j6B1xDSL+3DIN4/HQ3HI14R/j6B0VQ6 It4RPUGSHTQJgDAAAAAAAAww VhUilrmATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IlI8lh0xEUC4AAAAAAAAAMM VhUilr2ATFkV lh0xEUC4AAAAAAAAAMM IlI+lh0xEUC4AAAAAAAAAMM IlI2lh0xEUC4AAAAAAAAAg0idBPSJyeXDD xAcZIlIBlAOAAAASL2F8MtYdoz0i9BOSJyeXDD VhUilrGAINI7IgUi9BP6 xAcZIlIBlAOAAAASL2F8IlI7dNM ItYRoXGSHTQJgDAAAAAAAAASJyeXDD lh0xEUC4AAAAAAAAAgUis31w xAcZIlIBlAOAAAww ItYRIXGSHTQJgDAAAAAAAAASJyeXDD VhUilrWAThUi7jO VhUilrGAINI7YgUi9BPSJWH6oD 4eAAAAASJyeXDD ItYRwXGSHTQJgDAAAAAAAAASJyeXDD z/wfGhw8P82QYA z/wbAhBTL2FuzH0D/NEG IlI8lh0xEUC4AAAAAAAAAgUis31w ItYRwz0idhOTBgdZIdMBlAOAAAAAAAAAIlI7dNM MlYXwzUjdA 4GAAAAQZIdMBlAOAAAAAAAAADD xAcMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD VhUilrGAINI7I8bAAAAAoD Il4xIlo3oD IdMw/////XGSHTQJgDAAAAAAAAww ItYfwjUis3V6 IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD IdMw+////XGSHTQJgDAAAAAAAAASJyeXDD lx0icUC+BAAANV420ZRSBOMkQAAAPII lh0xEUC4AAAAAAAAAg0idBPSJyeXDD I1IeCgO lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYfgj7AAAAAPUA6 ItYfgj0idBPSJyeXpD IFI7ICAAAgUi7nUi2/LBAAAAoD IVIw4lATL2F4Jt4CrLQMJjUhA/AiCCAAAgUghDA8AAASBmPAACAA1JXSNak/ItIUIgUjwBBSL2H2oD IlYRgj0i9hNuDAAAA8QBMtYXg3UhbjXIItYB ItYfYj7AAAAAPUA6 ItYfoj0idBPSJyeXpD ItYfoj7AAAAAPUA6 NV4/1dAuBAAAAseB4KAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOTLWG2IlI7dNM ItYRQj0xAhFAAAAAIdMg4EAAAAAAAAASL2HyItYdYj7CAAAAPUA6 VhUilrWAThUgsDJAAAASJufZItIBlAUAAAASDivA1hRZItIBlAfAAAASDCuAINI+CQXBoD IVIwPg47AAAAIlYRAj0iFhOTLiBTJ2F4MtIWIwUidhNTLiFEMlYXoj0iFBOSlAA8AAAS9AAQAAAdH87BAAAArfASL2D ItYfgjUwnPASJaM6 Il4wIlYRAj0iFheS7CAAAAAAAAA8MlD289QS7+/////////DMlD2+5ASL2H6oD Il4xrjASL2H6IF85DgUiejO Il4wIlYRAj0iFhdS7CAAAAAAAAA8MlD289QS7+/////////DMlD2+5ASL2H2oD Il4xrjASL2H2IF85DgUiej0idBPSJyeXpD INI++THLINI+sTnJINI+cTHIoD lx0icUC+BAAANV420ZRSBOMcQAAAPII ItYRQj0xAhFAAAAAIdMg4EAAAAAAAAASL2HyItYdYjO VhUilrWAThUi7/LBAAAAoD IN4xCg0i1BJSLWFgItYTgz0iFhI6 I14dC8rAAAAAoD IdMAAAAAAg7BAAAAlh0xEUC4AAAAAAAAAMM ItYfIj0iVBtvBAAAAgO ItYfgj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w VhUilrWAThUgsDMAAAASJuP6 ItYRQj0xAC//AAAAAAAAItYfYj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7whUi7nUi2nUiXjO lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w ItYfIj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD ItYfYj0i1BOSLWFsoD ItYfoj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM rnwDfAIAAAAAzDZQ7GAAAAQMADPTPEbG19OuHAAAAUGSHTQJgDAAAAAAAAww IN4xCg0i1hJSLWFiItYToz0iFBJ6 ItYRYjUwgXATL2F4MFA2IdMAAAAAAgO MlY2INY4/gUwhXASBgMSJWE4oD VhUilrWBTFkV IN4xCgO IlYRYjUj9A IlYRQjUj9A ItYTIjUiZiHEBAATJGLgQEAAMlYuICRAAw0idhNTJmJkQEAAMtYXQzUiZiJEBAASJGIoQEAA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM INYwCg0i9hNSLWLI////ItYlo9///jO Jl4xIl43oD /iAAAAASJaM6 JloxMl4/oD N1oX/Hk9DfQdTgUj9A IN4xCgUj1A IlYhw9///jUj9A ItYvw9///jUiGjO ItYv49///jUiGjO ItYvY9///jUiGjO IlYho9///j0i9C3///P6 IlYho9///jUifjO ItYvQ9///jUiGjO ItYvI9///jUiGjO ItYvo9///jUiGjO Il4xItYtw9///jO Il4xIlI7dlO VhUilrGAINI7IgUi9BPSN2D ItYdw/rAAAAAoD 4eOAAAwvCAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM VhUilrGAINI7IgUi9BPSNWD INoxCg0i9BP6 IVIwPUopBAAAI1YN IVIwPUocBAAAI1YN IVIwPUoPBAAAI1YN IVIwPUoCBAAAI1YN IVIwPUo1AAAAI1YN IVIwPUooAAAAI1YN IVIw1JRZIdMBlAOAAAAAAAAAIlI7dNM INoxCg0i9hN6 IVIw1hBSNWB INowCg0i9hNSLWHyoD JNoxCwUi2/bAAAAAoD I1IcC8bAAAAAoD ItYtw9////bAAAAAoD I14dC8bAAAAAoD IN4xC4rEAAAAoD IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w IFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7wgUi7nUi2nUiX/rAAAAAoD IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJu/vEAAAAgO INI7YgUi7nUi2/LBAAAAoD IdMwq////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IFM4DUGSHTQJgDAAAAAAAAASJyeXDD AlI+IFM4DUGSHTQJgDAAAAAAAAASJyeXDD IdMwq////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w INI7whUi7nUi2nUiX/rAAAAAoD BZvxH8Qh/IAAAEk9HfwDFWjAAAA Jl42JF8+DwUidhdTJOfSBv/AMlYXQ3Ui7nUw7PATJ2FyMtYXY3Uhb/gjfHAAAw0idBdTFu9DIKdAAAATL2FyNV42PgYxBAAA IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w IVIwPQo5AAAAMtYXIn0iLw0idBdS5s8DHGKAAAA MlS2MtYXAnUOL/whRCAAAA I14eLw0idBtSNSDGItYVAjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9hN6 ItYfwi0i1BPSLWF6ItYTgz0iFhNTL2E0oD IdMw3////XGSHTQJgDAAAAAAAAASJyeXDD 2P8B1lDSLWE2oeQdxgUiezUiyzUi5nUiAHz/oD VhUilrWAThUgsDMAAAASJu/vCAAAAgO IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD 2P8BPUIdAAAABZvxHUnbItYRQj6B1ZGSJ+NSB//AIV4/+FDTJaPTJqPSL2E2MtYRQjO 2P8B1dWQ2b8B1FGSJ+NSB//AIV4/+1CTJaPTJqPSL2E2oD
-=cAgAiAkAmAlA1AABBBDBFBGBHBJBKBLBMBPBQBSBUBWBZBbBBAcBdBJAeBfBKAhBkBoBUApBOAqBrBsBtBuBwBxBvByBzB0B1B2B3B4B5B6B7B8B9B+BTAACBCDCECNAFCGCHCICJCXAYAEAKCLCQAMCLAMASAZAWAVAGAHAXCbCcCdCeCfCgChCiCjCkClCoCrCsCtCxC0C3CRA5CzC2A8C+C/CCD1CEDFDGDIDJDKDNDODHDPDQDRDSDTDYDZDeDiDjDkDlDoDqDrDsDtDuDzD2D3D4D5D6D7D8DBECEGEUEVEWEYEZEcEdEeEfEgEhEiEkElEmEnEoEpEqErEsEtEvExEyEzE0E1E2E3EdDaD5EFFIFLFMFNFOFPFcFeFnF+FAGBGCGDGEGGGHGLGuGzG0G1G2G3G4G5G6G/GCHFHgHwHBICIDIRIXIYIaIcIdIjEfIgIeIhImBqCmIpIrIkIPAuIvItIwIxIyIzI0I1I2I3I5I7I8I9I+I/IAJBJCJFJIJJJKJMJNJOJPJQJRJSJTJUJVJWJXJZJaJbJcJdJeJfJgJhJiJkJlJqJrJsJtJvJwJxJyJzJ0JjJpJ1J2J ~+F/F
+  "rt_rem_slot rt_w1s_rem_grow_and_push rt_arena_unwind_to rt_gc_scan_obj rt_w1s_gc_scan_obj_2gen rt_gc_run rt_w1s_ring_ok rt_w1s_ring_leave rt_gc_oom rt_w1s_sync_arenas rt_w1s_thp_hint_heap rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_sweep_syms_2gen rt_w1s_fut_weak_sweep rt_w1s_nursery_unmap rt_w1s_nursery_next_end rt_w1s_gc_scan_minor_loop rt_w1s_ring_cap rt_w1s_gc_scan_all_roots rt_w1s_sbin_sweep rt_w1s_nursery_soft_end rt_w1s_old_trim rt_w1s_old_keep rt_w1s_gc_scan_major_loop rt_w1s_gc_scan_major_loop_sbin rt_w1s_req_room rt_gc_grow_for rt_gc_entry rt_alloc_clo rt_alloc rt_prim_oob rt_sb_stack_err rt_w1s_err_arity_val rt_err_arity rt_b_funcall rt_call_clo rt_b_apply rt_w1s_apply rt_w1s_large_apply_kind rt_err_notfn rt_b_add rt_b_mul rt_b_list rt_b_vec rt_b_append rt_b_string_append rt_d_w1s_ap_post rt_str_append2 rt_fatal_str rt_clo_name rt_d_w1s_ap_pre xstr_16 xstr_17 rt_w1s_apply_slow rt_w1s_sb_tick rt_d_ef_aplist rt_err_expects rt_variadic_add rt_variadic_mul rt_variadic_list rt_variadic_append rt_variadic_string_append rt_call_clo_vec xstr_71 rt_apply_tp rt_b_caar rt_b_car rt_b_cadr rt_b_cdr rt_b_cdar rt_b_cddr rt_w1s_member_slow rt_w1d_key_eq rt_b_member rt_w1s_assoc_slow rt_b_assoc rt_w1s_rev_copy_slow rt_sandbox_tick rt_b_cons rt_w1s_rev_copy rt_fbip_reverse rt_b_reverse rt_fbip_vec_set rt_b_vec_set rt_w1s_fbip_vec_set_old rt_prim_oob_val rt_err_arena_depth rt_d_w1s_arena_depth xstr_2 rt_w1s_fatal_sb_mem rt_d_w1s_sb_mem rt_w1s_rem_try_grow rt_arena_enter rt_arena_unwind_to_depth rt_w1s_rlim_inf rt_w1s_thp_hint rt_opt_sbworker rt_w1s_map_nursery rt_nur_rsv_base rt_nur_rsv_end rt_w1s_init_heap rt_sym_buckets rt_w1s_prefault_init rt_hash_seed rt_w1s_arena_grow rt_w1s_nursery_shrink rt_w1s_arena_do_reset rt_w1s_old_try_init rt_old_alloc rt_w1s_arena_evac_copy rt_w1s_arena_evac_val rt_w1s_arena_evac_abort rt_w1s_evac_slots rt_w1s_evac_unfwd rt_w1s_remset_ptr_obj_p rt_arena_exit_mv rt_w1s_arena_reset_ret rt_w1s_arena_exit_evac rt_w1s_arena_exit_remchk rt_w1s_arena_exit_dirty rt_w1s_arena_shrink_ret rt_arena_exit rt_w1s_sbin_bytes rt_w1s_sbin_slot rt_w1s_sbin_reindex rt_w1s_sbin_mark_in rt_w1s_sbin_mark rt_w2p_sbin_drop rt_w1s_fut_release_blk rt_w1s_fut_weak_reg_tc rt_div_zero rt_w1s_fut_weak_reg rt_w1s_fut_weak_unreg rt_w1s_fut_drain_final rt_w1s_fut_weak_release_all rt_w1s_fut_weak_unmap_tab rt_w1s_gc_copy_2gen rt_w1s_gc_scan_range_2gen rt_w1s_gc_copy_nursery rt_w1s_gc_scan_range_minor rt_w1s_gc_scan_obj_minor rt_static_roots_start rt_static_roots_end xa_mut_globals_start xa_mut_globals_end rt_const_frozen xa_const_globals_start xa_const_globals_end rt_weak_swept rt_multicore_active rt_w2p_sym_sweep_table rt_w1s_perm_alloc rt_perm_ptr rt_perm_end rt_perm_lock rt_w1s_perm_alloc_grow_try_nolock rt_w1s_perm_alloc_grow_nolock rt_w1s_freeze_xf_leaf rt_w1s_freeze_copy_nolock rt_w1s_freeze_wl_grow rt_w1s_freeze_val_nolock rt_w1s_freeze_val rt_w1s_fwd_range rt_w1s_fwd_all_roots rt_w1s_fwd_obj rt_w1s_promote_init_prefix rt_w2s_nursery_soft_init rt_w2p_sym_young_clear rt_freeze_const_globals rt_val_t rt_w1s_prefault_nursery rt_sigaction_ign_pipe rt_w1s_sig_dfl_child rt_init_main_stk rt_cli_argv rt_main_stk_limit rt_cli_envp rt_b_cli_args rt_user_cli_list rt_w1s_chk_cap rt_b_sys_argv rt_w1s_str_from_cstr rt_cli_argc rt_w1s_env_old_va_cap rt_semi_size rt_w1s_io_err rt_d_w1s_io rt_sb_cap_err rt_w1s_str_check_no_nul rt_err_not_str rt_w1s_file_str_storage rt_w1s_str_alloc_large rt_d_empty rt_val_empty_str rt_w1s_str_from_buf rt_str_alloc rt_w1s_write_all_chk rt_w1s_out_oflags rt_w1s_trunc_tail rt_w1s_stat_fd rt_w1s_mmap_anon rt_w1s_grow_buf rt_w1s_read_stream rt_d_w1s_rf_toolarge xstr_35 rt_w1s_stat_at rt_w1s_fstatat_out rt_w1s_stat_path rt_b_read_file rt_b_write_file rt_b_append_file rt_b_mmap_file rt_d_w1s_mmf_notreg rt_d_w1s_sb_mmap xstr_30 xstr_31 rt_w1s_rl_lookahead rt_w1s_rl_poison rt_w1s_proc_unlock rt_rl_stdin_poison rt_proc_tab rt_w1s_proc_lock rt_w1s_fd_read_line rt_d_w1s_rl_toolarge rt_sandbox_mem_err xstr_60 rt_b_read_line rt_w1s_unpack_i64pair rt_w1s_unpack_chunks rt_b_write_elf_raw rt_err_not_num rt_err_pair rt_b_sys_stat rt_i64_to_val rt_b_sys_lstat rt_b_sys_readlink rt_b_sys_getcwd rt_b_write_stdout rt_b_sys_fd_read_bytes rt_pal_read rt_pal_munmap rt_pal_mmap_anon rt_val_to_raw_i64 rt_b_sys_fd_write_bytes rt_err_type rt_pal_write rt_b_sys_mkdir rt_b_sys_rename rt_b_sys_unlink rt_b_sys_readdir rt_w1s_close_gt2 rt_w1s_exec_fail_p rt_w1s_exec_fail_text rt_d_w1s_sexec_pre rt_d_w1s_sexec_post2 rt_d_w1s_sexec_post xstr_18 rt_w1s_exec_try_pfx rt_w1s_argv_build rt_d_w1s_argv_big rt_d_w1s_argv_bytes xstr_19 rt_b_sys_exec rt_d_w1s_usrbin rt_d_w1s_bin rt_d_w1s_usrlocbin rt_write_cstr rt_write_all rt_d_nl xstr_186 xstr_187 xstr_188 xstr_189 xstr_190 xstr_191 xstr_192 rt_b_sys_random_bytes rt_w1s_ux_sb_chk rt_w1s_ux_lock rt_ux_fd_lock rt_w1s_ux_unlock rt_w1s_ux_fd_publish rt_unix_fd_tab rt_ux_fd_generation rt_w1s_ux_fd_get rt_w1s_fill_sockaddr rt_w1s_now_ns rt_w1s_ppoll_fd rt_b_unix_listen rt_b_unix_connect rt_b_unix_accept rt_w1s_helper_reap rt_w1s_ux_read_line_impl rt_b_unix_read_line rt_b_unix_read_line_bounded rt_b_unix_write rt_b_unix_write_bounded rt_b_unix_close rt_w1s_shm_sb_chk rt_w1s_shm_unmap rt_w1s_shm_peer_dead rt_w1s_shm_release rt_shm_tab rt_b_shm_ring_attach rt_shm_generation rt_w1s_shm_classify rt_w1s_shm_deadline rt_w1s_shm_call_begin rt_w1s_shm_call_wait rt_w1s_shm_call_finish rt_b_shm_ring_call rt_b_shm_ring_close rt_proc_lock rt_b_proc_spawn rt_d_w1s_proc_full rt_proc_generation rt_d_w1s_pspawn_pre xstr_47 xstr_48 xstr_49 xstr_50 xstr_51 xstr_52 xstr_53 xstr_54 rt_b_proc_write rt_d_w1s_proc_handle xstr_23 rt_b_proc_read_line xstr_14 xstr_15 rt_b_proc_wait rt_w1s_str_join_rev rt_w1s_pl_unesc rt_w1s_pl_is_fl rt_w1s_pl_cache_syms rt_d_w1s_quote rt_b_string_to_symbol rt_d_w1s_qq rt_d_w1s_unq rt_d_w1s_unqs rt_d_w1s_dot rt_d_w1s_veclit xstr_3 xstr_4 xstr_5 xstr_6 xstr_7 rt_w1s_pl_err rt_b_error rt_w1s_pl_err_suffix rt_w1d_find_byte_short rt_d_w1s_pl_ustr rt_d_w1s_pl_ubar rt_d_w1s_pl_delim xbx_dr_ xbx_dr_40 xstr_42 xstr_43 rt_w1s_parse_lisp_core rt_sandbox_fuel_err rt_d_w1s_pl_unexp rt_d_w1s_pl_dang rt_d_w1s_pl_vdot rt_intern_buf_ptr rt_b_substring rt_b_string_to_number rt_b_f64 rt_d_w1s_pl_uncl xbx_dr_249 xstr_243 xstr_244 xstr_245 xstr_246 xstr_247 xstr_248 xstr_253 xstr_255 xstr_256 xstr_258 xstr_259 xstr_262 rt_b_parse_lisp rt_parse_lisp_val rt_parse_lisp rt_w1s_spaces rt_w1s_list_len rt_w1s_proper_list_p rt_cli_args_list rt_d_w1s_cli_args rt_w1s_fmt_prog_push_rev rt_w1s_fmt_flat_list rt_d_sp rt_b_format_sexp xstr_9 rt_w1s_fmt_one_form rt_d_rparen rt_d_w1s_fp_empty_p rt_d_lparen rt_d_w1s_fp_defun_p rt_d_w1s_fp_let_p rt_d_w1s_fp_if_p rt_d_w1s_fp_while_p rt_b_symbol_to_string rt_d_w1s_defun_k rt_d_w1s_let_k rt_d_w1s_if_k rt_d_w1s_list_k rt_d_w1s_catch_k rt_d_w1s_while_k rt_d_w1s_progn_k rt_d_w1s_and_k rt_d_w1s_or_k xstr_65 xstr_66 xstr_67 xstr_68 xstr_69 xstr_70 xstr_72 xstr_73 xstr_75 xstr_76 xstr_77 xstr_78 xstr_79 xstr_80 xstr_81 xstr_82 xstr_83 rt_b_format_program rt_d_w1s_fp_nl2 rt_d_w1s_fp_nl xstr_20 xstr_21 rt_cli_file_arg rt_cli_aln_file_arg rt_cli_aln_manifest_val rt_cli_aln_manifest rt_cli_cstr_eq_str rt_cli_validate_u64 rt_cli_validate_int rt_cli_vcf_die_missing rt_d_w1s_vcf_miss2 rt_prof_write_cstr_raw rt_d_w1s_vcf_miss rt_d_w1s_vcf_err rt_cli_vcf_die_invalid rt_d_w1s_vcf_inv2 rt_d_w1s_vcf_inv rt_cli_vcf_die_unknown rt_d_w1s_vcf_unk2 rt_d_w1s_vcf_unk rt_cli_is_val_flag rt_d_w1s_fl_sfile rt_d_w1s_fl_tsep rt_d_w1s_fl_rreply rt_d_w1s_fl_rstep rt_d_w1s_fl_rinit rt_d_w1s_fl_jitaln rt_d_w1s_fl_outhex rt_d_w1s_fl_outelf rt_d_w1s_fl_out rt_d_w1s_fl_alnman rt_d_w1s_fl_alnfile rt_d_w1s_fl_filearg2 rt_d_w1s_fl_filearg rt_d_w1s_fl_args rt_d_w1s_fl_arg rt_d_w1s_fl_call xstr_34 xstr_36 xstr_37 xstr_38 xstr_39 xstr_40 xstr_41 xstr_44 xstr_45 xstr_46 rt_cli_is_bool_flag rt_d_w1s_fl_strict rt_d_w1s_fl_notc rt_d_w1s_fl_compd rt_d_w1s_fl_sbw rt_d_w1s_fl_profj rt_d_w1s_fl_prof rt_d_w1s_fl_gcst rt_d_w1s_fl_fmtp rt_d_w1s_fl_raw xstr_22 xstr_24 xstr_25 xstr_26 xstr_27 xstr_28 rt_cli_validate_flags rt_d_w1s_fl_dd rt_d_w1s_fl_gcsz rt_d_w1s_fl_gcth rt_d_w1s_vcf_invgc rt_d_w1s_fl_s rt_d_w1s_vcf_invs rt_d_w1s_fl_bench rt_d_w1s_vcf_invb rt_d_w1s_fl_intarg rt_d_w1s_vcf_invint xstr_55 xstr_56 xstr_57 xstr_58 xstr_59 xstr_61 rt_cli_repl_cstr_eq rt_cli_repl_readline rt_cli_run_repl rt_d_w1s_bad_call rt_apply_list rt_d_w1s_turn_h1 rt_prof_write_u64 rt_d_w1s_turn_h2 rt_d_w1s_turn_e1 rt_find_export xa_exports_table xstr_122 xstr_123 xstr_124 xstr_125 xstr_126 rt_cli_run_comp_daemon rt_d_w1s_ok_pfx rt_d_w1s_dmn_pfx rt_d_w1s_dmn_comp xstr_32 xstr_33 rt_w1s_hex_decode_chunk rt_cli_write_elf_hex rt_b_bytes_write_file rt_w1s_env_flag1 rt_cli_env_prefix_eq1 rt_w1s_helper_spawn rt_w1s_helper_fork rt_w1s_helper_main rt_w1s_helper_exit rt_w1s_helper_fault rt_w1s_init_code_span xa_init_program rt_d_w1s_env_noprefault rt_w1s_nursery_soft0 xstr_13 rt_w1s_compile_run_p xstr_11 xstr_12 rt_w1s_exit_detach rt_d_w1s_env_syncexit rt_cli_emit_result rt_w2s_thp_advise rt_w1s_nursery_grow_pf rt_w1s_nursery_lift rt_w1s_nursery_unsoft rt_w1f_flags rt_b_fd_open rt_b_fd_close rt_b_fd_size rt_b_fd_pread rt_b_fd_pwrite rt_b_fd_write_append rt_b_fd_pread_u8 rt_b_u8_vec_make rt_b_fd_pwrite_u8 rt_d_w1f_bad_u8v rt_b_fd_fdatasync rt_b_fd_ftruncate rt_b_fd_fsync_dir rt_b_fd_flock rt_w1f_fallocate rt_b_fd_fallocate rt_b_fd_fallocate_keep_size rt_crc32c_sw rt_d_w1f_crc32c_tab xbx_dr_8 rt_crc32c_raw rt_crc32c_hw rt_has_sse42 rt_b_crc32c_u8_vec rt_b_crc32c_str rt_media_hw_probe rt_crc32_ieee_hw rt_adler32_hw rt_w1f_media_hw_flags rt_d_w1f_media_hw_flags xbx_dr_4 rt_crc32_ieee_sw rt_d_w1f_crc32_ieee_s8 rt_crc32_ieee_raw rt_b_crc32_ieee_u8_vec rt_w1d_sb_charge rt_b_crc32_ieee_str rt_adler32_sw rt_adler32_raw rt_b_adler32_update rt_d_w1f_bad_adler_state rt_b_adler32_combine rt_d_w1f_bad_adler_len xstr_29 rt_w1u_lock rt_mmap_tab rt_w1u_unlock rt_w1u_slot_addr rt_b_fd_mmap_ro rt_w1u_handle_decode rt_b_fd_munmap rt_b_fd_mmap_len rt_w1u_check_range rt_w1u_acquire_reader rt_w1u_release_reader rt_b_fd_mmap_read_u8 rt_b_fd_mmap_read_i64 rt_b_fd_mmap_read_i64_vec rt_b_i64_vec_make rt_b_fd_mmap_read_f64_vec rt_w1u_mmap_read_vec4 rt_b_fd_mmap_read_i32_vec rt_b_fd_mmap_read_f32_vec rt_b_uring_probe rt_w1u_pwrite_fallback rt_w1u_pread_fallback rt_w1u_ring_setup rt_w1u_ring_unmap rt_w1u_uring_submit rt_w1u_ring_exec_mapped rt_w1u_check_vec rt_w1u_pwrite_impl rt_d_w1u_bad_vec rt_d_w1u_max_batch rt_d_w1u_bad_strv rt_w1u_ring_acquire_exec rt_b_uring_batch_pwrite_sync rt_w1u_pread_impl rt_b_uring_batch_pread_u8 rt_w1u_uring_lock rt_uring_tab rt_w1u_uring_unlock rt_w1u_uring_slot_addr rt_b_uring_open rt_b_uring_close rt_w1u_ring_reap rt_w1u_ring_chunk rt_b_uring_ring_pwrite_sync rt_b_uring_ring_pread_u8
+4eAAAAQZIdMBlAOAAAAAAAAADD 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM lh0xEUCYAAAAAAAAAgO lx0icUC+BAAAMlD3PYI 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrGAINI7IgO xAcZIlIBlAOAAAASJyeXDD 4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM VhUilrGBTFkV Ml49ItYdAHj0ItYXwz0i1hOTL2H4IlI7dlO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IN4/HQHTI14R/j6B1xDSL+3BIN4/HQ3HI14R/j6B0VQ6 It4RHUGSHTQJgDAAAAAAAAww IN4/HQHTI14R/j6B1xDSL+3DIN4/HQ3HI14R/j6B0VQ6 It4RPUGSHTQJgDAAAAAAAAww VhUilrmATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IlI8lh0xEUC4AAAAAAAAAMM VhUilr2ATFkV lh0xEUC4AAAAAAAAAMM IlI+lh0xEUC4AAAAAAAAAMM IlI2lh0xEUC4AAAAAAAAAg0idBPSJyeXDD xAcZIlIBlAOAAAASL2F8MtYdoz0i9BOSJyeXDD VhUilrGAINI7IgUi9BP6 xAcZIlIBlAOAAAASL2F8IlI7dNM ItYRoXGSHTQJgDAAAAAAAAASJyeXDD lh0xEUC4AAAAAAAAAgUis31w xAcZIlIBlAOAAAww ItYRIXGSHTQJgDAAAAAAAAASJyeXDD VhUilrWAThUi7jO VhUilrGAINI7YgUi9BPSJWH6oD 4eAAAAASJyeXDD ItYRwXGSHTQJgDAAAAAAAAASJyeXDD z/wfGhw8P82QYA z/wbAhBTL2FuzH0D/NEG IlI8lh0xEUC4AAAAAAAAAgUis31w ItYRwz0idhOTBgdZIdMBlAOAAAAAAAAAIlI7dNM MlYXwzUjdA 4GAAAAQZIdMBlAOAAAAAAAAADD xAcMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD VhUilrGAINI7I8bAAAAAoD Il4xIlo3oD IdMw/////XGSHTQJgDAAAAAAAAww ItYfwjUis3V6 IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD IdMw+////XGSHTQJgDAAAAAAAAASJyeXDD lx0icUC+BAAANV420ZRSBOMkQAAAPII lh0xEUC4AAAAAAAAAg0idBPSJyeXDD I1IeCgO lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYfgj7AAAAAPUA6 ItYfgj0idBPSJyeXpD IFI7ICAAAgUi7nUi2/LBAAAAoD IVIw4lATL2F4Jt4CrLQMJjUhA/AiCCAAAgUghDA8AAASBmPAACAA1JXSNak/ItIUIgUjwBBSL2H2oD IlYRgj0i9hNuDAAAA8QBMtYXg3UhbjXIItYB ItYfYj7AAAAAPUA6 ItYfoj0idBPSJyeXpD ItYfoj7AAAAAPUA6 NV4/1dAuBAAAAseB4KAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOTLWG2IlI7dNM ItYRQj0xAhFAAAAAIdMg4EAAAAAAAAASL2HyItYdYj7CAAAAPUA6 VhUilrWAThUgsDJAAAASJufZItIBlAUAAAASDivA1hRZItIBlAfAAAASDCuAINI+CQXBoD IVIwPg47AAAAIlYRAj0iFhOTLiBTJ2F4MtIWIwUidhNTLiFEMlYXoj0iFBOSlAA8AAAS9AAQAAAdH87BAAAArfASL2D ItYfgjUwnPASJaM6 Il4wIlYRAj0iFheS7CAAAAAAAAA8MlD289QS7+/////////DMlD2+5ASL2H6oD Il4xrjASL2H6IF85DgUiejO Il4wIlYRAj0iFhdS7CAAAAAAAAA8MlD289QS7+/////////DMlD2+5ASL2H2oD Il4xrjASL2H2IF85DgUiej0idBPSJyeXpD INI++THLINI+sTnJINI+cTHIoD lx0icUC+BAAANV420ZRSBOMcQAAAPII ItYRQj0xAhFAAAAAIdMg4EAAAAAAAAASL2HyItYdYjO VhUilrWAThUi7/LBAAAAoD IN4xCg0i1BJSLWFgItYTgz0iFhI6 I14dC8rAAAAAoD IdMAAAAAAg7BAAAAlh0xEUC4AAAAAAAAAMM ItYfIj0iVBtvBAAAAgO ItYfgj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w VhUilrWAThUgsDMAAAASJuP6 ItYRQj0xAC//AAAAAAAAItYfYj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7whUi7nUi2nUiXjO lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w ItYfIj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD ItYfYj0i1BOSLWFsoD ItYfoj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM rnwDfAIAAAAAzDZQ7GAAAAQMADPTPEbG19OuHAAAAUGSHTQJgDAAAAAAAAww IN4xCg0i1hJSLWFiItYToz0iFBJ6 ItYRYjUwgXATL2F4MFA2IdMAAAAAAgO MlY2INY4/gUwhXASBgMSJWE4oD VhUilrWBTFkV IN4xCgO IlYRYjUj9A IlYRQjUj9A ItYTIjUiZiHEBAATJGLgQEAAMlYuICRAAw0idhNTJmJkQEAAMtYXQzUiZiJEBAASJGIoQEAA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM INYwCg0i9hNSLWLI////ItYlo9///jO Jl4xIl43oD /iAAAAASJaM6 JloxMl4/oD N1oX/Hk9DfQdTgUj9A IN4xCgUj1A IlYhw9///jUj9A ItYvw9///jUiGjO ItYv49///jUiGjO ItYvY9///jUiGjO IlYho9///j0i9C3///P6 IlYho9///jUifjO ItYvQ9///jUiGjO ItYvI9///jUiGjO ItYvo9///jUiGjO Il4xItYtw9///jO Il4xIlI7dlO VhUilrGAINI7IgUi9BPSN2D ItYdw/rAAAAAoD 4eOAAAwvCAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM VhUilrGAINI7IgUi9BPSNWD INoxCg0i9BP6 IVIwPUopBAAAI1YN IVIwPUocBAAAI1YN IVIwPUoPBAAAI1YN IVIwPUoCBAAAI1YN IVIwPUo1AAAAI1YN IVIwPUooAAAAI1YN IVIw1JRZIdMBlAOAAAAAAAAAIlI7dNM INoxCg0i9hN6 IVIw1hBSNWB INowCg0i9hNSLWHyoD JNoxCwUi2/bAAAAAoD I1IcC8bAAAAAoD ItYtw9////bAAAAAoD I14dC8bAAAAAoD IN4xC4rEAAAAoD IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w IFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7wgUi7nUi2nUiX/rAAAAAoD IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJu/vEAAAAgO INI7YgUi7nUi2/LBAAAAoD IdMwq////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IFM4DUGSHTQJgDAAAAAAAAASJyeXDD AlI+IFM4DUGSHTQJgDAAAAAAAAASJyeXDD ItYVgz0idhNTpoddSUGSHTQJgDAAAAAAAAASJyeXDD ItYdozUAejUiHjUis3V6 ItYfwj0i1hOSLWF4IlI7dlO MtYXY3Uhb/AiICAAAg0iNBOTBkNS5E8DHiHAAAQTFuNdSVGSLSQJAFAAAg0g4LQdRg0iFhNSBjuBI1IeBgO ItYRoDUiAjUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w IdMwq////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w INI7whUi7nUi2nUiX/rAAAAAoD BZvxH8Qh/IAAAEk9HfwDFWjAAAA Jl42JF8+DwUidhdTJOfSBv/AMlYXQ3Ui7nUw7PATJ2FyMtYXY3Uhb/gjfHAAAw0idBdTFu9DIKdAAAATL2FyNV42PgYxBAAA IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w IVIwPQo5AAAAMtYXIn0iLw0idBdS5s8DHGKAAAA MlS2MtYXAnUOL/whRCAAAA I14eLw0idBtSNSDGItYVAjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9hN6 ItYfwi0i1BPSLWF6ItYTgz0iFhNTL2E0oD IdMw3////XGSHTQJgDAAAAAAAAASJyeXDD 2P8B1lDSLWE2oeQdxgUiezUiyzUi5nUiAHz/oD VhUilrWAThUgsDMAAAASJu/vCAAAAgO IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD 2P8BPUIdAAAABZvxHUnbItYRQj6B1ZGSJ+NSB//AIV4/+FDTJaPTJqPSL2E2MtYRQjO 2P8B1dWQ2b8B1FGSJ+NSB//AIV4/+1CTJaPTJqPSL2E2oD
+=cAgAiAkAmAlA1AABBBDBFBGBHBJBKBLBMBPBQBSBUBWBZBbBBAcBdBJAeBfBKAhBkBoBUApBOAqBrBsBtBuBwBxBvByBzB0B1B2B3B4B5B6B7B8B9B+BTAACBCDCECNAFCGCHCICJCXAYAEAKCLCQAMCLAMASAZAWAVAGAHAXCbCcCdCeCfCgChCiCjCkClCoCrCsCtCxC0C3CRA5CzC2A8C+C/CCD1CEDFDGDIDJDKDNDODHDPDQDRDSDTDYDZDeDiDjDkDlDoDqDrDsDtDuDzD2D3D4D5D6D7D8DBECEGEUEVEWEYEZEcEdEeEfEgEhEiEkElEmEnEoEpEqErEsEtEvExEyEzE0E1E2E3EdDaD5EFFIFLFMFNFOFPFcFeFnF+FAGBGCGDGEGGGHGLGuGzG0G1G2G3G4G5G6G/GCHFHgHwHBICIDIRIXIYIaIcIdIjEfIgIeIhImBqCmIpIrIkIPAuIvItIwIxIyIzI0I1I2I3I5I7I8I9I+I/IAJBJCJFJIJJJKJLJMJNJQJSJTJVJWJXJYJaJdJfJgJhJiJjJkJlJmJnJoJpJqJsJtJuJvJwJxJyJzJ0J1J3J4J9J+J/JAKCKDKEKFKGKHK2J8JIKJK ~+F/F
 AA U26 ^BA !AA0 Il4NIlI8INI4HgUjI9PSDmvBPMoMBAAAlh0iMUCEAAAAlh0iUUCGAAAAIliylx0iEUC2/DAANVIw19QSJmfSpkcS5E9DC2OAAAASpYMSJCPSpgMS5A9DDiMAAAQTFCsfPVGSLSQJAAAAAw0iIC89AAQTJKOT54sc3wUOmLnArDTZItINlA9/AAAS5cvcFwUOnLXHIVAw3DAAJNI6BkUwgXATBAMSLCHEINozBgUiwBBSJiPSpgMS5AtcWVGSLSQJACAAAUGSLyQJICAAAUGSLSRJ4BAAAgUhSTnLIlDy8VQ6 @BA IlIPCj0gAHQZIlIBlAIAAAAuHAAAAUGSHTQJgDAAAAAAAAwwFFz2pD @BA #AA #AA #AA #AA
 CA A13 ^ !CA0 lh0iEUC2/DAAlh0iMUCAAAAAIFYwAfPAAEj0pnGAAAATNC0/JFM4F4UjEEQTLiEGJlT+zZASDieAr7US5kfdRgUh2THDNtISQkU0pnUOxPHNJtISQg0gJHQSJiEEJtIElhUiEUC2/DAAlhUiUUC0/DAA4eAAAAQZIdMBlAOAAAAAAAAADj0goHASFC8DP64///fZIlIBlg9/AAQZIlIFlA9/AAAuHAAAAUGSHTQJgDAAAAAAAAww
 DA U2 ^EA !DA0 lh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAQSJmcMJXUMAnO @EA
@@ -118980,49 +119335,61 @@ CJ A9 ^DJ &8:jF !CJ0 .A .LEJ .N-978544445114810368 .N1391880517933822199 .N38869
 FJ U9 ^GJCJHJ !FJ0 ItYB @HJ IVIw1FXVIlY5qBASDyOGIlYXwzUi1hOTJ2H4Il4+Jlo9Jl41x8fM2j0xC/////P6 @GJ INI+BQnHIl43Mlo9Mlo+ItYXwz0i1hOTL2H4IlI7dlO @CJ Al43Mlo9Mlo+ItYXwz0i1hOTL2H4IlI7dlO @GJ INI+BQXBpD @CJ VhUilrGAINI7YgUidBPTJWH6MlYfgjUi7nUi2nUiXvut
 IJ U17 ^6IwAmDeAFJ $16:mRWLqoDIlhHclNGdlRGI1hTL2V2Y !IJ0 #DA @fA VhUilrGAINI7IgUjGtPqH8Qh4DAAAAk9HfwDFKNAAAg9CfwDFmMAAAg9BfwDFCMAAAATLCQSBCO+AAAAJFI+4DAAA8QhCCAAAg0iAhASB//AIFs+DgUw5PASFKNeRhUhJjHTM1IBKkUOAf3QINoxLgUAWjUhJTnHIloyoD @FJ #LC #MC oD @eA #BA I1YB @zA #xA @wA #BA oD @mD #BA I1YB @zA #xA @wA #BA
 JJ U14 ^9CmDeAFJ !JJ0 #DA @fA VhUilrGAINI7IgUjG5PqH8Qh6CAAAAk9HfwDFSJAAAg9CfwDFuIAAAg9BfwDFKIAAAASLakBIF8/DgUw6PASBn/AIVo04FFSFmMeMxUjEoQS5A8dDh0gG7ASBYNSFmMdegUiKjO @FJ #LC #MC oD @eA #BA oD @mD #BA oD @9C #BA
-KJ A6 ^LJ !KJ0 I1YD @LJ #VB
-MJ U2 ^LJ !MJ0 I1YB @LJ #LB
-NJ U2 ^LJ !NJ0 I1YB @LJ INIwIgUwnXASBgfZIdMBlAOAAAAAAAAADD
-OJ U35 ^KJNJMJHDmDzC !OJ0 #DA @fA #SA BdFSByOoAAAAIl4+Jlo9Jl41/KAAAAA6 @zC 2P8BPUoGDAAABZvxH8QhQMAAAEk9HfwDFawAAAQSJudSBv/AMlYXY3UiznUw7PATJ2F0Nl4+JF8+DwUidhMTL2F2JF4+/////9whrKAAAw0idBdTFu9DOWnAAAATL2FyNV42PgIaCAAAJd/w//AAA8QhbJAAAwUjdC0///PTJ2FwItYfYzUiejO @HD IVIwPUoECAAAMtYXAn0iDk0iLhASlAA8AAAS9AAgAAwDFycAAAASFm8DOOcAAAATL2FyJlzyPcotBAAAMlS2MtYXQnUOL/whmGAAAgO @KJ IdcRA/////PSHXEuAAAAAw0idhbSBuPABAAA9JDTJ+N6 @NJ ItIAIVIw0pBSLWEuINIwBgUiFhbSJOcSBuPABAAA8h96Iw0idhLTJ2FwMtYXA3Uhb/AiXEAAAwUifjO @NJ IdMABAAAAg0iIBBSDmfA9hASHDEEBAAAAg0g5HAfGgUiNh76Ig0xFhbAAAAAIdMQYAAAAAA6 @MJ ItYdQz0iFhNTL2Ey4mAAAAwvAAAAAobAAAAABprAAAAAPUASJWE2Jl4wIVIw4ZGSJeMSLWH04yBAAAguDAAAA8QBoD @KJ ItYfAjO @NJ MtYXYzUiYw0idBNTJiFCoD @MJ ItYR4iUwgjATL2FwMlA2IFM4DUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDjO @KJ ItYfAjO @NJ IdMAAAAAAgO @MJ ItYRYjUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM6 @MJ IdMwo////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM #KC #KC #KC #GC oD @mD #KA
-PJ U7 ^NJ !PJ0 VhUilrGAINI7YgUi1BPSJiPSl8PAAAQSJufSBvOCMlYXojUPAEAAAMnTIl4xoD @NJ ItICItIUIg0iABBSDmfA2VCTL2F6MlD21xBTL2F8Jl4EIlIylh0xEUC4AAAAAAAAAgUis31w #GA #GA
-QJ U10 ^KJMJNJPJzC !QJ0 #DA @fA VhUilrWATh0gsDHSJu/vCAAAAgO @zC 2P8BPUIJBAAAJl42JF8+DwUidheTFu9DO+OAAAA6 @KJ M1YXAyUidBOSL2H6Mlo3oD @PJ IlYRYjUhA/AhjCAAAg0i9hOSBe+/AAAAoD @NJ ItISYgUhJXHZIlYRAj0iFBOTLiBTJ2F6ItYRAj0iIBBSHDAAAAAAIdMQIAAAAAASDGcAIlISQg0xAhBAAAAAoD @MJ ItYfYj0i1hOuLAAAA8QBIFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNM6 @MJ IdMww////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31woD @MJ #NC #NC #NC
-RJ U8 ^KJMJPJzC !RJ0 #DA @fA VhUilrWATh0gsDGSJu/vCAAAAgO @zC 2P8BPU4pAAAAJl42JF8+DwUidheTFutf2hO @KJ M1YXQyUidBOSL2H6Mlo3oD @PJ IVIw0JDSJWE0ItYRgz0iYwUidhO6 @MJ ItYRojUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31woD @MJ #NC #NC #NC
-SJ U8 ^MJPJKJ !SJ0 VhUilrGAINI74hUi9BPSJWH6IlYVgjO @KJ M1YXAyUidhNSL2H8Mlo3oD @PJ IVIw09FSJWEwItYRYz0iYwUidBP6 @MJ IlYRAj0iFhOTL2F8MlD23pCTJiNTL2F6MlC2MtYXgnUODf3F4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM #GA oD @MJ #GA
-TJ U4 ^MJNJPJKJ !TJ0 #eA @KJ ItYfwj0i1hO6 @PJ IlYRojUhAT3NItYfwjUgn/PAAAA6 @NJ ItISYg0gBHASJiEGoD @MJ #ZA oD @MJ #GA
-UJ U2 ^KJMJNJ !UJ0 VhUilrGAINI7IgUgn/PAAAA6 @NJ IlYRwjO @KJ ItYRwj0iAhBSL2E8INI6BgUiBhB6 @MJ #BA
-VJ U25 ^5CSJUJTJ4ImDzC !VJ0 #DA @fA #SA BdF #OC @zC 2P8BPUYSCAAA #PC #QC JF4+AAAAE8wh4GAAAg0i9hNSLWH0Mlo2oD @SJ IVIwPQ4dBAAAItYfIjUwnPQM2j0gmjP6 @4I Il4wMtYXI3Uhb/Ah2EAAAwUjdC3///PTJ2FwItYfYzUiejO @TJ IVIwPQo7AAAAMtYXAn0iLw0idBdS5s8DHmKAAAATpkNTL2FyJlzyPcYmAAAAI14eLw0idBtSNSDGItYVIjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ky0idhMTJu1AItYfYjO @UJ #RC ItYfYjO @UJ oD @5C #KA oD @5C #KA #RB oD @5C #KA oD @5C #KA oD @mD #KA
-WJ U13 ^5CUJpDTJmDzC !WJ0 #DA @fA #PA INI7ohUi7nUi2/rAAAAAoD @zC 2P8BPU4GBAAABZvxH8QhREAAAkUibnUw7PATJ2F4Nl48JF8+DwUidhNTL2F4NV42P4oyAAAAMtYXY3Uhb/Ai9CAAAwUjdBITJ2F0ItYfgzUiejO @TJ IVIwPQIfAAAAMtYXQn0iLw0idhdS5s8d/wUKZj0g5jgc2wUAYz0iYwUidhNSL2H4oD @UJ ItYfYjO @pD #yA ItYfgjO @UJ oD @5C #QA oD @5C #QA oD @5C #QA oD @mD #QA
-XJ U25 ^5CSJUJTJYJmDzC !XJ0 #DA @fA #SA BdF #OC @zC 2P8BPUYSCAAA #PC #QC JF4+AAAgA8wh4GAAAkUwjPATJ2FwItYfYj0i1BNTJqN6 @SJ IVIwPQ4bBAAAItYfIjUwnPQM2j0gmjP6 @YJ Il4wMtYXA3Uhb/AhuEAAAwUjdC3///PTJ2FyItYfYzUiejO @TJ #SC #TC #UC @UJ #RC ItYfYjO @UJ oD @5C #KA oD @5C #KA #RB oD @5C #KA oD @5C #KA oD @mD #KA
-ZJ U25 ^5CSJUJTJdAmDzC !ZJ0 #DA @fA #SA BdFSByOgAAAAIl4+Jlo9Jl41/KAAAAA6 @zC 2P8BPUYZCAAABZvxH8QhbJAAAEk9HfwDFGlAAAQSJudSBv/AMlYXY3UiznUw7PATJ2F0Nl4+JF8+DwUidhMTL2F2NV42P44+BAAAMtYXQ3Uhb/AiuHAAAw0idhcTFu9DIGeAAAQSBuPAAAIAPcI1BAAAJF84DwUidBMSL2H2ItYdQzUiajO @SJ IVIwPQ4iBAAAMtYXAn0gDDBTJ2FuMl43oD @dA ItYT4iUwhjASDmMOIlICMtYXIzUiYhASDicBIl4wMtYXA3Uhb/AhuEAAAwUjdC2///PTJ2FyItYfYzUiejO @TJ #SC #TC #UC @UJ #RC ItYfYjO @UJ oD @5C #KA oD @5C #KA #RB oD @5C #KA oD @5C #KA oD @mD #KA
-aJ U28 ^5CSJUJTJdAmDzC !aJ0 #DA @fA #SA BdFSByOgAAAAIl4+Jlo9Jl41IlYTY/rAAAAAoD @zC 2P8BPUIiCAAABZvxH8Qh+JAAAEk9HfwDFSnAAAQSJudSBv/AMlYXQ3UiznUw7PATJ2FyNl4+JF8+DwUidBMTL2F0NV42P4oHCAAAMtYXI3Uhb/AiRIAAAw0idBcTFu9DISgAAAQSBuPAAAQAPc49BAAAJF84CwUidhLSL2H0ItYdIzUiajO @SJ IVIwPQorBAAAItYR4yUjYdRSDOO+MlYXwyUifjO @dA ItYTwiUwhjATL2F2MlQ2IlICMtYXAzUiYhATL2FuNV42+NBSL2EsINY6IgUjMgASHHAAAAAAINIyFgUiDz0idhbTFu9DE6SAAAATN2JY////MlYXYj0i9BNTJ6N6 @TJ IVIwPQo5AAAAMtYXYn0iLw0idhcS5s8DHGKAAAATpkNTL2FuJlzyPcYkAAAAI14eLw0idhsSNSDGItYV4iUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9BN6 @UJ #RC ItYfQjO @UJ oD @5C #KA oD @5C #KA #RB oD @5C #KA oD @5C #KA oD @mD #KA
-bJ U2 ^aJ !bJ0 #DA @fA 5iLAAAQ6 @aJ
-cJ U2 ^aJ !cJ0 #DA @fA 5iFAAAQ6 @aJ
-dJ U8 ^zC !dJ0 #DA @fA VhUilrGAIFI7IDAAA8rAAAAAoD @zC M1Ynw8///zUidBPTJ+dM2rLeAAAAIVo0+hDSBa+/AAAAIhbABEQABEQABg0DvaMSJeASDeMCINo6Ig0g6jQfvjUhSTXDAh4NIN4xBg0gqHQdzj0i1BPupGAAA8LCAAAAPUASFCceYEDwINI44XGSHTQJgDAAAAAAAAASJyeXDjUiHj7AAAAAPUAuBAAAAgUwgPQZIdMBlAOAAAAAAAAAIlI7dNM
-eJ A24 ^ !eJ0 VhUilrGAINI7ohUidBPTJWH6MlYfgjUi9hNSJWH0IlYVIjUiNBMTJWEuMlYTwi0xFhKAAAAAIdcRgCAAAAQ6xCAAAYmLP8BhAAAAAAwDfAASLWEyMtYXg60i0gNSLWEuOtIPYj0iFBsTLyB2MlYXYGz2rTmZu8wHECAAAAAAmBZSNSjHMlo+Ili2MtYVYmUAaj0i9hNuSAAAA8QBINI+8TnNIVIw+pASBMMT5sPfRvOLIVIwPk4uAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31wMlz+8NKTL2FqMFw2ItYRgi0gAHASJ2FqIlYRgi0iFBKTL2F0MlD2Pw4S////pbIAAAATL2FsNV421526hYmLP8BhAAAAAAAkItYfYj7SAAAAPUASDiP/09OSFCMehgUiYXGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD #RB IdMw7////neO////IdMw8////j0g4zfdjuOkItYXomec////
-fJ A15 ^ !fJ0 VhUilrGAINI7YhUidBPTJWH6MlYfgjUi9hNSJWH0IlYVIjUiNBMTJWEuIdcRwCAAAAQ6jCAAAY2DfQIAAAAAAw0i9hMTL2FsPtIPfj0iFBsTLSD2ItYR460icgNTJ2Fqxs96dZmLP8BhAAAAAAgZQmUj08BTJKPSpoNTLWFqJFg2ItYfYjbEAAAAPUASDiP/09CSFCMeMQXLIFwwMlz88986jUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDzUOzznqItYRAz0idBrSJyB2J14QBgUiFBLSLWEsMtYXQzUOY/AjV9///D #WA
-gJ U34 ^ !gJ0 VhUilrGAIFI7oEAAAgUidBPTJWH6MlYfgjUi7jUi1hNTN2L0+///Ml4/xYvu4BAAAgUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38Mlo/Il434maAAAwDFgUiFBNSFC8DICjAAAQRLeTQLeEBFt4XUk0gjHATJ2FyBt4VAhUiVBcRL+FZMlYX4yUixjUwhLQSJONTBkNSJKMSBLOBMtYX4mUATzUidBLTL2FyNV420lATL2FsJlzy/ZASJ2EqrTATJ2FqNl48JF84GwUidBaTFa/DEydAAAAT5A/DCOdAAAASLWHqMtYRQjbCAAAA/CAAAAguDAAAAEkuBAIAAEUuAAAAA8QBIlYRYmUiD3UhbjXOMtYXI3UhbX3JItYdwy0iFBNuJAAAA8LAAAAA6OAAAAQQ6GAgAAQQ5CAAAgwDFsOBItYRYiUiDv+AMl42IV424tCSLWHoMtYRQjbCAAAA/CAAAAguDAAAAEkuBAIAAEUuAAAAQ8QBIlYRQuOBIlYXQy0idBZTFu9DIWKAAAASLWE2MlIGMlIcIw0idhJTJiFEBt4TsE0iXBDSBLOIIlQ0IlISYE0iPBFSBHOIMtYXAzUCZjUiIBCSJiFKBt4TUF0iXhFSBLOIIlQ0IlISwE0iPhCSBHOIMtYX4yUCZjUiIhDTL2FqMlIWAx0idBLTJiFSMtYXgyUiYBFTL2FyMlIWYh0iFBdZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNMSFuNeZw0idhcTFuNdCsuDIl43ItYdwi7CAAAAPUATL2FmNV4245ATJ+NSLWHq4uAAAAwDFg0i9BNuDAAAA8QBItYRQWGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD #RB IdcRYq+///fSHPs6////NV42PkoR+///prn///P
-hJ U15 ^ !hJ0 VhUilrGAINI7ogUidBPTJWH6MlYfgjUi9hdSJaPSL6DTL6HEItoXogUh/73CJtodQh7CAAAAPUQSLaEWIVIw1VBSFu9fCsuDJtodIhUifj7CAAAAPUQTF+vfOk0i2BETJ+PuLAAAA8QBMtYXY3UhbjnCMl434OAAAAwDFg7BAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w
-iJ U10 ^hJgJjJ !iJ0 VhUilrGAIFI7oDAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIXGTLyRJAIAAAwUidBcZIdMBlgMAAAAAAAAAIF4//////9whsCAAAwUjdCx///PTJ2FuMtYXon0g7jAfFwUifveB/iAAAAASLWHuoD @gJ IlYRwi0iFhLTL2FylxUicUCACAAAMtYXAXGTJyRJIIAAAUGSJSQJQIAAAUGSHTQJIDAAAMAAAAA #VC @jJ IlYRwz0idBbTFuNeMg0i1hLTJ+N6 @hJ #gA #WC
-kJ U6 ^ !kJ0 I14R7j6B1hDSD+eBIt4BIVC+AAAAINI+oVXGIt4RIgUiGgUjHBRZIdMBlAOAAAAAAAAADD #bA #bA
-lJ A51 ^mJwAnJ5CoJmDiJpJIDkJ $48:1JXaudmOgUGewV2Y0VGZgYXZjBybmByc0JXaud2c $49:1JXaudmOgIWY0NGagUGejVWZkNHIxAjM0ASZuRncpV2c $50:1JXaudmOgUGewV2Y0VGZgYXZjB !lJ0 #DA @fA #PA IFI7oOAAAgUi9BOSJOdSJ6cSJOfSBv/AMlYXY3UiDnUw7PATJ2F0M1YnAx///zUidhMTN2JU8///MlYXAjUiXj0i1hM6 @kJ IlYR4yUi3j0i1BM6 @kJ MtYX42Uhb/AhKMAAAgUhA/AhBMAAAgUiFBJSLWEyItICIlYTIz0idBcSLOQSJucS5M8DFCrAAAQSBuPAEAAAPcIdCAAANV4211ATL2F4NV42PQ47BAAAM1Yngx///zUidBMTL2FyJN4+g8wnA/gtAjUiFhLSFCcdKg0xFBLAAAAArDxvAAGAAEj9oD @ID IlYRwy0idhbTFuNdNw0idBbTFu9DImXAAAATL2FuNV421ZASLWEwrTASLWEsNV421dQuAEAAAseB5CAIAAATNyBCMlYXAjU0hzUjcgATJ2FqI14cL0UjGtQRxk86iZmLP8BhAAAAAAwDfQEAAo0ic48TLSDyJlo2M14W+Hk9DfwDFeKAAAQTJKfQ2b8BPUIeAAAAJFs+DgUj75PSL+ECIN4xQ0UhSjnJKlIPIj0iVBsTJShyItYVoqUiMocSDGcAMtYXI3UOZzHppHIAAAATL2FuNV420BBSL2Hs4uAAAAgvAAGAA8QBoD @5C #QA MtYX42Uhb/Ah/CAAAg0i9BLuLAAAA4LAgBAAPUQ6qCAAAw0idhbTFu9DEGMAAAASL2Hs4uAAAAgvAAGAA8QBpzKAAAATL2F4NV42PQItBAAApbVAAAASL2Hs4uAAAAgvAAGAA8QBItYRgjUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjO @5C #QA xAMSDCO+lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM6 @mD #QA I1YB @+E #xA @wA #QA I1YB @/E #xA @wA #QA I1YB @AF #xA @wA #QA I1YB @AF #xA @wA #QA MtYXQXGTJyRJAIAAAUGSHTQJIIAAAEAAAAQZIdMBlgMAAAgAAAAAItYfgj0i1hNSLWFyIlYwMtYRAz0iNhK6 @pJ IlYRgz0idhbTFu9DFal///f6h5///XGSHTQJAIAAAEAAAAQZIdMBlgMAAAQAAAAAItYfYj0i1hMSJKMSL2EwMtYRoy0iNBN6 @iJ IlYRgz0idhbTFu9DFqg///f6V4///D
-qJ U5 ^lJmDzC !qJ0 #DA @fA #IA BdlaHg0gsjASJufSJafSJeNSJ2E2/SAAAAA6 @zC #XC @lJ #RB oD @mD #KA
-rJ A60 ^mJwAnJrAmD5CAA4IiJpJIDdAkJ $58:1JXaudmOgIWY0NGagUGejVWZkNHIxAjM0ASZuRncpV2c $59:1JXaudmOgUGewV2Y0VGZgYXZjB !rJ0 #DA @fA #SA BdFSByOkDAAAIlYfYjUiznUiWnUiPzUjdCF///PTJ2F0M1Yngx///zUidhMSJeNSLWH0oD @kJ IlYRAzUi/j0i1hM6 @kJ MtYXA3Uhb/AhGSAAAgUhA/Ah9RAAAkUibnUw7PATJ2FwIlYXgi0iFBNSLiASJ2E0MtYXIn0iDkUiLnUOD/QhdQAAAkUg7DABAAwDH29AAAQTFuddNw0idhdTFu9DEy3AAAQMAHTyrj0DfQEAAkUj3tQSLylzLg0iU4MSJ6t9DfwDF+3AAAg9CfwDFa3AAAASB7/AIFs+DgUh2j3RIVo04JESBAPS9AAAAQwdPg0gBHATL2F0MlT28R76QhO @5C #KA oD @5C #KA MlI2IFM4DwUjYBBTJ2FyMl43oD @dA ItYTIjUwhjASDmMaIlICMtYXQzUiYhQMJvuD6eAAAAASJSFyQg0gBHATL2F0MlT28lOSDicBIl4wIdcRIDAAAAw6R9wHECAAAAAAJ1oRLw0idhsSLSA2IFM+DgUwgPASJecM2j0gmjP6 @4I I14SLg0iVhMSBL+AI1IPRgUiHgUiGjO @AA ItYRIj0gAHASJWEyIlYRgi0iFhMTL2F0MlD28ZKTN2Jc8///MlYXIz0idBdSDuPIP8JwPYLwIlYR4iUhAXnCIdcRwCAAAAw6Q8LAgBAAxYP6 @ID IlYRwy0idhbTFuNdNw0idBbTFu9DI2ZAAAATL2FuNV421ZASL2EyrTASL2EsNV421dAuAEAAAseB4CAIAAATNyRAMlYXIzUjEEUMAveOItIVDvASDK8CJ1odLkUj/tPSDeMEItINGj0i8cMSB7/AIF8/DgUiUEMSLWFyIlINCnUi8AMSDCcAMtYXQzUOYznvMtYXY3UhbTXPlh0xEUCACAAAAAAAAUGSHTQJIIAAAAAAAAQZIdMBlgMAAAgAAAAAMl43ItYdAj0iVBNTL2EyoD @pJ rTTZIdMBlAgAAAAAAAAAlh0xEUCyAAAABAAAAg0i9BMSLWH0IloyMlYwMtYRIXUMJjO @iJ IVIw4dWMAvOIm5yDfQIAAAAAAAJSLy0wLg0iVhMSLShwIlYUDg0gAHATL2F0MlD28JOTL2FuNV420BBSL2Hs4uAAAAgvAAGAA8QBIlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31wMtYX42UhbTHEItYfwi7CAAAA+CAYAAwDFgO @5C #KA oD @5C #KA x8fM2jO @rA #RB oD @mD #KA I1YB @+H #xA @wA #KA I1YB @/H #xA @wA #KA I1YB @/H #xA @wA #KA
-sJ U4 ^rJmDzC !sJ0 #DA @fA #SA BdFSJufSJafSJe9vCAAAAgO @zC 2P8B15CSJ6NTJKPTJmfM/jO @rJ #RB oD @mD #KA
-tJ A6 ^uJ !tJ0 I1YD @uJ #VB
-vJ U2 ^uJ !vJ0 I1YB @uJ #LB
-wJ U2 ^uJ !wJ0 I1YB @uJ INIwIgUwnfASBgfZIdMBlAOAAAAAAAAADD
-xJ A25 ^tJwJvJgJmDzC !xJ0 #DA @fA #YC @zC 2P8BPU4nBAAAJl42JF8+DwUidheSDufAPwYaBAAAJF4+AQAAA8wjcFAAAgO @tJ IdcRg/////PSHXE2AAAAAw0idhdSDuPQ99CTJ+N6 @wJ ItIAIVIw0dBSLWE2INIwBgUiFhdSJOcSDuPQ8t96Iw0idhNTJ2F4MtYXg3Uhb/AibDAAAwUifjO @wJ ItISIwUjZFATJ2F2IdMABAAAAwUiYhASHDEEAAAAAgO @vJ M1Ynw8///zUidBNTJ+dM2rLYAAAAIVo0+hDSBa+/AAAAIhbABEQABEQABg0DvaMSJeASDeMCINo6Ig0g6jQfvjUhSTXDAh4NIN4xBg0gqHQdzj0i1BNSL2H6oD @gJ IlYRojO @tJ ItYfgjO @wJ MtYXo3Uhb/AiYCAAAwUiZjUiIhRMJvuHP8BhAAAAAAASNGFIMtYXQnUALn0izgUi0ABSDGMCINY+gxH5rPH6 @vJ IdMwo////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w #NC oD @mD #EA Idcw/////n+X////IdMACAAAAgO @vJ ItYRYjUwgjATL2F4MlA2IFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNM
-yJ A18 ^tJvJhJwJmDzC !yJ0 #DA @fA #YC @zC IlI22P8BPUYOBAAAIFM+DgUhA/gjLEAAAkUiDnUgj/PAAAATJ2F6Jl4wJF86IwUidBOTL2F6JN4+A9wgDDAAAgO @tJ ItYfojO @wJ IlYRoj0iAg0iNhOSLmECINI+C8Qh2BAAAw0idBOT5k9DFmGAAAASLWE6IdMADAAAAgO @vJ oD @tJ ItYRoj0iABBSFCMdJgO @vJ zD56lj0iFhOSLCEGI1Yjw8///Hj0rDCkItYdojUj6BCSLSjPIlINRg0i1heRxsNTJyhPINowIg0g6DGfbnOiAAAAoD @vJ #NC #NC #NC oD @mD #EA ItYVoj0xCAAAAAASHLEEAAAAAg0xChBAAAAAIlYRYjUiNBN6 @vJ ItYfYj0i1BN6 @hJ xAMSDCO+lh0xEUC4AAAAAAAAAg0idBPSJyeXDD
-zJ A56 ^ !zJ0 VhUilrGAIFI7IDAAAgUidBPTJWH6MlYfgjUi1hNSJWH0It4Rog0iPBDSLeFIIFs6ggUjUABSJWFyIt4V4AUiSzUjcABTJ2FwIloyIFs6ggUjUABRLqBTJ2FuAlYyIFAyEtIGMlYXwy0idhcQLOASJWIY////MtoHMlYXoy0iehATJ2FoMtoXowUidhJTL6FMMlYXQi0iFC2///PSJWEipTkAAAgZu8wHECAAAAAAmBJTL2FuMFC2IFM4Ew0idBMTBgNSLiwiAhASjBMSJqMTL2FmMli2Alo0Bt7/////MlT2PcY3BAAAMtYXQyUOa/wgQHAAAg0iNhNSDGMUIlo1IFs7GgUj0EPSJGNSDG+PBtbAAAAAJN94MlY2ItoPMV43PU4hBAAAJl40JF84DwUidBITL2F0Jt4Ugw0idBITBoNSLqBTL2F0Jt4UQw0idBITBoNTLqBTJ2Je////MtYXQn0iThBTL2FgMFg2MtoOItoFIlgyIloFMtYXQn0iLhDSDGcAJl4S4gUhA/AiKEAAAw0idBaSJacTFu9DFSOAAAASFC8fIkUiGneYAAAAJloxrflZu8wHECAAAAAAP8BQAg0i1i3///PTBYPSJqNTpI/TNSxNItYfoibEAAAAPUASDiP/0RCSFCMeMQnIJFgxJlj38x86Yw0idBdSLuESIVYy1tQSJOESrXQS54Nfyy0idBdSLOEIMtYXAyUAYzUiwkOtAAAAm5yDfQIAAAAAAAJSLWLe////MFg9Ilo2Mli8P1IF3g0i9hKuSAAAA8QBINI+8T3LIVIw+pQSBYcS54NfOveJMtYXQn0iLhESFmcdYgUhA/QisCAAAw0idBdSJOESrXQS54Nfny0idBdSLOEQMFA8Jl4QAt+PJt4SIhUhJXnNMtYXQnUiDh06sw0idBdSLOESIVIw19RSHPES7////veFMtYXQn0iDhESFCcdIk0xDh0+////ItYRIi0gAHAQJCMSJWEiIlYhg9///z0idBLT5g9DFSb///PTL2FyBl4A4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNMSHD8+////pj0///P
-0J A55 ^zJ !0J0 VhUilrGAIFI74DAAAgUi9BPSJWH6IlYVgjUiVhNTL6BTJ2F0ItoTQg0iWhBQJKNSNSREIlYVIj0iWhDSBrOII1IFRgUiVBMSLaFGIFs6ggUjUEBRLqBTJ2FuItoRgAUiAzUjcEATJ2FsIlYhA9///j0iFhNTLiBTJ2FqJl4wJt4QIgUhAXnCIdcRgaBAAAw6Ig0xFB6FAAAAIlYhA9///30ibBBTJ2FmItYRYz0iYhBTJ2FkMtIWgwUidhITLiFMMlYXAi0iFBMRLiBTJ2Je////ItYhA9///zUjdCw///PTJ2Jc////IlYhA9///j0iFhNTL2Je////MlIWow0idhdSHPEOAAAAAk0xDBEAAAAAJd8QIBAAAAASLWE4INIwQFTyIl4xxYvuACAAAgUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38MtYnw9///n0xDAAAAAQSHPECAJ0DAg0xFi2///PAAAAApDTAAAwDfQEAAg0iFi3///PTL2Ja////MFA2Bl4wMlYng9///jUiFC0///PTJiNTL2FuMFC2IlYhY9///jUwgbATL2F0MFA2IlYhQ9///jUiHHj96CEAAAASBa+/AAAAIhbABEQABEQABg0DvaMSJeASDeMCINo6Ig0g6jQfvjUhSTXDAh4NIN4xBg0gqHQdzj0iFBKTL2JU////Bh4AItYRoGUiDRASLWEkMtYno9///r0iEgNTL2JU////Jl4QIg0iFhJTL2Ja////KtIBYz0idC1///fSJOEEItYRIy0idi2///vSLSA2MtYnQ9///HUiDhBSJWIQ////MlI2MtYng9///zUiYBCSLWEsItYjY9///j0YJz0idi1///vQJyAmItYho9///j0gAHASJWIa////IlYhA9///j0iFi2///PTL2FgMlD2Pwou+///ItYh49///zUAYz0idhcQJOASHXE0AAAAAg0xFhLAAAAAMtYXAH0iDw0idi3///PTpgdQJKMTJWFsIlYhA9///j0iFhNTLiFOMlYXoyUiQzUKYz0idhbTFuddRg0iNBITL2FsMlS2IlYTguOCIdcRgCAAAAASFC8fTx0idBaTFuddKx0idBcQLOATL2F2Jt4SIx0idhcQJOASFmMeaw0idhdSLOEQlh0xEUC4AAAAAAAAAgUis31wIlIylh0xEUC4AAAAAAAAAgUis31wMtYXg2Uhb7HEItYRAy0idhKTpgNSJK86DgUiCj0i9BPSLWHo4qaAAAQQ6GAAAAQQ4CAAAAQQ5CAAAAwDFgUiFhJSL2H6ItYdgjO @zJ MtYXg2Uhb/gj2CAAAw0idBcQLOATL2Je////MlC2AlIwMtYXwyUOY/QhNCAAAw0idhdSLOEOMtYXoyUOY/Qh4BAAAw0idBdSDuPE9FCTL2FmNV425hUSDuP/0JUSDuf90xTSDuP90ZTSDuP80BDTL2F2Jt4QIhUhAXHGMtYXY2Uhb/Qi0BAAAwUiYz0idhdSJOESItYTQjbAAAAArHFTL2F0JN4wBwUidBLuYAAAA8QBItYR4i0iNB760g0iFhbMJvOLMtYXY2Uhbn3GJN4+8XnArPBSL2Lc////4OCAAAgvAAAAA8QBItYR4i0iNBNSJ2E0IlYR4m+C+///IdMw1////n+g////
-jJ A40 ^0JeJfJ !jJ0 VhUilrGAIFI7IGAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIXGTLyRJAIAAAwUidBcZMtIHlggAAAATJ2Fulx0icUCECAAAMlYXwWGSHTQJIDAAAAAAAAASB6/////fPcIiCAAAIV4/Pgo+BAAAItYRwi0iAhAS9AABAAwdGgUiFh66Ig0xFhKAEAAAM1Ynw5///zUidBKTL2FqNV42P4IMCAAAIlYhw9///j0iFBKTL2F6MlIGItYRgy0idhLTJiFCItYhw9///j0xFhJAAAAAIdcRQCAAAAASHXEiAAAAAgUiFC3///PSLWEiMtYXgzUOY/QjNIAAAw0idhZTFu9DFWhAAAASLWE4MtYXIyUKYz0idhKT5gtdGwUidB46EgUiFBISLWEiIFM4Dw0idhNTBgNTL2FoJl4QQg0iFhISBD+AMtYXQzUAYz0idBaSJOEGItYRIiUwgPATL2FyMFA2MtYXgmUiDBCSJWIc////MlI2MtYXAyUiYBDSLWFoItYfwj0i1BL6 @0J IVIw5ZASL2EkrzATL2FkK1IDYg0iFhJSLWFiMtYXAyUAajUiFhJSJ2EkIlYVIiUiFC3///PSJCNTL2F4MlD2PwIK////pDTAAAASFC8DIeHAAAATL2FuNV4201CTL2FwNV42PUYyAAAAr7xDfQIAAAAAAg0i9hOuLBAAA8QBINI+8T37IVIw49CTL2FuNV421BRMAXGSJSQJgDAAAgUis31w #gA #aA #aA MtYX42UhbX3IIl49Ilo1IloyMlYyoD @fJ #aA Il49Ilo1IloyMlYwNlIyMtYTAjO @eJ #aA IdMw8////j0g4z/DFG0///f6r8///j0xAr+///fZIdMBlAOAAAAAAAAAIlI7dNM #WC ItYRYy0idBJTJ2F8ItYTIm+u+///MlI2MtYXQyUidBPSL2Eipfq///P
-pJ U12 ^tJvJjJwJ !pJ0 VhUilrGAINI7IhUi1BPSJWF6IlYTgzUiFhNTJ2E0lx0icUCACAAAMlYXIXGTLyRJIIAAAwUidBcZIdMBlgMAAAAAAAAAJl4+JF44/DAAAwUidhbSJufSBvOCMlYXwiUh//gjPFAAAw0idhbSDuPQPMYQBAAAoD @tJ ItYf4iO @wJ IlYR4i0iAg0iNhLSLmECINI+C8Qh8DAAAw0idBLT5k9DF+OAAAASLWEuItIQQgUhA/QhADAAAw0idheTFu9DE6JAAAASLWEuIdMQQEAAAAATLiFGMlYXwiO @vJ ItYR4i0gADCTL2FylxUicUCACAAAMtYXAXGTJyRJIIAAAUGSJSQJQIAAAUGSHTQJIDAAAMAAAAA #VC @jJ IlYRwjO @tJ ItYR4i0xABBAAAAAoD @vJ #gA oD @vJ #GA oD @vJ IdMww////XGSHTQJgDAAAAAAAAASJyeXDjO @vJ #ZC #ZC
-1J U8 ^lJmDzC !1J0 #DA @fA #ZB BdlaHo2BIl4+Jlo9Jl41IlYTYzUiFB9vEAAAAgO @zC #aC @lJ #RB #KC oD @mD #KA
-2J U7 ^5CrJmDzC !2J0 #DA @fA #IA BdlaHg0gsjASJufSJafSJeNSJ2E2/KAAAAA6 @zC #bC @rJ #RB oD @5C #KA oD @mD #KA
+KJ U17 ^ !KJ0 Idsx/////j0g/DwDEeKAAAASDyOG4GETJVUiEQCuO9lTPlIRkQAufh0VflIRkgAuNVERJlIRkwAuBBAAAAEiERCE42DAAAAQISEJRkUi430iIk0g5DAdcl0gAjQSJKeQ7KBAAAQSDuPA0tRSPYbAJ9gtSgUOQX31JNYwBk0gCHQSDueAr/dSPYbQBg0g4DQd+m0D2GASDifM09ASDivM15KSHb8+////rrASDSMG4GAAAAwwINIxYMVQ4GAAAAASxA8DimUiDn0g7HgcghbAAAAAIFTyPIaSJmcQ2HsA0RQSDisAJdfwAIAAAQHBJNIyIk0g7fgc20UiKnUgiDAAAgRSBqPAAAAG1NCSxk8DBANSDCuBINI+GU3E4eAAAAASxk8Dia/wgQHBJNIyEkUIwvFTJC8w
+LJ U17 ^ !LJ0 INI7YM/DvZw8P8mTQM/DvZFIz/wbeBDQJifu/////jUMIbGSP4G4m9w7Ej0gGDESDqOQINo+A9ggtCAAAgL1rQEVJSAJ4GAAAAQiERCB4aZFkbciERCC4GAAAAQiERCDz/wbsQiZP8G4m9gOEVMAm9gOEVeEz/wb+Y2DvTsZP8+xm9wbhb2D6QUzAY2D6QU5RM/Dv5HEm9w7Mb2Dv/sZP8m4m9gOEVNAm9gOEVeEz/wb+BiZP8O1m9w7Xb2DvNuZPoDRdDgZPoDRlHx8P8mfwY2DvztZP8+3INoxAh0gqDESDqPQPM4e////4C9lZUXiEQCuBAAAAkIRkQAueCgqMnIRkgAuAAAAAkIRkww8P8GNkY2DvBuZPoDRGDgZPoDRmHhZP8Oym9w7Mb2DvFuZPoDRODgZPoDRmHhZP8e0m9w7Ub2DvJuZPoDRWDgZPoDRmHhZP8u2m9w7cj0g6DhcmY2DvNuZPoDReDgZPoDRmHx8P8mPm9w7cb2Dv/NSDaMEINo6QsO1m9wbjb2DzxNCm9gOE5NEm9w7cjLJh18YJSAJ4GAAAAQiERCB4CAAAAQiERCC4CAAAAQiERCDz/wbsQCu/////bGSP4G+m9wbjb2DzxNBm9w2fb2D6QU3AY2DvzNuBZRA3nIBkgbAAAAAJSEJEgbQGE32JSEJIgbAAAAAJSEJMM/DvxCJm9wbjb2Db/tZPoDRdDgZPs93m9gOE1NEm9w7cbGSP4H2IFM6gk7/////IFDyINIxYMM
+MJ U17 ^ !MJ0 INI7okUi4nUgg///AAQSJmfSBnOEJFY4//PAAg0g5LwDFaYAAAAug8hHdkIBkgLHboRGJSEJEgLGXYRFJSEJIgLFTIREJSEJMgLEP4QDJSEJQgLDLoQCJSEJUgLCHYQBJSEJYgLBDIQAJSEJcQc4+9GJkgbAAEAAJSAJ4GAABAQiERCB4GAABAQiERCC4GAABAQiERCD4GAABAQiERCE4GAABAQiERCF4GAABAQiERCG4GAABAQiERCHEHufvxCJEHeTvbfSJKdSBreBBtLgAAAANlj2N9wRT3UiTnUwjXATpoNxBnvbATcw57WyEHebvLNxh73beQc4t5P0EHeZ27Pxh3n/HTs4lRA3EHeZ13NxhXn/Lj0gGDSSDqeA1NNxh3mcyXAxhXn/KT849lzxBQc455/xEHeewhv7EHee+fMxhnHc4XFxhnn/HTcw55HwEPef58cAEHec+/MxhnHc57OxhHn/PTc45BX+VRc4x5/zEHce+lMSJGdQ7G//AAATJCMSxIdS3PfSJCNTJiMSxIdS3PfSJGNSJqMSDqPAPUYI////Fj/dpDRAAAAuQ8gDNkIBkgLDLoQCJSEJEgLCHYQBJSEJIgLBDIQAJSEJMM/DvRCJ4GAABAQiEQCuBAQAAkIRkQAuBAQAAkIRkgAuBAQAAkIRkww8P8GLkY2DvbfSJKdSBrOBBtLgAAAANlj2N9wRT3UiTnUwjTATpotZJ9gbAbWSP4Wym9w7SP/Dv5hZP4P0m9wb7b2D27vZP4/xm9AOEwtZPUf3m9g/Lj0gGDRSDqeA1VtZPIn8EY2D+rsZPAH+ub2D+fsZPAH+VZ2D+fsZB9gfAb2Dwlv7m9g/Pb2DwlfVm9g/PbWQP4XyIlY0Btb8/DAAMlIwIFj0Jd/8JlI0MlIyIFj0Jd/8JlY0IloyINo+A8QhE9///nUwhDRTJEMTJiMSDSMKDD
+NJ U5 ^wCKJOJ &4:jF !NJ0 .A .LPJ .N0 VhUilrGAINI7IgUjFA @PJ IlYRwj0iAgUhAXXJItYP @wC oD @KJ MtYXwnUiDUGSHTQJgDAAAAAAAAASJyeXDD #aA
+QJ A9 ^RJ &8:jF !QJ0 .A .LEJ .N8576877436153626624 .N-7419309047816494804 .N8100555774921393177 .N-7033332186818042571 .N8781096388229040178 .N-7506698446962300642 .N9129215071010311211 .N-8016656299201123065 .N7687680788174147684 .N-8881588989300477624 .N7916735418406196349 .N-8947660940802476719 .N7236062769213904982 .N-8474145104127133318 .N7135510339214466127 .N-8284356164434576029 .N5505950016347185352 .N-6744297178943962652 .N5405678855166092497 .N-6554226832994105859 .N4806071342882728186 .N-5999646546604602922 .N5034844566857477347 .N-6065999766924948017 .N5899152811661799596 .N-4625090066822770304 .N6247552763261416629 .N-5134766512804293223 .N6847028377099090078 .N-5689197360101664334 .N6370425309609557127 .N-5303501767921558101 .N133824886515450256 .N-1165007153466826564 .N483773156644980105 .N-1677357543006935899 .N1081137914316310946 .N-2229677534137964402 .N607208790385364411 .N-1845530260487770985 .N2048119005883617780 .N-981221431567896360 .N1946018463512696301 .N-788195529643723583 .N1348803144933497286 .N-236007436958385942 .N1574620812933930463 .N-300531276088902413 .N4230377371493097816 .N-3117844567056187276 .N4456476583189783873 .N-3182086725051497363 .N3778196814896425322 .N-2710963769275086778 .N3675814591390297459 .N-2518219411047166881 .N2810881317175390524 .N-3959754209279406064 .N2337233736940696869 .N-3575325254494006263 .N3015663081765140750 .N-4046580246155061214 .N3365329670759464215 .N-4559212179391423429 .N-7295915273063202016 .N8408733538206540300 .N-7074460467202799815 .N8348572561216054805 .N-7754007216488510702 .N8820962497984817726 .N-7851463421742625013 .N9009344062792183335 .N-8716536952409582780 .N7567950620523623016 .N-9194828938480560291 .N7956460756313847409 .N-8515414225079493770 .N7484220396076169818 .N-8160821617833156753 .N6967225669419253315 .N-6786480990491073560 .N5755585283757753028 .N-6432170064379942927 .N5238309013404583645 .N-5833820350448849958 .N4685004066013793014 .N-6311830792823574589 .N5073795882939223791 .N-4871061795850046580 .N5938244830872195744 .N-4968799682239367275 .N6126344851983308473 .N-5567281294616151106 .N6679799238466230930 .N-5345544945059496025 .N6619919942610951819 .N-1413019610434452816 .N174957633666196380 .N-1509209178293860695 .N360383711218722693 .N-2109802196592801150 .N915949503623801774 .N-1885391903477559653 .N854521889238609847 .N-1020942440148512044 .N2295291470327690232 .N-668460895227210035 .N1780970755948836833 .N-67718437836137754 .N1225273065098066890 .N-548684436185178369 .N1615894263213326291 .N-2950470258528689544 .N4108324932205970260 .N-3431717663135029663 .N4498664861502883661 .N-2749910618590844342 .N4024032170122087270 .N-2397147804851196333 .N3509992862000533375 .N-3838541831235309028 .N2644918815937499952 .N-3614412944377367035 .N2583209932733962025 .N-4296070412390467026 .N3057710588230114050 .N-4391978711431528905 .N3243418072039939867 .N1809093830562021376 .N3111235015409033858 .N9040963355844330756 .N5711011585373939590 .N-3331894848724039160 .N-2020750862670894966 .N-5355204034821796084 .N-8676153004086055538 .N6041898927974912593 .N7056931238463172819 .N4014367617227609941 .N397306972398466519 .N-7277631075103565735 .N-6253587167316149541 .N-41539425171710627 .N-3649588472701698081 .N-8313902319892421470 .N-4708100674130131424 .N-1660754142954987098 .N-2682541852881681628 .N4919795476181397162 .N8534599923149818920 .N2317764941738765230 .N1304980033018202412 .N-4153154816534235405 .N-834462045130697615 .N-6759407475626413065 .N-8068304059911859851 .N1046116843856575739 .N4373821212559269497 .N7703487145443555839 .N6403602158457265021 .N-1629601280597340411 .N-2642455441370567289 .N-8282476778651022847 .N-4667741583735265149 .N2430805032101266701 .N1408948070121908111 .N5032545295474098185 .N8638277689183724171 .N-6656201408670638764 .N-7956155647709593642 .N-4049676070694709168 .N-722040954044679470 .N7744474048387798876 .N6435508212049688030 .N1086813475731018328 .N4405436995081892058 .N8999980850946599847 .N5679101133735004453 .N1768401596734090915 .N3079614834839899169 .N-5458414499824082513 .N-8788297018241809619 .N-3435377992610077525 .N-2133167555710400983 .N3901323128818596342 .N293343333341272948 .N5929144710635699442 .N6953257870475779696 .N-72687889482845186 .N-3689679282259324548 .N-7309052218298452230 .N-6293950655757527944 .N2492928255162816587 .N1202121935693413065 .N5112830285967220047 .N8413303050182672333 .N-1566932699768548797 .N-2848736218031820607 .N-8201646430390659257 .N-4892170864969075259 .N7519528529265003034 .N6515822288061327512 .N880029724039794462 .N4467602566520974748 .N-6880601570026192878 .N-7875296213930712432 .N-4255914464618691306 .N-659330024838355052 .N-5252167309807076119 .N-8850999151355109781 .N-3210986627347547667 .N-2214035785582306449 .N9206773398730847969 .N5616944358388946019 .N1993338319763862501 .N2999291962735235431 .N-153509441650184520 .N-3465241204932490182 .N-7371729595220268100 .N-6087678675189298882 .N3821046934418498736 .N518326768435349042 .N5867012691481125300 .N7160075208811250486 .N-3251064500463675570 .N-2245180143904705076 .N-5292535453993004470 .N-8882433780747308856 .N1889378821055143238 .N2886260376407982020 .N9103086578905880642 .N5504185450945444544 .N-7483869469027547873 .N-6190876238109825123 .N-265939586527264741 .N-3568729038922816871 .N5835115176283688727 .N7119096809902255509 .N3789422098104814099 .N477621048410106001 .N5144732199211168748 .N8454277051045155182 .N2524557489523013352 .N1242823257672143978 .N-8089510954629891612 .N-4788968904002036890 .N-1454506952937980704 .N-2745243985994981790 .N983984824702001597 .N4580638550894740287 .N7623210951043458233 .N6628585593551341115 .N-4215832193456051275 .N-628190064562468553 .N-6840229027793752399 .N-7843865982585025485 .N126780523975540736 .N164027725966005358 .N489699299191007452 .N382549253912624306 .N1139757666303955384 .N888880251350255062 .N637421332117256548 .N818607559771303178 .N2154067829042094960 .N2188781481363666718 .N1940314333270444972 .N1831194787788349378 .N1438786827257770696 .N1185375312879363750 .N1512699452081330708 .N1691915629775851130 .N4147583084705695456 .N4182710153399341710 .N4505433661071748668 .N4396164582008175186 .N4007215685059876696 .N3753936112076899126 .N3500939250954125188 .N3679724420090522602 .N2713858198500795792 .N2750955866909782526 .N2495037603391360332 .N2388300974485051682 .N3151075114736989224 .N2899766691225165894 .N3221048739153124596 .N3402366908202600602 .N8167532974168509888 .N8276546949354510766 .N8525682617697379612 .N8490863395079713138 .N9172625518611782776 .N8993514876853618710 .N8665522251761743012 .N8919039302076506314 .N7889818945635233456 .N7996863420617521886 .N7671860367642166892 .N7634507595355607554 .N7164405944199118600 .N6983325252481428326 .N7234115685824518100 .N7485098636714574778 .N5266292460658084640 .N5373204994244943694 .N5628384403129263100 .N5591462639400826770 .N5118042662150380184 .N4936548554060615414 .N4616005395126497860 .N4867137879598032426 .N6139253359866112080 .N6248698343610235966 .N5925235981303726220 .N5890284817290630370 .N6566340475473770984 .N6387379367297084806 .N6641115117413699892 .N6894218751356388698 .N-2236193655394854016 .N-2057118249548394514 .N-1729706149416225956 .N-1983258366923217102 .N-1232825145183811016 .N-1341803987537322410 .N-1590464649676987676 .N-1555610225507354998 .N-229170349632931600 .N-48124893826945890 .N-299355114641420244 .N-550373232723704766 .N-954055585488115384 .N-1061064927637914330 .N-735446130971033196 .N-698058157132507654 .N-2829888565398708896 .N-2648429693220648690 .N-2327341159339133508 .N-2578508811002895918 .N-2978736498231538472 .N-3085613898985908042 .N-3341444201574128636 .N-3304487236293726102 .N-4279382647372841456 .N-4100456775107859842 .N-4353506412788754740 .N-4606645213923671390 .N-3850641866277146712 .N-3960051717188781114 .N-3637099511097849996 .N-3602113145532787942 .N-8039492169310955968 .N-7788649990268960210 .N-7537806780367749476 .N-7719028175214023950 .N-7025987261401610248 .N-7063199330559585386 .N-7388431081953464540 .N-7281245835123115190 .N-8337465799102352080 .N-8084089520635649698 .N-8411888631681081876 .N-8591139976567830142 .N-9054470835118906232 .N-9089149354607988506 .N-8840101647195321260 .N-8730946900161259462 .N-6331855915529875296 .N-6078611578458602290 .N-5825104526760511364 .N-6003924863089136622 .N-6470569649687658216 .N-6505661585548814986 .N-6829071171297203772 .N-6719766890681664086 .N-5474659814044568624 .N-5223386626444449858 .N-5544017746308769012 .N-5725371082550472862 .N-5038041032133500312 .N-5075103567709997562 .N-4819730644779234636 .N-4712958814320959782 .N-5135115791619850240 .N1348177103057176715 .N4025919216860436311 .N-7073122321914175524 .N9009538511995676911 .N-2953931440338902940 .N-978731524044701768 .N6368952263357986611 .N-1682885034109216865 .N4804488070907862804 .N7478130071492608200 .N-3616831239762081725 .N3247403287295393648 .N-8711984101057054725 .N-6740886703163054041 .N610879631041896620 .N1769571999458438974 .N-5582492319577577547 .N-7499514773540685719 .N4460137614293987554 .N-2505443177276209199 .N8589253168855994202 .N5933624329842724998 .N-553450824703027187 .N5230825160405940385 .N-2117158776491331542 .N-4038312061279047690 .N7925420657154762621 .N-8276570293965696946 .N2822208444349946053 .N162446781647243033 .N-6320545929175461998 .N2569373237206341693 .N-8529263732828827466 .N-5995795171169087638 .N487339307934091233 .N-1865590069304201006 .N5482533574289242201 .N7601654924128216965 .N-4361938087609422066 .N8336559592553910178 .N-2758278521858767063 .N-228558160977225483 .N6258375225288052862 .N-5330784043133229235 .N2021140569206616006 .N4136511725402566682 .N-7823280369128277871 .N-8963693339574077693 .N2995835954497798024 .N934504832738549844 .N-6417119595746973473 .N5057182334404714476 .N-1430051201355147417 .N-3941722941415208773 .N7153377939096698928 .N-3205498635697545060 .N8757829410917607447 .N6692719233335113675 .N-655106459787002048 .N1601011073250199667 .N-4882421390684045064 .N-7397874591749038300 .N3701027377768355759 .N6189583468529825339 .N-5601095719027024 .N-2700112445468630676 .N8110576671296514535 .N-8047376519843176748 .N4204164379524224607 .N2248262575920712067 .N-5387811016886796024 .N431367830982680996 .N-5767617667652835025 .N-8458303713371326733 .N2348584451827285624 .N-4591228305483183797 .N7656513703901987264 .N5704435074025807388 .N-1935437391584061801 .N-731977462343591675 .N6908160002748502414 .N8842229869099716178 .N-3405810125116520743 .N3486725710991536618 .N-7319864503735748255 .N-4683249003901638979 .N1515471529611390518 .N-6499211036561617254 .N1137125322345121297 .N3075042276801567181 .N-9176798772060417722 .N6951870146667767413 .N-3858518786243055874 .N-1218058466046447326 .N4976863297743436201 .N-3534893172229542394 .N7275637666400708237 .N4725153646909552977 .N-1469626211160903206 .N812232933497226985 .N-6823963856152293790 .N-8924103821368798786 .N3327876796750403893 .N-6996096846563853927 .N3810351462444003602 .N1263903647057981134 .N-4934958792174475707 .N6583407320596779382 .N-1056869713752532483 .N-3152975742606637535 .N9094924682352381610 .N7981265149103128888 .N-4266335092001568333 .N-2188273285922433425 .N5451740947967909604 .N-6091383812996240937 .N107741392335446364 .N2600153571331276416 .N-8206594887171164661 .N4529057455566886567 .N-7722625212080988628 .N-5640505005505740304 .N1995426819021293947 .N-329227671805215160 .N5865817185747465923 .N8362285634935630111 .N-2448543188525686380 .N4422580669968809984 .N5161260208797799264 .N-3972017156022819136 .N-5611243172022651488 .N941360560403925953 .N8633454436006500513 .N-535712087847932671 .N-9056571923530465695 .N6737594166129235842 .N2828521502870127842 .N-6341040845170396862 .N-3260523035758665182 .N7922102169922231363 .N1671018612754779939 .N-7462373101275153789 .N-2112187864999515677 .N-242905531486753020 .N-8763629027727410076 .N657983441526163908 .N8350222452663638692 .N-3688081450878278459 .N-5327443806319986779 .N4130341495967433221 .N4868875899261522277 .N-7187303866488997754 .N-1836973494678459418 .N7620433575608917574 .N1369486357883342118 .N-6038804868497280185 .N-2958432194620448729 .N6463083517609858439 .N2553874514908874471 .N7319319135160326217 .N2257185879341861673 .N-8064865864967258487 .N-1525730327342633495 .N6188854326883193736 .N3396674370951921896 .N-6889490413346638520 .N-2692079896607070680 .N392911009407553483 .N9201897592337964203 .N-1084451909914105589 .N-8488419038268802453 .N3820087923456574474 .N5747717763634550634 .N-4574800173604855094 .N-5025075888255700566 .N-6606113260109138099 .N-2408847878904470483 .N5896047804881752461 .N3103731509508604653 .N-7772626656606143348 .N-1233345983446618132 .N7035383464375523916 .N1973386547998935340 .N-4273131544931802929 .N-4723543599024524369 .N3545018723030156815 .N5472503427673232751 .N-809941227034989810 .N-8213772015947810706 .N90675067094175182 .N8899806785559486126 .N-8320794887227789166 .N-700650303784557582 .N8720727969492244050 .N272024134155126066 .N-4830441675734713517 .N-4163998401599985613 .N5293546107640896915 .N3726208910660865779 .N-1412425349269674224 .N-7591277039789378448 .N1866364226474770896 .N7144673837870142128 .N-2587804649180992303 .N-6424923622234243151 .N2996832883042601489 .N6005181497969383793 .N5568619740473565078 .N4001418882935409910 .N-5132114668094539434 .N-4465526258424911306 .N9022959548118848599 .N574119373339854647 .N-8595301137700654441 .N-975301689792323081 .N3289635041357269012 .N6298128791818951540 .N-2871177370012242220 .N-6708160003623617100 .N2150304329665823701 .N7428468805526294709 .N-1704668921317563115 .N-7883656951279143307 .N-3137388896177493797 .N-5857615161902908485 .N2446975957162348059 .N6572217279416966523 .N-2016052791782038758 .N-7005954180952756102 .N1262464105078654426 .N7729724017823012538 .N-5434341814310699175 .N-3578948238826984391 .N4689918647948663193 .N4311531752317618937 .N-8870651830287911784 .N-133614539516844040 .N8171143705315873368 .N839332577306591544 .N1564137131798218719 .N8031251909007676607 .N-2291126390254968545 .N-7281164118867561857 .N2721482241994951710 .N6846868699784470398 .N-3439620440444359970 .N-6159710366727898690 .N8454516460506861661 .N1122568993055703869 .N-9163453954242840931 .N-426561799006673411 .N4982162254356290460 .N4603911698167122172 .N-5718281883142013604 .N-3862743172123398596 .N-3792924080529735680 .N-8749242083119161077 .N5822470093855080982 .N2091131172411794205 .N2814558215530054253 .N7694383211406369638 .N-4855421502045896581 .N-1056460433700265616 .N-3996151655055359333 .N-8844383343956024432 .N5988541932081987725 .N2221174170712007046 .N2655245075277512950 .N7571098911080522237 .N-4663458424144215328 .N-972583669487344661 .N-3679204968584444618 .N-9135420348154207171 .N6296477055613486880 .N1921125603574408747 .N2351816884275349339 .N7884666008046610000 .N-4957875052206963379 .N-650005009581841338 .N-3519892927843530835 .N-9012137147339987290 .N6104512878200178107 .N1837247739849860272 .N2555043359289345472 .N7979806169371845835 .N-5123947989945497642 .N-780049107393681699 .N-4322090284799751572 .N-8517300019528684697 .N6887582589709273210 .N1323278551365052785 .N2906892848232892417 .N7322847151585962250 .N-5492674441213457897 .N-139971432798852324 .N-4047931969608218377 .N-8495343223315191300 .N6648325994801220321 .N1264166036032711658 .N3134884946517002906 .N7370695170294360977 .N-5760074058430625652 .N-155169531037980281 .N-4347982452301230246 .N-8187405634472464815 .N6357287075047624012 .N1581115187814853703 .N3457461123931409719 .N7076280474966895676 .N-5446509443955634399 .N-458595789304861142 .N-4575975650096968255 .N-8235254752692491062 .N6624685592753164247 .N1596312186542354140 .N3183301709228249004 .N7054322579241774759 .N-5207253948559209030 .N-399484373484147535 .N-3031829108927490856 .N-7483744022390327853 .N5655823403888760526 .N267159751004649413 .N4161120519810422453 .N8392427238450739134 .N-6760458266516204381 .N-1160057278620338776 .N-3009875808817375677 .N-7209589083043088568 .N5596716429064229973 .N27908885582968158 .N4208973993127285806 .N8620424602364753189 .N-6775659465721719240 .N-1427460117062977741 .N-3296421299435597330 .N-6951196896894078747 .N5319173774011880440 .N295303907297850099 .N4472989390977602435 .N8348513920746992264 .N-6520646903437274731 .N-1708373634246610786 .N-3344273673240833163 .N-7179193161296465282 .N5334376072729022819 .N562707845252116584 .N4451037190379114776 .N8074360080911380499 .N-6461538829101116658 .N-1469121669313302011 .N-2687297604434780492 .N-7531025616399712321 .N4694315449154362530 .N931451330360376745 .N3956218195919740121 .N8876575588399398354 .N-5947551507264381233 .N-2252173230290599996 .N-2782433427843048401 .N-7734247908115563228 .N4824355329308319289 .N1097519964541681458 .N3832930416670383682 .N8717259055122693961 .N-5863669185363780524 .N-2060204440082416289 .N-2515040321683580030 .N-8011788097856685431 .N5082745599901915540 .N810976939234687135 .N3552014416995654127 .N8972273550142421220 .N-6135582349472637959 .N-1796187109496816910 .N-2391751442922596071 .N-7852470465068353518 .N4998864377512942351 .N619009248538130948 .N3647151339915549556 .N9175496941369899647 .N-6265621130114967198 .N-1962254644166494103 .N-6451675073462927360 .N3596153566611312937 .N5924537708210758675 .N-4204322945846201030 .N-7667301592186532249 .N146178948390215502 .N7050211222282594932 .N-700185594680083619 .N-4491892601340912434 .N6212300431075413479 .N3883988994682370269 .N-6739176971553560076 .N-988864348171414871 .N7339117196723798912 .N435157078282008250 .N-7955912038517971053 .N7622960470143351196 .N-120151326374877003 .N-7096241194187743857 .N727902066557389990 .N6495734720529332219 .N-3622462663603427630 .N-5878789211282385944 .N4176324998992118465 .N1014628121756018002 .N-7382596267291134853 .N-406578554928856767 .N7909618218182086760 .N4466410302733085493 .N-6168539885531301348 .N-3912286043058745562 .N6785752266866220559 .N-2126685503950719623 .N8494756350743831632 .N1599722205133164906 .N-9102817221924929469 .N-3345276589492126946 .N5047446132666083895 .N2728078261290213133 .N-5601627395146379740 .N-8817236617324009033 .N1314474031001041054 .N8209435471405305252 .N-1841172656753877875 .N-5310398839830960176 .N2437218489046775545 .N4756514204972057539 .N-3054116341336599830 .N3296994817773817061 .N-5017477860975616564 .N-2770167583520233226 .N5625403217348557279 .N2174685800692253314 .N-8525006097411075157 .N-1557914357879921007 .N9078759924745975736 .N5341229162997272619 .N-2485764109195820798 .N-4733002231200615368 .N3012889070582424849 .N8786687769134472780 .N-1265646935875219611 .N-8232665970199971233 .N1882681402484829046 .N3342200091532782322 .N-5044330172547204133 .N-2725023753563418911 .N5598489444794949576 .N2129832233215304853 .N-8497802079557470788 .N-1602846944165199738 .N9105884940971119023 .N5314104112412390972 .N-2440831557270280427 .N-4760206283413958097 .N3057742603699634950 .N8813601576047818843 .N-1310790731472295566 .N-8205813624268645304 .N1837476163085602145 .N-2171622488282508434 .N8521876968922464839 .N1554864239609706365 .N-9075617602117835180 .N-3300128361488802551 .N5020536758158986272 .N2773287933095688474 .N-5628475308671457229 .N-8790388669439193184 .N1269264393555304073 .N8236344880272141235 .N-1886320850397463910 .N-5337598493997792825 .N2482076420210495726 .N4729393552433685972 .N-3009179391364549379 .N7668104317280034699 .N-147065081748615518 .N-7051035937608647784 .N701049737805933233 .N6450802117064184300 .N-3595337664558153531 .N-5923642761579465217 .N4203529034025592022 .N987424052362806085 .N-7337742751353793940 .N-433703588333869226 .N7954550787287496319 .N4493262665844280610 .N-6213745107750659061 .N-3885372253325268687 .N6740608454089275416 .N-6496533021806516713 .N3623353203598276414 .N5879600706699100676 .N-4177202344847437011 .N-7622091937560926096 .N119331017685268825 .N7095359467465788515 .N-727094952007312054 .N-4464983209653945639 .N6167152220251958256 .N3910836959747055306 .N-6784386591819427869 .N-1015984983529917250 .N7384054163875718551 .N407957406935306413 .N-7911054124534120060 .N-3699143465326608384 .N-8174306126005467267 .N5251212990392962810 .N776036517099276679 .N2256051813388458933 .N6731223751196679368 .N-7276385634083728049 .N-2801218437919403470 .N-5759767792878669525 .N-994109384070121898 .N3772678725564448721 .N8538323734075029676 .N7202427886502816414 .N2436778892262583779 .N-1747918948490009500 .N-6513573371568905447 .N3881085594204791382 .N8645052790920668459 .N-5650209718384431956 .N-886246713556636719 .N-1857319792821437981 .N-6621278811919581538 .N7094145262676440857 .N2330174080230912100 .N5289288524037444477 .N811303923815568384 .N-3662168560001131129 .N-8140156939794228486 .N-7313203309246396216 .N-2835210393967833163 .N2218100524557944370 .N6696080589294354767 .N-1929860115429735699 .N-6407842654067309168 .N7024995885467028503 .N2547009842136140650 .N3950459271786322264 .N8428450125480582693 .N-5577471483683088478 .N-1099493755408887585 .N-7382258128455797818 .N-2618293268202130245 .N2145681148228730172 .N6909642091472222785 .N5362072938227165299 .N598116255591231246 .N-3592775091210295671 .N-8356744212071521804 .N2036084590827511995 .N6801745336098269126 .N-7490701280979866047 .N-2725054210884982468 .N-3484453984476939506 .N-8250105315179381645 .N5471510066442319348 .N705853581779120777 .N6988057264025276816 .N2512892541762115309 .N-1967897166167236758 .N-6443075975923132393 .N-5539556478736299483 .N-1064382479343776424 .N3987238464042009823 .N8462407996668543906 .N-6948626221555284518 .N-2471207113907600729 .N2007351710698277664 .N6484775285111950429 .N5509203004267339375 .N1031774619490294034 .N-4017615440572018539 .N-8495029737856329752 .N-2077649888446728975 .N-6841052417222134900 .N7449158935665883659 .N2685761560851234166 .N3517223189071900484 .N8280616303278991417 .N-5438763814152592962 .N-675357024769628477 .N7415149378841470860 .N2648926302092452081 .N-2112775466752939658 .N-6878986105276666357 .N-5403478806660318151 .N-637263907529032892 .N3551354791687025347 .N8317573607828485566 .N1899628686751487655 .N6375356840004538842 .N-7055213432810973091 .N-2579472154137862368 .N-3910868800130265838 .N-8386605268440003985 .N5617048074004841448 .N1141315110388417685 .N-5328805465853376713 .N-853079374184628150 .N3622663575374154189 .N8098402517585055408 .N7343501945572908162 .N2867767538847472639 .N-2187813845420387720 .N-6663544472574601979 .N-3839469856489638372 .N-8605690596776447647 .N5691837963044354278 .N925629386104930203 .N1824640885618929065 .N6590853448288004820 .N-7126836676823719085 .N-2360619922266561490 .N5726931655513351521 .N963526790275736092 .N-3805494384525694053 .N-8568893820924646170 .N-7160936393601630508 .N-2397540942932330071 .N1789389962987122734 .N6552798813954389843 .N3729284871490311242 .N8206706040722297655 .N-5221050556069373264 .N-743624645193490995 .N-2295693000018358273 .N-6773123446379706238 .N7236723419293942021 .N2759306785547421304 VhUiljGUaplWINI7ogUidBPTJWH6MlYfgzUilhNQJ+fQ7+////PTx8NSNWA @EJ I1IFWgUjKlf6KDAAA8wHAw0iGUUiBzUMPnUwoDSSJmfSBG+/AAAAGtIjICAHAAQSJqfSBrOCJFo4/DAAAY0iUCJAYAAAIl4+IF86QgUgj/PAAAAQLyJmAQBAAgUwvjBSBe+/AAAAAtIv4CAEAAQTJacSBa+/AAAAGtItwCADAAQTJecSB/OCJF45/DAAAY0i8iLAIAAANlIxJFM7QkUgk/PAAAgRLSKoAQAAAkUwojRSBC+/AAAAGtIBA2UMRjUM7nUMZ3UM+3UME3UMm3UMxj0gGjATJ+MS548DMCz////6xYmLP8BhAAAAAAwDfAEAI9gtOkUi4nUwojASx8MSBe+/AAAAAtID4mUMIj0gGHATJeMS5YNfYDUi/j7/////IFD+lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgz0ilhNSJyeXDD
+SJ U8 ^QJLJNJ !SJ0 VhUilrGAINI7ogUi9BPSJWH6IlYVgj0g6DEfvhO @NJ oKAdRx0idBeSDOO8MlYXYj0i9BPQJ+PSLWH6Mlo2oD @LJ #NC #OC @QJ #PC @QJ IlI7dlO @QJ
+TJ U20 ^6IwAmDeAUJSJ $19:mRWLqoDIlhHclNGdlRGI1hTL2V2Y !TJ0 VhUilrWATh0gsDCSJOPSJCPSNa3+AZvxH8QhpFAAAg0goXASLCDSBaO+AAAAIFo/4DAAA8QhjEAAAAk9HfwDFmPAAAg9CfwDFCPAAAg9BfwDFeOAAAASLCECJl4+JF8+DwUidheSJOdSBv/AMlYXgnUiLnUw7PATJ2F2MtYXg3Uhb/AiVCAAAA #QC @UJ I14QLg0i1BOSBYMSL2H6ItYVYjO @SJ #EC #RC oD @eA #EA oD @mD #EA I1YB @FE #xA @wA #EA I1YB @FE #xA @wA #EA
+VJ U17 ^9CmDeAUJSJ !VJ0 VhUilrWATh0gsDCSJOPSJCPSNan/AZvxH8QhnEAAAAk9HfwDF2PAAAg9CfwDFSPAAAg9BfwDFuOAAAASDiuAItIQIkUi7nUw7PATJ2F6Jl40JF8+DwUidBeSJucSBv/AMlYXYz0idBeTFu9DIWJAAAA #QC @UJ I14QOg0i1BOSBYMSL2H6ItYVYjO @SJ #EC #RC oD @eA #EA oD @mD #EA oD @9C #EA
+WJ A16 ^CC !WJ0 IlI+IVy//DAAIF87QkuOBAAAm5yDfQIAAAAAA8wHABASBqPsVAAA9VASJG96FkLsVAAAJlI0JlCypnLAAAgZQi0D2aBSBANSBcMSPYrVBgUAQjUAHj0D2alAIFA0IFwxI9gtWNASBANSBcMSPYrVEgUAQjUAHj0D2aVBIFA0IFwxI9gtWZASBANSBcMSPYrVHgUAQjUAHj0D2aFCIFA0IFwxI9gtWlASBANSBcMSPYrVKgUAQjUAHj0D2a1CIFA0IFwxI9gtWxASBANSBcMSPYrVNgUAQjUAHj0D2alDIFA0IFwxI9gtW9ASBANSBcMSDaMEINY6Qg0g5DxDN+z////6fYmLP8BhAAAAAAwDfAASPYrFIFA0IFwxINoxBg0gpHASFm8fpH0ux/PAAEj0Jd/8IlY0Btb8/DAAIlI+xIdS3PPSJiMSJeNTJKMSFK9DPus///PSBfOEIlA+lh0xEUC4AAAAAAAAAMM
+XJ U13 ^WJMJNJ !XJ0 VhUilrGAINI7ogUi9BPSJWH6IlYVgj0g6DxDM6MAAAA6 @NJ oSAdKw0idBeSDuPI9xGqIQ3UMtYXgn0gjDPTJ2F2ItYfwj0i1hOTJqduBAAAAgO @MJ #NC #OC @WJ #PC @WJ JN44gzUidhNSL2H8ItYdozUianrAAAAAoD @MJ #NC #OC @WJ IlI7dlO @WJ
+YJ U27 ^0DmDZJwAeAUJXJ $26:hRGblJ3My0iK6Aibv5WLjFmbv5WajFGbgMHdhRXZggSZ4BXZjRXZkBSYsAiYgkmbgAjLuYTN1IDMpA !YJ0 VhUilrWATh0gsDGSJiPSJOPSJePSDe+BIN4/CQHMIN4/F8QhSFAAAg0i+tPSBeO+AAAAIF4/4DAAA8Qh6EAAAg0i2NASHXE6LAAAAsODItodGg0xFhuDAAAAoewDFOYAAAg9CfwDFqXAAAg9BfwDFGXAAAQSJOcSBv/AMlYXgnUiTnUw7PATJ2F2Jl4yJF8+DwUidBNSJWEwItYRgH0u/////zUOYj0iFB8DHqQAAAASL2E4IFY4//PAAgUg5H//AAwDNKPAAAASL2E4IFc6QgUg5H//AAwDN2NAAAATL2F2NV42PgIsAAAAMtYXQ3Uhb/AijCAAAg0iNhNTBkNS5E/DHOJAAAQTFuNdYVGSLSQJAFAAAg0g4LQdRg0iFBNSBjuBI1IeBgO @UJ IlI2MtYXozUAYj0i1hNSBYMSL2H4ItYVQjO @XJ #EC #wA oD @0D #EA oD @eA #EA I1YB @tH #xA @wA #EA oD @mD #EA
+aJ U31 ^ZJwAbJCCmD $29:hRGblJ3My0yYv1mYp5WZ6ACbl5mMg0WdzRHIiVGIu9mbt4WZnFGdpZXZ $30:hRGblJ3My0iK6Aibv5WLjFmbv5WajFGbgMHdhRXZggSZ4BXZjRXZkBSYsAiYgkmbgAjLuYTN1IDMpA !aJ0 VhUilrGAINI7IAk9HfwDFyZAAAAQ2b8BPUokBAAA2L8BPUYiBAAAIF8/DgUw+PASJCNSBj/ABt7/////Mlz3PcIRBAAAIlY+IFY4//PAAgUg5H//AAwDN2SAAAASJmPSBnOEIFY+x/PAA8QjZEAAAwUOe/whQEAAAgUixjUgh///AAASBmf8/DAAP0Y+AAAAIlY8IFc6QgUg5H//AAwDNWOAAAASFC8DIWLAAAQQ7G//AAQMSn09zjUiRnUi4nUgg///AAASJCdSP8KwBtb8/DAAxIdS3PPSJCPSl8//AAQSBAcSBCM8/DAAIF87QgUA6jUwuDBSBIPSBKc8/DAAIliyJFI+i/fAAw3BJFI6i/fAAkUg4H//AAAfHkUgoH//AAASBqv4/HAA8dASBqu4/HAAIFo+x/PAAw3BIFo6x/PAAgUwiDBTJIMSBL+AIlI0lh0xEUC4AAAAAAAAAgUis31wI1YB @cJ #xA @wA #BA I1YB @WD #xA @wA #BA oD @mD #BA
+dJ A6 ^eJ !dJ0 I1YD @eJ #VB
+fJ U2 ^eJ !fJ0 I1YB @eJ #LB
+gJ U2 ^eJ !gJ0 I1YB @eJ INIwIgUwnXASBgfZIdMBlAOAAAAAAAAADD
+hJ U35 ^dJgJfJHDmDzC !hJ0 #DA @fA #SA BdFSByOoAAAAIl4+Jlo9Jl41/KAAAAA6 @zC 2P8BPUoGDAAABZvxH8QhQMAAAEk9HfwDFawAAAQSJudSBv/AMlYXY3UiznUw7PATJ2F0Nl4+JF8+DwUidhMTL2F2JF4+/////9whrKAAAw0idBdTFu9DOWnAAAATL2FyNV42PgIaCAAAJd/w//AAA8QhbJAAAwUjdC0///PTJ2FwItYfYzUiejO @HD IVIwPUoECAAAMtYXAn0iDk0iLhASlAA8AAAS9AAgAAwDFycAAAASFm8DOOcAAAATL2FyJlzyPcotBAAAMlS2MtYXQnUOL/whmGAAAgO @dJ IdcRA/////PSHXEuAAAAAw0idhbSBuPABAAA9JDTJ+N6 @gJ ItIAIVIw0pBSLWEuINIwBgUiFhbSJOcSBuPABAAA8h96Iw0idhLTJ2FwMtYXA3Uhb/AiXEAAAwUifjO @gJ IdMABAAAAg0iIBBSDmfA9hASHDEEBAAAAg0g5HAfGgUiNh76Ig0xFhbAAAAAIdMQYAAAAAA6 @fJ ItYdQz0iFhNTL2Ey4mAAAAwvAAAAAobAAAAABprAAAAAPUASJWE2Jl4wIVIw4ZGSJeMSLWH04yBAAAguDAAAA8QBoD @dJ ItYfAjO @gJ MtYXYzUiYw0idBNTJiFCoD @fJ ItYR4iUwgjATL2FwMlA2IFM4DUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDjO @dJ ItYfAjO @gJ IdMAAAAAAgO @fJ ItYRYjUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM6 @fJ IdMwo////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM #KC #KC #KC #GC oD @mD #KA
+iJ U7 ^gJ !iJ0 VhUilrGAINI7YgUi1BPSJiPSl8PAAAQSJufSBvOCMlYXojUPAEAAAMnTIl4xoD @gJ ItICItIUIg0iABBSDmfA2VCTL2F6MlD21xBTL2F8Jl4EIlIylh0xEUC4AAAAAAAAAgUis31w #GA #GA
+jJ U10 ^dJfJgJiJzC !jJ0 #DA @fA VhUilrWATh0gsDHSJu/vCAAAAgO @zC 2P8BPUIJBAAAJl42JF8+DwUidheTFu9DO+OAAAA6 @dJ M1YXAyUidBOSL2H6Mlo3oD @iJ IlYRYjUhA/AhjCAAAg0i9hOSBe+/AAAAoD @gJ ItISYgUhJXHZIlYRAj0iFBOTLiBTJ2F6ItYRAj0iIBBSHDAAAAAAIdMQIAAAAAASDGcAIlISQg0xAhBAAAAAoD @fJ ItYfYj0i1hOuLAAAA8QBIFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNM6 @fJ IdMww////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31woD @fJ #SC #SC #SC
+kJ U8 ^dJfJiJzC !kJ0 #DA @fA VhUilrWATh0gsDGSJu/vCAAAAgO @zC 2P8BPU4pAAAAJl42JF8+DwUidheTFutf2hO @dJ M1YXQyUidBOSL2H6Mlo3oD @iJ IVIw0JDSJWE0ItYRgz0iYwUidhO6 @fJ ItYRojUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31woD @fJ #SC #SC #SC
+lJ U8 ^fJiJdJ !lJ0 VhUilrGAINI74hUi9BPSJWH6IlYVgjO @dJ M1YXAyUidhNSL2H8Mlo3oD @iJ IVIw09FSJWEwItYRYz0iYwUidBP6 @fJ IlYRAj0iFhOTL2F8MlD23pCTJiNTL2F6MlC2MtYXgnUODf3F4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM #GA oD @fJ #GA
+mJ U4 ^fJgJiJdJ !mJ0 #eA @dJ ItYfwj0i1hO6 @iJ IlYRojUhAT3NItYfwjUgn/PAAAA6 @gJ ItISYg0gBHASJiEGoD @fJ #ZA oD @fJ #GA
+nJ U2 ^dJfJgJ !nJ0 VhUilrGAINI7IgUgn/PAAAA6 @gJ IlYRwjO @dJ ItYRwj0iAhBSL2E8INI6BgUiBhB6 @fJ #BA
+oJ U25 ^5ClJnJmJ4ImDzC !oJ0 #DA @fA #SA BdF #TC @zC 2P8BPUYSCAAA #UC #VC JF4+AAAAE8wh4GAAAg0i9hNSLWH0Mlo2oD @lJ IVIwPQ4dBAAAItYfIjUwnPQM2j0gmjP6 @4I Il4wMtYXI3Uhb/Ah2EAAAwUjdC3///PTJ2FwItYfYzUiejO @mJ IVIwPQo7AAAAMtYXAn0iLw0idBdS5s8DHmKAAAATpkNTL2FyJlzyPcYmAAAAI14eLw0idBtSNSDGItYVIjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ky0idhMTJu1AItYfYjO @nJ #WC ItYfYjO @nJ oD @5C #KA oD @5C #KA #RB oD @5C #KA oD @5C #KA oD @mD #KA
+pJ U13 ^5CnJpDmJmDzC !pJ0 #DA @fA #PA INI7ohUi7nUi2/rAAAAAoD @zC 2P8BPU4GBAAABZvxH8QhREAAAkUibnUw7PATJ2F4Nl48JF8+DwUidhNTL2F4NV42P4oyAAAAMtYXY3Uhb/Ai9CAAAwUjdBITJ2F0ItYfgzUiejO @mJ IVIwPQIfAAAAMtYXQn0iLw0idhdS5s8d/wUKZj0g5jgc2wUAYz0iYwUidhNSL2H4oD @nJ ItYfYjO @pD #yA ItYfgjO @nJ oD @5C #QA oD @5C #QA oD @5C #QA oD @mD #QA
+qJ U25 ^5ClJnJmJrJmDzC !qJ0 #DA @fA #SA BdF #TC @zC 2P8BPUYSCAAA #UC #VC JF4+AAAgA8wh4GAAAkUwjPATJ2FwItYfYj0i1BNTJqN6 @lJ IVIwPQ4bBAAAItYfIjUwnPQM2j0gmjP6 @rJ Il4wMtYXA3Uhb/AhuEAAAwUjdC3///PTJ2FyItYfYzUiejO @mJ #XC #YC #ZC @nJ #WC ItYfYjO @nJ oD @5C #KA oD @5C #KA #RB oD @5C #KA oD @5C #KA oD @mD #KA
+sJ U25 ^5ClJnJmJdAmDzC !sJ0 #DA @fA #SA BdFSByOgAAAAIl4+Jlo9Jl41/KAAAAA6 @zC 2P8BPUYZCAAABZvxH8QhbJAAAEk9HfwDFGlAAAQSJudSBv/AMlYXY3UiznUw7PATJ2F0Nl4+JF8+DwUidhMTL2F2NV42P44+BAAAMtYXQ3Uhb/AiuHAAAw0idhcTFu9DIGeAAAQSBuPAAAIAPcI1BAAAJF84DwUidBMSL2H2ItYdQzUiajO @lJ IVIwPQ4iBAAAMtYXAn0gDDBTJ2FuMl43oD @dA ItYT4iUwhjASDmMOIlICMtYXIzUiYhASDicBIl4wMtYXA3Uhb/AhuEAAAwUjdC2///PTJ2FyItYfYzUiejO @mJ #XC #YC #ZC @nJ #WC ItYfYjO @nJ oD @5C #KA oD @5C #KA #RB oD @5C #KA oD @5C #KA oD @mD #KA
+tJ U28 ^5ClJnJmJdAmDzC !tJ0 #DA @fA #SA BdFSByOgAAAAIl4+Jlo9Jl41IlYTY/rAAAAAoD @zC 2P8BPUIiCAAABZvxH8Qh+JAAAEk9HfwDFSnAAAQSJudSBv/AMlYXQ3UiznUw7PATJ2FyNl4+JF8+DwUidBMTL2F0NV42P4oHCAAAMtYXI3Uhb/AiRIAAAw0idBcTFu9DISgAAAQSBuPAAAQAPc49BAAAJF84CwUidhLSL2H0ItYdIzUiajO @lJ IVIwPQorBAAAItYR4yUjYdRSDOO+MlYXwyUifjO @dA ItYTwiUwhjATL2F2MlQ2IlICMtYXAzUiYhATL2FuNV42+NBSL2EsINY6IgUjMgASHHAAAAAAINIyFgUiDz0idhbTFu9DE6SAAAATN2JY////MlYXYj0i9BNTJ6N6 @mJ IVIwPQo5AAAAMtYXYn0iLw0idhcS5s8DHGKAAAATpkNTL2FuJlzyPcYkAAAAI14eLw0idhsSNSDGItYV4iUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9BN6 @nJ #WC ItYfQjO @nJ oD @5C #KA oD @5C #KA #RB oD @5C #KA oD @5C #KA oD @mD #KA
+uJ U2 ^tJ !uJ0 #DA @fA 5iLAAAQ6 @tJ
+vJ U2 ^tJ !vJ0 #DA @fA 5iFAAAQ6 @tJ
+wJ U8 ^zC !wJ0 #DA @fA VhUilrGAIFI7IDAAA8rAAAAAoD @zC M1Ynw8///zUidBPTJ+dM2rLeAAAAIVo0+hDSBa+/AAAAIhbABEQABEQABg0DvaMSJeASDeMCINo6Ig0g6jQfvjUhSTXDAh4NIN4xBg0gqHQdzj0i1BPupGAAA8LCAAAAPUASFCceYEDwINI44XGSHTQJgDAAAAAAAAASJyeXDjUiHj7AAAAAPUAuBAAAAgUwgPQZIdMBlAOAAAAAAAAAIlI7dNM
+xJ A24 ^ !xJ0 VhUilrGAINI7ohUidBPTJWH6MlYfgjUi9hNSJWH0IlYVIjUiNBMTJWEuMlYTwi0xFhKAAAAAIdcRgCAAAAQ6xCAAAYmLP8BhAAAAAAwDfAASLWEyMtYXg60i0gNSLWEuOtIPYj0iFBsTLyB2MlYXYGz2rTmZu8wHECAAAAAAmBZSNSjHMlo+Ili2MtYVYmUAaj0i9hNuSAAAA8QBINI+8TnNIVIw+pASBMMT5sPfRvOLIVIwPk4uAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31wMlz+8NKTL2FqMFw2ItYRgi0gAHASJ2FqIlYRgi0iFBKTL2F0MlD2Pw4S////pbIAAAATL2FsNV421526hYmLP8BhAAAAAAAkItYfYj7SAAAAPUASDiP/09OSFCMehgUiYXGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD #RB IdMw7////neO////IdMw8////j0g4zfdjuOkItYXomec////
+yJ A15 ^ !yJ0 VhUilrGAINI7YhUidBPTJWH6MlYfgjUi9hNSJWH0IlYVIjUiNBMTJWEuIdcRwCAAAAQ6jCAAAY2DfQIAAAAAAw0i9hMTL2FsPtIPfj0iFBsTLSD2ItYR460icgNTJ2Fqxs96dZmLP8BhAAAAAAgZQmUj08BTJKPSpoNTLWFqJFg2ItYfYjbEAAAAPUASDiP/09CSFCMeMQXLIFwwMlz88986jUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDzUOzznqItYRAz0idBrSJyB2J14QBgUiFBLSLWEsMtYXQzUOY/AjV9///D #WA
+zJ U34 ^ !zJ0 VhUilrGAIFI7oEAAAgUidBPTJWH6MlYfgjUi7jUi1hNTN2L0+///Ml4/xYvu4BAAAgUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38Mlo/Il434maAAAwDFgUiFBNSFC8DICjAAAQRLeTQLeEBFt4XUk0gjHATJ2FyBt4VAhUiVBcRL+FZMlYX4yUixjUwhLQSJONTBkNSJKMSBLOBMtYX4mUATzUidBLTL2FyNV420lATL2FsJlzy/ZASJ2EqrTATJ2FqNl48JF84GwUidBaTFa/DEydAAAAT5A/DCOdAAAASLWHqMtYRQjbCAAAA/CAAAAguDAAAAEkuBAIAAEUuAAAAA8QBIlYRYmUiD3UhbjXOMtYXI3UhbX3JItYdwy0iFBNuJAAAA8LAAAAA6OAAAAQQ6GAgAAQQ5CAAAgwDFsOBItYRYiUiDv+AMl42IV424tCSLWHoMtYRQjbCAAAA/CAAAAguDAAAAEkuBAIAAEUuAAAAQ8QBIlYRQuOBIlYXQy0idBZTFu9DIWKAAAASLWE2MlIGMlIcIw0idhJTJiFEBt4TsE0iXBDSBLOIIlQ0IlISYE0iPBFSBHOIMtYXAzUCZjUiIBCSJiFKBt4TUF0iXhFSBLOIIlQ0IlISwE0iPhCSBHOIMtYX4yUCZjUiIhDTL2FqMlIWAx0idBLTJiFSMtYXgyUiYBFTL2FyMlIWYh0iFBdZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNMSFuNeZw0idhcTFuNdCsuDIl43ItYdwi7CAAAAPUATL2FmNV4245ATJ+NSLWHq4uAAAAwDFg0i9BNuDAAAA8QBItYRQWGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD #RB IdcRYq+///fSHPs6////NV42PkoR+///prn///P
+0J U15 ^ !0J0 VhUilrGAINI7ogUidBPTJWH6MlYfgjUi9hdSJaPSL6DTL6HEItoXogUh/73CJtodQh7CAAAAPUQSLaEWIVIw1VBSFu9fCsuDJtodIhUifj7CAAAAPUQTF+vfOk0i2BETJ+PuLAAAA8QBMtYXY3UhbjnCMl434OAAAAwDFg7BAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w
+1J U10 ^0JzJ2J !1J0 VhUilrGAIFI7oDAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIXGTLyRJAIAAAwUidBcZIdMBlgMAAAAAAAAAIF4//////9whsCAAAwUjdCx///PTJ2FuMtYXon0g7jAfFwUifveB/iAAAAASLWHuoD @zJ IlYRwi0iFhLTL2FylxUicUCACAAAMtYXAXGTJyRJIIAAAUGSJSQJQIAAAUGSHTQJIDAAAMAAAAA #aC @2J IlYRwz0idBbTFuNeMg0i1hLTJ+N6 @0J #gA #bC
+3J U6 ^ !3J0 I14R7j6B1hDSD+eBIt4BIVC+AAAAINI+oVXGIt4RIgUiGgUjHBRZIdMBlAOAAAAAAAAADD #bA #bA
+4J A51 ^5JwA6J5C7JmD1J8JID3J $48:1JXaudmOgUGewV2Y0VGZgYXZjBybmByc0JXaud2c $49:1JXaudmOgIWY0NGagUGejVWZkNHIxAjM0ASZuRncpV2c $50:1JXaudmOgUGewV2Y0VGZgYXZjB !4J0 #DA @fA #PA IFI7oOAAAgUi9BOSJOdSJ6cSJOfSBv/AMlYXY3UiDnUw7PATJ2F0M1YnAx///zUidhMTN2JU8///MlYXAjUiXj0i1hM6 @3J IlYR4yUi3j0i1BM6 @3J MtYX42Uhb/AhKMAAAgUhA/AhBMAAAgUiFBJSLWEyItICIlYTIz0idBcSLOQSJucS5M8DFCrAAAQSBuPAEAAAPcIdCAAANV4211ATL2F4NV42PQ47BAAAM1Yngx///zUidBMTL2FyJN4+g8wnA/gtAjUiFhLSFCcdKg0xFBLAAAAArDxvAAGAAEj9oD @ID IlYRwy0idhbTFuNdNw0idBbTFu9DImXAAAATL2FuNV421ZASLWEwrTASLWEsNV421dQuAEAAAseB5CAIAAATNyBCMlYXAjU0hzUjcgATJ2FqI14cL0UjGtQRxk86iZmLP8BhAAAAAAwDfQEAAo0ic48TLSDyJlo2M14W+Hk9DfwDFeKAAAQTJKfQ2b8BPUIeAAAAJFs+DgUj75PSL+ECIN4xQ0UhSjnJKlIPIj0iVBsTJShyItYVoqUiMocSDGcAMtYXI3UOZzHppHIAAAATL2FuNV420BBSL2Hs4uAAAAgvAAGAA8QBoD @5C #QA MtYX42Uhb/Ah/CAAAg0i9BLuLAAAA4LAgBAAPUQ6qCAAAw0idhbTFu9DEGMAAAASL2Hs4uAAAAgvAAGAA8QBpzKAAAATL2F4NV42PQItBAAApbVAAAASL2Hs4uAAAAgvAAGAA8QBItYRgjUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjO @5C #QA xAMSDCO+lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM6 @mD #QA I1YB @+E #xA @wA #QA I1YB @/E #xA @wA #QA I1YB @AF #xA @wA #QA I1YB @AF #xA @wA #QA MtYXQXGTJyRJAIAAAUGSHTQJIIAAAEAAAAQZIdMBlgMAAAgAAAAAItYfgj0i1hNSLWFyIlYwMtYRAz0iNhK6 @8J IlYRgz0idhbTFu9DFal///f6h5///XGSHTQJAIAAAEAAAAQZIdMBlgMAAAQAAAAAItYfYj0i1hMSJKMSL2EwMtYRoy0iNBN6 @1J IlYRgz0idhbTFu9DFqg///f6V4///D
+9J U5 ^4JmDzC !9J0 #DA @fA #IA BdlaHg0gsjASJufSJafSJeNSJ2E2/SAAAAA6 @zC #cC @4J #RB oD @mD #KA
++J A60 ^5JwA6JrAmD5CAA4I1J8JIDdA3J $58:1JXaudmOgIWY0NGagUGejVWZkNHIxAjM0ASZuRncpV2c $59:1JXaudmOgUGewV2Y0VGZgYXZjB !+J0 #DA @fA #SA BdFSByOkDAAAIlYfYjUiznUiWnUiPzUjdCF///PTJ2F0M1Yngx///zUidhMSJeNSLWH0oD @3J IlYRAzUi/j0i1hM6 @3J MtYXA3Uhb/AhGSAAAgUhA/Ah9RAAAkUibnUw7PATJ2FwIlYXgi0iFBNSLiASJ2E0MtYXIn0iDkUiLnUOD/QhdQAAAkUg7DABAAwDH29AAAQTFuddNw0idhdTFu9DEy3AAAQMAHTyrj0DfQEAAkUj3tQSLylzLg0iU4MSJ6t9DfwDF+3AAAg9CfwDFa3AAAASB7/AIFs+DgUh2j3RIVo04JESBAPS9AAAAQwdPg0gBHATL2F0MlT28R76QhO @5C #KA oD @5C #KA MlI2IFM4DwUjYBBTJ2FyMl43oD @dA ItYTIjUwhjASDmMaIlICMtYXQzUiYhQMJvuD6eAAAAASJSFyQg0gBHATL2F0MlT28lOSDicBIl4wIdcRIDAAAAw6R9wHECAAAAAAJ1oRLw0idhsSLSA2IFM+DgUwgPASJecM2j0gmjP6 @4I I14SLg0iVhMSBL+AI1IPRgUiHgUiGjO @AA ItYRIj0gAHASJWEyIlYRgi0iFhMTL2F0MlD28ZKTN2Jc8///MlYXIz0idBdSDuPIP8JwPYLwIlYR4iUhAXnCIdcRwCAAAAw6Q8LAgBAAxYP6 @ID IlYRwy0idhbTFuNdNw0idBbTFu9DI2ZAAAATL2FuNV421ZASL2EyrTASL2EsNV421dAuAEAAAseB4CAIAAATNyRAMlYXIzUjEEUMAveOItIVDvASDK8CJ1odLkUj/tPSDeMEItINGj0i8cMSB7/AIF8/DgUiUEMSLWFyIlINCnUi8AMSDCcAMtYXQzUOYznvMtYXY3UhbTXPlh0xEUCACAAAAAAAAUGSHTQJIIAAAAAAAAQZIdMBlgMAAAgAAAAAMl43ItYdAj0iVBNTL2EyoD @8J rTTZIdMBlAgAAAAAAAAAlh0xEUCyAAAABAAAAg0i9BMSLWH0IloyMlYwMtYRIXUMJjO @1J IVIw4dWMAvOIm5yDfQIAAAAAAAJSLy0wLg0iVhMSLShwIlYUDg0gAHATL2F0MlD28JOTL2FuNV420BBSL2Hs4uAAAAgvAAGAA8QBIlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31wMtYX42UhbTHEItYfwi7CAAAA+CAYAAwDFgO @5C #KA oD @5C #KA x8fM2jO @rA #RB oD @mD #KA I1YB @+H #xA @wA #KA I1YB @/H #xA @wA #KA I1YB @/H #xA @wA #KA
+/J U4 ^+JmDzC !/J0 #DA @fA #SA BdFSJufSJafSJe9vCAAAAgO @zC 2P8B15CSJ6NTJKPTJmfM/jO @+J #RB oD @mD #KA
+AK A6 ^BK !AK0 I1YD @BK #VB
+CK U2 ^BK !CK0 I1YB @BK #LB
+DK U2 ^BK !DK0 I1YB @BK INIwIgUwnfASBgfZIdMBlAOAAAAAAAAADD
+EK A25 ^AKDKCKzJmDzC !EK0 #DA @fA #dC @zC 2P8BPU4nBAAAJl42JF8+DwUidheSDufAPwYaBAAAJF4+AQAAA8wjcFAAAgO @AK IdcRg/////PSHXE2AAAAAw0idhdSDuPQ99CTJ+N6 @DK ItIAIVIw0dBSLWE2INIwBgUiFhdSJOcSDuPQ8t96Iw0idhNTJ2F4MtYXg3Uhb/AibDAAAwUifjO @DK ItISIwUjZFATJ2F2IdMABAAAAwUiYhASHDEEAAAAAgO @CK M1Ynw8///zUidBNTJ+dM2rLYAAAAIVo0+hDSBa+/AAAAIhbABEQABEQABg0DvaMSJeASDeMCINo6Ig0g6jQfvjUhSTXDAh4NIN4xBg0gqHQdzj0i1BNSL2H6oD @zJ IlYRojO @AK ItYfgjO @DK MtYXo3Uhb/AiYCAAAwUiZjUiIhRMJvuHP8BhAAAAAAASNGFIMtYXQnUALn0izgUi0ABSDGMCINY+gxH5rPH6 @CK IdMwo////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w #SC oD @mD #EA Idcw/////n+X////IdMACAAAAgO @CK ItYRYjUwgjATL2F4MlA2IFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNM
+FK A18 ^AKCK0JDKmDzC !FK0 #DA @fA #dC @zC IlI22P8BPUYOBAAAIFM+DgUhA/gjLEAAAkUiDnUgj/PAAAATJ2F6Jl4wJF86IwUidBOTL2F6JN4+A9wgDDAAAgO @AK ItYfojO @DK IlYRoj0iAg0iNhOSLmECINI+C8Qh2BAAAw0idBOT5k9DFmGAAAASLWE6IdMADAAAAgO @CK oD @AK ItYRoj0iABBSFCMdJgO @CK zD56lj0iFhOSLCEGI1Yjw8///Hj0rDCkItYdojUj6BCSLSjPIlINRg0i1heRxsNTJyhPINowIg0g6DGfbnOiAAAAoD @CK #SC #SC #SC oD @mD #EA ItYVoj0xCAAAAAASHLEEAAAAAg0xChBAAAAAIlYRYjUiNBN6 @CK ItYfYj0i1BN6 @0J xAMSDCO+lh0xEUC4AAAAAAAAAg0idBPSJyeXDD
+GK A56 ^ !GK0 VhUilrGAIFI7IDAAAgUidBPTJWH6MlYfgjUi1hNSJWH0It4Rog0iPBDSLeFIIFs6ggUjUABSJWFyIt4V4AUiSzUjcABTJ2FwIloyIFs6ggUjUABRLqBTJ2FuAlYyIFAyEtIGMlYXwy0idhcQLOASJWIY////MtoHMlYXoy0iehATJ2FoMtoXowUidhJTL6FMMlYXQi0iFC2///PSJWEipTkAAAgZu8wHECAAAAAAmBJTL2FuMFC2IFM4Ew0idBMTBgNSLiwiAhASjBMSJqMTL2FmMli2Alo0Bt7/////MlT2PcY3BAAAMtYXQyUOa/wgQHAAAg0iNhNSDGMUIlo1IFs7GgUj0EPSJGNSDG+PBtbAAAAAJN94MlY2ItoPMV43PU4hBAAAJl40JF84DwUidBITL2F0Jt4Ugw0idBITBoNSLqBTL2F0Jt4UQw0idBITBoNTLqBTJ2Je////MtYXQn0iThBTL2FgMFg2MtoOItoFIlgyIloFMtYXQn0iLhDSDGcAJl4S4gUhA/AiKEAAAw0idBaSJacTFu9DFSOAAAASFC8fIkUiGneYAAAAJloxrflZu8wHECAAAAAAP8BQAg0i1i3///PTBYPSJqNTpI/TNSxNItYfoibEAAAAPUASDiP/0RCSFCMeMQnIJFgxJlj38x86Yw0idBdSLuESIVYy1tQSJOESrXQS54Nfyy0idBdSLOEIMtYXAyUAYzUiwkOtAAAAm5yDfQIAAAAAAAJSLWLe////MFg9Ilo2Mli8P1IF3g0i9hKuSAAAA8QBINI+8T3LIVIw+pQSBYcS54NfOveJMtYXQn0iLhESFmcdYgUhA/QisCAAAw0idBdSJOESrXQS54Nfny0idBdSLOEQMFA8Jl4QAt+PJt4SIhUhJXnNMtYXQnUiDh06sw0idBdSLOESIVIw19RSHPES7////veFMtYXQn0iDhESFCcdIk0xDh0+////ItYRIi0gAHAQJCMSJWEiIlYhg9///z0idBLT5g9DFSb///PTL2FyBl4A4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNMSHD8+////pj0///P
+HK A55 ^GK !HK0 VhUilrGAIFI74DAAAgUi9BPSJWH6IlYVgjUiVhNTL6BTJ2F0ItoTQg0iWhBQJKNSNSREIlYVIj0iWhDSBrOII1IFRgUiVBMSLaFGIFs6ggUjUEBRLqBTJ2FuItoRgAUiAzUjcEATJ2FsIlYhA9///j0iFhNTLiBTJ2FqJl4wJt4QIgUhAXnCIdcRgaBAAAw6Ig0xFB6FAAAAIlYhA9///30ibBBTJ2FmItYRYz0iYhBTJ2FkMtIWgwUidhITLiFMMlYXAi0iFBMRLiBTJ2Je////ItYhA9///zUjdCw///PTJ2Jc////IlYhA9///j0iFhNTL2Je////MlIWow0idhdSHPEOAAAAAk0xDBEAAAAAJd8QIBAAAAASLWE4INIwQFTyIl4xxYvuACAAAgUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38MtYnw9///n0xDAAAAAQSHPECAJ0DAg0xFi2///PAAAAApDTAAAwDfQEAAg0iFi3///PTL2Ja////MFA2Bl4wMlYng9///jUiFC0///PTJiNTL2FuMFC2IlYhY9///jUwgbATL2F0MFA2IlYhQ9///jUiHHj96CEAAAASBa+/AAAAIhbABEQABEQABg0DvaMSJeASDeMCINo6Ig0g6jQfvjUhSTXDAh4NIN4xBg0gqHQdzj0iFBKTL2JU////Bh4AItYRoGUiDRASLWEkMtYno9///r0iEgNTL2JU////Jl4QIg0iFhJTL2Ja////KtIBYz0idC1///fSJOEEItYRIy0idi2///vSLSA2MtYnQ9///HUiDhBSJWIQ////MlI2MtYng9///zUiYBCSLWEsItYjY9///j0YJz0idi1///vQJyAmItYho9///j0gAHASJWIa////IlYhA9///j0iFi2///PTL2FgMlD2Pwou+///ItYh49///zUAYz0idhcQJOASHXE0AAAAAg0xFhLAAAAAMtYXAH0iDw0idi3///PTpgdQJKMTJWFsIlYhA9///j0iFhNTLiFOMlYXoyUiQzUKYz0idhbTFuddRg0iNBITL2FsMlS2IlYTguOCIdcRgCAAAAASFC8fTx0idBaTFuddKx0idBcQLOATL2F2Jt4SIx0idhcQJOASFmMeaw0idhdSLOEQlh0xEUC4AAAAAAAAAgUis31wIlIylh0xEUC4AAAAAAAAAgUis31wMtYXg2Uhb7HEItYRAy0idhKTpgNSJK86DgUiCj0i9BPSLWHo4qaAAAQQ6GAAAAQQ4CAAAAQQ5CAAAAwDFgUiFhJSL2H6ItYdgjO @GK MtYXg2Uhb/gj2CAAAw0idBcQLOATL2Je////MlC2AlIwMtYXwyUOY/QhNCAAAw0idhdSLOEOMtYXoyUOY/Qh4BAAAw0idBdSDuPE9FCTL2FmNV425hUSDuP/0JUSDuf90xTSDuP90ZTSDuP80BDTL2F2Jt4QIhUhAXHGMtYXY2Uhb/Qi0BAAAwUiYz0idhdSJOESItYTQjbAAAAArHFTL2F0JN4wBwUidBLuYAAAA8QBItYR4i0iNB760g0iFhbMJvOLMtYXY2Uhbn3GJN4+8XnArPBSL2Lc////4OCAAAgvAAAAA8QBItYR4i0iNBNSJ2E0IlYR4m+C+///IdMw1////n+g////
+2J A40 ^HKxJyJ !2J0 VhUilrGAIFI7IGAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIXGTLyRJAIAAAwUidBcZMtIHlggAAAATJ2Fulx0icUCECAAAMlYXwWGSHTQJIDAAAAAAAAASB6/////fPcIiCAAAIV4/Pgo+BAAAItYRwi0iAhAS9AABAAwdGgUiFh66Ig0xFhKAEAAAM1Ynw5///zUidBKTL2FqNV42P4IMCAAAIlYhw9///j0iFBKTL2F6MlIGItYRgy0idhLTJiFCItYhw9///j0xFhJAAAAAIdcRQCAAAAASHXEiAAAAAgUiFC3///PSLWEiMtYXgzUOY/QjNIAAAw0idhZTFu9DFWhAAAASLWE4MtYXIyUKYz0idhKT5gtdGwUidB46EgUiFBISLWEiIFM4Dw0idhNTBgNTL2FoJl4QQg0iFhISBD+AMtYXQzUAYz0idBaSJOEGItYRIiUwgPATL2FyMFA2MtYXgmUiDBCSJWIc////MlI2MtYXAyUiYBDSLWFoItYfwj0i1BL6 @HK IVIw5ZASL2EkrzATL2FkK1IDYg0iFhJSLWFiMtYXAyUAajUiFhJSJ2EkIlYVIiUiFC3///PSJCNTL2F4MlD2PwIK////pDTAAAASFC8DIeHAAAATL2FuNV4201CTL2FwNV42PUYyAAAAr7xDfQIAAAAAAg0i9hOuLBAAA8QBINI+8T37IVIw49CTL2FuNV421BRMAXGSJSQJgDAAAgUis31w #gA #aA #aA MtYX42UhbX3IIl49Ilo1IloyMlYyoD @yJ #aA Il49Ilo1IloyMlYwNlIyMtYTAjO @xJ #aA IdMw8////j0g4z/DFG0///f6r8///j0xAr+///fZIdMBlAOAAAAAAAAAIlI7dNM #bC ItYRYy0idBJTJ2F8ItYTIm+u+///MlI2MtYXQyUidBPSL2Eipfq///P
+8J U12 ^AKCK2JDK !8J0 VhUilrGAINI7IhUi1BPSJWF6IlYTgzUiFhNTJ2E0lx0icUCACAAAMlYXIXGTLyRJIIAAAwUidBcZIdMBlgMAAAAAAAAAJl4+JF44/DAAAwUidhbSJufSBvOCMlYXwiUh//gjPFAAAw0idhbSDuPQPMYQBAAAoD @AK ItYf4iO @DK IlYR4i0iAg0iNhLSLmECINI+C8Qh8DAAAw0idBLT5k9DF+OAAAASLWEuItIQQgUhA/QhADAAAw0idheTFu9DE6JAAAASLWEuIdMQQEAAAAATLiFGMlYXwiO @CK ItYR4i0gADCTL2FylxUicUCACAAAMtYXAXGTJyRJIIAAAUGSJSQJQIAAAUGSHTQJIDAAAMAAAAA #aC @2J IlYRwjO @AK ItYR4i0xABBAAAAAoD @CK #gA oD @CK #GA oD @CK IdMww////XGSHTQJgDAAAAAAAAASJyeXDjO @CK #eC #eC
+IK U8 ^4JmDzC !IK0 #DA @fA #ZB BdlaHo2BIl4+Jlo9Jl41IlYTYzUiFB9vEAAAAgO @zC #fC @4J #RB #KC oD @mD #KA
+JK U7 ^5C+JmDzC !JK0 #DA @fA #IA BdlaHg0gsjASJufSJafSJeNSJ2E2/KAAAAA6 @zC #gC @+J #RB oD @5C #KA oD @mD #KA
 *PF U8 $2:xV3b0VG $3:xVXYzlWc19GdlB $4:15Wc19GdlB $5:15Wc19Gdl1ycwxWajlmbnB $6:uA $7:f9Feh9ldlN2XslGd !PF0 #DA @fA #SA BdFSDyOIIlYfIjUj9A @YB #aB @RF Il4wI1YP @XF #aB @RF JloxI1YP @YF #aB @RF Jl4xI1YP @ZF #aB @RF #bB @aF IN4xCg0xFhPBAAAAoD @RF #cB @bF IN4xCg0xFhfBAAAAoD @RF #dB
-*qJ U5 !qJ0 #DA @fA #SA BdFSDyOEIl4+Jlo9Jl41IlYTY/LBAAAAIdcR4TAAAAA6 @zC #XC @lJ #RB oD @mD #KA
-*1J U8 !1J0 #DA @fA #SA BdFSDyOEIl4+Jlo9Jl41IlYTYzUiFB9vEAAAAg0xFhfBAAAAoD @zC #aC @lJ #RB #KC oD @mD #KA
-*2J U7 !2J0 #DA @fA #SA BdFSDyOEIl4+Jlo9Jl41IlYTY/rAAAAAIdcR4TAAAAA6 @zC #bC @rJ #RB oD @5C #KA oD @mD #KA
+*9J U5 !9J0 #DA @fA #SA BdFSDyOEIl4+Jlo9Jl41IlYTY/LBAAAAIdcR4TAAAAA6 @zC #cC @4J #RB oD @mD #KA
+*IK U8 !IK0 #DA @fA #SA BdFSDyOEIl4+Jlo9Jl41IlYTYzUiFB9vEAAAAg0xFhfBAAAAoD @zC #fC @4J #RB #KC oD @mD #KA
+*JK U7 !JK0 #DA @fA #SA BdFSDyOEIl4+Jlo9Jl41IlYTY/rAAAAAIdcR4TAAAAA6 @zC #gC @+J #RB oD @5C #KA oD @mD #KA
 ")
 ;; END GENERATED AIR-M4B RUNTIME sys
 
@@ -194371,7 +194738,10 @@ SG U2 ^ !SG0 xA8w
 
 ;; Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 (def xa-be-x64-compile-fn-legalized (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
-  (let* ((fn0-name (xa-air-fn-name air-l-fn0))
+  (if (and (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "x64-hw-leaf")
+           (or (null td) (not (xa-tgt-windows-p td))))
+    (xa-x64-compile-media-leaf (xa-air-fn-name air-l-fn0) cmod)
+    (let* ((fn0-name (xa-air-fn-name air-l-fn0))
          (nhr-tag (if (pairp nhr-ctx) (car nhr-ctx) nhr-ctx))
          (nhr-tgt (if (pairp nhr-ctx) (cdr nhr-ctx) nil))
          (is-nhr (and (not fast-ra-p)
@@ -194450,7 +194820,7 @@ SG U2 ^ !SG0 xA8w
                   new-cmod
                   (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
                         ;; The post-emission check's frame facts, so a checked caller can re-check its peepholed IR.
-                        (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)))))))))
+                        (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil))))))))))
 
 ;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
 ;; the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
@@ -202114,6 +202484,267 @@ SG U2 ^ !SG0 xA8w
            (xa-be-x64-store-gpr d3 11))))
       ((equal kind "x64-hlt") (xa-be-x64-emit (list 237) st))
       (t (error (cat "xa_be_x64: unsupported or wrong-arch l.isa kind: " kind))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Media Checksum HW Leaves: PCLMULQDQ IEEE CRC-32 + AVX2/SSSE3 Adler-32
+;;; ----------------------------------------------------------------------------
+;;; Pure instructions only (zero inline data, zero RIP-relative refs, numeric local labels 1..15) so each
+;;; routine compiles directly as a tree-shaken template record and works across ELF, .o, XAO, and ACR.
+
+;; Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
+(def- xa-md-bytes-loop (bs acc)
+  (if (null bs)
+    (bytes-concat (reverse acc))
+    (xa-md-bytes-loop (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
+(def- xa-md-emit-bytes (acc bs)
+  (xa-asm acc (ascii (xa-md-bytes-loop bs nil))))
+
+;; Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
+(def- xa-md-store-u32s (acc tmp off ws)
+  (if (null ws)
+    acc
+    (xa-md-store-u32s (xa-asm acc (mov-ri tmp (car ws)) (mov-mr32 4 off tmp)) tmp (+ off 4) (cdr ws))))
+
+;; Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`).
+(def- xa-md-load-xmm128 (acc xmm tmp off ws)
+  (xa-asm (xa-md-store-u32s acc tmp off ws) (movdqu-xm xmm 4 off)))
+
+;; Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`).
+(def- xa-md-load-ymm256 (acc ymm tmp off ws)
+  (xa-asm (xa-md-store-u32s acc tmp off ws) (vmovdqu-ym ymm 4 off)))
+
+;; Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm).
+(def- xa-md-rex (reg rm)
+  (let ((r (if (>= reg 8) 4 0))
+        (b (if (>= rm 8) 1 0)))
+    (if (and (= r 0) (= b 0)) 0 (+ 64 r b))))
+
+;; Compute register-to-register ModRM byte (`11 reg[2:0] rm[2:0]`).
+(def- xa-md-modrm (reg rm)
+  (+ 192 (* (mod reg 8) 8) (mod rm 8)))
+
+;; Emit `66 [REX] 0F opc2 ModRM` (pand=0xDB, pmaddwd=0xF5, psadbw=0xF6).
+(def- xa-md-sse2 (acc opc2 dst src)
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-md-emit-bytes acc (if (= rex 0) (list 102 15 opc2 m) (list 102 rex 15 opc2 m)))))
+
+;; Emit `66 [REX] 0F 38 opc3 ModRM` (pmaddubsw=0x04).
+(def- xa-md-sse38 (acc opc3 dst src)
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-md-emit-bytes acc (if (= rex 0) (list 102 15 56 opc3 m) (list 102 rex 15 56 opc3 m)))))
+
+;; Emit `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`).
+(def- xa-md-pclmul (acc dst src imm)
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-md-emit-bytes acc (if (= rex 0) (list 102 15 58 68 m imm) (list 102 rex 15 58 68 m imm)))))
+
+;; Emit `66 [REX.B] 0F opc /ext dst, imm8` (pslld=0x72/6, psrldq=0x73/3).
+(def- xa-md-sse-shift (acc opc ext dst imm)
+  (let ((rex (xa-md-rex 0 dst)) (m (xa-md-modrm ext dst)))
+    (xa-md-emit-bytes acc (if (= rex 0) (list 102 15 opc m imm) (list 102 rex 15 opc m imm)))))
+
+;; Emit a 3-byte VEX instruction (pp=66) with explicit W, L, map (1=0F, 2=0F38, 3=0F3A), vvvv, opcode, reg, rm,
+;; and optional trailing imm8 (`imm < 0` omits imm8).
+(def- xa-md-vex (acc mmmmm w l vvvv opc reg rm imm)
+  (let* ((r-inv (if (>= reg 8) 0 128))
+         (b-inv (if (>= rm 8) 0 32))
+         (b1 (+ r-inv 64 b-inv mmmmm))
+         (b2 (+ (* w 128) (* (- 15 vvvv) 8) (* l 4) 1))
+         (m (xa-md-modrm reg rm)))
+    (xa-md-emit-bytes acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
+
+;; Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
+;; `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+(def- xa-rt-media-probe-x64-ir ()
+  (reverse
+    (xa-asm nil
+      (label "rt_media_hw_probe")
+      (mov-ri 6 -1)
+      (cmp-ri 7 0) (jcc "e" 5)
+      (sub-ri 4 24)
+      (mov-ri 0 1162431553) (mov-mr32 4 0 0)
+      (mov-ri 0 1330536270) (mov-mr32 4 4 0)
+      (mov-ri 0 1599555679) (mov-mr32 4 8 0)
+      (mov-ri 0 1229210957) (mov-mr32 4 12 0)
+      (mov-ri 0 65) (mov-mr8 4 16 0)
+      (mov-ri 0 61) (mov-mr8 4 17 0)
+      (mov-rr 8 7)
+      (label 1)
+      (mov-rm 9 8 0) (cmp-ri 9 0) (jcc "e" 4)
+      (add-ri 8 8) (mov-rr 10 4) (mov-ri 11 18)
+      (label 2)
+      (cmp-ri 11 0) (jcc "e" 3)
+      (movzx-rm8 0 9 0) (movzx-rm8 2 10 0) (cmp-rr 0 2) (jcc "ne" 1)
+      (add-ri 9 1) (add-ri 10 1) (sub-ri 11 1) (jmp 2)
+      (label 3)
+      (movzx-rm8 0 9 1) (cmp-ri 0 0) (jcc "ne" 1)
+      (movzx-rm8 0 9 0) (cmp-ri 0 49) (jcc "e" 9)
+      (cmp-ri 0 50) (jcc "ne" 1)
+      (mov-ri 6 -5) (jmp 4)
+      (label 9)
+      (add-ri 4 24) (mov-ri 0 1) (ret)
+      (label 4)
+      (add-ri 4 24)
+      (label 5)
+      (push 3) (mov-ri 8 1)
+      (xor-rr 0 0) (cpuid) (mov-rr 11 0)
+      (cmp-ri 11 1) (jcc "b" 8)
+      (mov-ri 0 1) (xor-rr 1 1) (cpuid) (mov-rr 9 1)
+      (test-ri 9 2) (jcc "e" 6) (or-ri 8 2)
+      (label 6)
+      (test-ri 9 512) (jcc "e" 7) (or-ri 8 8)
+      (label 7)
+      (cmp-ri 11 7) (jcc "b" 8)
+      (mov-rr 10 9) (and-ri 10 402653184) (cmp-ri 10 402653184) (jcc "ne" 8)
+      (xor-rr 1 1) (xgetbv) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" 8)
+      (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 32) (jcc "e" 8)
+      (or-ri 8 4)
+      (label 8)
+      (and-rr 8 6) (pop 3) (mov-rr 0 8) (ret))))
+
+;; Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
+(def- xa-md-crc-fold-mem (acc reg keyreg off)
+  (let* ((a0 (xa-asm acc (movdqa-xx 4 reg)))
+         (a1 (xa-md-pclmul (xa-md-pclmul a0 reg keyreg 0) 4 keyreg 17)))
+    (xa-asm a1 (movdqu-xm 7 6 off) (pxor-xx reg 4) (pxor-xx reg 7))))
+
+;; Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
+(def- xa-md-crc-fold-reg (acc src dst keyreg)
+  (let* ((a0 (xa-asm acc (movdqa-xx 4 src)))
+         (a1 (xa-md-pclmul (xa-md-pclmul a0 src keyreg 0) 4 keyreg 17)))
+    (xa-asm a1 (pxor-xx dst src) (pxor-xx dst 4))))
+
+;; Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
+;; 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
+(def- xa-rt-crc32-ieee-x64-ir ()
+  (let* ((a0 (xa-asm nil
+               (label "rt_crc32_ieee_hw")
+               (sub-ri 4 24)
+               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)
+               (mov-rr32 0 7) (mov-ri 1 4294967295) (xor-rr 0 1)
+               (movq-xr 4 0) (pxor-xx 0 4)
+               (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "b" 2)))
+         (a1 (xa-asm (xa-md-load-xmm128 a0 5 0 0 '(1413753812 1 3336836502 1)) (label 1)))
+         (a2 (xa-md-crc-fold-mem (xa-md-crc-fold-mem (xa-md-crc-fold-mem (xa-md-crc-fold-mem a1 0 5 0) 1 5 16) 2 5 32) 3 5 48))
+         (a3 (xa-md-load-xmm128 (xa-asm a2 (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "ae" 1) (label 2))
+               6 0 0 '(1964611536 1 3433693342 0)))
+         (a4 (xa-md-crc-fold-reg (xa-md-crc-fold-reg (xa-md-crc-fold-reg a3 0 1 6) 1 2 6) 2 3 6))
+         (a5 (xa-asm (xa-md-crc-fold-mem (xa-asm a4 (label 3) (cmp-ri 2 16) (jcc "b" 4)) 3 6 0)
+               (add-ri 6 16) (sub-ri 2 16) (jmp 3) (label 4)))
+         (a6 (xa-asm (xa-md-pclmul (xa-md-sse-shift (xa-asm a5 (movdqa-xx 4 3)) 115 3 4 8) 3 6 16) (pxor-xx 3 4)))
+         (a7 (xa-md-load-xmm128 a6 5 0 0 '(1674404132 1 0 0)))
+         (a8 (xa-asm (xa-md-pclmul
+                       (xa-md-sse2 (xa-md-sse-shift (xa-asm a7 (mov-ri 0 4294967295) (movq-xr 7 0) (movdqa-xx 4 3)) 115 3 4 4)
+                         219 3 7)
+                       3 5 0)
+               (pxor-xx 3 4)))
+         (a9 (xa-md-load-xmm128 a8 5 0 0 '(4144043585 1 3681617473 1)))
+         (a10 (xa-md-pclmul
+                (xa-md-sse2
+                  (xa-md-pclmul (xa-md-sse2 (xa-asm a9 (movdqa-xx 4 3)) 219 3 7) 3 5 0)
+                  219 3 7)
+                3 5 16)))
+    (reverse
+      (xa-asm a10
+        (pxor-xx 3 4) (movq-rx 0 3) (shr-ri 0 32)
+        (mov-ri 1 4294967295) (xor-rr 0 1) (add-ri 4 24) (ret)))))
+
+;; Horizontally reduce 8x u32 lanes of `ymm` (0 or 1) into zero-extended 32-bit GPR `dst` (8 or 9) via VEX ops.
+(def- xa-md-adler-avx-hsum (acc ymm dst)
+  (let* ((a0 (xa-md-vex acc 3 0 1 0 57 ymm 7 1))
+         (a1 (xa-md-vex a0 1 0 0 ymm 254 ymm 7 -1))
+         (a2 (xa-md-vex a1 1 0 0 0 112 7 ymm 238))
+         (a3 (xa-md-vex a2 1 0 0 ymm 254 ymm 7 -1))
+         (a4 (xa-md-vex a3 1 0 0 0 112 7 ymm 85))
+         (a5 (xa-md-vex a4 1 0 0 ymm 254 ymm 7 -1)))
+    (xa-md-vex a5 1 0 0 0 126 ymm dst -1)))
+
+;; Emit the AVX2 32-byte/iter body of `rt_adler32_hw` (r8=a, r9=b, rsi=ptr, rdx=len32 > 0); jumps to label 9 on exit.
+(def- xa-md-adler-avx-onto (acc)
+  (let* ((a0 (xa-md-load-ymm256 acc 4 0 0 '(488513312 421141276 353769240 286397204 219025168 151653132 84281096 16909060)))
+         (a1 (xa-md-load-ymm256 a0 5 0 0 '(65537 65537 65537 65537 65537 65537 65537 65537)))
+         (a2 (xa-asm a1 (vpxor-yyy 6 6 6) (label 1)
+               (mov-rr 10 2) (shr-ri 10 5) (mov-ri 11 128) (cmp-rr 10 11) (cmovcc "a" 10 11)
+               (mov-rr 11 10) (shl-ri 11 5) (sub-rr 2 11)))
+         (a3 (xa-asm (xa-md-vex (xa-md-vex a2 1 1 0 0 110 0 8 -1) 1 1 0 0 110 1 9 -1)
+               (vpxor-yyy 2 2 2) (label 2)
+               (vmovdqu-ym 3 6 0) (vpaddd-yyy 2 2 0)))
+         (a4 (xa-md-vex a3 1 0 1 3 246 7 6 -1))
+         (a5 (xa-md-vex (xa-md-vex (xa-asm a4 (vpaddd-yyy 0 0 7)) 2 0 1 3 4 3 4 -1) 1 0 1 3 245 3 5 -1))
+         (a6 (xa-asm a5 (vpaddd-yyy 1 1 3) (add-ri 6 32) (sub-ri 10 1) (jcc "ne" 2)))
+         (a7 (xa-asm (xa-md-vex a6 1 0 1 2 114 6 2 5) (vpaddd-yyy 1 1 2)))
+         (a8 (xa-md-adler-avx-hsum (xa-md-adler-avx-hsum a7 0 8) 1 9)))
+    (xa-asm a8
+      (mov-rr 1 2) (mov-ri 11 65521)
+      (mov-rr 0 8) (xor-rr 2 2) (div-r 11) (mov-rr 8 2)
+      (mov-rr 0 9) (xor-rr 2 2) (div-r 11) (mov-rr 9 2)
+      (mov-rr 2 1) (cmp-ri 2 0) (jcc "ne" 1) (vzeroupper) (jmp 9))))
+
+;; Emit the SSSE3 16-byte/iter body of `rt_adler32_hw` (label 5 entry, r8=a, r9=b, rsi=ptr, rdx=len16 > 0).
+(def- xa-md-adler-ssse3-onto (acc)
+  (let* ((a0 (xa-md-load-xmm128 (xa-asm acc (label 5)) 4 0 0 '(219025168 151653132 84281096 16909060)))
+         (a1 (xa-md-load-xmm128 a0 5 0 0 '(65537 65537 65537 65537)))
+         (a2 (xa-asm a1 (pxor-xx 6 6) (label 6)
+               (mov-rr 10 2) (shr-ri 10 4) (mov-ri 11 128) (cmp-rr 10 11) (cmovcc "a" 10 11)
+               (mov-rr 11 10) (shl-ri 11 4) (sub-rr 2 11)
+               (movq-xr 0 8) (movq-xr 1 9) (pxor-xx 2 2) (label 7)
+               (movdqu-xm 3 6 0) (paddd-xx 2 0) (movdqa-xx 7 3)))
+         (a3 (xa-md-sse2 (xa-md-sse38 (xa-asm (xa-md-sse2 a2 246 7 6) (paddd-xx 0 7)) 4 3 4) 245 3 5))
+         (a4 (xa-asm (xa-md-sse-shift (xa-asm a3 (paddd-xx 1 3) (add-ri 6 16) (sub-ri 10 1) (jcc "ne" 7)) 114 6 2 4)
+               (paddd-xx 1 2)
+               (pshufd-xxi 7 0 238) (paddd-xx 0 7) (pshufd-xxi 7 0 85) (paddd-xx 0 7)))
+         (a5 (xa-md-emit-bytes a4 '(102 65 15 126 192)))
+         (a6 (xa-asm a5 (pshufd-xxi 7 1 238) (paddd-xx 1 7) (pshufd-xxi 7 1 85) (paddd-xx 1 7)))
+         (a7 (xa-md-emit-bytes a6 '(102 65 15 126 201))))
+    (xa-asm a7
+      (mov-rr 1 2) (mov-ri 11 65521)
+      (mov-rr 0 8) (xor-rr 2 2) (div-r 11) (mov-rr 8 2)
+      (mov-rr 0 9) (xor-rr 2 2) (div-r 11) (mov-rr 9 2)
+      (mov-rr 2 1) (cmp-ri 2 0) (jcc "ne" 6))))
+
+;; Emit `rt_adler32_hw(rdi=state_u32, rsi=ptr, rdx=len, rcx=mode) -> rax=state_u32`.
+;; mode == 2 runs AVX2 32B/iter (len % 32 == 0, len >= 32); mode == 1 runs SSSE3 16B/iter (len % 16 == 0, len >= 16).
+(def- xa-rt-adler32-x64-ir ()
+  (let* ((a0 (xa-asm nil
+               (label "rt_adler32_hw")
+               (sub-ri 4 40)
+               (mov-rr 8 7) (and-ri 8 65535)
+               (mov-rr 9 7) (shr-ri 9 16) (and-ri 9 65535)
+               (cmp-ri 1 2) (jcc "ne" 5)))
+         (a1 (xa-md-adler-ssse3-onto (xa-md-adler-avx-onto a0))))
+    (reverse (xa-asm a1 (label 9) (shl-ri 9 16) (or-rr 9 8) (mov-rr 0 9) (add-ri 4 40) (ret)))))
+
+;; Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
+(def xa-x64-media-leaf-ir (fname)
+  (cond
+    ((equal fname "rt_media_hw_probe") (xa-rt-media-probe-x64-ir))
+    ((equal fname "rt_crc32_ieee_hw") (xa-rt-crc32-ieee-x64-ir))
+    ((equal fname "rt_adler32_hw") (xa-rt-adler32-x64-ir))
+    (t (error (cat "xa-x64-media-leaf-ir: unknown x64-hw-leaf " fname)))))
+
+;; Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+(def- xa-md-rebase-lbls (ir base acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir))
+           (op (car ins))
+           (ni (cond
+                 ((and (or (fx= op 0) (fx= op 7)) (numberp (nth 1 ins)))
+                  (list op (fx+ base (nth 1 ins))))
+                 ((and (fx= op 5) (numberp (nth 2 ins)))
+                  (list op (nth 1 ins) (fx+ base (nth 2 ins))))
+                 (t ins))))
+      (xa-md-rebase-lbls (cdr ir) base (cons ni acc)))))
+
+;; Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
+(def xa-x64-compile-media-leaf (fname cmod)
+  (let* ((bl (xa-be-x64-reserve-blk-lbls 16 cmod))
+         (base (car bl))
+         (cmod2 (cdr bl))
+         (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base nil)))
+    (xa-air-ok (list ir cmod2 (list 0 0 0 'fast (list nil 0 t 0))))))
 
 ;;; xa_be_a64.aln -- AArch64 AIR-L Backend Kit (Encoder, ELF64, MIR, Isel, Frame, Emitter, Checker)
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-a64- namespace)
@@ -224385,10 +225016,15 @@ SG U2 ^ !SG0 xA8w
 
 ;; `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 (def xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)
-  (if (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "a64-aead-hw")
-    (let ((fname (xa-air-fn-name air-l-fn0)))
-      (xa-air-ok (list (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast))))
-    (xa-be-a64-compile-air-fn-sv-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)))
+  (let ((fattrs (xa-air-fn-attrs air-l-fn0)))
+    (cond
+      ((xa-air-v-has-attr-p fattrs "a64-aead-hw")
+       (let ((fname (xa-air-fn-name air-l-fn0)))
+         (xa-air-ok (list (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast)))))
+      ((xa-air-v-has-attr-p fattrs "a64-media-hw")
+       (let ((fname (xa-air-fn-name air-l-fn0)))
+         (xa-air-ok (list (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast)))))
+      (t (xa-be-a64-compile-air-fn-sv-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)))))
 
 ;; `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map).
 (def xa-be-a64-compile-fn-with-tgt-sv-nhr (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr)
@@ -231290,6 +231926,141 @@ SG U2 ^ !SG0 xA8w
                (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                (cons (list 'ret)))))
     (reverse a3)))
+
+;;; ----------------------------------------------------------------------------
+;;; Media Checksum HW Leaves: PMULL IEEE CRC-32 + NEON Adler-32 (`a64-media-hw`)
+;;; ----------------------------------------------------------------------------
+
+;; Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.
+(def- xa-a64md-load-q (acc vd lo hi)
+  (->> (xa-be-a64-emit-imm64-onto 9 lo acc)
+    (xa-be-a64-emit-imm64-onto 10 hi)
+    (cons (list 'fmov-dx vd 9))
+    (cons (list 'fmov-dx 23 10))
+    (cons (list 'v-zip1-d vd vd 23))))
+
+;; Store little-endian 32-bit words `ws` onto `[sp + off]` using scratch `x12`.
+(def- xa-a64md-stack-u32s (acc ws off)
+  (if (null ws)
+    acc
+    (xa-a64md-stack-u32s
+      (cons (list 'str-w 12 31 off) (xa-be-a64-emit-imm64-onto 12 (car ws) acc))
+      (cdr ws) (+ off 4))))
+
+;; Emit `rt_media_hw_probe(x0=envp) -> x0`: checks `ALIEN_NO_HW_MEDIA=1` and Linux `AT_HWCAP` bits 1 (ASIMD -> 5)
+;; and 4 (PMULL -> 7); returns 1 when envp is null or disabled.
+(def- xa-a64md-probe-ir (lbl)
+  (let ((a0 (xa-a64md-stack-u32s
+              (cons (list 'sub-i 31 31 32) (list (list 'lbl lbl)))
+              '(1162431553 1330536270 1599555679 1229210957 3226945) 0)))
+    (reverse
+      (->> a0
+        (cons '(mov-rr 9 0)) (cons '(movz 0 1 0)) (cons '(cbz 9 ".La_md_ret"))
+        (cons '(lbl ".La_md_env"))
+        (cons '(ldr-x 10 9 0)) (cons '(add-i 9 9 8)) (cons '(cbz 10 ".La_md_aux"))
+        (cons '(movz 11 0 0))
+        (cons '(lbl ".La_md_cmp"))
+        (cons '(ldr-b 12 10 0)) (cons '(ldr-rb 13 31 11 0))
+        (cons '(cmp-r 12 13)) (cons '(bcond "ne" ".La_md_env"))
+        (cons '(cbz 13 ".La_md_ret"))
+        (cons '(add-i 10 10 1)) (cons '(add-i 11 11 1))
+        (cons '(cmp-i 11 20)) (cons '(bcond "lo" ".La_md_cmp"))
+        (cons '(b ".La_md_ret"))
+        (cons '(lbl ".La_md_aux"))
+        (cons '(ldr-x 10 9 0)) (cons '(ldr-x 11 9 8)) (cons '(add-i 9 9 16))
+        (cons '(cbz 10 ".La_md_ret")) (cons '(cmp-i 10 16)) (cons '(bcond "ne" ".La_md_aux"))
+        (cons '(tbz 11 1 ".La_md_ret")) (cons '(movz 0 5 0))
+        (cons '(tbz 11 4 ".La_md_ret")) (cons '(movz 0 7 0))
+        (cons '(lbl ".La_md_ret"))
+        (cons '(add-i 31 31 32)) (cons '(str-x 31 28 224)) (cons '(ret))))))
+
+;; Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
+(def- xa-a64md-crc-fold-mem (acc v kv off)
+  (->> acc
+    (cons (list 'v-pmull 4 v kv))
+    (cons (list 'v-pmull2 6 v kv))
+    (cons (list 'ldr-q 7 1 off))
+    (cons (list 'v-eor v 4 6))
+    (cons (list 'v-eor v v 7))))
+
+;; Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`).
+(def- xa-a64md-crc-fold-reg (acc src dst kv)
+  (->> acc
+    (cons (list 'v-pmull 4 src kv))
+    (cons (list 'v-pmull2 7 src kv))
+    (cons (list 'v-eor dst dst 4))
+    (cons (list 'v-eor dst dst 7))))
+
+;; Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
+;; 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+(def- xa-a64md-crc32-ieee-ir (lbl)
+  (let* ((a0 (->> (list (list 'lbl lbl))
+               (cons '(ldr-q 0 1 0)) (cons '(ldr-q 1 1 16)) (cons '(ldr-q 2 1 32)) (cons '(ldr-q 3 1 48))
+               (cons '(mvn-r 0 0)) (cons '(ubfm 0 0 0 31)) (cons '(fmov-dx 4 0)) (cons '(v-eor 0 0 4))
+               (cons '(add-i 1 1 64)) (cons '(sub-i 2 2 64)) (cons '(cmp-i 2 64)) (cons '(bcond "lo" ".La_crc_f4"))))
+         (a1 (cons '(lbl ".La_crc_lp64") (xa-a64md-load-q a0 5 5708721108 7631803798)))
+         (a2 (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem a1 0 5 0) 1 5 16) 2 5 32) 3 5 48))
+         (a3 (xa-a64md-load-q
+               (->> a2 (cons '(add-i 1 1 64)) (cons '(sub-i 2 2 64)) (cons '(cmp-i 2 64))
+                 (cons '(bcond "hs" ".La_crc_lp64")) (cons '(lbl ".La_crc_f4")))
+               6 6259578832 3433693342))
+         (a4 (xa-a64md-crc-fold-reg (xa-a64md-crc-fold-reg (xa-a64md-crc-fold-reg a3 0 1 6) 1 2 6) 2 3 6))
+         (a5 (->> (cons '(lbl ".La_crc_lp16") a4)
+               (cons '(cmp-i 2 16)) (cons '(bcond "lo" ".La_crc_red"))
+               (cons '(v-pmull 4 3 6)) (cons '(v-pmull2 7 3 6)) (cons '(ldr-q 16 1 0))
+               (cons '(v-eor 3 4 7)) (cons '(v-eor 3 3 16))
+               (cons '(add-i 1 1 16)) (cons '(sub-i 2 2 16)) (cons '(b ".La_crc_lp16"))
+               (cons '(lbl ".La_crc_red")) (cons '(v-movi0 17))
+               (cons '(v-ext 4 3 17 8)) (cons '(v-ext 18 6 17 8))
+               (cons '(v-pmull 3 3 18)) (cons '(v-eor 3 3 4))))
+         (a6 (xa-a64md-load-q (xa-a64md-load-q a5 5 5969371428 0) 19 4294967295 0))
+         (a7 (->> a6 (cons '(v-ext 4 3 17 4)) (cons '(v-and b16 3 3 19)) (cons '(v-pmull 3 3 5)) (cons '(v-eor 3 3 4))))
+         (a8 (xa-a64md-load-q (xa-a64md-load-q a7 5 8439010881 0) 6 7976584769 0)))
+    (reverse
+      (->> a8
+        (cons '(v-mov 4 3)) (cons '(v-and b16 3 3 19)) (cons '(v-pmull 3 3 5))
+        (cons '(v-and b16 3 3 19)) (cons '(v-pmull 3 3 6)) (cons '(v-eor 3 3 4))
+        (cons '(v-umov-d 0 3 0)) (cons '(ubfm 0 0 32 63)) (cons '(mvn-r 0 0)) (cons '(ubfm 0 0 0 31))
+        (cons '(str-x 31 28 224)) (cons '(ret))))))
+
+;; Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
+;; Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).
+(def- xa-a64md-adler32-ir (lbl)
+  (let* ((a0 (xa-a64md-load-q (list (list 'lbl lbl)) 4 71777214294589695 71777214294589695))
+         (a1 (xa-a64md-load-q a0 5 2814801307631632 562967133683720))
+         (a2 (xa-a64md-load-q a1 6 2533322035888143 281487861940231)))
+    (reverse
+      (->> a2
+        (cons '(ubfm 4 0 0 15)) (cons '(ubfm 5 0 16 31)) (cons '(movz 8 65521 0))
+        (cons '(lbl ".La_adl_out"))
+        (cons '(ubfm 6 2 4 63)) (cons '(cmp-i 6 128)) (cons '(bcond "ls" ".La_adl_k"))
+        (cons '(movz 6 128 0)) (cons '(lbl ".La_adl_k"))
+        (cons '(movz 7 16 0)) (cons '(mul 7 6 7)) (cons '(sub-r 2 2 7))
+        (cons '(fmov-dx 0 4)) (cons '(fmov-dx 1 5)) (cons '(v-movi0 2))
+        (cons '(lbl ".La_adl_in"))
+        (cons '(ldr-q 3 1 0))
+        (cons '(v-add s4 2 2 0))
+        (cons '(v-and b16 7 3 4)) (cons '(v-ushr h8 16 3 8))
+        (cons '(v-add h8 17 7 16)) (cons '(v-saddlp-s4 17 17)) (cons '(v-add s4 0 0 17))
+        (cons '(v-mul h8 18 7 5)) (cons '(v-mla h8 18 16 6))
+        (cons '(v-saddlp-s4 18 18)) (cons '(v-add s4 1 1 18))
+        (cons '(add-i 1 1 16)) (cons '(sub-i 6 6 1)) (cons '(cbnz 6 ".La_adl_in"))
+        (cons '(v-shl-s4 2 2 4)) (cons '(v-add s4 1 1 2))
+        (cons '(v-addv s4 0 0)) (cons '(v-umov-s 4 0 0))
+        (cons '(v-addv s4 1 1)) (cons '(v-umov-s 5 1 0))
+        (cons '(udiv 9 4 8)) (cons '(msub 4 9 8 4))
+        (cons '(udiv 9 5 8)) (cons '(msub 5 9 8 5))
+        (cons '(cbnz 2 ".La_adl_out"))
+        (cons '(movz 9 1 1)) (cons '(madd 0 5 9 4))
+        (cons '(str-x 31 28 224)) (cons '(ret))))))
+
+;; Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
+(def xa-a64-media-leaf-ir (fname lbl)
+  (cond
+    ((equal fname "rt_media_hw_probe") (xa-a64md-probe-ir lbl))
+    ((equal fname "rt_crc32_ieee_hw") (xa-a64md-crc32-ieee-ir lbl))
+    ((equal fname "rt_adler32_hw") (xa-a64md-adler32-ir lbl))
+    (t (error (cat "xa-a64-media-leaf-ir: unknown a64-media-hw leaf " fname)))))
 
 ;;; src/xa_be_a64_selftest_a.aln -- AArch64 Backend Built-In Self-Test, Part A: IR query helpers & round-specific codegen checks (section 10)
 ;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);
@@ -241472,7 +242243,9 @@ SG U2 ^ !SG0 xA8w
     ((equal name "append-file") (list 2 "rt_b_append_file" "rt_clo_append_file"))
     ((equal name "assoc") (list 2 "rt_b_assoc" "rt_clo_assoc"))
     ((equal name "apply") (list -1 "rt_b_apply" "rt_clo_apply"))
-    (t nil)))
+    ((equal name "adler32-update") (list 4 "rt_b_adler32_update" "rt_clo_adler32_update"))
+    ((equal name "adler32-combine") (list 3 "rt_b_adler32_combine" "rt_clo_adler32_combine"))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`b*`): byte/bytes primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 (def xa-builtin-info-b (name)
@@ -241542,7 +242315,9 @@ SG U2 ^ !SG0 xA8w
     ((equal name "cli-args") (list 0 "rt_b_cli_args" "rt_clo_cli_args"))
     ((equal name "crc32c-u8-vec") (list 4 "rt_b_crc32c_u8_vec" "rt_clo_crc32c_u8_vec"))
     ((equal name "crc32c-str") (list 4 "rt_b_crc32c_str" "rt_clo_crc32c_str"))
-    (t nil)))
+    ((equal name "crc32-ieee-u8-vec") (list 4 "rt_b_crc32_ieee_u8_vec" "rt_clo_crc32_ieee_u8_vec"))
+    ((equal name "crc32-ieee-str") (list 4 "rt_b_crc32_ieee_str" "rt_clo_crc32_ieee_str"))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`e*`): equality, element access, and error mapped to runtime labels.
 (def xa-builtin-info-e (name)
@@ -243374,10 +244149,10 @@ SG U2 ^ !SG0 xA8w
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "bytes-crc32c" "u8-vec-find" "ffi-write-bytes"
-                   "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
+                   "adler32-combine" "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
                    "sys-fd-read-ptr" "sys-fd-read-exact-ptr" "sys-fd-write-ptr"
                    "ffi-memcpy" "ffi-memset" "ffi-write-f64-vec" "ffi-write-i64-vec") 1 0))
-    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes" "crc32c-u8-vec" "crc32c-str" "ffi-write-leb128" "ffi-write-zigzag" "ffi-write-i64-dec") 1 0))
+    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes" "crc32c-u8-vec" "crc32c-str" "crc32-ieee-u8-vec" "crc32-ieee-str" "adler32-update" "ffi-write-leb128" "ffi-write-zigzag" "ffi-write-i64-dec") 1 0))
     ((and (equal argc 5) (xa-str-in hname "ffi-copy-at" "ffi-parse-i64-to" "ffi-parse-f64-to" "ffi-read-leb128-to" "ffi-read-zigzag-to" "ffi-read-zigzag-array" "ffi-write-zigzag-from" "ffi-write-zigzag-array")) 1)
     ((and (equal argc 6) (equal hname "ffi-scan-copy-json-str")) 1)
     (t 0)))
@@ -265584,6 +266359,7 @@ SG U2 ^ !SG0 xA8w
                "string-length" "char-code" "char-code-at" "byte" "length" "len"
                "vec-len" "map-len" "string-find"
                "bytes-skip-ws" "bytes-scan-atom" "bytes-find-byte" "bytes-crc32c" "bytes-find-html-special"
+               "crc32c-str" "crc32c-u8-vec" "crc32-ieee-str" "crc32-ieee-u8-vec" "adler32-update" "adler32-combine"
                "slice-len" "slice-ref" "f64-vec-len"
                "i64-vec-len" "f32-vec-len" "i64-popcnt" "i64-ctz" "i64-clz"
                "i32-vec-len" "i32-vec-ref" "u8-vec-len" "u8-vec-ref" "u8-vec-sum")))))))))
@@ -273830,7 +274606,7 @@ SG U2 ^ !SG0 xA8w
          ((and (equal argc 3) (equal hn "vec-get-or"))
           (cond ((equal idx 0) "vec") ((equal idx 1) 1) (t 0)))
          (t (xa-word-arg-type hn argc idx))))
-      (97 (if (and (equal argc 2) (equal idx 1) (equal hn "at")) 1 0))
+      (97 (if (and (equal argc 2) (equal idx 1) (equal hn "at")) 1 (xa-word-arg-type hn argc idx)))
       (else 0))))
 
 ;; Pushes a sequence of body expressions onto the bidirectional typecheck stack, passing `exp` only to the
@@ -301571,7 +302347,7 @@ SG U2 ^ !SG0 xA8w
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
-                        (and (equal argc 4) (equal bhn "crc32c-u8-vec"))
+                        (and (equal argc 4) (xa-str-in bhn "crc32c-u8-vec" "crc32-ieee-u8-vec" "adler32-update"))
                         (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice" "f32-vec-dot-at")))
                       (xa-uq-eval-ro-args args env dead uid kstk state))
                      ((>= (xa-uq-ro-upd-idx bhn argc) 0)
@@ -316342,14 +317118,33 @@ SG U2 ^ !SG0 xA8w
             (xa-par-add-event-defs (cdr evts) tbl acc)))
         (xa-par-add-event-defs (cdr evts) tbl acc)))))
 
+;; Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+(def- xa-par-pack-str-word (s lo hi shift acc)
+  (if (fx>= lo hi)
+    acc
+    (xa-par-pack-str-word s (fx+ lo 1) hi (fx+ shift 8) (fxor acc (fxshl (char-code-at s lo) shift)))))
+
+;; Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+(def- xa-par-pack-str (s pos cacc rev-idx pk-fwd rels-fwd)
+  (if (fx<= pos 0)
+    (xa-par-pack-cacc cacc rev-idx pk-fwd rels-fwd)
+    (let* ((k (if (fx>= pos 6) 6 pos))
+           (lo (fx- pos k))
+           (w (xa-par-pack-str-word s lo pos 0 (fxshl k 56))))
+      (xa-par-pack-str s lo cacc (fx+ rev-idx 1) (cons w pk-fwd) rels-fwd))))
+
 ;; Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 (def xa-par-pack-cacc (cacc rev-idx pk-fwd rels-fwd)
   (if (null cacc)
     (list rev-idx (i64-vec-from-list pk-fwd) rels-fwd)
     (let ((el (car cacc)))
-      (if (pairp el)
-        (xa-par-pack-cacc (cdr cacc) (fx+ rev-idx 1) (cons 0 pk-fwd) (cons (cons rev-idx el) rels-fwd))
-        (xa-par-pack-cacc (cdr cacc) (fx+ rev-idx 1) (cons el pk-fwd) rels-fwd)))))
+      (cond
+        ((pairp el)
+         (xa-par-pack-cacc (cdr cacc) (fx+ rev-idx 1) (cons 0 pk-fwd) (cons (cons rev-idx el) rels-fwd)))
+        ((stringp el)
+         (xa-par-pack-str el (len el) (cdr cacc) rev-idx pk-fwd rels-fwd))
+        (t
+         (xa-par-pack-cacc (cdr cacc) (fx+ rev-idx 1) (cons el pk-fwd) rels-fwd))))))
 
 ;; Prepend `n` single-byte `nop` (0x90) instructions to 16-byte-align a parallel code chunk.
 (def xa-push-nops (n acc)
@@ -336752,6 +337547,10 @@ SG U2 ^ !SG0 xA8w
     ((equal name "i64-popcnt") (list 1 "rt_b_i64_popcnt" "rt_clo_i64_popcnt"))
     ((equal name "i64-ctz") (list 1 "rt_b_i64_ctz" "rt_clo_i64_ctz"))
     ((equal name "i64-clz") (list 1 "rt_b_i64_clz" "rt_clo_i64_clz"))
+    ((equal name "crc32-ieee-str") (list 4 "rt_b_crc32_ieee_str" "rt_clo_crc32_ieee_str"))
+    ((equal name "crc32-ieee-u8-vec") (list 4 "rt_b_crc32_ieee_u8_vec" "rt_clo_crc32_ieee_u8_vec"))
+    ((equal name "adler32-update") (list 4 "rt_b_adler32_update" "rt_clo_adler32_update"))
+    ((equal name "adler32-combine") (list 3 "rt_b_adler32_combine" "rt_clo_adler32_combine"))
     (t nil)))
 
 ;; The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
@@ -336841,6 +337640,8 @@ SG U2 ^ !SG0 xA8w
     ((xa-word-blake2b-p hn argc) "str")
     ((xa-word-sha1-p hn argc) "str")
     ((and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul" "i64-vec-ecc")) "i64-vec")
+    ((or (and (equal argc 4) (xa-str-in hn "crc32-ieee-str" "crc32-ieee-u8-vec" "adler32-update"))
+         (and (equal argc 3) (equal hn "adler32-combine"))) 1)
     (t 0)))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
@@ -336863,6 +337664,10 @@ SG U2 ^ !SG0 xA8w
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) (if (equal idx 0) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-pqmul")) (if (fx< idx 3) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-ecc")) (cond ((equal idx 0) "i64-vec") ((equal idx 1) "str") (t 1)))
+    ((and (equal argc 4) (equal hn "crc32-ieee-str")) (if (equal idx 1) "str" 1))
+    ((and (equal argc 4) (equal hn "crc32-ieee-u8-vec")) (if (equal idx 1) "u8-vec" 1))
+    ((and (equal argc 4) (equal hn "adler32-update")) (if (equal idx 1) 0 1))
+    ((and (equal argc 3) (equal hn "adler32-combine")) 1)
     (t 0)))
 
 ;; Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed.
@@ -336902,7 +337707,10 @@ SG U2 ^ !SG0 xA8w
                     "rt_b_bytes_blake2b" "rt_b_bytes_blake2b_param"
                     "rt_b_bytes_keccak_f1600_4x" "rt_b_bytes_keccak_xof4x")
      "string")
-    ((or (xa-word-rt-bitop-p rtn) (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low")) "fix")
+    ((or (xa-word-rt-bitop-p rtn)
+         (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low"
+                    "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec"
+                    "rt_b_adler32_update" "rt_b_adler32_combine")) "fix")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
 
@@ -336934,7 +337742,10 @@ SG U2 ^ !SG0 xA8w
 (def xa-word-rt-nogc-p (rtn)
   (or (xa-word-rt-fix-p rtn) (xa-word-rt-bitop-p rtn) (equal rtn "rt_b_i64_bit_raw")
       (xa-str-in rtn "rt_w1d_strbuf_writable" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
-                     "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2")))
+                     "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
+                     "rt_media_hw_probe" "rt_crc32_ieee_hw" "rt_adler32_hw"
+                     "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec"
+                     "rt_b_adler32_update" "rt_b_adler32_combine")))
 
 ;; Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
 ;; AES-ECB, all of fixed arity two (backend ABI descriptors).
@@ -336953,7 +337764,7 @@ SG U2 ^ !SG0 xA8w
                  "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                  "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_b_bytes_keccak_f1600"
                  "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_sha1" "rt_sha512_hw_probe" "rt_b_bytes_keccak_f1600_4x"
-                 "rt_pqc_hw_probe")))
+                 "rt_pqc_hw_probe" "rt_media_hw_probe")))
 
 ;; The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 ;; forms, each returning an i64-vec or raising.
@@ -336961,16 +337772,17 @@ SG U2 ^ !SG0 xA8w
   (xa-str-in rtn "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul"
              "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
 
-;; Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
+;; Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+;; Adler-32 combine, and the IEEE CRC-32 HW leaf.
 (def xa-word-rt-arity3-p (rtn)
-  (xa-str-in rtn "rt_b_bytes_keccak_absorb" "rt_b_bytes_blake2b"))
+  (xa-str-in rtn "rt_b_bytes_keccak_absorb" "rt_b_bytes_blake2b" "rt_b_adler32_combine" "rt_crc32_ieee_hw"))
 
 ;; Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
 (def xa-word-rt-arity5-p (rtn)
   (equal rtn "rt_b_bytes_blake2b_param"))
 
 ;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-;; Keccak sponge, the NTT and the SHA-512 hardware compressor.
+;; Keccak sponge, the NTT, the SHA-512 hardware compressor, and the IEEE CRC-32 / Adler-32 checksum routines.
 (def xa-word-rt-arity4-p (rtn)
   (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64" "rt_b_bytes_xxh64_low"
              "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes128_gcm_open"
@@ -336979,7 +337791,8 @@ SG U2 ^ !SG0 xA8w
              "rt_b_bytes_aes256_gcm_seal_iv" "rt_b_bytes_aes256_gcm_open_iv"
              "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open" "rt_b_bytes_keccak_sponge"
              "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
-             "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
+             "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"
+             "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_adler32_hw"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.
 (def xa-word-abi-arity-ok-p (rtn n)
@@ -336999,7 +337812,11 @@ SG U2 ^ !SG0 xA8w
            (xa-word-abi-arity-ok-p "rt_b_bytes_blake2b" 3)
            (xa-word-abi-arity-ok-p "rt_b_bytes_blake2b_param" 5)
            (xa-word-abi-arity-ok-p "rt_b_bytes_sha1" 1)
-           (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha1" 2))
+           (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha1" 2)
+           (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_str" 4)
+           (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_u8_vec" 4)
+           (xa-word-abi-arity-ok-p "rt_b_adler32_update" 4)
+           (xa-word-abi-arity-ok-p "rt_b_adler32_combine" 3))
     t
     (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")))
 
