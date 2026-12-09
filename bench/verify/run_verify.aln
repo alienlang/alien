@@ -8319,17 +8319,21 @@
 ;; public theorem. Returns the process exit code, so an attack file (a `decide +native` proof, an `import «Lean»`
 ;; metaprogram, or a decoy namespace masking an unaudited theorem) exits non-zero. Scan mode (`--scan-lean-file`)
 ;; drops the coverage requirement and rejects `macro` instead.
-(def rv-run-audit-lean-file (path scan-mode) (!io !fs-ro !exec !try)
+(def rv-run-audit-lean-file (path scan-mode root) (!io !fs-ro !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
     (if (not (car rd))
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
-      (let* ((label (sh/basename path))
-             (g (rv-static-gate (cdr rd) label scan-mode)))
+      (let* ((raw (cdr rd))
+             (label (sh/basename path))
+             (g (rv-static-gate raw label scan-mode)))
         (if (not (eq (car g) 'ok))
           (progn (print-err (cat "[REJECT] " (cdr g))) 1)
-          (let ((cov (rv-check-audit-coverage (cdr g) label (not scan-mode))))
-            (if (not (eq (car cov) 'ok))
-              (progn (print-err (cat "[REJECT] " (cdr cov))) 1)
+          (let* ((cov (rv-check-audit-coverage (cdr g) label (not scan-mode)))
+                 (mc (if (and (eq (car cov) 'ok) (not scan-mode) (equal label "MediaProofs.lean"))
+                       (rv-check-media-proof-gates raw (at (cdr g) 0) label root)
+                       cov)))
+            (if (not (eq (car mc) 'ok))
+              (progn (print-err (cat "[REJECT] " (cdr mc))) 1)
               (progn
                 (print (cat "[OK] " label ": " (str (length (at (cdr g) 0)))
                             " public theorem(s), " (str (length (cdr cov)))
@@ -8703,17 +8707,70 @@
     ((null (member (car names) allowed)) (car names))
     (t (rv-first-disallowed-import (cdr names) allowed))))
 
-;; Enforce strict per-module import allowlist on the parsed import list of AlienFS and HW-HAL modules.
+;; Enforce strict per-module import allowlist on the parsed import list of AlienFS, HW-HAL, and Media modules.
 (def rv-check-module-imports (raw label)
-  (let* ((fs (rv-alienfs-allowed-imports label))
-         (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs)))
-    (if (null allowed)
-      (cons 'ok nil)
-      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
-        (if (null bad)
-          (cons 'ok nil)
-          (cons 'err (cat label ": forbidden import '" bad "' outside strict " (rv-os-proof-family label)
-                          " local-only allowlist")))))))
+  (if (equal label "MediaProofs.lean")
+    (let* ((imps (rv-lean-file-imports raw))
+           (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "MediaExtracted"))))
+      (cond
+        ((not (null bad))
+         (cons 'err (cat label ": forbidden import '" bad "' outside strict Media Init-only allowlist")))
+        ((null (member "MediaExtracted" imps))
+         (cons 'err (cat label ": missing mandatory 'import MediaExtracted'")))
+        (t (cons 'ok nil))))
+    (let* ((fs (rv-alienfs-allowed-imports label))
+           (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs)))
+      (if (null allowed)
+        (cons 'ok nil)
+        (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
+          (if (null bad)
+            (cons 'ok nil)
+            (cons 'err (cat label ": forbidden import '" bad "' outside strict " (rv-os-proof-family label)
+                            " local-only allowlist"))))))))
+
+;; Collapses ASCII whitespace runs (space, tab, CR, LF) in s into single spaces for comment-stripped contract matching.
+(def rv-collapse-ws (s i n in-ws sb)
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (ws (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (cond
+        ((and ws in-ws) (rv-collapse-ws s (fx+ i 1) n t sb))
+        (ws (rv-collapse-ws s (fx+ i 1) n t (strbuf-push-byte! sb 32)))
+        (t (rv-collapse-ws s (fx+ i 1) n nil (strbuf-push-byte! sb b)))))))
+
+;; Verifies every frozen spec/theorem contract line appears verbatim in comment-stripped, whitespace-collapsed Lean source.
+(def rv-check-contract-lines (norm lines)
+  (cond
+    ((null lines) (cons 'ok nil))
+    ((fx= (len (car lines)) 0) (rv-check-contract-lines norm (cdr lines)))
+    (t
+     (let* ((ln (car lines))
+            (pat (if (s/starts-with ln "theorem ") (cat ln " := by") ln)))
+       (if (s/contains norm pat)
+         (rv-check-contract-lines norm (cdr lines))
+         (cons 'err (cat "MediaProofs.lean: statement contract mismatch for '"
+                         (sub ln 0 (if (fx< (len ln) 72) (len ln) 72)) "'")))))))
+
+;; Checks MediaProofs.lean against its frozen statement contract bench/verify/media/MediaContract.txt.
+(def rv-check-media-contract (raw root) (!fs-ro !exec !try)
+  (if (null root)
+    (cons 'err "MediaProofs.lean: cannot locate repo root for MediaContract.txt")
+    (let ((rd (rv-read-nonlink-file (sh/path-join root "bench/verify/media/MediaContract.txt"))))
+      (if (not (car rd))
+        (cons 'err (cat "MediaProofs.lean: cannot read bench/verify/media/MediaContract.txt: " (cdr rd)))
+        (let* ((lines (s/split-lines (cdr rd)))
+               (stripped (rv-blank-doc-marks (rv-strip-lean-keep-docs raw)))
+               (norm (rv-collapse-ws stripped 0 (len stripped) nil (strbuf-new (len stripped)))))
+          (if (null lines)
+            (cons 'err "MediaProofs.lean: MediaContract.txt is empty")
+            (rv-check-contract-lines norm lines)))))))
+
+;; Runs required-theorems, strict MediaExtracted-only imports, and frozen statement-contract checks for MediaProofs.lean.
+(def rv-check-media-proof-gates (raw pub label root) (!fs-ro !exec !try)
+  (let* ((rq0 (rv-check-required-theorems pub label))
+         (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
+    (if (eq (car rq1) 'ok) (rv-check-media-contract raw root) rq1)))
 
 ;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P3).
 (def rv-media-required-theorems ()
@@ -9093,7 +9150,10 @@
                         (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
                         g))
                  (rq0 (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
-                 (rq (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
+                 (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0))
+                 (rq (if (and (eq (car rq1) 'ok) (equal label "MediaProofs.lean"))
+                       (rv-check-media-contract raw root)
+                       rq1)))
             (cond
               ((not (eq (car rq) 'ok))
                (progn (print-err (cat "[REJECT] " (cdr rq))) 1))
@@ -9146,8 +9206,8 @@
 (def rv-dispatch-single-mode (self-exe opts audit-file scan-file acr-file lean-opt) (!io !fs !exec !try)
   (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
     (cond
-      ((not (null audit-file)) (rv-run-audit-lean-file audit-file nil))
-      ((not (null scan-file)) (rv-run-audit-lean-file scan-file t))
+      ((not (null audit-file)) (rv-run-audit-lean-file audit-file nil root))
+      ((not (null scan-file)) (rv-run-audit-lean-file scan-file t root))
       ((not (null acr-file)) (rv-run-verify-acr-file acr-file lean-opt root))
       ((null root) (progn (print-err "ERROR: could not locate the Alien repository root") 1))
       ((get opts "gen-w7-vectors") (rv-run-gen-w7-vectors root (get opts "check")))
