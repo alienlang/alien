@@ -667,7 +667,16 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
     const uint8_t *params = cmd + pos;
     size_t plen = cmd_len - pos;
 
-    /* Verify HMAC session if present */
+    /* Verify authorization session:
+     * Security boundary per docs/ALIEN-OS-CAPSTONE-V21-DESIGN.md Section 2.2:
+     *   - G_TPM_CRB_MMIO (0xd0005000) is identity-mapped strictly in Ring-0 kernel page tables
+     *     (NEVER mapped into any Ring-3 CR3; enforced by NEG-12), so only Ring-0 TCB accesses CRB.
+     *   - Owner hierarchy authValue is empty (0 bytes) within this trusted-VMM profile; password
+     *     sessions (VTPM_RS_PW) MUST carry a 0-byte password (non-empty bogus auth fails closed),
+     *     and TPM_H_SEED unseal / TPM_H_CTR_SVN increment additionally enforce TPM_SE_POLICY SHA-256 digests. */
+    if (has_sess && auth_handle == VTPM_RS_PW) {
+        if (cmd_hmac_len != 0u) return vtpm_build_err(rsp, VTPM_RC_AUTH_FAIL);
+    }
     if (has_sess && auth_handle != VTPM_RS_PW) {
         sess = vtpm_find_session(t, auth_handle);
         if (!sess) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
