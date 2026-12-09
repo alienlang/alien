@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 196 fns, 0 structs | 37 effectful]
+// [Alien pure view (js) | 201 fns, 0 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -818,19 +818,24 @@ function xaXaoPrescanMods(units, seen, acc) {
   }
 }
 
-/** Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`. */
-function xaXaoOtherModsForUnit(forms, allMods, acc) {
+/** Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`. */
+function xaXaoOtherModMetas(forms, allMods, acc) {
   if ((allMods === null)) {
-    return xaModIfmMods(reverse(acc), null);
+    return reverse(acc);
   } else {
     const m = head(allMods);
     const mnm = stringDowncase(nth(1n, m));
     if (al_truthy(xaXaoUnitDefinesModP(forms, mnm))) {
-      return xaXaoOtherModsForUnit(forms, tail(allMods), acc);
+      return xaXaoOtherModMetas(forms, tail(allMods), acc);
     } else {
-      return xaXaoOtherModsForUnit(forms, tail(allMods), cons(m, acc));
+      return xaXaoOtherModMetas(forms, tail(allMods), cons(m, acc));
     }
   }
+}
+
+/** Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`. */
+function xaXaoOtherModsForUnit(forms, allMods, acc) {
+  return xaModIfmMods(xaXaoOtherModMetas(forms, allMods, acc), null);
 }
 
 /** Check whether `forms` directly declares a top-level `(module <mnm> ...)`. */
@@ -1205,7 +1210,7 @@ function xaXaoPrivMacExtRefs(u0, typesAvl) {
     const mmap = xaXaoIndexMacMap(pmacs, null);
     const todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, null);
     const helpers = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
-    const ext0 = xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, null);
+    const ext0 = xaXaoCollectMacTypeExtRefs(pmacs, hmap, tmap, xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, null));
     const extRefs = xaXaoCollectHelpersExtRefs(helpers, hmap, tmap, mmap, ext0);
     const needFull = ((!(extRefs === null)) ? xaXaoUnitHasUnqualImportStk([u0]) : null);
     return cons(extRefs, needFull);
@@ -1394,7 +1399,22 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
         if (((!(mhit === null)) && (xaAvlGet(nm, mseen) === null))) {
           const mf = tail(mhit);
           const msyms = xaUmacTagValSyms(xaUmacAllSymsLoop([tail(tail(tail(mf)))], null), null);
-          return xaXaoReachAll(xaRevPrepend(msyms, rem), hmap, tmap, mmap, cons(xaAvlPut(nm, true, vvis), vemit), tseen, xaAvlPut(nm, true, mseen), facc);
+          const dhit = xaAvlGet(nm, hmap);
+          const isData = (
+            al_bool((!(dhit === null))) &&
+            (
+              pairp(tail(dhit)) &&
+              (
+                pairp(tail(tail(dhit))) &&
+                (
+                  symbolp(head(tail(tail(dhit)))) &&
+                  al_equal(stringDowncase(al_str(head(tail(tail(dhit))))), "data")
+                )
+              )
+            )
+          );
+          const todo1 = xaRevPrepend(msyms, rem);
+          return xaXaoReachAll((al_truthy(isData) ? cons(it, todo1) : todo1), hmap, tmap, mmap, (al_truthy(isData) ? vseen : cons(xaAvlPut(nm, true, vvis), vemit)), tseen, xaAvlPut(nm, true, mseen), facc);
         } else {
           const hit = xaAvlGet(nm, hmap);
           if ((hit === null)) {
@@ -2101,11 +2121,12 @@ function xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr) {
   const _chk3p = xaUmacChkNoXamIn(pitems, true);
   const _nchk = xaModChkNestedModimp(uforms);
   const hasm = xaModHasFormsP(uforms);
-  const seedMods = (
+  const otherMods = (
     (al_truthy(hasm) && (!(outerMods === null)))
-      ? xaXaoOtherModsForUnit(uforms, outerMods, null)
+      ? xaXaoOtherModMetas(uforms, outerMods, null)
       : null
   );
+  const seedMods = ((otherMods === null) ? null : xaModIfmMods(otherMods, null));
   const mres = (
     al_truthy(hasm)
       ? xaExpandModulesWithModsExt(uforms, outerTypes, seedMods, null, null)
@@ -2122,7 +2143,7 @@ function xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr) {
   if (((xaUmacHasDefmacroP(uforms) === null) &&
     (hasm === null) &&
     (xaUmacMentionsAny(uforms, pmset) === null))) {
-    return [uforms, null, null, (al_truthy(hasm) ? tail(xaModUnitIface(uforms, null)) : null)];
+    return [uforms, null, null, null, null];
   } else {
     const _clash0 = xaUmacChkFnMacroClash(umforms, xaUmacTopMacroNames(umforms, null));
     const startId = (xaUmacMaxMgLoop([otherP, umforms], 0n) + 1n);
@@ -2137,8 +2158,68 @@ function xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr) {
       const macNames = ((seenUnit === null) ? null : xaAvlKeysStk([seenUnit], null));
       const uout1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(uout0)) : uout0);
       const _chk4 = xaCheckNoInternalOps(uout1);
-      return [xaUmacPruneDeadHelpers(uout1, hset), macNames, impNames, xaUmacOutPrivmap(hasm, uout0)];
+      return [
+        xaUmacPruneDeadHelpers(uout1, hset),
+        macNames,
+        impNames,
+        xaUmacOutPrivmap(hasm, uout0),
+        (al_truthy(hasm) ? head(xaModUnitIface(uforms, otherMods)) : null)
+      ];
     }
+  }
+}
+
+/**
+ * Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+ * special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+ * A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+ */
+function xaXaoPutTypeExtSyms(syms, hmap, tmap, acc) {
+  if ((syms === null)) {
+    return acc;
+  } else {
+    const nm = head(syms);
+    const thit = xaAvlGet(nm, tmap);
+    const tag = ((!(xaAvlGet(nm, hmap) === null)) ? null : ((thit === null) ? ("@t:" + nm) : (al_truthy(xaXaoAliasHitP(thit)) ? ("@c:" + nm) : null)));
+    return xaXaoPutTypeExtSyms(tail(syms), hmap, tmap, ((tag === null) ? acc : xaAvlPut(tag, true, acc)));
+  }
+}
+
+/** True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link). */
+function xaXaoAliasHitP(hit) {
+  return (
+    pairp(hit) &&
+    (
+      pairp(tail(hit)) &&
+      (
+        pairp(tail(tail(hit))) &&
+        (
+          symbolp(head(tail(tail(hit)))) &&
+          al_equal(stringDowncase(al_str(head(tail(tail(hit))))), "type")
+        )
+      )
+    )
+  );
+}
+
+/** Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching. */
+function xaXaoCollectMacTypeExtRefs(tmacs, hmap, tmap, acc) {
+  if ((tmacs === null)) {
+    return acc;
+  } else {
+    const allS = xaUmacAllSymsLoop([tail(tail(tail(tail(head(tmacs)))))], null);
+    return xaXaoCollectMacTypeExtRefs(tail(tmacs), hmap, tmap, xaXaoPutTypeExtSyms(allS, hmap, tmap, acc));
+  }
+}
+
+/** Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form. */
+function xaXaoAddDataTypeTags(vars, acc) {
+  if ((vars === null)) {
+    return acc;
+  } else {
+    const v = head(vars);
+    const vn = stringDowncase(al_str((pairp(v) ? head(v) : v)));
+    return xaXaoAddDataTypeTags(tail(vars), xaAvlPut(("@c:" + vn), true, xaAvlPut(("@t:" + vn), true, acc)));
   }
 }
 

@@ -369,7 +369,7 @@ fun xalUnitNeedsMexpP(src: Any?, pmset: Any?): Any? {
 fun xalXmePathNarrow(cacheDir: String, compKey: String, idx: Long, srcSha: String, typesSha: String, macSha: String, modsSha: String): String {
     return xalPathJoin(
         cacheDir,
-        "xme_" + xalSha256MultiHex(listOf(compKey, "xme5", idx.toString(), srcSha, typesSha, macSha, modsSha)) + ".xme"
+        "xme_" + xalSha256MultiHex(listOf(compKey, "xme6", idx.toString(), srcSha, typesSha, macSha, modsSha)) + ".xme"
     )
 }
 
@@ -637,7 +637,7 @@ fun xalXmeLoadFstats(entries: List<Any?>, secret: String, idx: Long, pathsRev: X
 
 // Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 fun xalUprePath(cacheDir: String, compKey: String, idx: Long, srcSha: String, mayMac: Boolean): String {
-    val parts = if (mayMac) listOf(compKey, "xpu3", idx.toString(), srcSha) else listOf(compKey, "xpu3", srcSha)
+    val parts = if (mayMac) listOf(compKey, "xpu4", idx.toString(), srcSha) else listOf(compKey, "xpu4", srcSha)
     return xalPathJoin(cacheDir, "xpu_" + xalSha256MultiHex(parts) + ".xpu")
 }
 
@@ -847,7 +847,7 @@ fun xalUprePutModPubs(ms: Any?, pubSet: Any?): Any? {
     }
 }
 
-// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 fun xalUprePutModExps(mnm: String, exps: Any?, pubSet: Any?): Any? {
     if (!pairp(exps)) {
         return pubSet
@@ -855,7 +855,14 @@ fun xalUprePutModExps(mnm: String, exps: Any?, pubSet: Any?): Any? {
         return xalUprePutModExps(
             mnm,
             exps.second,
-            if (stringp(exps.first)) (pubSet + (mnm + "/" + stringDowncase(exps.first) to true)) else pubSet
+            run {
+                if (stringp(exps.first)) {
+                    val q = mnm + "/" + stringDowncase(exps.first)
+                    ((pubSet + (q to true)) + ("@t:" + q to true))
+                } else {
+                    pubSet
+                }
+            }
         )
     }
 }
