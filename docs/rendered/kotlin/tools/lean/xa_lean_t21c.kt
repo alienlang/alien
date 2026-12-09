@@ -1329,7 +1329,14 @@ private fun xalT21cAuditVecKind(e: Any?, vt: Any?): Any? {
                 (h == "i32-vec-make" || h == "i32-vec-from-list" || h == "i32-vec-set" || h == "i32-vec-add") -> {
                     return "i32vec"
                 }
-                (h == "u8-vec-make" || h == "u8-vec-from-list" || h == "u8-vec-set") -> {
+                (h == "u8-vec-make" ||
+                    h == "u8-vec-from-list" ||
+                    h == "u8-vec-set" ||
+                    h == "u8-vec-set-u16" ||
+                    h == "u8-vec-set-u32" ||
+                    h == "u8-vec-set-u56" ||
+                    h == "u8-vec-copy" ||
+                    h == "u8-vec-fill") -> {
                     return "u8vec"
                 }
                 (h == "f32-vec-make" ||

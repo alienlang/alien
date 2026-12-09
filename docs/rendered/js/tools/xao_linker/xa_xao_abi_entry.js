@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 53 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -711,13 +711,20 @@ function xaXaoAeProviderDesc(prov, sym_2) {
   return null;
 }
 
-/**
- * Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
- * `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
- * the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
- */
-/** @param {string} sym_2 @param {bigint} oi @param {readonly unknown[]} obj @param {readonly unknown[]} ctx @returns {unknown} */
-function xaXaoAeRelDiag(sym_2, oi, obj, ctx) {
+/** Cached x86-64 layout lookup for object `obj` (index `oi`), decoding `.text` at most once per object index. */
+/** @param {bigint} oi @param {readonly unknown[]} obj @param {ReadonlyMap<bigint, readonly unknown[]>} lcache @returns {[readonly unknown[], ReadonlyMap<bigint, readonly unknown[]>]} */
+function xaXaoAeX64LayoutCached(oi, obj, lcache) {
+  if (lcache.has(oi)) {
+    return [(lcache.get(oi) ?? null), lcache];
+  } else {
+    const lay = xaXaoAeX64Layout(obj);
+    return [lay, mapPut(lcache, oi, lay)];
+  }
+}
+
+/** Memoized diagnostic (or nil) plus updated layout cache for relocations against worker alias `sym` in `obj` (`oi`). */
+/** @param {string} sym_2 @param {bigint} oi @param {readonly unknown[]} obj @param {readonly unknown[]} ctx @param {ReadonlyMap<bigint, readonly unknown[]>} lcache @returns {[unknown, ReadonlyMap<bigint, readonly unknown[]>]} */
+function xaXaoAeRelDiagCached(sym_2, oi, obj, ctx, lcache) {
   const k = xaXaoAeSymIdx(al_at(obj, 13n), 0n, al_len(al_at(obj, 13n)), 0n, sym_2);
   const trels = ((k < 0n) ? null : xaXaoAeRelsTo(al_at(obj, 11n), 0n, k, null));
   const crels = ((k < 0n) ? null : xaXaoAeRelsTo(al_at(obj, 12n), 0n, k, null));
@@ -725,26 +732,60 @@ function xaXaoAeRelDiag(sym_2, oi, obj, ctx) {
   const oid = al_str(al_at(obj, 0n));
   const isA64 = al_at(ctx, 1n);
   if (pairp(crels)) {
-    return ("Link error: data relocation against guard-eliding worker alias " + (sym_2 + (" in " + oid)));
+    return [("Link error: data relocation against guard-eliding worker alias " + (sym_2 + (" in " + oid))), lcache];
   } else if ((owner === null)) {
-    return ("Link error: guard-eliding worker alias " + (sym_2 + " has no defining object"));
+    return [("Link error: guard-eliding worker alias " + (sym_2 + " has no defining object")), lcache];
   } else if ((owner === oi)) {
-    return ("Link error: object " + (oid + (" references its own worker alias " + sym_2)));
+    return [("Link error: object " + (oid + (" references its own worker alias " + sym_2))), lcache];
   } else if (al_truthy(isA64)) {
-    return al_or(
-      xaXaoAeA64Direct(al_at(obj, 3n), trels, oid, sym_2),
-      () => xaXaoAeProviderDiag(sym_2, owner, ctx)
-    );
+    const derr = xaXaoAeA64Direct(al_at(obj, 3n), trels, oid, sym_2);
+    if (al_truthy(derr)) {
+      return [derr, lcache];
+    } else {
+      return xaXaoAeProviderDiagCached(sym_2, owner, ctx, lcache);
+    }
   } else {
-    const lay = xaXaoAeX64Layout(obj);
-    return al_or(
-      al_at(lay, 0n),
-      () => al_or(
-        xaXaoAeX64Direct(al_at(lay, 1n), trels, oid, sym_2),
-        () => xaXaoAeProviderDiag(sym_2, owner, ctx)
-      )
-    );
+    const [lay, lc1] = xaXaoAeX64LayoutCached(oi, obj, lcache);
+    const derr = al_or(al_at(lay, 0n), () => xaXaoAeX64Direct(al_at(lay, 1n), trels, oid, sym_2));
+    if (al_truthy(derr)) {
+      return [derr, lc1];
+    } else {
+      return xaXaoAeProviderDiagCached(sym_2, owner, ctx, lc1);
+    }
   }
+}
+
+/** Memoized diagnostic (or nil) plus updated layout cache for the provider object `owner` of worker alias `sym`. */
+/** @param {string} sym_2 @param {bigint} owner @param {readonly unknown[]} ctx @param {ReadonlyMap<bigint, readonly unknown[]>} lcache @returns {[unknown, ReadonlyMap<bigint, readonly unknown[]>]} */
+function xaXaoAeProviderDiagCached(sym_2, owner, ctx, lcache) {
+  const prov = xaXaoAeObjAt(al_at(ctx, 0n), owner);
+  if ((prov === null)) {
+    return [("Link error: provider of guard-eliding worker alias " + (sym_2 + " is not linked")), lcache];
+  } else if ((!(al_truthy(al_at(ctx, 1n))))) {
+    const [lay, lc1] = xaXaoAeX64LayoutCached(owner, prov, lcache);
+    if (stringp(al_at(lay, 0n))) {
+      return [al_at(lay, 0n), lc1];
+    } else if ((xaXaoAeProviderDesc(prov, sym_2) === null)) {
+      return [("Link error: stale abi-entry for " + (sym_2 + ("; rebuild " + (al_str(al_at(prov, 0n)) + " importers (provider has no abi-desc)")))), lc1];
+    } else {
+      return [null, lc1];
+    }
+  } else if ((xaXaoAeProviderDesc(prov, sym_2) === null)) {
+    return [("Link error: stale abi-entry for " + (sym_2 + ("; rebuild " + (al_str(al_at(prov, 0n)) + " importers (provider has no abi-desc)")))), lcache];
+  } else {
+    return [null, lcache];
+  }
+}
+
+/**
+ * Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
+ * `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
+ * the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
+ */
+/** @param {string} sym_2 @param {bigint} oi @param {readonly unknown[]} obj @param {readonly unknown[]} ctx @returns {unknown} */
+function xaXaoAeRelDiag(sym_2, oi, obj, ctx) {
+  const [err, _lc] = xaXaoAeRelDiagCached(sym_2, oi, obj, ctx, new Map());
+  return err;
 }
 
 /**
@@ -754,16 +795,8 @@ function xaXaoAeRelDiag(sym_2, oi, obj, ctx) {
  */
 /** @param {string} sym_2 @param {bigint} owner @param {readonly unknown[]} ctx @returns {unknown} */
 function xaXaoAeProviderDiag(sym_2, owner, ctx) {
-  const prov = xaXaoAeObjAt(al_at(ctx, 0n), owner);
-  if ((prov === null)) {
-    return ("Link error: provider of guard-eliding worker alias " + (sym_2 + " is not linked"));
-  } else if (((!(al_truthy(al_at(ctx, 1n)))) && stringp(al_at(xaXaoAeX64Layout(prov), 0n)))) {
-    return al_at(xaXaoAeX64Layout(prov), 0n);
-  } else if ((xaXaoAeProviderDesc(prov, sym_2) === null)) {
-    return ("Link error: stale abi-entry for " + (sym_2 + ("; rebuild " + (al_str(al_at(prov, 0n)) + " importers (provider has no abi-desc)"))));
-  } else {
-    return null;
-  }
+  const [err, _lc] = xaXaoAeProviderDiagCached(sym_2, owner, ctx, new Map());
+  return err;
 }
 
 /** Linked object with index `oi` among `iobjs`, else nil. */
@@ -1153,40 +1186,39 @@ function xaXaoAbiEntryOwners(iobjs, owners) {
   }
 }
 
-/**
- * First diagnostic for a relocation of object `obj` (index `oi`, packed relocation symbol table `rbin`) against a
- * worker alias that xa-xao-abi-entry-rel-ok-p rejects, or nil; `ctx` is `(vec iobjs is-a64 owners)`.
- */
-/** @param {string} rbin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {readonly unknown[]} obj @param {readonly unknown[]} ctx @returns {unknown} */
-function xaXaoAbiEntryObjRels(rbin, pos, n, oi, obj, ctx) {
+/** First diagnostic (plus updated layout cache) for a relocation of object `obj` (`oi`) against a worker alias. */
+/** @param {string} rbin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {readonly unknown[]} obj @param {readonly unknown[]} ctx @param {ReadonlyMap<bigint, readonly unknown[]>} lcache @returns {[unknown, ReadonlyMap<bigint, readonly unknown[]>]} */
+function xaXaoAbiEntryObjRels(rbin, pos, n, oi, obj, ctx, lcache) {
   if ((pos >= n)) {
-    return null;
+    return [null, lcache];
   } else {
     const [sym_2, npos] = xalReadStrAt(rbin, pos);
-    if ((al_truthy(stringEqAt(sym_2, 0n, "__air_w_")) &&
-      (!(al_truthy(xaXaoAbiEntryRelOkP(sym_2, oi, obj, al_at(ctx, 0n), al_at(ctx, 1n), al_at(ctx, 2n))))))) {
-      return al_or(
-        xaXaoAeRelDiag(sym_2, oi, obj, ctx),
-        () => ("Link error: relocation against guard-eliding worker alias " + sym_2 + " in " + al_str(al_at(obj, 0n)) + " is not a checked direct call")
-      );
+    if (al_truthy(stringEqAt(sym_2, 0n, "__air_w_"))) {
+      const [err, lc1] = xaXaoAeRelDiagCached(sym_2, oi, obj, ctx, lcache);
+      if (al_truthy(err)) {
+        return [err, lc1];
+      } else {
+        return xaXaoAbiEntryObjRels(rbin, npos, n, oi, obj, ctx, lc1);
+      }
     } else {
-      return xaXaoAbiEntryObjRels(rbin, npos, n, oi, obj, ctx);
+      return xaXaoAbiEntryObjRels(rbin, npos, n, oi, obj, ctx, lcache);
     }
   }
 }
 
 /** First relocation diagnostic over the final packed relocation tables of the objects `xs` (fresh or decoded), or nil. */
-/** @param {readonly XalIdxobjpair[]} xs @param {readonly unknown[]} ctx @returns {unknown} */
-function xaXaoAbiEntryRelsLoop(xs, ctx) {
+/** @param {readonly XalIdxobjpair[]} xs @param {readonly unknown[]} ctx @param {ReadonlyMap<bigint, readonly unknown[]>} lcache @returns {unknown} */
+function xaXaoAbiEntryRelsLoop(xs, ctx, lcache) {
   if ((xs === null)) {
     return null;
   } else {
+    const oi = head(head(xs));
     const obj = tail(head(xs));
-    const err = xaXaoAbiEntryObjRels(al_at(obj, 13n), 0n, al_len(al_at(obj, 13n)), head(head(xs)), obj, ctx);
+    const [err, lc1] = xaXaoAbiEntryObjRels(al_at(obj, 13n), 0n, al_len(al_at(obj, 13n)), oi, obj, ctx, lcache);
     if (al_truthy(err)) {
       return err;
     } else {
-      return xaXaoAbiEntryRelsLoop(tail(xs), ctx);
+      return xaXaoAbiEntryRelsLoop(tail(xs), ctx, lc1);
     }
   }
 }
@@ -1201,7 +1233,7 @@ function xaXaoAbiEntryVerifyLinks(iobjs, isA64) {
   if (al_truthy(al_at(ow, 1n))) {
     return al_at(ow, 1n);
   } else {
-    return xaXaoAbiEntryRelsLoop(iobjs, [iobjs, isA64, al_at(ow, 0n)]);
+    return xaXaoAbiEntryRelsLoop(iobjs, [iobjs, isA64, al_at(ow, 0n)], new Map());
   }
 }
 

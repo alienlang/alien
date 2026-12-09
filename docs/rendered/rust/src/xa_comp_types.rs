@@ -1608,8 +1608,11 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
         1
     } else if ((argc == 1) && al_truthy(&(xa_str_in(hn, "u8-vec-len", "u8-vec-sum")))) {
         "u8-vec"
-    } else if (((argc == 2) && (hn == "u8-vec-ref")) ||
-        ((argc == 3) && al_truthy(&(xa_str_in(hn, "u8-vec-set", "u8-vec-find"))))) {
+    } else if (((argc == 2) &&
+            al_truthy(&(xa_str_in(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at")))) ||
+        ((argc == 3) &&
+            al_truthy(&(xa_str_in(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find")))) ||
+        ((argc == 4) && (hn == "u8-vec-fill"))) {
         if (idx == 0) {
             "u8-vec"
         } else {
@@ -1630,6 +1633,12 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
             "u8-vec"
         } else if (idx == 4) {
             "str"
+        } else {
+            1
+        }
+    } else if ((argc == 5) && (hn == "u8-vec-copy")) {
+        if ((idx == 0) || (idx == 2)) {
+            "u8-vec"
         } else {
             1
         }

@@ -1758,13 +1758,13 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
   - **PyTorch (`2.15.0+cpu`):** 0.080 ms (417 GF/s)
   - **Comparison:** **2.45x faster single**
   - **Alien-ML tensor-pool peak:** 6.00 MiB
-  - **PyTorch process RSS:** 241.9 MiB
+  - **PyTorch process RSS:** 240.9 MiB
 - **`gemm_f32_256` (batch-8):**
   - **Alien-ML:** **0.201 ms (1338 GF/s)**
   - **PyTorch (`2.15.0+cpu`):** 0.464 ms (578 GF/s)
   - **Comparison:** **2.31x faster batch-8**
   - **Alien-ML tensor-pool peak:** 6.00 MiB
-  - **PyTorch process RSS:** 241.9 MiB
+  - **PyTorch process RSS:** 240.9 MiB
 - **`fused_rmsnorm_gelu_block` (eager, unfused):**
   - **Alien-ML:** **0.054 ms**
   - **PyTorch (`2.15.0+cpu`):** 0.110 ms

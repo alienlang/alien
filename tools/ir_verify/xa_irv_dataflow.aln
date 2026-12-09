@@ -415,10 +415,223 @@
     ((has fpm 40) (del fpm 40))
     (t fpm)))
 
-;; True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
-;; no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+;; True when `fpm` holds at most the unwritten stack byte set (key 40) and nursery headroom state (key 41), which no
+;; provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 (def xav-fpm-bare-p ((fpm xai-fp-map)) -> bool
-  (let ((n (map-len fpm))) (or (fx= n 0) (and (fx= n 1) (has fpm 40)))))
+  (let ((n (map-len fpm)))
+    (or (fx= n 0)
+        (fx= n (fx+ (if (has fpm 40) 1 0) (if (has fpm 41) 1 0))))))
+
+;; Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
+(def xav-fpm-hp ((fpm xai-fp-map))
+  (if (fx= (map-len fpm) 0) nil (get-or fpm 41 nil)))
+
+;; `fpm` with its nursery headroom state (key 41) replaced by `hp`; key 41 is omitted when empty.
+(def xav-fpm-hp-put ((fpm xai-fp-map) hp) -> xai-fp-map
+  (cond
+    ((or (null hp)
+         (and (fx= (nth 0 hp) 0) (fx= (nth 1 hp) 0) (fx= (nth 2 hp) 0) (fx= (nth 3 hp) 0) (null (nth 4 hp))))
+     (if (has fpm 41) (del fpm 41) fpm))
+    (t (put fpm 41 hp))))
+
+;; Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1.
+(def- xav-hp-pre-get (pre (r i64)) -> i64
+  (cond
+    ((null pre) -1)
+    ((fx= (car (car pre)) r) (cdr (car pre)))
+    ((fx> (car (car pre)) r) -1)
+    (t (xav-hp-pre-get (cdr pre) r))))
+
+;; Insert or replace `(r . d)` in ascending `hp-pre` alist `pre`.
+(def- xav-hp-pre-put (pre (r i64) (d i64) acc)
+  (cond
+    ((null pre) (xav-us-revapp acc (list (cons r d))))
+    ((fx= (car (car pre)) r) (xav-us-revapp acc (cons (cons r d) (cdr pre))))
+    ((fx> (car (car pre)) r) (xav-us-revapp acc (cons (cons r d) pre)))
+    (t (xav-hp-pre-put (cdr pre) r d (cons (car pre) acc)))))
+
+;; Remove every register in `wmask` from ascending `hp-pre` alist `pre`.
+(def- xav-hp-pre-del-mask (pre (wmask i64) acc)
+  (cond
+    ((null pre) (xav-us-revapp acc nil))
+    ((not (fx= (fxand wmask (xav-bit (car (car pre)))) 0))
+     (xav-hp-pre-del-mask (cdr pre) wmask acc))
+    (t (xav-hp-pre-del-mask (cdr pre) wmask (cons (car pre) acc)))))
+
+;; Intersect two ascending `hp-pre` alists keeping only entries with identical `(reg . delta)`.
+(def- xav-hp-pre-inter (a b acc)
+  (cond
+    ((or (null a) (null b)) (xav-us-revapp acc nil))
+    ((fx< (car (car a)) (car (car b))) (xav-hp-pre-inter (cdr a) b acc))
+    ((fx> (car (car a)) (car (car b))) (xav-hp-pre-inter a (cdr b) acc))
+    ((fx= (cdr (car a)) (cdr (car b))) (xav-hp-pre-inter (cdr a) (cdr b) (cons (car a) acc)))
+    (t (xav-hp-pre-inter (cdr a) (cdr b) acc))))
+
+;; Monotone CFG join of two nursery headroom states `(hp-rem alloc-grant rdi-k hp-cand hp-pre)`.
+(def xav-hp-join (a b)
+  (cond
+    ((or (null a) (null b)) nil)
+    ((equal a b) a)
+    (t (let* ((r1 (nth 0 a)) (r2 (nth 0 b))
+              (g1 (nth 1 a)) (g2 (nth 1 b))
+              (k1 (nth 2 a)) (k2 (nth 2 b))
+              (rem (if (fx< r1 r2) r1 r2))
+              (g (if (fx< g1 g2) g1 g2))
+              (rk (if (fx= k1 k2) k1 0))
+              (hc (fxand (nth 3 a) (nth 3 b)))
+              (pre (xav-hp-pre-inter (nth 4 a) (nth 4 b) nil)))
+         (if (and (fx= rem 0) (fx= g 0) (fx= rk 0) (fx= hc 0) (null pre))
+           nil
+           (list rem g rk hc pre))))))
+
+;; True when an unsaved write to nursery pointer `r12` is aligned, positive, and backed by proven `r13` headroom
+;; (`hp-rem` for `add r12, 8k`, `alloc-grant` for `lea r12, [rax + 8k]` after `rt_alloc`, or `hp-cand` for `mov r12, r`).
+(def xav-amir-hp-r12-ok-p ((ins list) (fpm xai-fp-map) (r12b i64)) -> bool
+  (let* ((op (car ins))
+         (hp (xav-fpm-hp fpm))
+         (rem (if (null hp) 0 (nth 0 hp)))
+         (grant (if (null hp) 0 (nth 1 hp)))
+         (hc (if (null hp) 0 (nth 3 hp))))
+    (cond
+      ((and (fx= op 11) (fx= (xav-i1 ins) 12))
+       (let ((step (xav-i2 ins)))
+         (and (fixnump step) (fx> step 0) (fx= (fxand step 7) 0) (fx<= step rem))))
+      ((and (fx= op 14) (fx= (xav-i1 ins) 12))
+       (let ((base (xav-i2 ins)) (step (xav-i3 ins)))
+         (and (fixnump step) (fx> step 0) (fx= (fxand step 7) 0)
+              (or (and (fx= base 0) (fx> grant 0) (fx<= step grant))
+                  (and (fx= base 12) (fx<= step rem))))))
+      ((and (fx= op 1) (fx= (xav-i1 ins) 12))
+       (let ((src (xav-i2 ins)))
+         (and (fixnump src) (fx>= src 0) (fx< src 16)
+              (not (fx= (fxand r12b (xav-bit src)) 0))
+              (not (fx= (fxand hc (xav-bit src)) 0)))))
+      (t nil))))
+
+;; Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+(def xav-amir-hp-step ((ins list) (op i64) (wmask i64) (r12-borrowed-p bool) (fpm xai-fp-map) (fpm-out xai-fp-map)) -> xai-fp-map
+  (if r12-borrowed-p
+    (xav-fpm-hp-put fpm-out nil)
+    (let* ((hp (xav-fpm-hp fpm))
+           (rem (if (null hp) 0 (nth 0 hp)))
+           (grant (if (null hp) 0 (nth 1 hp)))
+           (rk (if (null hp) 0 (nth 2 hp)))
+           (hc (if (null hp) 0 (nth 3 hp)))
+           (pre (if (null hp) nil (nth 4 hp)))
+           (rk1 (cond
+                  ((and (fx= op 4) (fx= (xav-i1 ins) 7))
+                   (let ((k (xav-i2 ins))) (if (and (fixnump k) (fx> k 0) (fx= (fxand k 7) 0)) k 0)))
+                  ((not (fx= (fxand wmask 128) 0)) 0)
+                  (t rk))))
+      (cond
+        ((not (fx= (fxand wmask 8192) 0))
+         (xav-fpm-hp-put fpm-out (list 0 0 rk1 0 nil)))
+        ((not (fx= (fxand wmask 4096) 0))
+         (let ((rem1 (cond
+                       ((and (fx= op 11) (fx= (xav-i1 ins) 12) (fixnump (xav-i2 ins)) (fx>= rem (xav-i2 ins)))
+                        (fx- rem (xav-i2 ins)))
+                       ((and (fx= op 14) (fx= (xav-i1 ins) 12) (fx= (xav-i2 ins) 0) (fixnump (xav-i3 ins)) (fx>= grant (xav-i3 ins)))
+                        (fx- grant (xav-i3 ins)))
+                       ((and (fx= op 14) (fx= (xav-i1 ins) 12) (fx= (xav-i2 ins) 12) (fixnump (xav-i3 ins)) (fx>= rem (xav-i3 ins)))
+                        (fx- rem (xav-i3 ins)))
+                       (t 0))))
+           (xav-fpm-hp-put fpm-out (list rem1 0 rk1 0 nil))))
+        (t
+         (let* ((grant1 (if (fx= (fxand wmask 1) 0) grant 0))
+                (hc1 (fxand hc (fxand (fxxor wmask 65535) 65535)))
+                (pre0 (if (null pre) nil (xav-hp-pre-del-mask pre wmask nil)))
+                (pre1 (cond
+                        ((and (fx= op 14) (not (fx= (xav-i1 ins) 12)) (fixnump (xav-i3 ins)) (fx> (xav-i3 ins) 0) (fx= (fxand (xav-i3 ins) 7) 0))
+                         (let ((b (xav-i2 ins)))
+                           (cond
+                             ((fx= b 12) (xav-hp-pre-put pre0 (xav-i1 ins) (xav-i3 ins) nil))
+                             ((fx>= (xav-hp-pre-get pre b) 0) (xav-hp-pre-put pre0 (xav-i1 ins) (fx+ (xav-hp-pre-get pre b) (xav-i3 ins)) nil))
+                             (t pre0))))
+                        ((and (fx= op 11) (not (fx= (xav-i1 ins) 12)) (fixnump (xav-i2 ins)) (fx> (xav-i2 ins) 0) (fx= (fxand (xav-i2 ins) 7) 0)
+                              (fx>= (xav-hp-pre-get pre (xav-i1 ins)) 0))
+                         (xav-hp-pre-put pre0 (xav-i1 ins) (fx+ (xav-hp-pre-get pre (xav-i1 ins)) (xav-i2 ins)) nil))
+                        ((and (fx= op 1) (not (fx= (xav-i1 ins) 12)))
+                         (let ((s (xav-i2 ins)))
+                           (cond
+                             ((fx= s 12) (xav-hp-pre-put pre0 (xav-i1 ins) 0 nil))
+                             ((fx>= (xav-hp-pre-get pre s) 0) (xav-hp-pre-put pre0 (xav-i1 ins) (xav-hp-pre-get pre s) nil))
+                             (t pre0))))
+                        (t pre0))))
+           (xav-fpm-hp-put fpm-out (list rem grant1 rk1 hc1 pre1))))))))
+
+;; Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
+;; (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.
+(def xav-amir-hp-step-call (tgt (fpm-in xai-fp-map) (fpm-out xai-fp-map)) -> xai-fp-map
+  (if (equal tgt "rt_alloc")
+    (let* ((hp (xav-fpm-hp fpm-in))
+           (rk (if (null hp) 0 (nth 2 hp))))
+      (xav-fpm-hp-put fpm-out (if (and (fx> rk 0) (fx<= rk 32768)) (list 0 rk 0 0 nil) nil)))
+    (xav-fpm-hp-put fpm-out nil)))
+
+;; Target block, checked register, and headroom byte count `(values blk reg delta)` proven `reg <= r13` by a `cmp` + `jcc`
+;; ending block `[s, e)` when `hp-pre` maps `reg -> delta > 0`, else `(values -1 -1 0)`.
+(def xav-amir-hp-prove-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) (fpm xai-fp-map))
+  -> (values i64 i64 i64)
+  (let ((hp (xav-fpm-hp fpm)))
+    (if (or (null hp) (null (nth 4 hp)) (fx< (fx- e s) 2))
+      (values -1 -1 0)
+      (let* ((ins1 (at imap (fx- e 2)))
+             (ins0 (at imap (fx- e 1)))
+             (op1 (car ins1))
+             (op0 (car ins0)))
+        (if (not (and (fx= op1 22) (or (fx= op0 5) (fx= op0 6))))
+          (values -1 -1 0)
+          (let* ((r1 (xav-i1 ins1))
+                 (r2 (xav-i2 ins1))
+                 (cc (xav-i1 ins0))
+                 (tgt (xav-i2 ins0))
+                 (tk (xav-lbl-key tgt))
+                 (tb (if (has l2b tk) (get l2b tk) -1))
+                 (pre (nth 4 hp)))
+            (cond
+              ((fx= r2 13)
+               (let ((d (xav-hp-pre-get pre r1)))
+                 (cond
+                   ((fx<= d 0) (values -1 -1 0))
+                   ((and (equal cc "a") (or (xav-trap-label-p tgt) (and (fx>= tb 0) (not (fx= tb fall-blk)))))
+                    (values fall-blk r1 d))
+                   ((and (equal cc "be") (fx>= tb 0) (not (fx= tb fall-blk)))
+                    (values tb r1 d))
+                   (t (values -1 -1 0)))))
+              ((fx= r1 13)
+               (let ((d (xav-hp-pre-get pre r2)))
+                 (cond
+                   ((fx<= d 0) (values -1 -1 0))
+                   ((and (equal cc "b") (or (xav-trap-label-p tgt) (and (fx>= tb 0) (not (fx= tb fall-blk)))))
+                    (values fall-blk r2 d))
+                   ((and (equal cc "ae") (fx>= tb 0) (not (fx= tb fall-blk)))
+                    (values tb r2 d))
+                   (t (values -1 -1 0)))))
+              (t (values -1 -1 0)))))))))
+
+;; Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`.
+(def xav-amir-mark-hp-edges ((edges xai-edge-list) (hp-blk i64) (hp-reg i64) (hp-d i64) (acc xai-edge-list)) -> xai-edge-list
+  (if (null edges)
+    (reverse acc)
+    (let* ((ed (car edges))
+           (st (cdr ed)))
+      (if (not (fx= (car ed) hp-blk))
+        (xav-amir-mark-hp-edges (cdr edges) hp-blk hp-reg hp-d (cons ed acc))
+        (let* ((fpm (at st 10))
+               (hp (xav-fpm-hp fpm))
+               (rem (if (null hp) 0 (nth 0 hp)))
+               (grant (if (null hp) 0 (nth 1 hp)))
+               (rk (if (null hp) 0 (nth 2 hp)))
+               (hc (if (null hp) 0 (nth 3 hp)))
+               (pre (if (null hp) nil (nth 4 hp)))
+               (rem1 (if (fx> hp-d rem) hp-d rem))
+               (hc1 (fxor hc (xav-bit hp-reg)))
+               (nfpm (xav-fpm-hp-put fpm (list rem1 grant rk hc1 pre)))
+               (nst (xav-amir-st-cfi-of
+                      (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6)
+                        (at st 7) (at st 8) (at st 9) nfpm (at st 11) (at st 12) (at st 13))
+                      st)))
+          (xav-amir-mark-hp-edges (cdr edges) hp-blk hp-reg hp-d (cons (cons (car ed) nst) acc)))))))
 
 ;; The reversed range list `acc` prepended onto `tail`.
 (def- xav-us-revapp (acc tail)
@@ -494,6 +707,9 @@
                     (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
                  ((fx= k 40)
                   (let ((m (xav-us-union va (get-or b k nil)))) (if (equal m va) a (put a k m))))
+                 ((fx= k 41)
+                  (let ((m (xav-hp-join va (get-or b k nil))))
+                    (cond ((null m) (del a k)) ((equal m va) a) (t (put a k m)))))
                  ((and (has b k) (equal va (get b k))) a)
                  ((fx>= k 32) (del a k))
                  ((eq va 'raw) a)

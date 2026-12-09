@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 48 fns, 0 structs | 0 effectful]
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -313,6 +313,150 @@ pub fn xav_a64_chk_d4a_op(ins: Vec<Val>, fn_name: String, idx: i64, strict_p: bo
             }
         } else {
             concat(fn_name, "@", idx.to_string(), ": unknown D4a privileged opcode: ", op.to_string())
+        }
+    }
+}
+
+/// Scan one AArch64 MIR instruction list `insts` for D4a privileged/system opcodes in an unprivileged AIR-bound dump.
+// local
+fn xav_a64_unpriv_d4a_insts(insts: Val, fn_name: String, idx: i64) -> Option<String> {
+    if insts.is_none() {
+        None
+    } else {
+        let ins = head(insts);
+        if (pairp(ins) && al_truthy(&(xav_a64_d4a_priv_op_p(head(ins))))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction in unprivileged AIR-bound MIR: ", head(ins).to_string())
+        } else {
+            xav_a64_unpriv_d4a_insts(tail(insts), fn_name, al_wrap((idx + 1)))
+        }
+    }
+}
+
+/// Reject any D4a privileged/system opcode across all AArch64 MIR entries of an unprivileged AIR-bound dump.
+pub fn xav_a64_check_unpriv_d4a_fns(mir_fns: Val) -> Option<String> {
+    if mir_fns.is_none() {
+        None
+    } else {
+        let fe = head(mir_fns);
+        let e = if (pairp(fe) && (xav_list_len(fe) >= 5) && pairp(nth(4, fe))) {
+            xav_a64_unpriv_d4a_insts(nth(4, fe), (nth(0, fe)).to_string(), 0)
+        } else {
+            None
+        };
+        if (!e.is_none()) {
+            e
+        } else {
+            xav_a64_check_unpriv_d4a_fns(tail(mir_fns))
+        }
+    }
+}
+
+/// Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
+// local
+fn xav_a64_tc_base_off(base: i64, tc_ptrs: XaiIntIntMap) -> (bool, i64) {
+    if (base == 28) {
+        (true, 0)
+    } else if tc_ptrs.contains_key(base) {
+        (true, tc_ptrs.get(base))
+    } else {
+        (None, 0)
+    }
+}
+
+/// Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
+/// `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
+// local
+fn xav_a64_check_reserved_writes(ins: Vec<Val>, st: Vec<Val>, wmask: i64, strict_p: bool, fn_name: String, idx: i64) -> (String, i64) {
+    let op = head(ins);
+    let hp_rem = al_at(st, 10);
+    let consts = al_at(st, 13);
+    let tc_ptrs = al_at(st, 14);
+    let flags = al_at(st, 20);
+    if (!((wmask & xav_bit(18)) == 0)) {
+        (concat(fn_name, "@", idx.to_string(), ": forbidden write to platform register x18"), 0)
+    } else if (!((wmask & xav_bit(28)) == 0)) {
+        (concat(fn_name, "@", idx.to_string(), ": forbidden modification of TC register x28"), 0)
+    } else if (!((wmask & xav_bit(26)) == 0)) {
+        if ((!al_truthy(&(strict_p))) &&
+            (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
+            (xav_i1(ins) == 26)) {
+            let (is_tc, toff) = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs);
+            if (al_truthy(&(is_tc)) && (al_wrap((toff + xav_i3(ins))) == 70024)) {
+                ("", 0)
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": forbidden modification of heap-limit register x26"), 0)
+            }
+        } else {
+            (concat(fn_name, "@", idx.to_string(), ": forbidden modification of heap-limit register x26"), 0)
+        }
+    } else if (!((wmask & xav_bit(27)) == 0)) {
+        if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
+            (xav_i1(ins) == 27) &&
+            (xav_i2(ins) == 27)) {
+            let step = (if al_eq(op, sym("add-i12")) { al_wrap((xav_i3(ins) * 4096)) } else { xav_i3(ins) });
+            if ((step <= 0) || (!((step & 7) == 0))) {
+                (concat(fn_name, "@", idx.to_string(), ": unaligned or non-positive heap pointer bump on x27"), 0)
+            } else if (step > hp_rem) {
+                (concat(fn_name, "@", idx.to_string(), ": unchecked heap pointer bump on x27 without x26 limit proof"), 0)
+            } else {
+                ("", al_wrap((hp_rem - step)))
+            }
+        } else if ((al_eq(op, sym("add-r")) || al_eq(op, sym("add-ext"))) &&
+            (xav_i1(ins) == 27) &&
+            (xav_i2(ins) == 27) &&
+            consts.contains_key(xav_i3(ins))) {
+            let step = consts.get(xav_i3(ins));
+            if ((step > 0) && ((step & 7) == 0) && (step <= hp_rem)) {
+                ("", al_wrap((hp_rem - step)))
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": unchecked heap pointer bump on x27 without x26 limit proof"), 0)
+            }
+        } else if (al_eq(op, sym("mov-rr")) &&
+            (xav_i1(ins) == 27) &&
+            (xav_i2(ins) < 31) &&
+            (!((al_at(st, 9) & xav_bit(xav_i2(ins))) == 0))) {
+            ("", 0)
+        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
+            (xav_i1(ins) == 27) &&
+            (xav_i2(ins) == 0) &&
+            (!((flags & 1) == 0))) {
+            let step = (if al_eq(op, sym("add-i12")) { al_wrap((xav_i3(ins) * 4096)) } else { xav_i3(ins) });
+            if ((step > 0) && ((step & 7) == 0) && (step <= hp_rem)) {
+                ("", al_wrap((hp_rem - step)))
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0)
+            }
+        } else if (al_eq(op, sym("add-r")) &&
+            (xav_i1(ins) == 27) &&
+            (xav_i2(ins) == 0) &&
+            (!((flags & 1) == 0)) &&
+            consts.contains_key(xav_i3(ins))) {
+            let step = consts.get(xav_i3(ins));
+            if ((step > 0) && ((step & 7) == 0) && (step <= hp_rem)) {
+                ("", al_wrap((hp_rem - step)))
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0)
+            }
+        } else if ((!al_truthy(&(strict_p))) &&
+            (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
+            (xav_i1(ins) == 27)) {
+            let (is_tc, toff) = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs);
+            if (al_truthy(&(is_tc)) && (al_wrap((toff + xav_i3(ins))) == 70016)) {
+                ("", 0)
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": corrupted heap pointer x27"), 0)
+            }
+        } else {
+            (concat(fn_name, "@", idx.to_string(), ": corrupted heap pointer x27"), 0)
+        }
+    } else {
+        if (al_eq(op, sym("bl")) && (xav_i1(ins) == "rt_alloc")) {
+            let k = (if consts.contains_key(0) { consts.get(0) } else { 0 });
+            ("", (if ((k > 0) && (k <= 32768) && ((k & 7) == 0)) { k } else { 0 }))
+        } else if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) {
+            ("", 0)
+        } else {
+            ("", hp_rem)
         }
     }
 }
@@ -795,10 +939,7 @@ fn xav_a64_hdlv_loads(ins: Vec<Val>, st: Vec<Val>, fresh: Val, mr: i64, cr: i64)
             (al_eq(op, sym("ldp-off")) && (!(xav_i1(ins) == xav_i2(ins))))))) {
         (mr, cr)
     } else {
-        let (is_tc, toff) = xav_a64_tc_base_off(
-    (if al_eq(op, sym("ldp-off")) { xav_i3(ins) } else { xav_i2(ins) }),
-    al_at(st, 14)
-);
+        let (is_tc, toff) = xav_a64_tc_base_off((if al_eq(op, sym("ldp-off")) { xav_i3(ins) } else { xav_i2(ins) }), al_at(st, 14));
         if (!al_truthy(&(is_tc))) {
             (mr, cr)
         } else {
