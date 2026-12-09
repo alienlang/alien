@@ -1199,9 +1199,24 @@ function xaAirRtW2sGuardPart05(): unknown {
                     [
                       sym("ac"),
                       sym("i64"),
-                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992n]], 0n]
+                      [
+                        sym("and"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992n]], 0n],
+                        1048575n
+                      ]
                     ],
-                    [sym("nsz0"), sym("i64"), [sym("tc-load"), sym("nursery-size")]]
+                    [sym("nsz0"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [sym("adep"), sym("i64"), [sym("tc-load"), sym("arena-depth")]],
+                    [
+                      sym("ac_lim"),
+                      sym("i64"),
+                      [
+                        sym("if"),
+                        [sym(">"), sym("adep"), 0n],
+                        [sym("-"), sym("ac"), [sym("shr"), sym("ac"), 2n]],
+                        [sym("shr"), sym("ac"), 1n]
+                      ]
+                    ]
                   ],
                   [
                     sym("if"),
@@ -1211,7 +1226,7 @@ function xaAirRtW2sGuardPart05(): unknown {
                       [sym("!="), sym("ac"), 0n],
                       [sym("u<"), sym("nsz0"), sym("ac")],
                       [sym("u<="), sym("sz"), 131072n],
-                      [sym("u<="), [sym("shl"), sym("sz"), 1n], sym("ac")],
+                      [sym("u<="), sym("sz"), sym("ac_lim")],
                       [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122904n]], 0n], 0n],
                       [sym("or"), [sym("=="), sym("sbm"), 0n], [sym("=="), sym("sbm"), 3n]]
                     ],
@@ -1225,7 +1240,18 @@ function xaAirRtW2sGuardPart05(): unknown {
                         [
                           [sym("cg"), sym("i64"), [sym("hp-get")]],
                           [sym("lg"), sym("i64"), [sym("hl-get")]],
-                          [sym("ng"), sym("i64"), [sym("+"), sym("cg"), sym("sz")]]
+                          [sym("ng"), sym("i64"), [sym("+"), sym("cg"), sym("sz")]],
+                          [sym("nsz1"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                          [
+                            sym("nlim"),
+                            sym("i64"),
+                            [
+                              sym("if"),
+                              [sym(">"), sym("adep"), 0n],
+                              [sym("-"), sym("nsz1"), [sym("shr"), sym("nsz1"), 2n]],
+                              [sym("shr"), sym("nsz1"), 1n]
+                            ]
+                          ]
                         ],
                         [
                           sym("if"),
@@ -1233,7 +1259,7 @@ function xaAirRtW2sGuardPart05(): unknown {
                             sym("and"),
                             [sym("u>="), sym("ng"), sym("cg")],
                             [sym("u<="), sym("ng"), sym("lg")],
-                            [sym("u<="), sym("sz"), [sym("shr"), [sym("tc-load"), sym("nursery-size")], 1n]]
+                            [sym("u<="), sym("sz"), sym("nlim")]
                           ],
                           [sym("progn"), [sym("hp-set"), sym("ng")], [sym("ret"), sym("cg")]]
                         ]
@@ -1368,13 +1394,29 @@ function xaAirRtW2sGuardPart06(): unknown {
         [[sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]]],
         [
           sym("if"),
-          [
-            sym("or"),
-            [sym("=="), sym("nsz"), 0n],
-            [sym("=="), [sym("tc-load"), sym("nursery-start")], 0n],
-            [sym("u<="), sym("sz"), [sym("shr"), sym("nsz"), 1n]]
-          ],
+          [sym("or"), [sym("=="), sym("nsz"), 0n], [sym("=="), [sym("tc-load"), sym("nursery-start")], 0n]],
           [sym("ret"), 0n]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+            [
+              sym("lim"),
+              sym("i64"),
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym(">"), [sym("tc-load"), sym("arena-depth")], 0n],
+                  [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888n]], 0n], 0n]
+                ],
+                [sym("-"), sym("nsz"), [sym("shr"), sym("nsz"), 2n]],
+                [sym("shr"), sym("nsz"), 1n]
+              ]
+            ]
+          ],
+          [sym("if"), [sym("u<="), sym("sz"), sym("lim")], [sym("ret"), 0n]]
         ],
         [
           sym("ret"),

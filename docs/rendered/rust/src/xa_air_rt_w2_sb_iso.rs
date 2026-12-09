@@ -1312,9 +1312,24 @@ fn xa_air_rt_w2s_guard_part_05() -> Val {
                                         vec![
                                             sym("ac"),
                                             sym("i64"),
-                                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0]
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0],
+                                                1048575
+                                            ]
                                         ],
-                                        vec![sym("nsz0"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]]
+                                        vec![sym("nsz0"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]],
+                                        vec![sym("adep"), sym("i64"), vec![sym("tc-load"), sym("arena-depth")]],
+                                        vec![
+                                            sym("ac_lim"),
+                                            sym("i64"),
+                                            vec![
+                                                sym("if"),
+                                                vec![sym(">"), sym("adep"), 0],
+                                                vec![sym("-"), sym("ac"), vec![sym("shr"), sym("ac"), 2]],
+                                                vec![sym("shr"), sym("ac"), 1]
+                                            ]
+                                        ]
                                     ],
                                     vec![
                                         sym("if"),
@@ -1328,7 +1343,7 @@ fn xa_air_rt_w2s_guard_part_05() -> Val {
                                             vec![sym("!="), sym("ac"), 0],
                                             vec![sym("u<"), sym("nsz0"), sym("ac")],
                                             vec![sym("u<="), sym("sz"), 131072],
-                                            vec![sym("u<="), vec![sym("shl"), sym("sz"), 1], sym("ac")],
+                                            vec![sym("u<="), sym("sz"), sym("ac_lim")],
                                             vec![
                                                 sym("=="),
                                                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122904]], 0],
@@ -1352,7 +1367,18 @@ fn xa_air_rt_w2s_guard_part_05() -> Val {
                                                 vec![
                                                     vec![sym("cg"), sym("i64"), vec![sym("hp-get")]],
                                                     vec![sym("lg"), sym("i64"), vec![sym("hl-get")]],
-                                                    vec![sym("ng"), sym("i64"), vec![sym("+"), sym("cg"), sym("sz")]]
+                                                    vec![sym("ng"), sym("i64"), vec![sym("+"), sym("cg"), sym("sz")]],
+                                                    vec![sym("nsz1"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]],
+                                                    vec![
+                                                        sym("nlim"),
+                                                        sym("i64"),
+                                                        vec![
+                                                            sym("if"),
+                                                            vec![sym(">"), sym("adep"), 0],
+                                                            vec![sym("-"), sym("nsz1"), vec![sym("shr"), sym("nsz1"), 2]],
+                                                            vec![sym("shr"), sym("nsz1"), 1]
+                                                        ]
+                                                    ]
                                                 ],
                                                 vec![
                                                     sym("if"),
@@ -1360,7 +1386,7 @@ fn xa_air_rt_w2s_guard_part_05() -> Val {
                                                         sym("and"),
                                                         vec![sym("u>="), sym("ng"), sym("cg")],
                                                         vec![sym("u<="), sym("ng"), sym("lg")],
-                                                        vec![sym("u<="), sym("sz"), vec![sym("shr"), vec![sym("tc-load"), sym("nursery-size")], 1]]
+                                                        vec![sym("u<="), sym("sz"), sym("nlim")]
                                                     ],
                                                     vec![sym("progn"), vec![sym("hp-set"), sym("ng")], vec![sym("ret"), sym("cg")]]
                                                 ]
@@ -1511,10 +1537,34 @@ fn xa_air_rt_w2s_guard_part_06() -> Val {
                     vec![
                         sym("or"),
                         vec![sym("=="), sym("nsz"), 0],
-                        vec![sym("=="), vec![sym("tc-load"), sym("nursery-start")], 0],
-                        vec![sym("u<="), sym("sz"), vec![sym("shr"), sym("nsz"), 1]]
+                        vec![sym("=="), vec![sym("tc-load"), sym("nursery-start")], 0]
                     ],
                     vec![sym("ret"), 0]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]],
+                        vec![
+                            sym("lim"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym(">"), vec![sym("tc-load"), sym("arena-depth")], 0],
+                                    vec![
+                                        sym("!="),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122888]], 0],
+                                        0
+                                    ]
+                                ],
+                                vec![sym("-"), sym("nsz"), vec![sym("shr"), sym("nsz"), 2]],
+                                vec![sym("shr"), sym("nsz"), 1]
+                            ]
+                        ]
+                    ],
+                    vec![sym("if"), vec![sym("u<="), sym("sz"), sym("lim")], vec![sym("ret"), 0]]
                 ],
                 vec![
                     sym("ret"),
