@@ -6,6 +6,7 @@
 #include "capstone_ipc.h"
 
 typedef uint16_t u16;
+#define sys5(n, a, b, c, d, e) sys6((n), (a), (b), (c), (d), (e))
 
 static inline void u_memset(void *dst, u8 val, size_t n) {
     u8 *p = (u8 *)dst;
