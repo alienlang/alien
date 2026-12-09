@@ -357,9 +357,9 @@ func xaGtypEvalBiPolyCons(hn any, argc any, args_orig any, arg_vals any, state a
 // and strict-joining typed pids when compatible), and otherwise synthesizes `(pair A B)`.
 // local
 func xaGtypEvalBiConsArm(args_orig any, arg_vals any, state any, dyn any) any {
-	ta0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
+	ta0 := xaGtypDerefRaw(nth(0, arg_vals), alHead(dyn))
 	ta := xaGtypStripVecTp(ta0)
-	tb := xaGtypDeref(nth(1, arg_vals), alHead(dyn))
+	tb := xaGtypDerefRaw(nth(1, arg_vals), alHead(dyn))
 	if (alTruthy(xaGtypLitNilP(nth(1, args_orig))) || alEqual(tb, "nil")) {
 		if ((ta == nil) || alEqual(ta, "__err__")) {
 			return alCons("pair", dyn)
@@ -372,7 +372,9 @@ func xaGtypEvalBiConsArm(args_orig any, arg_vals any, state any, dyn any) any {
 		alEqual(xaListLen(nth(2, tb)), 1)) {
 		eb := xaGtypDeref(alHead(nth(2, tb)), alHead(dyn))
 		sp := alVecRef(state, 10)
-		if (alTruthy(sp) &&
+		if alTruthy(xaGtypJaWashP(ta, alHead(nth(2, tb)), alHead(dyn))) {
+			return alCons([]any{"g", "pair", []any{ta, tb}}, dyn)
+		} else if (alTruthy(sp) &&
 			(alTruthy(xaGtypTypeHasTypedPidP(ta, alHead(dyn))) ||
 				alTruthy(xaGtypTypeHasTypedPidP(eb, alHead(dyn)))) &&
 			alTruthy(alHead(xaGtypCompatOne(ta0, xaGtypBotExp(ta, alHead(nth(2, tb)), alHead(dyn)), dyn)))) {
@@ -1136,6 +1138,14 @@ func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 				rem,
 				gid,
 			)
+		} else if alEqual(kind, 11) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaGtypFreshUvsCont(xaGtypMkJa(reverse(ndone)), tmap, uvmap, rem, gid)
+			} else {
+				return xaGtypFreshUvsEval(alHead(todo), tmap, uvmap, alCons([]any{11, ndone, alTail(todo)}, rem), gid)
+			}
 		} else {
 			return xaGtypFreshUvsCont(xaGtypMkOpt(val), tmap, uvmap, rem, gid)
 		}
@@ -1189,6 +1199,9 @@ func xaGtypFreshUvsEval(tp any, tmap any, uvmap any, kstk any, gid any) any {
 			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, tp)}, kstk),
 			gid,
 		)
+	} else if (alTruthy(xaGtypJaP(tp)) && pairp(nth(1, tp))) {
+		ms := nth(1, tp)
+		return xaGtypFreshUvsEval(alHead(ms), tmap, uvmap, alCons([]any{11, nil, alTail(ms)}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "?")) {
 		return xaGtypFreshUvsEval(nth(1, tp), tmap, uvmap, alCons([]any{6}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "fn")) {
@@ -1314,6 +1327,20 @@ func xaGtypInstPolyCont(val any, min_gid any, uvmap any, kstk any, gid any) any 
 				rem,
 				gid,
 			)
+		} else if alEqual(kind, 11) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaGtypInstPolyCont(xaGtypMkJa(reverse(ndone)), min_gid, uvmap, rem, gid)
+			} else {
+				return xaGtypInstPolyEval(
+					alHead(todo),
+					min_gid,
+					uvmap,
+					alCons([]any{11, ndone, alTail(todo)}, rem),
+					gid,
+				)
+			}
 		} else {
 			return xaGtypInstPolyCont(xaGtypMkOpt(val), min_gid, uvmap, rem, gid)
 		}
@@ -1358,6 +1385,9 @@ func xaGtypInstPolyEval(tp any, min_gid any, uvmap any, kstk any, gid any) any {
 			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, tp)}, kstk),
 			gid,
 		)
+	} else if (alTruthy(xaGtypJaP(tp)) && pairp(nth(1, tp))) {
+		ms := nth(1, tp)
+		return xaGtypInstPolyEval(alHead(ms), min_gid, uvmap, alCons([]any{11, nil, alTail(ms)}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "?")) {
 		return xaGtypInstPolyEval(nth(1, tp), min_gid, uvmap, alCons([]any{6}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "fn")) {
@@ -1396,7 +1426,7 @@ func xaGtypHasUvGeP(stk any, min_gid any, subst any) any {
 	if (stk == nil) {
 		return nil
 	} else {
-		t0 := xaGtypDeref(alHead(stk), subst)
+		t0 := xaGtypDerefRaw(alHead(stk), subst)
 		rem := alTail(stk)
 		if (pairp(t0) && alEqual(alHead(t0), "uv")) {
 			if (nth(1, t0) >= min_gid) {
@@ -1409,6 +1439,8 @@ func xaGtypHasUvGeP(stk any, min_gid any, subst any) any {
 		} else if (pairp(t0) && alEqual(alHead(t0), "values")) {
 			return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
 		} else if alTruthy(xaGtypOrP(t0)) {
+			return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
+		} else if (alTruthy(xaGtypJaP(t0)) && pairp(nth(1, t0))) {
 			return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
 		} else if (pairp(t0) && alEqual(alHead(t0), "?")) {
 			return xaGtypHasUvGeP(alCons(nth(1, t0), rem), min_gid, subst)
