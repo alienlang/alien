@@ -103,8 +103,16 @@
     ((pairp e) (or (expr-uses-var? (car e) name) (expr-uses-var? (cdr e) name)))
     (t nil)))
 
+;; Checks whether any operand before a short-circuiting literal (dead-lit) contains a live call to callee.
+(def- live-call-short-circuit? ((xs (list any)) (dead-lit str) (callee str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (stringp (car xs)) (equal (car xs) dead-lit)) nil)
+    ((live-call-in-expr? (car xs) callee) t)
+    (t (live-call-short-circuit? (cdr xs) dead-lit callee))))
+
 ;; Checks Rule 2 (live non-discarded value): callee is called in a live expression position
-;; (not bound to _ in let/let*, and not in a non-final progn statement).
+;; (not bound to _ in let/let*, not shadowed, not in a non-final progn statement, and not unreachable after short-circuit t/nil).
 (def- live-call-in-expr? ((e any) (callee str)) -> bool
   (if (not (pairp e))
     nil
@@ -112,6 +120,8 @@
           (tl (cdr e)))
       (cond
         ((and (stringp hd) (equal hd callee)) t)
+        ((and (stringp hd) (equal hd "or")) (live-call-short-circuit? tl "t" callee))
+        ((and (stringp hd) (equal hd "and")) (live-call-short-circuit? tl "nil" callee))
         ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
          (let ((binds (car tl))
                (body (cdr tl)))
@@ -467,6 +477,14 @@
                       "(plane-row-stride pl) rspan max-bytes)"
                       "(plane-row-stride pl) rspan max-bytes))) t)"))
              (miss10 (check-all-caller-links pf pu pn im mf-dt mr my ml mz))
+             ;; 11) Short-circuited unreachable predicate: (if (or t (mg/plane-in-bounds? ...)) ...)
+             (mf-sc0 (replace-once mf
+                       "(if (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"
+                       "(if (or t (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"))
+             (mf-sc (replace-once mf-sc0
+                      "(plane-row-stride pl) rspan max-bytes)"
+                      "(plane-row-stride pl) rspan max-bytes))"))
+             (miss11 (check-all-caller-links pf pu pn im mf-sc mr my ml mz))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
@@ -479,7 +497,8 @@
           ((null miss8) (progn (print-err "[FAIL] media proof self-test: dropped 1 of 3 spans-disjoint? guards was accepted") 1))
           ((null miss9) (progn (print-err "[FAIL] media proof self-test: shadowed mg/premul-u8 binding was accepted") 1))
           ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=10") 0)))))))
+          ((null miss11) (progn (print-err "[FAIL] media proof self-test: short-circuited (or t ...) predicate was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=11") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
