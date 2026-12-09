@@ -758,9 +758,15 @@
     "      (if (!= (call-leaf nvme_q_init_s2 ring) 0) (return -1))\n"
     "      (if (!= (call-leaf nvme_qd1_step_s2 ring 16 1048577) -1) (return -1))\n"
     "      (if (!= (call-leaf nvme_qd1_step_s2 ring 4096 1048576) -1) (return -1))\n"
+    "      (if (< (call-leaf nvme_qd1_step_s2 ring 4088 1048576) 0) (return -1))\n"
+    "      (if (!= (call-leaf nvme_q_init_s2 ring) 0) (return -1))\n"
+    "      (if (!= (call-leaf nvme_qd1_step_s2 ring 4089 1048576) -1) (return -1))\n"
+    "      (if (!= (call-leaf nvme_q_init_s2 ring) 0) (return -1))\n"
     "      (field-put! NvmeS2RingHdr ns_lbas ring 0 4503599627370496)\n"
-    "      (field-put! NvmeS2RingHdr part_lbas ring 0 4503599627370496)\n"
     "      (if (!= (call-leaf nvme_qd1_step_s2 ring 16 1048576) -1) (return -1))\n"
+    "      (if (!= (call-leaf nvme_q_init_s2 ring) 0) (return -1))\n"
+    "      (field-put! NvmeS2RingHdr ns_lbas ring 0 4503599627370495)\n"
+    "      (if (!= (call-leaf nvme_qd1_step_s2 ring 16 1048576) " (str exp-1) ") (return -1))\n"
     "      (if (!= (call-leaf nvme_q_init_s2 ring) 0) (return -1))\n"
     "      (field-put! NvmeS2RingHdr cq_phase ring 0 2)\n"
     "      (if (!= (call-leaf nvme_qd1_step_s2 ring 16 1048576) -1) (return -1))\n"
@@ -1300,11 +1306,16 @@
                      (progn (print (cat "[SKIP] xmllint (" path "): xmllint not found (pure-Alien XML check ran)")) t))))
       (if (and pure-ok xml-ok) t (progn (print-err (cat "[FAIL] invalid or stale SVG: " path)) nil)))))
 
-;; Return true iff stat map m has numeric p50 > 0 and p99 >= p50.
+;; Return true iff stat map m has finite JSON numeric p50 > 0 and p99 >= p50.
 (def- stat-valid-p ((m (map str any))) -> bool
-  (and (has m "p50") (has m "p99")
-       (let ((p50 (f64 (get m "p50"))) (p99 (f64 (get m "p99"))))
-         (and (f64> p50 0.0) (not (f64< p99 p50))))))
+  (and (mapp m) (has m "p50") (has m "p99")
+       (let ((v50 (get m "p50")) (v99 (get m "p99")))
+         (and (or (numberp v50) (f64p v50))
+              (or (numberp v99) (f64p v99))
+              (let* ((p50 (f64 v50)) (p99 (f64 v99))
+                     (d50 (f64- p50 p50)) (d99 (f64- p99 p99)))
+                (and (f64= d50 d50) (f64= d99 d99)
+                     (f64> p50 0.0) (or (f64> p99 p50) (f64= p99 p50))))))))
 
 ;; Return true iff an S2 leaf stat map has boolean skipped and, when not skipped, valid p50/p99.
 (def- s2-stat-valid-p ((m (map str any))) -> bool
@@ -1459,6 +1470,11 @@
                    (cat "\"root5_native_lt_60ns\":" r5-flip)))
          (tflip-neg-ok (and (not (equal jtflip jraw))
                             (match (validate-results-json-str jtflip) ((res/None) t) ((res/Some _) nil))))
+         (c11-nv (get (get m "c11_o3_native") "nvme_4k_qd1_ns"))
+         (jc11nan (str-replace-first jraw (cat "\"nvme_4k_qd1_ns\":" (json/stringify c11-nv))
+                    (cat "\"nvme_4k_qd1_ns\":{\"p50\":" (json/stringify (get c11-nv "p50")) ",\"p99\":\"nan\"}")))
+         (c11-nan-ok (and (not (equal jc11nan jraw))
+                          (match (validate-results-json-str jc11nan) ((res/None) t) ((res/Some _) nil))))
          (l5 "Root 5: DMA Map Policy Check")
          (l14 "Root 14: Time Cert Policy Check")
          (smut (str-replace-first (str-replace-first (str-replace-first sraw l5 "__TMP_L5__") l14 l5)
@@ -1473,7 +1489,7 @@
          (svg-multi-ok (and (not (equal smulti strim))
                             (not (xml-well-formed-p smulti))
                             (not (validate-svg-str smulti nil m)))))
-    (and json-neg-ok json-dup-ok s2nv-neg-ok s2fdt-neg-ok tflip-neg-ok
+    (and json-neg-ok json-dup-ok s2nv-neg-ok s2fdt-neg-ok tflip-neg-ok c11-nan-ok
          svg-swap-ok svg-bar-ok xml-neg-ok svg-multi-ok)))
 
 ;; Verify one synthetic valid artifact pair with explicit Root 5 / Root 14 timings passes all checks.
@@ -1576,7 +1592,12 @@
          (sqe-corrupt (set-byte sqe0 28 1))
          (nv-prp-ok (not (fx= (nvme-sqe-state-digest sqe0 q0 0 1 0)
                               (nvme-sqe-state-digest sqe-corrupt q0 0 1 0))))
-         (nv-ns-neg (not (da/os-dev-blk-range-ok 0 4503599627370496 16 8 4503599627370496)))
+         (nv-ns-neg (and (not (da/os-dev-blk-range-ok 0 4096 16 8 4503599627370496))
+                         (da/os-dev-blk-range-ok 0 4096 16 8 4503599627370495)
+                         (da/os-dev-blk-range-ok 0 4096 4088 8 4096)
+                         (not (da/os-dev-blk-range-ok 0 4096 4089 8 4096))
+                         (not (stat-valid-p (map "p50" 1.0 "p99" (f64/ 0.0 0.0))))
+                         (not (stat-valid-p (map "p50" 1.0 "p99" "nan")))))
          ;; 2b. Flipping high PRP1 ONLY after CQ phase flip / wrap (step >= 64) must change 70-command digest
          (nv-wrap-prp-ok (not (fx= (nvme-qd1-batch-70 qual)
                                    (nvme-batch-flip-from qual (nvme/nvme-q-init 1 32) 0 70 64 0))))
@@ -1654,6 +1675,7 @@
              (tp-pg (res/ok-val (tm/time-page-read-once slot 5000000)))
              (a-tp (tm/timepage-utc-lo-ms tp-pg))
              (a-nv (cdr (nvme-qd1-step qual (nvme/nvme-q-init 1 32) 16)))
+             (a-nv-hi (cdr (nvme-qd1-step qual (nvme/nvme-q-init 1 32) 4088)))
              (a-nv-2prp (cdr (nvme-qd1-step-iova qual (nvme/nvme-q-init 1 32) 1048580 16)))
              (a-nv-wrap70 (nvme-qd1-batch-70 qual))
              (a-nv-1000 (nvme-batch qual (nvme/nvme-q-init 1 32) 0 1000 0))
@@ -1710,6 +1732,10 @@
                                (fx= a-nv (get cm "nvme_val"))
                                (fx= a-nv-2prp (get cm "nvme_2prp_val"))
                                (fx= (get cm "nvme_bad_ns") -1)
+                               (fx= a-nv (get cm "nvme_max_ns"))
+                               (fx= a-nv-hi (get cm "nvme_bnd_ok"))
+                               (fx= (get cm "nvme_bnd_bad") -1)
+                               (fx= (get cm "nvme_ovf_part") -1)
                                (fx= a-nv-wrap70 (get cm "nvme_wrap70_dig"))
                                (fx= (get cm "fdt_ok") 1) (fx= a-nodes (get cm "fdt_nodes"))
                                (fx= a-props (get cm "fdt_props")) (fx= a-fdt-chk (get cm "fdt_checksum"))
