@@ -586,13 +586,39 @@
                        (fxor (fxshl (byte bs (fx+ off 6)) 16) (fxshl (byte bs (fx+ off 7)) 24)))))
         (decode-u64-list bs (fx+ off 8) (cons (fxor lo (fxshl hi 32)) acc)))))
 
-  ;; Begin xHCI controller bring-up transducer with pre-allocated DMA ring bases, scratchpad array/pages
-  ;; and DMA window bounds. Words: [0 dcbaa, 1 crcr, 2 erstba, 3 erdp, 4 imodi, 5 op-base, 6 rt-base,
-  ;; 7 xecp-off, 8 max-slots, 9 csz, 10 sp-count, 11 sp-arr, 12 iova-lo, 13 iova-hi, 14 poll-rem, 15 xecp-hops].
-  (def xhci-init-begin ((dcbaa i64) (crcr i64) (erstba i64) (erdp i64) (imodi i64)
+  ;; True iff every [base, end) span in xs is disjoint from [a0, a1).
+  (def- spans-disjoint-one ((a0 i64) (a1 i64) (xs (list (pair i64 i64)))) -> bool
+    (cond ((null xs) t)
+          ((ranges-disjoint-p a0 a1 (car (car xs)) (cdr (car xs)))
+           (spans-disjoint-one a0 a1 (cdr xs)))
+          (t nil)))
+
+  ;; True iff all [base, end) spans in xs are pairwise disjoint.
+  (def- spans-pairwise-disjoint-p ((xs (list (pair i64 i64)))) -> bool
+    (cond ((null xs) t)
+          ((spans-disjoint-one (car (car xs)) (cdr (car xs)) (cdr xs))
+           (spans-pairwise-disjoint-p (cdr xs)))
+          (t nil)))
+
+  ;; True iff none of the first rem scratchpad pages overlap any [base, end) span in xs.
+  (def- sp-pages-disjoint-spans-p ((rem i64) (pages (list i64)) (xs (list (pair i64 i64)))) -> bool
+    (cond ((null xs) t)
+          ((sp-pages-disjoint-p rem pages (car (car xs)) (cdr (car xs)))
+           (sp-pages-disjoint-spans-p rem pages (cdr xs)))
+          (t nil)))
+
+  ;; Begin xHCI controller bring-up transducer with pre-allocated DMA ring bases, real allocation sizes,
+  ;; scratchpad array/pages and DMA window bounds.
+  ;; Words: [0 dcbaa, 1 crcr, 2 erstba, 3 erdp, 4 imodi, 5 op-base, 6 rt-base, 7 xecp-off, 8 max-slots,
+  ;; 9 csz, 10 sp-count, 11 sp-arr, 12 iova-lo, 13 iova-hi, 14 poll-rem, 15 xecp-hops,
+  ;; 16 dcbaa-bytes, 17 crcr-trbs, 18 erst-bytes, 19 erst-seg0-trbs, 20 erst-seg1-iova, 21 erst-seg1-trbs].
+  (def xhci-init-begin ((dcbaa i64) (dcbaa-bytes i64) (crcr i64) (crcr-trbs i64)
+                        (erstba i64) (erst-bytes i64) (erdp i64) (erst-seg0-trbs i64)
+                        (erst-seg1-iova i64) (erst-seg1-trbs i64) (imodi i64)
                         (sp-arr i64) (sp-pages (list i64)) (iova-lo i64) (iova-hi i64)) -> ht/DrvState
     (ht/make-drvstate 0
-                      (vec dcbaa crcr erstba erdp imodi 0 0 0 0 32 0 sp-arr iova-lo iova-hi 0 0)
+                      (vec dcbaa crcr erstba erdp imodi 0 0 0 0 32 0 sp-arr iova-lo iova-hi 0 0
+                           dcbaa-bytes crcr-trbs erst-bytes erst-seg0-trbs erst-seg1-iova erst-seg1-trbs)
                       (encode-u64-list sp-pages (strbuf-new (fx* (length sp-pages) 8)))))
 
   ;; Update one word at index idx in the 16-element transducer scratch vector.
@@ -623,7 +649,7 @@
            (cfg-ops (list (ht/MmioWr 0 (fx+ op (XHCI-OP-CONFIG)) 4 slots 0)
                           (ht/MmioWr 0 (fx+ op (XHCI-OP-DCBAAP)) 8 (fxand dcbaa 4294967295) (fxshr dcbaa 32))
                           (ht/MmioWr 0 (fx+ op (XHCI-OP-CRCR)) 8 (fxor (fxand crcr 4294967295) 1) (fxshr crcr 32))
-                          (ht/MmioWr 0 (fx+ rt (XHCI-RT-ERSTSZ)) 4 2 0)
+                          (ht/MmioWr 0 (fx+ rt (XHCI-RT-ERSTSZ)) 4 (if (fx> (at w 21) 0) 2 1) 0)
                           (ht/MmioWr 0 (fx+ rt (XHCI-RT-ERSTBA)) 8 (fxand erst 4294967295) (fxshr erst 32))
                           (ht/MmioWr 0 (fx+ rt (XHCI-RT-ERDP)) 8 (fxand erdp 4294967295) (fxshr erdp 32))
                           (ht/MmioWr 0 (fx+ rt (XHCI-RT-IMOD)) 4 imod 0)
@@ -670,45 +696,47 @@
                   (w1 (w-set (w-set w 7 next-off) 15 (fx+ hops 1))))
              (ht/drv-continue (ht/drvstate-with-words st w1) (list (ht/MmioRd 0 next-off 4 5))))))))
 
-  ;; Handle PAGESIZE check (tag 9), full (MaxSlotsEn+1)*8 DCBAA, ring (CRCR/ERSTBA/ERDP) & scratchpad
-  ;; bounds/pairwise disjointness, DMA writes, and RS=1.
+  ;; Handle PAGESIZE check (tag 9), full real-size DCBAA/CRCR/ERST/ERDP-seg0/ERDP-seg1/scratchpad
+  ;; bounds & pairwise disjointness, MaxSlotsEn clamping to dcbaa-bytes, DMA writes, and RS=1.
   (def- step-pagesize-and-run ((st ht/DrvState) (w (vec i64)) (lo i64)) -> ht/DrvStep
-    (let* ((dcbaa (at w 0)) (crcr (at w 1)) (erst (at w 2)) (erdp (at w 3))
-           (slots (at w 8)) (sp-cnt (at w 10)) (sp-arr (at w 11))
-           (ilo (at w 12)) (ihi (at w 13))
-           (pages (decode-u64-list (ht/drvstate-bytes st) 0 nil))
-           (dcbaa-span (fx* (fx+ slots 1) 8)) (dcbaa-end (fx+ dcbaa dcbaa-span))
-           (crcr-end (fx+ crcr 64)) (erst-end (fx+ erst 32)) (erdp-end (fx+ erdp 64))
-           (rings-ok (and (fx>= slots 0) (fx<= slots 255)
-                          (fx= (fxand dcbaa 63) 0) (dma-span-ok-p dcbaa dcbaa-span ilo ihi)
-                          (fx= (fxand crcr 63) 0) (dma-span-ok-p crcr 64 ilo ihi)
-                          (fx= (fxand erst 63) 0) (dma-span-ok-p erst 32 ilo ihi)
-                          (fx= (fxand erdp 63) 0) (dma-span-ok-p erdp 64 ilo ihi)
-                          (ranges-disjoint-p dcbaa dcbaa-end crcr crcr-end)
-                          (ranges-disjoint-p dcbaa dcbaa-end erst erst-end)
-                          (ranges-disjoint-p dcbaa dcbaa-end erdp erdp-end)
-                          (ranges-disjoint-p crcr crcr-end erst erst-end)
-                          (ranges-disjoint-p crcr crcr-end erdp erdp-end)
-                          (ranges-disjoint-p erst erst-end erdp erdp-end)))
-           (sp-ok (and (xhci-scratchpad-ok-p sp-cnt sp-arr ilo ihi)
-                       (xhci-scratchpad-pages-ok-p sp-cnt pages ilo ihi)))
-           (disj-ok (and rings-ok sp-ok
-                         (or (fx= sp-cnt 0)
-                             (let ((sp-end (fx+ sp-arr (fx* sp-cnt 8))))
-                               (and (ranges-disjoint-p dcbaa dcbaa-end sp-arr sp-end)
-                                    (ranges-disjoint-p crcr crcr-end sp-arr sp-end)
-                                    (ranges-disjoint-p erst erst-end sp-arr sp-end)
-                                    (ranges-disjoint-p erdp erdp-end sp-arr sp-end)
-                                    (sp-pages-disjoint-p sp-cnt pages sp-arr sp-end)
-                                    (sp-pages-disjoint-p sp-cnt pages dcbaa dcbaa-end)
-                                    (sp-pages-disjoint-p sp-cnt pages crcr crcr-end)
-                                    (sp-pages-disjoint-p sp-cnt pages erst erst-end)
-                                    (sp-pages-disjoint-p sp-cnt pages erdp erdp-end)))))))
-      (cond
-        ((fx= (fxand lo 1) 0) (ht/drv-finish st (hc/hal-err 1 "ERR_NOSYS" lo)))
-        ((not disj-ok) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" sp-cnt)))
-        (t (ht/drv-continue (ht/make-drvstate 6 (w-set w 14 1000000) (ht/drvstate-bytes st))
-                            (emit-config-and-run w pages))))))
+    (cond
+      ((fx= (fxand lo 1) 0) (ht/drv-finish st (hc/hal-err 1 "ERR_NOSYS" lo)))
+      ((fx< (len w) 22) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" (len w))))
+      (t (let* ((dcbaa (at w 0)) (crcr (at w 1)) (erst (at w 2)) (erdp (at w 3))
+                (hw-slots (at w 8)) (sp-cnt (at w 10)) (sp-arr (at w 11))
+                (ilo (at w 12)) (ihi (at w 13))
+                (dcbaa-bytes (at w 16)) (crcr-trbs (at w 17)) (erst-bytes (at w 18))
+                (seg0-trbs (at w 19)) (seg1 (at w 20)) (seg1-trbs (at w 21))
+                (pages (decode-u64-list (ht/drvstate-bytes st) 0 nil))
+                (crcr-bytes (fx* crcr-trbs 16)) (seg0-bytes (fx* seg0-trbs 16)) (seg1-bytes (fx* seg1-trbs 16))
+                (cap-slots (if (fx>= dcbaa-bytes 8) (fx- (fx/ dcbaa-bytes 8) 1) -1))
+                (eff-slots (if (fx< cap-slots hw-slots) cap-slots hw-slots))
+                (rings-ok (and (fx>= hw-slots 0) (fx<= hw-slots 255) (fx>= dcbaa-bytes 8)
+                               (fx>= crcr-trbs 4) (fx<= crcr-trbs 256)
+                               (fx>= erst-bytes 32)
+                               (fx>= seg0-trbs 1) (fx<= seg0-trbs 4096)
+                               (fx>= seg1-trbs 0) (fx<= seg1-trbs 4096)
+                               (fx= (fxand dcbaa 63) 0) (dma-span-ok-p dcbaa dcbaa-bytes ilo ihi)
+                               (fx= (fxand crcr 63) 0) (dma-span-ok-p crcr crcr-bytes ilo ihi)
+                               (fx= (fxand erst 63) 0) (dma-span-ok-p erst erst-bytes ilo ihi)
+                               (fx= (fxand erdp 63) 0) (dma-span-ok-p erdp seg0-bytes ilo ihi)
+                               (or (fx= seg1-trbs 0)
+                                   (and (fx= (fxand seg1 63) 0) (dma-span-ok-p seg1 seg1-bytes ilo ihi)))))
+                (sp-ok (and (xhci-scratchpad-ok-p sp-cnt sp-arr ilo ihi)
+                            (xhci-scratchpad-pages-ok-p sp-cnt pages ilo ihi)))
+                (base-spans (list (cons dcbaa (fx+ dcbaa dcbaa-bytes))
+                                  (cons crcr (fx+ crcr crcr-bytes))
+                                  (cons erst (fx+ erst erst-bytes))
+                                  (cons erdp (fx+ erdp seg0-bytes))))
+                (s1-spans (if (fx> seg1-trbs 0) (cons (cons seg1 (fx+ seg1 seg1-bytes)) base-spans) base-spans))
+                (all-spans (if (fx> sp-cnt 0) (cons (cons sp-arr (fx+ sp-arr (fx* sp-cnt 8))) s1-spans) s1-spans))
+                (disj-ok (and rings-ok sp-ok (spans-pairwise-disjoint-p all-spans)
+                              (or (fx= sp-cnt 0) (sp-pages-disjoint-spans-p sp-cnt pages all-spans)))))
+           (if (not disj-ok)
+             (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" sp-cnt))
+             (let ((w1 (w-set (w-set w 8 eff-slots) 14 1000000)))
+               (ht/drv-continue (ht/make-drvstate 6 w1 (ht/drvstate-bytes st))
+                                (emit-config-and-run w1 pages))))))))
 
   ;; Handle EvRead tags during xHCI bring-up transducer.
   (def- step-init-read ((st ht/DrvState) (w (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
