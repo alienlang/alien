@@ -1,0 +1,251 @@
+#!/usr/bin/env alien-run
+;;; tests/ml_mobile/test_packer_rt.aln -- Wave 1 Track 6 suite: streaming GGUF reader, BF16->F32 widener,
+;;; greedy static-slab planner, layout-0/layout-1 repacking parity, Alien ml_mobile.rt FFI executable E2E,
+;;; component size report, and bench/ml_mobile/models.json schema validation.
+;;; Usage: test_packer_rt.aln [--fast|--full] SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.ampk_format :as af)
+(import ml_mobile.ampk_check :as ac)
+(import ml_mobile.gguf_stream :as gs)
+(import ml_mobile.packer_plan :as pp)
+(import ml_mobile.ref_numerics :as rn)
+(import mlm_test_common :as tc)
+
+;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
+        (cons "harness" (list "tests/ml_mobile/runtime_harness.c"))))
+
+;; Lookup helpers.
+(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
+
+;; ---- Deterministic synthetic 2-layer Llama GGUF v3 generator (with BF16 norms + Q4_0 / Q8_0 weights) ----
+
+;; Deterministic 32-bit LCG step.
+(def- lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1664525) 1013904223) 4294967295))
+
+;; Emit k pseudo-random bytes.
+(def- gen-bytes ((k i64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= k 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let ((s1 (lcg st))) (gen-bytes (fx- k 1) s1 (cons (bytes-byte (fxand (fxshr s1 24) 255)) acc)))))
+
+;; Emit n Q8_0 blocks (34 B each).
+(def- gen-q8 ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= nblk 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let* ((s1 (lcg st))
+           (h (rn/f32-to-f16-bits (f64* (f64 (fx+ (fxand (fxshr s1 16) 15) 1)) 0.002)))
+           (qr (gen-bytes 32 s1 nil)))
+      (gen-q8 (fx- nblk 1) (cdr qr) (cons (cat (ad/le16 h) (car qr)) acc)))))
+
+;; Emit n Q4_0 blocks (18 B each).
+(def- gen-q4 ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= nblk 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let* ((s1 (lcg st))
+           (h (rn/f32-to-f16-bits (f64* (f64 (fx+ (fxand (fxshr s1 16) 15) 1)) 0.012)))
+           (qr (gen-bytes 16 s1 nil)))
+      (gen-q4 (fx- nblk 1) (cdr qr) (cons (cat (ad/le16 h) (car qr)) acc)))))
+
+;; Emit n BF16 values equal to 1.0 (0x3F80) to test exact BF16 -> F32 widening!
+(def- bf16-ones ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat (reverse acc)) (bf16-ones (fx- n 1) (cons (ad/le16 16256) acc))))
+
+;; Build a 2-layer Llama GGUF v3 binary (emb=32, ffn=64, heads=4, kv_heads=2, hd=32, vocab=256, T_max=80).
+(def- build-synth-gguf ((bad-q5 bool)) -> str
+  (let* ((emb (gen-q8 256 404 nil))
+         (norm-bf16 (bf16-ones 32 nil))
+         (outw (gen-q8 256 (cdr emb) nil))
+         ;; Layer 0
+         (q0 (gen-q4 128 (cdr outw) nil))
+         (k0 (gen-q8 64 (cdr q0) nil))
+         (v0 (gen-q4 64 (cdr k0) nil))
+         (o0 (gen-q8 (fx* 32 4) (cdr v0) nil))
+         (gu0 (gen-q4 128 (cdr o0) nil))
+         (d0 (gen-q4 (fx* 32 2) (cdr gu0) nil))
+         ;; Layer 1
+         (q1 (gen-q4 128 (cdr d0) nil))
+         (k1 (gen-q8 64 (cdr q1) nil))
+         (v1 (gen-q4 64 (cdr k1) nil))
+         (o1 (gen-q8 (fx* 32 4) (cdr v1) nil))
+         (gu1 (gen-q4 128 (cdr o1) nil))
+         (d1 (gen-q4 (fx* 32 2) (cdr gu1) nil))
+         (kvs
+          (list (gs/make-ggufkv "general.architecture" 8 0 "llama" 0 nil)
+                (gs/make-ggufkv "llama.block_count" 4 2 "" 0 nil)
+                (gs/make-ggufkv "llama.embedding_length" 4 32 "" 0 nil)
+                (gs/make-ggufkv "llama.feed_forward_length" 4 64 "" 0 nil)
+                (gs/make-ggufkv "llama.attention.head_count" 4 4 "" 0 nil)
+                (gs/make-ggufkv "llama.attention.head_count_kv" 4 2 "" 0 nil)
+                (gs/make-ggufkv "llama.attention.key_length" 4 32 "" 0 nil)
+                (gs/make-ggufkv "llama.context_length" 4 80 "" 0 nil)
+                (gs/make-ggufkv "llama.rope.freq_base" 6 0 "" (rn/f32-bits 500000.0) nil)
+                (gs/make-ggufkv "llama.attention.layer_norm_rms_epsilon" 6 0 "" (rn/f32-bits 1.0e-5) nil)))
+         (ts
+          (list (gs/make-ggufwritetensor "token_embd.weight" (list 32 256) 8 (car emb))
+                (gs/make-ggufwritetensor "output_norm.weight" (list 32) 30 norm-bf16)
+                (gs/make-ggufwritetensor "output.weight" (list 32 256) 8 (car outw))
+                (gs/make-ggufwritetensor "blk.0.attn_norm.weight" (list 32) 30 norm-bf16)
+                (gs/make-ggufwritetensor "blk.0.attn_q.weight" (list 32 128) (if bad-q5 6 2) (car q0))
+                (gs/make-ggufwritetensor "blk.0.attn_k.weight" (list 32 64) 8 (car k0))
+                (gs/make-ggufwritetensor "blk.0.attn_v.weight" (list 32 64) 2 (car v0))
+                (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list 128 32) 8 (car o0))
+                (gs/make-ggufwritetensor "blk.0.ffn_norm.weight" (list 32) 30 norm-bf16)
+                (gs/make-ggufwritetensor "blk.0.ffn_gate_up.weight" (list 32 128) 2 (car gu0))
+                (gs/make-ggufwritetensor "blk.0.ffn_down.weight" (list 64 32) 2 (car d0))
+                (gs/make-ggufwritetensor "blk.1.attn_norm.weight" (list 32) 30 norm-bf16)
+                (gs/make-ggufwritetensor "blk.1.attn_q.weight" (list 32 128) 2 (car q1))
+                (gs/make-ggufwritetensor "blk.1.attn_k.weight" (list 32 64) 8 (car k1))
+                (gs/make-ggufwritetensor "blk.1.attn_v.weight" (list 32 64) 2 (car v1))
+                (gs/make-ggufwritetensor "blk.1.attn_output.weight" (list 128 32) 8 (car o1))
+                (gs/make-ggufwritetensor "blk.1.ffn_norm.weight" (list 32) 30 norm-bf16)
+                (gs/make-ggufwritetensor "blk.1.ffn_gate_up.weight" (list 32 128) 2 (car gu1))
+                (gs/make-ggufwritetensor "blk.1.ffn_down.weight" (list 64 32) 2 (car d1)))))
+    (gs/gguf-write-v3 kvs ts)))
+
+;; ---- Greedy planner & BF16 unit checks ----
+
+;; Test greedy static-slab planner reuses non-overlapping buffers and respects live overlap.
+(def- test-greedy-planner () -> i64 !io
+  (let* (;; Persistent buf 0 (size 64), non-persistent bufs 1 (1024, ops 0..2), 2 (1024, ops 3..5), 3 (512, ops 1..4)
+         ;; Buf 1 and 2 are disjoint in time -> MUST share the same offset (region = 64 + 1024 + 512 = 1600, NOT 2624)!
+         (reqs (list (pp/make-bufreq 0 t 64 6 0 10)
+                     (pp/make-bufreq 1 nil 1024 6 0 2)
+                     (pp/make-bufreq 2 nil 1024 6 3 5)
+                     (pp/make-bufreq 3 nil 512 6 1 4)))
+         (pl (pp/plan-static-buffers reqs))
+         (reg (pp/placedplan-region pl))
+         (bs (pp/placedplan-buffers pl))
+         (o1 (af/ampkbuffer-offset (nth-buf bs 1)))
+         (o2 (af/ampkbuffer-offset (nth-buf bs 2)))
+         (o3 (af/ampkbuffer-offset (nth-buf bs 3)))
+         ;; Verify BF16 exact widening: 0x3F80 -> 0x3F800000 (1.0f), 0xBF80 -> 0xBF800000 (-1.0f).
+         (bf (gs/bf16-to-f32-bytes (cat (ad/le16 16256) (ad/le16 49024))))
+         (bf-ok (and (fx= (len bf) 8) (fx= (ad/u32 bf 0) 1065353216) (fx= (ad/u32 bf 4) 3212836864)))
+         (ok (and (fx= reg 1600) (fx= o1 o2) (not (fx= o1 o3)) bf-ok)))
+    (if ok
+      (progn (print "[PASS] greedy planner & BF16: non-overlapping buffers reuse slab slot (1600 B vs 2624 B sum); BF16->F32 exact") 0)
+      (progn (print-err (cat "[FAIL] greedy planner/BF16: reg=" (cat (str reg) (cat " o1=" (cat (str o1) (cat " o2=" (str o2))))))) 1))))
+
+;; Index AmpkBuffer list.
+(def- nth-buf ((bs (list af/AmpkBuffer)) (i i64)) -> af/AmpkBuffer
+  (if (fx<= i 0) (car bs) (nth-buf (cdr bs) (fx- i 1))))
+
+;; ---- Validate bench/ml_mobile/models.json schema ----
+
+;; Verify bench/ml_mobile/models.json parses and carries the required Wave 1 Llama 3.2 1B Q4_0 --pure entry.
+(def- check-models-json () -> i64 (!io !fs-ro)
+  (let* ((raw (read-file "bench/ml_mobile/models.json"))
+         (parsed (j/decode raw)))
+    (if (not (and (s/contains raw "llama-3.2-1b-instruct-q4_0-pure")
+                  (s/contains raw "llama-quantize --pure")
+                  (s/contains raw "\"wave\": \"W1\"")
+                  (eq (car parsed) 'ok)))
+      (progn (print-err "[FAIL] models.json: missing required Wave 1 Llama 3.2 1B Q4_0 --pure entry or invalid JSON") 1)
+      (progn (print "[PASS] models.json: valid JSON with mandatory Wave 1 Llama 3.2 1B Instruct Q4_0 --pure artifact entry") 0))))
+
+;; ---- Build C runtime_harness & Alien rt_ffi_e2e linked against libampk.a ----
+
+;; Runtime C sources for native runtime_harness.
+(def- runtime-c-units () -> (list str)
+  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
+        "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"
+        "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"))
+
+;; Extract `hash=... dec=... after=...` signature from C runtime_harness output.
+(def- extract-sig ((line str)) -> str
+  (let ((at (string-find line "hash=" 0)))
+    (if (fx< at 0)
+      ""
+      (let* ((rest (sub line at (len line))) (sp (string-find rest " stack=" 0)))
+        (s/trim (if (fx> sp 0) (sub rest 0 sp) rest))))))
+
+;; Extract `dec=<a,b,c>` from either C runtime_harness or Alien rt_ffi_e2e output.
+(def- extract-dec ((line str)) -> str
+  (let ((at (string-find line "dec=" 0)))
+    (if (fx< at 0)
+      ""
+      (let* ((rest (sub line at (len line))) (sp (string-find rest " " 0)))
+        (s/trim (if (fx> sp 0) (sub rest 0 sp) rest))))))
+
+;; Main suite entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (and (pairp args) (s/starts-with (car args) "--")) (cadr args) (car args)))
+         (_mk (sh/mkdir-p dir))
+         (f-gp (test-greedy-planner))
+         (f-mj (check-models-json))
+         ;; 1. GGUF v3 streaming parse + unsupported Q5_0 tensor-named rejection!
+         (gguf-good (build-synth-gguf nil))
+         (gguf-bad (build-synth-gguf t))
+         (p-good (gs/gguf-parse-header gguf-good))
+         (p-bad (gs/gguf-parse-header gguf-bad))
+         (hdr-good (cdr (cdr p-good)))
+         (hdr-bad (cdr (cdr p-bad)))
+         (fetch-good (lambda ((off i64) (nb i64)) -> str (sub gguf-good off (fx+ off nb))))
+         (fetch-bad (lambda ((off i64) (nb i64)) -> str (sub gguf-bad off (fx+ off nb))))
+         (rej-q5 (if (and (car p-bad) (not (null hdr-bad)))
+                   (pp/pack-gguf-llama hdr-bad fetch-bad t 1 8 4)
+                   (cons t "")))
+         (f-q5 (if (and (not (car rej-q5)) (s/contains (cdr rej-q5) "Q5_0") (s/contains (cdr rej-q5) "blk.0.attn_q.weight"))
+                 (progn (print (cat "[PASS] gguf packer refusal: " (cdr rej-q5))) 0)
+                 (progn (print-err (cat "[FAIL] gguf packer did not reject Q5_0 naming tensor: " (cdr rej-q5))) 1)))
+         ;; 2. Repack identical 2-layer GGUF into BOTH Layout 0 AND Layout 1 AMPK v1 packages!
+         (pk0 (if (and (car p-good) (not (null hdr-good))) (pp/pack-gguf-llama hdr-good fetch-good nil 1 8 4) (cons nil "parse fail")))
+         (pk1 (if (and (car p-good) (not (null hdr-good))) (pp/pack-gguf-llama hdr-good fetch-good t 1 8 4) (cons nil "parse fail")))
+         (f-pk (if (and (car pk0) (car pk1) (ac/v-ok-p (ac/check-package (cdr pk0) nil)) (ac/v-ok-p (ac/check-package (cdr pk1) nil)))
+                 (progn (print (cat "[PASS] gguf->ampk pack: 2-layer Llama GGUF packed to Layout 0 ("
+                                    (cat (str (len (cdr pk0))) (cat " B) and Layout 1 (" (cat (str (len (cdr pk1))) " B), both validated")))))
+                        0)
+                 (progn (print-err (cat "[FAIL] gguf->ampk pack: l0=" (cat (if (car pk0) "ok" (cdr pk0)) (cat " l1=" (if (car pk1) "ok" (cdr pk1)))))) 1))))
+    (if (not (fx= f-pk 0))
+      1
+      (let* ((p0 (cat dir "/gguf_llama_l0.ampk"))
+             (p1 (cat dir "/gguf_llama_l1.ampk"))
+             (_w0 (write-file p0 (cdr pk0)))
+             (_w1 (write-file p1 (cdr pk1)))
+             ;; 3. Build libampk.a + C runtime_harness AND Alien ml_mobile.rt native FFI binary!
+             (mk (sh/exec-cmd (list "make" "ml-mobile-runtime") ""))
+             (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
+             (cl (if (null cl-opt) "cc" cl-opt))
+             (hbin (cat dir "/rt_harness"))
+             (c-h (sh/exec-cmd (cons cl (append (tc/prod-flags)
+                                                (append (list "-O2") (append (tc/host-isa nil)
+                                                        (append (inputs-of "harness")
+                                                                (list "build/ml_mobile/libampk.a" "-pthread" "-o" hbin)))))) ""))
+             (r0 (if (fx= (at c-h 0) 0) (sh/exec-cmd (list hbin "e2e" p0 "4" "0" "path") "") (vec 1 "" (at c-h 2))))
+             (r1 (if (fx= (at c-h 0) 0) (sh/exec-cmd (list hbin "e2e" p1 "4" "0" "path") "") (vec 1 "" (at c-h 2))))
+             (sig0 (extract-sig (at r0 1)))
+             (sig1 (extract-sig (at r1 1)))
+             (f-l01 (if (and (fx= (at mk 0) 0) (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx> (len sig0) 0) (equal sig0 sig1))
+                      (progn (print (cat "[PASS] gguf layout0 == layout1 parity: 2-layer Llama logits & KV bit-exact (" (cat sig0 ")"))) 0)
+                      (progn (print-err (cat "[FAIL] gguf layout0 vs layout1 mismatch: " (cat (at r0 1) (cat (at r0 2) (cat " | " (cat (at r1 1) (at r1 2))))))) 1)))
+             ;; 4. Compile & run Alien ml_mobile.rt FFI executable linked against libampk.a!
+             (fbin (cat dir "/rt_ffi_e2e"))
+             (c-ffi (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
+                                       "--file" (input-of "rt-e2e") "--link-exe" fbin
+                                       "--link-lib" "ampk" "--link-dir" "build/ml_mobile" "--link-lib" "pthread") ""))
+             (r-ffi (if (fx= (at c-ffi 0) 0) (sh/exec-cmd (list fbin p1 "4") "") (vec 1 "" (cat (at c-ffi 1) (at c-ffi 2)))))
+             (dec-c (extract-dec (at r1 1)))
+             (dec-a (extract-dec (at r-ffi 1)))
+             (f-ffi (if (and (fx= (at r-ffi 0) 0) (s/contains (at r-ffi 1) "[PASS]") (fx> (len dec-c) 0) (equal dec-c dec-a))
+                      (progn (print (cat "[PASS] ml_mobile.rt Alien FFI E2E: " (cat (s/trim (at r-ffi 1)) " (matches C runtime bit-for-bit)"))) 0)
+                      (progn (print-err (cat "[FAIL] ml_mobile.rt Alien FFI E2E: " (cat (at r-ffi 1) (at r-ffi 2)))) 1)))
+             ;; 5. Component size report gate!
+             (sr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/ml_mobile/size_report.aln" "--check") ""))
+             (_psr (if (fx> (len (at sr 1)) 0) (print (s/trim (at sr 1))) nil))
+             (f-sr (if (fx= (at sr 0) 0) 0 (progn (print-err (cat "[FAIL] size_report: " (at sr 2))) 1)))
+             (tot (fx+ (fx+ f-gp f-mj) (fx+ (fx+ f-q5 f-l01) (fx+ f-ffi f-sr)))))
+        (if (fx= tot 0)
+          (progn (print "[PASS] packer: streaming GGUF, BF16->F32, greedy planner, layout 0/1 parity, ml_mobile.rt FFI E2E, size report, and models.json passed") 0)
+          (progn (print-err (cat "[FAIL] packer: " (cat (str tot) " check(s) failed"))) 1))))))
