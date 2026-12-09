@@ -19,7 +19,7 @@
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
           rt-enable-fast-ipc! rt-fast-raw-rpc! rt-rpc-pair-i64
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
-          rt-reset-peak rt-sync rt-set-tf32 rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
+          rt-reset-peak rt-sync rt-set-tf32 rt-set-plan-cgraph rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
           rt-dist-init rt-dist-allreduce rt-dist-allreduce-into rt-dist-allgather rt-dist-allgather-into
           rt-dist-reducescatter rt-dist-broadcast rt-dist-broadcast-into
           rt-dist-all-to-all rt-dist-all-to-all-v rt-dist-all-to-all-v-quant
@@ -651,6 +651,11 @@
   ;; Selects single-pass FP32 tensor-core math for subsequent eligible CUDA launches.
   (def rt-set-tf32 ((sess RtSession) (on bool)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess (if on "SET_TF32 1" "SET_TF32 0"))))
+      (if (eq (car r) 'err) r (cons 'ok on))))
+
+  ;; Enables or disables plan-level CUDA Graph auto-capture for subsequent PLAN_CREATE calls.
+  (def rt-set-plan-cgraph ((sess RtSession) (on bool)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (if on "SET_PLAN_CGRAPH 1" "SET_PLAN_CGRAPH 0"))))
       (if (eq (car r) 'err) r (cons 'ok on))))
 
   ;; Opts this session into (or out of) fixed-order deterministic RecSys kernels.

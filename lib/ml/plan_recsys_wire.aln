@@ -28,6 +28,7 @@
           sc-grid sc-scalars SplitGroup splitgroup-base splitgroup-slices splitgroup-spec split-groups
           LnMatch lnmatch-p lnmatch-root lnmatch-x lnmatch-w lnmatch-b lnmatch-eps lnmatch-rows lnmatch-cols
           ln-match ln-kernel-ast ln-grid ln-rpb ln-lanes
+          ln-bwd-dx-ast ln-bwd-partial-ast ln-bwd-final-ast ln-bwd-tile-rows
           LnPkMatch lnpkmatch-p lnpkmatch-root lnpkmatch-x lnpkmatch-w lnpkmatch-b lnpkmatch-dt lnpkmatch-eps lnpkmatch-rows lnpkmatch-cols lnpkmatch-pre-silu
           ln-pk-match ln-pk-key ln-pk-ptx ln-pk-grid ln-pk-args
           ln-bwd-pk-s1-args ln-bwd-pk-s2-args
@@ -415,6 +416,22 @@
   ;; Launch grid of the f32 kernel.
   (def ln-grid ((m LnMatch)) -> (list i64)
     (let ((rpb (ln-rpb m))) (list (fx/ (fx+ (lnmatch-rows m) (fx- rpb 1)) rpb) 1 1)))
+
+  ;; Fused warp-parallel f32 LayerNorm backward dX kernel AST (32-lane blocks, f64 stats).
+  (def ln-bwd-dx-ast () -> any
+    (lw/ln-warp-dx-ast))
+
+  ;; Fused 2-stage f32 LayerNorm backward dW[/dB] partial kernel AST (128-thread blocks).
+  (def ln-bwd-partial-ast ((biased bool)) -> any
+    (lw/ln-warp-affine-partial-ast biased))
+
+  ;; Fused 2-stage f32 LayerNorm backward dW[/dB] final-fold kernel AST (128-thread blocks).
+  (def ln-bwd-final-ast ((biased bool)) -> any
+    (lw/ln-warp-affine-final-ast biased))
+
+  ;; Rows per affine partial tile for warp LayerNorm backward.
+  (def ln-bwd-tile-rows ((rows i64)) -> i64
+    (lw/ln-warp-tile-rows rows))
 
   ;; ---------------------------------------------------------------------------
   ;; CR15-W4: 128-bit vec8 sequence-op matchers (bf16 / f16)
