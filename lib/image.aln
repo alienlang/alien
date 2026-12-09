@@ -30,6 +30,7 @@
 
   (import result :as res)
   (import image_ops :as ops)
+  (import media_geom :as mg)
   (import image_pnm :as pnm)
 
   ;; ---------------------------------------------------------------------------
@@ -91,21 +92,19 @@
     (make-imagelimits (imagelimits-max-width lim) (imagelimits-max-height lim)
                       (imagelimits-max-pixels lim) (clamp-cap v 8589934592)))
 
-  ;; Validates dimensions, channels, bit depth, pixel cap, and byte cap without integer overflow; returns total bytes.
+  ;; Validates dimensions, channels, bit depth, pixel cap, and byte cap via media_geom/check-dims-code.
   (def image-check-dims ((w i64) (h i64) (ch i64) (depth i64) (lim ImageLimits)) -> (res/Result i64 str)
-    (cond
-      ((or (fx<= w 0) (fx<= h 0)) (res/Err "image: dimensions must be positive"))
-      ((or (fx< ch 1) (fx> ch 4)) (res/Err "image: channels must be in 1..4"))
-      ((not (or (fx= depth 8) (fx= depth 16))) (res/Err "image: depth must be 8 or 16"))
-      ((fx> w (imagelimits-max-width lim)) (res/Err "image: width exceeds limit"))
-      ((fx> h (imagelimits-max-height lim)) (res/Err "image: height exceeds limit"))
-      ((fx= (imagelimits-max-pixels lim) 0) (res/Err "image: pixel count exceeds limit"))
-      ((fx> w (fx/ (imagelimits-max-pixels lim) h)) (res/Err "image: pixel count exceeds limit"))
-      (t (let* ((px (fx* w h))
-                (bpp (fx* ch (fxshr depth 3))))
-           (if (or (fx= (imagelimits-max-bytes lim) 0) (fx> px (fx/ (imagelimits-max-bytes lim) bpp)))
-             (res/Err "image: decoded byte size exceeds limit")
-             (res/Ok (fx* px bpp)))))))
+    (let ((rc (mg/check-dims-code w h ch depth (imagelimits-max-width lim) (imagelimits-max-height lim)
+                                  (imagelimits-max-pixels lim) (imagelimits-max-bytes lim))))
+      (cond
+        ((fx= rc -1) (res/Err "image: dimensions must be positive"))
+        ((fx= rc -2) (res/Err "image: channels must be in 1..4"))
+        ((fx= rc -3) (res/Err "image: depth must be 8 or 16"))
+        ((fx= rc -4) (res/Err "image: width exceeds limit"))
+        ((fx= rc -5) (res/Err "image: height exceeds limit"))
+        ((fx= rc -6) (res/Err "image: pixel count exceeds limit"))
+        ((fx= rc -7) (res/Err "image: decoded byte size exceeds limit"))
+        (t (res/Ok rc)))))
 
   ;; Default colorspace symbol inferred from channel count.
   (def- default-cs ((ch i64)) -> sym
