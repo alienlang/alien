@@ -105,7 +105,8 @@
   (def- FN-LOCAL-MK-VEC1 () -> i64 48)
   (def- FN-LOCAL-ADD () -> i64 52)
   (def- FN-LOCAL-EQ-IMM () -> i64 (+ (FN-LOCAL-ADD) 19))
-  (def- USER-FN-BASE () -> i64 (+ (FN-LOCAL-EQ-IMM) 1))
+  (def- FN-LOCAL-FREEZE () -> i64 (+ (FN-LOCAL-EQ-IMM) 1))
+  (def- USER-FN-BASE () -> i64 (+ (FN-LOCAL-FREEZE) 1))
 
   ;; Pool distinct string and aggregate data across the whole module. Literals
   ;; keep their core interning indices; a compact directory follows the payloads.
@@ -631,7 +632,7 @@
          ((WLowOk s1)
           (let* ((s2 (emit-op-u s1 (we/OP-LOCAL-GET) 1))
                  (fn (cond ((equal op "car") (FN-LOCAL-CAR)) ((equal op "cdr") (FN-LOCAL-CDR))
-                           ((equal op "freeze") (FN-FREEZE)) (t (FN-LOCAL-VEC-LEN))))
+                           ((equal op "freeze") (FN-LOCAL-FREEZE)) (t (FN-LOCAL-VEC-LEN))))
                  (s3 (emit-err-check (emit-op-u s2 (we/OP-CALL) fn))))
             (WLowOk (if (equal op "vec-len") (emit-b1 (emit-i64 s3 3) (we/OP-I64-SHL)) s3))))))
       ((equal op "cons") (lower-checked args env st (FN-LOCAL-MK-PAIR)))
@@ -1111,13 +1112,14 @@
               (cons enter (ws/build-local-enter-fn trap nil))
               (cons enter (ws/build-local-enter-fn trap t))
               (cons (enc-sig (list I I J J I) (list J)) (eqw/build-eq trap obj (FN-LOCAL-STR-EQ) (FN-LOCAL-EQ)))
-              (cons bin (ws/build-local-mk-effect-fn (FN-MK-EFFECT) trap))
+              (cons bin (ws/build-local-mk-effect-fn obj (FN-MK-EFFECT) trap))
               (cons (enc-sig (list I I J) (list J)) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 1))
               (cons bin (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 2))
               (cons (enc-sig (list I I J J J) (list J)) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 3))
               (cons (enc-sig (list I I J J J J) (list J)) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 4)))
         (append (arith-specs (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18) bin nil)
-                (list (cons bin (eqw/build-eq-immediate trap)))))))
+                (list (cons bin (eqw/build-eq-immediate trap))
+                      (cons acc (ws/build-local-freeze-fn (FN-FREEZE))))))))
 
   ;; Generate the checked arithmetic family in arith-kind order.
   (def- arith-specs ((ks (list i64)) (bin str) (acc (list (pair str str)))) -> (list (pair str str))
