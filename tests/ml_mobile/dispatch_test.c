@@ -161,6 +161,23 @@ int hx_main(int argc, char **argv) {
     bad += expect_tier("forced mask: DotProd and I8MM",
                        ampk_select_tier(ampk_cpu_from_hwcap(AMPK_HWCAP_ASIMDDP, AMPK_HWCAP2_I8MM)), both);
     bad += expect_tier("registry lookup", ampk_find_tier(argv[1]), argv[1]);
+    /* Shared ampk_tier_supported predicate must agree with ampk_select_tier across all 4 feature pairs. */
+    ampk_cpu_features f00 = ampk_cpu_from_hwcap(0, 0);
+    ampk_cpu_features f10 = ampk_cpu_from_hwcap(AMPK_HWCAP_ASIMDDP, 0);
+    ampk_cpu_features f01 = ampk_cpu_from_hwcap(0, AMPK_HWCAP2_I8MM);
+    ampk_cpu_features f11 = ampk_cpu_from_hwcap(AMPK_HWCAP_ASIMDDP, AMPK_HWCAP2_I8MM);
+    if (!ampk_tier_supported(&ampk_tier_scalar, f00) || ampk_tier_supported(0, f11)) bad++;
+#if defined(__aarch64__)
+    if (!ampk_tier_supported(&ampk_tier_neon, f00) || ampk_tier_supported(&ampk_tier_dotprod, f00) ||
+        ampk_tier_supported(&ampk_tier_i8mm, f00) || !ampk_tier_supported(&ampk_tier_dotprod, f10) ||
+        ampk_tier_supported(&ampk_tier_i8mm, f10) || ampk_tier_supported(&ampk_tier_dotprod, f01) ||
+        ampk_tier_supported(&ampk_tier_i8mm, f01) || !ampk_tier_supported(&ampk_tier_i8mm, f11)) {
+        hx_puts(2, "[FAIL] dispatch: ampk_tier_supported feature matrix mismatch\n");
+        bad++;
+    }
+#else
+    (void)f10; (void)f01;
+#endif
     bad += check_tables();
     if (bad == 0) bad += run_tier(ampk_select_tier(ampk_cpu_detect()));
     if (bad != 0) return 1;
