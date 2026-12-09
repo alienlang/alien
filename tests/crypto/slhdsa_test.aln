@@ -433,7 +433,7 @@
                 (check-prehash-kat (slh/SlhShake_256f) (slh/PhShake256_512)
                   "f67c6978cda4404dacaf16da589f7e2303896ae3fc9a59c1aabbb08955f500ac" "SHAKE-256f/SHAKE256")))))))))
          ;; Explicit FIPS 205 Section 10.2.2 skip accounting for the 4 unsupported pre-hash algorithms.
-         (_ (print "[SKIP] HashSLH-DSA unsupported pre-hash algorithms (4): SHA2-224, SHA2-512-224, SHA2-512-256, SHA3-224")))
+         (_ (print "[INFO] HashSLH-DSA excluded pre-hash algorithms (4, excluded from PreHash ADT): SHA2-224, SHA2-512-224, SHA2-512-256, SHA3-224")))
     (fx+ f-pure (fx+ f-int f-ph))))
 
 ;; Run the complete SLH-DSA test suite (fast default < 15s covering all 6 f-variants + 128s + all 12 tables + KATs).
