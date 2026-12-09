@@ -7,7 +7,8 @@
 (import json :as json)
 (import alienpic_db :as apdb)
 
-(def- max-in-bytes () -> i64 1048576)
+;; Any WAL the library can write (APDB-MAX-WAL-BYTES raw, 2x as hex) plus the JSON envelope must fit.
+(def- max-in-bytes () -> i64 (fx+ (fx* 2 (apdb/APDB-MAX-WAL-BYTES)) 4096))
 
 ;; Write byte string s into caller output buffer, returning len or (-1 - len) when too small.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi

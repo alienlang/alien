@@ -491,8 +491,8 @@ This workstream ships pure APIs, tests, and benchmarks. Each integration is a pr
   - Decoded images map to frames as follows:
   - 8-bit gray, RGB, and RGBA in one `u8-vec`: zero-copy `gray8`, `rgb8`, `rgba8`.
   - 8-bit gray-alpha: expanded to `rgba8`.
-  - 16-bit samples: converted to 8 bits with the existing rounding of [`image-to-8bit`](../lib/image.aln#L241) (`(v * 255 + 32895) >> 16`), then mapped as above.
-  - JPEG CMYK and YCCK (the JPEG decoder returns both as `cmyk`): converted with the same conversion [`image-to-rgb`](../lib/image.aln#L271) uses (`image_ops/convert-to-rgb`), called after the caller-limit check rather than through `image-to-rgb`, whose fixed default limits would reject panoramas wider or taller than 16,384 pixels; then mapped as `rgb8`.
+  - 16-bit samples: converted to 8 bits with the existing rounding of [`image-to-8bit`](../lib/image.aln#L240) (`(v * 255 + 32895) >> 16`), then mapped as above.
+  - JPEG CMYK and YCCK (the JPEG decoder returns both as `cmyk`): converted with the same conversion [`image-to-rgb`](../lib/image.aln#L270) uses (`image_ops/convert-to-rgb`), called after the caller-limit check rather than through `image-to-rgb`, whose fixed default limits would reject panoramas wider or taller than 16,384 pixels; then mapped as `rgb8`.
   - Before any conversion allocates, the normalized raster size is checked against the caller's limits and the 256 MiB single-vector ceiling.
   - Chunked images over 256 MiB: rejected with a size error.
   - Lossy or animated WebP: rejected until their decoders land (Section 4.5).
