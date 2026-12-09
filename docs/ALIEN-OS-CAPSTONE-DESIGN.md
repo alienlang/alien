@@ -370,7 +370,7 @@ All Lean suites below are Init-only Lean 4.36.0, `0 sorry`, zero custom axioms (
 - **`make verify-alienhal`**: **232 public / 232 total** (`H1..H27`, `AOSH1`).
 - **`make verify-os-ui`**: **214 public / 214 total** (`U0..U16`, `AOSD1`).
 - **`make verify-aliennet`**: **510 public / 532 total** (`N1..N19`, `AOSN1`, `OsNetAccessBridge.N17_prov_rule_matches_os_access`).
-- **`make verify-os-unified-extract`** (`bench/verify/os/extract/UnifiedRefinementProofs.lean`, `tools/os_unified_extract.aln`): **45 public / 76 total** (0-drift `ExtractedUnified.lean` over `examples/alien_os/unified_x64/{kernel_emit,virtio_gpu_input}.aln`: unconditional Cap32 ABA non-forgery, VirtIO-GPU chrome isolation, moved-page IPC, D4a adversarial device-ring totality).
+- **`make verify-os-unified-extract`** (`bench/verify/os/extract/UnifiedRefinementProofs.lean`, `tools/os_unified_extract.aln`): **47 public / 78 total** (0-drift `ExtractedUnified.lean` over `examples/alien_os/unified_x64/{kernel_emit,virtio_gpu_input}.aln`: unconditional Cap32 ABA non-forgery, VirtIO-GPU chrome isolation, moved-page IPC, D4a adversarial device-ring totality).
 - **Separate Runtime / MIR Gate (`make test-os-unified`, NOT part of `make verify`)**: Verifies `60/60` unprivileged `unified_x64` Typed Alien-S leaves (`alien-ir-verify --strict-unpriv` on x86-64 and AArch64) plus `6/6` privileged D4a x86-64 ISA leaves. Wave 4 extends `tools/os_unified_extract.aln` / `ExtractedUnified.lean` with the new Capstone leaves (`capstone_consent_mint_admit`, `capstone_export_admit`, freestanding AlienNet leaves) and `bench/verify/os/OsCapstoneBridge.lean`.
 
 ### 5.2 New Compositional Bridge Obligations (Planned in Wave 4, `make verify-os-capstone`)
