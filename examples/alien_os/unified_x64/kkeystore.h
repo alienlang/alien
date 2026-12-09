@@ -66,8 +66,12 @@ int aosk_anchor_wellformed(const u8 a[112]);
 void kkeystore_init_root(u64 aosu1_svn);
 
 /* SYS_KEYSTORE_OP (27) handler. Returns RAX; writes OutcomeCode to *rdx_out. */
-i64 kkeystore_syscall(u64 ks_cap, u64 op, u64 arg1, u64 arg2,
+i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
+                      u64 ks_cap, u64 op, u64 arg1, u64 arg2,
                       u64 buf_va, u64 buf_len, u64 *rdx_out);
+
+/* Deferred Cut-2 reaper handoff for KeystoreOpMutex contention. */
+int kkeystore_reap_step(void);
 
 /* Region-3 SYS_BLK_IO atomic write admission / completion hooks (FrameLock). */
 int kkeystore_r3_write_admit(u32 lba);

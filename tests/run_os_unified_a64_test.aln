@@ -32,7 +32,9 @@
         "pt_add" "pt_shamir_verify_mul" "ed_decode_valid" "cap_ed25519_verify"
         "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok" "os_net_dial_allowed_core"
         "os_net_tx_chunk_ok" "os_net_rx_chunk_ok" "capstone_export_tx_ok"
-        "capstone_export_admit" "elf_hdr_check" "elf_hdr_check_a64"
+        "capstone_export_admit" "cap_ks_op_admit" "cap_aosk_fresh_admit"
+        "cap_hybrid_sig_count" "cap_classical_sig_count"
+        "elf_hdr_check" "elf_hdr_check_a64"
         "a64_pte_encode" "a64_pte_tombstone" "a64_pte_classify"))
 
 ;; Parses every provenance row (<sym> <mir_sha256> <obj_sha256> <elf_sha256> BYTE_EQ=1) into a map.
