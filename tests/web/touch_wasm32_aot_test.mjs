@@ -446,7 +446,29 @@ async function runAdversarial() {
     assert.deepEqual(lv2BadVm.p2, { status: AM_ERR_INVALID, patch: null }, "layout_v2_bad: VM must reject out-of-range dynamic pack-layout-flags");
     assert.deepEqual(lv2BadAot.p2, { status: AM_ERR_INVALID, patch: null }, "layout_v2_bad: Direct AOT must reject out-of-range dynamic pack-layout-flags");
 
-    return count + 3;
+    // Wave 16D: constant-folding parity for pack-layout-flags, mob-clamp, mob-abs, mob-min/max, div/mod, and/or, const case!
+    const cfPfx = path.join(dir, "w16d_cfold");
+    fs.writeFileSync(`${cfPfx}.aln`, [
+      "(struct State (n i64))",
+      "(def init () -> State (make-State (+ (mob-clamp 99 0 10) (+ (mob-abs -7) (+ (mob-min 5 9) (+ (mob-max 3 8) (+ (/ 29 5) (% 29 5))))))))",
+      "(def update ((s State) (ev Event))",
+      "  (let* ((a (if (and t (or nil t)) (case 2 (1 10) (2 20) (t 30)) 0))",
+      "         (b (pack-layout-flags 1 2 1)))",
+      "    (cons (make-State (+ (State-n s) (+ a b))) nil)))",
+      "(def view ((s State))",
+      "  (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))",
+    ].join("\n"));
+    for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+      const r = spawnSync("build/alien-run", ["--no-cache", "--lib-dir", "lib", tool, `${cfPfx}.aln`, `${cfPfx}.${ext}`], { encoding: "utf8" });
+      assert.equal(r.status, 0, `${tool} w16d_cfold failed: ${r.stderr}`);
+    }
+    const cfVm = await runVm(cfPfx, AM_PROFILE_UI_V1);
+    const cfAot = await runAot(cfPfx, AM_PROFILE_UI_V1);
+    assert.equal(cfVm.p1.status, AM_STATUS_PATCH_PENDING, "w16d_cfold: VM boot succeeds");
+    assert.deepEqual(cfAot.p1, cfVm.p1, "w16d_cfold: Direct Wasm32 AOT boot matches VM byte-for-byte");
+    assert.deepEqual(cfAot.p2, cfVm.p2, "w16d_cfold: Direct Wasm32 AOT tap matches VM byte-for-byte");
+
+    return count + 4;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
