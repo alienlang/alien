@@ -453,23 +453,25 @@
                                             (make-xhciwriteop 2 idx0 pcs0)))))
                  (make-xhcitdenqres r-fin t "" tr-fin))))))
 
-  ;; Two-segment xHCI Event Ring (Section 7.5): ccs toggles ONLY on wrap from seg 1 back to seg 0.
+  ;; One- or two-segment xHCI Event Ring (Section 7.5): ccs toggles on wrap back to seg 0.
   (struct XhciEventRing
     (seg0-base i64) (seg0-size i64) (seg1-base i64) (seg1-size i64)
     (seg-idx i64) (deq-idx i64) (ccs i64)
     (seg0-trbs (vec XhciTrb)) (seg1-trbs (vec XhciTrb)))
 
-  ;; Result of polling one TRB from the 2-segment event ring.
+  ;; Result of polling one TRB from the event ring.
   (struct XhciEvPollRes
     (ring XhciEventRing) (has-ev bool) (trb XhciTrb) (erdp i64) (code str))
 
-  ;; Initialize a 2-segment event ring at segment 0, index 0, ccs = 1.
+  ;; Initialize a 1- or 2-segment event ring (16..4096 TRBs/seg; s1=0, b1=0 for 1-segment) at seg 0, idx 0, ccs = 1.
   (def xhci-evring-init ((b0 i64) (s0 i64) (b1 i64) (s1 i64)
                          (t0 (vec XhciTrb)) (t1 (vec XhciTrb))) -> (res/Result XhciEventRing str)
-    (if (and (fx>= b0 0) (fx= (fxand b0 63) 0) (fx>= b1 0) (fx= (fxand b1 63) 0)
-             (fx>= s0 1) (fx= s0 (len t0)) (fx>= s1 1) (fx= s1 (len t1)))
-      (res/Ok (make-xhcieventring b0 s0 b1 s1 0 0 1 t0 t1))
-      (res/Err "ERR_ARG")))
+    (let ((s0-ok (and (fx>= b0 0) (fx= (fxand b0 63) 0) (fx>= s0 16) (fx<= s0 4096) (fx= s0 (len t0))))
+          (s1-ok (or (and (fx= s1 0) (fx= b1 0) (fx= (len t1) 0))
+                     (and (fx>= b1 0) (fx= (fxand b1 63) 0) (fx>= s1 16) (fx<= s1 4096) (fx= s1 (len t1))))))
+      (if (and s0-ok s1-ok)
+        (res/Ok (make-xhcieventring b0 s0 b1 s1 0 0 1 t0 t1))
+        (res/Err "ERR_ARG"))))
 
   ;; Compute bounds-checked ERDP value (active segment base + deq_idx * 16 | EHB bit 3), or -1 if out of bounds.
   (def xhci-evring-erdp ((er XhciEventRing)) -> i64
@@ -480,8 +482,8 @@
              (fxor (fx+ (xhcieventring-seg1-base er) (fx* di 16)) (XHCI-ERDP-EHB)))
             (t -1))))
 
-  ;; Poll one TRB from the 2-segment event ring: accepts only when cycle == ccs; advances seg 0 -> seg 1
-  ;; WITHOUT toggling ccs, and wraps seg 1 -> seg 0 WITH ccs toggled (1 - ccs); returns ERDP with EHB set.
+  ;; Poll one TRB from a 1- or 2-segment event ring: accepts only when cycle == ccs; advances seg 0 -> seg 1
+  ;; WITHOUT toggling ccs when seg1-size > 0, and wraps back to seg 0 WITH ccs toggled (1 - ccs); returns ERDP with EHB.
   (def xhci-evring-poll ((er XhciEventRing)) -> XhciEvPollRes
     (let* ((si (xhcieventring-seg-idx er)) (di (xhcieventring-deq-idx er))
            (ccs (xhcieventring-ccs er)) (erdp0 (xhci-evring-erdp er)))
@@ -497,7 +499,7 @@
                                                    (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
                                                    si next-di ccs (xhcieventring-seg0-trbs er)
                                                    (xhcieventring-seg1-trbs er)))
-                              ((fx= si 0)
+                              ((and (fx= si 0) (fx> (xhcieventring-seg1-size er) 0))
                                (make-xhcieventring (xhcieventring-seg0-base er) (xhcieventring-seg0-size er)
                                                    (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
                                                    1 0 ccs (xhcieventring-seg0-trbs er)
