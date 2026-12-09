@@ -153,11 +153,18 @@ static inline double rt_shampoo_step_f64(float m, float vv, const rt_shampoo_ada
     return (double)p->lr * (((double)m / (double)p->bc1) / (sqrt((double)vv / (double)p->bc2) + (double)p->eps));
 }
 
+/* FP64 limit prevents premature f32 underflow (false zero-clip) and overflow (missed clip).
+ * Two binary32 significands multiply in <= 48 bits (< 53 in binary64), so * then + is exact and
+ * bit-identical to fma.rn.f64 on GPU without calling libm fma() on non-FMA x86-64 CPUs. */
+static inline double rt_shampoo_limit_f64(float w, const rt_shampoo_adam_args *p) {
+    return (double)p->gamma1 * fabs((double)w) + (double)p->gamma2;
+}
+
 /* FP64 ratio prevents premature f32 overflow on finite |step| / small limit. */
-static inline double rt_shampoo_clip_ratio_f64(double step, float limit) {
-    double a = fabs(step), lim = (double)limit;
-    if (lim == 0.0) return (a > 0.0) ? (double)INFINITY : a;
-    return a / lim;
+static inline double rt_shampoo_clip_ratio_f64(double step, double limit) {
+    double a = fabs(step);
+    if (limit == 0.0) return (a > 0.0) ? (double)INFINITY : a;
+    return a / limit;
 }
 
 static inline double rt_shampoo_clip_scale_f64(double max_ratio) {
@@ -211,7 +218,7 @@ static inline rt_shampoo_status_t rt_cpu_adam_clippy_v3_step(float *weights, uin
         float vv = rt_shampoo_moments(g, &mi, &vi, &p);
         if (v_max) vv = rt_shampoo_fmax_nan(v_max[i], vv);
         double step = rt_shampoo_step_f64(mi, vv, &p);
-        float limit = fmaf(p.gamma1, fabsf(w), p.gamma2);
+        double limit = rt_shampoo_limit_f64(w, &p);
         max_ratio = rt_shampoo_fmax_nan_f64(max_ratio, rt_shampoo_clip_ratio_f64(step, limit));
     }
     double clip_scale = rt_shampoo_clip_scale_f64(max_ratio);
