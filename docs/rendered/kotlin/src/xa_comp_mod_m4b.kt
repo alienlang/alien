@@ -724,10 +724,11 @@ fun xaAirM4bNonjitStubsIr(rtNames: Any?): Any? {
     val withShani = if (xaRtShaniNeededP(rtNames) != null) xaAppendFast(base, reverse(xaAirM4bTrampShaniOnlyIr(null))) else base
     val withAead = if (xaRtAeadNeededP(rtNames) != null) xaAppendFast(withShani, xaRtAeadX64Ir()) else withShani
     val withEcc = if (xaRtEccNeededP(rtNames) != null) xaAppendFast(withAead, xaRtEccX64Ir()) else withAead
+    val withModexp = if (xaRtModexpNeededP(rtNames) != null) xaAppendFast(withEcc, xaRtModexpX64Ir()) else withEcc
     if (xaRtFfiBmi2NeededP(rtNames) != null) {
-        return xaAppendFast(withEcc, xaRtFfiBmi2X64Ir())
+        return xaAppendFast(withModexp, xaRtFfiBmi2X64Ir())
     } else {
-        return withEcc
+        return withModexp
     }
 }
 
@@ -775,7 +776,10 @@ fun xaAirM4bJitCompatIr(): Any? {
         ),
         xaAppendFast(
             reverse(xaAirM4bTrampShaniOnlyIr(null)),
-            xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir()))
+            xaAppendFast(
+                xaRtAeadX64Ir(),
+                xaAppendFast(xaRtEccX64Ir(), xaAppendFast(xaRtModexpX64Ir(), xaRtFfiBmi2X64Ir()))
+            )
         )
     )
 }

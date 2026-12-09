@@ -129,30 +129,38 @@ fun xaAirRtAddTrampLbls(m: Any?): Any? {
     val __th_16 = xaSbPut("rt_aead_aes128_gcm_hw", listOf("rt_aead_aes128_gcm_hw", null, 1L), __th_15)
     val __th_17 = xaSbPut("rt_aead_aes256_gcm_hw", listOf("rt_aead_aes256_gcm_hw", null, 1L), __th_16)
     val __th_18 = xaSbPut("rt_aead_chacha20_avx2", listOf("rt_aead_chacha20_avx2", null, 1L), __th_17)
-    val __th_19 = xaSbPut("rt_sha512_hw_probe", listOf("rt_sha512_hw_probe", null, 1L), __th_18)
-    val __th_20 = xaSbPut("rt_sha512_blocks_hw", listOf("rt_sha512_blocks_hw", null, 4L), __th_19)
-    val __th_21 = xaSbPut("rt_pqc_hw_probe", listOf("rt_pqc_hw_probe", null, 1L), __th_20)
-    val __th_22 = xaSbPut("rt_keccak4x_hw", listOf("rt_keccak4x_hw", null, 2L), __th_21)
-    val __th_23 = xaSbPut("rt_keccak1x_hw", listOf("rt_keccak1x_hw", null, 2L), __th_22)
-    val __th_24 = xaSbPut("rt_pqmul_avx2", listOf("rt_pqmul_avx2", null, 6L), __th_23)
-    val __th_25 = xaSbPut("rt_ntt_avx2", listOf("rt_ntt_avx2", null, 4L), __th_24)
-    val __th_26 = xaSbPut("rt_ecc_hw_probe", listOf("rt_ecc_hw_probe", null, 1L), __th_25)
-    val __th_27 = xaSbPut("rt_fe25519_mul_hw", listOf("rt_fe25519_mul_hw", null, 3L), __th_26)
-    val __th_28 = xaSbPut("rt_fe25519_sq_hw", listOf("rt_fe25519_sq_hw", null, 3L), __th_27)
-    val __th_29 = xaSbPut("rt_p256_mont_mul_hw", listOf("rt_p256_mont_mul_hw", null, 3L), __th_28)
-    val __th_30 = xaSbPut("rt_p256_mont_sq_hw", listOf("rt_p256_mont_sq_hw", null, 3L), __th_29)
-    val __th_31 = xaSbPut("rt_fe25519_add_hw", listOf("rt_fe25519_add_hw", null, 3L), __th_30)
-    val __th_32 = xaSbPut("rt_fe25519_sub_hw", listOf("rt_fe25519_sub_hw", null, 3L), __th_31)
-    val __th_33 = xaSbPut("rt_p256_add_hw", listOf("rt_p256_add_hw", null, 3L), __th_32)
-    val __th_34 = xaSbPut("rt_p256_sub_hw", listOf("rt_p256_sub_hw", null, 3L), __th_33)
-    val __th_35 = xaSbPut("rt_p256_dbl_hw", listOf("rt_p256_dbl_hw", null, 2L), __th_34)
-    val __th_36 = xaSbPut("rt_p256_madd_hw", listOf("rt_p256_madd_hw", null, 4L), __th_35)
-    val __th_37 = xaSbPut("rt_fe25519_ed_dbl_hw", listOf("rt_fe25519_ed_dbl_hw", null, 3L), __th_36)
-    val __th_38 = xaSbPut("rt_fe25519_ed_add_hw", listOf("rt_fe25519_ed_add_hw", null, 4L), __th_37)
-    val __th_39 = xaSbPut("rt_ecc_lookup_hw", listOf("rt_ecc_lookup_hw", null, 5L), __th_38)
-    val __th_40 = xaSbPut("rt_ffi_bmi2_probe", listOf("rt_ffi_bmi2_probe", null, 1L), __th_39)
-    val __th_41 = xaSbPut("rt_ffi_leb128_dec_bmi2", listOf("rt_ffi_leb128_dec_bmi2", null, 5L), __th_40)
-    return xaSbPut("rt_ffi_leb128_enc_bmi2", listOf("rt_ffi_leb128_enc_bmi2", null, 5L), __th_41)
+    val __th_19 = xaSbPut("rt_aead_chacha20_avx512", listOf("rt_aead_chacha20_avx512", null, 1L), __th_18)
+    val __th_20 = xaSbPut("rt_aead_aes256_gcm_siv_hw", listOf("rt_aead_aes256_gcm_siv_hw", null, 1L), __th_19)
+    val __th_21 = xaSbPut("rt_sha512_hw_probe", listOf("rt_sha512_hw_probe", null, 1L), __th_20)
+    val __th_22 = xaSbPut("rt_sha512_blocks_hw", listOf("rt_sha512_blocks_hw", null, 4L), __th_21)
+    val __th_23 = xaSbPut("rt_sha512_blocks_avx512", listOf("rt_sha512_blocks_avx512", null, 4L), __th_22)
+    val __th_24 = xaSbPut("rt_pqc_hw_probe", listOf("rt_pqc_hw_probe", null, 1L), __th_23)
+    val __th_25 = xaSbPut("rt_keccak4x_hw", listOf("rt_keccak4x_hw", null, 2L), __th_24)
+    val __th_26 = xaSbPut("rt_keccak1x_hw", listOf("rt_keccak1x_hw", null, 2L), __th_25)
+    val __th_27 = xaSbPut("rt_pqmul_avx2", listOf("rt_pqmul_avx2", null, 6L), __th_26)
+    val __th_28 = xaSbPut("rt_ntt_avx2", listOf("rt_ntt_avx2", null, 4L), __th_27)
+    val __th_29 = xaSbPut("rt_ecc_hw_probe", listOf("rt_ecc_hw_probe", null, 1L), __th_28)
+    val __th_30 = xaSbPut("rt_fe25519_mul_hw", listOf("rt_fe25519_mul_hw", null, 3L), __th_29)
+    val __th_31 = xaSbPut("rt_fe25519_sq_hw", listOf("rt_fe25519_sq_hw", null, 3L), __th_30)
+    val __th_32 = xaSbPut("rt_p256_mont_mul_hw", listOf("rt_p256_mont_mul_hw", null, 3L), __th_31)
+    val __th_33 = xaSbPut("rt_p256_mont_sq_hw", listOf("rt_p256_mont_sq_hw", null, 3L), __th_32)
+    val __th_34 = xaSbPut("rt_fe25519_add_hw", listOf("rt_fe25519_add_hw", null, 3L), __th_33)
+    val __th_35 = xaSbPut("rt_fe25519_sub_hw", listOf("rt_fe25519_sub_hw", null, 3L), __th_34)
+    val __th_36 = xaSbPut("rt_p256_add_hw", listOf("rt_p256_add_hw", null, 3L), __th_35)
+    val __th_37 = xaSbPut("rt_p256_sub_hw", listOf("rt_p256_sub_hw", null, 3L), __th_36)
+    val __th_38 = xaSbPut("rt_p256_dbl_hw", listOf("rt_p256_dbl_hw", null, 2L), __th_37)
+    val __th_39 = xaSbPut("rt_p256_madd_hw", listOf("rt_p256_madd_hw", null, 4L), __th_38)
+    val __th_40 = xaSbPut("rt_fe25519_ed_dbl_hw", listOf("rt_fe25519_ed_dbl_hw", null, 3L), __th_39)
+    val __th_41 = xaSbPut("rt_fe25519_ed_add_hw", listOf("rt_fe25519_ed_add_hw", null, 4L), __th_40)
+    val __th_42 = xaSbPut("rt_ecc_lookup_hw", listOf("rt_ecc_lookup_hw", null, 5L), __th_41)
+    val __th_43 = xaSbPut("rt_modexp_hw_probe", listOf("rt_modexp_hw_probe", null, 1L), __th_42)
+    val __th_44 = xaSbPut("rt_mont_mul_hw", listOf("rt_mont_mul_hw", null, 6L), __th_43)
+    val __th_45 = xaSbPut("rt_mont_sqr_hw", listOf("rt_mont_sqr_hw", null, 6L), __th_44)
+    val __th_46 = xaSbPut("rt_mont_gather_hw", listOf("rt_mont_gather_hw", null, 4L), __th_45)
+    val __th_47 = xaSbPut("rt_mont_rmodn_hw", listOf("rt_mont_rmodn_hw", null, 4L), __th_46)
+    val __th_48 = xaSbPut("rt_ffi_bmi2_probe", listOf("rt_ffi_bmi2_probe", null, 1L), __th_47)
+    val __th_49 = xaSbPut("rt_ffi_leb128_dec_bmi2", listOf("rt_ffi_leb128_dec_bmi2", null, 5L), __th_48)
+    return xaSbPut("rt_ffi_leb128_enc_bmi2", listOf("rt_ffi_leb128_enc_bmi2", null, 5L), __th_49)
 }
 
 // True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -198,6 +206,7 @@ fun xaAirRtFullMergedFormsFor(target: Any?): Any? {
                 xaAirRtW1nRoutines(),
                 xaAirRtW1dRoutines(),
                 xaAirRtW1dAeadNonx64Stubs(),
+                xaAirRtW1dModexpNonx64Stubs(),
                 xaAirRtW1sRoutines(),
                 xaAirRtW1fRoutines(),
                 xaAirRtW1uRoutines(),
@@ -219,10 +228,10 @@ fun xaAirRtFullMergedFormsFor(target: Any?): Any? {
                         f0
                     }
                     xaAirRtTargetA64HwAeadP(target) != null -> {
-                        xaAppendFast(f0, xaAirRtW1dAeadA64Stubs())
+                        xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadA64Stubs()), xaAirRtW1dModexpNonx64Stubs())
                     }
                     else -> {
-                        xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs())
+                        xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()), xaAirRtW1dModexpNonx64Stubs())
                     }
                 }
             }
@@ -733,6 +742,7 @@ private fun xaAirRtBcloTableB(m1: Any?): Any? {
             listOf("bytes_hmac_sha256_mac", 2L),
             listOf("bytes_blake2b", 3L),
             listOf("bytes_blake2b_param", 5L),
+            listOf("bytes_modexp_ct", 3L),
             listOf("bytes_keccak_f1600", 1L),
             listOf("bytes_keccak_absorb", 3L),
             listOf("bytes_keccak_sponge", 4L),
@@ -2377,22 +2387,74 @@ fun xaAirRtJitFilterKeys(xs: Any?, acc: Any?): Any? {
 fun xaAirRtJitSymsFrom(lmap: Any?): Any? {
     val bclo = xaAirRtBcloTable()
     val tramps = listOf(
-        "_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_tail_guard",
-        "rt_tail_guard_chk", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret",
-        "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp",
-        "rt_sha256_blocks_shani", "rt_crc32c_hw", "rt_aead_hw_probe",
-        "rt_aead_aes128_ecb_hw", "rt_aead_aes128_gcm_hw", "rt_aead_aes256_gcm_hw",
-        "rt_aead_chacha20_avx2", "rt_sha512_hw_probe", "rt_sha512_blocks_hw",
-        "rt_pqc_hw_probe", "rt_keccak4x_hw", "rt_keccak1x_hw", "rt_ntt_avx2",
-        "rt_pqmul_avx2", "rt_ecc_hw_probe", "rt_fe25519_mul_hw", "rt_fe25519_sq_hw",
-        "rt_p256_mont_mul_hw", "rt_p256_mont_sq_hw", "rt_fe25519_add_hw",
-        "rt_fe25519_sub_hw", "rt_p256_add_hw", "rt_p256_sub_hw", "rt_p256_dbl_hw",
-        "rt_p256_madd_hw", "rt_fe25519_ed_dbl_hw", "rt_fe25519_ed_add_hw",
-        "rt_ecc_lookup_hw", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr",
-        "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3",
-        "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7",
-        "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11",
-        "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"
+        "_start",
+        "rt_gc_entry",
+        "rt_call_clo",
+        "rt_call_clo_vec",
+        "rt_tail_guard",
+        "rt_tail_guard_chk",
+        "rt_b_xa_try",
+        "rt_unwind_return",
+        "rt_bad_ret",
+        "rt_try_catch",
+        "rt_clone_thread",
+        "rt_jit_invoke_tramp",
+        "rt_sb_longjmp",
+        "rt_sha256_blocks_shani",
+        "rt_crc32c_hw",
+        "rt_aead_hw_probe",
+        "rt_aead_aes128_ecb_hw",
+        "rt_aead_aes128_gcm_hw",
+        "rt_aead_aes256_gcm_hw",
+        "rt_aead_chacha20_avx2",
+        "rt_aead_chacha20_avx512",
+        "rt_aead_aes256_gcm_siv_hw",
+        "rt_sha512_hw_probe",
+        "rt_sha512_blocks_hw",
+        "rt_sha512_blocks_avx512",
+        "rt_pqc_hw_probe",
+        "rt_keccak4x_hw",
+        "rt_keccak1x_hw",
+        "rt_ntt_avx2",
+        "rt_pqmul_avx2",
+        "rt_ecc_hw_probe",
+        "rt_fe25519_mul_hw",
+        "rt_fe25519_sq_hw",
+        "rt_p256_mont_mul_hw",
+        "rt_p256_mont_sq_hw",
+        "rt_fe25519_add_hw",
+        "rt_fe25519_sub_hw",
+        "rt_p256_add_hw",
+        "rt_p256_sub_hw",
+        "rt_p256_dbl_hw",
+        "rt_p256_madd_hw",
+        "rt_fe25519_ed_dbl_hw",
+        "rt_fe25519_ed_add_hw",
+        "rt_ecc_lookup_hw",
+        "rt_modexp_hw_probe",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw",
+        "rt_cons_slow",
+        "rt_f64_xmm0_to_int",
+        "rt_bytes_notstr",
+        "rt_err_i64_r0",
+        "rt_err_i64_r1",
+        "rt_err_i64_r2",
+        "rt_err_i64_r3",
+        "rt_err_i64_r4",
+        "rt_err_i64_r5",
+        "rt_err_i64_r6",
+        "rt_err_i64_r7",
+        "rt_err_i64_r8",
+        "rt_err_i64_r9",
+        "rt_err_i64_r10",
+        "rt_err_i64_r11",
+        "rt_err_i64_r12",
+        "rt_err_i64_r13",
+        "rt_err_i64_r14",
+        "rt_err_i64_r15"
     )
     val globals = listOf(
         "xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str",

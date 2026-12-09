@@ -1124,7 +1124,11 @@ func xclX64EccLeaves() -> Any? {
         "rt_p256_madd_hw",
         "rt_fe25519_ed_dbl_hw",
         "rt_fe25519_ed_add_hw",
-        "rt_ecc_lookup_hw"
+        "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw"
     ]
 }
 
@@ -1158,7 +1162,10 @@ func xclPolicy(_ arch: String, _ name: String) -> Any? {
                 ["rt_aead_aes128_gcm_hw", 1, 1],
                 ["rt_aead_aes256_gcm_hw", 1, 1],
                 ["rt_aead_chacha20_avx2", 1, 1],
+                ["rt_aead_chacha20_avx512", 1, 1],
+                ["rt_aead_aes256_gcm_siv_hw", 1, 1],
                 ["rt_sha512_blocks_hw", 2, 0],
+                ["rt_sha512_blocks_avx512", 2, 0],
                 ["rt_keccak1x_hw", 2, 0],
                 ["rt_keccak4x_hw", 2, 0],
                 ["rt_ntt_avx2", 2, 4],
@@ -1168,7 +1175,7 @@ func xclPolicy(_ arch: String, _ name: String) -> Any? {
             ]
         }
     }())
-    if (arch == "x86-64" && name == "rt_ecc_hw_probe") {
+    if (arch == "x86-64" && (name == "rt_ecc_hw_probe" || name == "rt_modexp_hw_probe")) {
         return [0, 0]
     } else if (arch == "x86-64" && member(name, xclX64EccLeaves()) != nil) {
         return [3, 0]
@@ -1221,14 +1228,18 @@ func xclKnownLeaves(_ arch: String) -> Any? {
                 "rt_aead_aes128_gcm_hw",
                 "rt_aead_aes256_gcm_hw",
                 "rt_aead_chacha20_avx2",
+                "rt_aead_chacha20_avx512",
+                "rt_aead_aes256_gcm_siv_hw",
                 "rt_sha512_blocks_hw",
+                "rt_sha512_blocks_avx512",
                 "rt_keccak1x_hw",
                 "rt_keccak4x_hw",
                 "rt_ntt_avx2",
                 "rt_pqmul_avx2",
                 "rt_sha256_blocks_shani",
                 "rt_sha1_blocks_shani",
-                "rt_ecc_hw_probe"
+                "rt_ecc_hw_probe",
+                "rt_modexp_hw_probe"
             ],
             xclX64EccLeaves()
         )
@@ -1327,7 +1338,8 @@ func xclAudit(_ code: String, _ p: Int64, _ size: Int64, _ addr: Int64, _ arch: 
     let initRegs = ({
         if pk == 1 {
             return [(ctxk, 3)]
-        } else if (arch == "x86-64" && (sym == "rt_p256_madd_hw" || sym == "rt_fe25519_ed_add_hw")) {
+        } else if (arch == "x86-64" &&
+            (sym == "rt_p256_madd_hw" || sym == "rt_fe25519_ed_add_hw" || sym == "rt_mont_gather_hw")) {
             return [(2, 2)]
         } else if (arch == "x86-64" && sym == "rt_ecc_lookup_hw") {
             return [(8, 2)]
