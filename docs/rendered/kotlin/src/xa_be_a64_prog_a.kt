@@ -3196,6 +3196,8 @@ private fun xaBeA64TrampCpuDetectIr(): Any? {
         listOf("cbnz", 9L, ".La_cpu_sha_off"),
         listOf("cbz", 6L, ".La_cpu_sha_st"),
         listOf("tbz", 8L, 6L, ".La_cpu_sha_off"),
+        listOf("movz", 6L, 2L, 0L),
+        listOf("tbz", 8L, 5L, ".La_cpu_sha_st"),
         listOf("movz", 6L, 1L, 0L),
         listOf("b", ".La_cpu_sha_st"),
         listOf("lbl", ".La_cpu_sha_off"),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1403,14 +1403,35 @@ function xctRtKind(name) {
     al_equal(name, "rt_b_bytes_sha512") ||
     al_equal(name, "rt_b_bytes_sha384") ||
     al_equal(name, "rt_b_bytes_sha1") ||
+    al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
     al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
     al_equal(name, "rt_b_bytes_keccak_xof4x"))) {
     return "keccak";
-  } else if ((al_equal(name, "rt_b_hmac_sha256") || al_equal(name, "rt_b_bytes_hmac_sha1"))) {
+  } else if ((al_equal(name, "rt_b_hmac_sha256") ||
+    al_equal(name, "rt_b_bytes_hmac_sha1") ||
+    al_equal(name, "rt_b_bytes_hmac_sha256_mac"))) {
     return "hmac";
   } else if ((al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param"))) {
     return "blake2b";
+  } else if (al_equal(name, "rt_b_bytes_aes128_ecb_block")) {
+    return "aead-ecb";
+  } else if ((al_equal(name, "rt_b_bytes_aes128_gcm_seal") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_seal") ||
+    al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_seal_iv") ||
+    al_equal(name, "rt_b_bytes_chacha20_poly1305_seal") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_siv_seal"))) {
+    return "aead-seal";
+  } else if ((al_equal(name, "rt_b_bytes_aes128_gcm_open") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_open") ||
+    al_equal(name, "rt_b_bytes_aes128_gcm_open_iv") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") ||
+    al_equal(name, "rt_b_bytes_chacha20_poly1305_open") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_siv_open"))) {
+    return "aead-open";
+  } else if (al_equal(name, "rt_b_bytes_modexp_ct")) {
+    return "modexp";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if (al_equal(name, "rt_alloc")) {
@@ -1514,6 +1535,10 @@ function xctRtWrite(c, kind, name, args, site, where) {
     return xctRtHmac(c, name, args, site, where);
   } else if (al_equal(kind, "blake2b")) {
     return xctRtBlake2b(c, name, args, site, where);
+  } else if ((al_equal(kind, "aead-ecb") || al_equal(kind, "aead-seal") || al_equal(kind, "aead-open"))) {
+    return xctRtAead(c, kind, name, args, site, where);
+  } else if (al_equal(kind, "modexp")) {
+    return xctRtModexp(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xctRtStrcopy(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -1755,6 +1780,7 @@ function xctRtKeccak(c, name, args, site, where) {
     al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_sha384") ||
     al_equal(name, "rt_b_bytes_sha1") ||
+    al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x")) ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
   const c1 = xctNeedPub(c, a0, ("string pointer passed to " + name), where);
   const c2 = (
@@ -1769,9 +1795,9 @@ function xctRtKeccak(c, name, args, site, where) {
 }
 
 /**
- * CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
- * pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
- * hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
+ * CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+ * be public (they select the key/state path and fix the block count and padding); the hash compression is
+ * data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
  */
 /** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
 function xctRtHmac(c, name, args, site, where) {
@@ -1827,11 +1853,71 @@ function xctRtBlake2b(c, name, args, site, where) {
   return [xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), ln)];
 }
 
+/**
+ * CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+ * `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+ * length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+ * content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+ * bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+ */
+/** @param {XaiCfgMap} c @param {string} kind @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtAead(c, kind, name, args, site, where) {
+  const ecb = al_equal(kind, "aead-ecb");
+  const opn = al_equal(kind, "aead-open");
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = (al_truthy(ecb) ? null : xctArg(args, 2n));
+  const a3 = (al_truthy(ecb) ? null : xctArg(args, 3n));
+  const c1 = xctNeedPub(xctNeedPub(c, a0, ("key pointer passed to " + name), where), a1, ((al_truthy(ecb) ? "block" : "nonce/iv") + " pointer passed to " + name), where);
+  const c2 = (
+    al_truthy(ecb)
+      ? c1
+      : xctNeedPub(xctNeedPub(c1, a2, ("aad pointer passed to " + name), where), a3, ((al_truthy(opn) ? "ciphertext" : "plaintext") + " pointer passed to " + name), where)
+  );
+  const ids0 = append(xctBaseIds(a0), xctBaseIds(a1));
+  const ids = (al_truthy(ecb) ? ids0 : append(ids0, append(xctBaseIds(a2), xctBaseIds(a3))));
+  const ln = (al_truthy(ecb) ? mapPut(new Map(), 16n, true) : (((!al_truthy(opn)) && (!(xctLn(a3) === null))) ? xavListFold(
+    ((m, n) => {
+      return mapPut(m, al_wrap((n + 16n)), true);
+    }),
+    new Map(),
+    mapKeys(xctLn(a3))
+  ) : null));
+  const [ms, mfx] = xctRgReadMeta(c2, ids);
+  const [cs, cfx] = xctRgReadLoop(c2, ids, 16n, null, true);
+  const c3 = xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, cs, null, "str");
+  const ret = (
+    al_truthy(opn)
+      ? xctWithPo(xctMk(null, 0n, 0n, null, null, mapPut(new Map(), site, true), null), 2n)
+      : xctWithLn(xctPtrAv(site, "str"), ln)
+  );
+  return [c3, ret];
+}
+
+/**
+ * CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+ * (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+ * linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+ */
+/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtModexp(c, name, args, site, where) {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("base pointer passed to " + name), where), a1, ("exponent pointer passed to " + name), where), a2, ("modulus pointer passed to " + name), where);
+  const ids = append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2)));
+  const [ms, mfx] = xctRgReadMeta(c1, ids);
+  const [cs, cfx] = xctRgReadLoop(c1, ids, 16n, null, true);
+  return [xctRgPut((al_truthy(ms) ? xctViol(c1, (where + ": secret string length passed to " + name)) : c1), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), xctLn(a2))];
+}
+
 /** Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil). */
 /** @param {string} name */
 function xctHashLn(name, a3) {
   if (al_equal(name, "rt_b_bytes_sha1")) {
     return mapPut(new Map(), 20n, true);
+  } else if (al_equal(name, "rt_b_bytes_hmac_sha256_init")) {
+    return mapPut(new Map(), 64n, true);
   } else if (al_equal(name, "rt_b_sha256")) {
     return mapPut(new Map(), 32n, true);
   } else if (al_equal(name, "rt_b_bytes_sha512")) {

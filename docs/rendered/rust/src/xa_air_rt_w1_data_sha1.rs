@@ -255,10 +255,19 @@ fn xa_air_rt_w1d_sha1_compress_routine() -> Val {
     ]
 }
 
-/// SHA-1 block-zero helper, raw driver and `bytes-sha1` builtin entrypoint.
+/// SHA-1 block-zero helper, HW leaf stub, raw driver and `bytes-sha1` builtin entrypoint.
 // local
 fn xa_air_rt_w1d_sha1_hash_routines() -> Val {
     vec![
+        vec![
+            sym("routine"),
+            "rt_sha1_blocks_shani",
+            vec![vec![sym("st"), sym("ptr")], vec![sym("blk"), sym("i64")], vec![sym("nblks"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("hw-sha1")],
+            vec![sym("ret")]
+        ],
         vec![
             sym("routine"),
             "rt_w1d_sha1_zero64",
@@ -290,6 +299,11 @@ fn xa_air_rt_w1d_sha1_hash_routines() -> Val {
                         sym("ptr"),
                         vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_sha1_iv"]]]
                     ],
+                    vec![
+                        sym("shani"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_sha_ni"]], 0]
+                    ],
                     vec![sym("scr"), sym("ptr"), vec![sym("alloca"), 224]],
                     vec![sym("st"), sym("ptr"), sym("scr")],
                     vec![sym("wp"), sym("ptr"), vec![sym("ptr+"), sym("scr"), 24]],
@@ -297,14 +311,25 @@ fn xa_air_rt_w1d_sha1_hash_routines() -> Val {
                     vec![sym("nfull"), sym("i64"), vec![sym("shr"), sym("mlen"), 6]],
                     vec![sym("rem"), sym("i64"), vec![sym("and"), sym("mlen"), 63]]
                 ],
-                vec![sym("memcpy"), sym("st"), sym("iv"), 20],
+                vec![sym("store"), sym("i64"), sym("st"), 0, vec![sym("load"), sym("i64"), sym("iv"), 0]],
+                vec![sym("store"), sym("i64"), sym("st"), 8, vec![sym("load"), sym("i64"), sym("iv"), 8]],
+                vec![sym("store"), sym("i32"), sym("st"), 16, vec![sym("load"), sym("i32"), sym("iv"), 16]],
                 vec![
                     sym("if"),
                     vec![sym(">"), sym("nfull"), 0],
-                    vec![sym("call-void"), "rt_w1d_sha1_compress", sym("st"), sym("mp"), sym("nfull"), sym("wp")]
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("shani"), 1],
+                        vec![sym("call-void"), "rt_sha1_blocks_shani", sym("st"), sym("mp"), sym("nfull")],
+                        vec![sym("call-void"), "rt_w1d_sha1_compress", sym("st"), sym("mp"), sym("nfull"), sym("wp")]
+                    ]
                 ],
                 vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
-                vec![sym("call-void"), "rt_w1d_sha1_zero64", vec![sym("ptr+"), sym("blk"), 64]],
+                vec![
+                    sym("if"),
+                    vec![sym(">="), sym("rem"), 56],
+                    vec![sym("call-void"), "rt_w1d_sha1_zero64", vec![sym("ptr+"), sym("blk"), 64]]
+                ],
                 vec![
                     sym("if"),
                     vec![sym(">"), sym("rem"), 0],
@@ -327,12 +352,23 @@ fn xa_air_rt_w1d_sha1_hash_routines() -> Val {
                         vec![sym("bswap64"), vec![sym("shl"), sym("mlen"), 3]]
                     ],
                     vec![
-                        sym("call-void"),
-                        "rt_w1d_sha1_compress",
-                        sym("st"),
-                        vec![sym("ptr->i64"), sym("blk")],
-                        sym("nb"),
-                        sym("wp")
+                        sym("if"),
+                        vec![sym("=="), sym("shani"), 1],
+                        vec![
+                            sym("call-void"),
+                            "rt_sha1_blocks_shani",
+                            sym("st"),
+                            vec![sym("ptr->i64"), sym("blk")],
+                            sym("nb")
+                        ],
+                        vec![
+                            sym("call-void"),
+                            "rt_w1d_sha1_compress",
+                            sym("st"),
+                            vec![sym("ptr->i64"), sym("blk")],
+                            sym("nb"),
+                            sym("wp")
+                        ]
                     ]
                 ],
                 vec![
@@ -374,7 +410,23 @@ fn xa_air_rt_w1d_sha1_hash_routines() -> Val {
                         vec![sym("bswap32"), vec![sym("load"), sym("i32"), sym("st"), 16]]
                     ]
                 ],
-                vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 224]
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("shani"), 1],
+                    vec![
+                        sym("progn"),
+                        vec![sym("store"), sym("i64"), sym("st"), 0, 0],
+                        vec![sym("store"), sym("i64"), sym("st"), 8, 0],
+                        vec![sym("store"), sym("i64"), sym("st"), 16, 0],
+                        vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
+                        vec![
+                            sym("if"),
+                            vec![sym(">="), sym("rem"), 56],
+                            vec![sym("call-void"), "rt_w1d_sha1_zero64", vec![sym("ptr+"), sym("blk"), 64]]
+                        ]
+                    ],
+                    vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 224]
+                ]
             ]
         ],
         vec![
@@ -459,14 +511,20 @@ fn xa_air_rt_w1d_hmac_sha1_routines() -> Val {
                         sym("ptr"),
                         vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_hmac_consts"]]]
                     ],
+                    vec![
+                        sym("shani"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_sha_ni"]], 0]
+                    ],
                     vec![sym("ip_c"), sym("i64"), vec![sym("load"), sym("i64"), sym("hcp"), 0]],
                     vec![sym("op_c"), sym("i64"), vec![sym("load"), sym("i64"), sym("hcp"), 16]],
-                    vec![sym("scr"), sym("ptr"), vec![sym("alloca"), 352]],
+                    vec![sym("scr"), sym("ptr"), vec![sym("alloca"), 408]],
                     vec![sym("st"), sym("ptr"), sym("scr")],
                     vec![sym("wp"), sym("ptr"), vec![sym("ptr+"), sym("scr"), 24]],
                     vec![sym("ipad"), sym("ptr"), vec![sym("ptr+"), sym("scr"), 88]],
-                    vec![sym("opad"), sym("ptr"), vec![sym("ptr+"), sym("scr"), 152]],
-                    vec![sym("blk"), sym("ptr"), vec![sym("ptr+"), sym("scr"), 216]],
+                    vec![sym("blk"), sym("ptr"), vec![sym("ptr+"), sym("scr"), 152]],
+                    vec![sym("opad"), sym("ptr"), vec![sym("ptr+"), sym("scr"), 280]],
+                    vec![sym("oblk"), sym("ptr"), vec![sym("ptr+"), sym("scr"), 344]],
                     vec![sym("nfull"), sym("i64"), vec![sym("shr"), sym("mlen"), 6]],
                     vec![sym("rem"), sym("i64"), vec![sym("and"), sym("mlen"), 63]],
                     vec![sym("j"), sym("i64"), 0]
@@ -499,22 +557,15 @@ fn xa_air_rt_w1d_hmac_sha1_routines() -> Val {
                     ],
                     vec![sym("set!"), sym("j"), vec![sym("+"), sym("j"), 8]]
                 ],
-                vec![sym("memcpy"), sym("st"), sym("iv"), 20],
-                vec![
-                    sym("call-void"),
-                    "rt_w1d_sha1_compress",
-                    sym("st"),
-                    vec![sym("ptr->i64"), sym("ipad")],
-                    1,
-                    sym("wp")
-                ],
+                vec![sym("store"), sym("i64"), sym("st"), 0, vec![sym("load"), sym("i64"), sym("iv"), 0]],
+                vec![sym("store"), sym("i64"), sym("st"), 8, vec![sym("load"), sym("i64"), sym("iv"), 8]],
+                vec![sym("store"), sym("i32"), sym("st"), 16, vec![sym("load"), sym("i32"), sym("iv"), 16]],
+                vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
                 vec![
                     sym("if"),
-                    vec![sym(">"), sym("nfull"), 0],
-                    vec![sym("call-void"), "rt_w1d_sha1_compress", sym("st"), sym("mp"), sym("nfull"), sym("wp")]
+                    vec![sym(">="), sym("rem"), 56],
+                    vec![sym("call-void"), "rt_w1d_sha1_zero64", vec![sym("ptr+"), sym("blk"), 64]]
                 ],
-                vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
-                vec![sym("call-void"), "rt_w1d_sha1_zero64", vec![sym("ptr+"), sym("blk"), 64]],
                 vec![
                     sym("if"),
                     vec![sym(">"), sym("rem"), 0],
@@ -537,68 +588,110 @@ fn xa_air_rt_w1d_hmac_sha1_routines() -> Val {
                         vec![sym("bswap64"), vec![sym("shl"), vec![sym("+"), sym("mlen"), 64], 3]]
                     ],
                     vec![
-                        sym("call-void"),
-                        "rt_w1d_sha1_compress",
-                        sym("st"),
-                        vec![sym("ptr->i64"), sym("blk")],
-                        sym("nb"),
-                        sym("wp")
+                        sym("if"),
+                        vec![sym("=="), sym("shani"), 1],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("nfull"), 0],
+                            vec![
+                                sym("call-void"),
+                                "rt_sha1_blocks_shani",
+                                sym("st"),
+                                vec![sym("ptr->i64"), sym("ipad")],
+                                vec![sym("+"), sym("nb"), 1]
+                            ],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_sha1_blocks_shani", sym("st"), vec![sym("ptr->i64"), sym("ipad")], 1],
+                                vec![sym("call-void"), "rt_sha1_blocks_shani", sym("st"), sym("mp"), sym("nfull")],
+                                vec![
+                                    sym("call-void"),
+                                    "rt_sha1_blocks_shani",
+                                    sym("st"),
+                                    vec![sym("ptr->i64"), sym("blk")],
+                                    sym("nb")
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("progn"),
+                            vec![
+                                sym("call-void"),
+                                "rt_w1d_sha1_compress",
+                                sym("st"),
+                                vec![sym("ptr->i64"), sym("ipad")],
+                                1,
+                                sym("wp")
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym(">"), sym("nfull"), 0],
+                                vec![sym("call-void"), "rt_w1d_sha1_compress", sym("st"), sym("mp"), sym("nfull"), sym("wp")]
+                            ],
+                            vec![
+                                sym("call-void"),
+                                "rt_w1d_sha1_compress",
+                                sym("st"),
+                                vec![sym("ptr->i64"), sym("blk")],
+                                sym("nb"),
+                                sym("wp")
+                            ]
+                        ]
                     ]
                 ],
-                vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
+                vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("oblk")],
                 vec![
                     sym("store"),
                     sym("i32"),
-                    sym("blk"),
+                    sym("oblk"),
                     0,
                     vec![sym("bswap32"), vec![sym("load"), sym("i32"), sym("st"), 0]]
                 ],
                 vec![
                     sym("store"),
                     sym("i32"),
-                    sym("blk"),
+                    sym("oblk"),
                     4,
                     vec![sym("bswap32"), vec![sym("load"), sym("i32"), sym("st"), 4]]
                 ],
                 vec![
                     sym("store"),
                     sym("i32"),
-                    sym("blk"),
+                    sym("oblk"),
                     8,
                     vec![sym("bswap32"), vec![sym("load"), sym("i32"), sym("st"), 8]]
                 ],
                 vec![
                     sym("store"),
                     sym("i32"),
-                    sym("blk"),
+                    sym("oblk"),
                     12,
                     vec![sym("bswap32"), vec![sym("load"), sym("i32"), sym("st"), 12]]
                 ],
                 vec![
                     sym("store"),
                     sym("i32"),
-                    sym("blk"),
+                    sym("oblk"),
                     16,
                     vec![sym("bswap32"), vec![sym("load"), sym("i32"), sym("st"), 16]]
                 ],
-                vec![sym("store"), sym("i8"), sym("blk"), 20, vec![sym("trunc"), sym("i8"), 128]],
-                vec![sym("store"), sym("i64"), sym("blk"), 56, vec![sym("bswap64"), 672]],
-                vec![sym("memcpy"), sym("st"), sym("iv"), 20],
+                vec![sym("store"), sym("i8"), sym("oblk"), 20, vec![sym("trunc"), sym("i8"), 128]],
+                vec![sym("store"), sym("i64"), sym("oblk"), 56, vec![sym("bswap64"), 672]],
+                vec![sym("store"), sym("i64"), sym("st"), 0, vec![sym("load"), sym("i64"), sym("iv"), 0]],
+                vec![sym("store"), sym("i64"), sym("st"), 8, vec![sym("load"), sym("i64"), sym("iv"), 8]],
+                vec![sym("store"), sym("i32"), sym("st"), 16, vec![sym("load"), sym("i32"), sym("iv"), 16]],
                 vec![
-                    sym("call-void"),
-                    "rt_w1d_sha1_compress",
-                    sym("st"),
-                    vec![sym("ptr->i64"), sym("opad")],
-                    1,
-                    sym("wp")
-                ],
-                vec![
-                    sym("call-void"),
-                    "rt_w1d_sha1_compress",
-                    sym("st"),
-                    vec![sym("ptr->i64"), sym("blk")],
-                    1,
-                    sym("wp")
+                    sym("if"),
+                    vec![sym("=="), sym("shani"), 1],
+                    vec![sym("call-void"), "rt_sha1_blocks_shani", sym("st"), vec![sym("ptr->i64"), sym("opad")], 2],
+                    vec![
+                        sym("call-void"),
+                        "rt_w1d_sha1_compress",
+                        sym("st"),
+                        vec![sym("ptr->i64"), sym("opad")],
+                        2,
+                        sym("wp")
+                    ]
                 ],
                 vec![
                     sym("let"),
@@ -639,7 +732,26 @@ fn xa_air_rt_w1d_hmac_sha1_routines() -> Val {
                         vec![sym("bswap32"), vec![sym("load"), sym("i32"), sym("st"), 16]]
                     ]
                 ],
-                vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 352]
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("shani"), 1],
+                    vec![
+                        sym("progn"),
+                        vec![sym("store"), sym("i64"), sym("st"), 0, 0],
+                        vec![sym("store"), sym("i64"), sym("st"), 8, 0],
+                        vec![sym("store"), sym("i64"), sym("st"), 16, 0],
+                        vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("ipad")],
+                        vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
+                        vec![
+                            sym("if"),
+                            vec![sym(">="), sym("rem"), 56],
+                            vec![sym("call-void"), "rt_w1d_sha1_zero64", vec![sym("ptr+"), sym("blk"), 64]]
+                        ],
+                        vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("opad")],
+                        vec![sym("call-void"), "rt_w1d_sha1_zero64", sym("oblk")]
+                    ],
+                    vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 408]
+                ]
             ]
         ],
         vec![

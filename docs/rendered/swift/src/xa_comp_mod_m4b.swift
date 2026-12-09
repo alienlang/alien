@@ -684,7 +684,9 @@ private func xaRtShaniNeededP(_ rtNames: Any?) -> Any? {
     return ((xaSbHasP("rt_w1d_sha256_block", rtNames)) != nil ||
         (xaSbHasP("rt_w1d_sha_update", rtNames)) != nil ||
         (xaSbHasP("rt_sha256_raw", rtNames)) != nil ||
-        (xaSbHasP("rt_hmac_sha256_raw", rtNames)) != nil)
+        (xaSbHasP("rt_hmac_sha256_raw", rtNames)) != nil ||
+        (xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames)) != nil ||
+        (xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames)) != nil)
 }
 
 /// Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
@@ -705,10 +707,11 @@ func xaAirM4bNonjitStubsIr(_ rtNames: Any?) -> Any? {
     let withShani = (xaRtShaniNeededP(rtNames) != nil ? xaAppendFast(base, reverse(xaAirM4bTrampShaniOnlyIr(nil))) : base)
     let withAead = (xaRtAeadNeededP(rtNames) != nil ? xaAppendFast(withShani, xaRtAeadX64Ir()) : withShani)
     let withEcc = (xaRtEccNeededP(rtNames) != nil ? xaAppendFast(withAead, xaRtEccX64Ir()) : withAead)
+    let withModexp = (xaRtModexpNeededP(rtNames) != nil ? xaAppendFast(withEcc, xaRtModexpX64Ir()) : withEcc)
     if xaRtFfiBmi2NeededP(rtNames) != nil {
-        return xaAppendFast(withEcc, xaRtFfiBmi2X64Ir())
+        return xaAppendFast(withModexp, xaRtFfiBmi2X64Ir())
     } else {
-        return withEcc
+        return withModexp
     }
 }
 
@@ -756,7 +759,10 @@ func xaAirM4bJitCompatIr() -> Any? {
         ),
         xaAppendFast(
             reverse(xaAirM4bTrampShaniOnlyIr(nil)),
-            xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir()))
+            xaAppendFast(
+                xaRtAeadX64Ir(),
+                xaAppendFast(xaRtEccX64Ir(), xaAppendFast(xaRtModexpX64Ir(), xaRtFfiBmi2X64Ir()))
+            )
         )
     )
 }

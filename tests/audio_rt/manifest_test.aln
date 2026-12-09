@@ -98,11 +98,46 @@
             (assert-true (not (man/verify-bundle bad-b)) "verify-bundle must reject swapped source/header hashes"))))))
     0))
 
+;; Test wasm32 manifest `buses` emission and bus descriptor validation.
+(def- t-wasm-buses () -> i64
+  (match (man/kernel-program "gain_mix_unfused")
+    ((res/Err _) (error "[FAIL] manifest_test: gain_mix_unfused lookup failed"))
+    ((res/Ok p)
+     (progn
+       (match (man/build-wasm-bundle p (mini-model))
+         ((res/Err m) (error (cat "[FAIL] manifest_test: build-wasm-bundle: " m)))
+         ((res/Ok wb)
+          (progn
+            (assert-true (man/verify-wasm-bundle wb) "verify-wasm-bundle must succeed")
+            (assert-true (has-p (man/wbundle-manifest wb)
+                                "\"buses\": { \"inputs\": [{ \"kind\": \"audio\", \"width\": 4, \"offset\": 0 }], \"outputs\": [{ \"kind\": \"audio\", \"width\": 2, \"offset\": 0 }] }")
+                         "default buses JSON missing"))))
+       (match (man/build-wasm-bundle-buses p (mini-model)
+                (list (man/make-busspec "audio" 2) (man/make-busspec "audio" 2))
+                (list (man/make-busspec "audio" 2)))
+         ((res/Err m) (error (cat "[FAIL] manifest_test: build-wasm-bundle-buses: " m)))
+         ((res/Ok wb)
+          (assert-true (has-p (man/wbundle-manifest wb)
+                              "{ \"kind\": \"audio\", \"width\": 2, \"offset\": 2 }")
+                       "two-bus offset missing")))
+       (match (man/build-wasm-bundle-buses p (mini-model)
+                (list (man/make-busspec "audio" 3))
+                (list (man/make-busspec "audio" 2)))
+         ((res/Err _) 0)
+         ((res/Ok _) (error "[FAIL] manifest_test: accepted mismatched input bus width")))
+       (match (man/build-wasm-bundle-buses p (mini-model)
+                (list (man/make-busspec "capture" 4))
+                (list (man/make-busspec "audio" 2)))
+         ((res/Err _) 0)
+         ((res/Ok _) (error "[FAIL] manifest_test: accepted unpaired capture bus without validity")))
+       0))))
+
 ;; Suite entry point: returns 0 when all manifest checks pass.
 (def main () -> i64
   (progn
     (t-primitives)
     (t-negatives)
+    (t-wasm-buses)
     (check-kernel "gain_mix" "adsp_w1_gain_mix" "adsp_w1_gain_mix" "fused")
     (check-kernel "gain_mix_unfused" "adsp_w1_gain_mix" "adsp_w1_gain_mix_unfused" "unfused")
     (check-kernel "biquad8" "adsp_w1_biquad8" "adsp_w1_biquad8" "fused")

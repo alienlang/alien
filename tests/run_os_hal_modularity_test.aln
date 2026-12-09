@@ -191,8 +191,8 @@
     ("os_power_xn" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_power" "os_hal_types"))
     ("os_hal_fdt" "ahal-5" 1000 ("result" "os_hal_core"))
     ("os_hal_acpi" "ahal-5" 1300 ("result" "os_hal_core"))
-    ("os_hal_pci" "ahal-5" 1400 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_iommu" "ahal-5" 1900 ("result" "os_dev_access" "os_hal_core"))
+    ("os_hal_pci" "ahal-5" 1400 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_iommu" "ahal-5" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_gic" "ahal-5" 900 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_psci" "ahal-5" 500 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core"))
@@ -205,7 +205,7 @@
     ("os_hal_rot_drv" "ahal-8" 600 ("result" "os_dev_access" "os_hal_core" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
     ("os_hal_sim_flash" "ahal-2b" 1600 ("result" "os_hal_core"))
     ("os_hal_sim_bus" "ahal-3" 1400 ("result" "os_hal_core" "os_hal_types"))
-    ("os_hal_sim_plat" "ahal-5" 1800 ("result" "os_hal_core"))
+    ("os_hal_sim_plat" "ahal-5" 1800 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_dev" "ahal-6" 1900 ("result" "os_hal_core"))))
 
 
@@ -214,10 +214,9 @@
 ;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
   '(("os_hal_flash" "ahal-2b") ("os_hal_flash_ro" "ahal-2b")
-    ("os_hal_pci" "ahal-5") ("os_hal_iommu" "ahal-5")
     ("os_hal_nvme" "ahal-6") ("os_hal_xhci" "ahal-6")
     ("os_hal_hid" "ahal-6") ("os_hal_sensor" "ahal-6") ("os_hal_inputd" "ahal-6")
-    ("os_hal_sim_flash" "ahal-2b") ("os_hal_sim_plat" "ahal-5") ("os_hal_sim_dev" "ahal-6")))
+    ("os_hal_sim_flash" "ahal-2b") ("os_hal_sim_dev" "ahal-6")))
 
 ;; True iff module or artifact x is listed as pending.
 (def- pending-p ((x str)) -> bool

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 96 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 100 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1980,5 +1980,94 @@ function xaA64AeadLeafIr(fname, lbl) {
   } else {
     throw new Error(("xa-a64-aead-leaf-ir: unknown AEAD leaf " + fname));
   }
+}
+
+/** Materialize a 32-bit SHA-1 round constant (`lo` | `hi << 16`) broadcast across all 4S lanes of `vreg`. */
+// local
+function xaA64Sha1K(acc, vreg, lo, hi) {
+  const __th_1 = acc;
+  const __th_2 = cons([sym("movz"), 3n, lo, 0n], __th_1);
+  const __th_3 = cons([sym("movk"), 3n, hi, 1n], __th_2);
+  return cons([sym("v-dup-gpr"), sym("s4"), vreg, 3n], __th_3);
+}
+
+/** Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc. */
+// local
+function xaA64Sha1Group(acc, g) {
+  const m0 = (4n + (g & 3n));
+  const m1 = (4n + ((g + 1n) & 3n));
+  const m2 = (4n + ((g + 2n) & 3n));
+  const m3 = (4n + ((g + 3n) & 3n));
+  const kreg = (16n + al_div(g, 5n));
+  const eCur = (((g & 1n) === 0n) ? 1n : 2n);
+  const eNxt = (((g & 1n) === 0n) ? 2n : 1n);
+  const op = ((g < 5n) ? sym("v-sha1c") : ((g < 10n) ? sym("v-sha1p") : ((g < 15n) ? sym("v-sha1m") : sym("v-sha1p"))));
+  const a1 = (() => {
+    const __th_1 = acc;
+    const __th_2 = cons([sym("v-add"), sym("s4"), 3n, m0, kreg], __th_1);
+    const __th_3 = cons([sym("v-sha1h"), eNxt, 0n], __th_2);
+    return cons([op, 0n, eCur, 3n], __th_3);
+  })();
+  if ((g < 16n)) {
+    const __th_1 = a1;
+    const __th_2 = cons([sym("v-sha1su0"), m0, m1, m2], __th_1);
+    return cons([sym("v-sha1su1"), m0, m3], __th_2);
+  } else {
+    return a1;
+  }
+}
+
+/** Tail-recursively emit all 20 4-round ARMv8 SHA-1 groups (rounds 0..79). */
+// local
+function xaA64Sha1Groups(acc, g) {
+  if ((g >= 20n)) {
+    return acc;
+  } else {
+    return xaA64Sha1Groups(xaA64Sha1Group(acc, g), (g + 1n));
+  }
+}
+
+/** Emit the frameless ARMv8.0-Crypto multi-block SHA-1 leaf at label `lbl`; zeroes scratch vector regs before ret. */
+function xaA64Sha1HwIr(lbl) {
+  const a0 = (() => {
+    const __th_1 = [[sym("lbl"), lbl]];
+    const __th_2 = cons([sym("cmp-i"), 2n, 0n], __th_1);
+    return cons([sym("bcond"), "le", ".La_sha1_done"], __th_2);
+  })();
+  const a1 = xaA64Sha1K(xaA64Sha1K(xaA64Sha1K(xaA64Sha1K(a0, 16n, 31129n, 23170n), 17n, 60321n, 28377n), 18n, 48348n, 36635n), 19n, 49622n, 51810n);
+  const a2 = (() => {
+    const __th_1 = a1;
+    const __th_2 = cons([sym("movz"), 3n, 0n, 0n], __th_1);
+    const __th_3 = cons([sym("ldr-q"), 0n, 0n, 0n], __th_2);
+    const __th_4 = cons([sym("ldr-s"), 1n, 0n, 16n], __th_3);
+    const __th_5 = cons([sym("lbl"), ".La_sha1_blk"], __th_4);
+    const __th_6 = cons([sym("v-mov"), 20n, 0n], __th_5);
+    const __th_7 = cons([sym("v-mov"), 21n, 1n], __th_6);
+    const __th_8 = cons([sym("ldr-q"), 4n, 1n, 0n], __th_7);
+    const __th_9 = cons([sym("v-rev32"), 4n, 4n], __th_8);
+    const __th_10 = cons([sym("ldr-q"), 5n, 1n, 16n], __th_9);
+    const __th_11 = cons([sym("v-rev32"), 5n, 5n], __th_10);
+    const __th_12 = cons([sym("ldr-q"), 6n, 1n, 32n], __th_11);
+    const __th_13 = cons([sym("v-rev32"), 6n, 6n], __th_12);
+    const __th_14 = cons([sym("ldr-q"), 7n, 1n, 48n], __th_13);
+    const __th_15 = cons([sym("v-rev32"), 7n, 7n], __th_14);
+    return cons([sym("add-i"), 1n, 1n, 64n], __th_15);
+  })();
+  const a3 = (() => {
+    const __th_1 = xaA64Sha1Groups(a2, 0n);
+    const __th_2 = cons([sym("v-add"), sym("s4"), 0n, 0n, 20n], __th_1);
+    const __th_3 = cons([sym("v-add"), sym("s4"), 1n, 1n, 21n], __th_2);
+    const __th_4 = cons([sym("subs-i"), 2n, 2n, 1n], __th_3);
+    const __th_5 = cons([sym("bcond"), "ne", ".La_sha1_blk"], __th_4);
+    const __th_6 = cons([sym("str-q"), 0n, 0n, 0n], __th_5);
+    return cons([sym("str-s"), 1n, 0n, 16n], __th_6);
+  })();
+  return reverse(
+    (() => {
+      const __th_1 = xaA64aeZeroVregs(a3, [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 16n, 17n, 18n, 19n, 20n, 21n]);
+      const __th_2 = cons([sym("lbl"), ".La_sha1_done"], __th_1);
+      return cons([sym("ret")], __th_2);
+    })()
+  );
 }
 

@@ -699,7 +699,9 @@
              (_r4 (l3/l3-call! sess (jn (list "L3_RANDN" kn seed (fx+ 23 (fx* l 8)) 1.0 0.05))))
              (pr (synth-attn-projs! sess (attn-specs c) (ep8traincfg-rank tcfg) zmap seed (fx+ 100 (fx* l 100)) nil))
              (rtr-f (alloc! sess "f32" (fx* ne d)))
-             (_rr (l3/l3-call! sess (jn (list "L3_RANDN" rtr-f seed (fx+ 500 (fx* l 16)) 0.0 0.5))))
+             ;; Xavier-safe router init: preserves 0.5 for small D<=256 unit tests, uses Qwen3 initializer_range=0.02 at D>256 to prevent FP32 softmax underflow collapse.
+             (rtr-std (if (fx<= d 256) 0.5 0.02))
+             (_rr (l3/l3-call! sess (jn (list "L3_RANDN" rtr-f seed (fx+ 500 (fx* l 16)) 0.0 rtr-std))))
              (rtr-o (alloc! sess "f32" (fx* ne d)))
              (_ro (must "copy synth rtr" (xf/xf-cast! sess rtr-f rtr-o (fx* ne d))))
              (rtr-b (alloc! sess "bf16" (fx* ne d)))

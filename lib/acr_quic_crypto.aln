@@ -15,6 +15,9 @@
     quic-aead-encrypt quic-aead-decrypt quic-aead-seal quic-aead-open quic-key-len quic-packet-keys quic-ku-secret
     quic-next-app-secret quic-aead-conf-limit quic-aead-integ-limit quic-hkdf-label quic-suite-for-key
     quic-secret-len-ok quic-transcript-hash unprotect-raw-any-for
+    QSlotKeys make-qslotkeys qslotkeys-cipher qslotkeys-sec-slot qslotkeys-key-slot qslotkeys-iv qslotkeys-hp-slot
+    quic-slot-keys-from-secret quic-slot-ku-next! quic-slot-aead-seal quic-slot-aead-open quic-slot-aes128-hp
+    quic-slot-keys-wipe!
     UnmaskedShort make-unmaskedshort unmaskedshort-pn unmaskedshort-hdr unmaskedshort-ct-off unmaskedshort-b0
     unmask-short-cipher open-short-unmasked
     protect-short-raw protect-long-raw unprotect-raw unprotect-raw-any
@@ -186,6 +189,63 @@
 
   ;; TLS 1.3 Transcript-Hash of msgs under the suite's hash (SHA-384 for TLS_AES_256_GCM_SHA384, else SHA-256).
   (def quic-transcript-hash ((cipher i64) (msgs str)) -> str (tc/tls-th cipher msgs))
+
+  ;; Zero-GC-residue 1-RTT packet protection key set backed by non-moving SecretSlots (zero !ffi needed).
+  (struct QSlotKeys (cipher i64) (sec-slot i64) (key-slot i64) (iv str) (hp-slot i64))
+
+  ;; RFC 8446 / 9001 HkdfLabel wire encoding for secret-slot-hkdf-expand / -iv12.
+  (def- quic-slot-hkdf-info ((out-len i64) (label str)) -> str
+    (let ((full (cat "tls13 " label)))
+      (cat (bytes-byte (fxand (fxshr out-len 8) 255)) (bytes-byte (fxand out-len 255))
+           (bytes-byte (len full)) full (bytes-byte 0))))
+
+  ;; SecretSlot AEAD alg ID matching a QUIC TLS 1.3 cipher suite.
+  (def- quic-slot-alg ((cipher i64)) -> i64
+    (cond ((fx= cipher (cipher-aes-128-gcm)) 1) ((fx= cipher (cipher-aes-256-gcm)) 2) (t 3)))
+
+  ;; Derive 1-RTT QSlotKeys (sec-slot, key-slot, 12-B iv, hp-slot) directly into non-moving SecretSlots.
+  (def quic-slot-keys-from-secret ((cipher i64) (secret str)) -> QSlotKeys
+    (let* ((halg (if (fx= (len secret) 48) 2 1))
+           (kl (quic-key-len cipher))
+           (ss (secret-slot-from-bytes secret))
+           (ks (secret-slot-hkdf-expand halg ss (quic-slot-hkdf-info kl "quic key") kl))
+           (iv (secret-slot-hkdf-iv12 halg ss (quic-slot-hkdf-info 12 "quic iv")))
+           (hs (secret-slot-hkdf-expand halg ss (quic-slot-hkdf-info kl "quic hp") kl)))
+      (make-qslotkeys cipher ss ks iv hs)))
+
+  ;; RFC 9001 Section 6.1 Key Update directly SecretSlot -> SecretSlot; wipes previous sec-slot and key-slot.
+  (def quic-slot-ku-next! ((sk QSlotKeys)) -> QSlotKeys
+    (let* ((cipher (qslotkeys-cipher sk))
+           (old-ss (qslotkeys-sec-slot sk))
+           (old-ks (qslotkeys-key-slot sk))
+           (hl (if (fx= cipher (cipher-aes-256-gcm)) 48 32))
+           (halg (if (fx= hl 48) 2 1))
+           (kl (quic-key-len cipher))
+           (nss (secret-slot-hkdf-expand halg old-ss (quic-slot-hkdf-info hl "quic ku") hl))
+           (nks (secret-slot-hkdf-expand halg nss (quic-slot-hkdf-info kl "quic key") kl))
+           (niv (secret-slot-hkdf-iv12 halg nss (quic-slot-hkdf-info 12 "quic iv")))
+           (_w1 (if (fx> old-ks 0) (secret-slot-wipe! old-ks) nil))
+           (_w2 (if (fx> old-ss 0) (secret-slot-wipe! old-ss) nil)))
+      (make-qslotkeys cipher nss nks niv (qslotkeys-hp-slot sk))))
+
+  ;; Seal a QUIC packet payload reading the AEAD key directly from QSlotKeys (zero GC key copy).
+  (def quic-slot-aead-seal ((sk QSlotKeys) (nonce str) (aad str) (pt str)) -> str
+    (secret-slot-aead-seal (quic-slot-alg (qslotkeys-cipher sk)) (qslotkeys-key-slot sk) nonce aad pt))
+
+  ;; Open a QUIC packet payload reading the AEAD key directly from QSlotKeys; nil on auth failure.
+  (def quic-slot-aead-open ((sk QSlotKeys) (nonce str) (aad str) (ct str)) -> (? str)
+    (secret-slot-aead-open (quic-slot-alg (qslotkeys-cipher sk)) (qslotkeys-key-slot sk) nonce aad ct))
+
+  ;; Compute 5-byte AES-128-ECB QUIC header protection mask directly from QSlotKeys hp-slot.
+  (def quic-slot-aes128-hp ((sk QSlotKeys) (sample str)) -> str
+    (sub (secret-slot-aes128-ecb (qslotkeys-hp-slot sk) sample) 0 5))
+
+  ;; Deterministically zeroize (store-rel + fence) all SecretSlots in QSlotKeys.
+  (def quic-slot-keys-wipe! ((sk QSlotKeys)) -> bool
+    (let ((_1 (if (fx> (qslotkeys-key-slot sk) 0) (secret-slot-wipe! (qslotkeys-key-slot sk)) nil))
+          (_2 (if (fx> (qslotkeys-sec-slot sk) 0) (secret-slot-wipe! (qslotkeys-sec-slot sk)) nil))
+          (_3 (if (fx> (qslotkeys-hp-slot sk) 0) (secret-slot-wipe! (qslotkeys-hp-slot sk)) nil)))
+      t))
 
   ;; Packet protection suite for keys of key's length negotiated as cipher: a 16-byte key is AES-128-GCM (Initial
   ;; keys are always AES-128-GCM), a 32-byte key AES-256-GCM when that suite was negotiated, else ChaCha20-Poly1305.
