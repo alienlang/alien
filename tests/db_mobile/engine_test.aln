@@ -1471,14 +1471,76 @@
                       (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
                                        (mk-admm-bytes nil 1 2 (list mt-tnull)))) 2))))))))))
 
-;; Group 8: Round-4 regressions (SyncLocal 1 MiB migration limit, PubNone on load/replay, exact peak windows, pk/ver).
+;; Round-5 regressions: premature eng-finish-open-phase / stale eng-load-row-segment log-gap guards, and canonical
+;; type-alias ('int/'real/'text) migration replay parity.
+(def- check-open-phase-and-type-alias () -> bool
+  (let* ((c0 (dbt/make-coldef "id" 'int nil ""))
+         (c1 (dbt/make-coldef "title" 'text t ""))
+         (c2 (dbt/make-coldef "tag2" 'text t ""))
+         (c3 (dbt/make-coldef "tag3" 'str t ""))
+         (sc0 (dbt/make-tableschema 1 "notes" 1 "id" (list c0 c1) nil 'local))
+         (cids0 (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
+         (lims0 (vec-set (vec-make 2 (val/col-limit-none)) 1 (val/col-limit-bytes 64)))
+         (mt0 (val/make-mobiletable sc0 cids0 lims0 (val/SyncLocal) nil 0))
+         (sc3 (dbt/make-tableschema 1 "notes" 3 "id" (list (dbt/make-coldef "id" 'i64 nil "")
+                                                           (dbt/make-coldef "title" 'str t "")
+                                                           (dbt/make-coldef "tag2" 'str t "") c3) nil 'local))
+         (cids3 (vec-set (vec-set (vec-set (vec-set (vec-make 4 0) 0 1) 1 2) 2 3) 3 4))
+         (lims3 (vec-set (vec-set (vec-set (vec-make 4 (val/col-limit-none)) 1 (val/col-limit-bytes 64))
+                                  2 (val/col-limit-bytes 32)) 3 (val/col-limit-bytes 32)))
+         (mt3 (val/make-mobiletable sc3 cids3 lims3 (val/SyncLocal) nil 0)))
+    (match (en/eng-create (list mt0) 1 2 2 2097152 0 7 "SALT0001")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let* ((e0 (en/createresult-engine cr))
+              (gen-b (en/createresult-genesis-bytes cr))
+              (logs-gap (list (sg/make-logentry 2 "log-2.adml" "SALT0002" 10 0)))
+              (lsz-gap (put (map) 2 36))
+              (logs-2 (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 5)
+                            (sg/make-logentry 2 "log-2.adml" "SALT0002" 6 0)))
+              (lsz-2 (put (put (map) 1 100) 2 36)))
+         (and ;; 1. Un-loaded checkpoint gap (log-2 first-lsn=10) rejects premature eng-finish-open-phase (6) & cut=0 seg (12):
+              (match (en/eng-ckpt-start e0 1 4000000)
+                ((res/Err _) nil)
+                ((res/Ok ck0)
+                 (match (en/eng-open-for-recovery gen-b 0 2 "SALT0002" logs-gap (en/engine-listed-segs e0)
+                          lsz-gap 2 1 1 2 nil)
+                   ((res/Err _) nil)
+                   ((res/Ok ro-gap)
+                    (and (fx= (err-code (en/eng-finish-open-phase ro-gap)) 6)
+                         (fx= (err-code (en/eng-load-row-segment ro-gap (en/ckptstartresult-seg-bytes ck0))) 12))))))
+              ;; 2. Un-replayed multi-log chain (next-lsn=1 < active log-2 first-lsn=6) rejects eng-finish-open-phase (6):
+              (match (en/eng-open-for-recovery gen-b 0 2 "SALT0002" logs-2 (en/engine-listed-segs e0)
+                       lsz-2 2 1 0 2 nil)
+                ((res/Err _) nil)
+                ((res/Ok ro-2) (fx= (err-code (en/eng-finish-open-phase ro-2)) 6)))
+              ;; 3. Migration adding 'text alias col then replaying subsequent ADSC ('str) migration succeeds (0)!
+              (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e0)
+                       (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)
+                ((res/Err _) nil)
+                ((res/Ok ro)
+                 (match (en/eng-migrate-add-nullable-col ro 1 c2 3 (val/col-limit-bytes 32) 4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok sm)
+                    (match (en/eng-on-append-ok (en/stageresult-engine sm) 1)
+                      ((res/Err _) nil)
+                      ((res/Ok am)
+                       (match (en/eng-on-flush-ok am 1)
+                         ((res/Err _) nil)
+                         ((res/Ok fm)
+                          (fx= (err-code (en/eng-apply-replay-frame fm (lg/ADML-OP-MIGRATE) 2
+                                           (mk-admm-bytes nil 1 3 (list mt3)))) 0)))))))))))))))
+
+;; Group 8: Round-4/5 regressions (SyncLocal 1 MiB migration, PubNone, exact peak windows, pk/ver, open-phase, aliases).
 (def- g-c4-regressions () -> bool
   (and (chk "SyncLocal 1 MiB migration limit & PubNone guard on load-row-segment and apply-replay-frame"
             (check-local-row-max-and-pending))
        (chk "exact windows for eng-create est, finish-mig-stage mig-open-pk, & replay write/mig/load peaks"
             (check-exact-peak-windows))
        (chk "target pk-col change, target table-version mismatch, and genesis checkpoint-id != 0 rejected"
-            (check-pkcol-sver-gencid))))
+            (check-pkcol-sver-gencid))
+       (chk "premature finish-open-phase, stale segment cut gap, and 'int/'text alias migration replay"
+            (check-open-phase-and-type-alias))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
