@@ -1738,7 +1738,7 @@ public final class AlienTouchHost implements AutoCloseable {
     /** Wave 13B: Gated direct single-buffer AMBP apply enforcing universal (epoch, seq) > wm. */
     public int applyDirectAmbpGated(byte[] ambp) {
         checkOwnerAndOpen();
-        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (turnInProgress || applyInProgress) return AmProtocol.AM_ERR_BUSY;
         if (ambp == null || ambp.length < AmProtocol.AM_AMBP_HDR_SIZE) return AmProtocol.AM_ERR_INVALID;
         long[] epochSeq = new long[2];
         int rc = AlienJniBridge.nativeAmbsAdmitDirect(handle, ambp, epochSeq);
@@ -1758,14 +1758,13 @@ public final class AlienTouchHost implements AutoCloseable {
         } finally {
             applyInProgress = false;
         }
-        AlienJniBridge.nativeAmbsCommitDirect(handle, epochSeq[0], epochSeq[1]);
-        return AmProtocol.AM_OK;
+        return AlienJniBridge.nativeAmbsCommitDirect(handle, epochSeq[0], epochSeq[1]);
     }
 
     /** Wave 13B: Multi-chunk AMBS v2 transport with envelope-vs-AMBP binding & atomic apply. */
     public int applyAmbsChunk(byte[] chunk) {
         checkOwnerAndOpen();
-        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (turnInProgress || applyInProgress) return AmProtocol.AM_ERR_BUSY;
         if (chunk == null || chunk.length == 0) return AmProtocol.AM_ERR_INVALID;
         long[] epochSeq = new long[2];
         int rc = AlienJniBridge.nativeAmbsFeedChunk(handle, chunk, epochSeq);
@@ -1792,8 +1791,7 @@ public final class AlienTouchHost implements AutoCloseable {
         } finally {
             applyInProgress = false;
         }
-        AlienJniBridge.nativeAmbsCommitCompleted(handle, epochSeq[0], epochSeq[1]);
-        return AmProtocol.AM_OK;
+        return AlienJniBridge.nativeAmbsCommitCompleted(handle, epochSeq[0], epochSeq[1]);
     }
 
     /** Wave 14C: Initialize lazy variable-height LazyList (zero AM_SLAB_WIDGET growth). */
