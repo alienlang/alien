@@ -157,6 +157,7 @@ extern u8 mbox[MBOX_LEN];
 extern volatile u32 sched_lock, print_lock;
 extern volatile u64 flag_leaks;
 extern u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
+extern u64 g_max_vcpu_tsc_skew_us;
 extern u64 kernel_pml4[512], kernel_pdpt[512];
 void *memset(void *dst, int byte, size_t len);
 void *memcpy(void *dst, const void *src, size_t len);
