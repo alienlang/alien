@@ -156,10 +156,15 @@ static inline void a64_spin_unlock(a64_spinlock_t *lk) {
 }
 
 static inline uint32_t a64_cpu_id(void) {
-  uint64_t mpidr = 0ULL;
-  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-  uint32_t id = (uint32_t)(mpidr & 0xffULL);
-  return (id < A64_MAX_CPUS) ? id : 0U;
+  uint64_t id = 0ULL;
+  __asm__ volatile("mrs %0, tpidr_el1" : "=r"(id));
+  if (id >= A64_MAX_CPUS) {
+    /* Fail closed on invalid per-CPU ID rather than aliasing CPU 0's domain identity. */
+    for (;;) {
+      __asm__ volatile("wfe");
+    }
+  }
+  return (uint32_t)id;
 }
 
 typedef struct {
@@ -179,6 +184,7 @@ int64_t a64_alloc_dom_gen(void);
 
 /* GICv3 (gicv3_a64.c) */
 void a64_gicv3_init(void);
+void a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot);
 void a64_gicv3_send_sgi0(uint64_t target_mask);
 uint32_t a64_gicv3_ack(void);
 void a64_gicv3_eoi(uint32_t intid);
@@ -186,6 +192,7 @@ int  a64_gicv3_intid_allowed(uint32_t caller_slot, uint32_t intid);
 
 /* VirtIO-MMIO (virtio_mmio_a64.c) */
 int  a64_virtio_probe_all(void);
+int  a64_virtio_bind_blk_role(uint32_t cand_idx, uint64_t sector0_magic_le);
 void a64_virtio_reset_and_quarantine(uint32_t slot_idx);
 int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint64_t op, uint64_t a1, uint64_t a2);
 
