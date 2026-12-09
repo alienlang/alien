@@ -16,13 +16,13 @@
 (module touch.aot_wasm32_stubs
   (import touch.aot_wasm32_enc :as we)
   (export build-local-trap-fn build-local-obj-ptr-fn build-local-mk-pair-fn
-          build-local-mk-vec-fn build-local-car-fn build-local-cdr-fn
+          build-local-mk-vec-fn build-local-mk-vec-n-fn build-local-car-fn build-local-cdr-fn
           build-local-vec-get-fn build-local-vec-len-fn build-local-struct-get-fn
           build-local-vec-push-fn build-local-vec-set-fn build-local-mk-struct-fn
           build-local-struct-tag-of-fn build-local-struct-pred-fn
           build-local-str-byte-len-fn build-local-str-eq-fn build-local-str-cat-fn
           build-local-str-from-int-fn build-local-const-str-fn
-          build-local-enter-fn build-local-arith-fn)
+          build-local-mk-effect-fn build-local-enter-fn build-local-arith-fn)
 
   ;; Byte-stream builder helpers using !strbuf directly (zero intermediate lists).
   (def- op! ((sb !strbuf) (code i64)) -> !strbuf (strbuf-push-byte! sb code))
@@ -290,6 +290,29 @@
                                      (we/OP-CALL) fn-mk-vec) (we/OP-END))))
       (wrap-fn locs (strbuf-to-str s25))))
 
+  ;; Helper 28b: store n operand-stack elements into aot_sp and delegate to __w_mk_vec.
+  (def- emit-vec-n-stores! ((sb !strbuf) (sp-loc i64) (i i64) (n i64)) -> !strbuf
+    (if (>= i n)
+      sb
+      (emit-vec-n-stores!
+        (mem! (opu! (opu! sb (we/OP-LOCAL-GET) sp-loc) (we/OP-LOCAL-GET) (+ 2 i))
+              (we/OP-I64-STORE) 3 (* i 8))
+        sp-loc (+ i 1) n)))
+
+  ;; Fixed-arity operand-stack vec constructor __w_mk_vec_n(ctx:i32, err:i32, e0..e{n-1}:i64) -> i64.
+  (def build-local-mk-vec-n-fn ((fn-mk-vec i64) (n i64)) -> str
+    (let* ((sp-loc (+ 2 n))
+           (locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I32))))
+           ((s0 !strbuf) (opu! (opu! (strbuf-new 96) (we/OP-GLOBAL-GET) 1) (we/OP-LOCAL-SET) sp-loc))
+           ((s1 !strbuf) (emit-vec-n-stores! s0 sp-loc 0 n))
+           ((s2 !strbuf) (op! (opu! (opu! (ops! (opu! (opu! s1 (we/OP-LOCAL-GET) 0)
+                                                      (we/OP-LOCAL-GET) sp-loc)
+                                                (we/OP-I32-CONST) n)
+                                          (we/OP-LOCAL-GET) 1)
+                                    (we/OP-CALL) fn-mk-vec)
+                              (we/OP-END))))
+      (wrap-fn locs (strbuf-to-str s2))))
+
   ;; Shared pair field accessor: field-off = 8 (car) or 16 (cdr).
   (def- build-pair-acc ((fn-obj-ptr i64) (fn-fallback i64) (field-off i64)) -> str
     (let* ((locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I32))))
@@ -312,14 +335,23 @@
   (def build-local-car-fn ((fn-obj-ptr i64) (fn-car i64)) -> str (build-pair-acc fn-obj-ptr fn-car 8))
   (def build-local-cdr-fn ((fn-obj-ptr i64) (fn-cdr i64)) -> str (build-pair-acc fn-obj-ptr fn-cdr 16))
 
-  ;; Helper 31: __w_vec_get(ctx:i32, v:i64, idx:i64, err:i32) -> i64.
+  ;; Emit fixnum check on 1 local returning __w_trap(ctx, err, -1) on failure.
+  (def- emit-ret-chk-fx1! ((sb !strbuf) (fn-trap i64) (la i64)) -> !strbuf
+    (let* (((s1 !strbuf) (opu! (op! (opi64! (op! (opi64! (opu! sb (we/OP-LOCAL-GET) la) 7)
+                                                 (we/OP-I64-AND)) 0) (we/OP-I64-NE)) (we/OP-IF) 64)))
+      (op! (op! (opu! (ops! (opu! (opu! s1 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1) (we/OP-I32-CONST) -1)
+                      (we/OP-CALL) fn-trap) (we/OP-RETURN)) (we/OP-END))))
+
+  ;; Helper 31: __w_vec_get(ctx:i32, err:i32, v:i64, idx_val:i64) -> i64.
+  ;; Checks tagged fixnum index once inside the helper so callers avoid per-site trap/shift bloat.
   ;; Locals: 4=p(i32), 5=plen(i32).
-  (def build-local-vec-get-fn ((fn-obj-ptr i64) (fn-vec-get i64)) -> str
+  (def build-local-vec-get-fn ((fn-obj-ptr i64) (fn-vec-get i64) (fn-trap i64)) -> str
     (let* ((locs (cat (we/u32-leb 1) (we/u32-leb 2) (bytes-byte (we/VAL-I32))))
-           ((s0 !strbuf) (strbuf-new 160))
+           ((s0a !strbuf) (emit-ret-chk-fx1! (strbuf-new 192) fn-trap 3))
+           ((s0 !strbuf) (opu! (op! (opi64! (opu! s0a (we/OP-LOCAL-GET) 3) 3) (we/OP-I64-SHR-S)) (we/OP-LOCAL-SET) 3))
            ((s1 !strbuf) (opu! s0 (we/OP-BLOCK) 64))
            ;; p = __w_obj_ptr(ctx, v, 3); if !p br $slow
-           ((s2 !strbuf) (opu! (op! (opu! (opu! (ops! (opu! (opu! s1 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
+           ((s2 !strbuf) (opu! (op! (opu! (opu! (ops! (opu! (opu! s1 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 2)
                                                       (we/OP-I32-CONST) 3) (we/OP-CALL) fn-obj-ptr)
                                           (we/OP-LOCAL-TEE) 4) (we/OP-I32-EQZ)) (we/OP-BR-IF) 0))
            ;; plen = load32(p + 4); if (plen & 7) != 0 br $slow
@@ -327,19 +359,19 @@
                                                 (we/OP-LOCAL-TEE) 5) (we/OP-I32-CONST) 7) (we/OP-I32-AND))
                                (we/OP-BR-IF) 0))
            ;; if idx <u (i64)(plen >> 3) => load64(p + 8 + ((i32)idx << 3))
-           ((s4 !strbuf) (opu! (op! (op! (op! (ops! (opu! (opu! s3 (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 5)
+           ((s4 !strbuf) (opu! (op! (op! (op! (ops! (opu! (opu! s3 (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 5)
                                                     (we/OP-I32-CONST) 3) (we/OP-I32-SHR-U))
                                          (we/OP-I64-EXTEND-I32-U))
                                     (we/OP-I64-LT-U)) (we/OP-IF) 64))
-           ((s5 !strbuf) (op! (op! (mem! (op! (op! (ops! (op! (opu! (opu! s4 (we/OP-LOCAL-GET) 4) (we/OP-LOCAL-GET) 2)
+           ((s5 !strbuf) (op! (op! (mem! (op! (op! (ops! (op! (opu! (opu! s4 (we/OP-LOCAL-GET) 4) (we/OP-LOCAL-GET) 3)
                                                               (we/OP-I32-WRAP-I64))
                                                          (we/OP-I32-CONST) 3) (we/OP-I32-SHL)) (we/OP-I32-ADD))
                                          (we/OP-I64-LOAD) 3 8)
                                    (we/OP-RETURN)) (we/OP-END)))
            ;; $slow: env.am_rt_vec_get(ctx, v, idx, err)
            ((s6 !strbuf) (op! (opu! (opu! (opu! (opu! (opu! (op! s5 (we/OP-END))
-                                                            (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
-                                                (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 3)
+                                                            (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 2)
+                                                (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 1)
                                     (we/OP-CALL) fn-vec-get) (we/OP-END))))
       (wrap-fn locs (strbuf-to-str s6))))
 
@@ -487,20 +519,23 @@
                                      (we/OP-CALL) fn-vec-push) (we/OP-END))))
       (wrap-fn locs (strbuf-to-str s11))))
 
-  ;; Inline __w_vec_set(ctx:i32, v:i64, idx:i64, val:i64, err:i32) -> i64.
+  ;; Inline __w_vec_set(ctx:i32, err:i32, v:i64, idx_val:i64, val:i64) -> i64.
+  ;; Checks tagged fixnum index once inside the helper so callers avoid slot traffic and per-site traps.
   ;; Locals: 5=p, 6=plen, 7=arena, 8=base, 9=cap, 10=used, 11=tot, 12=dst, 13=i (9 i32), 14=work (1 i64).
-  (def build-local-vec-set-fn ((fn-obj-ptr i64) (fn-vec-set i64)) -> str
+  (def build-local-vec-set-fn ((fn-obj-ptr i64) (fn-vec-set i64) (fn-trap i64)) -> str
     (let* ((locs (cat (we/u32-leb 2) (we/u32-leb 9) (bytes-byte (we/VAL-I32))
                       (we/u32-leb 1) (bytes-byte (we/VAL-I64))))
-           ((s0 !strbuf) (opu! (strbuf-new 320) (we/OP-BLOCK) 64))
-           ((s1 !strbuf) (opu! (op! (opu! (opu! (ops! (opu! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
+           ((s0a !strbuf) (emit-ret-chk-fx1! (strbuf-new 352) fn-trap 3))
+           ((s0b !strbuf) (opu! (op! (opi64! (opu! s0a (we/OP-LOCAL-GET) 3) 3) (we/OP-I64-SHR-S)) (we/OP-LOCAL-SET) 3))
+           ((s0 !strbuf) (opu! s0b (we/OP-BLOCK) 64))
+           ((s1 !strbuf) (opu! (op! (opu! (opu! (ops! (opu! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 2)
                                                       (we/OP-I32-CONST) 3) (we/OP-CALL) fn-obj-ptr)
                                           (we/OP-LOCAL-TEE) 5) (we/OP-I32-EQZ)) (we/OP-BR-IF) 0))
            ((s2 !strbuf) (opu! (op! (ops! (opu! (mem! (opu! s1 (we/OP-LOCAL-GET) 5) (we/OP-I32-LOAD) 2 4)
                                                 (we/OP-LOCAL-TEE) 6) (we/OP-I32-CONST) 7) (we/OP-I32-AND))
                                (we/OP-BR-IF) 0))
            ;; if idx >=u (i64)(plen >> 3) || (plen >> 3) >u 65535 br $slow
-           ((s3 !strbuf) (opu! (op! (op! (op! (ops! (opu! (opu! s2 (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 6)
+           ((s3 !strbuf) (opu! (op! (op! (op! (ops! (opu! (opu! s2 (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 6)
                                                     (we/OP-I32-CONST) 3) (we/OP-I32-SHR-U)) (we/OP-I64-EXTEND-I32-U))
                                     (we/OP-I64-GE-U)) (we/OP-BR-IF) 0))
            ((s4 !strbuf) (opu! (op! (ops! (op! (ops! (opu! s3 (we/OP-LOCAL-GET) 6) (we/OP-I32-CONST) 3)
@@ -519,16 +554,16 @@
            ((s7 !strbuf) (emit-arena-alloc! s6 7 8 9 10 12 11 6 14 3))
            ((s8 !strbuf) (emit-copy64-loop! s7 5 8 12 8 6 13))
            ;; dst[8 + ((i32)idx << 3)] = val
-           ((s9 !strbuf) (mem! (opu! (op! (op! (ops! (op! (opu! (opu! s8 (we/OP-LOCAL-GET) 12) (we/OP-LOCAL-GET) 2)
+           ((s9 !strbuf) (mem! (opu! (op! (op! (ops! (op! (opu! (opu! s8 (we/OP-LOCAL-GET) 12) (we/OP-LOCAL-GET) 3)
                                                           (we/OP-I32-WRAP-I64))
                                                      (we/OP-I32-CONST) 3) (we/OP-I32-SHL)) (we/OP-I32-ADD))
-                                     (we/OP-LOCAL-GET) 3) (we/OP-I64-STORE) 3 8))
+                                     (we/OP-LOCAL-GET) 4) (we/OP-I64-STORE) 3 8))
            ((s10 !strbuf) (op! (op! (opi64! (op! (opu! s9 (we/OP-LOCAL-GET) 12) (we/OP-I64-EXTEND-I32-U)) 3)
                                     (we/OP-I64-OR)) (we/OP-RETURN)))
            ((s11 !strbuf) (op! (opu! (opu! (opu! (opu! (opu! (opu! (op! s10 (we/OP-END))
-                                                                   (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
-                                                       (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 3)
-                                           (we/OP-LOCAL-GET) 4)
+                                                                   (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 2)
+                                                       (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 4)
+                                           (we/OP-LOCAL-GET) 1)
                                      (we/OP-CALL) fn-vec-set) (we/OP-END))))
       (wrap-fn locs (strbuf-to-str s11))))
 
@@ -742,20 +777,23 @@
            ((s6 !strbuf) (opu! (op! (opi64! (opu! s5 (we/OP-LOCAL-GET) 14) 10) (we/OP-I64-MUL)) (we/OP-LOCAL-SET) 14)))
       (op! (op! (opu! s6 (we/OP-BR) 0) (we/OP-END)) (we/OP-END))))
 
-  ;; Inline __w_str_from_int(ctx:i32, n:i64, err:i32) -> i64.
+  ;; Inline __w_str_from_int(ctx:i32, err:i32, n_val:i64) -> i64.
+  ;; Checks tagged fixnum once inside the helper so callers avoid per-site trap/shift bloat.
   ;; Locals: 3=neg, 4=slen, 5=aligned, 6=alloc, 7=arena, 8=base, 9=cap, 10=used, 11=dst, 12=pos (10 i32),
   ;;         13=mag, 14=tmp, 15=work (3 i64).
-  (def build-local-str-from-int-fn ((fn-from-int i64)) -> str
+  (def build-local-str-from-int-fn ((fn-from-int i64) (fn-trap i64)) -> str
     (let* ((locs (cat (we/u32-leb 2) (we/u32-leb 10) (bytes-byte (we/VAL-I32))
                       (we/u32-leb 3) (bytes-byte (we/VAL-I64))))
-           ((s0 !strbuf) (opu! (strbuf-new 384) (we/OP-BLOCK) 64))
+           ((s0a !strbuf) (emit-ret-chk-fx1! (strbuf-new 416) fn-trap 2))
+           ((s0b !strbuf) (opu! (op! (opi64! (opu! s0a (we/OP-LOCAL-GET) 2) 3) (we/OP-I64-SHR-S)) (we/OP-LOCAL-SET) 2))
+           ((s0 !strbuf) (opu! s0b (we/OP-BLOCK) 64))
            ;; Guard I_MOB range: ((n << 5) >>_s 5) == n
-           ((s1 !strbuf) (opu! (op! (opu! (op! (opi64! (op! (opi64! (opu! s0 (we/OP-LOCAL-GET) 1) 5) (we/OP-I64-SHL)) 5)
-                                               (we/OP-I64-SHR-S)) (we/OP-LOCAL-GET) 1) (we/OP-I64-NE)) (we/OP-BR-IF) 0))
+           ((s1 !strbuf) (opu! (op! (opu! (op! (opi64! (op! (opi64! (opu! s0 (we/OP-LOCAL-GET) 2) 5) (we/OP-I64-SHL)) 5)
+                                               (we/OP-I64-SHR-S)) (we/OP-LOCAL-GET) 2) (we/OP-I64-NE)) (we/OP-BR-IF) 0))
            ;; neg = (n < 0); mag = neg ? (0 - n) : n
-           ((s2 !strbuf) (opu! (op! (opi64! (opu! s1 (we/OP-LOCAL-GET) 1) 0) (we/OP-I64-LT-S)) (we/OP-LOCAL-SET) 3))
-           ((s3 !strbuf) (opu! (op! (opu! (opu! (op! (opu! (opi64! s2 0) (we/OP-LOCAL-GET) 1) (we/OP-I64-SUB))
-                                                (we/OP-LOCAL-GET) 1) (we/OP-LOCAL-GET) 3) (we/OP-SELECT))
+           ((s2 !strbuf) (opu! (op! (opi64! (opu! s1 (we/OP-LOCAL-GET) 2) 0) (we/OP-I64-LT-S)) (we/OP-LOCAL-SET) 3))
+           ((s3 !strbuf) (opu! (op! (opu! (opu! (op! (opu! (opi64! s2 0) (we/OP-LOCAL-GET) 2) (we/OP-I64-SUB))
+                                                (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 3) (we/OP-SELECT))
                                (we/OP-LOCAL-SET) 13))
            ((s7 !strbuf) (emit-decimal-len! s3))
            ;; work = ctx->work - (1 + (i64)(slen >> 4)); if work < 0 br $slow
@@ -792,8 +830,8 @@
            ((s19 !strbuf) (op! (op! (opi64! (op! (opu! s18 (we/OP-LOCAL-GET) 11) (we/OP-I64-EXTEND-I32-U)) 2)
                                     (we/OP-I64-OR)) (we/OP-RETURN)))
            ((s20 !strbuf) (op! (opu! (opu! (opu! (opu! (op! s19 (we/OP-END))
-                                                       (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
-                                           (we/OP-LOCAL-GET) 2) (we/OP-CALL) fn-from-int) (we/OP-END))))
+                                                       (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 2)
+                                           (we/OP-LOCAL-GET) 1) (we/OP-CALL) fn-from-int) (we/OP-END))))
       (wrap-fn locs (strbuf-to-str s20))))
 
   ;; Resolve the cache slot only for the code arena captured by this module's init.
@@ -1018,8 +1056,44 @@
                                    (we/OP-SELECT)) (we/OP-END))))
       (wrap-fn locs (strbuf-to-str c6))))
 
-  ;; Dispatch checked 59-bit arithmetic helper by kind:
-  ;;   0=add 1=sub 2=mul 3=div 4=mod 5=shl 6=shr-a 7=shr-l 8=abs 9=clamp.
+  ;; Compact checked effect constructor __w_mk_effect(ctx:i32, err:i32, kind_val:i64, payload:i64) -> i64.
+  ;; Range-checks the full tagged I_MOB kind in 0..255 (0..2040 tagged) before narrowing to u32 for am_rt_mk_effect.
+  (def build-local-mk-effect-fn ((fn-mk-effect i64) (fn-trap i64)) -> str
+    (let* (((s0 !strbuf) (emit-ret-chk-fx1! (strbuf-new 96) fn-trap 2))
+           ((s1 !strbuf) (opu! s0 (we/OP-LOCAL-GET) 0))
+           ((s2 !strbuf) (op! (op! (opi64! (opu! s1 (we/OP-LOCAL-GET) 2) 3) (we/OP-I64-SHR-S)) (we/OP-I32-WRAP-I64)))
+           ((s3 !strbuf) (op! (op! (opi64! (opu! (ops! s2 (we/OP-I32-CONST) -1) (we/OP-LOCAL-GET) 2) 2048)
+                                   (we/OP-I64-LT-U)) (we/OP-SELECT)))
+           ((s4 !strbuf) (op! (opu! (opu! (opu! s3 (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 1)
+                                    (we/OP-CALL) fn-mk-effect) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s4))))
+
+  ;; Checked 59-bit ordered comparison returning boxed AmVal bool (AM_FALSE=9 / AM_TRUE=17).
+  (def- build-arith-cmp ((fn-trap i64) (wop i64)) -> str
+    (let* (((s0 !strbuf) (emit-ret-chk-fx2! (strbuf-new 64) fn-trap 2 3))
+           ((s1 !strbuf) (op! (op! (opu! (opu! s0 (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 3) wop)
+                              (we/OP-I64-EXTEND-I32-U)))
+           ((s2 !strbuf) (op! (op! (opi64! (op! (opi64! s1 3) (we/OP-I64-SHL)) 9) (we/OP-I64-ADD)) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s2))))
+
+  ;; Checked 59-bit bitwise helper: (ctx:i32, err:i32, a:i64, b:i64) -> i64.
+  (def- build-arith-bit ((fn-trap i64) (wop i64)) -> str
+    (let* (((s0 !strbuf) (emit-ret-chk-fx2! (strbuf-new 64) fn-trap 2 3))
+           ((s1 !strbuf) (op! (op! (opu! (opu! s0 (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 3) wop) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s1))))
+
+  ;; Checked 59-bit mob-min / mob-max helper: (ctx:i32, err:i32, a:i64, b:i64) -> i64.
+  (def- build-arith-minmax ((fn-trap i64) (is-max bool)) -> str
+    (let* (((s0 !strbuf) (emit-ret-chk-fx2! (strbuf-new 64) fn-trap 2 3))
+           ((s1 !strbuf) (opu! (opu! (opu! (opu! s0 (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 3)
+                                     (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 3))
+           ((s2 !strbuf) (op! (op! (op! s1 (if is-max (we/OP-I64-GT-S) (we/OP-I64-LT-S)))
+                                   (we/OP-SELECT)) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s2))))
+
+  ;; Dispatch checked 59-bit arithmetic/comparison/bitwise helper by kind:
+  ;;   0=add 1=sub 2=mul 3=div 4=mod 5=shl 6=shr-a 7=shr-l 8=abs 9=clamp
+  ;;   10=lt 11=le 12=gt 13=ge 14=bit-and 15=bit-or 16=bit-xor 17=min 18=max.
   (def build-local-arith-fn ((fn-trap i64) (kind i64)) -> str
     (cond
       ((= kind 0) (build-arith-addsub fn-trap nil))
@@ -1031,4 +1105,13 @@
       ((= kind 6) (build-arith-shift fn-trap 1))
       ((= kind 7) (build-arith-shift fn-trap 2))
       ((= kind 8) (build-arith-abs fn-trap))
-      (t (build-arith-clamp fn-trap)))))
+      ((= kind 9) (build-arith-clamp fn-trap))
+      ((= kind 10) (build-arith-cmp fn-trap (we/OP-I64-LT-S)))
+      ((= kind 11) (build-arith-cmp fn-trap (we/OP-I64-LE-S)))
+      ((= kind 12) (build-arith-cmp fn-trap (we/OP-I64-GT-S)))
+      ((= kind 13) (build-arith-cmp fn-trap (we/OP-I64-GE-S)))
+      ((= kind 14) (build-arith-bit fn-trap (we/OP-I64-AND)))
+      ((= kind 15) (build-arith-bit fn-trap (we/OP-I64-OR)))
+      ((= kind 16) (build-arith-bit fn-trap (we/OP-I64-XOR)))
+      ((= kind 17) (build-arith-minmax fn-trap nil))
+      (t (build-arith-minmax fn-trap t)))))
