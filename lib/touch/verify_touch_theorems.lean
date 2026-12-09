@@ -3037,13 +3037,35 @@ def touchVarlistWindowStep (count visFirst visEnd ov : Nat) : Bool × Nat × Nat
   if vis > 256 then
     (false, 0, 0)
   else
+    let ovC := Nat.min ov 64
     let rem := 256 - vis
-    let ovTop := Nat.min ov (Nat.min visFirst rem)
-    let ovBot := Nat.min ov (Nat.min (count - visEnd) (rem - ovTop))
+    let ovTop := Nat.min ovC (Nat.min visFirst (rem / 2))
+    let ovBot := Nat.min ovC (Nat.min (count - visEnd) (rem - ovTop))
     (true, visFirst - ovTop, visEnd + ovBot)
 
 def touchStickyPush (gap h : Nat) : Int :=
   if gap < h then (gap : Int) - (h : Int) else 0
+
+-- Exact functional model of am_prim_sticky_header over sorted (id, top, height) sections.
+def touchStickyHeader : List (Int × Int × Int) → Int → Option (Int × Int)
+  | [], _ => none
+  | (id, top, h) :: rest, y =>
+      if y < top then
+        none
+      else
+        match touchStickyHeader rest y with
+        | some p => some p
+        | none =>
+            let push :=
+              match rest with
+              | [] => (0 : Int)
+              | (_, nextTop, _) :: _ =>
+                  if nextTop > y then
+                    let gap := (nextTop - y).toNat
+                    let hc := (if h < 0 then 0 else if h > 2147483647 then 2147483647 else h).toNat
+                    touchStickyPush gap hc
+                  else 0
+            some (id, push)
 
 def touchPrimExtent (x : Int) : Int :=
   if x < 0 then 0 else if x > 1000000000 then 1000000000 else x
@@ -3071,14 +3093,14 @@ def touchPrimKind (s : Nat) : Nat := s % 8
 def touchPrimOffset (s : Nat) : Nat := s / 8
 
 def touchPullStep (phase : Nat) (ev : Nat) : Nat × Nat :=
-  -- ev: 1=DRAG, 2=RELEASE, 3=CANCEL, 4=FINISH, 5=SETTLED
-  if ev == 3 && (phase == 1 || phase == 2) then (4, 0)
-  else if ev == 5 && phase == 4 then (0, 0)
+  -- Exact C11 AmPrimEvent values: 0=DRAG, 1=RELEASE, 2=CANCEL, 3=FINISH, 4=SETTLED
+  if ev == 2 && (phase == 1 || phase == 2) then (4, 0)
+  else if ev == 4 && phase == 4 then (0, 0)
   else (phase, 0)
 
 def touchSwipeStep (phase off : Nat) (ev : Nat) : Nat × Nat :=
-  -- ev: 6=RESET
-  if ev == 6 then (0, 0) else (phase, off)
+  -- Exact C11 AmPrimEvent value: 7=RESET
+  if ev == 7 then (0, 0) else (phase, off)
 
 def touchA11yTapTargetOk (hQ4 : Int) : Bool := decide (hQ4 ≥ 704)
 
@@ -3135,16 +3157,18 @@ theorem touch_varlist_window_covers_visible (pref : Nat → Nat) (count s vp vis
   unfold touchVarlistWindowStep
   have hnot : ¬ (visEnd - visFirst > 256) := by omega
   simp only [hnot, ↓reduceIte]
-  have htop1 : Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))) ≤ visFirst :=
+  have htop1 : Nat.min (Nat.min ov 64) (Nat.min visFirst ((256 - (visEnd - visFirst)) / 2)) ≤ visFirst :=
     Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
-  have htop2 : Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))) ≤ 256 - (visEnd - visFirst) :=
+  have htop2 : Nat.min (Nat.min ov 64) (Nat.min visFirst ((256 - (visEnd - visFirst)) / 2)) ≤
+      (256 - (visEnd - visFirst)) / 2 :=
     Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _)
-  have hbot1 : Nat.min ov (Nat.min (count - visEnd)
-      (256 - (visEnd - visFirst) - Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))))) ≤ count - visEnd :=
+  have hbot1 : Nat.min (Nat.min ov 64) (Nat.min (count - visEnd)
+      (256 - (visEnd - visFirst) - Nat.min (Nat.min ov 64) (Nat.min visFirst ((256 - (visEnd - visFirst)) / 2)))) ≤
+      count - visEnd :=
     Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
-  have hbot2 : Nat.min ov (Nat.min (count - visEnd)
-      (256 - (visEnd - visFirst) - Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))))) ≤
-      256 - (visEnd - visFirst) - Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))) :=
+  have hbot2 : Nat.min (Nat.min ov 64) (Nat.min (count - visEnd)
+      (256 - (visEnd - visFirst) - Nat.min (Nat.min ov 64) (Nat.min visFirst ((256 - (visEnd - visFirst)) / 2)))) ≤
+      256 - (visEnd - visFirst) - Nat.min (Nat.min ov 64) (Nat.min visFirst ((256 - (visEnd - visFirst)) / 2)) :=
     Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _)
   refine ⟨trivial, ?_, ?_, ?_, ?_⟩
   · intro i hi hp1 hp0
@@ -3155,6 +3179,14 @@ theorem touch_varlist_window_covers_visible (pref : Nat → Nat) (count s vp vis
   · intro hne
     omega
 
+-- Concrete C11 vectors (am_varlist_window, AM_LAZY_OVERSCAN_MAX = 64): overscan 40 and 64 keep all of it, and a
+-- larger request is clamped to 64 (uniform 100 q4 rows, count 1000, scroll 50000, viewport 1000 -> rows [500, 510)).
+example : touchVarlistWindowStep 1000 500 510 40 = (true, 460, 550) := by decide
+example : touchVarlistWindowStep 1000 500 510 64 = (true, 436, 574) := by decide
+example : touchVarlistWindowStep 1000 500 510 100 = (true, 436, 574) := by decide
+-- am_prim_sticky_header clamps the pinned section height with extent (INT32_MAX), not 10^9.
+example : touchStickyHeader [(1, 0, 1500000000), (2, 1600000000, 10)] 200000000 = some (1, -100000000) := by decide
+
 theorem touch_varlist_window_rejects_excess_visible (count visFirst visEnd ov : Nat)
     (hex : visEnd - visFirst > 256) :
     touchVarlistWindowStep count visFirst visEnd ov = (false, 0, 0) := by
@@ -3162,12 +3194,14 @@ theorem touch_varlist_window_rejects_excess_visible (count visFirst visEnd ov : 
   simp [hex]
 
 theorem touch_sticky_empty_none (y : Int) :
-    (if (0 : Nat) == 0 then (none : Option (Nat × Int)) else some (0, y)) = none := by
+    touchStickyHeader [] y = none := by
   rfl
 
-theorem touch_sticky_before_first_none (y firstTop : Int) (h : y < firstTop) :
-    (if y < firstTop then (none : Option (Nat × Int)) else some (0, 0)) = none := by
-  simp [h]
+theorem touch_sticky_before_first_none (id firstTop h : Int) (rest : List (Int × Int × Int)) (y : Int)
+    (hlt : y < firstTop) :
+    touchStickyHeader ((id, firstTop, h) :: rest) y = none := by
+  unfold touchStickyHeader
+  simp [hlt]
 
 theorem touch_sticky_push_nonpositive (gap h : Nat) :
     touchStickyPush gap h ≤ 0 := by
@@ -3233,12 +3267,12 @@ theorem touch_sheet_anchor_monotone_all (vp kb peek top : Int) :
   omega
 
 theorem touch_pull_cancel_and_settle (phase : Nat) (h : phase = 1 ∨ phase = 2) :
-    let s1 := touchPullStep phase 3
-    s1 = (4, 0) ∧ touchPullStep s1.1 5 = (0, 0) := by
+    let s1 := touchPullStep phase 2
+    s1 = (4, 0) ∧ touchPullStep s1.1 4 = (0, 0) := by
   rcases h with rfl | rfl <;> decide
 
 theorem touch_swipe_reset_always_idle (phase off : Nat) :
-    touchSwipeStep phase off 6 = (0, 0) := by
+    touchSwipeStep phase off 7 = (0, 0) := by
   simp [touchSwipeStep]
 
 theorem touch_a11y_tap_target_predicate (h : Int) :

@@ -953,6 +953,10 @@
                                (ir/e-load-global (ir/girparam-elem-ty p) (ir/girparam-name p) i-e)
                                nid1)))))))))))
 
+  ;; Element type a global-slice store writes: packed u16 slices store 32-bit words.
+  (def- girparam-store-ty ((p any)) -> sym
+    (let ((ty (ir/girparam-elem-ty p))) (if (eq ty 'u16) 'u32 ty)))
+
   ;; Lowers (shared-at smem idx) shared memory load expression.
   (def- lower-expr-shared-at ((ctx any) (env any) (nid i64) (form any) (args any)) -> (pair sym any)
     (if (not (len2-p args))
@@ -1425,8 +1429,7 @@
                               (ok (list (fast-append pre (list (ir/s-set uname vty ve))) nid1)))))))))))))
           ((eq hd 'put!)
            (lower-store-stmt ctx env nid args "put!" lookup-mut-global-slice
-             ir/girparam-name
-             (lambda (p) (let ((ty (ir/girparam-elem-ty p))) (if (eq ty 'u16) 'u32 ty))) i64 ir/s-store-global
+             ir/girparam-name girparam-store-ty i64 ir/s-store-global
              "put! requires 3 arguments: (put! slice idx val)"
              "put! global slice index must be i64, got "))
           ((eq hd 'shared-put!)
