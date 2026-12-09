@@ -752,9 +752,45 @@ async function main() {
   assert.equal(coldHlc.sync_merges, mergesBefore + 1, "Cold ADML v1 restart preserves HLC sync merges");
   console.log("[PASS] Live Pull-to-Refresh HLC LWW multi-device sync (db_mobile.registers) + cold ADML v1 persistence verified");
 
-  assert.equal(faults.length, 0, "Zero host faults across all 25 flows");
+  // Flow 26: BM25 Top #<id> jump opens the exact matched Photo Detail screen & returns cleanly!
+  const searchInput2 = findNodeId(host, (_id, r) => r.node?.kind === 6 && r.node?.b?.[4] === 11);
+  assert.ok(searchInput2, "BM25 search TextField present after Clear");
+  host.enqueue({ kind: 4, target: searchInput2[0], handler: 11, arg1: 4, arg3: host.epoch(), str: "Kepler" });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  const topJump2 = findBtn(env.mount, "Top #");
+  assert.ok(topJump2, "BM25 search for Kepler renders Top #<id> jump button");
+  const [topJumpId, topJumpRec] = findNodeId(host, (_id, r) => r.el === topJump2);
+  host.enqueue({ kind: 2, target: topJumpId, handler: topJumpRec.node.b[2], arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 1, "BM25 Top #<id> jump pushed Photo Detail screen");
+  host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 0, "AM_EV_NAV_POP dismissed BM25 jumped detail screen");
+  console.log("[PASS] BM25 Top #<id> jump -> Photo Detail -> dismiss verified");
+
+  // Flow 27: Live HLC LWW monotonicity: stale remote timestamp must NOT clobber newer local like!
+  const beforeStale = dbSess1.state();
+  const staleRes = dbSess1.applyFlatJson(JSON.stringify({
+    store: "alienpic_main", mode: "aql", query: "sync_remote:like:0:0:1700000000001:2",
+  }));
+  assert.equal(staleRes.status, 0, "Stale HLC sync_remote handled cleanly");
+  assert.ok(dbSess1.state().likes.includes(0) === beforeStale.likes.includes(0), "Stale remote HLC did not clobber newer like state");
+  console.log("[PASS] Live alienpic_db.wasm HLC LWW monotonicity verified (stale remote rejected)");
+
+  // Flow 28: Multi-term BM25 ranking determinism & empty-query fail-safe!
+  const k1 = dbSess1.search("Kepler", 12);
+  const k2 = dbSess1.search("kepler", 12);
+  assert.ok(k1.ok && k1.count >= 4, "Case-folded BM25 finds all Kepler photos");
+  assert.deepEqual(k1.hits, k2.hits, "BM25 fold-v1 case-folding is 100% deterministic");
+  const emptyRes = dbSess1.search("", 12);
+  assert.equal(emptyRes.count, 0, "Empty BM25 query returns 0 hits safely");
+  console.log("[PASS] Deterministic fold-v1 BM25 case-folding & empty-query safety verified");
+
+  assert.equal(faults.length, 0, "Zero host faults across all 28 flows");
   host.destroy();
-  console.log("[PASS] ALL 25 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
