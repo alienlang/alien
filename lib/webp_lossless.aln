@@ -1,14 +1,18 @@
 ;;; Standalone RIFF/VP8L lossless WebP codec. VP8 and animation are intentionally unsupported.
 
 (module webp_lossless
-  (export webp-lossless-decode webp-lossless-decode-opts webp-lossless-encode webp-lossless-encode-opts)
+  (export webp-lossless-decode webp-lossless-decode-opts webp-16mp-limits
+          webp-lossless-encode webp-lossless-encode-opts)
   (import result :as res)
   (import image :as img)
   (import image_codec :as c)
   (import webp_huffman :as h)
-  (import webp_pixels :as p)
   (import webp_transform :as tr)
   (import webp_encode :as enc)
+
+  ;; Explicit opt-in WebP limits allowing up to 16 Mi pixels / 64 MiB RGBA8 (e.g. 12 MP 4032x3024).
+  (def webp-16mp-limits () -> c/CodecLimits
+    (c/codec-limits-webp 16384 16384 16777216 67108864 67108864 2048 524288))
 
   ;; Verifies a monotonic RIFF chunk walk, including even-byte padding and unique VP8L payload.
   (def- find-chunk ((s str) (n i64) (i i64) (left i64) (start i64) (end i64)) -> (res/Result (pair i64 i64) str)
@@ -25,34 +29,62 @@
                 (find-chunk s n next (fx- left 1) data stop)))
              (t (find-chunk s n next (fx- left 1) start end)))))))
 
-  ;; Stores straight RGBA bytes via inline 32-bit writes, preserving color samples at zero alpha.
-  (def- rgba-buf ((src i32-vec) (i i64) (n i64) (out !strbuf)) -> str
-    (if (fx= i n) (strbuf-to-str out)
+  ;; Packs straight RGBA bytes directly into affine !u8-vec via R1 u8-vec-set-u32 (preserves RGB at zero alpha).
+  (def- rgba-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
       (let* ((v (i32-vec-ref src i))
              (pixel (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
-        (rgba-buf src (fx+ i 1) n (strbuf-push-u32! out pixel)))))
+        (rgba-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel)))))
 
-  ;; Combines the deferred subtract-green inverse with RGBA output instead of materializing another raster.
-  (def- rgba-green-buf ((src i32-vec) (i i64) (n i64) (out !strbuf)) -> str
-    (if (fx= i n) (strbuf-to-str out)
-      (let* ((v (i32-vec-ref src i)) (g (fxand (fxshr v 8) 255))
+  ;; Combines deferred subtract-green inverse with direct R1 u8-vec-set-u32 RGBA output packing.
+  (def- rgba-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((v (i32-vec-ref src i))
+             (g (fxand (fxshr v 8) 255))
              (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
              (pixel (fxor (fxand v 4278255360) (fxor (fxshr rb 16) (fxshl (fxand rb 255) 16)))))
-        (rgba-green-buf src (fx+ i 1) n (strbuf-push-u32! out pixel)))))
+        (rgba-green-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel)))))
+
+  ;; Pre-swizzles a 256-entry ARGB palette into little-endian RGBA u32 words (stored in i64-vec for zero s32 overhead).
+  (def- swizzle-pal-rgba ((pal i32-vec) (i i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i 256)
+      out
+      (let* ((v (i32-vec-ref pal i))
+             (px (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
+        (swizzle-pal-rgba pal (fx+ i 1) (i64-vec-set out i px)))))
+
+  ;; Fuses final unbundled palette lookup directly into R1 u8-vec-set-u32 RGBA output (single pass, zero unbundle pass!).
+  (def- rgba-pal-u8! ((src i32-vec) (rpal i64-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let ((px (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255))))
+        (rgba-pal-u8! src rpal (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
 
   ;; Validates the VP8L signature, version and decoded raster size before reading transforms.
   (def- decode-chunk ((s str) (start i64) (end i64) (lim c/CodecLimits)) -> (res/Result img/Image str)
-    (let* ((head (c/u32le s (fx+ start 1))) (w (fx+ 1 (fxand head 16383)))
-           (height (fx+ 1 (fxand (fxshr head 14) 16383))) (n (c/raster-bytes w height lim)))
-      (if (or (not (fx= (byte s start) 47)) (not (fx= (fxshr head 29) 0)) (fx< n 0))
+    (let* ((head (c/u32le s (fx+ start 1)))
+           (w (fx+ 1 (fxand head 16383)))
+           (height (fx+ 1 (fxand (fxshr head 14) 16383)))
+           (nbytes (c/raster-bytes w height lim)))
+      (if (or (not (fx= (byte s start) 47)) (not (fx= (fxshr head 29) 0)) (fx< nbytes 0))
         (res/Err "webp: invalid VP8L header or dimensions exceed limits")
-        (match (tr/decode-transforms-for-rgba (h/make-bitinput s (fxshl end 3)) (fxshl (fx+ start 5) 3)
-                                     w height (c/codeclimits-max-blocks lim))
+        (match (tr/decode-transforms-for-rgba-lim (h/make-bitinput s (fxshl end 3)) (fxshl (fx+ start 5) 3)
+                                                  w height (c/codeclimits-max-blocks lim)
+                                                  (c/codeclimits-max-pixels lim))
           ((res/Err e) (res/Err e))
-          ((res/Ok pixels)
-           (let ((raw (if (cdr pixels) (rgba-green-buf (car pixels) 0 (fxshr n 2) (strbuf-new n))
-                        (rgba-buf (car pixels) 0 (fxshr n 2) (strbuf-new n)))))
-             (img/image-make w height 4 8 (u8-vec-copy-str (u8-vec-make n 0) 0 raw))))))))
+          ((res/Ok rd)
+           (let* ((npx (fxshr nbytes 2))
+                  (src (tr/rgbaready-data rd))
+                  (pal (tr/rgbaready-defer-pal rd))
+                  (rgba (cond
+                          ((fx> (i32-vec-len pal) 0)
+                           (rgba-pal-u8! src (swizzle-pal-rgba pal 0 (i64-vec-make 256 0)) 0 npx (u8-vec-make nbytes 0)))
+                          ((tr/rgbaready-defer-green rd)
+                           (rgba-green-u8! src 0 npx (u8-vec-make nbytes 0)))
+                          (t (rgba-u8! src 0 npx (u8-vec-make nbytes 0))))))
+             (img/image-make w height 4 8 rgba)))))))
 
   ;; Decodes static lossless WebP with caller limits (returns straight-alpha RGBA8).
   (def webp-lossless-decode-opts ((s str) (lim c/CodecLimits)) -> (res/Result img/Image str)
@@ -64,7 +96,7 @@
           ((res/Err e) (res/Err e))
           ((res/Ok span) (decode-chunk s (car span) (cdr span) lim))))))
 
-  ;; Decodes static lossless WebP with default limits.
+  ;; Decodes static lossless WebP with default limits (8 Mi pixels / 32 MiB).
   (def webp-lossless-decode ((s str)) -> (res/Result img/Image str)
     (webp-lossless-decode-opts s (c/codec-default-limits)))
 

@@ -2305,7 +2305,7 @@ pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
     ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))(vec![None, xa_obj_wasm_unreachable(None)]), "rt_crc32c_hw"(vec![None, xa_obj_wasm_i64_const(0, None)]), "rt_clone_thread"(vec![None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"(vec![vec![126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0))]), "rt_wasm_memory_grow"(
         vec![
             vec![127],
-            xa_be_wasm_asm(None, lget(0), op(167), mgrow(), ltee(1), i32(-1), op(71), if_(64), msize(), op(173), xa_be_wasm_sync_memlim(), end(), lget(1), op(172))
+            xa_be_wasm_asm(None, lget(0), i64(65536), op(86), if_(64), i64(-1), ret(), end(), lget(0), op(167), mgrow(), ltee(1), i32(-1), op(71), if_(64), msize(), op(173), xa_be_wasm_sync_memlim(), end(), lget(1), op(172))
         ]
     ), "rt_wasm_host_write"(
         {

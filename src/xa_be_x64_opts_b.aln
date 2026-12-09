@@ -399,6 +399,7 @@
       (74 1)
       (52 4)
       ((54 55) 194)
+      ((243 244) 131)
       ((57 58 67) (fxor 2 (fxshl 1 (nth 1 ins))))
       ((63 64 65 66 238 68) 5)
       (else 65535))))
@@ -469,7 +470,7 @@
 (def xa-be-x64-rcs-subst-ins (ins remap-m)
   (let ((op (car ins)))
     (case op
-      ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 52 53 54 55 68 75 186 82 83 85 86 87 88 89 90 91 94 99
+      ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 52 53 54 55 243 244 68 75 186 82 83 85 86 87 88 89 90 91 94 99
         100 101 102 103 104 105 108 109 110 112 113 116 117 118 119 123 124 125 129 130 131 133
         150 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 172 173 174 175 176 179 180 181
         184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 212 213 214
@@ -568,7 +569,7 @@
            ;; Also check ops outside sc-rw-mask (`0, 5, 6, 7, 8, 21, 51, 52, 54, 55, 57, 58, 63..68, 69, 75, 78, 137, 138, 139, 183`)
            (cond
              ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 51) (fx= op 191) (fx= op 52)
-                  (fx= op 54) (fx= op 55) (fx= op 68) (fx= op 75) (fx= op 186) (fx= op 82) (fx= op 83) (fx= op 85) (fx= op 86)
+                  (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 68) (fx= op 75) (fx= op 186) (fx= op 82) (fx= op 83) (fx= op 85) (fx= op 86)
                   (fx= op 87) (fx= op 88) (fx= op 89) (fx= op 90) (fx= op 91) (fx= op 94) (fx= op 99) (fx= op 100)
                   (fx= op 101) (fx= op 102) (fx= op 116) (fx= op 117) (fx= op 118) (fx= op 119) (fx= op 152)
                   (fx= op 168) (fx= op 179) (fx= op 180) (fx= op 181) (fx= op 184) (fx= op 185) (fx= op 192) (fx= op 193)
@@ -2095,7 +2096,7 @@
       ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 50) (fx= op 51)
            (fx= op 52) (fx= op 75) (fx= op 186) (fx= op 191))
        nil)
-      ((or (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 59) (fx= op 60)
+      ((or (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 59) (fx= op 60)
            (fx= op 103) (null (cdr ins)))
        t)
       (t (xa-be-x64-crf-any-spbp-p (cdr ins) op 1)))))
@@ -2827,7 +2828,7 @@
     (39 (if (fx= (nth 1 ins) 5) (cons (nth 2 ins) 1) nil))
     ((41 43 45 188 190 211) (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'all nil))
     ((72 73 74) (if (fx= (nth 1 ins) 5) 'all nil))
-    ((54 55) 'all)
+    ((54 55 243 244) 'all)
     (else (if (or (xa-be-x64-sh-rbp-escape-p ins)
                   (not (fx= (fxand (xa-be-x64-rcs-def-mask ins nil) 32) 0)))
             'all

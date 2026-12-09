@@ -2226,7 +2226,7 @@
 (def xa-lean-inst-checks (ins va tbl acc)
   (let ((op (car ins)))
     (case op
-      ((0 21 46 48 49 50 51 52 53 54 55 68 75 103 104 105) acc)
+      ((0 21 46 48 49 50 51 52 53 54 55 68 75 103 104 105 243 244) acc)
       (191 (if (or (null (cdr ins))
                    (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
                         (<= (nth 1 ins) 31)))
@@ -2839,7 +2839,8 @@
   (or (xa-str-in nm "t" "nil" "quote" "quasiquote" "unquote" "unquote-splicing" "if" "cond" "let" "let*" "progn")
       (xa-str-in nm "begin" "and" "or" "not" "lambda" "case" "match" "bind" "values")))
 
-;; Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+;; Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+;; strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 (def xa-xao-collect-pub-defs (forms acc)
   (if (null (pairp forms))
     (if (null acc) nil (xa-avl-keys-stk (list acc) nil))
@@ -2869,6 +2870,8 @@
                   (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
              (let ((tn (nth 0 (xa-parse-type-hdr (nth 1 f) "Type error"))))
                (xa-xao-collect-pub-defs (cdr forms) (xa-avl-put (cat "@t:" tn) t (xa-avl-put tn t acc)))))
+            ((and (equal hn "defmacro") (symbolp (nth 1 f)))
+             (xa-xao-collect-pub-defs (cdr forms) (xa-avl-put (string-downcase (str (nth 1 f))) t acc)))
             (t (xa-xao-collect-pub-defs (cdr forms) acc))))
         (xa-xao-collect-pub-defs (cdr forms) acc)))))
 
@@ -2933,16 +2936,19 @@
          ;; (only units with `(module ...)` forms can hold them, and only those module-expand cleanly in isolation).
          (cond
            ((null tmacs0)
-            (list (list 'xao-unit-pre types mods nil nil nil pub-defs (if hasm (car (xa-xao-priv-mac-ext-refs u0 types-avl)) nil))))
+            (let ((pmr (if hasm (xa-xao-priv-mac-ext-refs u0 types-avl) (cons nil nil))))
+              (list (list 'xao-unit-pre types mods nil nil (cdr pmr) pub-defs (car pmr)))))
            ((not (null (xa-xao-macgen-set tmacs0 nil))) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
            (t
-            (let* ((mmap0 (xa-xao-index-mac-map tmacs0 nil))
+            (let* ((pmr (if hasm (xa-xao-priv-mac-ext-refs u0 types-avl) (cons nil nil)))
+                   (mmap0 (xa-xao-index-mac-map tmacs0 nil))
                    (todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
-                   (helpers0 (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
-                   (ext0 (xa-xao-collect-mac-type-ext-refs tmacs0 hmap tmap
-                           (xa-xao-collect-todo-ext-refs todo0 hmap tmap mmap0 nil)))
-                   (ext-refs (xa-append-fast (xa-xao-collect-helpers-ext-refs helpers0 hmap tmap mmap0 ext0)
-                               (if hasm (car (xa-xao-priv-mac-ext-refs u0 types-avl)) nil)))
+                   (rr0 (xa-xao-reach-all-ext todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil nil (car p1)))
+                   (helpers0 (car rr0))
+                   (ext0 (xa-xao-collect-mac-type-ext-refs tmacs0 hmap tmap (cdr rr0)))
+                   (ext-refs (xa-append-fast (xa-xao-collect-helpers-ext-refs helpers0 hmap tmap mmap0 ext0) (car pmr)))
                    (pal (xa-xao-collect-pub-aliases helpers0 pub-raw nil nil))
                    (items (xa-xao-wrap-pre-items (xa-append-fast helpers0 tmacs0) nil)))
-              (list (list 'xao-unit-pre types mods t (xa-append-fast items (cdr pal)) nil pub-defs ext-refs))))))))))
+              (if (cdr pmr)
+                (list (list 'xao-unit-pre types mods t nil t pub-defs nil))
+                (list (list 'xao-unit-pre types mods t (xa-append-fast items (cdr pal)) nil pub-defs ext-refs)))))))))))

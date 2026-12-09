@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 38 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 39 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -513,6 +513,21 @@ func xaBeWasmFinalizeBlk(alRev any, bodyRev any) any {
 	}
 }
 
+// True when reversed block body `body` contains any data payload op (anything other than label/align8/align16).
+// local
+func xaBeWasmBodyHasPayloadP(body any) any {
+	if (body == nil) {
+		return nil
+	} else {
+		op := alHead(alHead(body))
+		if ((op == 0) || (op == 50) || (op == 51)) {
+			return xaBeWasmBodyHasPayloadP(alTail(body))
+		} else {
+			return true
+		}
+	}
+}
+
 // Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
 // Fails closed if any data payload appears without a preceding label.
 func xaBeWasmSplitDataBlocks(ins any, al any, lbls any, body any, inRoots any, acc any) any {
@@ -541,7 +556,7 @@ func xaBeWasmSplitDataBlocks(ins any, al any, lbls any, body any, inRoots any, a
 				return xaBeWasmSplitDataBlocks(alTail(ins), al, lbls1, body1, true, acc)
 			}
 		} else if ((op == 50) || (op == 51)) {
-			if pairp(body) {
+			if alTruthy(xaBeWasmBodyHasPayloadP(body)) {
 				if (lbls == nil) {
 					panic("xa-be-wasm-split-data-blocks: unlabeled data item")
 				} else {
@@ -554,6 +569,8 @@ func xaBeWasmSplitDataBlocks(ins any, al any, lbls any, body any, inRoots any, a
 						alCons([]any{lbls, xaBeWasmFinalizeBlk(al, body)}, acc),
 					)
 				}
+			} else if pairp(body) {
+				return xaBeWasmSplitDataBlocks(alTail(ins), al, lbls, alCons(x, body), nil, acc)
 			} else {
 				return xaBeWasmSplitDataBlocks(alTail(ins), alCons(x, al), lbls, body, nil, acc)
 			}
@@ -573,7 +590,7 @@ func xaBeWasmSplitDataBlocks(ins any, al any, lbls any, body any, inRoots any, a
 						acc1,
 					)
 				}
-			} else if (pairp(body) && (!(alHead(alHead(body)) == 0))) {
+			} else if alTruthy(xaBeWasmBodyHasPayloadP(body)) {
 				if (lbls == nil) {
 					panic("xa-be-wasm-split-data-blocks: unlabeled data item")
 				} else {

@@ -30,7 +30,8 @@
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs rtplan-n-casts rtplan-fused-ops
-          ml-plan-compile! ml-plan-compile-fused! ml-plan-compile-opts! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
+          ml-plan-compile! ml-plan-compile-fused! ml-plan-compile-opts! ml-train-plan-compile!
+          ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
           ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
           ml-plan-compile-cpu-via! ml-plan-run-via! ml-plan-free-via! dcn-fused-plan-compile!
           dcn-prepack-weights!)
@@ -671,10 +672,68 @@
           (if (eq (car ri) 'err)
             ri
             (let* ((refs (car (cdr ri)))
-                   (em (erl/emit-op (cdr (cdr ri)) (cat "ALLOC f32 " (str (fx* (prw/lnmatch-rows m) (prw/lnmatch-cols m))))))
+                   (em (erl/emit-op (cdr (cdr ri)) (cat "ALLOC f32 " (str (fx* (prw/lnmatch-rows m) (prw/lnmatch-cols m))) " UNINIT")))
                    (args (prw/ln-args m (car refs) (cadr refs) (if biased (at refs 2) "") (car em)))
                    (st2 (cdr (erl/emit-op (cdr em) (erc/fmt-cuda-launch (car (cdr rk)) (prw/ln-grid m) (list 32 1 1) args)))))
               (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
+
+  ;; Lowers an f32 LayerNorm backward op via 3 fused warp-parallel kernels (dX + partial + final),
+  ;; replacing the ~28 unfused elementwise/reduce/copy fallback ops. Returns (skip . st) when ineligible.
+  (def- lower-ln-bwd-warp! ((sess rt/RtSession) (tn ten/Tensor) (st erl/LowerState) (key (pair i64 i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((node (ten/tensor-node tn))
+           (ins (car (cdr (cdr node))))
+           (attrs (car (cdr (cdr (cdr node)))))
+           (dy (car ins)) (x (cadr ins)) (w (at ins 2))
+           (d (ten/tensor-numel w))
+           (m (if (fx> d 0) (fx/ (ten/tensor-numel x) d) 0))
+           (md (fx* m d))
+           (has-b (fx> (cadr attrs) 0))
+           (eps (car attrs)))
+      (if (or (not (eq (ten/tensor-dtype dy) 'f32)) (not (eq (ten/tensor-dtype x) 'f32))
+              (not (eq (ten/tensor-dtype w) 'f32)) (fx<= md 0)
+              (fx> m 2147483647) (fx> d 2147483647))
+        (cons 'skip st)
+        (let* ((r1 (ensure-wired-kernel! sess st "layernorm_warp_dx_f32" (prw/ln-bwd-dx-ast)))
+               (r2 (if (eq (car r1) 'ok)
+                     (ensure-wired-kernel! sess (cdr (cdr r1))
+                       (if has-b "layernorm_warp_dw_db_partial_f32" "layernorm_warp_dw_partial_f32")
+                       (prw/ln-bwd-partial-ast has-b))
+                     r1))
+               (r3 (if (eq (car r2) 'ok)
+                     (ensure-wired-kernel! sess (cdr (cdr r2))
+                       (if has-b "layernorm_warp_dw_db_final_f32" "layernorm_warp_dw_final_f32")
+                       (prw/ln-bwd-final-ast has-b))
+                     r2)))
+          (if (not (eq (car r3) 'ok))
+            r3
+            (let ((ri (lower-tensor-list! sess (list dy x w) (cdr (cdr r3)) nil)))
+              (if (eq (car ri) 'err)
+                ri
+                (let* ((refs (car (cdr ri)))
+                       (st0 (cdr (cdr ri)))
+                       (tile-rows (prw/ln-bwd-tile-rows m))
+                       (tiles (fx/ (fx+ m (fx- tile-rows 1)) tile-rows))
+                       (total (fx+ md (if has-b (fx* 2 d) d)))
+                       (e-out (erl/emit-op st0 (cat "ALLOC f32 " (str total) " UNINIT")))
+                       (e-st (erl/emit-op (cdr e-out) (cat "ALLOC f64 " (str (fx* 2 m)) " UNINIT")))
+                       (e-pt (erl/emit-op (cdr e-st) (cat "ALLOC f64 " (str (fx* tiles (if has-b (fx* 2 d) d))) " UNINIT")))
+                       (dy-r (cat "r:f32:" (car refs))) (x-r (cat "r:f32:" (cadr refs)))
+                       (w-r (cat "r:f32:" (at refs 2))) (out-w (cat "w:f32:" (car e-out)))
+                       (cols-s (cat "s:i32:" (str d))) (rows-s (cat "s:i32:" (str m)))
+                       (eps-s (cat "s:f64:" (cdr (ew/format-fill-scalar 'f64 eps))))
+                       (gx (car (cops/cuda-op-grid-1d d 128)))
+                       (e1 (erl/emit-op (cdr e-pt)
+                             (erc/fmt-cuda-launch (car (cdr r1)) (list m 1 1) '(32 1 1)
+                               (list dy-r x-r w-r out-w (cat "w:f64:" (car e-st)) cols-s eps-s))))
+                       (e2 (erl/emit-op (cdr e1)
+                             (erc/fmt-cuda-launch (car (cdr r2)) (list gx tiles 1) '(128 1 1)
+                               (list dy-r x-r (cat "r:f64:" (car e-st)) (cat "w:f64:" (car e-pt))
+                                     rows-s cols-s (cat "s:i32:" (str tile-rows))))))
+                       (e3 (erl/emit-op (cdr e2)
+                             (erc/fmt-cuda-launch (car (cdr r3)) (list gx 1 1) '(128 1 1)
+                               (list (cat "r:f64:" (car e-pt)) out-w rows-s cols-s (cat "s:i32:" (str tiles)))))))
+                  (cons 'ok (cons (car e-out) (erl/memo-put (cdr e3) key (car e-out))))))))))))
 
   ;; Lowers every output split group (graph outputs tiling one tensor) as ONE fused split launch each.
   (def- lower-split-groups! ((sess rt/RtSession) (gs (list prw/SplitGroup)) (st erl/LowerState)) -> (pair sym any)
@@ -866,6 +925,7 @@
                  (lower-ams-pk! sess m2 st key)
                  (let ((m3 (prw/bar-match tn fz memo)))
                    (if (null m3) nil (lower-bar-pk! sess m3 st key))))))))
+        ((eq op 'layer-norm-bwd) (lower-ln-bwd-warp! sess tn st key))
         ((or (eq op 'add) (eq op 'layer-norm))
          (let ((m (prw/ln-match tn fz memo)))
            (cond
@@ -1596,6 +1656,117 @@
                   (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr er))))))
                     (cons 'err (car (cdr er))))
                   (cuda-plan-create! sess inputs outputs (car (cdr er)) (cdr (cdr er)) lt-p acc-p bg-p f32-all acc-half)))))))))
+
+  ;; Extracts gradient tensors (index 1) from ((p-h g-tensor m-h v-h) ...) training tuples.
+  (def- train-tuple-grads ((ts (list any)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ts) (reverse acc) (train-tuple-grads (cdr ts) (cons (at (car ts) 1) acc))))
+
+  ;; Splits xs into (first n . rest).
+  (def- split-first-n ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (or (null xs) (fx<= n 0))
+      (cons (reverse acc) xs)
+      (split-first-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Formats (h:p r:g h:m h:v) tokens for ADAMW_MULTI_STEP from tuples and post-fusion grad register indices.
+  (def- train-adamw-ref-toks ((ts (list any)) (gregs (list i64)) (acc (list str))) -> (list str)
+    (if (or (null ts) (null gregs))
+      (reverse acc)
+      (let ((t4 (car ts)))
+        (train-adamw-ref-toks (cdr ts) (cdr gregs)
+          (cons (cat "h:" (str (at t4 3)))
+                (cons (cat "h:" (str (at t4 2)))
+                      (cons (cat "r:" (str (car gregs)))
+                            (cons (cat "h:" (str (car t4))) acc))))))))
+
+  ;; Formats the ADAMW_MULTI_STEP plan op line appended to a compiled training plan.
+  (def- train-adamw-line ((state-h i64) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
+                          (flags i64) (tuples (list any)) (gregs (list i64))) -> str
+    (string-join
+      (append (list "ADAMW_MULTI_STEP" (cat "h:" (str state-h)) (str lr) (str beta1) (str beta2)
+                    (str eps) (str wd) (str flags) (str (length tuples)))
+              (train-adamw-ref-toks tuples gregs nil))
+      " "))
+
+  ;; Finalizes a CUDA training plan by appending ADAMW_MULTI_STEP after LT_GEMM/acc/bgrad fusion
+  ;; and exposing only the caller's user outputs (e.g. loss) to PLAN_RUN.
+  (def- cuda-train-plan-create! ((sess rt/RtSession) (inputs (list ten/Tensor)) (user-outputs (list ten/Tensor))
+                                 (all-out-regs (list i64)) (st2 erl/LowerState) (lt-p bool) (acc-p bool) (bg-p bool)
+                                 (f32-all bool) (acc-half bool) (state-h i64) (lr f64) (beta1 f64) (beta2 f64)
+                                 (eps f64) (wd f64) (flags i64) (tuples (list any))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((n-in (length inputs))
+           (lines (reverse (erl/lowerstate-ops st2)))
+           (dts (plan-param-dtypes inputs 0 nil))
+           (fl0 (if lt-p (plf/fuse-plan-lines-typed lines all-out-regs nil dts) (plf/make-ltfused lines all-out-regs 0)))
+           (pa (if (or acc-p bg-p)
+                 (pdf/fuse-acc-bgrad-lines (plf/ltfused-lines fl0) (plf/ltfused-out-regs fl0) dts
+                                           (plan-param-numels inputs 0 nil) acc-p bg-p f32-all acc-half)
+                 (pdf/make-pdfused (plf/ltfused-lines fl0) (plf/ltfused-out-regs fl0) 0 0)))
+           (sp (split-first-n (pdf/pdfused-out-regs pa) (length user-outputs) nil))
+           (user-regs (car sp))
+           (grad-regs (cdr sp))
+           (final-lines (append (pdf/pdfused-lines pa)
+                                (list (train-adamw-line state-h lr beta1 beta2 eps wd flags tuples grad-regs))))
+           (rp (rt/rt-plan-create sess n-in user-regs final-lines)))
+      (if (eq (car rp) 'err)
+        (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs st2)))) rp)
+        (cons 'ok (make-rtplan (cdr rp) n-in
+                               (ew/collect-out-dtypes user-outputs nil)
+                               (ew/collect-out-shapes user-outputs nil)
+                               (erl/lowerstate-temp-hs st2) (daemon-owner sess)
+                               (count-cast-ops final-lines 0)
+                               (let ((kc (erl/lowerstate-kcache st2)))
+                                 (count-fused-ops final-lines (kcache-kids kc (map-keys kc) "pdf_dcn_fwd" nil) 0 0 0)))))))
+
+  ;; Compiles fwd + bwd + fused multi-tensor ADAMW_MULTI_STEP into ONE CUDA-Graph-capturable RtPlan
+  ;; returning only user-outputs (e.g. (list loss)). param-tuples is (list (list p-h g-tensor m-h v-h)).
+  (def ml-train-plan-compile! ((sess rt/RtSession) (inputs (list ten/Tensor)) (user-outputs (list ten/Tensor))
+                               (state-h i64) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64) (flags i64)
+                               (param-tuples (list any))) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((not (equal (rt/rtsession-backend sess) "cuda"))
+       (cons 'err "ml-train-plan-compile!: requires --backend cuda"))
+      ((null param-tuples)
+       (cons 'err "ml-train-plan-compile!: param-tuples must be non-empty"))
+      (t
+       (let* ((all-outs (append user-outputs (train-tuple-grads param-tuples nil)))
+              (sm (seed-plan-inputs inputs 0 (map) t)))
+         (if (eq (car sm) 'err)
+           sm
+           (let* ((env-all (fz/fz-env-read))
+                  (fuse-p (fz/fz-env-flag-on-p env-all "ALIEN_ML_FUSE"))
+                  (lt-p (fz/fz-env-flag-on-p env-all "ALIEN_ML_PLAN_LT_FUSE"))
+                  (fz-ctx (if fuse-p (fz/fz-use-counts all-outs) nil))
+                  (st0 (erl/make-lowerstate nil 0 (cdr sm) nil t (rt/rt-session-has-cublas sess)
+                                            (rt/rt-session-has-cublas-gemm-ex sess) (rt/rt-session-arch sess)
+                                            (map) (map) nil fz-ctx nil))
+                  (f32-all (equal (fz/fz-env-lookup env-all "ALIEN_ML_PLAN_LT_F32") "all"))
+                  (gates (pdf/plan-fuse-gates fuse-p lt-p (fz/fz-env-lookup env-all "ALIEN_ML_PLAN_DCN_FUSE")
+                                              (fz/fz-env-lookup env-all "ALIEN_ML_PLAN_ACC_FUSE")
+                                              (fz/fz-env-lookup env-all "ALIEN_ML_PLAN_BGRAD_FUSE")
+                                              (fz/fz-env-lookup env-all "ALIEN_ML_PLAN_LT_GEMM_NO_LT")))
+                  (dcn-p (at gates 0)) (acc-p (at gates 1)) (acc-half (at gates 2)) (bg-p (at gates 3))
+                  (rd (lower-dcn-matches! sess (dcn-matches all-outs fz-ctx st0 dcn-p) st0))
+                  (std (if (eq (car rd) 'err) st0 (cdr (cdr rd))))
+                  (rm0 (cond ((eq (car rd) 'err) rd)
+                             (lt-p (lower-lt-matches! sess (lt-matches all-outs fz-ctx std f32-all) std))
+                             (t (cons 'ok (cons nil std)))))
+                  (rm1 (if (eq (car rm0) 'err)
+                         rm0
+                         (lower-acc-matches! sess (acc-matches all-outs fz-ctx (cdr (cdr rm0)) acc-p f32-all acc-half) (cdr (cdr rm0)))))
+                  (rm (if (or (eq (car rm1) 'err) (not bg-p))
+                        rm1
+                        (lower-bg-matches! sess (pdf/bg-collect all-outs (erl/lowerstate-memo (cdr (cdr rm1)))) (cdr (cdr rm1)))))
+                  (rs (if (eq (car rm) 'err) rm (lower-output-splits! sess all-outs (cdr (cdr rm)))))
+                  (rl (if (eq (car rs) 'err) rs (lower-tensor-list! sess all-outs (cdr (cdr rs)) nil))))
+             (if (eq (car rl) 'err)
+               (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr rl))))))
+                 (cons 'err (car (cdr rl))))
+               (let ((er (ensure-output-regs! sess all-outs (car (cdr rl)) (map) (cdr (cdr rl)) nil)))
+                 (if (eq (car er) 'err)
+                   (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr er))))))
+                     (cons 'err (car (cdr er))))
+                   (cuda-train-plan-create! sess inputs user-outputs (car (cdr er)) (cdr (cdr er))
+                                            lt-p acc-p bg-p f32-all acc-half state-h lr beta1 beta2 eps wd flags param-tuples))))))))))
 
   ;; Loads every (key . ast) kernel spec on the CUDA session, returning (ok . kids) in spec order; errors name caller.
   (def- load-kernel-specs! ((sess rt/RtSession) (caller str) (specs (list any)) (acc (list i64))) -> (pair sym any)

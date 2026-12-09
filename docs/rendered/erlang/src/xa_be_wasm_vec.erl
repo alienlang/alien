@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 38 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 39 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/4, xa_be_wasm_scan_recs/5, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_finish_funcs_live/8]).
 
@@ -432,6 +432,19 @@ xa_be_wasm_finalize_blk(AlRev, BodyRev) ->
         end
     end.
 
+%% True when reversed block body `body` contains any data payload op (anything other than label/align8/align16).
+% local
+xa_be_wasm_body_has_payload_p(Body) ->
+    case (Body =:= nil orelse Body =:= []) of
+        true -> nil;
+        false ->
+            Op = al_car(al_car(Body)),
+            case ((Op =:= 0) orelse (Op =:= 50) orelse (Op =:= 51)) of
+                true -> xa_be_wasm_body_has_payload_p(al_cdr(Body));
+                false -> true
+            end
+    end.
+
 %% Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
 %% Fails closed if any data payload appears without a preceding label.
 xa_be_wasm_split_data_blocks(Ins, Al, Lbls, Body, InRoots, Acc) ->
@@ -466,21 +479,23 @@ end)
                     false -> xa_be_wasm_split_data_blocks(al_cdr(Ins), Al, Lbls1, Body1, true, Acc)
                 end;
                 false -> case ((Op =:= 50) orelse (Op =:= 51)) of
-                    true -> case (is_list(Body) andalso Body =/= []) of
-                        true ->
-                            case (Lbls =:= nil orelse Lbls =:= []) of
-                                true -> error("xa-be-wasm-split-data-blocks: unlabeled data item");
-                                false ->
-                                    xa_be_wasm_split_data_blocks(
-                                        al_cdr(Ins),
-                                        [X],
-                                        nil,
-                                        nil,
-                                        nil,
-                                        al_cons([Lbls, xa_be_wasm_finalize_blk(Al, Body)], Acc)
-                                    )
-                            end;
-                        false -> xa_be_wasm_split_data_blocks(al_cdr(Ins), al_cons(X, Al), Lbls, Body, nil, Acc)
+                    true -> case al_truthy(xa_be_wasm_body_has_payload_p(Body)) of
+                        true -> case (Lbls =:= nil orelse Lbls =:= []) of
+                            true -> error("xa-be-wasm-split-data-blocks: unlabeled data item");
+                            false ->
+                                xa_be_wasm_split_data_blocks(
+                                    al_cdr(Ins),
+                                    [X],
+                                    nil,
+                                    nil,
+                                    nil,
+                                    al_cons([Lbls, xa_be_wasm_finalize_blk(Al, Body)], Acc)
+                                )
+                        end;
+                        false -> case (is_list(Body) andalso Body =/= []) of
+                            true -> xa_be_wasm_split_data_blocks(al_cdr(Ins), Al, Lbls, al_cons(X, Body), nil, Acc);
+                            false -> xa_be_wasm_split_data_blocks(al_cdr(Ins), al_cons(X, Al), Lbls, Body, nil, Acc)
+                        end
                     end;
                     false -> case (Op =:= 0) of
                         true -> Nm = al_nth(1, X),
@@ -504,7 +519,7 @@ end)
                                         Acc1
                                     )
                             end;
-                            false -> case ((is_list(Body) andalso Body =/= []) andalso (not (al_car(al_car(Body)) =:= 0))) of
+                            false -> case al_truthy(xa_be_wasm_body_has_payload_p(Body)) of
                                 true -> case (Lbls =:= nil orelse Lbls =:= []) of
                                     true -> error("xa-be-wasm-split-data-blocks: unlabeled data item");
                                     false ->

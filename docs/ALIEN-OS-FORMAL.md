@@ -206,7 +206,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Widened `uint64_t` multiplication (`count` in boot, `size` in SMP+Net) prevents overflow and keeps payloads past the `kvm_run` header within its mmap.
   - The hybrid slot check guarantees a page-aligned, nonempty, pairwise-disjoint partition of `[0, 8 MiB)`, with two dirty-logged ranges flanking the hot RW slot.
 - **T30 ([`snapshot_delegation_forest_epochs_sound`](../bench/verify/os/KernelInvariants.lean#L5490)):**
-  - In the accepted snapshot projection ([`parent-p`](../examples/alien_os/os_snapshot.aln#L68)), every parent lookup reaches a strictly smaller slot ID, so every ancestor walk terminates at a root within the starting slot's hop bound.
+  - In the accepted snapshot projection ([`parent-p`](../examples/alien_os/os_snapshot.aln#L69)), every parent lookup reaches a strictly smaller slot ID, so every ancestor walk terminates at a root within the starting slot's hop bound.
   - Every ancestor contains the descendant's rights on the same object and epoch; captured object epochs are positive and at most the authoritative epoch; active slots have `slot_epoch = 1`, inactive slots have `slot_epoch > 1`, and inactive objects have `epoch = 10^12`.
 - **Non-vacuity ([`wave16_nonvacuity_witness`](../bench/verify/os/KernelInvariants.lean#L5548)):** exercises borrowed/authorized revokes, aperture endpoints, malformed DMA, RAM-silent post-fault suffixes, status resets, boot and SMP+Net port admission and payload rejection, hybrid layouts, and a two-hop snapshot forest with rejected cycle, rights, and epoch cases.
 
@@ -254,7 +254,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Any eligible peer below cap can reserve immediately whenever `other` is below the guaranteed headroom (`32` by default).
 - **T38 ([`sdk_audit_fifo_and_wasm_recovery`](../bench/verify/os/KernelInvariants.lean#L7521)):**
   - [`ref-audit`](../lib/os_ref.aln#L75) appends in FIFO order and drops the oldest entry on overflow, retaining the last `min(n, 64)` of any `n` events.
-  - The Wasm reset model follows [`xa-be-wasm-reset-state-body`](../src/xa_be_wasm.aln#L1580): unwinding pops arena/FFI records to the saved mark (mark 0 empties the stack; nonzero keeps records below it), returning to idle when no host import record is suspended or restoring the innermost record via [`xa-be-wasm-restore-imp-rec`](../src/xa_be_wasm.aln#L1555).
+  - The Wasm reset model follows [`xa-be-wasm-reset-state-body`](../src/xa_be_wasm.aln#L1581): unwinding pops arena/FFI records to the saved mark (mark 0 empties the stack; nonzero keeps records below it), returning to idle when no host import record is suspended or restoring the innermost record via [`xa-be-wasm-restore-imp-rec`](../src/xa_be_wasm.aln#L1556).
   - The `alien_wasm_reset` export clears all import records so it always reaches idle; the [browser host](../examples/alien_os/web/os_demo.mjs) calls it after a trap while retaining its snapshot, so the next service call runs from the retained root.
   - Modeled scratch state fields:
     - `imports` (`$imp_rec` chain, cleared to 0 by the export).
