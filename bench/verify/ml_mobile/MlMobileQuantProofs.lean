@@ -1,7 +1,7 @@
 /-
-  MlMobileQuantProofs.lean -- Wave 1 + Wave 2 quantization integer-arithmetic bounds, Q4_0 XOR
-  identity, Q4_K scale decoding, and smmla lane bounds
-  (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.3 to 5.5, 8.2, 10.1 and Appendix B1..B10, B12).
+  MlMobileQuantProofs.lean -- Wave 1 + Wave 2 + Wave 3 quantization integer-arithmetic bounds,
+  Q4_0 XOR identity, Q4_K scale decoding, smmla lane bounds, and relaxed-SIMD dot correction
+  (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.3 to 5.5, 8.1, 8.2, 10.1 and Appendix B1..B12).
 
   Self-contained Init-only Lean 4 (no imports, 0 sorry, 0 axiom, standard axioms only).
 -/
@@ -326,5 +326,71 @@ theorem smmla_lane_bound (qw q4 qa : Nat -> Int)
   refine ⟨heq_w, hstep qw hw, heq_4, hstep (fun i => 16 * q4 i) hq4_range, ?_⟩
   rw [heq_4]
   exact hdiv
+
+private theorem sumInt_sub (n : Nat) (f g : Nat -> Int) :
+    sumInt n (fun i => f i - g i) = sumInt n f - sumInt n g := by
+  induction n with
+  | zero =>
+    simp [sumInt]
+  | succ k ih =>
+    simp only [sumInt, ih]
+    omega
+
+/-- B11 [M] W3: WebAssembly relaxed-SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` algebraic correction,
+    7-bit unsigned operand domain, intermediate non-overflow / non-saturation bounds, and XOR-0x88
+    nibble recovery for L1/L2 layouts:
+    for 32 nibbles `nib i` in `[0, 15]` and 32 activation quants `qa i` in `[-127, 127]` with block
+    sum `s = sumInt 32 qa`:
+    (1) `sum (nib i - 8) * qa i = sum (nib i * qa i) - 8 * s`,
+    (2) every nibble lies in `[0, 127]` (inside the fully specified 7-bit operand range),
+    (3) the unsigned block dot stays in `[-60,960, 60,960]` and every 2-element pairwise sum stays
+        in `[-3,810, 3,810]` (cannot saturate signed 16-bit or overflow 32-bit intermediates),
+    (4) for every byte `b`, undoing the L1/L2 `0x88` XOR mask recovers `b` identically. -/
+theorem relaxed_dot_correction (nib qa : Nat -> Int)
+    (hn : forall i, i < 32 -> 0 <= nib i /\ nib i <= 15)
+    (ha : forall i, i < 32 -> -127 <= qa i /\ qa i <= 127) :
+    sumInt 32 (fun i => (nib i - 8) * qa i) = sumInt 32 (fun i => nib i * qa i) - 8 * sumInt 32 qa /\
+    (forall i, i < 32 -> 0 <= nib i /\ nib i <= 127) /\
+    (-60960 <= sumInt 32 (fun i => nib i * qa i) /\ sumInt 32 (fun i => nib i * qa i) <= 60960) /\
+    (forall i j, i < 32 -> j < 32 -> -3810 <= nib i * qa i + nib j * qa j /\ nib i * qa i + nib j * qa j <= 3810) /\
+    (forall b : UInt8, (b ^^^ (0x88 : UInt8)) ^^^ (0x88 : UInt8) = b) := by
+  have heq : sumInt 32 (fun i => (nib i - 8) * qa i) =
+      sumInt 32 (fun i => nib i * qa i) - 8 * sumInt 32 qa := by
+    have h1 : sumInt 32 (fun i => (nib i - 8) * qa i) =
+        sumInt 32 (fun i => nib i * qa i - 8 * qa i) := by
+      have hsub : forall i, (nib i - 8) * qa i = nib i * qa i - 8 * qa i := fun i => Int.sub_mul (nib i) 8 (qa i)
+      simp only [hsub]
+    rw [h1, sumInt_sub, sumInt_factor]
+  have h7 : forall i, i < 32 -> 0 <= nib i /\ nib i <= 127 := by
+    intro i hi
+    have h := hn i hi
+    omega
+  have hub : -60960 <= sumInt 32 (fun i => nib i * qa i) /\
+      sumInt 32 (fun i => nib i * qa i) <= 60960 := by
+    have hb := sumInt_bound 32 (fun i => nib i * qa i) (15 * 127) (fun i hi => by
+      have hni := hn i hi
+      have hai := ha i hi
+      exact prod_bound (nib i) (qa i) 15 127 (by omega) (by omega))
+    simpa using hb
+  have hpair : forall i j, i < 32 -> j < 32 ->
+      -3810 <= nib i * qa i + nib j * qa j /\ nib i * qa i + nib j * qa j <= 3810 := by
+    intro i j hi hj
+    have hpi := prod_bound (nib i) (qa i) 15 127 (by have := hn i hi; omega) (by have := ha i hi; omega)
+    have hpj := prod_bound (nib j) (qa j) 15 127 (by have := hn j hj; omega) (by have := ha j hj; omega)
+    omega
+  have hxor : forall b : UInt8, (b ^^^ (0x88 : UInt8)) ^^^ (0x88 : UInt8) = b := by
+    have h : forall hi lo : Fin 16,
+        let b := UInt8.ofNat (16 * hi.val + lo.val)
+        (b ^^^ (0x88 : UInt8)) ^^^ (0x88 : UInt8) = b := by
+      decide
+    intro b
+    have hlt : b.toNat < 256 := b.toBitVec.isLt
+    have hb := h ⟨b.toNat / 16, by omega⟩ ⟨b.toNat % 16, by omega⟩
+    have heqb : UInt8.ofNat (16 * (b.toNat / 16) + b.toNat % 16) = b := by
+      have hdiv : 16 * (b.toNat / 16) + b.toNat % 16 = b.toNat := by omega
+      rw [hdiv]
+      exact UInt8.ofNat_toNat
+    simpa [heqb] using hb
+  exact ⟨heq, h7, hub, hpair, hxor⟩
 
 end MlMobileQuantProofs

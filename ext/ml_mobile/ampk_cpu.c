@@ -45,6 +45,12 @@ int ampk_tier_supported(const ampk_tier *t, ampk_cpu_features f) {
     if (t == &ampk_tier_neon) return 1;
     if (t == &ampk_tier_dotprod) return f.dotprod != 0u;
     if (t == &ampk_tier_i8mm) return f.dotprod != 0u && f.i8mm != 0u;
+#elif defined(__wasm_simd128__)
+    (void)f;
+    if (t == &ampk_tier_wasm) return 1;
+#if defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD)
+    if (t == &ampk_tier_wasm_relaxed) return 1;
+#endif
 #else
     (void)f;
 #endif
@@ -56,6 +62,15 @@ const ampk_tier *ampk_select_tier(ampk_cpu_features f) {
     if (ampk_tier_supported(&ampk_tier_i8mm, f)) return &ampk_tier_i8mm;
     if (ampk_tier_supported(&ampk_tier_dotprod, f)) return &ampk_tier_dotprod;
     return &ampk_tier_neon;
+#elif defined(__wasm_simd128__)
+    /* On WebAssembly, SIMD128 and Relaxed-SIMD ship as separate .wasm modules selected by the JS/WASI
+     * loader via WebAssembly.validate (Section 7.9), so compile-time selection matches the loaded module. */
+    (void)f;
+#if defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD)
+    return &ampk_tier_wasm_relaxed;
+#else
+    return &ampk_tier_wasm;
+#endif
 #else
     (void)f;
     return &ampk_tier_scalar;

@@ -8,6 +8,11 @@ static const ampk_tier *const ampk_tiers[] = {
     &ampk_tier_neon,
     &ampk_tier_dotprod,
     &ampk_tier_i8mm,
+#elif defined(__wasm_simd128__)
+    &ampk_tier_wasm,
+#if defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD)
+    &ampk_tier_wasm_relaxed,
+#endif
 #endif
 };
 
