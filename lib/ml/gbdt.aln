@@ -18,7 +18,13 @@
           ObliviousTree oblivioustree-depth oblivioustree-feats oblivioustree-bins oblivioustree-leaves
           GbdtModel gbdtmodel-n-features gbdtmodel-base-score gbdtmodel-loss
           gbdtmodel-quant gbdtmodel-trees
-          gbdt-fit gbdt-fit-margin gbdt-predict gbdt-predict-margin)
+          gbdt-fit gbdt-fit-margin gbdt-predict gbdt-predict-margin
+          LeafTree leaftree-n-nodes leaftree-feat leaftree-bin
+          leaftree-left leaftree-right leaftree-val
+          LeafGbdtModel leafgbdtmodel-n-features leafgbdtmodel-base-score
+          leafgbdtmodel-loss leafgbdtmodel-quant leafgbdtmodel-trees
+          gbdt-fit-leafwise gbdt-fit-leafwise-margin
+          gbdt-predict-leafwise gbdt-predict-leafwise-margin)
 
   ;; Loss tags: 0 = weighted binary logistic (cross-entropy), 1 = weighted MSE
   (defstruct GbdtCfg
@@ -458,4 +464,267 @@
 
   ;; Predict raw scores starting from the model's fitted constant base score.
   (def gbdt-predict ((model GbdtModel) (x f64-vec) (n i64)) -> f64-vec
-    (gbdt-predict-margin model x n (f64-vec-make n (gbdtmodel-base-score model)))))
+    (gbdt-predict-margin model x n (f64-vec-make n (gbdtmodel-base-score model))))
+  ;; ---------------------------------------------------------------------------
+  ;; Asymmetric Leaf-Wise Best-First Histogram GBDT (LightGBM-style)
+  ;; Reuses the exact same column-major QuantSpec and 2nd-order Newton objectives.
+  ;; Internal nodes have feat >= 0 and children (left, right); leaves have feat = -1.
+  ;; ---------------------------------------------------------------------------
+
+  (defstruct LeafTree
+    (n-nodes i64)
+    (feat i64-vec)
+    (bin i64-vec)
+    (left i64-vec)
+    (right i64-vec)
+    (val f64-vec))
+
+  (defstruct LeafGbdtModel
+    (n-features i64)
+    (base-score f64)
+    (loss i64)
+    (quant QuantSpec)
+    (trees vec))
+
+  (def- lw-build-node-hist ((qmat i64-vec) (node-id i64-vec) (g f64-vec) (h f64-vec)
+                            (hg !f64-vec) (hh !f64-vec) (target-node i64)
+                            (col-off i64) (i i64) (n i64)) -> vec
+    (cond
+      ((fx>= i n) (vec hg hh))
+      ((fx= (i64-vec-ref node-id i) target-node)
+       (let ((b (i64-vec-ref qmat (fx+ col-off i))))
+         (lw-build-node-hist qmat node-id g h
+           (f64-vec-set hg b (f64+ (f64-vec-ref hg b) (f64-vec-ref g i)))
+           (f64-vec-set hh b (f64+ (f64-vec-ref hh b) (f64-vec-ref h i)))
+           target-node col-off (fx+ i 1) n)))
+      (t
+       (lw-build-node-hist qmat node-id g h hg hh target-node col-off (fx+ i 1) n))))
+
+  (def- lw-scan-bins ((hg f64-vec) (hh f64-vec) (gtot f64) (htot f64) (base-s f64)
+                      (nb i64) (l2 f64) (min-h f64) (b i64) (gl f64) (hl f64)
+                      (best-b i64) (best-g f64)) -> vec
+    (if (fx>= b (fx- nb 1))
+      (vec best-b best-g)
+      (let* ((gl1 (f64+ gl (f64-vec-ref hg b)))
+             (hl1 (f64+ hl (f64-vec-ref hh b)))
+             (gr1 (f64- gtot gl1))
+             (hr1 (f64- htot hl1))
+             (dg (if (and (not (f64< hl1 min-h)) (not (f64< hr1 min-h)))
+                   (f64- (f64+ (leaf-score gl1 hl1 l2) (leaf-score gr1 hr1 l2)) base-s)
+                   0.0)))
+        (if (f64> dg best-g)
+          (lw-scan-bins hg hh gtot htot base-s nb l2 min-h (fx+ b 1) gl1 hl1 b dg)
+          (lw-scan-bins hg hh gtot htot base-s nb l2 min-h (fx+ b 1) gl1 hl1 best-b best-g)))))
+
+  (def- lw-best-split-for-node ((qmat i64-vec) (node-id i64-vec) (g f64-vec) (h f64-vec)
+                                (target-node i64) (gtot f64) (htot f64) (base-s f64)
+                                (n i64) (d i64) (nb i64) (l2 f64) (min-h f64)
+                                (col-sub f64) (rng i64) (col i64)
+                                (bf i64) (bb i64) (bg f64)) -> vec
+    (if (fx>= col d)
+      (vec bf bb bg rng)
+      (let* ((rng1 (lcg-next rng))
+             (u (f64/ (f64 rng1) 2147483647.0)))
+        (if (and (f64< col-sub 0.999999) (f64> u col-sub))
+          (lw-best-split-for-node qmat node-id g h target-node gtot htot base-s
+            n d nb l2 min-h col-sub rng1 (fx+ col 1) bf bb bg)
+          (let* (((hg0 !f64-vec) (f64-vec-make nb 0.0))
+                 ((hh0 !f64-vec) (f64-vec-make nb 0.0))
+                 (hist (lw-build-node-hist qmat node-id g h hg0 hh0 target-node (fx* col n) 0 n))
+                 (sp (lw-scan-bins (at hist 0) (at hist 1) gtot htot base-s nb l2 min-h 0 0.0 0.0 -1 0.0))
+                 (cb (at sp 0))
+                 (cg (at sp 1)))
+            (if (f64> cg bg)
+              (lw-best-split-for-node qmat node-id g h target-node gtot htot base-s
+                n d nb l2 min-h col-sub rng1 (fx+ col 1) col cb cg)
+              (lw-best-split-for-node qmat node-id g h target-node gtot htot base-s
+                n d nb l2 min-h col-sub rng1 (fx+ col 1) bf bb bg)))))))
+
+  (def- lw-find-best-leaf ((qmat i64-vec) (node-id i64-vec) (g f64-vec) (h f64-vec)
+                           (feat i64-vec) (ng f64-vec) (nh f64-vec)
+                           (nd i64) (n-nodes i64) (n i64) (d i64) (nb i64)
+                           (l2 f64) (min-h f64) (col-sub f64) (rng i64)
+                           (bn i64) (bf i64) (bb i64) (bg f64)) -> vec
+    (cond
+      ((fx>= nd n-nodes) (vec bn bf bb bg rng))
+      ((or (not (fx= (i64-vec-ref feat nd) -1))
+           (f64< (f64-vec-ref nh nd) (f64* 2.0 min-h)))
+       (lw-find-best-leaf qmat node-id g h feat ng nh (fx+ nd 1) n-nodes
+         n d nb l2 min-h col-sub rng bn bf bb bg))
+      (t
+       (let* ((gt (f64-vec-ref ng nd))
+              (ht (f64-vec-ref nh nd))
+              (bs (leaf-score gt ht l2))
+              (sp (lw-best-split-for-node qmat node-id g h nd gt ht bs
+                    n d nb l2 min-h col-sub rng 0 -1 -1 0.0))
+              (cf (at sp 0))
+              (cb (at sp 1))
+              (cg (at sp 2))
+              (rng2 (at sp 3)))
+         (if (f64> cg bg)
+           (lw-find-best-leaf qmat node-id g h feat ng nh (fx+ nd 1) n-nodes
+             n d nb l2 min-h col-sub rng2 nd cf cb cg)
+           (lw-find-best-leaf qmat node-id g h feat ng nh (fx+ nd 1) n-nodes
+             n d nb l2 min-h col-sub rng2 bn bf bb bg))))))
+
+  (def- lw-partition-rows ((qmat i64-vec) (src-nid i64-vec) (dst-nid !i64-vec)
+                          (target-node i64) (col-off i64) (cut i64)
+                          (left-id i64) (right-id i64) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      dst-nid
+      (let* ((cur (i64-vec-ref src-nid i))
+             (nxt (if (fx= cur target-node)
+                    (if (fx> (i64-vec-ref qmat (fx+ col-off i)) cut) right-id left-id)
+                    cur)))
+        (lw-partition-rows qmat src-nid (i64-vec-set dst-nid i nxt)
+          target-node col-off cut left-id right-id (fx+ i 1) n))))
+
+  (def- lw-grow-loop ((qmat i64-vec) (g f64-vec) (h f64-vec) (node-id i64-vec)
+                      (feat !i64-vec) (bin !i64-vec) (left !i64-vec) (right !i64-vec)
+                      (n-nodes i64) (n-leaves i64) (max-leaves i64)
+                      (n i64) (d i64) (nb i64) (l2 f64) (min-h f64)
+                      (col-sub f64) (rng i64)) -> vec
+    (if (fx>= n-leaves max-leaves)
+      (vec node-id feat bin left right n-nodes rng)
+      (let* (((ng0 !f64-vec) (f64-vec-make n-nodes 0.0))
+             ((nh0 !f64-vec) (f64-vec-make n-nodes 0.0))
+             (lt (accum-leaf-totals node-id g h ng0 nh0 0 n))
+             (f-ro feat)
+             (sp (lw-find-best-leaf qmat node-id g h f-ro (at lt 0) (at lt 1) 0 n-nodes
+                   n d nb l2 min-h col-sub rng -1 -1 -1 1e-12))
+             (bn (at sp 0))
+             (bf (at sp 1))
+             (bb (at sp 2))
+             (rng2 (at sp 4)))
+        (if (fx< bn 0)
+          (vec node-id f-ro bin left right n-nodes rng2)
+          (let* ((lid n-nodes)
+                 (rid (fx+ n-nodes 1))
+                 ((nbuf !i64-vec) (i64-vec-make n 0))
+                 (nid2 (lw-partition-rows qmat node-id nbuf bn (fx* bf n) bb lid rid 0 n))
+                 ((f2 !i64-vec) (i64-vec-set (i64-vec-make (fx+ n-nodes 2) -1) 0 0))
+                 ((f3 !i64-vec) (copy-i64-prefix f-ro f2 0 n-nodes))
+                 ((f4 !i64-vec) (i64-vec-set f3 bn bf))
+                 ((b2 !i64-vec) (i64-vec-set bin bn bb))
+                 ((l2v !i64-vec) (i64-vec-set left bn lid))
+                 ((r2v !i64-vec) (i64-vec-set right bn rid)))
+            (lw-grow-loop qmat g h nid2 f4 b2 l2v r2v (fx+ n-nodes 2) (fx+ n-leaves 1) max-leaves
+              n d nb l2 min-h col-sub rng2))))))
+
+  (def- copy-i64-prefix ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (copy-i64-prefix src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- lw-boost-loop ((qmat i64-vec) (y f64-vec) (w f64-vec) (preds f64-vec)
+                       (trees vec) (t-idx i64) (n-trees i64) (max-leaves i64) (max-nodes i64)
+                       (n i64) (d i64) (nb i64) (cfg GbdtCfg) (rng i64)) -> vec
+    (if (fx>= t-idx n-trees)
+      trees
+      (let* (((g0 !f64-vec) (f64-vec-make n 0.0))
+             ((h0 !f64-vec) (f64-vec-make n 0.0))
+             (gh (grad-hess-loop preds y w (gbdtcfg-loss cfg) g0 h0 0 n))
+             (gv (at gh 0))
+             (hv (at gh 1))
+             (nid0 (i64-vec-make n 0))
+             ((f0 !i64-vec) (i64-vec-make 1 -1))
+             ((b0 !i64-vec) (i64-vec-make max-nodes 0))
+             ((l0 !i64-vec) (i64-vec-make max-nodes -1))
+             ((r0 !i64-vec) (i64-vec-make max-nodes -1))
+             (gr (lw-grow-loop qmat gv hv nid0 f0 b0 l0 r0 1 1 max-leaves
+                   n d nb (gbdtcfg-l2-reg cfg) (gbdtcfg-min-child-hess cfg)
+                   (gbdtcfg-col-subsample cfg) rng))
+             (nid-fin (at gr 0))
+             (f-fin (at gr 1))
+             (b-fin (at gr 2))
+             (l-fin (at gr 3))
+             (r-fin (at gr 4))
+             (nn (at gr 5))
+             (rng2 (at gr 6))
+             ((ng0 !f64-vec) (f64-vec-make nn 0.0))
+             ((nh0 !f64-vec) (f64-vec-make nn 0.0))
+             (lt (accum-leaf-totals nid-fin gv hv ng0 nh0 0 n))
+             ((lv0 !f64-vec) (f64-vec-make nn 0.0))
+             (vals (compute-leaf-vals (at lt 0) (at lt 1) lv0
+                     (gbdtcfg-lr cfg) (gbdtcfg-l2-reg cfg) (gbdtcfg-min-child-hess cfg) 0 nn))
+             (tree (make-leaftree nn f-fin b-fin l-fin r-fin vals))
+             ((pbuf !f64-vec) (f64-vec-make n 0.0))
+             (preds2 (apply-leaf-preds preds pbuf nid-fin vals 0 n)))
+        (lw-boost-loop qmat y w preds2 (vec-set trees t-idx tree) (fx+ t-idx 1) n-trees
+          max-leaves max-nodes n d nb cfg rng2))))
+
+  (def- gbdt-fit-lw-core ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64)
+                          (init-preds f64-vec) (base-score f64) (max-leaves i64)
+                          (cfg GbdtCfg)) -> LeafGbdtModel
+    (let* ((nt (gbdtcfg-n-trees cfg))
+           (ml
+             (cond
+               ((fx< max-leaves 2) 2)
+               ((fx> max-leaves 256) 256)
+               (t max-leaves)))
+           (max-nodes (fx- (fx* 2 ml) 1))
+           (_1 (if (fx< nt 0) (error "gbdt-fit-leafwise: negative n-trees") 0))
+           (_2 (if (or (not (fx= (f64-vec-len y) n)) (not (fx= (f64-vec-len w) n)))
+                 (error "gbdt-fit-leafwise: y/w length mismatch") 0))
+           (spec (gbdt-fit-quantiles x n d (gbdtcfg-n-bins cfg)))
+           (qmat (gbdt-quantize-matrix x n spec))
+           (dummy (make-leaftree 0 (i64-vec-make 0 0) (i64-vec-make 0 0)
+                    (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+           (trees (lw-boost-loop qmat y w init-preds (vec-make nt dummy) 0 nt ml max-nodes
+                    n d (quantspec-n-bins spec) cfg (gbdtcfg-seed cfg))))
+      (make-leafgbdtmodel d base-score (gbdtcfg-loss cfg) spec trees)))
+
+  ;; Fit standalone asymmetric leaf-wise best-first histogram GBDT (LightGBM-style).
+  (def gbdt-fit-leafwise ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64)
+                          (max-leaves i64) (cfg GbdtCfg)) -> LeafGbdtModel
+    (let* ((bs (compute-base-score y w n (gbdtcfg-loss cfg)))
+           (init (f64-vec-make n bs)))
+      (gbdt-fit-lw-core x y w n d init bs max-leaves cfg)))
+
+  ;; Fit base-margin residual asymmetric leaf-wise best-first histogram GBDT.
+  (def gbdt-fit-leafwise-margin ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64)
+                                 (base-margin f64-vec) (max-leaves i64) (cfg GbdtCfg)) -> LeafGbdtModel
+    (if (not (fx= (f64-vec-len base-margin) n))
+      (error "gbdt-fit-leafwise-margin: base-margin length mismatch")
+      (gbdt-fit-lw-core x y w n d base-margin 0.0 max-leaves cfg)))
+
+  (def- route-leaftree-row ((qmat i64-vec) (feat i64-vec) (bin i64-vec)
+                            (left i64-vec) (right i64-vec) (n i64) (row i64) (nd i64)) -> i64
+    (let ((f (i64-vec-ref feat nd)))
+      (if (fx< f 0)
+        nd
+        (let ((nxt (if (fx> (i64-vec-ref qmat (fx+ (fx* f n) row)) (i64-vec-ref bin nd))
+                     (i64-vec-ref right nd)
+                     (i64-vec-ref left nd))))
+          (route-leaftree-row qmat feat bin left right n row nxt)))))
+
+  (def- pred-leaftree-rows ((qmat i64-vec) (tree LeafTree) (out !f64-vec)
+                            (n i64) (i i64)) -> !f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((nd (route-leaftree-row qmat (leaftree-feat tree) (leaftree-bin tree)
+                   (leaftree-left tree) (leaftree-right tree) n i 0))
+             (dv (f64-vec-ref (leaftree-val tree) nd)))
+        (pred-leaftree-rows qmat tree (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) n (fx+ i 1)))))
+
+  (def- pred-leaftrees-loop ((qmat i64-vec) (trees vec) (out !f64-vec)
+                             (t-idx i64) (nt i64) (n i64)) -> f64-vec
+    (if (fx>= t-idx nt)
+      out
+      (let (((o2 !f64-vec) (pred-leaftree-rows qmat (at trees t-idx) out n 0)))
+        (pred-leaftrees-loop qmat trees o2 (fx+ t-idx 1) nt n))))
+
+  ;; Predict raw scores from a LeafGbdtModel starting from per-row base-margin.
+  (def gbdt-predict-leafwise-margin ((model LeafGbdtModel) (x f64-vec) (n i64)
+                                     (base-margin f64-vec)) -> f64-vec
+    (if (not (fx= (f64-vec-len base-margin) n))
+      (error "gbdt-predict-leafwise-margin: base-margin length mismatch")
+      (let* ((qmat (gbdt-quantize-matrix x n (leafgbdtmodel-quant model)))
+             (trees (leafgbdtmodel-trees model))
+             ((buf !f64-vec) (f64-vec-make n 0.0))
+             ((out0 !f64-vec) (copy-f64 base-margin buf 0 n)))
+        (pred-leaftrees-loop qmat trees out0 0 (vec-len trees) n))))
+
+  ;; Predict raw scores from a LeafGbdtModel starting from its fitted constant base score.
+  (def gbdt-predict-leafwise ((model LeafGbdtModel) (x f64-vec) (n i64)) -> f64-vec
+    (gbdt-predict-leafwise-margin model x n (f64-vec-make n (leafgbdtmodel-base-score model)))))
