@@ -15,7 +15,7 @@
 #include "ampk.h"
 
 extern jlong Java_com_alienlang_ampk_Ampk_nativeOpenPath(
-    JNIEnv *, jclass, jstring, jint, jint, jlong, jint, jint);
+    JNIEnv *, jclass, jobject, jint, jint, jint, jlong, jint, jint);
 extern jint Java_com_alienlang_ampk_Ampk_nativeClose(JNIEnv *, jclass, jlong);
 extern jint Java_com_alienlang_ampk_Ampk_nativeTokenize(JNIEnv *, jclass, jlong, jobject, jint, jint, jobject);
 extern jint Java_com_alienlang_ampk_Ampk_nativePrefill(JNIEnv *, jclass, jlong, jobject, jint);
@@ -106,7 +106,9 @@ int main(void) {
     JNINativeInterface iface = {m_get_str, m_rel_str, m_new_str, m_buf_addr, m_buf_cap, m_new_buf};
     JNIEnv env_val = &iface;
     JNIEnv *env = &env_val;
-    jlong h = Java_com_alienlang_ampk_Ampk_nativeOpenPath(env, NULL, (jstring)"dummy", 1, 0, 1024, 0, 1);
+    const char *dp = "dummy";
+    mock_buf pbuf = {(void *)(uintptr_t)dp, 5, 1};
+    jlong h = Java_com_alienlang_ampk_Ampk_nativeOpenPath(env, NULL, &pbuf, 5, 1, 0, 1024, 0, 1);
     uint8_t rgb[64];
     float out[4] = {0, 0, 0, 0};
     memset(rgb, 7, sizeof(rgb));
@@ -161,9 +163,16 @@ int main(int argc, char **argv) {
     JNIEnv env_val = &iface;
     JNIEnv *env = &env_val;
 
-    /* 1. Open through JNI shim and verify generation-checked handle. */
+    /* 1. Reject embedded-NUL path, then open via standard UTF-8 direct ByteBuffer (supports supplementary Unicode). */
+    char nul_path[8] = {'a', '\0', 'b', '\0', 0, 0, 0, 0};
+    mock_buf nul_pb = {nul_path, 3, 1};
+    if (Java_com_alienlang_ampk_Ampk_nativeOpenPath(env, NULL, &nul_pb, 3, 2, 0, 65536, 0, 1) != -AMPK_ERR_ARG) {
+        fprintf(stderr, "[FAIL] jni openPath accepted embedded-NUL path\n");
+        return 1;
+    }
+    mock_buf path_pb = {(void *)(uintptr_t)path, (jlong)strlen(path), 1};
     jlong h1 = Java_com_alienlang_ampk_Ampk_nativeOpenPath(
-        env, NULL, (jstring)path, 2, AMPK_WEIGHTS_COPY, (jlong)(256ull * 1024ull * 1024ull), 0, 1);
+        env, NULL, &path_pb, (jint)strlen(path), 2, AMPK_WEIGHTS_COPY, (jlong)(256ull * 1024ull * 1024ull), 0, 1);
     if (h1 <= 0) {
         fprintf(stderr, "[FAIL] jni openPath failed: %s\n",
                 (const char *)Java_com_alienlang_ampk_Ampk_nativeLastError(env, NULL));
@@ -244,7 +253,7 @@ int main(int argc, char **argv) {
     /* 5. Close & verify ABA generation safety. */
     if (Java_com_alienlang_ampk_Ampk_nativeClose(env, NULL, h1) != AMPK_OK) return 1;
     jlong h2 = Java_com_alienlang_ampk_Ampk_nativeOpenPath(
-        env, NULL, (jstring)path, 2, AMPK_WEIGHTS_COPY, (jlong)(256ull * 1024ull * 1024ull), 0, 1);
+        env, NULL, &path_pb, (jint)strlen(path), 2, AMPK_WEIGHTS_COPY, (jlong)(256ull * 1024ull * 1024ull), 0, 1);
     if (h2 <= 0 || h2 == h1 || Java_com_alienlang_ampk_Ampk_nativeAppend(env, NULL, h1, 1) != AMPK_ERR_ARG) return 1;
     Java_com_alienlang_ampk_Ampk_nativeClose(env, NULL, h2);
 
