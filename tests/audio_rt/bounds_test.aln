@@ -177,7 +177,12 @@
        (fx= (nv (ir/SKFrame) (list (ir/SLoopExit "i" 8 (ir/XFCmp (ir/FLt) (ir/TF32) (ld (ir/TF32) "st" (ir/IAdd (ir/IVar "i") (ir/IConst 1))) (ir/XF32 0)) nil))) 1)
        (fx= (nv (ir/SKFrame) (list (ir/SFor "i" 2147483648 nil))) 1)
        (fx= (nv (ir/SKFrame) (list (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 0))) (ir/SFor "p" 2 nil))) 1)
-       (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TF32x4) (ir/XInsert (ir/TF32x4) 0 (ir/XSplat (ir/TF32x4) (ir/XF32 0)) (ld (ir/TF32) "st" (ir/IConst 9)))))) 1)))
+       (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TF32x4) (ir/XInsert (ir/TF32x4) 0 (ir/XSplat (ir/TF32x4) (ir/XF32 0)) (ld (ir/TF32) "st" (ir/IConst 9)))))) 1)
+       ;; kernel-access-sites fails closed directly on invalid loop trip counts and shadowed counters.
+       (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SFor "i" 0 (list (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst 0))))))))))
+         ((res/Err _) t) (_ nil))
+       (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SFor "i" 2 (list (ir/SFor "i" 2 (list (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst 0))))))))))))
+         ((res/Err _) t) (_ nil))))
 
 ;; Return the 1-based index of the first false result, or 0 when all are true.
 (def- first-fail ((rs (list bool)) (i i64)) -> i64
