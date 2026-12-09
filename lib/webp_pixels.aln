@@ -12,7 +12,7 @@
   (struct Pixels (data i32-vec) (next i64))
 
   ;; Pre-unboxed five-tree group for fast tile dispatch:
-  ;; kind: 0 = rgb(all mask=1023)+const-a=255, 1 = rgb+const-a, 2 = g-only+const-rba, 3 = general.
+  ;; kind: 0 = rgb(all mask=1023)+const-a=0, 1 = rgb+const-a, 2 = g-only+const-rba, 3 = general.
   (struct FlatGroup
     (kind i64)
     (masks-rgb i64)
@@ -852,7 +852,9 @@
                    (let ((count (fx+ 1 (max-id epix 0 (fx* ew eh) 0))))
                      (with-meta-owned in enext w height bits epix count cache limit erem))))))))))
 
-  ;; Single-owner deferred pixel decoder returning affine !i32-vec with 3-slot trailer at the final 3 slots [blen-3..blen-1].
+  ;; Single-owner deferred pixel decoder returning affine !i32-vec.
+  ;; Layout on Phase 1 error: 3 slots [err-code, 0, clamped-rem-huff].
+  ;; Layout on Phase 2 exit: [0..w*h-1] pixels | [w*h..tbase-1] embedded color cache (0 or 1<<cb) | [tbase..tbase+2] trailer.
   ;; Enforces all Phase 1 bounds before allocating any pixel raster (Phase 1 failures allocate only a 3-slot trailer).
   (def decode-pixels-owned ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
                             (limit i64) (max-pixels i64) (rem-huff i64)) -> !i32-vec
