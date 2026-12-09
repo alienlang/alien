@@ -16,6 +16,7 @@
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
+  (import audio_rt.xfade :as xf)
   (import audio_rt.emit_c11_rt :as rt)
 
   ;; Format a signed 32-bit integer safely as a C11 int32_t literal (avoiding -2147483648 negation warnings).
@@ -366,20 +367,29 @@
   (def- emit-void-ins ((i i64) (n i64) (acc str)) -> str
     (if (fx>= i n) acc (emit-void-ins (fx+ i 1) n (cat acc "  (void)in_p" (str i) ";\n"))))
 
-  ;; Emit one static step function `_adsp_i_step_<si>`.
-  (def- emit-one-step ((p sc/Program) (st ir/Step) (si i64)) -> str
+  ;; Emit one static step function `_adsp_i_step_<si><suf>`.
+  (def- emit-one-step ((p sc/Program) (st ir/Step) (si i64) (suf str)) -> str
     (let* ((is-f (equal (ir/step-kind st) (ir/SKFrame)))
            (ins (if is-f (ir/step-ins st) 0))
            (outs (if is-f (ir/step-outs st) 0))
-           (sig (cat "static void _adsp_i_step_" (str si) "(uint8_t *slab"
+           (sig (cat "static void _adsp_i_step_" (str si) suf "(uint8_t *slab"
                      (emit-step-params 0 ins nil "") (emit-step-params 0 outs t "") ") {\n"))
            (dls (emit-delay-locals p (used-delays-stmts (ir/step-body st) nil) "")))
       (cat sig "  (void)slab;\n" (emit-void-ins 0 ins "") dls
            (emit-stmts p si (ir/step-body st) "  " "") "}\n\n")))
 
-  ;; Emit all step functions in order.
+  ;; Emit all step functions in order (plus `_xf` Instance B clones for crossfading banks).
   (def- emit-all-steps ((p sc/Program) (sts (list ir/Step)) (si i64) (acc str)) -> str
-    (if (null sts) acc (emit-all-steps p (cdr sts) (fx+ si 1) (cat acc (emit-one-step p (car sts) si)))))
+    (if (null sts) acc
+      (let* ((st (car sts))
+             (s1 (emit-one-step p st si ""))
+             (s2 (if-some (b (sc/step-xf-bank p si))
+                   (emit-one-step p
+                     (xf/step-subst-regions st (sc/bankspec-active b) (sc/bankspec-target b)
+                                            (sc/bank-xf-active-state b) (sc/bank-xf-target-state b))
+                     si "_xf")
+                   "")))
+        (emit-all-steps p (cdr sts) (fx+ si 1) (cat acc s1 s2)))))
 
   ;; Format one constant-table element literal for element type `el`.
   (def- const-elem-lit ((el ir/Elem) (v ev/Val)) -> str
@@ -538,14 +548,62 @@
       (emit-table-def-writes base (cdr ds) (fx+ i 1)
         (cat acc "  adsp_wr_f32(b, " (str (fx+ base (fx* i 4))) "u, " (c-f32 (car ds)) ");\n"))))
 
-  ;; Emit static logical-to-physical map tables and bank helpers.
+  ;; Emit static logical-to-physical map tables and bank helpers (including crossfade starters).
   (def- emit-bank-helpers ((p sc/Program)) -> str
     (let* ((bs (sc/program-banks p))
            (maps (emit-bank-l2p bs ""))
            (vals (emit-bank-validators p bs ""))
+           (xfs (emit-bank-xf-starters p bs (bank-sched-base p) ""))
            (set-fn (emit-bank-set-helper p bs))
            (grp-fn (emit-bank-group-helper p bs)))
-      (cat maps vals set-fn grp-fn)))
+      (cat maps vals xfs set-fn grp-fn)))
+
+  ;; Emit history-read arguments `, adsp_rd_f32(slab, hoff + (c*hw + _sl)*4)` for warm-up replay.
+  (def- emit-hist-rd-args ((hoff str) (hw i64) (c i64) (chans i64) (acc str)) -> str
+    (if (fx>= c chans) acc
+      (emit-hist-rd-args hoff hw (fx+ c 1) chans
+        (cat acc ", adsp_rd_f32(slab, " hoff "u + ((size_t)" (str (fx* c hw)) "u + (size_t)_sl) * 4u)"))))
+
+  ;; Emit dummy output declarations `float _xd0 = 0.0f;` for warm-up replay.
+  (def- emit-xd-decls ((c i64) (chans i64) (acc str)) -> str
+    (if (fx>= c chans) acc (emit-xd-decls (fx+ c 1) chans (cat acc "    float _xd" (str c) " = 0.0f; (void)_xd" (str c) ";\n"))))
+
+  ;; Emit dummy output pointer args `, &_xd0, ...`.
+  (def- emit-xd-ptrs ((c i64) (chans i64) (acc str)) -> str
+    (if (fx>= c chans) acc (emit-xd-ptrs (fx+ c 1) chans (cat acc ", &_xd" (str c)))))
+
+  ;; Emit `_adsp_i_start_xf_<id>(slab, src_off)` for every crossfading bank (`fade_len > 0`).
+  (def- emit-bank-xf-starters ((p sc/Program) (bs (list sc/BankSpec)) (sbase i64) (acc str)) -> str
+    (if (null bs) acc
+      (let* ((bk (car bs)) (fl (sc/bankspec-fade-len bk)))
+        (if (fx<= fl 0)
+          (emit-bank-xf-starters p (cdr bs) sbase acc)
+          (let* ((id (str (sc/bankspec-id bk))) (sz (str (sc/bankspec-size bk)))
+                 (hw (sc/bankspec-warm-hist bk))
+                 (k (sc/program-kernel p))
+                 (si (sc/bank-xf-step-idx k bk))
+                 (chans (ir/step-ins (nth si (ir/kernel-steps k))))
+                 (toff (str (slab-off p (sc/bankspec-target bk))))
+                 (sb (sc/bank-xf-target-state bk))
+                 (boff (str (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4))))
+                 (warm (if (fx<= hw 0) ""
+                         (let ((hoff (str (slab-off p (sc/bank-xf-hist-region bk)))))
+                           (cat "  uint32_t _hp = (uint32_t)adsp_rd_i32(slab, " boff "u) & " (str (fx- hw 1)) "u;\n"
+                                "  for (uint32_t _h = 0u; _h < " (str hw) "u; _h++) {\n"
+                                "    uint32_t _sl = (_hp + _h) & " (str (fx- hw 1)) "u;\n"
+                                (emit-xd-decls 0 chans "")
+                                "    _adsp_i_step_" (str si) "_xf(slab"
+                                (emit-hist-rd-args hoff hw 0 chans "") (emit-xd-ptrs 0 chans "") ");\n"
+                                "  }\n")))))
+            (emit-bank-xf-starters p (cdr bs) sbase
+              (cat acc "static void _adsp_i_start_xf_" id "(uint8_t *slab, size_t src_off) {\n"
+                   "  for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(slab, " toff
+                   "u + (size_t)i * 4u, adsp_rd_f32(slab, src_off + (size_t)i * 4u)); __asm__ volatile(\"\" : \"+m\"(slab[" toff "u + (size_t)i * 4u])); }\n"
+                   (emit-bank-state-resets p "slab" (list sb) "")
+                   warm
+                   "  adsp_wr_i32(slab, " boff "u + 4u, 1);\n"
+                   "  adsp_wr_i32(slab, " boff "u + 8u, 0);\n"
+                   "}\n\n")))))))
 
   ;; Emit `static const uint32_t _adsp_i_bank_l2p_<id>[]`.
   (def- emit-bank-l2p ((bs (list sc/BankSpec)) (acc str)) -> str
@@ -675,8 +733,16 @@
                "      if (idx < " sz "u) adsp_wr_f32(slab, " soff "u + (size_t)_adsp_i_bank_l2p_" id "[idx] * 4u, fv);\n"
                "    }\n"
                "    if (!_adsp_i_val_bank_s_" id "(slab)) { _adsp_i_bump_stat(slab, 3u, 1); break; }\n"
-               "    for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(slab, " aoff "u + (size_t)i * 4u, adsp_rd_f32(slab, " soff "u + (size_t)i * 4u)); __asm__ volatile(\"\" : \"+m\"(slab[0])); }\n"
-               (emit-bank-state-resets p "slab" (sc/bankspec-state-regions bk) "")
+               (if (fx<= (sc/bankspec-fade-len bk) 0)
+                 (cat "    for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(slab, " aoff
+                      "u + (size_t)i * 4u, adsp_rd_f32(slab, " soff "u + (size_t)i * 4u)); __asm__ volatile(\"\" : \"+m\"(slab[0])); }\n"
+                      (emit-bank-state-resets p "slab" (sc/bankspec-state-regions bk) ""))
+                 (cat "    if (!fading) { _adsp_i_start_xf_" id "(slab, " soff "u); }\n"
+                      "    else {\n"
+                      "      for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(slab, " poff
+                      "u + (size_t)i * 4u, adsp_rd_f32(slab, " soff "u + (size_t)i * 4u)); __asm__ volatile(\"\" : \"+m\"(slab[0])); }\n"
+                      "      adsp_wr_i32(slab, " boff "u + 12u, 1);\n"
+                      "    }\n"))
                "    break;\n  }\n")))))
 
   ;; Emit default writes for banks in `init`.
@@ -853,17 +919,81 @@
   (def- emit-out-ptrs ((si i64) (i i64) (n i64) (acc str)) -> str
     (if (fx>= i n) acc (emit-out-ptrs si (fx+ i 1) n (cat acc ", &s" (str si) "_o" (str i)))))
 
-  ;; Emit frame-step calls inside the inner segment loop.
-  (def- emit-frame-calls ((sts (list ir/Step)) (sws (list (list sc/Wire))) (si i64) (acc str)) -> str
+  ;; Emit local float bindings `float s<si>_i<c> = <wire>;` for crossfaded step input reuse.
+  (def- emit-xf-in-decls ((si i64) (ws (list sc/Wire)) (c i64) (acc str)) -> str
+    (if (null ws) acc
+      (emit-xf-in-decls si (cdr ws) (fx+ c 1)
+        (cat acc "      float s" (str si) "_i" (str c) " = " (emit-wire-val (car ws)) ";\n"))))
+
+  ;; Emit `, s<si>_i0, ...` args.
+  (def- emit-xf-in-args ((si i64) (c i64) (n i64) (acc str)) -> str
+    (if (fx>= c n) acc (emit-xf-in-args si (fx+ c 1) n (cat acc ", s" (str si) "_i" (str c)))))
+
+  ;; Emit `float _xb0 = 0.0f;` declarations.
+  (def- emit-xb-decls ((c i64) (n i64) (acc str)) -> str
+    (if (fx>= c n) acc (emit-xb-decls (fx+ c 1) n (cat acc "        float _xb" (str c) " = 0.0f;\n"))))
+
+  ;; Emit `, &_xb0, ...` args.
+  (def- emit-xb-ptrs ((c i64) (n i64) (acc str)) -> str
+    (if (fx>= c n) acc (emit-xb-ptrs (fx+ c 1) n (cat acc ", &_xb" (str c)))))
+
+  ;; Emit final-frame exact handoff `s<si>_o<c> = _xb<c>;`.
+  (def- emit-xb-final ((si i64) (c i64) (n i64) (acc str)) -> str
+    (if (fx>= c n) acc (emit-xb-final si (fx+ c 1) n (cat acc " s" (str si) "_o" (str c) " = _xb" (str c) ";"))))
+
+  ;; Emit linear blend `s<si>_o<c> = (_omw * s<si>_o<c>) + (_w * _xb<c>);`.
+  (def- emit-xb-mix ((si i64) (c i64) (n i64) (acc str)) -> str
+    (if (fx>= c n) acc
+      (emit-xb-mix si (fx+ c 1) n
+        (cat acc " s" (str si) "_o" (str c) " = (_omw * s" (str si) "_o" (str c) ") + (_w * _xb" (str c) ");"))))
+
+  ;; Emit history stores `adsp_wr_f32(slab, hoff + (c*hw + _hp)*4, s<si>_i<c>);`.
+  (def- emit-hist-wr ((si i64) (hoff str) (hw i64) (c i64) (n i64) (acc str)) -> str
+    (if (fx>= c n) acc
+      (emit-hist-wr si hoff hw (fx+ c 1) n
+        (cat acc "        adsp_wr_f32(slab, " hoff "u + ((size_t)" (str (fx* c hw))
+             "u + (size_t)_hp) * 4u, s" (str si) "_i" (str c) ");\n"))))
+
+  ;; Emit frame-step calls inside the inner segment loop (including dual-instance crossfade mix & history write).
+  (def- emit-frame-calls ((p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire))) (si i64) (acc str)) -> str
     (if (null sts) acc
       (let ((st (car sts)))
         (match (ir/step-kind st)
           ((ir/SKFrame)
-           (emit-frame-calls (cdr sts) (cdr sws) (fx+ si 1)
-             (cat acc (emit-out-decls si 0 (ir/step-outs st) "")
-                  "      _adsp_i_step_" (str si) "(slab" (emit-wire-args (car sws) "")
-                  (emit-out-ptrs si 0 (ir/step-outs st) "") ");\n")))
-          (_ (emit-frame-calls (cdr sts) (cdr sws) (fx+ si 1) acc))))))
+           (if-some (bk (sc/step-xf-bank p si))
+             (let* ((ch (ir/step-outs st))
+                    (fl (sc/bankspec-fade-len bk))
+                    (hw (sc/bankspec-warm-hist bk))
+                    (boff (str (fx+ (slab-off p (sc/program-sched p))
+                                    (fx* (fx+ (bank-sched-base p) (fx* 4 (sc/bankspec-id bk))) 4))))
+                    (hist-code
+                      (if (fx<= hw 0) ""
+                        (let ((hoff (str (slab-off p (sc/bank-xf-hist-region bk)))))
+                          (cat "      { uint32_t _hp = (uint32_t)adsp_rd_i32(slab, " boff "u) & " (str (fx- hw 1)) "u;\n"
+                               (emit-hist-wr si hoff hw 0 ch "")
+                               "        adsp_wr_i32(slab, " boff "u, (int32_t)((_hp + 1u) & " (str (fx- hw 1)) "u)); }\n")))))
+               (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1)
+                 (cat acc
+                      (emit-xf-in-decls si (car sws) 0 "")
+                      (emit-out-decls si 0 ch "")
+                      "      _adsp_i_step_" (str si) "(slab" (emit-xf-in-args si 0 ch "")
+                      (emit-out-ptrs si 0 ch "") ");\n"
+                      "      if (adsp_rd_i32(slab, " boff "u + 4u)) {\n"
+                      "        uint32_t _pr = (uint32_t)adsp_rd_i32(slab, " boff "u + 8u);\n"
+                      (emit-xb-decls 0 ch "")
+                      "        _adsp_i_step_" (str si) "_xf(slab" (emit-xf-in-args si 0 ch "")
+                      (emit-xb-ptrs 0 ch "") ");\n"
+                      "        if (_pr + 1u >= " (str fl) "u) {" (emit-xb-final si 0 ch "") " }\n"
+                      "        else { float _w = (float)(_pr + 1u) / (float)" (str fl) "u; float _omw = 1.0f - _w;"
+                      (emit-xb-mix si 0 ch "") " }\n"
+                      "        adsp_wr_i32(slab, " boff "u + 8u, (int32_t)(_pr + 1u));\n"
+                      "      }\n"
+                      hist-code)))
+             (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1)
+               (cat acc (emit-out-decls si 0 (ir/step-outs st) "")
+                    "      _adsp_i_step_" (str si) "(slab" (emit-wire-args (car sws) "")
+                    (emit-out-ptrs si 0 (ir/step-outs st) "") ");\n"))))
+          (_ (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1) acc))))))
 
   ;; Emit canonicalized output writes to `_adsp_io_out` for `out-wires`.
   (def- emit-out-writes ((ows (list sc/Wire)) (ch i64) (acc str)) -> str
@@ -950,6 +1080,54 @@
                     "(slab); adsp_wr_i32(slab, " (str coff) "u, 0); }\n"))))
           (_ (emit-phase2 p (cdr sts) (fx+ si 1) bi ci acc))))))
 
+  ;; Emit segment-length clamping for every active crossfading bank (`fade_len - prog`).
+  (def- emit-seg-min-xf ((p sc/Program) (bs (list sc/BankSpec)) (sbase i64) (acc str)) -> str
+    (if (null bs) acc
+      (let* ((bk (car bs)) (fl (sc/bankspec-fade-len bk)))
+        (if (fx<= fl 0)
+          (emit-seg-min-xf p (cdr bs) sbase acc)
+          (let ((boff (str (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
+            (emit-seg-min-xf p (cdr bs) sbase
+              (cat acc "    if (adsp_rd_i32(slab, " boff "u + 4u)) { uint32_t _pr = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, "
+                   boff "u + 8u), 0, " (str (fx- fl 1)) "); uint32_t _rem = " (str fl)
+                   "u - _pr; if (_rem < seg_len) seg_len = _rem; }\n")))))))
+
+  ;; Emit Phase 2 crossfade retirement and pending-bank activation at segment end.
+  (def- emit-phase2-xf ((p sc/Program) (bs (list sc/BankSpec)) (sbase i64) (acc str)) -> str
+    (if (null bs)
+      acc
+      (let* ((bk (car bs))
+             (fl (sc/bankspec-fade-len bk)))
+        (if (fx<= fl 0)
+          (emit-phase2-xf p (cdr bs) sbase acc)
+          (let* ((id (str (sc/bankspec-id bk)))
+                 (sz (str (sc/bankspec-size bk)))
+                 (aoff (str (slab-off p (sc/bankspec-active bk))))
+                 (toff (str (slab-off p (sc/bankspec-target bk))))
+                 (poff (str (slab-off p (sc/bankspec-pending bk))))
+                 (sa (sc/bank-xf-active-state bk))
+                 (sb (sc/bank-xf-target-state bk))
+                 (sa-off (str (slab-off p sa)))
+                 (sb-off (str (slab-off p sb)))
+                 (sb-bytes
+                   (str
+                     (if-some
+                       (r (ir/kernel-find-region (sc/program-kernel p) sb))
+                       (ir/region-bytes r)
+                       0)))
+                 (boff (str (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
+            (emit-phase2-xf p (cdr bs) sbase
+              (cat acc "    if (adsp_rd_i32(slab, " boff "u + 4u) && (uint32_t)adsp_rd_i32(slab, " boff "u + 8u) >= " (str fl) "u) {\n"
+                   "      for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(slab, " aoff
+                   "u + (size_t)i * 4u, adsp_rd_f32(slab, " toff "u + (size_t)i * 4u)); __asm__ volatile(\"\" : \"+m\"(slab[" aoff "u + (size_t)i * 4u])); }\n"
+                   "      for (size_t i = 0; i < " sb-bytes "u; i++) { slab[" sa-off "u + i] = slab[" sb-off
+                   "u + i]; __asm__ volatile(\"\" : \"+m\"(slab[" sa-off "u + i])); }\n"
+                   (emit-bank-state-resets p "slab" (list sb) "")
+                   "      int32_t _hpnd = adsp_rd_i32(slab, " boff "u + 12u);\n"
+                   "      adsp_wr_i32(slab, " boff "u + 4u, 0); adsp_wr_i32(slab, " boff "u + 8u, 0); adsp_wr_i32(slab, " boff "u + 12u, 0);\n"
+                   "      if (_hpnd) { _adsp_i_start_xf_" id "(slab, " poff "u); }\n"
+                   "    }\n")))))))
+
   ;; Emit `_adsp_i_run_core(slab, frames)` implementing drain, event apply, segmented loop, and Phase 2; returns
   ;; `next_pos` so each entry publishes `pos` only after its output epilogue finishes (section 5.4/5.5).
   (def- emit-run-core ((p sc/Program)) -> str
@@ -988,13 +1166,15 @@
         "      if (next_efr > seg_start && (next_efr - seg_start) < seg_len) seg_len = next_efr - seg_start;\n"
         "    }\n"
         (emit-seg-min p sts 0 0 "")
+        (emit-seg-min-xf p (sc/program-banks p) (bank-sched-base p) "")
         "    for (uint32_t f_off = 0u; f_off < seg_len; f_off++) {\n"
         "      uint32_t fr = seg_start + f_off; (void)fr;\n"
-        (emit-frame-calls sts (sc/program-step-wires p) 0 "")
+        (emit-frame-calls p sts (sc/program-step-wires p) 0 "")
         (emit-out-writes (sc/program-out-wires p) 0 "")
         (emit-delay-adv p (sc/program-delays p) 0 "")
         (emit-per-frame-periodic p sts (sc/program-step-wires p) 0 0 0 "")
         "    }\n"
+        (emit-phase2-xf p (sc/program-banks p) (bank-sched-base p) "")
         (emit-phase2 p sts 0 0 0 "")
         "    seg_start += seg_len;\n"
         "  }\n"

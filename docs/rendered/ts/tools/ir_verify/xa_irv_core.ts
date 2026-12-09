@@ -3199,7 +3199,8 @@ export function xavX64LowerEdgeNonEdges(): readonly unknown[] {
     "rt_b_fx_add",
     "rt_b_equal",
     "rt_w1d_strbuf_writable",
-    "rt_w2s_jit_init_freeze"
+    "rt_w2s_jit_init_freeze",
+    "rt_sha1_blocks_shani"
   ];
 }
 
