@@ -498,24 +498,36 @@
                                                               log-sizes sl ss hl1)))
                                        (res/Ok eng)))))))))))))))))))))))
 
-  ;; One-way transition out of open-time phase (cannot be re-entered; requires quiescent handle with no pending pub).
-  (def eng-finish-open-phase ((eng Engine)) -> (res/Result Engine EngErr)
+  ;; Return the first-lsn of the last (active) entry in non-empty logs (100% tail-recursive).
+  (def- last-log-first-lsn ((logs (list sg/LogEntry))) -> i64
     (cond
-      ((engine-poisoned eng) (res/Err (EngPoisoned)))
-      ((not (engine-open-phase eng)) (res/Err (EngInvalidState)))
-      ((or (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))) (res/Err (EngInvalidState)))
-      ((match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (res/Err (EngInvalidState)))
-      (t (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
-                              (engine-replica-id eng) (engine-read-only eng) nil nil
-                              (engine-rebuild-fence-lsn eng) (engine-published-lsn eng)
-                              (engine-durable-frontier eng) (engine-cut-lsn eng) (engine-cut-schema-fp eng)
-                              (engine-cut-schema-version eng) (engine-next-lsn eng)
-                              (engine-manifest-gen eng) (engine-selected-slot eng) (engine-last-ckpt-id eng)
-                              (engine-last-log-seq eng) (PubNone) (engine-pub-snap eng) (engine-dur-snap eng)
-                              (engine-staged-head-snap eng) nil nil (engine-active-log-seq eng)
-                              (engine-active-log-salt eng) (engine-listed-logs eng) (engine-listed-segs eng)
-                              (engine-log-sizes eng) (engine-storage-ledger eng) (engine-stage-state eng)
-                              (engine-heap-ledger eng))))))
+      ((null logs) 1)
+      ((null (cdr logs)) (sg/logentry-first-lsn (car logs)))
+      (t (last-log-first-lsn (cdr logs)))))
+
+  ;; One-way transition out of open-time phase (cannot be re-entered; requires quiescent handle with no pending pub,
+  ;; cut covering the first listed log, and next-lsn at or above the active log's first-lsn).
+  (def eng-finish-open-phase ((eng Engine)) -> (res/Result Engine EngErr)
+    (let ((logs (engine-listed-logs eng)))
+      (cond
+        ((engine-poisoned eng) (res/Err (EngPoisoned)))
+        ((not (engine-open-phase eng)) (res/Err (EngInvalidState)))
+        ((or (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))) (res/Err (EngInvalidState)))
+        ((match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (res/Err (EngInvalidState)))
+        ((or (null logs) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) (engine-cut-lsn eng))
+             (fx< (engine-next-lsn eng) (last-log-first-lsn logs)))
+         (res/Err (EngInvalidState)))
+        (t (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
+                                (engine-replica-id eng) (engine-read-only eng) nil nil
+                                (engine-rebuild-fence-lsn eng) (engine-published-lsn eng)
+                                (engine-durable-frontier eng) (engine-cut-lsn eng) (engine-cut-schema-fp eng)
+                                (engine-cut-schema-version eng) (engine-next-lsn eng)
+                                (engine-manifest-gen eng) (engine-selected-slot eng) (engine-last-ckpt-id eng)
+                                (engine-last-log-seq eng) (PubNone) (engine-pub-snap eng) (engine-dur-snap eng)
+                                (engine-staged-head-snap eng) nil nil (engine-active-log-seq eng)
+                                (engine-active-log-salt eng) logs (engine-listed-segs eng)
+                                (engine-log-sizes eng) (engine-storage-ledger eng) (engine-stage-state eng)
+                                (engine-heap-ledger eng)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Poison-Checked Reads and Row Mutation Engine
@@ -1544,6 +1556,9 @@
               (cond
                 ((not (fx= (sg/segheader-kind h) (sg/SEG-KIND-ROWS))) (res/Err (EngBadPayload)))
                 ((fx>= (sg/segheader-cut-lsn h) (dbt/DB-U60-MAX)) (res/Err (EngAdmitCapacityExceeded)))
+                ((and (not (null (engine-listed-logs eng)))
+                      (fx> (fx- (sg/logentry-first-lsn (car (engine-listed-logs eng))) 1) (sg/segheader-cut-lsn h)))
+                 (res/Err (EngBadPayload)))
                 (t (match (cd/adrs-decode (sg/segment-payload seg))
                      ((res/Err e) (res/Err (map-codec-err e)))
                      ((res/Ok adrs)
@@ -1594,6 +1609,16 @@
                                                                          (engine-stage-state eng) hl1)))
                                                  (res/Ok eng1))))))))))))))))))))))))))
 
+  ;; True iff two column type symbols map to the same canonical validate ColKind (so 'int/'i64, 'real/'f64, 'text/'str match).
+  (def- col-type-eq-p ((ta sym) (tb sym)) -> bool
+    (match (val/col-kind-of ta)
+      ((val/ColInt) (match (val/col-kind-of tb) ((val/ColInt) t) (_ nil)))
+      ((val/ColReal) (match (val/col-kind-of tb) ((val/ColReal) t) (_ nil)))
+      ((val/ColBool) (match (val/col-kind-of tb) ((val/ColBool) t) (_ nil)))
+      ((val/ColStr) (match (val/col-kind-of tb) ((val/ColStr) t) (_ nil)))
+      ((val/ColBytes) (match (val/col-kind-of tb) ((val/ColBytes) t) (_ nil)))
+      (_ nil)))
+
   ;; True iff old-cols is an exact name/type/nullable prefix of new-cols and the trailing new col is nullable and
   ;; satisfies the section 6.9 declared-limit requirement (lim-last).
   (def- mig-cols-extend-ok-p ((ocs (list dbt/ColDef)) (ncs (list dbt/ColDef)) (lim-last val/ColLimit)) -> bool
@@ -1603,7 +1628,7 @@
       ((null ncs) nil)
       (t (let ((a (car ocs)) (b (car ncs)))
            (if (and (equal (dbt/coldef-name a) (dbt/coldef-name b))
-                    (eq (dbt/coldef-type a) (dbt/coldef-type b))
+                    (col-type-eq-p (dbt/coldef-type a) (dbt/coldef-type b))
                     (eq (dbt/coldef-nullable a) (dbt/coldef-nullable b)))
              (mig-cols-extend-ok-p (cdr ocs) (cdr ncs) lim-last)
              nil)))))
