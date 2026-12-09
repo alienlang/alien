@@ -14,6 +14,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.num :as num)
 (import ml.runtime :as rt)
 (import ml.dist_4gpu :as d4)
 (import ml.cuda_graph :as cg)
@@ -448,7 +449,7 @@
   (if (null h) (reverse acc) (freqs (cdr h) n (cons (f64/ (f64 (car h)) (f64 n)) acc))))
 
 ;; Greedy acceptance, truncation, the exact Leviathan / Chen marginal (== p) and a sampled histogram close to p.
-(def- rules-part () -> bool (!io !try)
+(def- rules-part () -> bool (!io !fs !fs-ro !exec !try)
   (check "greedy: leading equal drafts" (and (fx= (sp/sp-accept-greedy (list 5 6 7) (list 5 6 9 1)) 2)
                                               (fx= (sp/sp-accept-greedy (list 4) (list 5)) 0)
                                               (fx= (sp/sp-accept-greedy (list 1 2 3) (list 1 2 3 4)) 3)))
@@ -465,8 +466,105 @@
            (and (f64< m1 1.0e-12) (f64< m2 1.0e-12) (f64< m3 1.0e-12)))
     (check (cat "rejection sampling histogram within 0.01 of p (" (str emp) ")") (f64< emp 0.01))
     (check "softmax sums to 1" (f64< (ldiff (list (sp-sum1 (sp/sp-softmax (list 1.0 2.0 3.0) 0.7) 0.0)) (list 1.0) 0.0) 1.0e-12))
+    (rules-edge-cases)
     (print (cat "[PASS] turbo D: greedy acceptance / truncation, Leviathan-Chen marginal == p (max err " (str m1)
                 "), 40000-draw histogram max err " (str emp)))))
+;; Edge-case regression tests for NaN/Inf/0/1 probabilities, zero-residual fallback, softmax stability, and shorter q.
+(def- rules-edge-cases () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((nan (num/f64-nan))
+         (pinf (num/f64-inf))
+         (ninf (num/f64-ninf))
+         (r-nan (sp/sp-accept-sample (list nan 1.0) (list 0.5 0.5) 0 0.5 0.5))
+         (r-inf (sp/sp-accept-sample (list pinf 0.5) (list pinf 0.5) 0 0.5 0.5))
+         (r-neg-d (sp/sp-accept-sample (list 1.0 0.0) (list 1.0 0.0) -1 0.0 0.5))
+         (r-oob-d (sp/sp-accept-sample (list 0.0 1.0 0.0) (list 0.5 0.5 0.0) 9 0.0 0.5))
+         (r-zero (sp/sp-accept-sample (list 1.0 0.0 0.0) (list 1.0 0.0 0.0) 2 0.5 0.5))
+         (r-tail (sp/sp-accept-sample (list 0.6 0.4 0.0) (list 0.4 0.4 0.2) 2 0.5 1.0))
+         (r-u1 (sp/sp-accept-sample (list 1.0 0.0) (list 1.0 0.0) 0 1.0 0.5))
+         (r-uneg (sp/sp-accept-sample (list 1.0 0.0) (list 1.0 0.0) 0 -0.1 0.5))
+         (sm-low (sp/sp-softmax (list -1.5e308 -1.6e308) 1.0))
+         (sm-mix (sp/sp-softmax (list ninf 2.0 2.0) 1.0))
+         (m-short (sp/sp-sample-marginal (list 0.5 0.5) (list 0.5)))
+         (e-t0 (xa-try (lambda () (sp/sp-softmax (list 1.0 2.0) 0.0))))
+         (e-tn (xa-try (lambda () (sp/sp-softmax (list 1.0 2.0) -1.0))))
+         (e-nan (xa-try (lambda () (sp/sp-softmax (list 1.0 nan) 1.0))))
+         (e-pinf (xa-try (lambda () (sp/sp-softmax (list 1.0 pinf) 1.0))))
+         (e-ninf (xa-try (lambda () (sp/sp-softmax (list ninf ninf) 1.0)))))
+    (check "accept-sample rejects NaN p[d] and falls back to positive index" (and (not (car r-nan)) (fx= (cdr r-nan) 1)))
+    (check "accept-sample rejects +Inf p[d]/q[d]" (and (not (car r-inf)) (fx= (cdr r-inf) 1)))
+    (check "accept-sample handles negative/OOB draft index"
+           (and (not (car r-neg-d)) (fx= (cdr r-neg-d) 0) (not (car r-oob-d)) (fx= (cdr r-oob-d) 1)))
+    (check "accept-sample zero-residual fallback picks positive p[i]" (and (not (car r-zero)) (fx= (cdr r-zero) 0)))
+    (check "accept-sample rounding boundary absorbs into last positive residual" (and (not (car r-tail)) (fx= (cdr r-tail) 0)))
+    (check "accept-sample rejects out-of-range u-acc" (and (not (car r-u1)) (fx= (cdr r-u1) 0) (not (car r-uneg)) (fx= (cdr r-uneg) 0)))
+    (check "softmax handles finite logits < -1e308"
+           (and (num/f64-finite-p (car sm-low)) (f64< (ldiff (list (sp-sum1 sm-low 0.0)) (list 1.0) 0.0) 1.0e-12)))
+    (check "softmax handles mixed -Inf/finite logits"
+           (and (f64= (car sm-mix) 0.0) (f64< (ldiff (cdr sm-mix) (list 0.5 0.5) 0.0) 1.0e-12)))
+    (check "softmax empty returns nil" (null (sp/sp-softmax nil 1.0)))
+    (check "softmax rejects temp<=0, NaN, +Inf, all -Inf"
+           (and (eq (at e-t0 0) 'err) (eq (at e-tn 0) 'err) (eq (at e-nan 0) 'err)
+                (eq (at e-pinf 0) 'err) (eq (at e-ninf 0) 'err)))
+    (check "sample-marginal handles shorter q without crashing" (f64< (ldiff m-short (list 0.5 0.5) 0.0) 1.0e-12))
+    (check "accepted-tokens with n<0 returns nil" (null (sp/sp-accepted-tokens (list 1 2 3) -1)))
+    (check "accept-greedy with empty drafts returns 0" (fx= (sp/sp-accept-greedy nil (list 7)) 0))
+    (sp-generate-stub-cases)
+    t))
+;; Runs one sp-generate-with! stub case, recording hook calls into log-path and returning (result . trace).
+(def- run-spgen-case ((log-path str) (state (list any)) (rank i64) (r i64) (draft any) (prompt (list i64))
+                      (max-new i64) (stops (list i64)) (raise-loop bool)) -> (pair (pair sym any) str) (!io !fs !fs-ro !try)
+  (write-file log-path "")
+  (let ((res (sp/sp-generate-with!
+               rank r draft prompt max-new stops
+               (lambda () (append-file log-path "prefill;") (cons 4242 10))
+               (lambda () (append-file log-path "admit;") (cons 4242 state))
+               (lambda ((seq0 (list i64)) (p0 i64) (first i64) (kept (list i64)))
+                 (append-file log-path (cat "loop:" (str p0) ":" (str first) ";"))
+                 (if raise-loop (error "stub sp-loop! raised") (list (list 4242 7 8) 2 1 77)))
+               (lambda ((st (list any)))
+                 (append-file log-path (if (equal st state) "release:ok;" "release:bad;"))
+                 st))))
+    (cons res (read-file log-path))))
+;; CPU stub regression for sp-generate-with! (and sp-generate!): rank 0 with a draft admits via (first-token . state),
+;; runs the decode loop, and always releases the draft slot (including on loop raise and stop-id short-circuit).
+(def- sp-generate-stub-cases () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((state (list 'free2 (list 3) (list 4242) (list (list 0)))))
+    (sh/with-temp-dir "m11-spgen"
+      (lambda ((dir str))
+        (let* ((s1 (run-spgen-case (cat dir "/s1") state 0 5 'draft (list 1 2 3) 8 nil nil))
+               (s2 (run-spgen-case (cat dir "/s2") state 1 5 'draft (list 1 2 3) 8 nil nil))
+               (s3 (run-spgen-case (cat dir "/s3") state 0 5 nil (list 1 2 3) 8 nil nil))
+               (s4 (run-spgen-case (cat dir "/s4") state 0 5 'draft (list 1 2 3) 8 nil t))
+               (s5 (run-spgen-case (cat dir "/s5") state 0 5 'draft (list 1 2 3) 8 (list 4242) nil))
+               (s6r (run-spgen-case (cat dir "/s6r") state 0 0 'draft (list 1 2 3) 8 nil nil))
+               (s6p (run-spgen-case (cat dir "/s6p") state 0 5 'draft nil 8 nil nil))
+               (s6m (run-spgen-case (cat dir "/s6m") state 0 5 'draft (list 1 2 3) -1 nil nil)))
+          (check "sp-generate-with! rank0+draft decodes and releases (first-token . state)"
+                 (and (eq (car (car s1)) 'ok)
+                      (equal (nth 0 (cdr (car s1))) (list 4242 7 8))
+                      (fx= (nth 1 (cdr (car s1))) 2)
+                      (fx= (nth 2 (cdr (car s1))) 1)
+                      (fx= (nth 3 (cdr (car s1))) 10)
+                      (fx= (nth 5 (cdr (car s1))) 77)
+                      (equal (cdr s1) "prefill;admit;loop:3:4242;release:ok;")))
+          (check "sp-generate-with! rank1 skips draft admit/release"
+                 (and (eq (car (car s2)) 'ok) (equal (cdr s2) "prefill;loop:3:4242;")))
+          (check "sp-generate-with! rank0 nil draft skips draft admit/release"
+                 (and (eq (car (car s3)) 'ok) (equal (cdr s3) "prefill;loop:3:4242;")))
+          (check "sp-generate-with! rank0+draft always releases slot when loop raises"
+                 (and (eq (car (car s4)) 'err)
+                      (s/contains (str (cdr (car s4))) "stub sp-loop! raised")
+                      (equal (cdr s4) "prefill;admit;loop:3:4242;release:ok;")))
+          (check "sp-generate-with! rank0+draft releases slot on first-token stop"
+                 (and (eq (car (car s5)) 'ok)
+                      (equal (nth 0 (cdr (car s5))) (list 4242))
+                      (fx= (nth 1 (cdr (car s5))) 0)
+                      (equal (cdr s5) "prefill;admit;release:ok;")))
+          (check "sp-generate-with! rejects invalid r, empty prompt, and negative max-new"
+                 (and (eq (car (car s6r)) 'err) (equal (cdr s6r) "")
+                      (eq (car (car s6p)) 'err) (equal (cdr s6p) "")
+                      (eq (car (car s6m)) 'err) (equal (cdr s6m) "")))
+          t)))))
 ;; Sum of an f64 list.
 (def- sp-sum1 ((xs (list f64)) (a f64)) -> f64 (if (null xs) a (sp-sum1 (cdr xs) (f64+ a (car xs)))))
 
