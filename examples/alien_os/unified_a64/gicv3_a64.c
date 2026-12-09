@@ -2,7 +2,11 @@
  * SGI 0 TLB-sync kick, INTID 48/49/50 per-domain ownership table, and spurious IRQ 1023 filtering. */
 #include "unified_a64.h"
 
-static uint32_t g_intid_owner_slot[64];
+static int32_t g_intid_owner_slot[64];
+
+static inline uint32_t mmio_r32(uint64_t addr) {
+  return *(volatile uint32_t *)addr;
+}
 
 static inline void mmio_w32(uint64_t addr, uint32_t val) {
   *(volatile uint32_t *)addr = val;
@@ -10,12 +14,28 @@ static inline void mmio_w32(uint64_t addr, uint32_t val) {
 
 void a64_gicv3_init(void) {
   for (uint32_t i = 0; i < 64U; i++) {
-    g_intid_owner_slot[i] = ST_ND;
+    g_intid_owner_slot[i] = A64_OWNER_NONE;
   }
-  /* Pinned QEMU virt-8.2 INTIDs: 48 = blk_drv (slot 4), 49 = nic_drv (slot 5), 50 = kernel floor_blk */
-  g_intid_owner_slot[A64_INTID_BLK] = 4U;
-  g_intid_owner_slot[A64_INTID_NET] = 5U;
-  g_intid_owner_slot[A64_INTID_FLOOR] = 0U;
+  /* Pinned QEMU virt-8.2 INTIDs: 48 = blk_drv (slot 4), 49 = nic_drv (slot 5), 50 = kernel floor_blk (-1) */
+  g_intid_owner_slot[A64_INTID_BLK] = 4;
+  g_intid_owner_slot[A64_INTID_NET] = 5;
+  g_intid_owner_slot[A64_INTID_FLOOR] = A64_OWNER_KERNEL;
+
+  /* Wake Redistributor: clear GICR_WAKER.ProcessorSleep (bit 1) and poll ChildrenAsleep (bit 2) == 0 */
+  uint32_t waker = mmio_r32(A64_GICR_BASE + 0x0014ULL);
+  mmio_w32(A64_GICR_BASE + 0x0014ULL, waker & ~(1U << 1));
+  for (uint32_t spins = 0; spins < 1000000U; spins++) {
+    if ((mmio_r32(A64_GICR_BASE + 0x0014ULL) & (1U << 2)) == 0U) {
+      break;
+    }
+  }
+
+  /* Configure INTIDs 48/49/50 (bits 16..18 of GICD_IGROUPR1 / GICD_ISENABLER1) as Group 1NS and enabled */
+  uint32_t spi_mask = (1U << (A64_INTID_BLK - 32U)) |
+                      (1U << (A64_INTID_NET - 32U)) |
+                      (1U << (A64_INTID_FLOOR - 32U));
+  mmio_w32(A64_GICD_BASE + 0x0084ULL, mmio_r32(A64_GICD_BASE + 0x0084ULL) | spi_mask);
+  mmio_w32(A64_GICD_BASE + 0x0104ULL, spi_mask);
 
   /* Enable GICD Group 1 NS with affinity routing (ARE_NS | EnableGrp1NS) */
   mmio_w32(A64_GICD_BASE + 0x0000ULL, (1U << 4) | (1U << 1));
@@ -56,5 +76,9 @@ int a64_gicv3_intid_allowed(uint32_t caller_slot, uint32_t intid) {
   if (intid >= 64U) {
     return 0;
   }
-  return g_intid_owner_slot[intid] == caller_slot ? 1 : 0;
+  int32_t owner = g_intid_owner_slot[intid];
+  if (owner < 0) {
+    return 0; /* kernel-only (-1) or unowned (-2) INTIDs are never allowed for EL0 domains */
+  }
+  return ((uint32_t)owner == caller_slot) ? 1 : 0;
 }

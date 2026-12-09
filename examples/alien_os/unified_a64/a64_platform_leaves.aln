@@ -38,6 +38,7 @@
                   (if (= (bit-and pflags 3) 3) (return -2))
                   (if (u> filesz memsz) (return -3))
                   (if (or (u> foff n) (u> filesz (- n foff))) (return -4))
+                  (if (!= (bit-and foff 4095) (bit-and vaddr 4095)) (return -8))
                   (if (> memsz 0)
                     (let* ((lo i64 (bit-and vaddr -4096))
                            (end i64 (+ vaddr memsz))
@@ -64,24 +65,25 @@
           (return phnum))))
 
     ;; Encodes an AArch64 L3 page PTE with strict W^X (UXN/PXN/nG).
-    ;; flags: bit 0 = W, bit 1 = X, bit 2 = User, bit 3 = Device. Returns -3 on W+X, -2 on bad phys.
+    ;; flags: bit 0 = W, bit 1 = X, bit 2 = User, bit 3 = Device. Returns -3 on W+X or Device+X, -2 on bad phys.
     (def a64_pte_encode ((phys i64) (flags i64)) -> i64
       (if (= (bit-and flags 3) 3) (return -3))
-      (if (or (< phys 0) (!= (bit-and phys 4095) 0)) (return -2))
+      (if (or (< phys 0) (!= (shr phys 48) 0) (!= (bit-and phys 4095) 0)) (return -2))
       (let* ((w i64 (bit-and flags 1))
              (x i64 (bit-and (shr flags 1) 1))
              (u i64 (bit-and (shr flags 2) 1))
-             (dev i64 (bit-and (shr flags 3) 1))
-             ;; Base: valid L3 page (0b11) | AF (1<<10) | Inner Shareable (3<<8)
-             (base i64 (bit-or (bit-and phys 281474976706560) 1795))
-             (attr i64 (if (= dev 1) 4 0))
-             ;; AP[2:1] at bits 7:6: EL1-RW=0, EL0-RW=1, EL1-RO=2, EL0-RO=3
-             (ap i64 (shl (bit-or (if (= w 0) 2 0) u) 6))
-             (ng i64 (if (= u 1) 2048 0))
-             ;; PXN (bit 53): set if User or non-exec; UXN (bit 54): set if kernel or non-exec
-             (pxn i64 (if (or (= u 1) (= x 0)) 9007199254740992 0))
-             (uxn i64 (if (or (= u 0) (= x 0)) 18014398509481984 0)))
-        (return (bit-or (bit-or (bit-or base attr) (bit-or ap ng)) (bit-or pxn uxn)))))
+             (dev i64 (bit-and (shr flags 3) 1)))
+        (if (and (= dev 1) (!= x 0)) (return -3))
+        (let* (;; Base: valid L3 page (0b11) | AF (1<<10) | Inner Shareable (3<<8)
+               (base i64 (bit-or (bit-and phys 281474976706560) 1795))
+               (attr i64 (if (= dev 1) 4 0))
+               ;; AP[2:1] at bits 7:6: EL1-RW=0, EL0-RW=1, EL1-RO=2, EL0-RO=3
+               (ap i64 (shl (bit-or (if (= w 0) 2 0) u) 6))
+               (ng i64 (if (= u 1) 2048 0))
+               ;; PXN (bit 53): set if User, non-exec, or Device; UXN (bit 54): set if kernel, non-exec, or Device
+               (pxn i64 (if (or (= u 1) (= x 0) (= dev 1)) 9007199254740992 0))
+               (uxn i64 (if (or (= u 0) (= x 0) (= dev 1)) 18014398509481984 0)))
+          (return (bit-or (bit-or (bit-or base attr) (bit-or ap ng)) (bit-or pxn uxn))))))
 
     ;; Returns the canonical AArch64 moved-page tombstone descriptor (SW bit 55, valid=0).
     (def a64_pte_tombstone () -> i64

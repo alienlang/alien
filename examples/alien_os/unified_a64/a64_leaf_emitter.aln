@@ -175,8 +175,22 @@
                   reverse)))
     (list bytes lbls sz)))
 
+;; Converts raw bytes to lowercase hex string (Stage-0 compliant).
+(def xa-a64-to-hex (b)
+  (xa-a64-to-hex-loop b 0 (len b) ""))
+
+;; Tail-recursive hex encoder for SHA-256 digests.
+(def xa-a64-to-hex-loop (b i n acc)
+  (if (>= i n) acc
+    (let* ((v (byte b i))
+           (h (fxshr v 4))
+           (l (fxand v 15))
+           (hs (sub "0123456789abcdef" h (+ h 1)))
+           (ls (sub "0123456789abcdef" l (+ l 1))))
+      (xa-a64-to-hex-loop b (+ i 1) n (cat acc hs ls)))))
+
 ;; Checks byte-for-byte provenance for every leaf symbol between standalone AArch64 compilation and linked ELF.
-(def xa-a64-check-provenance-loop (names elf-b elf-lbls ref-b ref-lbls vbase acc)
+(def xa-a64-check-provenance-loop (names elf-b elf-lbls ref-b ref-lbls mir-str vbase acc)
   (if (null names) acc
     (let* ((name (car names))
            (next-name (if (null (cdr names)) nil (cadr names)))
@@ -186,11 +200,15 @@
                     (- (xa-be-a64-lookup-lbl next-name ref-lbls t) vbase)))
            (fn-len (- r-end r-off))
            (e-slice (sub elf-b e-off (+ e-off fn-len)))
-           (r-slice (sub ref-b r-off r-end)))
+           (r-slice (sub ref-b r-off r-end))
+           (mir-hex (xa-a64-to-hex (sha256 (cat name ":" mir-str))))
+           (obj-hex (xa-a64-to-hex (sha256 r-slice)))
+           (elf-hex (xa-a64-to-hex (sha256 e-slice)))
+           (eq-flag (if (equal e-slice r-slice) "1" "0")))
       (if (not (equal e-slice r-slice))
         (error (cat "A64-T1a provenance mismatch on symbol: " name))
-        (xa-a64-check-provenance-loop (cdr names) elf-b elf-lbls ref-b ref-lbls vbase
-          (cat acc name " vma=" (str (+ vbase e-off)) " len=" (str fn-len) " ok\n"))))))
+        (xa-a64-check-provenance-loop (cdr names) elf-b elf-lbls ref-b ref-lbls mir-str vbase
+          (cat acc name " " mir-hex " " obj-hex " " elf-hex " BYTE_EQ=" eq-flag "\n"))))))
 
 ;; Compiles all 61 leaves for x86-64 and AArch64, dumps MIR for --strict-unpriv, emits a64_leaf_runner,
 ;; x64_leaves.elf + x64_leaves.S, and verifies byte-for-byte AArch64 per-symbol provenance.
@@ -224,7 +242,8 @@
     (write-file (cat work "/a64_provenance.txt")
       (xa-a64-check-provenance-loop leaf-names
         (read-file (cat work "/a64_leaf_runner")) (nth 1 runner-elf)
-        (read-file (cat work "/a64_ref_leaves.elf")) (nth 1 ref-elf) 4194304 ""))
+        (read-file (cat work "/a64_ref_leaves.elf")) (nth 1 ref-elf)
+        (read-file (cat work "/leaves.a64.airdump")) 4194304 ""))
     (xa-write-elf-raw (cat work "/x64_leaves.elf") (cons (nth 1 x64-core) (car x64-core)))
     (write-file (cat work "/x64_leaves.S")
       (xa-capstone-asm-symbols leaf-names "x64_leaves" x64-tbl x64-base x64-size
