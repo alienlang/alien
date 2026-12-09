@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 266 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 267 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -2821,20 +2821,25 @@ def xa_be_wasm_ffi_out(ty, mc, acc):
     s = str(ty)
     return xa_be_wasm_str_case(s, "i64"("int")(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i64", mc), acc)), "u64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u64", mc), acc)), "i32"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i32", mc), acc))), "u32"("c-ptr")(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u32", mc), acc))), "bool"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_bool", mc), acc))), "f64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f64", mc), acc)), "f32"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f32", mc), acc)), "void"(xa_obj_wasm_drop(acc)), "c-str"(raise_err("unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)")), else_(raise_err(("unsupported on wasm32: export-c result type " + s))))
 
-# Zero/sentinel value of an FFI result valtype for error returns.
-def xa_be_wasm_ffi_zero(ty, acc):
+# Error sentinel value of an FFI result valtype for export-c error returns.
+def xa_be_wasm_ffi_err_val(ty, on_err, acc):
     vt = xa_be_wasm_ffi_vt(ty)
     s = str(ty)
+    v = (0 if (on_err is None) else on_err)
     if al_equal(s, "void"):
         return acc
     elif al_num_eq(vt, 126):
-        return xa_obj_wasm_i64_const(0, acc)
+        return xa_obj_wasm_i64_const(v, acc)
     elif al_num_eq(vt, 124):
         return xa_obj_wasm_f64_const_bits(0, acc)
     elif al_num_eq(vt, 125):
         return xa_obj_wasm_f32_const_bits(0, acc)
     else:
-        return xa_obj_wasm_i32_const(0, acc)
+        return xa_obj_wasm_i32_const(v, acc)
+
+# Zero/sentinel value of an FFI result valtype for error returns.
+def xa_be_wasm_ffi_zero(ty, acc):
+    return xa_be_wasm_ffi_err_val(ty, 0, acc)
 
 # Convert each export parameter into a val stored in frame slot i.
 def xa_be_wasm_exp_params(ps, i, fx, mc, acc):
@@ -2875,7 +2880,7 @@ def xa_be_wasm_gen_export(d, mc):
             )
     )(xa_obj_wasm_call(nth(0, info), xa_be_wasm_push_slots(0, np, fx, None)))
     body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch(mc) + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr(mc)), i32(0), mem(58, 0, 0), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc))
-    a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_zero(ret, None), mc)
+    a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_err_val(ret, xa_ffi_exp_on_error(d), None), mc)
     return [
         csym,
         pvts,

@@ -2248,10 +2248,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // effects: (!io !try !jit)
 [[nodiscard]] AlVal xa_obj_prep_lmod(auto forms, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto allow_stash) {
-  const auto mt_opts = xa_be_a64_mt_opts_with_lse(
-    xa_mt_opts_mk(td, true, lib_p, pfx, minos, sdk),
-    xa_be_a64_cli_lse_p()
-  );
+  const auto mt_opts = xa_mt_opts_mk_cli(td, true, lib_p, pfx, minos, sdk, xa_be_a64_cli_lse_p());
   const auto cmod0 = xa_xao_cmod_fp_contract(
     xa_air_prep_cmod_mt_stash(
       forms,
@@ -2649,6 +2646,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return xa_obj_cli_parse(rest, al_put(opts, "tc", true));
     } else if (al_equal(a, "--strict-types")) {
       return xa_obj_cli_parse(rest, al_put(opts, "tc", al_sym("strict")));
+    } else if (al_equal(a, "--strict-c-abi")) {
+      return xa_obj_cli_parse(rest, al_put(opts, "strict-c-abi", true));
     } else if (al_equal(a, "--shake")) {
       return xa_obj_cli_parse(rest, al_put(opts, "shake", true));
     } else if (al_equal(a, "--no-shake")) {

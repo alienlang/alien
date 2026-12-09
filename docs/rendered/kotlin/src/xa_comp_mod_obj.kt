@@ -1500,7 +1500,7 @@ fun xaCompileAirObjOpts(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP: Any?
 // `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // !caps: (!io !try !jit)
 fun xaObjPrepLmod(forms: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk: Any?, capsStr: Any?, shk: Any?, o2: Any?, contracts: Any?, tcMode: Any?, allowStash: Any?): Any? {
-    val mtOpts = xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP())
+    val mtOpts = xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP())
     val cmod0 = xaXaoCmodFpContract(xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash))
     val ffi = xaCmodFfi(cmod0)
     val exts = if (pairp(ffi)) ffi.first else null
@@ -1817,6 +1817,9 @@ fun xaObjCliParse(av: Any?, opts: Any?): Any? {
             }
             a == "--strict-types" -> {
                 return xaObjCliParse(rest, (opts + ("tc" to "strict")))
+            }
+            a == "--strict-c-abi" -> {
+                return xaObjCliParse(rest, (opts + ("strict-c-abi" to true)))
             }
             a == "--shake" -> {
                 return xaObjCliParse(rest, (opts + ("shake" to true)))

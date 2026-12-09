@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0, xa_be_x64_vsib_selftest/0, xa_be_x64_avx2_dual_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_tramp_err_ret_onto/3, xa_be_x64_emit_export_c_tramp_win64_err/5, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2_err/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0, xa_be_x64_vsib_selftest/0, xa_be_x64_avx2_dual_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -286,7 +286,7 @@ xa_be_x64_tramp_unmarshal_ret(RetTy, OuterOff, CSym, Acc) ->
 
 %% Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 xa_be_x64_emit_export_c_tramp_lbl_opts(ExportDecl, LibPfx, AlienFnLbl) ->
-    xa_be_x64_emit_export_c_tramp_sysv_v2(
+    xa_be_x64_emit_export_c_tramp_sysv_v2_err(
         xa_ffi_exp_c_sym(ExportDecl),
         case is_list(AlienFnLbl) of
             true -> AlienFnLbl;
@@ -294,7 +294,8 @@ xa_be_x64_emit_export_c_tramp_lbl_opts(ExportDecl, LibPfx, AlienFnLbl) ->
         end,
         xa_ffi_exp_params(ExportDecl),
         al_str(xa_ffi_exp_ret(ExportDecl)),
-        nil
+        nil,
+        xa_ffi_exp_on_error(ExportDecl)
     ).
 
 %% Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
@@ -1209,8 +1210,21 @@ xa_be_x64_win64_restore_xmms(K, Acc) ->
             )
     end.
 
-%% Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
-xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
+%% Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
+xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, Acc) ->
+    FpRetP = ((RetTy =:= "f64") orelse (RetTy =:= "f32")),
+    R0 = case ((OnErr =:= nil orelse OnErr =:= []) orelse (OnErr =:= 0)) of
+        true -> al_cons([163, 0, 0], Acc);
+        false -> al_cons([4, 0, OnErr], Acc)
+    end,
+    case al_truthy(FpRetP) of
+        true -> al_cons([168, 0, 0], R0);
+        false -> R0
+    end.
+
+%% Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+%% preserves LastError, pins r15=tc).
+xa_be_x64_emit_export_c_tramp_win64_err(CSym, AlienFn, Params, RetTy, OnErr) ->
     Nparams = xa_list_len(Params),
     MSlots = case (Nparams > 0) of
         true -> Nparams;
@@ -1223,7 +1237,6 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         true -> RawFrame;
         false -> al_wrap((RawFrame + 8))
     end,
-    FpRetP = ((RetTy =:= "f64") orelse (RetTy =:= "f32")),
     TcOffs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064],
     LFail = (".Ltramp_fail_" ++ CSym),
     LCatch = (".Ltramp_catch_" ++ CSym),
@@ -1372,13 +1385,7 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th7_5 = al_cons([71, 70040, 11], _Th6_5),
         al_cons([2, 10, 5, OuterOff], _Th7_5)
     end,
-    A18 = begin
-        Z1 = al_cons([163, 0, 0], A17),
-        case al_truthy(FpRetP) of
-            true -> al_cons([168, 0, 0], Z1);
-            false -> Z1
-        end
-    end,
+    A18 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, A17),
     A19 = xa_be_x64_win64_restore_xmms(6, al_cons([1, 4, 10], A18)),
     A20 = begin
         _Th1_8 = A19,
@@ -1393,20 +1400,12 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th10_5 = al_cons([19, 3], _Th9_5),
         al_cons([21], _Th10_5)
     end,
-    A21 = begin
-        _Th1_9 = A20,
-        _Th2_9 = al_cons([0, LFail], _Th1_9),
-        al_cons([163, 0, 0], _Th2_9)
-    end,
-    A22 = case al_truthy(FpRetP) of
-        true -> al_cons([168, 0, 0], A21);
-        false -> A21
-    end,
+    A22 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, al_cons([0, LFail], A20)),
     A23 = xa_be_x64_win64_restore_xmms(6, A22),
     A24 = begin
-        _Th1_10 = A23,
-        _Th2_10 = al_cons([11, 4, 264], _Th1_10),
-        _Th3_7 = al_cons([19, 15], _Th2_10),
+        _Th1_9 = A23,
+        _Th2_9 = al_cons([11, 4, 264], _Th1_9),
+        _Th3_7 = al_cons([19, 15], _Th2_9),
         _Th4_7 = al_cons([19, 14], _Th3_7),
         _Th5_7 = al_cons([19, 13], _Th4_7),
         _Th6_7 = al_cons([19, 12], _Th5_7),
@@ -1417,6 +1416,10 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         al_cons([21], _Th10_6)
     end,
     lists:reverse(A24).
+
+%% Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel.
+xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
+    xa_be_x64_emit_export_c_tramp_win64_err(CSym, AlienFn, Params, RetTy, 0).
 
 %% Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
 %% else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
@@ -1653,9 +1656,10 @@ xa_be_x64_tramp_sysv_catch_onto(CSym, TcOffs, BaseOff, OuterOff, TcR15P, Acc) ->
     _Th9_1 = al_cons([2, 10, 5, OuterOff], _Th8_1),
     al_cons([0, LEpiEr], _Th9_1).
 
-%% Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-%% saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
-xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
+%% Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+%% and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+%% non-reentrant fast path on gs:.
+xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, TcR15P, OnErr) ->
     Nparams = xa_list_len(Params),
     ArgCnts = xa_be_x64_count_param_tys(Params, 0, 0),
     Ngpr = al_car(ArgCnts),
@@ -1671,7 +1675,6 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
         true -> RawFrame;
         false -> al_wrap((RawFrame + 8))
     end,
-    FpRetP = ((RetTy =:= "f64") orelse (RetTy =:= "f32")),
     TcOffs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064],
     LFail = (".Ltramp_fail_" ++ CSym),
     LPrOk = (".Ltramp_prok_" ++ CSym),
@@ -1786,13 +1789,7 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
         true -> A17;
         false -> xa_be_x64_tramp_emit_gs_restore(LPrEr, LDnEr, A17)
     end,
-    A19 = begin
-        Z1 = al_cons([163, 0, 0], A18),
-        case al_truthy(FpRetP) of
-            true -> al_cons([168, 0, 0], Z1);
-            false -> Z1
-        end
-    end,
+    A19 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, A18),
     A20 = begin
         _Th1_7 = A19,
         _Th2_7 = al_cons([1, 4, 10], _Th1_7),
@@ -1805,19 +1802,11 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
         _Th9_2 = al_cons([19, 3], _Th8_2),
         al_cons([21], _Th9_2)
     end,
-    A21 = begin
-        _Th1_8 = A20,
-        _Th2_8 = al_cons([0, LFail], _Th1_8),
-        al_cons([163, 0, 0], _Th2_8)
-    end,
-    A22 = case al_truthy(FpRetP) of
-        true -> al_cons([168, 0, 0], A21);
-        false -> A21
-    end,
+    A22 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, al_cons([0, LFail], A20)),
     A23 = begin
-        _Th1_9 = A22,
-        _Th2_9 = al_cons([11, 4, 152], _Th1_9),
-        _Th3_6 = al_cons([19, 15], _Th2_9),
+        _Th1_8 = A22,
+        _Th2_8 = al_cons([11, 4, 152], _Th1_8),
+        _Th3_6 = al_cons([19, 15], _Th2_8),
         _Th4_6 = al_cons([19, 14], _Th3_6),
         _Th5_6 = al_cons([19, 13], _Th4_6),
         _Th6_5 = al_cons([19, 12], _Th5_6),
@@ -1826,6 +1815,10 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
         al_cons([21], _Th8_3)
     end,
     lists:reverse(A23).
+
+%% Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
+xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
+    xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, TcR15P, 0).
 
 %% Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
 xa_be_x64_count_param_tys(Params, Ng, Nf) ->
@@ -1848,13 +1841,14 @@ xa_be_x64_emit_export_c_tramp_lbl_td(ExportDecl, LibPfx, Flbl, Td) ->
     end,
     Params = xa_ffi_exp_params(ExportDecl),
     RetTy = al_str(xa_ffi_exp_ret(ExportDecl)),
+    OnErr = xa_ffi_exp_on_error(ExportDecl),
     Win64P = case (not (Td =:= nil orelse Td =:= [])) of true -> xa_tgt_win64_abi_p(Td); false -> nil end,
     TcR15P = case (not (Td =:= nil orelse Td =:= [])) of true -> xa_tgt_tc_r15_p(Td); false -> nil end,
     case al_truthy(Win64P) of
-        true -> xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy);
+        true -> xa_be_x64_emit_export_c_tramp_win64_err(CSym, AlienFn, Params, RetTy, OnErr);
         false -> case al_truthy(TcR15P) of
-            true -> xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, true);
-            false -> xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, nil)
+            true -> xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, true, OnErr);
+            false -> xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, nil, OnErr)
         end
     end.
 
