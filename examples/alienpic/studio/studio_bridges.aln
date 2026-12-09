@@ -1,18 +1,16 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Wave 17B Opt-in AlienPic Studio v4
+;;; examples/alienpic/studio/studio_bridges.aln -- Wave 18C Opt-in AlienPic Studio v5
 ;;; All 4 Companion Mobile Pillars Wired Live End-to-End (0 B Core Bloat):
 ;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
 ;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a real vision AMPK v1 container
 ;;;                   (PLAN + MEMPLAN + Q8_0 weights) via unmodified lib/ml_mobile/ampk_format.aln
-;;;                   & ampk_plan_check.aln (--emit-ampk OUT.ampk).
-;;;   3. db_mobile    (touch.bridge.db.v1): verifies ADML v1 WAL torn-tail crash recovery &
-;;;                   tamper rejection via lib/db_mobile/log.aln, edition metadata & crash-safe
-;;;                   open verification via lib/db_mobile/store.aln (ADMK/ADMT + SimFs), PLUS
-;;;                   Wave 1 budgeted AQL grouped analytics & O(n log n) sort (db_mobile.query),
-;;;                   reactive live-query invalidation with SHA-256 digest dedup (db_mobile.live),
-;;;                   and 120-bit XOR path-compressed Merkle sync tree (db_mobile.sync_tree).
-;;;   4. audio_rt     (touch.bridge.audio.v1): builds & emits a real checked freestanding C11
-;;;                   48 kHz stereo shutter-chime DSP kernel via unmodified lib/audio_rt/gain_kernel.aln
-;;;                   & emit_c11.aln (--emit-audio-c OUT.c).
+;;;                   & ampk_plan_check.aln (--emit-ampk OUT.ampk), verified by Track 5 ampk_verify_hash.
+;;;   3. db_mobile    (touch.bridge.db.v1): ADML v1 WAL crash recovery (log.aln), SimFs reboot open
+;;;                   (store.aln), Wave 1 AQL query/group (query.aln), reactive live-query SHA-256
+;;;                   dedup (live.aln), 120-bit Merkle sync tree (sync_tree.aln), PLUS Wave 1
+;;;                   2-device requester/responder Merkle sync convergence via db_mobile.sync!
+;;;   4. audio_rt     (touch.bridge.audio.v1): emits freestanding C11 48 kHz stereo shutter DSP
+;;;                   (gain_kernel.aln) PLUS Wave 2 certified stereo lookahead dB compressor &
+;;;                   brickwall peak limiter adsp_w6_comp_lim (audio_rt.kernels_w2, --emit-limiter-c).
 ;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photo_0.jpg via
 ;;;                   pure-Alien lib/jpeg.aln, resizes to 64x64 RGBA via lib/image.aln, and verifies
 ;;;                   pixel-exact lossless WebP round-trip via lib/webp_lossless.aln.
@@ -35,7 +33,9 @@
 (import db_mobile.live :as dbl)
 (import db_mobile.registers :as dbr)
 (import db_mobile.sync_tree :as fpt)
+(import db_mobile.sync :as sy)
 (import audio_rt.gain_kernel :as agk)
+(import audio_rt.kernels_w2 :as ak2)
 (import audio_rt.emit_c11 :as ac11)
 (import jpeg :as jpeg)
 (import image :as img)
@@ -248,6 +248,98 @@
            (print "[OK] studio db_mobile Wave 1 AQL query + grouped analytics + live-query dedup + 120-bit Merkle sync_tree PASS")
            0))))))
 
+;; Drive a 2-device requester/responder Merkle sync pass to convergence via db_mobile.sync.
+(def- drive-sync-pair ((mgr sy/SyncManager) (req-r sy/SyncReplica) (res-r sy/SyncReplica)
+                       (st sy/PassStep) (pt i64) (steps i64))
+    -> (values sy/SyncReplica sy/SyncReplica sy/PassStep)
+  (if (fx<= steps 0)
+    (values req-r res-r st)
+    (match st
+      ((sy/PassSendReq pass req r1 _)
+       (let* ((rr (sy/sync-respond res-r req pt 16))
+              (rsp (sy/respondresult-resp rr))
+              (res2 (sy/respondresult-replica rr)))
+         (if (null rsp)
+           (values r1 res2 st)
+           (let* ((nxt (sy/sync-mgr-on-resp mgr r1 (sy/syncpass-peer-id pass) rsp pt))
+                  (st2 (cdr nxt)))
+             (if (null st2)
+               (values r1 res2 st)
+               (drive-sync-pair (car nxt) r1 res2 st2 pt (fx- steps 1)))))))
+      ((sy/PassDone _ r1 _) (values r1 res-r st))
+      ((sy/PassPaused _ r1 _) (values r1 res-r st))
+      ((sy/PassFailed _ _ r1) (values r1 res-r st)))))
+
+(def- mk-sync-photo-row ((pk i64) (world str) (likes i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk
+    (vec-set (vec-set (vec-set (vec-make 3 (dbt/DbNull)) 0 (dbt/DbInt pk))
+                      1 (dbt/DbText world))
+             2 (dbt/DbInt likes))))
+
+(def- must-upsert-cell ((r sy/SyncReplica) (row dbt/DbRow) (pt i64)) -> sy/SyncReplica !io
+  (match (sy/sync-local-upsert-cell r 1 row pt)
+    ((res/Ok r2) r2)
+    ((res/Err e) (need nil (cat "sync-local-upsert-cell: " (sy/sync-err-msg e))) r)))
+
+(def- must-bound-replica ((rid i64) (gid i64) (tbls (list dbv/MobileTable))) -> sy/SyncReplica !io
+  (match (sy/sync-replica-new rid tbls nil t (dbr/HLC-DEFAULT-MAX-SKEW-MS))
+    ((res/Err e) (error (cat "sync-replica-new: " (sy/sync-err-msg e))))
+    ((res/Ok r0)
+     (match (sy/sync-create-group r0 gid)
+       ((res/Err e) (error (cat "sync-create-group: " (sy/sync-err-msg e))))
+       ((res/Ok r1)
+        (match (sy/sync-confirm-group r1)
+          ((res/Ok r2) r2)
+          ((res/Err e) (error (cat "sync-confirm-group: " (sy/sync-err-msg e))))))))))
+
+;; Pillar 2c (db_mobile.sync): 2-device requester/responder Merkle sync convergence + LWW resolution.
+(def- verify-studio-db-mobile-sync () -> i64 !io
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "world" 'str nil ""))
+         (c2 (dbt/make-coldef "likes" 'i64 nil ""))
+         (sc (dbt/make-tableschema 1 "photos" 1 "id" (list c0 c1 c2) nil 'cell))
+         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+         (lims (vec-set (vec-set (vec-set (vec-make 3 (dbv/col-limit-none)) 0 (dbv/col-limit-none))
+                                 1 (dbv/col-limit-bytes 64))
+                        2 (dbv/col-limit-none)))
+         (mt (dbv/make-mobiletable sc cids lims (dbv/SyncCell) nil 0))
+         (tbls (list mt))
+         (phone0 (must-bound-replica 101 42 tbls))
+         (tablet0 (must-bound-replica 202 42 tbls))
+         ;; Divergent offline edits on Phone (PK 1, 2=890, 3) vs Tablet (PK 2=950 @ later HLC, 4=770)
+         (phone1 (must-upsert-cell
+                   (must-upsert-cell
+                     (must-upsert-cell phone0 (mk-sync-photo-row 1 "Europa" 420) 4000)
+                     (mk-sync-photo-row 2 "Mars" 890) 4100)
+                   (mk-sync-photo-row 3 "Kepler" 310) 4200))
+         (tablet1 (must-upsert-cell
+                    (must-upsert-cell tablet0 (mk-sync-photo-row 2 "Mars" 950) 5000)
+                    (mk-sync-photo-row 4 "Titan" 770) 5100)))
+    (match (sy/sync-mgr-start-or-resume (sy/sync-mgr-empty) phone1 "tablet-202" 1 8)
+      ((res/Err e) (need nil (cat "sync-mgr-start: " (sy/sync-err-msg e))))
+      ((res/Ok started)
+       (bind (phone2 tablet2 st-final)
+         (drive-sync-pair (car started) phone1 tablet1 (cdr started) 6000 32)
+         (let ((is-done (match st-final ((sy/PassDone _ _ _) t) (_ nil))))
+           (need is-done "2-device Merkle sync pass reached PassDone")
+           (match (sy/sync-replica-root-summary phone2 1)
+             ((res/Err e) (need nil (cat "phone root: " (sy/sync-err-msg e))))
+             ((res/Ok sp)
+              (match (sy/sync-replica-root-summary tablet2 1)
+                ((res/Err e) (need nil (cat "tablet root: " (sy/sync-err-msg e))))
+                ((res/Ok st)
+                 (need (fpt/fpsummary-eq sp st) "Phone & Tablet converged to identical 120-bit Merkle root")
+                 (need (fx= (fpt/fpsummary-count sp) 4) "converged photo catalog contains all 4 rows")
+                 (match (sy/sync-replica-read-row phone2 1 2)
+                   ((res/Err e) (need nil (cat "read PK 2: " (sy/sync-err-msg e))))
+                   ((res/Ok got2)
+                    (let ((likes2 (if (null got2)
+                                    -1
+                                    (match (at (dbt/dbrow-vals got2) 2) ((dbt/DbInt v) v) (_ -1)))))
+                      (need (fx= likes2 950) "HLC LWW converged PK 2 to 950 likes (Tablet > Phone)")
+                      (print "[OK] studio db_mobile.sync Wave 1 2-device Merkle sync (4 rows, LWW PK2=950, exact root eq) PASS")
+                      0)))))))))))))
+
 ;; Pillar 3 (audio_rt): compile checked 48 kHz stereo shutter-chime DSP kernel to freestanding C11.
 (def- build-studio-audio-c11 () -> str !io
   (let ((prog (agk/gain-mix-program "adsp_studio_shutter" nil)))
@@ -256,6 +348,17 @@
       ((res/Ok src)
        (need (> (len src) 1024) "emitted audio_rt C11 source non-empty")
        (print (cat "[OK] studio audio_rt freestanding C11 shutter DSP kernel emitted: "
+                   (str (len src)) " B"))
+       src))))
+
+;; Pillar 3b (audio_rt Wave 2): compile certified lookahead dB compressor + brickwall peak limiter.
+(def- build-studio-limiter-c11 () -> str !io
+  (let ((prog (ak2/w6-comp-lim t)))
+    (match (ac11/emit-c11 prog)
+      ((res/Err e) (need nil (cat "audio_rt w6-comp-lim emit-c11 failed: " e)) "")
+      ((res/Ok src)
+       (need (> (len src) 4096) "emitted Wave 2 adsp_w6_comp_lim C11 source non-empty")
+       (print (cat "[OK] studio audio_rt Wave 2 adsp_w6_comp_lim (32-frame lookahead comp+limiter) emitted: "
                    (str (len src)) " B"))
        src))))
 
@@ -296,6 +399,7 @@
   (let* ((args (cdr (sys-argv)))
          (ampk-out (parse-opt args "--emit-ampk"))
          (audio-out (parse-opt args "--emit-audio-c"))
+         (limiter-out (parse-opt args "--emit-limiter-c"))
          (photo-arg (parse-opt args "--photo"))
          (photo-path (if (equal photo-arg "") "examples/alienpic/assets/photo_0.jpg" photo-arg))
          (ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
@@ -307,15 +411,20 @@
     (check-bridge "mobile_media" med-res (br/BRIDGE-KIND-MEDIA))
     (check-bridge "db_mobile" db-res (br/BRIDGE-KIND-DB))
     (let ((ampk-bytes (build-studio-ampk))
-          (audio-c11 (build-studio-audio-c11)))
+          (audio-c11 (build-studio-audio-c11))
+          (limiter-c11 (build-studio-limiter-c11)))
       (if (not (equal ampk-out ""))
         (need (sh/write-atomic ampk-out ampk-bytes 420) "write studio_tagger.ampk")
         0)
       (if (not (equal audio-out ""))
         (need (sh/write-atomic audio-out audio-c11 420) "write studio_shutter_dsp.c")
         0)
+      (if (not (equal limiter-out ""))
+        (need (sh/write-atomic limiter-out limiter-c11 420) "write studio_limiter_dsp.c")
+        0)
       (verify-studio-db-mobile)
       (verify-studio-db-mobile-wave1)
+      (verify-studio-db-mobile-sync)
       (verify-studio-mobile-media photo-path)
-      (print "[PASS] AlienPic Studio v4: all 4 companion pillars (ml_mobile + db_mobile AQL/live/sync_tree + audio_rt + mobile_media) verified")
+      (print "[PASS] AlienPic Studio v5: all 4 companion pillars (ml_mobile + db_mobile AQL/live/sync + audio_rt W2 comp-lim + mobile_media) verified")
       0)))
