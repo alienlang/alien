@@ -563,6 +563,37 @@
             (and (= (at r 0) 0) (s/contains (at r 1) "checked Alien counter")
                  (s/contains (at r 1) "cases byte-for-byte identical")))))
 
+;; Wave 19D --aot-only target matrix: android-apk fails closed, while all emits ios-arm64.o, android-arm64.o and
+;; app.aot.wasm (including the C11 --release --aot-only symbol audit on both native targets when clang and llvm-nm exist).
+(def- aot-target-checks ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((r-aot-apk (sh/exec-cmd (list cli "build" app "--target" "android-apk" "--out" (cat out "/aot_apk") "--aot-only") ""))
+         (f1 (result "CLI build rejects --aot-only on --target android-apk" r-aot-apk
+                     (and (not (= (at r-aot-apk 0) 0))
+                          (s/contains (at r-aot-apk 2) "--aot-only is not supported"))))
+         (r-aot-all (sh/exec-cmd (list cli "build" app "--target" "all" "--out" (cat out "/aot_all") "--aot-only" "--direct-arm64") ""))
+         (f2 (result "CLI build allows --aot-only on --target all" r-aot-all
+                     (and (= (at r-aot-all 0) 0)
+                          (sh/file-p (cat out "/aot_all/ios-arm64.o"))
+                          (sh/file-p (cat out "/aot_all/android-arm64.o"))
+                          (sh/file-p (cat out "/aot_all/app.aot.wasm")))))
+         (ndk (sh/getenv-or "ANDROID_NDK_HOME" ""))
+         (has-nm (or (not (null (sh/getenv "TOUCH_LLVM_NM"))) (not (null (sh/which "llvm-nm")))
+                     (sh/exec-p (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"))))
+         (f3 (if (or (null (sh/which "clang")) (not has-nm))
+               (progn (print "[SKIP] CLI build --target all --release --aot-only symbol audit: clang/llvm-nm not found") 0)
+               (let* ((rel-out (cat out "/aot_all_rel"))
+                      (r-rel (sh/exec-cmd (list cli "build" app "--target" "all" "--out" rel-out "--release" "--aot-only") ""))
+                      (so (at r-rel 1))
+                      (tag "[PASS] release AOT-only symbol audit: 0 VM/reload/tape symbols")
+                      (p1 (s/index-of so tag))
+                      (p2 (if (>= p1 0) (s/index-of (sub so (+ p1 (len tag)) (len so)) tag) -1)))
+                 (result "CLI build --target all --release --aot-only audits both native objects" r-rel
+                         (and (= (at r-rel 0) 0) (>= p1 0) (>= p2 0)
+                              (sh/file-p (cat rel-out "/ios-arm64.o"))
+                              (sh/file-p (cat rel-out "/android-arm64.o"))
+                              (sh/file-p (cat rel-out "/app.aot.wasm"))))))))
+    (+ f1 f2 f3)))
+
 ;; Wave 15D: Verify --target wasm --release --aot-only --a11y-strict and fail-closed a11y rejection.
 (def- release-wasm-a11y-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wout (cat out "/wasm-rel"))
@@ -631,7 +662,8 @@
     (if (not (= (at built 0) 0)) (result "script compilation" built nil)
       (let* ((b (bytecode cli app product)) (c (native-builds cli app product))
              (wa (release-wasm-a11y-check cli app product))
-             (dbr (doctor-bench-replay-check cli app product)) (k (apk cli app product))
+             (dbr (doctor-bench-replay-check cli app product)) (ao (aot-target-checks cli app product))
+             (k (apk cli app product))
              (a (a11y-lint-checks cli app out))
              (j (if (null cc) (android-push-client-check out nil timeout) 0))
              (w (web-diag-hud-check))
@@ -640,7 +672,7 @@
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa dbr k a j w d) 0) 0 1)))))
+        (if (= (+ b c wa dbr ao k a j w d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
