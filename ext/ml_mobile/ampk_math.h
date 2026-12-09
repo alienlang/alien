@@ -49,7 +49,7 @@ static inline float ampk_sqrt_f32(float f) {
         m <<= 1;
         e--;
     }
-    int32_t out_e = (e >> 1) + 127;
+    int32_t out_e = (e / 2) + 127;
     /* Compute exact 25-bit root q = floor(sqrt(m * 2^25)) plus sticky remainder bit.
      * Since m in [2^23, 2^25), m * 2^25 in [2^48, 2^50), so q in [2^24, 2^25):
      * top 24 bits are the rounded mantissa (with hidden bit at bit 24) and bit 0 is the half bit. */

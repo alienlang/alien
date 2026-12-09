@@ -147,6 +147,7 @@ int hx_main(int argc, char **argv) {
     int32_t vocab = 0;
     const float *lg_pre = ampk_logits(m, &vocab);
     uint64_t h_pre = hash_f32_bits(lg_pre, vocab);
+    uint64_t h_kv = ampk_test_model_kv_hash(m);
 
     ampk_sampling samp = {0.7, 40, 0.9, 0.05, 1.15, 0x123456789ABCDEF0ull};
     int32_t d[3] = {-1, -1, -1};
@@ -162,10 +163,12 @@ int hx_main(int argc, char **argv) {
     }
     const float *lg_app = ampk_logits(m, &vocab);
     uint64_t h_app = hash_f32_bits(lg_app, vocab);
-    if (h_pre != h_app) { hx_puts(2, "[FAIL] prefill!=append\n"); return 1; }
+    uint64_t h_kv_app = ampk_test_model_kv_hash(m);
+    if (h_pre != h_app || h_kv != h_kv_app) { hx_puts(2, "[FAIL] prefill!=append\n"); return 1; }
 
     hx_puts(1, "[PASS] a64-e2e "); hx_puts(1, argv[2]);
     hx_puts(1, " hash="); put_hex64(h_pre);
+    hx_puts(1, " kv="); put_hex64(h_kv);
     hx_puts(1, " dec="); put_i32(d[0]); hx_puts(1, ","); put_i32(d[1]); hx_puts(1, ","); put_i32(d[2]);
     hx_puts(1, " after="); put_hex64(h_after); hx_puts(1, "\n");
     return 0;

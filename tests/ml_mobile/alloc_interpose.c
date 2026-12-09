@@ -1,6 +1,6 @@
-/* Link-time allocation/mapping/thread-creation interposer for the Section 7.5 zero-allocation
- * hot-interval test (--wrap=malloc,calloc,realloc,free,posix_memalign,mmap,munmap,mprotect,pthread_create).
- * Counts every forbidden call while armed across all threads (atomic counters, zero heap use). */
+/* Link-time allocation/mapping/thread-creation interposer for Sections 7.4 (open-time exact owned
+ * bound) and 7.5 (zero-allocation hot interval) via --wrap=malloc,calloc,realloc,free,
+ * posix_memalign,mmap,munmap,mprotect,pthread_create. Atomic counters, zero heap use. */
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
@@ -14,6 +14,12 @@ static _Atomic int g_armed = 0;
 static _Atomic uint64_t g_alloc_events = 0u;
 static _Atomic uint64_t g_map_events = 0u;
 static _Atomic uint64_t g_thread_events = 0u;
+
+static _Atomic int g_open_track = 0;
+static _Atomic uint64_t g_open_anon_net = 0u;
+static _Atomic uint64_t g_open_file_map = 0u;
+static _Atomic uint64_t g_open_threads = 0u;
+static _Atomic uint64_t g_open_stack_sum = 0u;
 
 void ampk_interpose_arm(int on) {
     if (on) {
@@ -32,6 +38,23 @@ uint64_t ampk_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *
     if (out_map) *out_map = m;
     if (out_thread) *out_thread = t;
     return a + m + t;
+}
+
+void ampk_interpose_open_track(int on) {
+    if (on) {
+        atomic_store_explicit(&g_open_anon_net, 0u, memory_order_release);
+        atomic_store_explicit(&g_open_file_map, 0u, memory_order_release);
+        atomic_store_explicit(&g_open_threads, 0u, memory_order_release);
+        atomic_store_explicit(&g_open_stack_sum, 0u, memory_order_release);
+    }
+    atomic_store_explicit(&g_open_track, on ? 1 : 0, memory_order_seq_cst);
+}
+
+void ampk_interpose_open_stats(uint64_t *anon_net, uint64_t *file_map, uint64_t *threads, uint64_t *stack_sum) {
+    if (anon_net) *anon_net = atomic_load_explicit(&g_open_anon_net, memory_order_acquire);
+    if (file_map) *file_map = atomic_load_explicit(&g_open_file_map, memory_order_acquire);
+    if (threads) *threads = atomic_load_explicit(&g_open_threads, memory_order_acquire);
+    if (stack_sum) *stack_sum = atomic_load_explicit(&g_open_stack_sum, memory_order_acquire);
 }
 
 void *__real_malloc(size_t n);
@@ -71,12 +94,21 @@ int __wrap_posix_memalign(void **memptr, size_t align, size_t sz) {
 
 void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     if (atomic_load_explicit(&g_armed, memory_order_relaxed)) atomic_fetch_add(&g_map_events, 1u);
-    return __real_mmap(addr, len, prot, flags, fd, off);
+    void *res = __real_mmap(addr, len, prot, flags, fd, off);
+    if (res != MAP_FAILED && atomic_load_explicit(&g_open_track, memory_order_relaxed)) {
+        if ((flags & MAP_ANONYMOUS) != 0) atomic_fetch_add(&g_open_anon_net, (uint64_t)len);
+        else atomic_fetch_add(&g_open_file_map, (uint64_t)len);
+    }
+    return res;
 }
 
 int __wrap_munmap(void *addr, size_t len) {
     if (atomic_load_explicit(&g_armed, memory_order_relaxed)) atomic_fetch_add(&g_map_events, 1u);
-    return __real_munmap(addr, len);
+    int rc = __real_munmap(addr, len);
+    if (rc == 0 && atomic_load_explicit(&g_open_track, memory_order_relaxed)) {
+        atomic_fetch_sub(&g_open_anon_net, (uint64_t)len);
+    }
+    return rc;
 }
 
 int __wrap_mprotect(void *addr, size_t len, int prot) {
@@ -86,5 +118,13 @@ int __wrap_mprotect(void *addr, size_t len, int prot) {
 
 int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
     if (atomic_load_explicit(&g_armed, memory_order_relaxed)) atomic_fetch_add(&g_thread_events, 1u);
-    return __real_pthread_create(t, a, fn, arg);
+    int rc = __real_pthread_create(t, a, fn, arg);
+    if (rc == 0 && atomic_load_explicit(&g_open_track, memory_order_relaxed)) {
+        atomic_fetch_add(&g_open_threads, 1u);
+        size_t ssz = 0u;
+        if (a && pthread_attr_getstacksize(a, &ssz) == 0) {
+            atomic_fetch_add(&g_open_stack_sum, (uint64_t)ssz);
+        }
+    }
+    return rc;
 }

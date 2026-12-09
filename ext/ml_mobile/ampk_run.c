@@ -38,10 +38,10 @@ void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
     if (len == 0u) return;
     s->total += len;
     const uint8_t *p = data;
-    const uint8_t *end = data + len;
-    if (s->memsize + len < 32u) {
-        AMPK_MEMCPY(s->mem + s->memsize, p, len);
-        s->memsize += (uint32_t)len;
+    size_t rem = len;
+    if (s->memsize + rem < 32u) {
+        AMPK_MEMCPY(s->mem + s->memsize, p, rem);
+        s->memsize += (uint32_t)rem;
         return;
     }
     if (s->memsize > 0u) {
@@ -52,18 +52,20 @@ void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
         s->v3 = xxh_round(s->v3, ampk_le64(s->mem + 16));
         s->v4 = xxh_round(s->v4, ampk_le64(s->mem + 24));
         p += fill;
+        rem -= fill;
         s->memsize = 0u;
     }
-    while (p + 32u <= end) {
+    while (rem >= 32u) {
         s->v1 = xxh_round(s->v1, ampk_le64(p));
         s->v2 = xxh_round(s->v2, ampk_le64(p + 8));
         s->v3 = xxh_round(s->v3, ampk_le64(p + 16));
         s->v4 = xxh_round(s->v4, ampk_le64(p + 24));
         p += 32u;
+        rem -= 32u;
     }
-    if (p < end) {
-        s->memsize = (uint32_t)(end - p);
-        AMPK_MEMCPY(s->mem, p, s->memsize);
+    if (rem > 0u) {
+        s->memsize = (uint32_t)rem;
+        AMPK_MEMCPY(s->mem, p, rem);
     }
 }
 
@@ -80,21 +82,24 @@ uint64_t ampk_xxh64_final(const ampk_xxh64_state *s) {
     }
     h += s->total;
     const uint8_t *p = s->mem;
-    const uint8_t *end = p + s->memsize;
-    while (p + 8u <= end) {
+    size_t rem = s->memsize;
+    while (rem >= 8u) {
         h ^= xxh_round(0u, ampk_le64(p));
         h = xxh_rotl(h, 27) * XXH64_P1 + XXH64_P4;
         p += 8u;
+        rem -= 8u;
     }
-    if (p + 4u <= end) {
+    if (rem >= 4u) {
         h ^= (uint64_t)ampk_le32(p) * XXH64_P1;
         h = xxh_rotl(h, 23) * XXH64_P2 + XXH64_P3;
         p += 4u;
+        rem -= 4u;
     }
-    while (p < end) {
+    while (rem > 0u) {
         h ^= (uint64_t)(*p) * XXH64_P5;
         h = xxh_rotl(h, 11) * XXH64_P1;
         p++;
+        rem--;
     }
     h ^= h >> 33;
     h *= XXH64_P2;
@@ -275,9 +280,11 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
     }
 
     if (binfo) {
-        /* Owned: slab + 64 KiB alignment pad + eff_threads * worker_stack_bytes (Section 7.4). */
+        /* Owned (Section 7.4 exact): slab (padded to 64 KiB) + (eff_threads - 1) spawned OS worker stacks
+         * (calling thread runs slice 0 and needs no spawned OS stack). */
+        uint64_t spawned = (eff_t > 1u) ? (uint64_t)(eff_t - 1u) : 0u;
         uint64_t stacks = 0u, owned = 0u;
-        if (!mul48_ok(eff_t, worker_stack_bytes, &stacks) ||
+        if (!mul48_ok(spawned, worker_stack_bytes, &stacks) ||
             !ampk_add48(lay->slab_size, 65536u, &owned) ||
             !ampk_add48(owned, stacks, &owned)) {
             return ampk_set_err(e, AMPK_ERR_FORMAT, "owned budget overflow");
@@ -483,6 +490,24 @@ const float *ampk_logits(const ampk_model *m, int32_t *out_vocab) {
     }
     if (out_vocab) *out_vocab = (int32_t)ampk_meta32(&m->pi, AMPK_M_VOCAB);
     return (const float *)(const void *)m->role_ptr[AMPK_ROLE_LOGITS_OUT];
+}
+
+uint64_t ampk_test_model_kv_hash(const ampk_model *m) {
+    if (!m || !m->r3_kv || m->committed_pos == 0u) return 0u;
+    uint32_t layers = ampk_meta32(&m->pi, AMPK_M_LAYERS);
+    uint32_t kvh = ampk_meta32(&m->pi, AMPK_M_KV_HEADS);
+    ampk_xxh64_state st;
+    ampk_xxh64_init(&st);
+    for (uint32_t l = 0; l < layers; l++) {
+        for (uint32_t s = 0; s < 2u; s++) {
+            for (uint32_t h = 0; h < kvh; h++) {
+                uint64_t off = (uint64_t)l * m->lay.kv_layer_stride + (uint64_t)s * m->lay.kv_side_stride +
+                               (uint64_t)h * m->lay.kv_head_stride;
+                ampk_xxh64_update(&st, m->r3_kv + off, (size_t)(m->committed_pos * m->lay.kv_row_bytes));
+            }
+        }
+    }
+    return ampk_xxh64_final(&st);
 }
 
 /* Wave 5+ stubs returning AMPK_ERR_UNSUPPORTED cleanly without aborting. */
