@@ -1,5 +1,5 @@
 {
-  "suite": "alien_browser_v12",
+  "suite": "alien_browser_v13",
   "corpus": "200-card / ~1000-node interactive page, 1280x720 RGBA",
   "rounds": 5,
   "host": "192-vCPU AMD EPYC Genoa (Linux x86-64, pinned core)",
@@ -18,25 +18,25 @@
       "amlb_v1": 2878
     },
     "parse_audit_us": {
-      "amlb": 37,
-      "aml": 374,
-      "legacy_html5_css4": 1180
+      "amlb": 35,
+      "aml": 414,
+      "legacy_html5_css4": 449
     },
     "layout_us": {
-      "aml": 30,
+      "aml": 27,
       "legacy": 19
     },
     "paint_720p_us": {
       "aml_full": 98,
-      "aml_fresh_tiles": 226,
+      "aml_fresh_tiles": 223,
       "legacy": 81
     },
     "dirty_tile_1_of_15_us": {
       "aml_indexed": 9
     },
     "cold_first_frame_us": {
-      "amlb": 203,
-      "legacy_html5_css4": 1323
+      "amlb": 191,
+      "legacy_html5_css4": 577
     },
     "amlp1_live_patch": {
       "wire_bytes": 30,
@@ -44,39 +44,43 @@
       "live_patch_e2e_us": 10
     },
     "reactive_ns": {
-      "amlv1": 56,
-      "legacy_js_jbc": 74,
+      "amlv1": 57,
+      "legacy_js_jbc": 70,
       "legacy_js_jbc_compile_run_us": 2,
-      "legacy_js_ast": 217000
+      "legacy_js_ast": 210000
     }
   },
   "transport_wave14b_h3_us": {
     "amlb_5760b_fetch_us": 3083,
     "amlp1_30b_fetch_us": 2974,
-    "cold_h3_to_720p_first_pixel_us": 3290
+    "cold_h3_to_720p_first_pixel_us": 3274
   },
   "wasm32_bytes": {
     "gzip_method": "gzip -9",
-    "lean_web_raw": 3450335,
-    "lean_web_gzip": 1344900,
-    "lazy_media_raw": 2259600,
-    "lazy_media_gzip": 896712,
-    "full_raw": 5665811,
-    "full_gzip": 2226274,
-    "full_exports": 43,
-    "slim_raw": 1093898,
-    "slim_gzip": 432472,
-    "core_raw": 547655,
-    "core_gzip": 226144,
+    "lean_web_raw": 2741889,
+    "lean_web_gzip": 1081765,
+    "lazy_media_raw": 2288749,
+    "lazy_media_gzip": 907948,
+    "full_raw": 5782181,
+    "full_gzip": 2275557,
+    "full_exports": 46,
+    "slim_raw": 1079858,
+    "slim_gzip": 428895,
+    "core_raw": 538051,
+    "core_gzip": 223917,
     "fonts_ofl_ttf_gzip": 52224,
     "boot_3ttf_ms": 8.5,
-    "ios_safari_warm_boot_ms": 17,
-    "ios_safari_cold_boot_ms": 129,
-    "ios_safari_render_ms": 27,
+    "ios_safari_warm_boot_ms": 15,
+    "ios_safari_cold_boot_ms": 36,
+    "ios_safari_render_ms": 23,
     "ios_safari_cold_media_fetches": 0,
-    "ios_safari_protocol": "iOS Simulator Mobile Safari localhost smoke run (http://127.0.0.1, ?v=12.0)",
+    "ios_safari_protocol": "iOS Simulator Mobile Safari localhost smoke run (http://127.0.0.1, ?v=13.0)",
     "soak_drift_mb": 0.0,
-    "soak_peak_mb": 48.69
+    "soak_peak_mb": 48.69,
+    "lazy_js_raw": 1541450,
+    "lazy_js_gzip": 597899,
+    "ios_safari_lazy_js_boot_ms": 13,
+    "ios_safari_cold_js_fetches": 0
   },
   "engines": {
     "paint_full_720p_us": {
@@ -101,43 +105,46 @@
       "node_v8": 71
     },
     "tab_recycle_us": {
-      "alien": 86,
+      "alien": 7,
       "bun_jsc": 124,
       "c_o3": 125,
       "rust_o3": 378,
       "node_v8": 509
     },
+    "tab_recycle_loaded_us": {
+      "alien": 165
+    },
     "reactive_ns": {
-      "alien_amlv1": 56,
-      "alien_js_jbc": 74,
+      "alien_amlv1": 57,
+      "alien_js_jbc": 70,
       "node_v8": 297,
       "bun_jsc": 480,
-      "alien_js_ast": 217000
+      "alien_js_ast": 210000
     }
   },
-  "mobile_touch_w17e_bytes": {
-    "ambc_raw": 10380,
-    "ambc_gzip": 5151,
-    "aot_c11_raw": 158371,
-    "aot_c11_gzip": 15919,
-    "aot_c11_apple_clang_o2": 40384,
-    "aot_c11_compiler": "Apple Clang -O2 (iPhoneOS/iPhoneSimulator SDK)",
-    "ios_arm64_macho_raw": 33102,
-    "ios_arm64_macho_gzip": 12944,
-    "android_aarch64_elf64_raw": 38320,
-    "android_aarch64_elf64_gzip": 13317,
-    "wasm32_aot_raw": 22677,
-    "wasm32_aot_gzip": 7350,
-    "lint_a11y_errors": 0
-  },
   "verification": {
-    "lean_public_theorems": 444,
-    "lean_extracted_theorems": 48,
-    "lean_audited_theorems": 396,
-    "lean_total_theorems": 465,
-    "security_assertions": 731,
-    "fuzz_trials": 7000000,
-    "corpus_pages": 66,
-    "verification_gates": 17
+    "lean_public_theorems": 490,
+    "lean_extracted_theorems": 52,
+    "lean_audited_theorems": 438,
+    "lean_total_theorems": 511,
+    "security_assertions": 816,
+    "fuzz_trials": 7500000,
+    "corpus_pages": 74,
+    "verification_gates": 18
+  },
+  "mobile_touch_w19e_bytes": {
+    "ambc_raw": 11283,
+    "ambc_gzip": 5576,
+    "aot_c11_raw": 172259,
+    "aot_c11_gzip": 17180,
+    "aot_c11_apple_clang_o2": 45528,
+    "aot_c11_compiler": "Apple Clang -O2 (iPhoneOS/iPhoneSimulator SDK)",
+    "ios_arm64_macho_raw": 34514,
+    "ios_arm64_macho_gzip": 13587,
+    "android_aarch64_elf64_raw": 40128,
+    "android_aarch64_elf64_gzip": 14102,
+    "wasm32_aot_raw": 21639,
+    "wasm32_aot_gzip": 7351,
+    "lint_a11y_errors": 0
   }
 }

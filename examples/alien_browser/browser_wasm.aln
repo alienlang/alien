@@ -180,9 +180,9 @@
            ((res/Err e)
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
-            (write-out (cat "{\"ok\":true,\"version\":\"12.0\",\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
+            (write-out (cat "{\"ok\":true,\"version\":\"13.0\",\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
                             (str (osb/browserosstate-next-nav-id bs1))
-                            ",\"lean4_theorems\":444,\"security_assertions\":731,\"anet5\":true,\"bm25_omnibox\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"lean4_theorems\":490,\"security_assertions\":816,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"bm25_omnibox\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
                             ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
@@ -981,10 +981,12 @@
     (if (null pg) nil (page-for-viewport st (we/webpage-vw pg) (we/webpage-vh pg)))))
 
 ;; Repaint the cached WebPage at a new scroll offset without re-parsing HTML/CSS/JS. Returns -1 when no page.
-(def browser-web-scroll-rgba ((scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (or (fx< out-cap 0) (fx< vw 1) (fx< vh 1))
+(def browser-web-scroll-rgba ((scroll-y i64) (vw0 i64) (vh0 i64) (dpr-q4 i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< out-cap 0) (fx< vw0 1) (fx< vh0 1))
     -1
-    (let* ((st (bw-state))
+    (let* ((vw (clampi vw0 1 4096))
+           (vh (clampi vh0 1 4096))
+           (st (bw-state))
            (pg (page-for-viewport st vw vh)))
       (if (null pg) -1 (paint-page-out (bw-state) pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
 
@@ -1906,3 +1908,153 @@
 
 (export-c "browser_omnibox_search_json" browser-omnibox-search-json
   ((docs-ptr c-ptr) (docs-len i64) (q-ptr c-ptr) (q-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+;; --- V13 3-Tier Lazy JS Bridge & Keyboard Focus/Textarea Entrypoints ---
+
+;; Parse decimal prefix in `s[i, end)`, or -1 on invalid digit or overflow (> 1_000_000).
+(def- parse-dec-v13 ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end) acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (if (fx> acc 1000000)
+          -1
+          (parse-dec-v13 s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48))))
+        -1))))
+
+;; Linear JSON nesting-depth pre-check (`<= max-d`), ignoring brackets inside quoted strings.
+(def- json-depth-ok-v13? ((s str) (i i64) (n i64) (depth i64) (max-d i64) (in-str? bool) (esc? bool)) -> bool
+  (if (fx>= i n) t
+    (let ((b (byte s i)))
+      (cond
+        (in-str?
+         (cond
+           (esc? (json-depth-ok-v13? s (fx+ i 1) n depth max-d t nil))
+           ((fx= b 92) (json-depth-ok-v13? s (fx+ i 1) n depth max-d t t))
+           ((fx= b 34) (json-depth-ok-v13? s (fx+ i 1) n depth max-d nil nil))
+           (t (json-depth-ok-v13? s (fx+ i 1) n depth max-d t nil))))
+        ((fx= b 34) (json-depth-ok-v13? s (fx+ i 1) n depth max-d t nil))
+        ((or (fx= b 123) (fx= b 91))
+         (let ((d1 (fx+ depth 1)))
+           (if (fx> d1 max-d) nil (json-depth-ok-v13? s (fx+ i 1) n d1 max-d nil nil))))
+        ((or (fx= b 125) (fx= b 93))
+         (json-depth-ok-v13? s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) max-d nil nil))
+        (t (json-depth-ok-v13? s (fx+ i 1) n depth max-d nil nil))))))
+
+;; True when control `fid` in `cs` is a password input.
+(def- ctl-is-password? ((cs (vec we/WebControl)) (i i64) (n i64) (fid str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (we/webcontrol-id (at cs i)) fid) (equal (we/webcontrol-kind (at cs i)) "password"))
+    (t (ctl-is-password? cs (fx+ i 1) n fid))))
+
+;; Translate `browser_wasm_js.wasm` DOM diff keys (`d:t:<id>` -> `d:<id>`, `d:a:<len>:<id>:<attr>` -> `a:<id>\x01<attr>`)
+;; while preserving all original keys for roundtrip state restoration.
+(def- norm-js-state-go ((m (map str any)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks) acc
+    (let* ((k (car ks)) (rv (get m k)))
+      (if (not (stringp rv))
+        (norm-js-state-go m (cdr ks) acc)
+        (let* ((v rv) (kl (len k)) (a1 (put acc k v))
+               (a2 (cond
+                     ((and (fx> kl 4) (equal (sub k 0 4) "d:t:"))
+                      (put a1 (cat "d:" (sub k 4 kl)) v))
+                     ((and (fx> kl 5) (equal (sub k 0 4) "d:a:"))
+                      (let* ((c1 (string-find k ":" 4))
+                             (idlen (if (fx> c1 4) (parse-dec-v13 k 4 c1 0) -1))
+                             (id-end (fx+ (fx+ c1 1) idlen)))
+                        (if (or (fx<= idlen 0) (fx< id-end (fx+ c1 1)) (fx>= (fx+ id-end 1) kl))
+                          a1
+                          (put a1 (cat "a:" (sub k (fx+ c1 1) id-end) (bytes-byte 1) (sub k (fx+ id-end 1) kl)) v))))
+                     (t a1))))
+          (norm-js-state-go m (cdr ks) a2))))))
+
+;; Extract a `(list str)` from a JSON array value, ignoring non-string entries.
+(def- json-vec-to-strs ((v (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((x (at v i)))
+      (json-vec-to-strs v (fx+ i 1) n (if (stringp x) (cons x acc) acc)))))
+
+;; Return 1 if raw HTML contains `<script` tags or inline `on*=` event handlers, else 0.
+(def browser-web-has-scripts ((in-ptr any) (in-len i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? in-ptr) (fx<= in-len 0) (fx> in-len (max-doc-bytes)))
+    0
+    (with-arena
+      (if (we/web-has-scripts? (ffi-read-str in-ptr in-len)) 1 0))))
+
+;; Apply JSON `{state, logs, scripts_ran, click_keys, default_prevented}` returned by lazy `alien_browser_js.wasm`
+;; onto the active page and re-layout without re-fetching.
+(def browser-web-apply-js-state-json ((state-ptr any) (state-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let* ((st0 (bw-state))
+         (pg (if (fx< out-cap 0) nil (cur-page st0)))
+         (st (bw-state)))
+    (cond
+      ((or (fx< out-cap 0) (fx< state-len 0) (fx> state-len (max-doc-bytes))
+           (and (fx> state-len 0) (ffi-ptr-null? state-ptr))) -1)
+      ((null pg) (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap))
+      (t
+       (let* ((raw (if (fx= state-len 0) "{}" (ffi-read-str state-ptr state-len)))
+              (depth-ok? (json-depth-ok-v13? raw 0 (len raw) 0 16 nil nil))
+              (pr (if depth-ok? (json/parse raw) (cons nil nil))))
+         (if (or (not (car pr)) (not (mapp (cdr pr))))
+           (write-out "{\"ok\":false,\"error\":\"invalid js state json\"}" out-buf out-cap)
+           (let* ((obj (cdr pr))
+                  (st-raw (if (has obj "state") (get obj "state") nil))
+                  (st-map0 (if (mapp st-raw) (norm-js-state-go st-raw (map-keys st-raw) (map)) (map)))
+                  (dp? (json/get-bool obj "default_prevented" nil))
+                  (st-map (if dp? (put st-map0 "t:prev" "1") st-map0))
+                  (logs-raw (if (has obj "logs") (get obj "logs") nil))
+                  (logs (if (vecp logs-raw) (json-vec-to-strs logs-raw 0 (len logs-raw) nil) nil))
+                  (ck-raw (if (has obj "click_keys") (get obj "click_keys") nil))
+                  (ckeys (if (vecp ck-raw) (json-vec-to-strs ck-raw 0 (len ck-raw) nil) nil))
+                  (ran (clampi (json/get-int obj "scripts_ran" 0) 0 100000))
+                  (sb (bwstate-sub st))
+                  (pg1 (we/web-render-page-nojs (we/webpage-url pg) (we/webpage-raw-html pg) (bwsub-ext-css sb)
+                         (bwsub-imgs sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb) (we/webpage-vw pg) (we/webpage-vh pg)
+                         (bwstate-dark st) (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st)
+                         (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits) pg st-map logs ran ckeys
+                         (we/webpage-parse-gen pg)))
+                  (out (cat "{\"ok\":true,\"title\":" (json/quote-str (we/webpage-title pg1))
+                            ",\"content_h\":" (str (we/webpage-content-h pg1))
+                            ",\"boxes\":" (str (len (we/webpage-boxes pg1)))
+                            ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg1))
+                            ",\"default_prevented\":" (if dp? "true" "false") "}")))
+             (if (and (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len out)))
+               (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
+               nil)
+             (write-out out out-buf out-cap))))))))
+
+;; Dispatch a keyboard key (`Tab`, `Shift+Tab`, `Enter`, `Backspace`, or printable UTF-8 char) into the focused
+;; control / `<textarea>` on the active page and return `{ok, focused_id, value, changed}`.
+(def browser-web-key-json ((key-ptr any) (key-len i64) (shift i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let* ((st0 (bw-state))
+         (pg (if (fx< out-cap 0) nil (cur-page st0)))
+         (st (bw-state)))
+    (cond
+      ((or (fx< out-cap 0) (fx< key-len 0) (fx> key-len 64) (and (fx> key-len 0) (ffi-ptr-null? key-ptr))) -1)
+      ((null pg) (write-out "{\"ok\":false,\"focused_id\":\"\",\"value\":\"\",\"changed\":false}" out-buf out-cap))
+      (t
+       (let* ((key (if (fx= key-len 0) "" (ffi-read-str key-ptr key-len)))
+              (sb (bwstate-sub st))
+              (r (we/web-key-page-nojs pg (bwsub-focus-ctl sb) key (not (fx= shift 0)) (bwsub-ext-css sb)
+                   (bwsub-imgs sb) (bwsub-form-vals sb) (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st)
+                   (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits)))
+              (pg1 (at r 0)) (fv1 (at r 1)) (fid (at r 2)) (val0 (at r 3)) (chg (at r 4))
+              (cs1 (we/webpage-controls pg1))
+              (val (if (ctl-is-password? cs1 0 (len cs1) fid) "" val0))
+              (out (cat "{\"ok\":true,\"focused_id\":" (json/quote-str fid)
+                        ",\"value\":" (json/quote-str val)
+                        ",\"changed\":" (if chg "true" "false") "}")))
+         (if (and chg (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len out)))
+           (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
+                                       (sub-with-html (sub-with-form sb fv1 fid) (bwsub-raw-html sb) nil)))
+           nil)
+         (write-out out out-buf out-cap))))))
+
+(export-c "browser_web_has_scripts" browser-web-has-scripts
+  ((in-ptr c-ptr) (in-len i64)) -> i64)
+
+(export-c "browser_web_apply_js_state_json" browser-web-apply-js-state-json
+  ((state-ptr c-ptr) (state-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_key_json" browser-web-key-json
+  ((key-ptr c-ptr) (key-len i64) (shift i64) (out-buf c-ptr) (out-cap i64)) -> i64)

@@ -1,0 +1,848 @@
+;;; lib/browser/web_v13.aln -- Real-Web V13 CSS Selectors, Pseudo-Elements, `position: absolute` + `z-index`
+;;; Stacking Order, Multi-Line `<textarea>` Editing/Wrapping, Keyboard Focus Traversal, and Typography Helpers.
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero external module imports, Wasm32-clean.
+
+(module browser.web_v13
+  (export V13-MAX-SEL-TOKENS V13-MAX-COMPOUND V13-MAX-PSEUDO-LEN V13-MAX-Z-LAYERS
+          V13-Z-MIN V13-Z-MAX V13-MAX-ABS-DEPTH
+          AbsLayer make-abslayer abslayer-p
+          abslayer-idx abslayer-z abslayer-x abslayer-y abslayer-w abslayer-h
+          abslayer-box-start abslayer-box-end
+          v13-sel-match-compound?
+          v13-extract-pseudo-content v13-collect-pseudo-rules v13-match-pseudo-text v13-match-pseudo-text-at v13-pos-in-ids
+          v13-clamp-zindex v13-parse-zindex v13-sort-layers-by-z v13-anchor-abs-rect v13-in-abs? v13-shift-abs
+          v13-textarea-apply-key v13-textarea-wrap-lines v13-focus-next-idx v13-pwd-val-key v13-has-scripts?
+          v13-parse-white-space v13-parse-text-decoration)
+
+  (import browser.verify_sec :as vs)
+
+  ;; Pre-guarded wrapper over Lean-verified `sec-zindex-stack-ok` (fails closed without trapping on out-of-range inputs).
+  (def- zindex-stack-guard? ((z i64) (layer-count i64) (abs-depth i64)) -> bool
+    (if (or (fx< z -100000000) (fx> z 100000000)
+            (fx< layer-count -1000000) (fx> layer-count 1000000)
+            (fx< abs-depth -1000000) (fx> abs-depth 1000000))
+      nil
+      (fx= (vs/sec-zindex-stack-ok z layer-count abs-depth) 1)))
+
+  ;; Pre-guarded wrapper over Lean-verified `sec-css-sel-pseudo-ok` (fails closed without trapping on out-of-range inputs).
+  (def- css-sel-pseudo-guard? ((sel-tokens i64) (compound-cnt i64) (pseudo-len i64) (pseudo-depth i64)) -> bool
+    (if (or (fx< sel-tokens -1000000) (fx> sel-tokens 1000000)
+            (fx< compound-cnt -1000000) (fx> compound-cnt 1000000)
+            (fx< pseudo-len -1000000) (fx> pseudo-len 1000000)
+            (fx< pseudo-depth -1000000) (fx> pseudo-depth 1000000))
+      nil
+      (fx= (vs/sec-css-sel-pseudo-ok sel-tokens compound-cnt pseudo-len pseudo-depth) 1)))
+
+  ;; Maximum selector token scans per compound match (strict O(n) bound).
+  (def V13-MAX-SEL-TOKENS () -> i64 128)
+  ;; Maximum simple selectors inside one compound selector.
+  (def V13-MAX-COMPOUND () -> i64 64)
+  ;; Maximum byte length of extracted `::before` / `::after` CSS `content` text.
+  (def V13-MAX-PSEUDO-LEN () -> i64 256)
+  ;; Maximum number of positioned layers sorted by `z-index`.
+  (def V13-MAX-Z-LAYERS () -> i64 4096)
+  ;; Minimum clamped CSS `z-index`.
+  (def V13-Z-MIN () -> i64 -100000)
+  ;; Maximum clamped CSS `z-index`.
+  (def V13-Z-MAX () -> i64 100000)
+  ;; Maximum nested `position: absolute` containing-block depth.
+  (def V13-MAX-ABS-DEPTH () -> i64 32)
+  ;; Maximum `::before`/`::after` rules collected per stylesheet pass.
+  (def- V13-MAX-PSEUDO-RULES () -> i64 64)
+  ;; Maximum CSS bytes scanned in a single pseudo-rule pass (1 MiB).
+  (def- V13-MAX-CSS-BYTES () -> i64 1048576)
+  ;; Maximum textarea buffer length in bytes (8 KiB).
+  (def- V13-MAX-TEXTAREA-LEN () -> i64 8192)
+  ;; Maximum wrapped rows returned for a textarea.
+  (def- V13-MAX-TEXTAREA-ROWS () -> i64 64)
+
+  ;; Positioned layer record for deterministic `z-index` stacking order.
+  (struct AbsLayer
+    (idx i64) (z i64) (x i64) (y i64) (w i64) (h i64) (box-start i64) (box-end i64))
+
+  ;; --- Pure Byte & String Helpers ---
+
+  ;; True for ASCII whitespace bytes (space, tab, LF, FF, CR).
+  (def- ws? ((b i64)) -> bool
+    (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13))))
+
+  ;; Index of first non-whitespace byte in s[i, n).
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws? (byte s i))) (trim-l s (fx+ i 1) n) i))
+
+  ;; Index after last non-whitespace byte in s[lo, i).
+  (def- trim-r ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (ws? (byte s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
+
+  ;; Return s without leading or trailing ASCII whitespace.
+  (def- trim ((s str)) -> str
+    (let* ((n (len s)) (a (trim-l s 0 n)) (e (trim-r s n a)))
+      (if (and (fx= a 0) (fx= e n)) s (sub s a e))))
+
+  ;; True when byte b is valid inside a CSS identifier token.
+  (def- id-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95) (fx>= b 128)))
+
+  ;; Scan end of a CSS identifier starting at i in s[0, n).
+  (def- id-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (id-byte? (byte s i))) (id-end s (fx+ i 1) n) i))
+
+  ;; True when cls (whitespace-separated class string) contains exact token needle.
+  (def- has-class-go ((cls str) (i i64) (n i64) (needle str) (nl i64)) -> bool
+    (let ((a (trim-l cls i n)))
+      (if (fx>= a n)
+        nil
+        (let ((e (word-end cls a n)))
+          (if (and (fx= (fx- e a) nl) (equal (sub cls a e) needle))
+            t
+            (has-class-go cls e n needle nl))))))
+
+  ;; End of a non-whitespace token in s[i, n).
+  (def- word-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (ws? (byte s i))) i (word-end s (fx+ i 1) n)))
+
+  ;; True when lowercase haystack contains lowercase needle.
+  (def- has-sub-ci? ((s str) (needle str)) -> bool
+    (fx>= (string-find (bytes-ascii-downcase s) needle 0) 0))
+
+  ;; --- Bounded `:nth-child(odd|even|an+b)` Parser & Matcher ---
+
+  ;; Parse unsigned decimal digits in s[i, n) with upper cap `max-v`; returns `(ok . val)`.
+  (def- parse-uint-cap ((s str) (i i64) (n i64) (acc i64) (cnt i64) (max-v i64)) -> (pair bool i64)
+    (if (fx>= i n)
+      (if (fx> cnt 0) (cons t acc) (cons nil 0))
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((d (fx- b 48)))
+            (if (fx> acc (fx/ (fx- max-v d) 10))
+              (cons nil 0)
+              (parse-uint-cap s (fx+ i 1) n (fx+ (fx* acc 10) d) (fx+ cnt 1) max-v)))
+          (cons nil 0)))))
+
+  ;; Parse a signed bounded integer (`|v| <= 1000000`) from trimmed string s; returns `(ok . val)`.
+  (def- parse-nth-int ((s str)) -> (pair bool i64)
+    (let ((n (len s)))
+      (if (fx= n 0)
+        (cons nil 0)
+        (let* ((b0 (byte s 0))
+               (neg (fx= b0 45))
+               (st (if (or neg (fx= b0 43)) 1 0))
+               (r (parse-uint-cap s st n 0 0 1000000)))
+          (if (car r) (cons t (if neg (fx- 0 (cdr r)) (cdr r))) (cons nil 0))))))
+
+  ;; Parse the optional `+ B` / `- B` tail after `n` in an `An+B` expression; returns `(ok . b)`.
+  (def- parse-nth-b ((tail str)) -> (pair bool i64)
+    (let* ((t0 (trim tail)) (n (len t0)))
+      (cond
+        ((fx= n 0) (cons t 0))
+        ((or (fx= (byte t0 0) 43) (fx= (byte t0 0) 45))
+         (let* ((neg (fx= (byte t0 0) 45))
+                (num (trim (sub t0 1 n)))
+                (r (parse-uint-cap num 0 (len num) 0 0 1000000)))
+           (if (car r) (cons t (if neg (fx- 0 (cdr r)) (cdr r))) (cons nil 0))))
+        (t (cons nil 0)))))
+
+  ;; Parse the `A` coefficient before `n` in an `An+B` expression; returns `(ok . a)`.
+  (def- parse-nth-a ((head str)) -> (pair bool i64)
+    (cond
+      ((or (equal head "") (equal head "+")) (cons t 1))
+      ((equal head "-") (cons t -1))
+      (t (parse-nth-int head))))
+
+  ;; Evaluate parsed `(a, b)` against 1-based child position `pos` with zero div-by-zero or overflow.
+  (def- eval-nth-ab ((a i64) (b i64) (pos i64)) -> bool
+    (cond
+      ((fx= a 0) (fx= pos b))
+      ((fx> a 0) (and (fx>= pos b) (fx= (mod (fx- pos b) a) 0)))
+      (t (and (fx<= pos b) (fx= (mod (fx- b pos) (fx- 0 a)) 0)))))
+
+  ;; Match `:nth-child(expr)` against 1-based `child-idx` in `[1, child-cnt]`.
+  (def- match-nth-child? ((raw str) (child-idx i64) (child-cnt i64)) -> bool
+    (if (or (fx< child-idx 1) (fx< child-cnt 1) (fx> child-idx child-cnt))
+      nil
+      (let* ((s (bytes-ascii-downcase (trim raw))) (n (len s)))
+        (cond
+          ((or (fx= n 0) (fx> n 32)) nil)
+          ((equal s "odd") (fx= (mod child-idx 2) 1))
+          ((equal s "even") (fx= (mod child-idx 2) 0))
+          (t
+           (let ((np (bytes-find-byte s 0 110)))
+             (if (fx< np 0)
+               (let ((rb (parse-nth-int s))) (and (car rb) (fx= child-idx (cdr rb))))
+               (let* ((ra (parse-nth-a (sub s 0 np)))
+                      (rb (parse-nth-b (sub s (fx+ np 1) n))))
+                 (and (car ra) (car rb) (eval-nth-ab (cdr ra) (cdr rb) child-idx))))))))))
+
+  ;; --- Attribute Selector `[attr]`, `[attr=val]`, `[attr^=val]`, `[attr$=val]`, `[attr*=val]` ---
+
+  ;; Find closing `]` for `[` starting at `i` (just after `[`), respecting single/double quotes and escapes.
+  (def- find-bracket-close ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (skip-quoted s (fx+ i 1) n b)))
+             (if (fx< e 0) -1 (find-bracket-close s e n))))
+          ((fx= b 93) i)
+          (t (find-bracket-close s (fx+ i 1) n))))))
+
+  ;; Advance past a quoted string starting at `i` (just after opening quote `q`); returns -1 if unclosed.
+  (def- skip-quoted ((s str) (i i64) (n i64) (q i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 92) (if (fx< (fx+ i 1) n) (skip-quoted s (fx+ i 2) n q) -1))
+          ((fx= b q) (fx+ i 1))
+          (t (skip-quoted s (fx+ i 1) n q))))))
+
+  ;; Unescape and strip matching outer quotes from an attribute value, or return `(nil . "")` if malformed.
+  (def- parse-attr-val ((raw str)) -> (pair bool str)
+    (let* ((s (trim raw)) (n (len s)))
+      (cond
+        ((fx= n 0) (cons nil ""))
+        ((or (fx= (byte s 0) 34) (fx= (byte s 0) 39))
+         (let ((q (byte s 0)))
+           (if (and (fx>= n 2) (fx= (byte s (fx- n 1)) q))
+             (unescape-str s 1 (fx- n 1) q (strbuf-new n))
+             (cons nil ""))))
+        (t
+         (if (or (fx>= (bytes-find-byte s 0 34) 0) (fx>= (bytes-find-byte s 0 39) 0)
+                 (fx>= (bytes-find-byte s 0 93) 0))
+           (cons nil "")
+           (cons t s))))))
+
+  ;; Unescape basic backslash sequences inside a quoted string s[i, e); fails on unescaped quote q.
+  (def- unescape-str ((s str) (i i64) (e i64) (q i64) (sb !strbuf)) -> (pair bool str)
+    (if (fx>= i e)
+      (cons t (strbuf-to-str sb))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 92)
+           (if (fx< (fx+ i 1) e)
+             (unescape-str s (fx+ i 2) e q (strbuf-push-byte! sb (byte s (fx+ i 1))))
+             (cons nil "")))
+          ((fx= b q) (cons nil ""))
+          (t (unescape-str s (fx+ i 1) e q (strbuf-push-byte! sb b)))))))
+
+  ;; Match parsed attribute operator (`op`: 0=exists, 1=`=`, 2=`^=`, 3=`$=`, 4=`*=`) against `attrs`.
+  (def- eval-attr-op ((attrs (map str str)) (nm str) (op i64) (val str)) -> bool
+    (let* ((lo (bytes-ascii-downcase nm))
+           (present (or (has attrs lo) (has attrs nm))))
+      (if (not present)
+        nil
+        (let ((av (if (has attrs lo) (get attrs lo) (get attrs nm))))
+          (cond
+            ((fx= op 0) t)
+            ((fx= op 1) (equal av val))
+            ((fx= op 2) (and (fx> (len val) 0) (fx>= (len av) (len val)) (equal (sub av 0 (len val)) val)))
+            ((fx= op 3) (and (fx> (len val) 0) (fx>= (len av) (len val))
+                             (equal (sub av (fx- (len av) (len val)) (len av)) val)))
+            ((fx= op 4) (and (fx> (len val) 0) (fx>= (string-find av val 0) 0)))
+            (t nil))))))
+
+  ;; Parse and evaluate `[...]` attribute selector body `inner` against `attrs`.
+  (def- match-attr-body? ((inner str) (attrs (map str str))) -> bool
+    (let* ((s (trim inner)) (n (len s)) (ne (id-end s 0 n)))
+      (if (fx= ne 0)
+        nil
+        (let* ((nm (sub s 0 ne))
+               (p (trim-l s ne n)))
+          (if (fx>= p n)
+            (eval-attr-op attrs nm 0 "")
+            (let ((b0 (byte s p)))
+              (cond
+                ((fx= b0 61)
+                 (let ((pv (parse-attr-val (sub s (fx+ p 1) n))))
+                   (and (car pv) (eval-attr-op attrs nm 1 (cdr pv)))))
+                ((and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 61)
+                      (or (fx= b0 94) (fx= b0 36) (fx= b0 42)))
+                 (let ((op (cond ((fx= b0 94) 2) ((fx= b0 36) 3) (t 4)))
+                       (pv (parse-attr-val (sub s (fx+ p 2) n))))
+                   (and (car pv) (eval-attr-op attrs nm op (cdr pv)))))
+                (t nil))))))))
+
+  ;; --- Compound Selector Matcher (`v13-sel-match-compound?`) ---
+
+  ;; Match one pseudo-class starting at `i` (just after `:`); returns next index on match or -1 on failure.
+  (def- match-pseudo-at ((s str) (i i64) (n i64) (child-idx i64) (child-cnt i64)
+                         (is-hover bool) (is-focus bool)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 58))
+      -1
+      (let* ((e (id-end s i n))
+             (nm (bytes-ascii-downcase (sub s i e))))
+        (cond
+          ((fx= e i) -1)
+          ((equal nm "first-child")
+           (if (and (fx>= child-idx 1) (fx<= child-idx child-cnt) (fx= child-idx 1)) e -1))
+          ((equal nm "last-child")
+           (if (and (fx>= child-cnt 1) (fx= child-idx child-cnt)) e -1))
+          ((equal nm "hover") (if is-hover e -1))
+          ((equal nm "focus") (if is-focus e -1))
+          ((and (equal nm "nth-child") (fx< e n) (fx= (byte s e) 40))
+           (let ((cp (bytes-find-byte s (fx+ e 1) 41)))
+             (cond
+               ((fx< cp 0) -1)
+               ((match-nth-child? (sub s (fx+ e 1) cp) child-idx child-cnt)
+                (fx+ cp 1))
+               (t -1))))
+          (t -1)))))
+
+  ;; Single-pass bounded matcher over simple selector atoms in compound selector `s[i, n)`.
+  (def- compound-go ((s str) (i i64) (n i64) (tag str) (id str) (cls str) (attrs (map str str))
+                     (child-idx i64) (child-cnt i64) (is-hover bool) (is-focus bool)
+                     (steps i64) (parts i64)) -> bool
+    (cond
+      ((not (css-sel-pseudo-guard? steps parts 0 0)) nil)
+      ((fx>= i n) (fx> parts 0))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((and (fx= i 0) (fx= b 42))
+            (compound-go s 1 n tag id cls attrs child-idx child-cnt is-hover is-focus (fx+ steps 1) (fx+ parts 1)))
+           ((fx= b 35)
+            (let ((e (id-end s (fx+ i 1) n)))
+              (if (or (fx<= e (fx+ i 1)) (not (equal id (sub s (fx+ i 1) e))))
+                nil
+                (compound-go s e n tag id cls attrs child-idx child-cnt is-hover is-focus (fx+ steps 1) (fx+ parts 1)))))
+           ((fx= b 46)
+            (let ((e (id-end s (fx+ i 1) n)))
+              (if (or (fx<= e (fx+ i 1)) (not (has-class-go cls 0 (len cls) (sub s (fx+ i 1) e) (fx- e (fx+ i 1)))))
+                nil
+                (compound-go s e n tag id cls attrs child-idx child-cnt is-hover is-focus (fx+ steps 1) (fx+ parts 1)))))
+           ((fx= b 91)
+            (let ((cl (find-bracket-close s (fx+ i 1) n)))
+              (if (or (fx< cl 0) (not (match-attr-body? (sub s (fx+ i 1) cl) attrs)))
+                nil
+                (compound-go s (fx+ cl 1) n tag id cls attrs child-idx child-cnt is-hover is-focus (fx+ steps 1) (fx+ parts 1)))))
+           ((fx= b 58)
+            (let ((nxt (match-pseudo-at s (fx+ i 1) n child-idx child-cnt is-hover is-focus)))
+              (if (fx< nxt 0)
+                nil
+                (compound-go s nxt n tag id cls attrs child-idx child-cnt is-hover is-focus (fx+ steps 1) (fx+ parts 1)))))
+           ((and (fx= i 0) (id-byte? b))
+            (let ((e (id-end s 0 n)))
+              (if (not (equal (bytes-ascii-downcase (sub s 0 e)) (bytes-ascii-downcase tag)))
+                nil
+                (compound-go s e n tag id cls attrs child-idx child-cnt is-hover is-focus (fx+ steps 1) (fx+ parts 1)))))
+           (t nil))))))
+
+  ;; Match a single CSS compound selector (`tag`, `#id`, `.class`, `:first-child`, `:last-child`,
+  ;; `:nth-child(odd|even|an+b)`, `:hover`, `:focus`, `[attr]`, `[attr=val]`, `[attr^=val]`,
+  ;; `[attr$=val]`, `[attr*=val]`) with 1-based `child-idx` in `[1, child-cnt]`; strictly O(n) fail-closed.
+  (def v13-sel-match-compound? ((sel str) (tag str) (id str) (cls str) (attrs (map str str))
+                                (child-idx i64) (child-cnt i64) (is-hover bool) (is-focus bool)) -> bool
+    (let* ((s (trim sel)) (n (len s)))
+      (if (or (fx= n 0) (fx> n 1024) (not (css-sel-pseudo-guard? 0 0 0 0)))
+        nil
+        (compound-go s 0 n tag id cls attrs child-idx child-cnt is-hover is-focus 0 0))))
+
+  ;; --- Pseudo-Element `::before` / `::after` Content & Rule Extraction ---
+
+  ;; Unescape CSS quoted `content` string s[i, e) into sb, capped at `V13-MAX-PSEUDO-LEN` bytes.
+  (def- unescape-content-go ((s str) (i i64) (e i64) (q i64) (sb !strbuf) (out i64)) -> (pair bool str)
+    (cond
+      ((fx>= i e) (cons t (strbuf-to-str sb)))
+      ((fx>= out (V13-MAX-PSEUDO-LEN)) (cons t (strbuf-to-str sb)))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 92)
+            (if (fx< (fx+ i 1) e)
+              (let ((nb (byte s (fx+ i 1))))
+                (unescape-content-go s (fx+ i 2) e q
+                  (strbuf-push-byte! sb (if (or (fx= nb 110) (fx= nb 78)) 10 nb))
+                  (fx+ out 1)))
+              (cons nil "")))
+           ((fx= b q) (cons nil ""))
+           (t (unescape-content-go s (fx+ i 1) e q (strbuf-push-byte! sb b) (fx+ out 1))))))))
+
+  ;; Parse one CSS `content` value: accepts quoted string only, rejects `url(...)` exfiltration, caps at 256 B.
+  (def- parse-pseudo-content-val ((raw str)) -> (pair bool str)
+    (let* ((v (trim raw)) (n (len v)))
+      (cond
+        ((fx= n 0) (cons nil ""))
+        ((has-sub-ci? v "url(") (cons nil ""))
+        ((or (equal (bytes-ascii-downcase v) "none") (equal (bytes-ascii-downcase v) "normal")) (cons t ""))
+        ((and (fx>= n 2) (or (fx= (byte v 0) 34) (fx= (byte v 0) 39)) (fx= (byte v (fx- n 1)) (byte v 0)))
+         (unescape-content-go v 1 (fx- n 1) (byte v 0) (strbuf-new (if (fx< n 256) n 256)) 0))
+        (t (cons nil "")))))
+
+  ;; Walk `(prop . val)` declarations, keeping the last valid `content` string (rejecting `url(...)`).
+  (def- extract-pseudo-go ((ds (list (pair str str))) (cur str)) -> str
+    (if (null ds)
+      cur
+      (let* ((p (bytes-ascii-downcase (trim (car (car ds)))))
+             (v (cdr (car ds))))
+        (if (equal p "content")
+          (let ((r (parse-pseudo-content-val v)))
+            (extract-pseudo-go (cdr ds) (if (car r) (cdr r) "")))
+          (extract-pseudo-go (cdr ds) cur)))))
+
+  ;; Extract CSS `content: "..."` or `content: '...'` from declarations for `::before`/`::after`;
+  ;; strips quotes, caps at 256 bytes, and fails closed on `url(...)` exfiltration.
+  (def v13-extract-pseudo-content ((decls (list (pair str str)))) -> str
+    (extract-pseudo-go decls ""))
+
+  ;; Skip a CSS `/* ... */` comment starting at `i` (just after `/*`).
+  (def- skip-comment ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= (fx+ i 1) n) n)
+      ((and (fx= (byte s i) 42) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2))
+      (t (skip-comment s (fx+ i 1) n))))
+
+  ;; Advance past a CSS `url(...)` token starting at `i` (just after `url(`).
+  (def- skip-url ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 92) (skip-url s (fx+ i 2) n))
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (skip-quoted s (fx+ i 1) n b))) (skip-url s (if (fx< e 0) n e) n)))
+          ((fx= b 41) (fx+ i 1))
+          (t (skip-url s (fx+ i 1) n))))))
+
+  ;; True when `s[i, n)` starts with `url(` (case-insensitive) at a token boundary.
+  (def- at-url? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= (fx+ i 4) n)
+         (or (fx= i 0) (not (id-byte? (byte s (fx- i 1)))))
+         (equal (bytes-ascii-downcase (sub s i (fx+ i 4))) "url(")))
+
+  ;; Strip `/* ... */` comments from a short CSS header or declaration block slice.
+  (def- strip-comments-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (strip-comments-go s (skip-comment s (fx+ i 2) n) n (strbuf-push-byte! sb 32)))
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (skip-quoted s (fx+ i 1) n b)))
+             (if (fx< e 0)
+               (strbuf-to-str (strbuf-push-str! sb (sub s i n)))
+               (strip-comments-go s e n (strbuf-push-str! sb (sub s i e))))))
+          (t (strip-comments-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Find matching `}` for `{` starting at `i` (just after `{`), respecting comments, strings, and `url(...)`.
+  (def- find-brace-close ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (find-brace-close s (skip-comment s (fx+ i 2) n) n depth))
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (skip-quoted s (fx+ i 1) n b))) (if (fx< e 0) -1 (find-brace-close s e n depth))))
+          ((and (or (fx= b 117) (fx= b 85)) (at-url? s i n))
+           (find-brace-close s (skip-url s (fx+ i 4) n) n depth))
+          ((fx= b 123) (find-brace-close s (fx+ i 1) n (fx+ depth 1)))
+          ((fx= b 125) (if (fx= depth 1) i (find-brace-close s (fx+ i 1) n (fx- depth 1))))
+          (t (find-brace-close s (fx+ i 1) n depth))))))
+
+  ;; Find next unquoted `;` in declaration block s[i, n).
+  (def- find-semi ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (skip-quoted s (fx+ i 1) n b))) (if (fx< e 0) n (find-semi s e n))))
+          ((fx= b 59) i)
+          (t (find-semi s (fx+ i 1) n))))))
+
+  ;; Parse a comment-stripped declaration block into `(prop . val)` pairs (capped at 64 declarations).
+  (def- parse-decls-go ((s str) (i i64) (n i64) (cnt i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (or (fx>= i n) (fx>= cnt 64))
+      (reverse acc)
+      (let* ((e (find-semi s i n))
+             (seg (trim (sub s i e)))
+             (col (bytes-find-byte seg 0 58))
+             (acc1 (if (fx> col 0)
+                     (cons (cons (trim (sub seg 0 col)) (trim (sub seg (fx+ col 1) (len seg)))) acc)
+                     acc)))
+        (parse-decls-go s (fx+ e 1) n (fx+ cnt 1) acc1))))
+
+  ;; Normalize pseudo-element name (strips leading colons and lowercases, e.g. `"::before"` -> `"before"`).
+  (def- norm-pseudo ((p str)) -> str
+    (let* ((s (bytes-ascii-downcase (trim p))) (n (len s)))
+      (cond
+        ((and (fx>= n 2) (fx= (byte s 0) 58) (fx= (byte s 1) 58)) (sub s 2 n))
+        ((and (fx>= n 1) (fx= (byte s 0) 58)) (sub s 1 n))
+        (t s))))
+
+  ;; If selector `sel` ends with `::<pnm>` or `:<pnm>`, return `(t . base-selector)`, else `(nil . "")`.
+  (def- strip-pseudo-suffix ((sel str) (pnm str)) -> (pair bool str)
+    (let* ((s (trim sel)) (n (len s)) (pl (len pnm))
+           (lo (bytes-ascii-downcase s)))
+      (cond
+        ((or (fx= pl 0) (fx<= n (fx+ pl 1))) (cons nil ""))
+        ((and (fx> n (fx+ pl 2)) (equal (sub lo (fx- n (fx+ pl 2)) n) (cat "::" pnm)))
+         (cons t (trim (sub s 0 (fx- n (fx+ pl 2))))))
+        ((and (fx> n (fx+ pl 1)) (equal (sub lo (fx- n (fx+ pl 1)) n) (cat ":" pnm)))
+         (cons t (trim (sub s 0 (fx- n (fx+ pl 1))))))
+        (t (cons nil "")))))
+
+  ;; Find next top-level comma in selector list s[i, n) (respecting `[...]` and `(...)`).
+  (def- find-comma ((s str) (i i64) (n i64) (d i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (skip-quoted s (fx+ i 1) n b))) (if (fx< e 0) n (find-comma s e n d))))
+          ((or (fx= b 40) (fx= b 91)) (find-comma s (fx+ i 1) n (fx+ d 1)))
+          ((or (fx= b 41) (fx= b 93)) (find-comma s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0)))
+          ((and (fx= d 0) (fx= b 44)) i)
+          (t (find-comma s (fx+ i 1) n d))))))
+
+  ;; Append `(base-sel . content)` for each comma-separated selector matching `pnm`, up to `V13-MAX-PSEUDO-RULES`.
+  (def- collect-sels-go ((hdr str) (i i64) (n i64) (pnm str) (content str)
+                         (cnt i64) (acc (list (pair str str)))) -> (pair i64 (list (pair str str)))
+    (if (or (fx>= i n) (fx>= cnt (V13-MAX-PSEUDO-RULES)))
+      (cons cnt acc)
+      (let* ((e (find-comma hdr i n 0))
+             (sp (strip-pseudo-suffix (sub hdr i e) pnm)))
+        (if (and (car sp) (fx> (len (cdr sp)) 0)
+                 (css-sel-pseudo-guard? 1 (fx+ cnt 1) (len content) 1))
+          (collect-sels-go hdr (fx+ e 1) n pnm content (fx+ cnt 1) (cons (cons (cdr sp) content) acc))
+          (collect-sels-go hdr (fx+ e 1) n pnm content cnt acc)))))
+
+  ;; Find next rule header end (`{`, `;`, or `}`) starting from `i`, skipping comments, strings, and `url(...)`.
+  (def- find-hdr-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (find-hdr-end s (skip-comment s (fx+ i 2) n) n))
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (skip-quoted s (fx+ i 1) n b))) (if (fx< e 0) n (find-hdr-end s e n))))
+          ((and (or (fx= b 117) (fx= b 85)) (at-url? s i n))
+           (find-hdr-end s (skip-url s (fx+ i 4) n) n))
+          ((or (fx= b 123) (fx= b 59) (fx= b 125)) i)
+          (t (find-hdr-end s (fx+ i 1) n))))))
+
+  ;; Single-pass bounded scan of CSS text collecting `(base-selector . content)` pairs for pseudo-element `pnm`.
+  (def- collect-pseudo-go ((s str) (i i64) (n i64) (pnm str) (cnt i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (or (fx>= i n) (fx>= cnt (V13-MAX-PSEUDO-RULES)))
+      (reverse acc)
+      (let ((e (find-hdr-end s i n)))
+        (cond
+          ((fx>= e n) (reverse acc))
+          ((not (fx= (byte s e) 123)) (collect-pseudo-go s (fx+ e 1) n pnm cnt acc))
+          (t
+           (let ((cl (find-brace-close s (fx+ e 1) n 1)))
+             (if (fx< cl 0)
+               (reverse acc)
+               (let ((hdr (trim (strip-comments-go s i e (strbuf-new (if (fx< (fx- e i) 256) (fx+ (fx- e i) 1) 256))))))
+                 (cond
+                   ((or (fx= (len hdr) 0) (fx= (byte hdr 0) 64))
+                    (collect-pseudo-go s (fx+ cl 1) n pnm cnt acc))
+                   ((not (has-sub-ci? hdr pnm))
+                    (collect-pseudo-go s (fx+ cl 1) n pnm cnt acc))
+                   (t
+                    (let* ((body (strip-comments-go s (fx+ e 1) cl (strbuf-new (if (fx< (fx- cl e) 512) (fx- cl e) 512))))
+                           (content (v13-extract-pseudo-content (parse-decls-go body 0 (len body) 0 nil))))
+                      (if (fx= (len content) 0)
+                        (collect-pseudo-go s (fx+ cl 1) n pnm cnt acc)
+                        (let ((r (collect-sels-go hdr 0 (len hdr) pnm content cnt acc)))
+                          (collect-pseudo-go s (fx+ cl 1) n pnm (car r) (cdr r)))))))))))))))
+
+  ;; Bounded single-pass extraction of `sel::before { content: ... }` / `sel::after { content: ... }` rules
+  ;; respecting `/* ... */` comments and `url(...)` exfiltration rejection (capped at 64 rules).
+  (def v13-collect-pseudo-rules ((css str) (pseudo str)) -> (list (pair str str))
+    (let ((pnm (norm-pseudo pseudo))
+          (n (len css)))
+      (if (or (fx= (len pnm) 0) (fx= n 0) (fx> n (V13-MAX-CSS-BYTES))
+              (not (css-sel-pseudo-guard? 0 0 0 1)))
+        nil
+        (collect-pseudo-go css 0 n pnm 0 nil))))
+
+  ;; Walk collected `(selector . content)` pseudo-rules at 1-based sibling `(pos, cnt)` and return last matching content.
+  (def- match-pseudo-go ((rules (list (pair str str))) (tag str) (id str) (cls str) (attrs (map str str))
+                         (pos i64) (cnt i64) (cur str)) -> str
+    (if (null rules)
+      cur
+      (let* ((r (car rules))
+             (hit (v13-sel-match-compound? (car r) tag id cls attrs pos cnt nil nil)))
+        (match-pseudo-go (cdr rules) tag id cls attrs pos cnt (if hit (cdr r) cur)))))
+
+  ;; Find 1-based `(child-idx . child-cnt)` of element node `nid` in sibling element ID list `ids`.
+  (def v13-pos-in-ids ((ids (list i64)) (nid i64) (i i64) (found i64)) -> (pair i64 i64)
+    (if (null ids)
+      (cons (if (fx> found 0) found 1) (if (fx> i 1) (fx- i 1) 1))
+      (v13-pos-in-ids (cdr ids) nid (fx+ i 1) (if (fx= (car ids) nid) i found))))
+
+  ;; Resolve the effective `::before` or `::after` text content for an element at sibling `(pos, cnt)`.
+  (def v13-match-pseudo-text-at ((rules (list (pair str str))) (tag str) (id str) (cls str) (attrs (map str str))
+                                 (pos i64) (cnt i64)) -> str
+    (if (null rules) "" (match-pseudo-go rules tag id cls attrs pos cnt "")))
+
+  ;; Resolve the effective `::before` or `::after` text content for an element (defaulting sibling position to 1/1).
+  (def v13-match-pseudo-text ((rules (list (pair str str))) (tag str) (id str) (cls str) (attrs (map str str))) -> str
+    (v13-match-pseudo-text-at rules tag id cls attrs 1 1))
+
+  ;; True when box index `i` falls inside any `position: absolute` stacking layer range in `al[k, na)`.
+  (def v13-in-abs? ((al (vec AbsLayer)) (k i64) (na i64) (i i64)) -> bool
+    (if (fx>= k na)
+      nil
+      (let ((a (at al k)))
+        (if (and (fx>= i (abslayer-box-start a)) (fx< i (abslayer-box-end a)))
+          t
+          (v13-in-abs? al (fx+ k 1) na i)))))
+
+  ;; Shift `AbsLayer` box ranges starting at or after `n0` by `+k` when decoration boxes are inserted under children.
+  (def v13-shift-abs ((al (list AbsLayer)) (n0 i64) (k i64) (acc (list AbsLayer))) -> (list AbsLayer)
+    (if (null al)
+      (reverse acc)
+      (let ((a (car al)))
+        (v13-shift-abs (cdr al) n0 k
+          (cons (if (fx>= (abslayer-box-start a) n0)
+                  (make-abslayer (abslayer-idx a) (abslayer-z a) (abslayer-x a) (abslayer-y a)
+                                 (abslayer-w a) (abslayer-h a) (fx+ (abslayer-box-start a) k) (fx+ (abslayer-box-end a) k))
+                  a)
+                acc)))))
+
+  ;; Storage key for form-vals: maps password controls `n:<gen>:<nid>` to `p:<gen>:<nid>` so secrets stay isolated.
+  (def v13-pwd-val-key ((cid str) (kind str)) -> str
+    (if (equal kind "password")
+      (if (and (fx>= (len cid) 2) (equal (sub cid 0 2) "n:"))
+        (cat "p:" (sub cid 2 (len cid)))
+        (cat "p:" cid))
+      cid))
+
+  ;; Case-insensitive ASCII prefix match of lowercase pat[0..plen) at s[i..).
+  (def- ci-at? ((s str) (i i64) (n i64) (pat str) (k i64) (plen i64)) -> bool
+    (cond
+      ((fx>= k plen) t)
+      ((fx>= (fx+ i k) n) nil)
+      ((let ((b (byte s (fx+ i k)))) (fx= (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b) (byte pat k)))
+       (ci-at? s i n pat (fx+ k 1) plen))
+      (t nil)))
+
+  ;; Scan opening tag attributes in s[i, gt) for inline `onclick=`/`oninput=`/`onchange=`/`onkeydown=`.
+  (def- tag-has-on-attr? ((s str) (i i64) (gt i64)) -> bool
+    (if (fx>= i gt) nil
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39))
+           (let ((q2 (bytes-find-byte-in s (fx+ i 1) gt b))) (if (fx< q2 0) nil (tag-has-on-attr? s (fx+ q2 1) gt))))
+          ((and (or (fx= b 111) (fx= b 79)) (fx> i 0) (let ((p (byte s (fx- i 1)))) (or (fx<= p 32) (fx= p 47)))
+                (or (ci-at? s i gt "onclick=" 0 8) (ci-at? s i gt "oninput=" 0 8)
+                    (ci-at? s i gt "onchange=" 0 9) (ci-at? s i gt "onkeydown=" 0 10))) t)
+          (t (tag-has-on-attr? s (fx+ i 1) gt))))))
+
+  ;; O(n) scan over html[i, n) for `<script` tags or inline event attributes (skipping `<!--...-->` comments).
+  (def- has-scripts-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((lt (bytes-find-byte s i 60)))
+        (cond
+          ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) nil)
+          ((and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 1)) 33) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
+           (let ((ce (string-find s "-->" (fx+ lt 4)))) (if (fx< ce 0) nil (has-scripts-go s (fx+ ce 3) n))))
+          ((and (ci-at? s (fx+ lt 1) n "script" 0 6)
+                (or (fx>= (fx+ lt 7) n) (let ((b (byte s (fx+ lt 7)))) (or (fx<= b 32) (fx= b 62) (fx= b 47))))) t)
+          (t (let ((gt (bytes-find-byte s (fx+ lt 1) 62)))
+               (cond ((fx< gt 0) nil)
+                     ((and (fx> (fx- gt lt) 9) (tag-has-on-attr? s (fx+ lt 2) gt)) t)
+                     (t (has-scripts-go s (fx+ gt 1) n)))))))))
+
+  ;; O(n) check whether raw HTML contains any `<script` tag or inline onclick/oninput/onchange/onkeydown attribute.
+  (def v13-has-scripts? ((html str)) -> bool
+    (let ((n (len html))) (has-scripts-go html 0 (if (fx> n 2097152) 2097152 n))))
+
+  ;; --- `position: absolute` + `z-index` Stacking Order ---
+
+  ;; Clamp CSS `z-index` to `[V13-Z-MIN, V13-Z-MAX]` (`[-100000, 100000]`).
+  (def v13-clamp-zindex ((z i64)) -> i64
+    (cond ((fx< z (V13-Z-MIN)) (V13-Z-MIN)) ((fx> z (V13-Z-MAX)) (V13-Z-MAX)) (t z)))
+
+  ;; Parse a CSS `z-index` integer value; rejects `"auto"`, non-integers, and i64 overflow.
+  ;; Returns `(t . clamped-z)` on valid integer, or `(nil . 0)` otherwise.
+  (def v13-parse-zindex ((val str)) -> (pair bool i64)
+    (let* ((s (trim val)) (n (len s)))
+      (if (or (fx= n 0) (fx> n 24))
+        (cons nil 0)
+        (let* ((b0 (byte s 0))
+               (neg (fx= b0 45))
+               (st (if (or neg (fx= b0 43)) 1 0))
+               (r (parse-uint-cap s st n 0 0 900000000000000000)))
+          (if (car r)
+            (cons t (v13-clamp-zindex (if neg (fx- 0 (cdr r)) (cdr r))))
+            (cons nil 0))))))
+
+  ;; Take at most `k` elements from `xs` in order.
+  (def- take-layers ((xs (list AbsLayer)) (k i64) (acc (list AbsLayer))) -> (list AbsLayer)
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-layers (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Split `xs` into `(first-k . rest)` preserving relative order of both halves.
+  (def- split-layers ((xs (list AbsLayer)) (k i64) (acc (list AbsLayer))) -> (pair (list AbsLayer) (list AbsLayer))
+    (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs) (split-layers (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Stable merge of two ascending-z sorted layer lists (ties prefer left `a`, preserving DOM order).
+  (def- merge-layers ((a (list AbsLayer)) (b (list AbsLayer)) (acc (list AbsLayer))) -> (list AbsLayer)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx<= (abslayer-z (car a)) (abslayer-z (car b)))
+       (merge-layers (cdr a) b (cons (car a) acc)))
+      (t (merge-layers a (cdr b) (cons (car b) acc)))))
+
+  ;; Bottom-up-length-guided stable merge sort over `n` layers.
+  (def- msort-layers ((xs (list AbsLayer)) (n i64)) -> (list AbsLayer)
+    (if (fx<= n 1)
+      xs
+      (let* ((mid (fxshr n 1))
+             (sp (split-layers xs mid nil))
+             (lo (msort-layers (car sp) mid))
+             (hi (msort-layers (cdr sp) (fx- n mid))))
+        (merge-layers lo hi nil))))
+
+  ;; Deterministic stable merge-sort of positioned layers by ascending `z` (preserving DOM order on ties, capped at 4096).
+  (def v13-sort-layers-by-z ((layers (list AbsLayer))) -> (list AbsLayer)
+    (let* ((capped (take-layers layers (V13-MAX-Z-LAYERS) nil))
+           (n (len capped)))
+      (cond
+        ((not (zindex-stack-guard? 0 n 0)) nil)
+        ((fx<= n 1) capped)
+        (t (msort-layers capped n)))))
+
+  ;; Resolve CSS `position: absolute` top/right/bottom/left offsets relative to containing block `(cb-x, cb-y, cb-w, cb-h)`.
+  (def v13-anchor-abs-rect ((cb-x i64) (cb-y i64) (cb-w i64) (cb-h i64)
+                            (top-set bool) (top i64) (right-set bool) (right i64)
+                            (bottom-set bool) (bottom i64) (left-set bool) (left i64)
+                            (w i64) (h i64)) -> (tuple i64 i64 i64 i64)
+    (if (not (zindex-stack-guard? 0 1 1))
+      (vec cb-x cb-y 0 0)
+      (let* ((w0 (if (fx< w 0) 0 w))
+             (h0 (if (fx< h 0) 0 h))
+             (rw (if (and left-set right-set (fx<= w 0))
+                   (let ((sw (fx- (fx- cb-w left) right))) (if (fx< sw 0) 0 sw))
+                   w0))
+             (rx (cond
+                   (left-set (fx+ cb-x left))
+                   (right-set (fx- (fx- (fx+ cb-x cb-w) right) rw))
+                   (t cb-x)))
+             (rh (if (and top-set bottom-set (fx<= h 0))
+                   (let ((sh (fx- (fx- cb-h top) bottom))) (if (fx< sh 0) 0 sh))
+                   h0))
+             (ry (cond
+                   (top-set (fx+ cb-y top))
+                   (bottom-set (fx- (fx- (fx+ cb-y cb-h) bottom) rh))
+                   (t cb-y))))
+        (vec rx ry rw rh))))
+
+  ;; --- Multi-Line `<textarea>` Editing, Soft-Wrapping & Keyboard Focus Traversal ---
+
+  ;; Find byte start of the final UTF-8 code point in `s` ending at `idx`.
+  (def- utf8-prev-start ((s str) (idx i64)) -> i64
+    (if (fx<= idx 0)
+      0
+      (let ((p (fx- idx 1)))
+        (if (and (fx> p 0) (fx= (fxand (byte s p) 192) 128))
+          (utf8-prev-start s p)
+          p))))
+
+  ;; True when `key` is a single printable ASCII byte or a single valid multi-byte UTF-8 character.
+  (def- printable-key? ((key str)) -> bool
+    (let ((n (len key)))
+      (cond
+        ((fx= n 1) (let ((b (byte key 0))) (and (fx>= b 32) (fx<= b 126))))
+        ((and (fx>= n 2) (fx<= n 4))
+         (let ((b0 (byte key 0)))
+           (and (fx>= b0 194) (fx<= b0 244)
+                (fx= (fxand (byte key 1) 192) 128)
+                (or (fx< n 3) (fx= (fxand (byte key 2) 192) 128))
+                (or (fx< n 4) (fx= (fxand (byte key 3) 192) 128)))))
+        (t nil))))
+
+  ;; Apply one keyboard event (`"Enter"`, `"Backspace"`, or printable character) to a `<textarea>` buffer,
+  ;; UTF-8 safe on backspace and capped at `min(max-len, 8192)` bytes.
+  (def v13-textarea-apply-key ((cur str) (key str) (max-len i64)) -> str
+    (let ((cap (cond ((fx< max-len 0) 0) ((fx> max-len (V13-MAX-TEXTAREA-LEN)) (V13-MAX-TEXTAREA-LEN)) (t max-len))))
+      (cond
+        ((equal key "Backspace")
+         (let ((n (len cur))) (if (fx= n 0) "" (sub cur 0 (utf8-prev-start cur n)))))
+        ((equal key "Enter")
+         (if (fx< (len cur) cap) (cat cur "\n") cur))
+        ((printable-key? key)
+         (if (fx<= (fx+ (len cur) (len key)) cap) (cat cur key) cur))
+        (t cur))))
+
+  ;; Advance by one UTF-8 code point from `i` in `s[0, n)` (safe on malformed bytes).
+  (def- utf8-step ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((fx< b 128) (fx+ i 1))
+        ((and (fx>= b 194) (fx<= b 223) (fx<= (fx+ i 2) n)) (fx+ i 2))
+        ((and (fx>= b 224) (fx<= b 239) (fx<= (fx+ i 3) n)) (fx+ i 3))
+        ((and (fx>= b 240) (fx<= b 244) (fx<= (fx+ i 4) n)) (fx+ i 4))
+        (t (fx+ i 1)))))
+
+  ;; Advance up to `cols` code points in `s[i, e)` and return the byte split offset.
+  (def- take-cols ((s str) (i i64) (e i64) (cols i64)) -> i64
+    (if (or (fx>= i e) (fx<= cols 0)) i (take-cols s (utf8-step s i e) e (fx- cols 1))))
+
+  ;; Soft-wrap one hard line `s[i, e)` at `cols` characters, pushing rows into `acc` up to `max-rows`.
+  (def- wrap-hard-line ((s str) (i i64) (e i64) (cols i64) (max-rows i64) (cnt i64) (acc (list str)))
+      -> (pair i64 (list str))
+    (cond
+      ((fx>= cnt max-rows) (cons cnt acc))
+      ((fx>= i e) (cons cnt acc))
+      (t
+       (let ((nxt (take-cols s i e cols)))
+         (wrap-hard-line s nxt e cols max-rows (fx+ cnt 1) (cons (sub s i nxt) acc))))))
+
+  ;; Split `txt[i, n)` on LF (`\n`) and soft-wrap each line at `cols` up to `max-rows`.
+  (def- wrap-lines-go ((txt str) (i i64) (n i64) (cols i64) (max-rows i64) (cnt i64) (acc (list str))) -> (list str)
+    (if (fx>= cnt max-rows)
+      (reverse acc)
+      (let* ((nl0 (bytes-find-byte txt i 10))
+             (has-nl (fx>= nl0 0))
+             (e0 (if has-nl nl0 n))
+             (e (if (and (fx> e0 i) (fx= (byte txt (fx- e0 1)) 13)) (fx- e0 1) e0))
+             (res (if (fx= i e)
+                    (cons (fx+ cnt 1) (cons "" acc))
+                    (wrap-hard-line txt i e cols max-rows cnt acc))))
+        (if has-nl
+          (wrap-lines-go txt (fx+ nl0 1) n cols max-rows (car res) (cdr res))
+          (reverse (cdr res))))))
+
+  ;; Split `<textarea>` text on `\n` and soft-wrap at `cols` code points, capped at `min(max-rows, 64)` rows.
+  (def v13-textarea-wrap-lines ((txt str) (cols i64) (max-rows i64)) -> (list str)
+    (let ((c (cond ((fx< cols 1) 1) ((fx> cols 1024) 1024) (t cols)))
+          (mr (cond ((fx< max-rows 0) 0) ((fx> max-rows (V13-MAX-TEXTAREA-ROWS)) (V13-MAX-TEXTAREA-ROWS)) (t max-rows))))
+      (cond
+        ((fx= mr 0) nil)
+        ((fx= (len txt) 0) (list ""))
+        (t (wrap-lines-go txt 0 (len txt) c mr 0 nil)))))
+
+  ;; Safe cyclic Tab / Shift+Tab focus index traversal (`-1` when `total <= 0`).
+  (def v13-focus-next-idx ((cur-idx i64) (total i64) (shift bool)) -> i64
+    (cond
+      ((fx<= total 0) -1)
+      (shift
+       (if (or (fx<= cur-idx 0) (fx>= cur-idx total)) (fx- total 1) (fx- cur-idx 1)))
+      ((or (fx< cur-idx 0) (fx>= (fx+ cur-idx 1) total)) 0)
+      (t (fx+ cur-idx 1))))
+
+  ;; --- Typography V13 ---
+
+  ;; Parse CSS `white-space`: 0 = normal, 1 = nowrap, 2 = pre / pre-wrap / pre-line / break-spaces.
+  (def v13-parse-white-space ((v str)) -> i64
+    (let ((s (bytes-ascii-downcase (trim v))))
+      (cond
+        ((equal s "nowrap") 1)
+        ((or (equal s "pre") (equal s "pre-wrap") (equal s "pre-line") (equal s "break-spaces")) 2)
+        (t 0))))
+
+  ;; Parse CSS `text-decoration`: 0 = none, 1 = underline, 2 = line-through.
+  (def v13-parse-text-decoration ((v str)) -> i64
+    (let ((s (bytes-ascii-downcase (trim v))))
+      (cond
+        ((fx>= (string-find s "underline" 0) 0) 1)
+        ((fx>= (string-find s "line-through" 0) 0) 2)
+        (t 0)))))

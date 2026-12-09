@@ -12,6 +12,7 @@
           paintfixed-b0 paintfixed-b1 paintfixed-orig-y paintfixed-top-px paintfixed-z-index paintfixed-order
           sort-fixed-by-z in-fixed? fixed-box-y shift-fixed-top shift-fixeds
           fill-rect! fill-rect-clip! fill-rrect! with-op warm-slot draw-text! phys-w surface! shadow! shadow-clip!
+          paint-text-decoration-clip! paint-focus-ring-clip! paint-textarea-box!
           paint-box-fields! paint-img-styled! paint-scrollbar! paint-scrollbars!
           img-fit-dims mask-pwd predecode-inline-imgs merge-imgs
           extract-base-origin extract-base-nofrag resolve-href-raw
@@ -33,6 +34,7 @@
   (import browser.web_style :as ws)
   (import browser.web_media_core :as wm)
   (import browser.web_v12 :as w12)
+  (import browser.web_v13 :as w13)
 
   ;; The three optional TrueType faces, their glyph atlases, and precomputed 128-entry ASCII advance tables (at 1000px).
   (struct PaintFonts
@@ -421,6 +423,63 @@
                 ((b3 !u8-vec) (fill-rect! b2 w h (fx+ x0 (ws/imin rad bpx)) (fx- y1 bpx) (fx- x1 (ws/imin rad bpx)) y1 bdr))
                 ((b4 !u8-vec) (fill-rect! b3 w h x0 (fx+ y0 (ws/imin rad bpx)) (fx+ x0 bpx) (fx- y1 (ws/imin rad bpx)) bdr)))
            (fill-rect! b4 w h (fx- x1 bpx) (fx+ y0 (ws/imin rad bpx)) x1 (fx- y1 (ws/imin rad bpx)) bdr)))))
+
+  ;; Draw a clipped 1px (or DPR-scaled) text decoration line: deco 1 = underline, 2 = line-through.
+  (def paint-text-decoration-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (tw i64) (lh i64) (px i64)
+                                    (deco i64) (rgba i64) (clip r/ClipRect)) -> !u8-vec
+    (if (or (fx<= tw 0) (fx<= deco 0))
+      buf
+      (let ((th (ws/imax 1 (fx/ px 16))))
+        (cond
+          ((fx= deco 1)
+           (let ((uy (fx+ y0 (fx+ (fx/ (fx- lh px) 2) (fx+ (fx/ (fx* px 4) 5) (ws/imax 1 (fx/ px 12)))))))
+             (fill-rect-clip! buf w h x0 uy (fx+ x0 tw) (fx+ uy th) rgba clip)))
+          ((fx= deco 2)
+           (let ((sy (fx+ y0 (fx/ lh 2))))
+             (fill-rect-clip! buf w h x0 sy (fx+ x0 tw) (fx+ sy th) rgba clip)))
+          (t buf)))))
+
+  ;; Draw an accessible 2px (DPR-scaled) keyboard focus outline around [x0, x1) x [y0, y1), strictly clipped to `clip`.
+  (def paint-focus-ring-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                               (s i64) (rgba i64) (clip r/ClipRect)) -> !u8-vec
+    (let* ((bw (ws/imax 2 (fx* 2 s)))
+           (ox0 (fx- x0 bw)) (oy0 (fx- y0 bw)) (ox1 (fx+ x1 bw)) (oy1 (fx+ y1 bw))
+           ((b1 !u8-vec) (fill-rect-clip! buf w h ox0 oy0 ox1 y0 rgba clip))
+           ((b2 !u8-vec) (fill-rect-clip! b1 w h ox0 y1 ox1 oy1 rgba clip))
+           ((b3 !u8-vec) (fill-rect-clip! b2 w h ox0 y0 x0 y1 rgba clip)))
+      (fill-rect-clip! b3 w h x1 y0 ox1 y1 rgba clip)))
+
+  ;; Paint wrapped `<textarea>` lines inside `ic` and draw an optional caret at the end of the final painted line.
+  (def- paint-wrapped-lines! ((buf !u8-vec) (w i64) (h i64) (f PaintFonts) (slot i64) (px i64) (lines (list str))
+                              (x i64) (y i64) (lh i64) (y1 i64) (fg i64) (caret bool) (caret-w i64)
+                              (last-y i64) (last-txt str) (ic r/ClipRect)) -> !u8-vec
+    (if (or (null lines) (fx>= y y1))
+      (if caret
+        (let ((cx (fx+ x (phys-w f slot px last-txt))))
+          (fill-rect-clip! buf w h cx last-y (fx+ cx caret-w) (fx+ last-y lh) fg ic))
+        buf)
+      (let* ((ln (car lines))
+             ((b1 !u8-vec) (if (fx= (len ln) 0) buf (draw-text! buf w h f slot px ln x y lh fg ic))))
+        (paint-wrapped-lines! b1 w h f slot px (cdr lines) x (fx+ y lh) lh y1 fg caret caret-w y ln ic))))
+
+  ;; Paint a multi-line `<textarea>` with border, background, soft-wrapped lines, focus ring, and optional caret,
+  ;; strictly clipped to `clip`.
+  (def paint-textarea-box! ((buf !u8-vec) (w i64) (h i64) (s i64) (f PaintFonts) (slot i64) (px i64)
+                            (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (bg i64) (bdr i64) (bpx i64)
+                            (fg i64) (txt str) (focused bool) (show-caret bool) (op i64) (clip r/ClipRect)) -> !u8-vec
+    (let* ((accent (with-op 627297279 op))
+           ((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 rad bg (if focused accent bdr) (ws/imax 1 bpx) clip))
+           ((b2 !u8-vec) (if focused (paint-focus-ring-clip! b1 w h x0 y0 x1 y1 s accent clip) b1))
+           (lh (ws/imax (fx+ px 4) (fx/ (fx* px 13) 10)))
+           (tx (fx+ x0 (fx* 8 s)))
+           (ty (fx+ y0 (fx* 6 s)))
+           (ic (clip-inter clip (fx+ x0 (fx* 4 s)) (fx+ y0 (fx* 3 s)) (fx- x1 (fx* 4 s)) (fx- y1 (fx* 3 s))))
+           (inner-w (ws/imax 1 (fx- (fx- x1 x0) (fx* 16 s))))
+           (cols (ws/imax 1 (fx/ inner-w (ws/imax 4 (fx/ (fx* px 55) 100)))))
+           (max-rows (ws/clampi (fx/ (ws/imax lh (fx- (fx- y1 y0) (fx* 6 s))) lh) 1 64))
+           (lines (w13/v13-textarea-wrap-lines txt cols max-rows)))
+      (paint-wrapped-lines! b2 w h f slot px lines tx ty lh (fx- y1 (fx* 3 s)) fg
+                            (and focused show-caret) (ws/imax 1 s) ty "" ic)))
 
   ;; Paint multi-line text inside a `<textarea>` box, splitting on LF up to 32 lines.
   (def- paint-multiline! ((buf !u8-vec) (w i64) (h i64) (f PaintFonts) (slot i64) (px i64) (txt str) (i i64) (n i64)

@@ -1,0 +1,678 @@
+;;; lib/browser/js_dom_v13.aln -- Sandboxed JS-DOM V13 Helpers for AlienBrowser:
+;;; Bounded `classList` (max 64 classes), `dataset` (`data-*` <-> camelCase, max 64 chars),
+;;; `querySelectorAll` simple/compound/comma matcher (capped at 256 matches),
+;;; bounded `JSON.parse` / `JSON.stringify` (<= 65536 B, depth <= 16, cycle-safe, via `lib/json.aln`),
+;;; deterministic fuel-capped timers & microtasks (`V13-MAX-TIMERS=32`, `V13-MAX-MICROTASKS=64`,
+;;; `V13-MAX-TICKS=8`, `V13-MAX-FETCHES=8`), and CSP `connect-src`-gated `fetch()`.
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
+
+(module browser.js_dom_v13
+  (export V13-MAX-CLASSES V13-MAX-DATASET-KEY V13-MAX-QUERY-MATCHES
+          V13-JSON-MAX-BYTES V13-JSON-MAX-DEPTH
+          V13-MAX-TIMERS V13-MAX-MICROTASKS V13-MAX-TICKS V13-MAX-FETCHES
+          v13-classlist-tokens v13-classlist-contains? v13-classlist-add
+          v13-classlist-remove v13-classlist-toggle
+          v13-camel-to-data-attr v13-data-attr-to-camel
+          v13-dom-node-matches? v13-query-selector-all v13-cap-ids
+          v13-json-depth-ok? v13-json-parse-bounded v13-json-stringify-bounded
+          v13-json-decode v13-json-parse-smap
+          JsTimerEntry make-jstimerentry jstimerentry-p
+          jstimerentry-id jstimerentry-delay-ms jstimerentry-code jstimerentry-active
+          JsFetchReq make-jsfetchreq jsfetchreq-p
+          jsfetchreq-id jsfetchreq-url jsfetchreq-method jsfetchreq-body
+          JsAsyncState make-jsasyncstate jsasyncstate-p
+          jsasyncstate-timers jsasyncstate-next-tid jsasyncstate-microtasks
+          jsasyncstate-fetches jsasyncstate-fetch-resps jsasyncstate-csp-connect jsasyncstate-ticks-used
+          v13-async-state-new v13-async-enqueue-timer v13-async-clear-timer
+          v13-async-enqueue-microtask v13-async-pop-microtasks v13-async-pop-ready-timers
+          v13-fetch-url-allowed? v13-async-queue-fetch v13-async-inject-fetch-resp v13-async-lookup-fetch-resp
+          v13-ws-key-index v13-fetch-check v13-filter-vec v13-vec-set-or-push v13-json-stringify-p)
+
+  (import result :as res)
+  (import json :as json)
+  (import browser.sec_url :as u)
+  (import browser.csp :as csp)
+  (import browser.js_builtins :as bi)
+  (import browser.js_dom_v11 :as d11)
+  (import browser.verify_sec :as vs)
+
+  ;; Pre-guarded wrapper over Lean-verified `sec-js-async-fetch-ok` (fails closed without trapping on out-of-range inputs).
+  (def- async-fetch-guard? ((timers i64) (microtasks i64) (fetches i64) (csp-ok bool)) -> bool
+    (if (or (fx< timers -1000000) (fx> timers 1000000)
+            (fx< microtasks -1000000) (fx> microtasks 1000000)
+            (fx< fetches -1000000) (fx> fetches 1000000))
+      nil
+      (fx= (vs/sec-js-async-fetch-ok timers microtasks fetches (if csp-ok 1 0)) 1)))
+
+  ;; --- V13 Hard Security & Resource Limits ---
+
+  ;; Maximum class tokens per element in `classList`.
+  (def V13-MAX-CLASSES () -> i64 64)
+  ;; Maximum property name length in `dataset` camelCase conversion.
+  (def V13-MAX-DATASET-KEY () -> i64 64)
+  ;; Maximum elements returned by `document.querySelectorAll`.
+  (def V13-MAX-QUERY-MATCHES () -> i64 256)
+  ;; Maximum byte length for bounded `JSON.parse` / `JSON.stringify`.
+  (def V13-JSON-MAX-BYTES () -> i64 65536)
+  ;; Maximum container nesting depth for bounded `JSON.parse` / `JSON.stringify`.
+  (def V13-JSON-MAX-DEPTH () -> i64 16)
+  ;; Maximum queued `setTimeout` timers per realm.
+  (def V13-MAX-TIMERS () -> i64 32)
+  ;; Maximum queued `queueMicrotask` entries per realm.
+  (def V13-MAX-MICROTASKS () -> i64 64)
+  ;; Maximum async drain ticks per turn.
+  (def V13-MAX-TICKS () -> i64 8)
+  ;; Maximum staged `fetch` requests per realm turn.
+  (def V13-MAX-FETCHES () -> i64 8)
+
+  ;; --- 1. Bounded `classList` (max 64 classes) ---
+
+  ;; Scan next non-whitespace token end in s[i, n).
+  (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (bi/jws? (byte s i))) i (scan-non-ws s (fx+ i 1) n)))
+
+  ;; Split class attribute into at most `rem` non-empty tokens in document order.
+  (def- split-cls-go ((s str) (i i64) (n i64) (rem i64) (acc (list str))) -> (list str)
+    (cond
+      ((or (fx>= i n) (fx<= rem 0)) (reverse acc))
+      ((bi/jws? (byte s i)) (split-cls-go s (fx+ i 1) n rem acc))
+      (t
+       (let ((e (scan-non-ws s i n)))
+         (split-cls-go s e n (fx- rem 1) (cons (sub s i e) acc))))))
+
+  ;; Return whitespace-delimited class tokens of `cls`, strictly capped at 64 classes.
+  (def v13-classlist-tokens ((cls str)) -> (list str)
+    (split-cls-go cls 0 (len cls) (V13-MAX-CLASSES) nil))
+
+  ;; True when `xs` contains `tok`.
+  (def- str-in-list? ((xs (list str)) (tok str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) tok) t) (t (str-in-list? (cdr xs) tok))))
+
+  ;; True when valid class token `tok` is present in the first 64 tokens of `cls`.
+  (def v13-classlist-contains? ((cls str) (tok str)) -> bool
+    (if (not (bi/class-tok-valid? tok)) nil (str-in-list? (v13-classlist-tokens cls) tok)))
+
+  ;; Add valid class token `tok` to `cls` if absent and total classes < 64.
+  (def v13-classlist-add ((cls str) (tok str)) -> str
+    (if (not (bi/class-tok-valid? tok))
+      cls
+      (let ((toks (v13-classlist-tokens cls)))
+        (cond
+          ((str-in-list? toks tok) cls)
+          ((fx>= (len toks) (V13-MAX-CLASSES)) cls)
+          ((fx= (len toks) 0) tok)
+          (t (cat (string-join toks " ") " " tok))))))
+
+  ;; Remove all occurrences of `tok` from `cls`, preserving token order.
+  (def v13-classlist-remove ((cls str) (tok str)) -> str
+    (if (not (bi/class-tok-valid? tok))
+      cls
+      (bi/class-update cls "remove" tok)))
+
+  ;; Toggle `tok` in `cls` (respecting 64-class cap); returns `(new-cls . present-after?)`.
+  (def v13-classlist-toggle ((cls str) (tok str)) -> (pair str bool)
+    (if (not (bi/class-tok-valid? tok))
+      (cons cls nil)
+      (let ((toks (v13-classlist-tokens cls)))
+        (cond
+          ((str-in-list? toks tok) (cons (bi/class-update cls "remove" tok) nil))
+          ((fx>= (len toks) (V13-MAX-CLASSES)) (cons cls nil))
+          ((fx= (len toks) 0) (cons tok t))
+          (t (cons (cat (string-join toks " ") " " tok) t))))))
+
+  ;; --- 2. Bounded `dataset` (`data-*` <-> camelCase, max 64 chars) ---
+
+  ;; True when byte b is valid inside a dataset camelCase property name (ASCII letter/digit/underscore).
+  (def- ds-char-ok? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+  ;; Convert camelCase dataset property name to `data-kebab-case`, returning "" on invalid bytes.
+  (def- camel-to-data-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((not (ds-char-ok? b)) "")
+          ((and (fx>= b 65) (fx<= b 90))
+           (camel-to-data-go s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 45) (fx+ b 32))))
+          (t (camel-to-data-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Convert camelCase dataset key (`"userId"`) to `"data-user-id"` (max 64 chars; "" on invalid/forbidden input).
+  (def v13-camel-to-data-attr ((prop str)) -> str
+    (let ((n (len prop)))
+      (if (or (fx= n 0) (fx> n (V13-MAX-DATASET-KEY)) (bi/js-prop-forbidden? prop))
+        ""
+        (camel-to-data-go prop 0 n (strbuf-push-str! (strbuf-new (fx+ n 8)) "data-")))))
+
+  ;; Convert `"data-user-id"` attribute name to camelCase `"userId"` (reusing `js_dom_v11`).
+  (def v13-data-attr-to-camel ((attr str)) -> str
+    (d11/dataset-attr-to-prop attr))
+
+  ;; --- 3. Bounded `document.querySelectorAll` (tag, #id, .class, [attr], [attr=val], comma lists, <= 256) ---
+
+  ;; Find byte `ch` in s[i, n) outside quotes/brackets, or -1.
+  (def- find-sel-sep ((s str) (i i64) (n i64) (ch i64) (brk i64) (q i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx> q 0) (find-sel-sep s (fx+ i 1) n ch brk (if (fx= b q) 0 q)))
+          ((or (fx= b 34) (fx= b 39)) (find-sel-sep s (fx+ i 1) n ch brk b))
+          ((fx= b 91) (find-sel-sep s (fx+ i 1) n ch (fx+ brk 1) 0))
+          ((fx= b 93) (find-sel-sep s (fx+ i 1) n ch (if (fx> brk 0) (fx- brk 1) 0) 0))
+          ((and (fx= brk 0) (fx= b ch)) i)
+          (t (find-sel-sep s (fx+ i 1) n ch brk 0))))))
+
+  ;; Scan simple selector identifier end in s[i, n) (stops at `#`, `.`, `[`, whitespace).
+  (def- scan-sel-ident ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (fx= b 35) (fx= b 46) (fx= b 91) (fx= b 93) (bi/jws? b))
+          i
+          (scan-sel-ident s (fx+ i 1) n)))))
+
+  ;; Match a single `[attr]` or `[attr=val]` bracket selector against `attrs`.
+  (def- match-attr-sel? ((inner str) (attrs (map str str))) -> bool
+    (let* ((m (len inner)) (eqp (find-sel-sep inner 0 m 61 0 0)))
+      (if (fx< eqp 0)
+        (let ((ak (bytes-ascii-downcase (bi/fg-trim inner))))
+          (and (fx> (len ak) 0) (has attrs ak)))
+        (let* ((ak (bytes-ascii-downcase (bi/fg-trim (sub inner 0 eqp))))
+               (av0 (bi/fg-trim (sub inner (fx+ eqp 1) m)))
+               (al (len av0))
+               (av (if (and (fx>= al 2)
+                            (or (and (fx= (byte av0 0) 34) (fx= (byte av0 (fx- al 1)) 34))
+                                (and (fx= (byte av0 0) 39) (fx= (byte av0 (fx- al 1)) 39))))
+                     (sub av0 1 (fx- al 1))
+                     av0)))
+          (and (fx> (len ak) 0) (has attrs ak) (equal (get attrs ak) av))))))
+
+  ;; Match a compound simple selector `s[i, n)` (e.g. `div.card#main[data-x=1]`) against a single node.
+  (def- match-compound-go ((s str) (i i64) (n i64) (tag str) (id str) (attrs (map str str))) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 42) (match-compound-go s (fx+ i 1) n tag id attrs))
+          ((fx= b 35)
+           (let ((e (scan-sel-ident s (fx+ i 1) n)))
+             (if (and (fx> e (fx+ i 1)) (equal id (sub s (fx+ i 1) e)))
+               (match-compound-go s e n tag id attrs)
+               nil)))
+          ((fx= b 46)
+           (let ((e (scan-sel-ident s (fx+ i 1) n)))
+             (if (and (fx> e (fx+ i 1)) (v13-classlist-contains? (get-or attrs "class" "") (sub s (fx+ i 1) e)))
+               (match-compound-go s e n tag id attrs)
+               nil)))
+          ((fx= b 91)
+           (let ((e (find-sel-sep s (fx+ i 1) n 93 0 0)))
+             (if (and (fx> e (fx+ i 1)) (match-attr-sel? (sub s (fx+ i 1) e) attrs))
+               (match-compound-go s (fx+ e 1) n tag id attrs)
+               nil)))
+          ((bi/jws? b) nil)
+          (t
+           (let ((e (scan-sel-ident s i n)))
+             (if (and (fx> e i) (equal (bytes-ascii-downcase tag) (bytes-ascii-downcase (sub s i e))))
+               (match-compound-go s e n tag id attrs)
+               nil)))))))
+
+  ;; Match comma-separated selector list `sel[i, n)` against one node (up to `rem` comma parts).
+  (def- match-sel-list-go ((sel str) (i i64) (n i64) (tag str) (id str) (attrs (map str str)) (rem i64)) -> bool
+    (if (or (fx>= i n) (fx<= rem 0))
+      nil
+      (let* ((cp (find-sel-sep sel i n 44 0 0))
+             (end (if (fx< cp 0) n cp))
+             (part (bi/fg-trim (sub sel i end))))
+        (cond
+          ((and (fx> (len part) 0) (match-compound-go part 0 (len part) tag id attrs)) t)
+          ((fx< cp 0) nil)
+          (t (match-sel-list-go sel (fx+ cp 1) n tag id attrs (fx- rem 1)))))))
+
+  ;; True when a DOM node `(tag, id, attrs)` matches simple/compound/comma-separated selector `sel`.
+  (def v13-dom-node-matches? ((sel str) (tag str) (id str) (attrs (map str str))) -> bool
+    (let ((s (bi/fg-trim sel)))
+      (if (or (fx= (len s) 0) (fx> (len s) 1024))
+        nil
+        (match-sel-list-go s 0 (len s) tag id attrs 32))))
+
+  ;; True when `sel` contains a CSS combinator (`>`, `+`, `~`, or internal whitespace outside brackets/quotes).
+  (def- sel-has-combinator? ((s str) (i i64) (n i64) (brk i64) (q i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (cond
+          ((fx> q 0) (sel-has-combinator? s (fx+ i 1) n brk (if (fx= b q) 0 q)))
+          ((or (fx= b 34) (fx= b 39)) (sel-has-combinator? s (fx+ i 1) n brk b))
+          ((fx= b 91) (sel-has-combinator? s (fx+ i 1) n (fx+ brk 1) 0))
+          ((fx= b 93) (sel-has-combinator? s (fx+ i 1) n (if (fx> brk 0) (fx- brk 1) 0) 0))
+          ((fx> brk 0) (sel-has-combinator? s (fx+ i 1) n brk 0))
+          ((or (fx= b 62) (fx= b 43) (fx= b 126)) t)
+          ((and (bi/jws? b)
+                (let ((prev (if (fx> i 0) (byte s (fx- i 1)) 44))
+                      (next (let ((j (bi/skip-jws s (fx+ i 1) n))) (if (fx< j n) (byte s j) 44))))
+                  (and (not (fx= prev 44)) (not (fx= next 44)))))
+           t)
+          (t (sel-has-combinator? s (fx+ i 1) n brk 0))))))
+
+  ;; Truncate an ID list to at most `limit` items while preserving order.
+  (def- cap-ids-go ((xs (list str)) (rem i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= rem 0))
+      (reverse acc)
+      (cap-ids-go (cdr xs) (fx- rem 1) (cons (car xs) acc))))
+
+  ;; Cap a matched node-ID list to `limit` items.
+  (def v13-cap-ids ((ids (list str)) (limit i64)) -> (list str)
+    (cap-ids-go ids limit nil))
+
+  ;; Walk DOM keys and collect matching IDs up to `rem` hits.
+  (def- qsa-walk-go ((dom (map str d11/JsDomNode)) (ks (list str)) (sel str) (rem i64) (acc (list str))) -> (list str)
+    (if (or (null ks) (fx<= rem 0))
+      (reverse acc)
+      (let* ((k (car ks)) (nd (get dom k)))
+        (if (v13-dom-node-matches? sel (d11/jsdomnode-tag nd) (d11/jsdomnode-id nd) (d11/jsdomnode-attrs nd))
+          (qsa-walk-go dom (cdr ks) sel (fx- rem 1) (cons k acc))
+          (qsa-walk-go dom (cdr ks) sel rem acc)))))
+
+  ;; Query `dom` for all nodes matching `sel`, strictly capped at 256 matches.
+  (def v13-query-selector-all ((dom (map str d11/JsDomNode)) (sel str)) -> (list str)
+    (let ((s (bi/fg-trim sel)))
+      (cond
+        ((or (fx= (len s) 0) (fx> (len s) 1024)) nil)
+        ((sel-has-combinator? s 0 (len s) 0 0) (v13-cap-ids (d11/query-dom dom s t) (V13-MAX-QUERY-MATCHES)))
+        (t (qsa-walk-go dom (map-keys dom) s (V13-MAX-QUERY-MATCHES) nil)))))
+
+  ;; --- 4. Bounded `JSON.parse` / `JSON.stringify` (<= 65536 B, depth <= 16, cycle-safe) ---
+
+  ;; O(N) JSON nesting-depth pre-check ignoring brackets/braces inside quoted strings.
+  (def- json-depth-go ((s str) (i i64) (n i64) (d i64) (max-d i64) (in-str bool)) -> bool
+    (cond
+      ((fx> d max-d) nil)
+      ((fx>= i n) t)
+      (in-str
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 92) (json-depth-go s (fx+ i 2) n d max-d t))
+           ((fx= b 34) (json-depth-go s (fx+ i 1) n d max-d nil))
+           (t (json-depth-go s (fx+ i 1) n d max-d t)))))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 34) (json-depth-go s (fx+ i 1) n d max-d t))
+           ((or (fx= b 91) (fx= b 123)) (json-depth-go s (fx+ i 1) n (fx+ d 1) max-d nil))
+           ((or (fx= b 93) (fx= b 125)) (json-depth-go s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0) max-d nil))
+           (t (json-depth-go s (fx+ i 1) n d max-d nil)))))))
+
+  ;; True when JSON text `s` never exceeds `max-depth` levels of array/object nesting.
+  (def v13-json-depth-ok? ((s str) (max-depth i64)) -> bool
+    (json-depth-go s 0 (len s) 0 max-depth nil))
+
+  ;; Parse JSON text with hard 65536 B size cap and depth <= 16 cap, delegating to `lib/json.aln`.
+  (def (v13-json-parse-bounded v) ((s str)) -> (res/Result v str)
+    (cond
+      ((fx> (len s) (V13-JSON-MAX-BYTES)) (res/Err "ERR_LIMIT: JSON.parse input exceeds 65536 bytes"))
+      ((not (v13-json-depth-ok? s (V13-JSON-MAX-DEPTH))) (res/Err "ERR_LIMIT: JSON.parse nesting depth exceeds 16"))
+      (t
+       (let ((pr (json/parse s)))
+         (if (car pr)
+           (res/Ok (cdr pr))
+           (res/Err (cat "SyntaxError: " (str (cdr pr)))))))))
+
+  ;; Stringify an Alien value with hard depth <= 16 (cycle-safe via start-depth 112/128) and <= 65536 B output cap.
+  (def (v13-json-stringify-bounded a) ((v a)) -> (res/Result str str)
+    (let ((pr (json/try-stringify-at-depth v 112)))
+      (cond
+        ((not (car pr)) (res/Err (cat "ERR_LIMIT: " (cdr pr))))
+        ((fx> (len (cdr pr)) (V13-JSON-MAX-BYTES)) (res/Err "ERR_LIMIT: JSON.stringify output exceeds 65536 bytes"))
+        (t (res/Ok (cdr pr))))))
+
+  ;; Erase representation of a raw JSON value for polymorphic decoding (same safe pattern as `lib/json.aln`).
+  (def- (raw-cast a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; Decode raw JSON vector elements into `(vec Val)` with depth <= 16.
+  (def- (dec-vec-go Raw Val) ((xs (vec Raw)) (i i64) (n i64) (d i64) (acc (list Val))
+                              (mk-null (fn () Val)) (mk-bool (fn (bool) Val)) (mk-num (fn (f64) Val))
+                              (mk-str (fn (str) Val)) (mk-arr (fn ((vec Val)) Val)) (mk-obj (fn ((map str Val)) Val))) -> (vec Val)
+    (if (fx>= i n)
+      (apply vec (reverse acc))
+      (dec-vec-go xs (fx+ i 1) n d
+        (cons (dec-val-go (at xs i) (fx+ d 1) mk-null mk-bool mk-num mk-str mk-arr mk-obj) acc)
+        mk-null mk-bool mk-num mk-str mk-arr mk-obj)))
+
+  ;; Decode raw JSON map entries into `(map str Val)`, stripping forbidden prototype-pollution keys.
+  (def- (dec-map-go Raw Val) ((m (map str Raw)) (ks (list str)) (d i64) (acc (map str Val))
+                              (mk-null (fn () Val)) (mk-bool (fn (bool) Val)) (mk-num (fn (f64) Val))
+                              (mk-str (fn (str) Val)) (mk-arr (fn ((vec Val)) Val)) (mk-obj (fn ((map str Val)) Val))) -> (map str Val)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (dec-map-go m (cdr ks) d
+          (if (bi/js-prop-forbidden? k)
+            acc
+            (put acc k (dec-val-go (get m k) (fx+ d 1) mk-null mk-bool mk-num mk-str mk-arr mk-obj)))
+          mk-null mk-bool mk-num mk-str mk-arr mk-obj))))
+
+  ;; Convert one raw `lib/json.aln` value into `Val` using caller-supplied constructors (depth <= 16).
+  (def- (dec-val-go Raw Val) ((raw Raw) (d i64)
+                              (mk-null (fn () Val)) (mk-bool (fn (bool) Val)) (mk-num (fn (f64) Val))
+                              (mk-str (fn (str) Val)) (mk-arr (fn ((vec Val)) Val)) (mk-obj (fn ((map str Val)) Val))) -> Val
+    (cond
+      ((fx> d (V13-JSON-MAX-DEPTH)) (funcall mk-null))
+      ((eq raw 'json-null) (funcall mk-null))
+      ((eq raw 'json-true) (funcall mk-bool t))
+      ((eq raw 'json-false) (funcall mk-bool nil))
+      ((stringp raw) (funcall mk-str (raw-cast raw)))
+      ((f64p raw) (funcall mk-num (raw-cast raw)))
+      ((numberp raw) (funcall mk-num (f64 (raw-cast raw))))
+      ((vecp raw)
+       (let (((xs (vec Raw)) (raw-cast raw)))
+         (funcall mk-arr (dec-vec-go xs 0 (len xs) d nil mk-null mk-bool mk-num mk-str mk-arr mk-obj))))
+      ((mapp raw)
+       (let (((m (map str Raw)) (raw-cast raw)))
+         (funcall mk-obj (dec-map-go m (map-keys m) d (map) mk-null mk-bool mk-num mk-str mk-arr mk-obj))))
+      (t (funcall mk-null))))
+
+  ;; Parse JSON text via `v13-json-parse-bounded` and materialize into caller type `Val` (prototype keys stripped).
+  (def (v13-json-decode Val) ((s str) (mk-null (fn () Val)) (mk-bool (fn (bool) Val)) (mk-num (fn (f64) Val))
+                              (mk-str (fn (str) Val)) (mk-arr (fn ((vec Val)) Val)) (mk-obj (fn ((map str Val)) Val)))
+      -> (res/Result Val str)
+    (match (v13-json-parse-bounded s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw) (res/Ok (dec-val-go raw 0 mk-null mk-bool mk-num mk-str mk-arr mk-obj)))))
+
+  ;; Extract string-valued entries from a raw JSON object map (capped at 512 entries).
+  (def- (smap-go Raw) ((m (map str Raw)) (ks (list str)) (rem i64) (acc (map str str))) -> (map str str)
+    (if (or (null ks) (fx<= rem 0))
+      acc
+      (let* ((k (car ks)) (v (get m k)))
+        (smap-go m (cdr ks) (fx- rem 1) (if (stringp v) (put acc k (raw-cast v)) acc)))))
+
+  ;; Parse a flat JSON object `{"k":"v",...}` into `(map str str)` under V13 bounds (empty map on non-object/empty).
+  (def v13-json-parse-smap ((s str)) -> (map str str)
+    (if (fx= (len s) 0)
+      (map)
+      (match (v13-json-parse-bounded s)
+        ((res/Err _) (map))
+        ((res/Ok raw) (if (mapp raw) (smap-go (raw-cast raw) (map-keys (raw-cast raw)) 512 (map)) (map))))))
+
+  ;; --- 5. Deterministic Fuel-Capped Timers, Microtasks & Fetch Queue ---
+
+  ;; One queued deterministic timer entry.
+  (struct JsTimerEntry
+    (id i64)
+    (delay-ms i64)
+    (code str)
+    (active bool))
+
+  ;; One staged host-mediated fetch request.
+  (struct JsFetchReq
+    (id i64)
+    (url str)
+    (method str)
+    (body str))
+
+  ;; Pure per-turn async queue state for timers, microtasks, CSP `connect-src`, and fetch cache/requests.
+  (struct JsAsyncState
+    (timers (list JsTimerEntry))
+    (next-tid i64)
+    (microtasks (list str))
+    (fetches (list JsFetchReq))
+    (fetch-resps (map str str))
+    (csp-connect str)
+    (ticks-used i64))
+
+  ;; Construct a fresh empty `JsAsyncState` with the given `csp-connect` directive.
+  (def v13-async-state-new ((csp-connect str)) -> JsAsyncState
+    (make-jsasyncstate nil 1 nil nil (map) csp-connect 0))
+
+  ;; Clamp timer delay to [0, 60000] ms.
+  (def- clamp-delay-i64 ((d i64)) -> i64
+    (cond ((fx< d 0) 0) ((fx> d 60000) 60000) (t d)))
+
+  ;; Enqueue a bounded timer into `st` (capped at `V13-MAX-TIMERS = 32`).
+  (def v13-async-enqueue-timer ((st JsAsyncState) (delay-ms i64) (code str)) -> (res/Result (pair i64 JsAsyncState) str)
+    (let ((ts (jsasyncstate-timers st)))
+      (if (or (fx>= (len ts) (V13-MAX-TIMERS))
+              (not (async-fetch-guard? (fx+ (len ts) 1) (len (jsasyncstate-microtasks st)) (len (jsasyncstate-fetches st)) t)))
+        (res/Err "ERR_LIMIT: setTimeout queue cap (32) exceeded")
+        (let* ((tid (jsasyncstate-next-tid st))
+               (entry (make-jstimerentry tid (clamp-delay-i64 delay-ms) code t))
+               (st1 (make-jsasyncstate (append ts (list entry)) (fx+ tid 1) (jsasyncstate-microtasks st)
+                                       (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
+                                       (jsasyncstate-csp-connect st) (jsasyncstate-ticks-used st))))
+          (res/Ok (cons tid st1))))))
+
+  ;; Mark matching timer `tid` inactive in `ts`.
+  (def- clear-timer-go ((ts (list JsTimerEntry)) (tid i64) (acc (list JsTimerEntry))) -> (list JsTimerEntry)
+    (if (null ts)
+      (reverse acc)
+      (let ((e (car ts)))
+        (clear-timer-go (cdr ts) tid
+          (cons (if (fx= (jstimerentry-id e) tid)
+                  (make-jstimerentry (jstimerentry-id e) (jstimerentry-delay-ms e) (jstimerentry-code e) nil)
+                  e)
+                acc)))))
+
+  ;; Deactivate timer `tid` in `st`.
+  (def v13-async-clear-timer ((st JsAsyncState) (tid i64)) -> JsAsyncState
+    (make-jsasyncstate (clear-timer-go (jsasyncstate-timers st) tid nil) (jsasyncstate-next-tid st)
+                       (jsasyncstate-microtasks st) (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
+                       (jsasyncstate-csp-connect st) (jsasyncstate-ticks-used st)))
+
+  ;; Enqueue a microtask into `st` (FIFO, capped at `V13-MAX-MICROTASKS = 64`).
+  (def v13-async-enqueue-microtask ((st JsAsyncState) (code str)) -> (res/Result JsAsyncState str)
+    (let ((ms (jsasyncstate-microtasks st)))
+      (if (or (fx>= (len ms) (V13-MAX-MICROTASKS))
+              (not (async-fetch-guard? (len (jsasyncstate-timers st)) (fx+ (len ms) 1) (len (jsasyncstate-fetches st)) t)))
+        (res/Err "ERR_LIMIT: queueMicrotask cap (64) exceeded")
+        (res/Ok (make-jsasyncstate (jsasyncstate-timers st) (jsasyncstate-next-tid st) (append ms (list code))
+                                   (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
+                                   (jsasyncstate-csp-connect st) (jsasyncstate-ticks-used st))))))
+
+  ;; Pop all queued microtasks in FIFO order and clear the microtask queue.
+  (def v13-async-pop-microtasks ((st JsAsyncState)) -> (pair (list str) JsAsyncState)
+    (cons (jsasyncstate-microtasks st)
+          (make-jsasyncstate (jsasyncstate-timers st) (jsasyncstate-next-tid st) nil
+                             (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
+                             (jsasyncstate-csp-connect st) (jsasyncstate-ticks-used st))))
+
+  ;; True when timer `a` fires before `b` (ascending `delay-ms`, then ascending `id` for FIFO on ties).
+  (def- timer-lt? ((a JsTimerEntry) (b JsTimerEntry)) -> bool
+    (let ((da (jstimerentry-delay-ms a)) (db (jstimerentry-delay-ms b)))
+      (if (fx= da db) (fx< (jstimerentry-id a) (jstimerentry-id b)) (fx< da db))))
+
+  ;; Insert timer `x` into sorted list `xs`.
+  (def- timer-insert ((x JsTimerEntry) (xs (list JsTimerEntry))) -> (list JsTimerEntry)
+    (cond
+      ((null xs) (list x))
+      ((timer-lt? x (car xs)) (cons x xs))
+      (t (cons (car xs) (timer-insert x (cdr xs))))))
+
+  ;; Filter active timers and insertion-sort by `(delay-ms asc, id asc)`.
+  (def- sort-active-timers ((ts (list JsTimerEntry)) (acc (list JsTimerEntry))) -> (list JsTimerEntry)
+    (if (null ts)
+      acc
+      (let ((e (car ts)))
+        (sort-active-timers (cdr ts) (if (jstimerentry-active e) (timer-insert e acc) acc)))))
+
+  ;; Pop active timers sorted by ascending `delay-ms` (FIFO on ties), bounded by `V13-MAX-TICKS = 8`.
+  (def v13-async-pop-ready-timers ((st JsAsyncState)) -> (pair (list JsTimerEntry) JsAsyncState)
+    (let ((ticks (jsasyncstate-ticks-used st)))
+      (if (fx>= ticks (V13-MAX-TICKS))
+        (cons nil (make-jsasyncstate nil (jsasyncstate-next-tid st) (jsasyncstate-microtasks st)
+                                     (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
+                                     (jsasyncstate-csp-connect st) ticks))
+        (let ((ready (sort-active-timers (jsasyncstate-timers st) nil)))
+          (cons ready
+                (make-jsasyncstate nil (jsasyncstate-next-tid st) (jsasyncstate-microtasks st)
+                                   (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
+                                   (jsasyncstate-csp-connect st)
+                                   (if (null ready) ticks (fx+ ticks 1))))))))
+
+  ;; --- 6. CSP `connect-src`-Gated `fetch(url, opts)` ---
+
+  ;; True when `s` starts with an explicit URL scheme (`alpha[alpha|digit|+|-|.]*:`).
+  (def- has-scheme? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 58) (fx> i 0))
+          ((or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+               (and (fx> i 0) (or (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 45) (fx= b 46))))
+           (has-scheme? s (fx+ i 1) n))
+          (t nil)))))
+
+  ;; True when `s` contains ASCII control bytes (< 0x20 or 0x7F).
+  (def- has-ctrl-byte? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) t (has-ctrl-byte? s (fx+ i 1) n)))))
+
+  ;; Parse base origin string into a `SafeUrl` (or `nil` if empty/invalid).
+  (def- parse-base-url ((base-origin str)) -> (? u/SafeUrl)
+    (if (fx= (len base-origin) 0)
+      nil
+      (match (u/sec-url-parse base-origin (u/make-urlpolicy t nil t 0))
+        ((res/Ok su) su)
+        ((res/Err _) nil))))
+
+  ;; Validate `target-url` via `sec_url` (rejecting javascript:/data:/file:/http:/private IPs/control bytes)
+  ;; and enforce `csp-connect` (`'none'` blocks all, `'self'` same-origin only, explicit `https://host` origins).
+  ;; Returns `(t . canonical-url)` or `(nil . err-reason)`.
+  (def v13-fetch-url-allowed? ((base-origin str) (target-url str) (csp-connect str)) -> (pair bool str)
+    (let ((tlen (len target-url)))
+      (cond
+        ((or (fx= tlen 0) (fx> tlen 8192)) (cons nil "invalid fetch URL length"))
+        ((has-ctrl-byte? target-url 0 tlen) (cons nil "fetch URL contains control bytes"))
+        (t
+         (let* ((pol-url (u/make-urlpolicy nil nil nil 0))
+                (base-su (parse-base-url base-origin))
+                (doc-orig (if (null base-su) (u/origin-opaque-new) (u/safeurl-origin base-su)))
+                (parsed (if (and (not (null base-su)) (not (has-scheme? target-url 0 tlen)))
+                          (u/sec-url-resolve base-su target-url pol-url)
+                          (u/sec-url-parse target-url pol-url))))
+           (match parsed
+             ((res/Err e) (cons nil e))
+             ((res/Ok su)
+              (let* ((canon (u/safeurl-canonical su))
+                     (c-trim (bi/fg-trim csp-connect))
+                     (hdr (cond
+                            ((fx= (len c-trim) 0) "connect-src 'self'")
+                            ((or (and (fx>= (len c-trim) 12) (equal (bytes-ascii-downcase (sub c-trim 0 12)) "connect-src "))
+                                 (fx>= (string-find c-trim ";" 0) 0))
+                             c-trim)
+                            (t (cat "connect-src " c-trim))))
+                     (cpol (csp/csp-parse-header hdr)))
+                (if (csp/csp-allows-resource? cpol (csp/RES-CONNECT) doc-orig canon "" "")
+                  (cons t canon)
+                  (cons nil (cat "CSP connect-src blocked: " canon)))))))))))
+
+  ;; Stage a pending `fetch` request in `st` (capped at `V13-MAX-FETCHES = 8`).
+  (def v13-async-queue-fetch ((st JsAsyncState) (url str) (method str) (body str)) -> (res/Result (pair i64 JsAsyncState) str)
+    (let ((fs (jsasyncstate-fetches st)))
+      (if (or (fx>= (len fs) (V13-MAX-FETCHES))
+              (not (async-fetch-guard? (len (jsasyncstate-timers st)) (len (jsasyncstate-microtasks st)) (fx+ (len fs) 1) t)))
+        (res/Err "ERR_LIMIT: fetch queue cap (8) exceeded")
+        (let* ((fid (fx+ (len fs) 1))
+               (req (make-jsfetchreq fid url method body))
+               (st1 (make-jsasyncstate (jsasyncstate-timers st) (jsasyncstate-next-tid st)
+                                       (jsasyncstate-microtasks st) (append fs (list req))
+                                       (jsasyncstate-fetch-resps st) (jsasyncstate-csp-connect st)
+                                       (jsasyncstate-ticks-used st))))
+          (res/Ok (cons fid st1))))))
+
+  ;; Inject a pre-fetched response body for `url` into `st`.
+  (def v13-async-inject-fetch-resp ((st JsAsyncState) (url str) (body str)) -> JsAsyncState
+    (make-jsasyncstate (jsasyncstate-timers st) (jsasyncstate-next-tid st) (jsasyncstate-microtasks st)
+                       (jsasyncstate-fetches st) (put (jsasyncstate-fetch-resps st) url body)
+                       (jsasyncstate-csp-connect st) (jsasyncstate-ticks-used st)))
+
+  ;; Lookup a pre-fetched response body for `url` in `st`, or `nil` if absent.
+  (def v13-async-lookup-fetch-resp ((st JsAsyncState) (url str)) -> (? str)
+    (let ((m (jsasyncstate-fetch-resps st)))
+      (if (has m url) (get m url) nil)))
+
+  ;; --- 7. Shared Pure Utility for `js_vm` ---
+
+  ;; Convert WebStorage `Storage.key(x)` float index safely without passing NaN/Inf/out-of-range to `f64->int`.
+  (def v13-ws-key-index ((x f64)) -> i64
+    (cond
+      ((not (f64= x x)) 0)
+      ((or (f64< x 0.0) (not (f64< x 1000000.0))) -1)
+      (t (f64->int x))))
+
+  ;; Unified V13/V12 fetch policy check: trims URL, enforces CSP `connect-src` when configured, else V11 `dom-plan-fetch-json`.
+  (def v13-fetch-check ((has-csp? bool) (csp-s str) (web? bool) (base-url str) (url-s0 str) (meth-s str)) -> (pair bool str)
+    (let ((url-s (bi/fg-trim url-s0)))
+      (cond
+        (has-csp? (v13-fetch-url-allowed? base-url url-s csp-s))
+        ((or web? (fx> (len base-url) 0)
+             (fx>= (bytes-find-byte url-s 0 58) 0)
+             (and (fx>= (len url-s) 2) (fx= (byte url-s 0) 47) (fx= (byte url-s 1) 47))
+             (not (equal (bytes-ascii-upcase meth-s) "GET")))
+         (let ((plan (d11/dom-plan-fetch-json base-url url-s meth-s)))
+           (if (and (fx>= (len plan) 11) (equal (sub plan 0 11) "{\"ok\":true,")) (cons t url-s) (cons nil plan))))
+        (t (cons t url-s)))))
+
+  ;; Filter elements of vector `xs` keeping those where `(keep? elem)` is true.
+  (def- (filter-vec-go Val) ((xs (vec Val)) (i i64) (n i64) (keep? (fn (Val) bool)) (acc (list Val))) -> (vec Val)
+    (if (fx>= i n) (apply vec (reverse acc))
+      (let ((x (at xs i)))
+        (filter-vec-go xs (fx+ i 1) n keep? (if (funcall keep? x) (cons x acc) acc)))))
+  (def (v13-filter-vec Val) ((xs (vec Val)) (keep? (fn (Val) bool))) -> (vec Val)
+    (filter-vec-go xs 0 (len xs) keep? nil))
+
+  ;; Return a new vector with element `nv` set at index `i` (or appended when `i == len(xs)`).
+  (def (v13-vec-set-or-push Val) ((xs (vec Val)) (i i64) (nv Val)) -> (vec Val)
+    (let ((n (len xs)))
+      (apply vec (if (fx= i n)
+                   (append (bi/jarr-to-list xs 0 n nil) (list nv))
+                   (append (bi/jarr-to-list xs 0 i nil) (cons nv (bi/jarr-to-list xs (fx+ i 1) n nil)))))))
+
+  ;; Polymorphic bounded JSON serializer (depth <= 16, <= 65536 B, cycle-safe) for arbitrary VM value types.
+  (def- (json-ser-arr Val) ((xs (vec Val)) (i i64) (n i64) (d i64) (sb !strbuf)
+                            (tag (fn (Val) i64)) (to-s (fn (Val) str))
+                            (as-arr (fn (Val) (? (vec Val)))) (as-obj (fn (Val) (? (map str Val))))) -> !strbuf
+    (cond ((fx> (strbuf-len sb) (V13-JSON-MAX-BYTES)) (strbuf-push-byte! sb 1))
+          ((fx>= i n) (strbuf-push-byte! sb 93))
+          (t (json-ser-arr xs (fx+ i 1) n d
+               (json-ser-go (at xs i) (fx+ d 1) (if (fx= i 0) sb (strbuf-push-byte! sb 44)) tag to-s as-arr as-obj)
+               tag to-s as-arr as-obj))))
+
+  (def- (json-ser-obj Val) ((m (map str Val)) (ks (list str)) (d i64) (first? bool) (sb !strbuf)
+                            (tag (fn (Val) i64)) (to-s (fn (Val) str))
+                            (as-arr (fn (Val) (? (vec Val)))) (as-obj (fn (Val) (? (map str Val))))) -> !strbuf
+    (cond ((fx> (strbuf-len sb) (V13-JSON-MAX-BYTES)) (strbuf-push-byte! sb 1))
+          ((null ks) (strbuf-push-byte! sb 125))
+          (t (let* ((k (car ks)) (v (get m k)) (tk (funcall tag v)))
+               (if (or (bi/js-prop-forbidden? k) (fx= tk 0))
+                 (json-ser-obj m (cdr ks) d first? sb tag to-s as-arr as-obj)
+                 (let (((s1 !strbuf) (strbuf-push-byte! (bi/quote-go k 0 (len k) t (strbuf-push-byte! (if first? sb (strbuf-push-byte! sb 44)) 34)) 58)))
+                   (json-ser-obj m (cdr ks) d nil (json-ser-go v (fx+ d 1) s1 tag to-s as-arr as-obj) tag to-s as-arr as-obj)))))))
+
+  (def- (json-ser-go Val) ((v Val) (d i64) (sb !strbuf)
+                           (tag (fn (Val) i64)) (to-s (fn (Val) str))
+                           (as-arr (fn (Val) (? (vec Val)))) (as-obj (fn (Val) (? (map str Val))))) -> !strbuf
+    (if (or (fx> d (V13-JSON-MAX-DEPTH)) (fx> (strbuf-len sb) (V13-JSON-MAX-BYTES)))
+      (strbuf-push-byte! sb 1)
+      (let ((tk (funcall tag v)))
+        (cond
+          ((fx= tk 1) (strbuf-push-str! sb (funcall to-s v)))
+          ((fx= tk 2) (let ((s (funcall to-s v))) (bi/quote-go s 0 (len s) t (strbuf-push-byte! sb 34))))
+          ((fx= tk 3) (let ((xs (funcall as-arr v))) (if (null xs) (strbuf-push-str! sb "null") (json-ser-arr xs 0 (len xs) d (strbuf-push-byte! sb 91) tag to-s as-arr as-obj))))
+          ((fx= tk 4) (let ((m (funcall as-obj v))) (if (null m) (strbuf-push-str! sb "null") (json-ser-obj m (map-keys m) d t (strbuf-push-byte! sb 123) tag to-s as-arr as-obj))))
+          (t (strbuf-push-str! sb "null"))))))
+
+  ;; Bounded polymorphic JSON.stringify (tag: 0=skip/undef, 1=raw-scalar, 2=str, 3=arr, 4=obj).
+  (def (v13-json-stringify-p Val) ((v Val) (tag (fn (Val) i64)) (to-s (fn (Val) str))
+                                   (as-arr (fn (Val) (? (vec Val)))) (as-obj (fn (Val) (? (map str Val)))))
+      -> (res/Result (? str) str)
+    (if (fx= (funcall tag v) 0)
+      (res/Ok nil)
+      (let ((out (strbuf-to-str (json-ser-go v 0 (strbuf-new 64) tag to-s as-arr as-obj))))
+        (if (or (fx> (len out) (V13-JSON-MAX-BYTES)) (fx>= (bytes-find-byte out 0 1) 0))
+          (res/Err "ERR_LIMIT: JSON.stringify exceeded depth or 65536 B cap")
+          (res/Ok out))))))

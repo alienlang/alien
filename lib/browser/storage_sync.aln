@@ -14,7 +14,12 @@
     browsersyncstepresult-round-trips
     browser-sync-new browser-sync-create-group browser-sync-join-group browser-sync-confirm-group
     browser-sync-upsert-bookmark browser-sync-delete-bookmark browser-sync-upsert-history
-    browser-sync-row-count browser-sync-step-pair browser-sync-export-bookmarks)
+    browser-sync-row-count browser-sync-step-pair browser-sync-export-bookmarks
+    BROWSER-SYNC-ADMC-MAX-BYTES
+    sync-req-counts sync-resp-counts
+    browser-sync-encode-req-admc browser-sync-decode-req-admc
+    browser-sync-encode-resp-admc browser-sync-decode-resp-admc
+    browser-sync-step-pair-admc)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -24,12 +29,19 @@
   (import db_mobile.registers :as rg)
   (import db_mobile.sync_tree :as ft)
   (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as sc)
 
   ;; Maximum concurrent/paused peer passes retained in the 4-peer LRU SyncManager.
   (def BROWSER-SYNC-MAX-PEERS () -> i64 4)
 
   ;; Maximum total replicated rows across browser bookmarks and history tables.
   (def BROWSER-SYNC-MAX-ROWS () -> i64 4096)
+
+  ;; Symmetric 256 KiB hard cap on ADMC v1 binary wire frames and per-exchange wire budget.
+  (def BROWSER-SYNC-ADMC-MAX-BYTES () -> i64 262144)
+
+  ;; Maximum rows per ADMC v1 responder pull page so worst-case browser rows stay under 256 KiB.
+  (def- BROWSER-SYNC-ADMC-RESP-PAGE-ROWS () -> i64 64)
 
   ;; Table ID for SyncCell browser bookmarks.
   (def- TID-BOOKMARKS () -> i64 1)
@@ -457,4 +469,256 @@
       (if (not (has tbls (TID-BOOKMARKS)))
         nil
         (let ((pks (cd/sort-i64 (map-keys (sy/synctable-cell-rows (get tbls (TID-BOOKMARKS)))) nil)))
-          (export-bms-loop rep pks nil))))))
+          (export-bms-loop rep pks nil)))))
+
+  ;; Saturating addition capped at 1,000,000 for verified wire-count bounds.
+  (def- sat-add ((a i64) (b i64)) -> i64
+    (let ((s (fx+ a b)))
+      (if (fx> s 1000000) 1000000 s)))
+
+  ;; Tail-recursively accumulate exact (rows . fps) across all SyncReqItem variants.
+  (def- sync-req-counts-loop ((items (list sy/SyncReqItem)) (rows i64) (fps i64)) -> (pair i64 i64)
+    (if (null items)
+      (cons rows fps)
+      (match (car items)
+        ((sy/ReqRoots) (sync-req-counts-loop (cdr items) rows (sat-add fps 1)))
+        ((sy/ReqChildren _ _) (sync-req-counts-loop (cdr items) rows (sat-add fps 1)))
+        ((sy/ReqKeys _ _) (sync-req-counts-loop (cdr items) rows (sat-add fps 1)))
+        ((sy/ReqRows _ _ _ _) (sync-req-counts-loop (cdr items) rows (sat-add fps 1)))
+        ((sy/ReqRowsFor _ pks) (sync-req-counts-loop (cdr items) rows (sat-add fps (len pks))))
+        ((sy/ReqPush _ rs) (sync-req-counts-loop (cdr items) (sat-add rows (len rs)) fps)))))
+
+  ;; Count exact (rows . fps) carried by a SyncReq across every SyncReqItem variant.
+  (def sync-req-counts ((req sy/SyncReq)) -> (pair i64 i64)
+    (sync-req-counts-loop (sy/syncreq-items req) 0 0))
+
+  ;; Tail-recursively count present SyncGotRow entries as rows and SyncGotAbsent entries as fps.
+  (def- count-rows-for-items ((its (list sy/SyncRowOrAbsent)) (rows i64) (fps i64)) -> (pair i64 i64)
+    (if (null its)
+      (cons rows fps)
+      (match (car its)
+        ((sy/SyncGotRow _) (count-rows-for-items (cdr its) (sat-add rows 1) fps))
+        ((sy/SyncGotAbsent _) (count-rows-for-items (cdr its) rows (sat-add fps 1))))))
+
+  ;; Tail-recursively accumulate exact (rows . fps) across all SyncRespItem variants.
+  (def- sync-resp-counts-loop ((items (list sy/SyncRespItem)) (rows i64) (fps i64)) -> (pair i64 i64)
+    (if (null items)
+      (cons rows fps)
+      (match (car items)
+        ((sy/AnsRoots rs) (sync-resp-counts-loop (cdr items) rows (sat-add fps (len rs))))
+        ((sy/AnsChildren _ _ cs) (sync-resp-counts-loop (cdr items) rows (sat-add fps (len cs))))
+        ((sy/AnsKeys _ _ _ es) (sync-resp-counts-loop (cdr items) rows (sat-add fps (len es))))
+        ((sy/AnsRows _ _ rs _) (sync-resp-counts-loop (cdr items) (sat-add rows (len rs)) fps))
+        ((sy/AnsRowsFor _ its _)
+         (let ((c (count-rows-for-items its rows fps)))
+           (sync-resp-counts-loop (cdr items) (car c) (cdr c))))
+        ((sy/AnsPushOk _ _) (sync-resp-counts-loop (cdr items) rows fps))
+        ((sy/AnsRetry _ _ _) (sync-resp-counts-loop (cdr items) rows fps)))))
+
+  ;; Count exact (rows . fps) carried by a SyncResp across every SyncRespItem variant.
+  (def sync-resp-counts ((resp sy/SyncResp)) -> (pair i64 i64)
+    (sync-resp-counts-loop (sy/syncresp-items resp) 0 0))
+
+  ;; Pre-guarded wrapper over Lean-verified `sec-admc-wire-ok` so hostile/out-of-range inputs fail closed without trapping.
+  (def- admc-wire-guard? ((frame-bytes i64) (row-count i64) (fp-count i64) (has-magic bool)) -> bool
+    (if (or (fx< frame-bytes -100000000) (fx> frame-bytes 100000000)
+            (fx< row-count -1000000) (fx> row-count 1000000)
+            (fx< fp-count -1000000) (fx> fp-count 1000000))
+      nil
+      (fx= (vs/sec-admc-wire-ok frame-bytes row-count fp-count (if has-magic 1 0)) 1)))
+
+  ;; True when raw frame starts with the 4-byte ADMC v1 magic header.
+  (def- admc-has-magic? ((raw str)) -> bool
+    (and (fx>= (len raw) 4) (equal (sub raw 0 4) (sc/ADMC-MAGIC))))
+
+  ;; Validate ADMC v1 outer frame envelope: 64 <= len <= 262144 bytes and leading "ADMC" magic.
+  (def- admc-envelope-err ((raw str)) -> (? str)
+    (let ((n (len raw)))
+      (cond
+        ((fx< n (sc/ADMC-HEADER-BYTES))
+         "ERR_SYNC_ADMC_SIZE: frame shorter than 64-byte ADMC v1 header")
+        ((fx> n (BROWSER-SYNC-ADMC-MAX-BYTES))
+         "ERR_SYNC_ADMC_SIZE: frame exceeds 262144-byte ADMC v1 cap")
+        ((not (admc-has-magic? raw))
+         "ERR_SYNC_ADMC_MAGIC: frame missing ADMC v1 magic header")
+        (t nil))))
+
+  ;; Encode a SyncReq into an ADMC v1 binary wire frame enforcing [64..262144] B, ADMC magic, and rows/fps <= 4096.
+  (def browser-sync-encode-req-admc ((req sy/SyncReq)) -> (res/Result str str)
+    (let* ((cnt (sync-req-counts req))
+           (rows (car cnt))
+           (fps (cdr cnt)))
+      (if (or (fx> rows (BROWSER-SYNC-MAX-ROWS)) (fx> fps (BROWSER-SYNC-MAX-ROWS)))
+        (res/Err "ERR_SYNC_ADMC_LIMIT: request exceeds 4096 row or fingerprint cap")
+        (match (sc/admc-encode-req req)
+          ((res/Err e) (res/Err (cat "ERR_SYNC_ADMC_ENC: " (sc/admc-err-msg e))))
+          ((res/Ok raw)
+           (let ((env-err (admc-envelope-err raw)))
+             (cond
+               ((not (null env-err)) (res/Err env-err))
+               ((not (admc-wire-guard? (len raw) rows fps t))
+                (res/Err "ERR_SYNC_ADMC_POLICY: encoded request rejected by verified ADMC wire guard"))
+               (t (res/Ok raw)))))))))
+
+  ;; Decode an ADMC v1 binary wire frame into a SyncReq, enforcing envelope bounds, magic, and decoded rows/fps <= 4096.
+  (def browser-sync-decode-req-admc ((raw str)) -> (res/Result sy/SyncReq str)
+    (let ((env-err (admc-envelope-err raw)))
+      (if (not (null env-err))
+        (res/Err env-err)
+        (match (sc/admc-decode-req raw)
+          ((res/Err e) (res/Err (cat "ERR_SYNC_ADMC_DEC: " (sc/admc-err-msg e))))
+          ((res/Ok req)
+           (let ((cnt (sync-req-counts req)))
+             (if (not (admc-wire-guard? (len raw) (car cnt) (cdr cnt) t))
+               (res/Err "ERR_SYNC_ADMC_POLICY: decoded request rejected by verified ADMC wire guard")
+               (res/Ok req))))))))
+
+  ;; Encode a SyncResp into an ADMC v1 binary wire frame enforcing [64..262144] B, ADMC magic, and rows/fps <= 4096.
+  (def browser-sync-encode-resp-admc ((resp sy/SyncResp)) -> (res/Result str str)
+    (let* ((cnt (sync-resp-counts resp))
+           (rows (car cnt))
+           (fps (cdr cnt)))
+      (if (or (fx> rows (BROWSER-SYNC-MAX-ROWS)) (fx> fps (BROWSER-SYNC-MAX-ROWS)))
+        (res/Err "ERR_SYNC_ADMC_LIMIT: response exceeds 4096 row or fingerprint cap")
+        (match (sc/admc-encode-resp resp)
+          ((res/Err e) (res/Err (cat "ERR_SYNC_ADMC_ENC: " (sc/admc-err-msg e))))
+          ((res/Ok raw)
+           (let ((env-err (admc-envelope-err raw)))
+             (cond
+               ((not (null env-err)) (res/Err env-err))
+               ((not (admc-wire-guard? (len raw) rows fps t))
+                (res/Err "ERR_SYNC_ADMC_POLICY: encoded response rejected by verified ADMC wire guard"))
+               (t (res/Ok raw)))))))))
+
+  ;; Decode an ADMC v1 binary wire frame into a SyncResp, enforcing envelope bounds, magic, and decoded rows/fps <= 4096.
+  (def browser-sync-decode-resp-admc ((raw str)) -> (res/Result sy/SyncResp str)
+    (let ((env-err (admc-envelope-err raw)))
+      (if (not (null env-err))
+        (res/Err env-err)
+        (match (sc/admc-decode-resp raw)
+          ((res/Err e) (res/Err (cat "ERR_SYNC_ADMC_DEC: " (sc/admc-err-msg e))))
+          ((res/Ok resp)
+           (let ((cnt (sync-resp-counts resp)))
+             (if (not (admc-wire-guard? (len raw) (car cnt) (cdr cnt) t))
+               (res/Err "ERR_SYNC_ADMC_POLICY: decoded response rejected by verified ADMC wire guard")
+               (res/Ok resp))))))))
+
+  ;; Extract updated SyncReplica from any PassStep variant.
+  (def- pass-step-replica ((st sy/PassStep)) -> sy/SyncReplica
+    (match st
+      ((sy/PassSendReq _ _ rx _) rx)
+      ((sy/PassDone _ rx _) rx)
+      ((sy/PassPaused _ rx _) rx)
+      ((sy/PassFailed _ _ rx) rx)))
+
+  ;; Tail-recursive Merkle sync loop routing every request and response through ADMC v1 wire frames
+  ;; and accounting cumulative binary frame bytes against the per-exchange 256 KiB ceiling (pausing cleanly
+  ;; to preserve progress when the ceiling would be exceeded) and the 4096 row/fp cap.
+  (def- step-pair-admc-loop ((mgr sy/SyncManager) (req-r sy/SyncReplica) (rsp-r sy/SyncReplica)
+                             (peer-id str) (st sy/PassStep) (pt i64) (left i64)
+                             (chg i64) (rts i64) (wire-bytes i64)) -> (res/Result LoopOut str)
+    (match st
+      ((sy/PassDone _ r1 _) (res/Ok (make-loopout mgr r1 rsp-r (roots-converged-p r1 rsp-r) chg rts)))
+      ((sy/PassPaused _ r1 _) (res/Ok (make-loopout mgr r1 rsp-r (roots-converged-p r1 rsp-r) chg rts)))
+      ((sy/PassFailed _ err _) (res/Err (sy/sync-err-msg err)))
+      ((sy/PassSendReq _ req-msg r1 _)
+       (if (fx<= left 0)
+         (res/Ok (make-loopout mgr r1 rsp-r (roots-converged-p r1 rsp-r) chg rts))
+         (match (browser-sync-encode-req-admc req-msg)
+           ((res/Err e) (res/Err e))
+           ((res/Ok req-raw)
+            (let* ((req-len (len req-raw))
+                   (wire1 (fx+ wire-bytes req-len))
+                   (peers (sy/sync-mgr-count mgr)))
+              (cond
+                ((or (not (sync-replica-guard? peers (total-stored-rows r1) req-len t))
+                     (not (sync-replica-guard? peers (total-stored-rows rsp-r) req-len t)))
+                 (res/Err "ERR_SYNC_ADMC_LIMIT: ADMC v1 request exceeded verified replica policy"))
+                ((fx> wire1 (BROWSER-SYNC-ADMC-MAX-BYTES))
+                 (res/Ok (make-loopout mgr r1 rsp-r nil chg rts)))
+                (t
+                 (match (browser-sync-decode-req-admc req-raw)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok req-dec)
+                    (let* ((rr (sy/sync-respond rsp-r req-dec pt (BROWSER-SYNC-ADMC-RESP-PAGE-ROWS)))
+                           (rsp-r1 (sy/respondresult-replica rr))
+                           (rsp-msg (sy/respondresult-resp rr))
+                           (chg1 (if (sy/respondresult-changed rr) (fx+ chg 1) chg)))
+                      (if (null rsp-msg)
+                        (res/Err "ERR_SYNC_PROTOCOL: responder dropped invalid ADMC sync request")
+                        (match (browser-sync-encode-resp-admc rsp-msg)
+                          ((res/Err e)
+                           (if (and (fx> wire-bytes 0) (equal e "ERR_SYNC_ADMC_SIZE: frame exceeds 262144-byte ADMC v1 cap"))
+                             (res/Ok (make-loopout mgr r1 rsp-r1 nil chg1 rts))
+                             (res/Err e)))
+                          ((res/Ok rsp-raw)
+                           (let* ((rsp-len (len rsp-raw))
+                                  (wire2 (fx+ wire1 rsp-len)))
+                             (cond
+                               ((or (fx> (total-stored-rows rsp-r1) (BROWSER-SYNC-MAX-ROWS))
+                                    (not (sync-replica-guard? peers (total-stored-rows rsp-r1) rsp-len t)))
+                                (res/Err "ERR_SYNC_ADMC_LIMIT: ADMC v1 response exceeded verified replica policy"))
+                               ((fx> wire2 (BROWSER-SYNC-ADMC-MAX-BYTES))
+                                (if (fx= wire-bytes 0)
+                                  (res/Err "ERR_SYNC_ADMC_SIZE: single mixed exchange exceeds 262144-byte ADMC v1 cap")
+                                  (res/Ok (make-loopout mgr r1 rsp-r1 nil chg1 rts))))
+                               (t
+                                (match (browser-sync-decode-resp-admc rsp-raw)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok rsp-dec)
+                                   (let* ((om (sy/sync-mgr-on-resp mgr r1 peer-id rsp-dec pt))
+                                          (mgr1 (car om))
+                                          (st-opt (cdr om)))
+                                     (if (null st-opt)
+                                       (res/Err "ERR_SYNC_PROTOCOL: stray or mismatched ADMC sync response")
+                                       (let* ((r2 (pass-step-replica st-opt))
+                                              (chg2 (if (not (roots-converged-p r1 r2)) (fx+ chg1 1) chg1)))
+                                         (if (fx> (total-stored-rows r2) (BROWSER-SYNC-MAX-ROWS))
+                                           (res/Err "ERR_SYNC_LIMIT: requester exceeded BROWSER-SYNC-MAX-ROWS during ADMC sync")
+                                           (step-pair-admc-loop mgr1 r2 rsp-r1 peer-id st-opt pt
+                                                                (fx- left 1) chg2 (fx+ rts 1) wire2)))))))))))))))))))))))))
+
+  ;; Execute a bounded Merkle sync exchange encoding every request and response through ADMC v1
+  ;; binary wire frames. The 256 KiB cap is a per-exchange ceiling: if cumulative wire bytes would
+  ;; exceed 256 KiB, the exchange pauses cleanly (converged = nil) preserving progress for resumption.
+  (def browser-sync-step-pair-admc ((req BrowserSyncReplica) (rsp BrowserSyncReplica)
+                                    (pt i64) (max-steps i64)) -> (res/Result BrowserSyncStepResult str)
+    (let* ((steps (cond ((fx< max-steps 1) 1) ((fx> max-steps 256) 256) (t max-steps)))
+           (pid (browsersyncreplica-next-pass-id req))
+           (peer-id (cat "admc-peer-" (str (sy/syncreplica-replica-id (browsersyncreplica-rep rsp)))))
+           (req-peers (sy/sync-mgr-count (browsersyncreplica-mgr req)))
+           (rsp-peers (sy/sync-mgr-count (browsersyncreplica-mgr rsp)))
+           (req-rows (total-stored-rows (browsersyncreplica-rep req)))
+           (rsp-rows (total-stored-rows (browsersyncreplica-rep rsp)))
+           (both-conf (and (confirmed-p req) (confirmed-p rsp))))
+      (cond
+        ((fx< pt 0) (res/Err "ERR_SYNC_ARG: pt must be >= 0"))
+        ((or (not both-conf)
+             (fx> req-rows (BROWSER-SYNC-MAX-ROWS))
+             (fx> rsp-rows (BROWSER-SYNC-MAX-ROWS))
+             (not (admc-wire-guard? 64 req-rows 0 t))
+             (not (admc-wire-guard? 64 rsp-rows 0 t))
+             (not (sync-replica-guard? req-peers req-rows 64 both-conf))
+             (not (sync-replica-guard? rsp-peers rsp-rows 64 both-conf)))
+         (res/Err "ERR_SYNC_POLICY: ADMC sync step denied by verified replica policy"))
+        (t
+         (match (sy/sync-mgr-start-or-resume (browsersyncreplica-mgr req) (browsersyncreplica-rep req)
+                                             peer-id pid steps)
+           ((res/Err e) (res/Err (sy/sync-err-msg e)))
+           ((res/Ok pr)
+            (match (step-pair-admc-loop (car pr) (browsersyncreplica-rep req) (browsersyncreplica-rep rsp)
+                                        peer-id (cdr pr) pt steps 0 0 0)
+              ((res/Err e) (res/Err e))
+              ((res/Ok lo)
+               (let ((r1-rows (total-stored-rows (loopout-req lo)))
+                     (r2-rows (total-stored-rows (loopout-rsp lo))))
+                 (if (or (fx> r1-rows (BROWSER-SYNC-MAX-ROWS))
+                         (fx> r2-rows (BROWSER-SYNC-MAX-ROWS))
+                         (not (sync-replica-guard? (sy/sync-mgr-count (loopout-mgr lo)) r1-rows 64 both-conf))
+                         (not (sync-replica-guard? rsp-peers r2-rows 64 both-conf)))
+                   (res/Err "ERR_SYNC_LIMIT: post-merge replica exceeded BROWSER-SYNC-MAX-ROWS")
+                   (let ((req1 (make-browsersyncreplica (loopout-req lo) (loopout-mgr lo)
+                                                        (fx+ pid 1) (browsersyncreplica-read-only req)))
+                         (rsp-out (with-rep rsp (loopout-rsp lo))))
+                     (res/Ok (make-browsersyncstepresult req1 rsp-out (loopout-conv lo)
+                                                         (loopout-chg lo) (loopout-rts lo)))))))))))))))
