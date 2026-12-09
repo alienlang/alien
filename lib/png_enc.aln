@@ -249,7 +249,7 @@
     (cond
       ((fx= crows 0) (fx>= (u8-vec-len bytes) (fx* h rb)))
       ((fx< crows 0) nil)
-      (t (let ((need (fx/ (fx+ (fx- h 1) crows) crows)))
+      (t (let ((need (fx+ 1 (fx/ (fx- h 1) crows))))
            (and (fx>= (vec-len chunks) need) (valid-chunks? chunks crows rb h 0 need))))))
 
   ;; Expected channel count for a valid PNG encoder colorspace.
