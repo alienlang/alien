@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3247,13 +3247,14 @@ function xaBeX64LvEmitBlks(blks, i, nb, lblToBid, liveInM, callArityM, retMask, 
 /**
  * Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
  * stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
+ * seeding `mv-ret-p` so `raw-mv` and multi-return `no-tc` functions keep `rdx`/`rcx`/`r8` live at `ret`,
  * and using pre-summarized O(1) block fixpoint sweeps for multi-block functions.
  */
-function xaBeX64LivenessOptR2(irList, refM, coldFirst, callArityM, safeSlotMin) {
+function xaBeX64LivenessOptR3(irList, refM, coldFirst, callArityM, safeSlotMin, mvRetP) {
   if ((irList === null)) {
     return irList;
   } else {
-    const sp = xaBeX64LvSplit(irList, refM, coldFirst, 0n, null, null, null, null, null, new Map());
+    const sp = xaBeX64LvSplit(irList, refM, coldFirst, 0n, null, null, null, mvRetP, null, new Map());
     const blksRaw = nth(0n, sp);
     const lblToBid = nth(1n, sp);
     const retMask = (al_truthy(nth(2n, sp)) ? 61759n : 61497n);
@@ -3288,6 +3289,11 @@ function xaBeX64LivenessOptR2(irList, refM, coldFirst, callArityM, safeSlotMin) 
       }
     }
   }
+}
+
+/** Backwards-compatible 5-argument liveness pass entry point (`mv-ret-p` inferred from TC ops only). */
+function xaBeX64LivenessOptR2(irList, refM, coldFirst, callArityM, safeSlotMin) {
+  return xaBeX64LivenessOptR3(irList, refM, coldFirst, callArityM, safeSlotMin, null);
 }
 
 /** Backwards-compatible 4-argument liveness pass entry point (spill-cache promotion disabled). */

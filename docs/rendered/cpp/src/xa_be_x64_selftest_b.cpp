@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 82 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3827,5 +3827,125 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return nullptr;
     }
   }(), _x_th_7);
+}
+
+/// Verify x86-64 `raw-mv` / multi-return liveness and callee-saved remapping invariants: with `mv-ret-p = t` and zero
+/// TC ops, `liveness-opt-r3` preserves `rdx`/`rcx`/`r8` defs before `ret` and `remap-callee-saved-ex` refuses to remap
+/// `rbx` onto a live `r8` return value (while `mv-ret-p = nil` drops/remaps them, keeping the check non-vacuous).
+[[nodiscard]] AlVal xa_be_x64_raw_mv_peep_selftest() {
+  const auto lv_ir = al_list(
+    al_list(int64_t{0}, "xfn_rmv_lv"),
+    al_list(int64_t{4}, int64_t{0}, int64_t{8}),
+    al_list(int64_t{4}, int64_t{2}, int64_t{16}),
+    al_list(int64_t{4}, int64_t{1}, int64_t{24}),
+    al_list(int64_t{4}, int64_t{8}, int64_t{32}),
+    al_list(int64_t{21})
+  );
+  const auto lv_mv = xa_be_x64_liveness_opt_r3(lv_ir, nullptr, nullptr, nullptr, nullptr, true);
+  const auto lv_sv = xa_be_x64_liveness_opt_r3(lv_ir, nullptr, nullptr, nullptr, nullptr, nullptr);
+  const auto fr_cs = std::vector<AlVal>{
+    al_sym("x64-frame"),
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    nullptr,
+    al_list(al_cons("rbx", int64_t{-16})),
+    AlMap{},
+    int64_t{-32},
+    int64_t{-48},
+    int64_t{-64},
+    int64_t{-80},
+    int64_t{96},
+    int64_t{96},
+    AlMap{},
+    nullptr,
+    AlMap{},
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    AlMap{},
+    int64_t{0},
+    int64_t{0},
+    AlMap{},
+  };
+  const auto rcs_ir = al_list(
+    al_list(int64_t{0}, "xfn_rmv_rcs"),
+    al_list(int64_t{18}, int64_t{5}),
+    al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+    al_list(int64_t{20}, int64_t{0}),
+    al_list(int64_t{12}, int64_t{4}, int64_t{8}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+    al_list(int64_t{4}, int64_t{8}, int64_t{7}),
+    al_list(int64_t{4}, int64_t{10}, int64_t{1}),
+    al_list(int64_t{4}, int64_t{9}, int64_t{2}),
+    al_list(int64_t{4}, int64_t{0}, int64_t{3}),
+    al_list(int64_t{4}, int64_t{1}, int64_t{4}),
+    al_list(int64_t{4}, int64_t{2}, int64_t{5}),
+    al_list(int64_t{1}, int64_t{3}, int64_t{7}),
+    al_list(int64_t{23}, int64_t{0}, int64_t{6}),
+    al_list(int64_t{23}, int64_t{0}, int64_t{7}),
+    al_list(int64_t{23}, int64_t{0}, int64_t{9}),
+    al_list(int64_t{23}, int64_t{0}, int64_t{10}),
+    al_list(int64_t{23}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{23}, int64_t{0}, int64_t{1}),
+    al_list(int64_t{23}, int64_t{0}, int64_t{2}),
+    al_list(int64_t{1}, int64_t{2}, int64_t{3}),
+    al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+    al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+    al_list(int64_t{19}, int64_t{5}),
+    al_list(int64_t{21})
+  );
+  const auto rcs_mv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, nullptr, nullptr, nullptr, true);
+  const auto rcs_sv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, nullptr, nullptr, nullptr, nullptr);
+  const auto ok = al_and(
+    xa_be_x64_ir_has_exact_op_p(lv_mv, al_list(int64_t{4}, int64_t{2}, int64_t{16})),
+    [&]() -> AlVal {
+      return al_and(
+        xa_be_x64_ir_has_exact_op_p(lv_mv, al_list(int64_t{4}, int64_t{1}, int64_t{24})),
+        [&]() -> AlVal {
+          return al_and(
+            xa_be_x64_ir_has_exact_op_p(lv_mv, al_list(int64_t{4}, int64_t{8}, int64_t{32})),
+            [&]() -> AlVal {
+              return al_and(
+                (!(al_truthy(xa_be_x64_ir_has_exact_op_p(lv_sv, al_list(int64_t{4}, int64_t{8}, int64_t{32}))))),
+                [&]() -> AlVal {
+                  return al_and(
+                    xa_be_x64_ir_has_exact_op_p(
+                      rcs_mv,
+                      al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3})
+                    ),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (!(al_truthy(xa_be_x64_ir_has_exact_op_p(rcs_mv, al_list(int64_t{1}, int64_t{8}, int64_t{7}))))),
+                        [&]() -> AlVal {
+                          return al_and(
+                            (!(al_truthy(xa_be_x64_ir_has_exact_op_p(
+                              rcs_sv,
+                              al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3})
+                            )))),
+                            [&]() -> AlVal {
+                              return xa_be_x64_ir_has_exact_op_p(rcs_sv, al_list(int64_t{1}, int64_t{8}, int64_t{7}));
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str("x64 raw-mv peephole/RCS selftest failed"));
+  }
 }
 
