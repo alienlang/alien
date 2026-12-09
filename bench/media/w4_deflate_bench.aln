@@ -314,9 +314,15 @@
                  (name str) (mode str) (arg str) (reps str) (c-png str) (no-hw bool)) -> str (!io !fs-ro !exec)
   (run-ab-rounds cpu 0 rounds base-bin after-bin c-arm name mode arg reps c-png no-hw nil nil nil nil "" "" "" ""))
 
-;; Serializes a list of i64 as a JSON array string.
+;; Joins nanosecond samples in forward list order with commas.
+(def- join-ns-fwd ((xs (list i64)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (join-ns-fwd (cdr xs) (if (fx= (len acc) 0) (str (car xs)) (cat acc "," (str (car xs)))))))
+
+;; Serializes a forward-ordered list of i64 as a JSON array string (preserving round order).
 (def- json-i64s ((xs (list i64))) -> str
-  (cat "[" (join-ns (reverse xs) "") "]"))
+  (cat "[" (join-ns-fwd xs "") "]"))
 
 ;; Serializes a list of list of i64 as a JSON 2D array string.
 (def- json-mat ((rds (list (list i64))) (acc (list str))) -> str
@@ -328,33 +334,48 @@
   (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
     (json-strs (cdr xs) (cons (j/encode (car xs)) acc))))
 
+;; Spread in tenths of a percent: ((max - min) * 1000) / med over a non-empty list.
+(def- spread-tenths ((xs (list i64))) -> i64
+  (let* ((ys (sort-i64 xs)) (lo (car ys)) (hi (nth (fx- (len ys) 1) ys)) (med (nth (fxshr (len ys) 1) ys)))
+    (if (fx<= med 0) 0 (fx/ (fx* (fx- hi lo) 1000) med))))
+
+;; Formats tenths of a percent (e.g., 42 -> "4.2").
+(def- fmt-tenths ((t10 i64)) -> str
+  (cat (str (fx/ t10 10)) "." (str (fxmod t10 10))))
+
 ;; Rotates arm order per round, verifying bit-exact bytes & full 64-hex SHA-256 parity across base & after.
 (def- run-ab-rounds ((cpu str) (r i64) (rounds i64) (base-bin str) (after-bin str) (c-arm str)
                      (name str) (mode str) (arg str) (reps str) (c-png str) (no-hw bool)
                      (b-rds (list (list i64))) (a-rds (list (list i64))) (c-rds (list (list i64)))
                      (loads (list str)) (bytes-s str) (sha-s str) (in-sha str) (note str)) -> str (!io !fs-ro !exec)
   (if (fx>= r rounds)
-    (let* ((b-meds (map-med (reverse b-rds) nil))
-           (a-meds (map-med (reverse a-rds) nil))
+    (let* ((b-fwd (reverse b-rds))
+           (a-fwd (reverse a-rds))
+           (b-meds (map-med b-fwd nil))
+           (a-meds (map-med a-fwd nil))
            (b-med (med-i64 b-meds))
            (a-med (med-i64 a-meds))
+           (b-spr (spread-tenths b-meds))
+           (a-spr (spread-tenths a-meds))
            (c-med (if (null c-rds) 0 (med-i64 (map-med (reverse c-rds) nil))))
            (sp-milli (if (fx<= a-med 0) 0 (fx/ (fx* b-med 1000) a-med)))
            (_ (print (cat "  " name " base_ns=" (str b-med) " after_ns=" (str a-med)
                           " speedup=" (str (fx/ sp-milli 1000)) "." (str (fxmod (fx/ sp-milli 100) 10))
                           (str (fxmod (fx/ sp-milli 10) 10)) (str (fxmod sp-milli 10)) "x"
                           (if (fx> c-med 0) (cat " libpng_ns=" (str c-med)) "")
+                          " b_spr=" (fmt-tenths b-spr) "% a_spr=" (fmt-tenths a-spr) "%"
                           " note=" note " sha=" (sub sha-s 0 (if (fx< (len sha-s) 16) (len sha-s) 16))))))
       (cat "{\"name\":" (j/encode name) ",\"mode\":" (j/encode mode)
            ",\"bytes\":" bytes-s ",\"out_sha256\":" (j/encode sha-s)
            ",\"in_sha256\":" (j/encode in-sha) ",\"note\":" (j/encode note)
            ",\"round_loads\":" (json-strs (reverse loads) nil)
            ",\"base_median_ns\":" (str b-med) ",\"after_median_ns\":" (str a-med)
+           ",\"base_spread_pct\":" (fmt-tenths b-spr) ",\"after_spread_pct\":" (fmt-tenths a-spr)
            (if (fx> c-med 0) (cat ",\"libpng_median_ns\":" (str c-med) ",\"libpng_rounds_ns\":" (json-mat (reverse c-rds) nil)) "")
            ",\"base_round_medians_ns\":" (json-i64s b-meds)
            ",\"after_round_medians_ns\":" (json-i64s a-meds)
-           ",\"base_rounds_ns\":" (json-mat (reverse b-rds) nil)
-           ",\"after_rounds_ns\":" (json-mat (reverse a-rds) nil) "}"))
+           ",\"base_rounds_ns\":" (json-mat b-fwd nil)
+           ",\"after_rounds_ns\":" (json-mat a-fwd nil) "}"))
     (let* ((ld (read-load1))
            (b-cmd (list base-bin "--arm" mode arg reps))
            (a-cmd (list after-bin "--arm" mode arg reps))
@@ -420,7 +441,7 @@
                 (list "cksum/crc32_1m_sw" "crc32-1m" "0" "11" "" "1")
                 (list "cksum/adler32_1m_sw" "adler32-1m" "0" "11" "" "1")))
          (rows (run-ab-all cpu rounds base-bin after-bin c-arm wls nil))
-         (doc (cat "{\"schema\":\"w4-deflate-ab-v1\",\"cpu\":" cpu ",\"rounds\":" (str rounds)
+         (doc (cat "{\"schema\":\"w4-deflate-ab-v1\",\"exploratory\":true,\"cpu\":" cpu ",\"rounds\":" (str rounds)
                    ",\"base_bin\":" (j/encode base-bin) ",\"after_bin\":" (j/encode after-bin)
                    ",\"rows\":[" (string-join (reverse rows) ",") "]}\n"))
          (_ (write-file out-json doc))
@@ -437,7 +458,71 @@
                            (nth 3 w) (nth 4 w) (equal (nth 5 w) "1"))))
       (run-ab-all cpu rounds base-bin after-bin c-arm (cdr wls) (cons row acc)))))
 
-;; CLI entry point supporting --arm <mode> <arg> <reps> and --ab <base> <after> <c-arm> <fx-dir> <out-json> [cpu] [rounds].
+;; Finds matching closing paren index starting from open paren at pos inside src.
+(def- match-paren ((src str) (pos i64) (depth i64)) -> i64
+  (if (fx>= pos (len src))
+    -1
+    (let* ((c (byte src pos))
+           (nd (cond ((fx= c 40) (fx+ depth 1)) ((fx= c 41) (fx- depth 1)) (t depth))))
+      (if (fx= nd 0) (fx+ pos 1) (match-paren src (fx+ pos 1) nd)))))
+
+;; Extracts a top-level (def- name ...) form verbatim from src.
+(def- extract-def-form ((src str) (name str)) -> str
+  (let* ((needle (cat "(def- " name " "))
+         (start (string-find src needle 0)))
+    (if (fx< start 0)
+      (error (cat "missing def- in lib/deflate.aln: " name))
+      (let ((end (match-paren src start 0)))
+        (if (fx< end 0) (error (cat "unbalanced parens in: " name)) (sub src start end))))))
+
+;; Mechanically extracts production rev15, pow2-up-4k, stream-init-hint, and gz-member-hint directly from
+;; lib/deflate.aln, compiles them under --caps none --strict-types -O2, and verifies all 65,535 (code, k) pairs
+;; of rev15 plus all direct builder-request bounds (incl. gzip h>0 -> 4096 B, 6 MiB BTYPE==3 -> 4096 B, 5->16 MiB).
+(def- run-check-prod ((tmp str) (alien str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dsrc (read-file "lib/deflate.aln"))
+         (extracted (cat (extract-def-form dsrc "imin") "\n"
+                         (extract-def-form dsrc "rev15") "\n"
+                         (extract-def-form dsrc "pow2-up-4k") "\n"
+                         (extract-def-form dsrc "stream-init-hint") "\n"
+                         (extract-def-form dsrc "gz-member-hint") "\n"))
+         (harness (cat extracted "\n"
+                       "(def- ref-rev ((x i64) (k i64) (acc i64)) -> i64\n"
+                       "  (if (fx= k 0) acc (ref-rev (fxshr x 1) (fx- k 1) (fxor (fxshl acc 1) (fxand x 1)))))\n"
+                       "(def- chk-k ((k i64) (x i64) (lim i64)) -> bool\n"
+                       "  (cond ((fx>= x lim) t) ((not (fx= (rev15 x k) (ref-rev x k 0))) nil) (t (chk-k k (fx+ x 1) lim))))\n"
+                       "(def- chk-all ((k i64)) -> bool\n"
+                       "  (if (fx> k 15) t (and (chk-k k 0 (fxshl 1 k)) (chk-all (fx+ k 1)))))\n"
+                       "(def- sum-gz-10k ((s str) (k i64) (acc i64)) -> i64\n"
+                       "  (if (fx>= k 10000) acc\n"
+                       "    (let ((h (fx* k 20)))\n"
+                       "      (sum-gz-10k s (fx+ k 1) (fx+ acc (gz-member-hint s h (fx+ h 10) 16777216))))))\n"
+                       "(def main () -> str\n"
+                       "  (let* ((rev-ok (chk-all 0))\n"
+                       "         (s-bt3 (bytes-from-tvec (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 6291456 0) 0 120) 1 156) 2 7) 0 6291456))\n"
+                       "         (s-5m  (bytes-from-tvec (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 5246193 0) 0 120) 1 156) 2 5) 0 5246193))\n"
+                       "         (s-gz  (bytes-from-tvec (u8-vec-make 200100 0) 0 200100))\n"
+                       "         (h-bt3 (stream-init-hint s-bt3 2 4 67108864))\n"
+                       "         (h-5m  (stream-init-hint s-5m 2 4 67108864))\n"
+                       "         (h-lim (stream-init-hint s-5m 2 4 6221880))\n"
+                       "         (h-gz0 (gz-member-hint s-5m 0 10 67108864))\n"
+                       "         (h-gz1 (gz-member-hint s-5m 18 28 16777216))\n"
+                       "         (h-gz2 (gz-member-hint s-5m 200000 200010 67108864))\n"
+                       "         (cum10k (sum-gz-10k s-gz 0 0))\n"
+                       "         (ok (and rev-ok (fx= h-bt3 4096) (fx= h-5m 16777216) (fx= h-lim 6221880)\n"
+                       "                  (fx= h-gz0 16777216) (fx= h-gz1 4096) (fx= h-gz2 4096)\n"
+                       "                  (fx<= cum10k (fx+ 16777216 (fx* 9999 4096))))))\n"
+                       "    (if ok \"W4_DEFLATE_PROD_OK rev15=65535 hints=7\" \"W4_DEFLATE_PROD_FAIL\")))\n"))
+         (_ (sh/mkdir-p tmp))
+         (src-p (sh/path-join tmp "w4_prod_chk.aln"))
+         (bin-p (sh/path-join tmp "w4_prod_chk"))
+         (_ (write-file src-p harness))
+         (b (sh/exec-cmd (list alien "-O2" "--caps" "none" "--strict-types" "--file" src-p "--bin" bin-p) ""))
+         (r (if (= (at b 0) 0) (sh/exec-cmd (list bin-p "--call" "main") "") (vec 1 "" (at b 2)))))
+    (if (and (= (at b 0) 0) (= (at r 0) 0) (equal (s/trim (at r 1)) "\"W4_DEFLATE_PROD_OK rev15=65535 hints=7\""))
+      (progn (print "W4_DEFLATE_PROD_OK rev15=65535 hints=7") 0)
+      (progn (print-err (cat "[FAIL] w4_deflate_bench --check-prod: " (at r 1) (at r 2))) 1))))
+
+;; CLI entry point supporting --arm, --ab, and --check-prod.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let ((args (cdr (sys-argv))))
     (cond
@@ -447,4 +532,6 @@
        (let ((cpu (if (fx>= (len args) 7) (nth 6 args) "4"))
              (rds (if (fx>= (len args) 8) (parse-pos (nth 7 args) 0 0) 5)))
          (run-ab-suite (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) cpu rds)))
-      (t (progn (print-err "usage: w4_deflate_bench.aln --arm <mode> <arg> <reps> | --ab <base> <after> <c-arm> <fx-dir> <out-json> [cpu] [rounds]") 2)))))
+      ((and (fx>= (len args) 2) (equal (nth 0 args) "--check-prod"))
+       (run-check-prod (nth 1 args) (if (fx>= (len args) 3) (nth 2 args) "build/alien")))
+      (t (progn (print-err "usage: w4_deflate_bench.aln --arm <mode> <arg> <reps> | --ab <base> <after> <c-arm> <fx-dir> <out-json> [cpu] [rounds] | --check-prod <tmp> [alien]") 2)))))

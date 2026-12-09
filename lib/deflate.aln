@@ -720,6 +720,11 @@
           ((fx= k 1) (strbuf-to-str (strbuf-push-str! (strbuf-push-str! acc first) o)))
           (t (strbuf-to-str (strbuf-push-str! acc o)))))
 
+  ;; Initial strbuf capacity hint for gzip member at offset h (compressed payload at q): speculative pre-sizing applies
+  ;; strictly on the first physical member (h == 0); every subsequent member (h > 0) uses 4096 B.
+  (def- gz-member-hint ((s str) (h i64) (q i64) (lim i64)) -> i64
+    (if (fx= h 0) (stream-init-hint s q 8 lim) 4096))
+
   ;; Decodes the member at h and every member after it, checking each CRC-32 and ISIZE trailer. Fixed Huffman tables
   ;; are built once per stream, and earlier member outputs live in one builder. Speculative pre-sizing applies strictly
   ;; on the first physical member (h == 0) so streams with leading empty members never churn allocations.
@@ -727,7 +732,7 @@
     (match (gz-header s h)
       ((GzBad m) (res/Err m))
       ((GzAt q)
-       (let ((hint (if (fx= h 0) (stream-init-hint s q 8 lim) 4096)))
+       (let ((hint (gz-member-hint s h q lim)))
          (match (inflate-at-ctx s q lim cx hint)
            ((InfError err) (res/Err (inflate-error-msg err)))
            ((InfDone o e cx2)
