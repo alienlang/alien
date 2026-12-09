@@ -65,7 +65,8 @@
     pendingrmrrrem-ticket pendingrmrrrem-seg pendingrmrrrem-rid pendingrmrrrem-base
     pendingrmrrrem-limit pendingrmrrrem-usb-handoff-acked pendingrmrrrem-expected-q-tail
     pendingrmrrrem-q-slots
-    IommuExecCtx iommuexecctx-p iommuexecctx-next-attempt iommuexecctx-consumed iommu-exec-ctx-init
+    IommuExecCtx iommuexecctx-next-attempt iommuexecctx-consumed iommu-exec-ctx-init
+    iommu-ctx-plan iommu-ctx-unit
     IommuBringupReceipt make-iommubringupreceipt iommubringupreceipt-p
     iommubringupreceipt-unit-id iommubringupreceipt-kind iommubringupreceipt-plan-seq
     iommubringupreceipt-attempt-id iommubringupreceipt-plan-digest iommubringupreceipt-status-paddr
@@ -301,12 +302,45 @@
     (unit-id i64) (ticket i64) (seg i64) (rid i64) (base i64) (limit i64)
     (usb-handoff-acked bool) (expected-q-tail i64) (q-slots i64))
 
-  ;; Trusted monotonic bring-up execution context (private constructor: only iommu-exec-ctx-init and
-  ;; bring-up/ack functions can create or advance it, ensuring unique allocated and single-use attempt IDs).
-  (struct IommuExecCtx (next-attempt i64) (consumed (list i64)))
+  ;; Affine linear monotonic bring-up execution context (private constructor & backing !vec: Alien's static
+  ;; uniqueness checker forbids reusing any prior IommuExecCtx across planning or acknowledgment calls).
+  (newtype IommuExecCtx (!vec any))
 
-  ;; Create an initial monotonic bring-up execution context starting at attempt ID 1 with no consumed IDs.
-  (def iommu-exec-ctx-init () -> IommuExecCtx (make-iommuexecctx 1 nil))
+  ;; Create an initial affine linear bring-up execution context starting at attempt ID 1 with no consumed IDs.
+  (def iommu-exec-ctx-init () -> IommuExecCtx
+    (make-iommuexecctx (vec 1 nil (res/Err "ERR_STATE") (res/Err "ERR_STATE"))))
+
+  ;; Read the next unallocated attempt ID from borrowed ctx without consuming it.
+  (def iommuexecctx-next-attempt ((ctx &IommuExecCtx)) -> i64
+    (at (iommuexecctx-val ctx) 0))
+
+  ;; Read the list of consumed attempt IDs from borrowed ctx without consuming it.
+  (def iommuexecctx-consumed ((ctx &IommuExecCtx)) -> (list i64)
+    (at (iommuexecctx-val ctx) 1))
+
+  ;; Read the last bring-up plan Result stored in borrowed ctx without consuming it.
+  (def iommu-ctx-plan ((ctx &IommuExecCtx)) -> (res/Result IommuPlan str)
+    (at (iommuexecctx-val ctx) 2))
+
+  ;; Read the last acknowledged IommuUnit Result stored in borrowed ctx without consuming it.
+  (def iommu-ctx-unit ((ctx &IommuExecCtx)) -> (res/Result IommuUnit str)
+    (at (iommuexecctx-val ctx) 3))
+
+  ;; Update affine ctx in place with a bring-up plan Result, advancing next-attempt when advance-p is true.
+  (def- iommu-ctx-set-plan ((ctx IommuExecCtx) (r (res/Result IommuPlan str)) (advance-p bool)) -> IommuExecCtx
+    (let* (((v !vec) (iommuexecctx-val ctx))
+           (nxt (at v 0))
+           ((v1 !vec) (if advance-p (put v 0 (fx+ nxt 1)) v))
+           ((v2 !vec) (put v1 2 r)))
+      (make-iommuexecctx v2)))
+
+  ;; Update affine ctx in place with an acknowledgment Result, recording consumed-att when > 0.
+  (def- iommu-ctx-set-unit ((ctx IommuExecCtx) (r (res/Result IommuUnit str)) (consumed-att i64)) -> IommuExecCtx
+    (let* (((v !vec) (iommuexecctx-val ctx))
+           (cids (at v 1))
+           ((v1 !vec) (if (fx> consumed-att 0) (put v 1 (cons consumed-att cids)) v))
+           ((v2 !vec) (put v1 3 r)))
+      (make-iommuexecctx v2)))
 
   ;; Verified hardware readback receipt required by iommu-ack-bringup before enabling an IOMMU unit.
   (struct IommuBringupReceipt
@@ -644,26 +678,24 @@
                     (ht/MmioRd 2 0 4 (fx+ rd-id 1000))
                     (ht/WaitEvent (ht/WAIT-POLL) 100000)))))
 
-  ;; Intel VT-d cold bring-up (Section 7.1 step 2): validates disjoint tables inside kernel-owned table-pool
-  ;; (outside ram-ranges, fw-reserved and RMRRs), allocates a unique monotonic attempt-id from ctx, and
-  ;; returns (IommuPlan . next-ctx) with enabled = nil until iommu-ack-bringup consumes the attempt!
+  ;; Intel VT-d cold bring-up (Section 7.1): consumes affine ctx, allocates a monotonic attempt-id on
+  ;; success, and returns the updated IommuExecCtx (inspect plan Result via iommu-ctx-plan).
   (def iommu-vtd-cold-bringup ((unit-id i64) (seg i64) (caps IommuCaps) (rmrrs (list IommuRmrr))
                                (fw-reserved (list IommuRange)) (ram-ranges (list IommuRange))
                                (table-pool (list IommuRange))
                                (rt-base i64) (iqa-base i64) (irta-base i64) (status-paddr i64)
-                               (ctx IommuExecCtx))
-      -> (res/Result (pair IommuPlan IommuExecCtx) str)
+                               (ctx IommuExecCtx)) -> IommuExecCtx
     (let ((attempt-id (iommuexecctx-next-attempt ctx)))
       (if (not (and (fx>= unit-id 1) (inr seg 0 65535) (fx> attempt-id 0) (fx= (iommucaps-kind caps) (IOMMU-VTD))))
-        (res/Err "ERR_ARG")
+        (iommu-ctx-set-plan ctx (res/Err "ERR_ARG") nil)
         (match (iommu-attach-gate caps)
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (iommu-ctx-set-plan ctx (res/Err e) nil))
           ((res/Ok max-addr)
            (if (not (four-tables-ok-p rt-base 4096 iqa-base 4096 irta-base 4096 status-paddr 4096
                                       rmrrs fw-reserved ram-ranges table-pool max-addr))
-             (res/Err "ERR_RIGHTS")
+             (iommu-ctx-set-plan ctx (res/Err "ERR_RIGHTS") nil)
              (match (iommu-validate-rmrrs rmrrs fw-reserved ram-ranges max-addr)
-               ((res/Err e) (res/Err e))
+               ((res/Err e) (iommu-ctx-set-plan ctx (res/Err e) nil))
                ((res/Ok _)
                 (let* ((drd (iommucaps-drd caps))
                        (dwd (iommucaps-dwd caps))
@@ -705,44 +737,41 @@
                        (trngs (list (make-iommurange rt-base 4096) (make-iommurange iqa-base 4096)
                                     (make-iommurange irta-base 4096) (make-iommurange status-paddr 4096)))
                        (u (make-iommuunit unit-id seg (IOMMU-VTD) caps max-addr status-paddr attempt-id pdig nbops trngs nil bounce
-                                          nil nil nil nil nil nil nil rmrrs nil (map) (map) (map) nil nil 1 2 5 0))
-                       (ctx2 (make-iommuexecctx (fx+ attempt-id 1) (iommuexecctx-consumed ctx))))
-                  (res/Ok (cons (make-iommuplan u ops bops) ctx2)))))))))))
+                                          nil nil nil nil nil nil nil rmrrs nil (map) (map) (map) nil nil 1 2 5 0)))
+                  (iommu-ctx-set-plan ctx (res/Ok (make-iommuplan u ops bops)) t))))))))))
 
-  ;; Intel VT-d inherited takeover (Sections 7.1, 13.1): requires GSTS.TES=1, verified blocking inherited
-  ;; tables (refuses DMA_CTRL_PLATFORM_OPT_IN_FLAG alone), and kernel-owned table-pool allocations;
-  ;; allocates a monotonic attempt-id from ctx and returns (IommuPlan . next-ctx).
+  ;; Intel VT-d inherited takeover (Sections 7.1, 13.1): consumes affine ctx, allocates a monotonic attempt-id
+  ;; on success, and returns the updated IommuExecCtx (inspect plan Result via iommu-ctx-plan).
   (def iommu-vtd-inherited-takeover ((unit-id i64) (seg i64) (caps IommuCaps) (inh VtdInherited)
                                      (rmrrs (list IommuRmrr)) (fw-reserved (list IommuRange))
                                      (ram-ranges (list IommuRange)) (table-pool (list IommuRange))
                                      (rt-base i64) (iqa-base i64) (irta-base i64) (status-paddr i64)
-                                     (ctx IommuExecCtx))
-      -> (res/Result (pair IommuPlan IommuExecCtx) str)
+                                     (ctx IommuExecCtx)) -> IommuExecCtx
     (let* ((gsts (vtdinherited-gsts inh))
            (attempt-id (iommuexecctx-next-attempt ctx))
            (tes-on (fx= (fxand gsts (VTD-GCMD-TE)) (VTD-GCMD-TE)))
            (ires-on (fx= (fxand gsts (VTD-GCMD-IRE)) (VTD-GCMD-IRE)))
            (qies-on (fx= (fxand gsts (VTD-GCMD-QIE)) (VTD-GCMD-QIE))))
       (cond
-        ((not (and (fx>= unit-id 1) (inr seg 0 65535) (fx> attempt-id 0) (fx= (iommucaps-kind caps) (IOMMU-VTD)))) (res/Err "ERR_ARG"))
-        ((not tes-on) (res/Err "ERR_STATE"))
-        ((vtdinherited-dmar-opt-in-only inh) (res/Err "ERR_RIGHTS"))
-        ((not (vtdinherited-tables-block-non-rmrr inh)) (res/Err "ERR_RIGHTS"))
+        ((not (and (fx>= unit-id 1) (inr seg 0 65535) (fx> attempt-id 0) (fx= (iommucaps-kind caps) (IOMMU-VTD))))
+         (iommu-ctx-set-plan ctx (res/Err "ERR_ARG") nil))
+        ((not tes-on) (iommu-ctx-set-plan ctx (res/Err "ERR_STATE") nil))
+        ((vtdinherited-dmar-opt-in-only inh) (iommu-ctx-set-plan ctx (res/Err "ERR_RIGHTS") nil))
+        ((not (vtdinherited-tables-block-non-rmrr inh)) (iommu-ctx-set-plan ctx (res/Err "ERR_RIGHTS") nil))
         (t
          (match (iommu-attach-gate caps)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (iommu-ctx-set-plan ctx (res/Err e) nil))
            ((res/Ok max-addr)
             (if (not (four-tables-ok-p rt-base 4096 iqa-base 4096 irta-base 4096 status-paddr 4096
                                        rmrrs fw-reserved ram-ranges table-pool max-addr))
-              (res/Err "ERR_RIGHTS")
+              (iommu-ctx-set-plan ctx (res/Err "ERR_RIGHTS") nil)
               (match (iommu-validate-rmrrs rmrrs fw-reserved ram-ranges max-addr)
-                ((res/Err e) (res/Err e))
+                ((res/Err e) (iommu-ctx-set-plan ctx (res/Err e) nil))
                 ((res/Ok _)
-                 (let ((ctx2 (make-iommuexecctx (fx+ attempt-id 1) (iommuexecctx-consumed ctx))))
-                   (match (build-vtd-takeover-plan unit-id seg caps inh rmrrs max-addr rt-base iqa-base irta-base
-                                                   status-paddr attempt-id ires-on qies-on)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok pl) (res/Ok (cons pl ctx2))))))))))))))
+                 (match (build-vtd-takeover-plan unit-id seg caps inh rmrrs max-addr rt-base iqa-base irta-base
+                                                 status-paddr attempt-id ires-on qies-on)
+                   ((res/Err e) (iommu-ctx-set-plan ctx (res/Err e) nil))
+                   ((res/Ok pl) (iommu-ctx-set-plan ctx (res/Ok pl) t))))))))))))
 
   ;; Assemble ordered VT-d inherited takeover logical ops and matching executable MMIO/QI BusOps.
   ;; Never emits IopReleaseInheritedTables before iommu-ack-bringup verifies completion!
@@ -818,10 +847,8 @@
       (t (res/Ok nil))))
 
   ;; Commit IOMMU enablement ONLY ONCE after verifying a plan-execution-bound hardware receipt (Section 7.3)
-  ;; against monotonic execution context ctx: checks attempt-id was allocated by ctx and is unconsumed, then
-  ;; marks it consumed in the returned (IommuUnit . next-ctx).
-  (def iommu-ack-bringup ((ctx IommuExecCtx) (u IommuUnit) (rcpt IommuBringupReceipt))
-      -> (res/Result (pair IommuUnit IommuExecCtx) str)
+  ;; against affine ctx: rejects unallocated or already-consumed attempt IDs (ERR_STALE) and consumes ctx.
+  (def iommu-ack-bringup ((ctx IommuExecCtx) (u IommuUnit) (rcpt IommuBringupReceipt)) -> IommuExecCtx
     (let* ((st (iommubringupreceipt-status-reg rcpt))
            (aux (iommubringupreceipt-aux-reg rcpt))
            (att (iommuunit-attempt-id u))
@@ -831,8 +858,9 @@
            (exp-qt (if is-vtd (fx* (fxand (iommuunit-q-tail u) 255) 16) (iommuunit-q-tail u)))
            (exp-ws (if is-vtd (iommuunit-inv-seq u) exp-qt)))
       (cond
-        ((or (iommuunit-enabled u) (iommuunit-admit-disabled u)) (res/Err "ERR_STATE"))
-        ((not (and (fx>= nxt 1) (fx> att 0) (fx< att nxt) (not (member att cons-ids))
+        ((or (iommuunit-enabled u) (iommuunit-admit-disabled u)) (iommu-ctx-set-unit ctx (res/Err "ERR_STATE") 0))
+        ((member att cons-ids) (iommu-ctx-set-unit ctx (res/Err "ERR_STALE") 0))
+        ((not (and (fx>= nxt 1) (fx> att 0) (fx< att nxt)
                    (fx= (iommubringupreceipt-unit-id rcpt) (iommuunit-unit-id u))
                    (fx= (iommubringupreceipt-kind rcpt) (iommuunit-kind u))
                    (fx= (iommubringupreceipt-plan-seq rcpt) (iommuunit-inv-seq u))
@@ -844,34 +872,34 @@
                    (fx= (iommubringupreceipt-q-head rcpt) exp-qt)
                    (fx= (iommubringupreceipt-q-tail rcpt) exp-qt)
                    (fx= (iommubringupreceipt-wait-status rcpt) exp-ws)))
-         (res/Err "ERR_STATE"))
+         (iommu-ctx-set-unit ctx (res/Err "ERR_STATE") 0))
         ((and is-vtd (not (fx= (iommubringupreceipt-status-paddr rcpt) (iommuunit-status-paddr u))))
-         (res/Err "ERR_RIGHTS"))
+         (iommu-ctx-set-unit ctx (res/Err "ERR_RIGHTS") 0))
         ((and (iommuunit-inherited-takeover u) (not (iommubringupreceipt-inherited-verified rcpt)))
-         (res/Err "ERR_RIGHTS"))
+         (iommu-ctx-set-unit ctx (res/Err "ERR_RIGHTS") 0))
         (is-vtd
          (let ((req (fxor (VTD-GCMD-TE) (fxor (VTD-GCMD-IRE) (fxor (VTD-GCMD-QIE)
                       (fxor (VTD-GSTS-RTPS) (VTD-GSTS-IRTPS)))))))
            (if (and (fx= (fxand st req) req)
                     (fx= (fxand st (VTD-GSTS-CFIS)) 0)
                     (fx= (fxand aux (fxor (VTD-PMEN-EPM) (VTD-PMEN-PRS))) 0))
-             (res/Ok (cons (iommuunit-with-q-inflight
-                             (iommuunit-with-pmen-disabled
-                               (iommuunit-with-qi-enabled
-                                 (iommuunit-with-cfi-blocked
-                                   (iommuunit-with-ir-enabled
-                                     (iommuunit-with-enabled u t) t) t) t) t) 0)
-                           (make-iommuexecctx nxt (cons att cons-ids))))
-             (res/Err "ERR_STATE"))))
+             (iommu-ctx-set-unit ctx
+               (res/Ok (iommuunit-with-q-inflight
+                         (iommuunit-with-pmen-disabled
+                           (iommuunit-with-qi-enabled
+                             (iommuunit-with-cfi-blocked
+                               (iommuunit-with-ir-enabled
+                                 (iommuunit-with-enabled u t) t) t) t) t) 0)) att)
+             (iommu-ctx-set-unit ctx (res/Err "ERR_STATE") 0))))
         (t
          (let ((cr0-req (fxor (SMMU-CR0-SMMUEN) (fxor (SMMU-CR0-CMDQEN) (SMMU-CR0-EVENTQEN)))))
            (if (and (fx= (fxand st cr0-req) cr0-req)
                     (fx= (fxand aux (SMMU-GBPA-UPDATE)) 0)
                     (fx= (fxand aux (SMMU-GBPA-ABORT)) (SMMU-GBPA-ABORT)))
-             (res/Ok (cons (iommuunit-with-q-inflight
-                             (iommuunit-with-pmen-disabled (iommuunit-with-enabled u t) t) 0)
-                           (make-iommuexecctx nxt (cons att cons-ids))))
-             (res/Err "ERR_STATE")))))))
+             (iommu-ctx-set-unit ctx
+               (res/Ok (iommuunit-with-q-inflight
+                         (iommuunit-with-pmen-disabled (iommuunit-with-enabled u t) t) 0)) att)
+             (iommu-ctx-set-unit ctx (res/Err "ERR_STATE") 0)))))))
 
   ;; Find matching RMRR entry for (seg, rid), or None.
   (def- find-rmrr-seg-rid ((rs (list IommuRmrr)) (seg i64) (rid i64)) -> (res/Option IommuRmrr)
@@ -1042,17 +1070,17 @@
 
   ;; Arm SMMUv3 exact bring-up sequence (Sections 7.1 & 7.3) with real hardware stream-table/queue byte
   ;; footprints, kernel-owned table-pool validation, CR1/CR2-bound plan digest, architectural CFGI_ALL
-  ;; (RANGE=31) and CS=SIG_NONE CMD_SYNC; allocates monotonic attempt-id from ctx and returns (IommuPlan . next-ctx).
+  ;; (RANGE=31) and CS=SIG_NONE CMD_SYNC; consumes affine ctx and returns updated IommuExecCtx.
   (def iommu-smmu-bringup ((unit-id i64) (seg i64) (caps IommuCaps) (inherited-enabled bool)
                            (ram-ranges (list IommuRange)) (table-pool (list IommuRange))
                            (strtab-base i64) (cmdq-base i64)
                            (eventq-base i64) (status-paddr i64) (cr1 i64) (cr2 i64)
-                           (ctx IommuExecCtx)) -> (res/Result (pair IommuPlan IommuExecCtx) str)
+                           (ctx IommuExecCtx)) -> IommuExecCtx
     (let ((attempt-id (iommuexecctx-next-attempt ctx)))
       (if (not (and (fx>= unit-id 1) (inr seg 0 65535) (fx> attempt-id 0) (fx= (iommucaps-kind caps) (IOMMU-SMMUV3))))
-        (res/Err "ERR_ARG")
+        (iommu-ctx-set-plan ctx (res/Err "ERR_ARG") nil)
         (match (iommu-attach-gate caps)
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (iommu-ctx-set-plan ctx (res/Err e) nil))
           ((res/Ok max-addr)
            (let* ((two-lvl (iommu-smmu-stream-2level-p (iommucaps-sidsize caps)))
                   (st-bytes (iommu-smmu-strtab-bytes (iommucaps-sidsize caps) two-lvl))
@@ -1061,7 +1089,7 @@
              (if (not (and (four-tables-ok-p strtab-base st-bytes cmdq-base cq-bytes eventq-base eq-bytes
                                              status-paddr 4096 nil nil ram-ranges table-pool max-addr)
                            (inr cr1 0 4294967295) (inr cr2 0 4294967295)))
-               (res/Err "ERR_RIGHTS")
+               (iommu-ctx-set-plan ctx (res/Err "ERR_RIGHTS") nil)
                (let* ((bounce (not (iommucaps-sync-qualified caps)))
                       (el2 (iommucaps-el2-tlbi caps))
                       (q-cnt (if el2 4 3))
@@ -1122,9 +1150,8 @@
                                    (make-iommurange eventq-base eq-bytes) (make-iommurange status-paddr 4096)))
                       (u (make-iommuunit unit-id seg (IOMMU-SMMUV3) caps max-addr status-paddr attempt-id pdig nbops trngs
                                          inherited-enabled bounce nil nil nil nil nil nil
-                                         two-lvl nil nil (map) (map) (map) nil nil 1 1 q-cnt 0))
-                      (ctx2 (make-iommuexecctx (fx+ attempt-id 1) (iommuexecctx-consumed ctx))))
-                 (res/Ok (cons (make-iommuplan u ops bops) ctx2))))))))))
+                                         two-lvl nil nil (map) (map) (map) nil nil 1 1 q-cnt 0)))
+                 (iommu-ctx-set-plan ctx (res/Ok (make-iommuplan u ops bops)) t)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Runtime Group Attach, Root-5 Mapping, Multi-Page Unmap, Teardown & Faults
