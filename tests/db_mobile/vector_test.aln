@@ -763,6 +763,75 @@
               (chk "post-group forced GC churn confirms >= 16 MiB small-object co-resident DB headroom"
                    (and (fx> (force-gc-churn 2000 0) 0) (fx= (len ballast) 4096) (ballast-content-p ballast)))))))
 
+;; Insert n deterministic pseudo-random 4-D vectors for huge-ef overflow recall testing (tail-rec).
+(def- insert-rand-4d ((i i64) (n i64) (seed i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (if (fx> i n)
+    (res/Ok vs)
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (s3 (fxand (fx+ (fx* s2 1103515245) 12345) 2147483647))
+           (s4 (fxand (fx+ (fx* s3 1103515245) 12345) 2147483647))
+           (v (v4 (f64 (fx- (fxmod s1 2000) 1000)) (f64 (fx- (fxmod s2 2000) 1000))
+                  (f64 (fx- (fxmod s3 2000) 1000)) (f64 (fx- (fxmod s4 2000) 1000)))))
+      (match (vc/vec-put vs i v (vc/make-vectoken i 1))
+        ((res/Err e) (res/Err e))
+        ((res/Ok vs1) (insert-rand-4d (fx+ i 1) n s4 vs1))))))
+
+;; Verify `vec-search` with `ef` matches exact top-1 across queries i..n (tail-rec).
+(def- huge-ef-exact-loop ((vs vc/VecSidecar) (i i64) (n i64) (ef i64)) -> bool
+  (if (fx> i n)
+    t
+    (let ((q (v4 (f64 (fx- (fx* i 37) 500)) (f64 (fx- (fx* i 71) 700))
+                 (f64 (fx- (fx* i 113) 900)) (f64 (fx- (fx* i 19) 200)))))
+      (match (vc/vec-search vs q 1 64 t nil)
+        ((res/Err _) nil)
+        ((res/Ok he)
+         (match (vc/vec-search vs q 1 ef nil nil)
+           ((res/Err _) nil)
+           ((res/Ok ha)
+            (if (hits-bit-eq-p he ha)
+              (huge-ef-exact-loop vs (fx+ i 1) n ef)
+              nil))))))))
+
+;; Group 7: Huge ef-search / k 61-bit overflow guards (ef = 2^59, 1e18; k = DB-I61-MAX), empty sidecar search
+;; validation, and hybrid RRF NaN/Inf/zero-k boundary checks.
+(def- g-huge-ef-k-and-edges () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (inf (f64/ 1.0 0.0))
+         (ninf (f64- 0.0 inf))
+         (i61-max (dbt/DB-I61-MAX)))
+    (and (chk "empty sidecar rejects invalid query (NaN/dim) and returns empty Ok on valid query"
+              (match (vc/vec-sidecar-new (vc/MetricL2) 4 1048576)
+                ((res/Err _) nil)
+                ((res/Ok e0)
+                 (and (fx= (err-code (vc/vec-search e0 (v4 nan 0.0 0.0 0.0) 5 64 nil nil)) 3)
+                      (fx= (err-code (vc/vec-search e0 (vec-make 3 1.0) 5 64 nil nil)) 2)
+                      (match (vc/vec-search e0 (v4 1.0 2.0 3.0 4.0) i61-max i61-max nil nil)
+                        ((res/Ok hs) (null hs))
+                        ((res/Err _) nil))))))
+         (chk "hybrid RRF rejects NaN/+Inf/-Inf rrf-k and accepts rrf-k == 0.0"
+              (and (fx= (err-code (vc/vec-hybrid-rrf (list 1) (list 1) 5 nan)) 1)
+                   (fx= (err-code (vc/vec-hybrid-rrf (list 1) (list 1) 5 inf)) 1)
+                   (fx= (err-code (vc/vec-hybrid-rrf (list 1) (list 1) 5 ninf)) 1)
+                   (match (vc/vec-hybrid-rrf (list 10 20) (list 20 30) 3 0.0)
+                     ((res/Ok hs) (and (fx= (len hs) 3) (fx= (vc/vechit-pk (car hs)) 20)
+                                       (f64= (vc/vechit-score (car hs)) 1.5)))
+                     ((res/Err _) nil))))
+         (chk "huge ef-search (2^59 / 1e18 / DB-I61-MAX) and k > n never overflow HNSW filter plan or drop recall"
+              (match (vc/vec-sidecar-new (vc/MetricL2) 4 4194304)
+                ((res/Err _) nil)
+                ((res/Ok s0)
+                 (match (insert-rand-4d 1 500 12345 s0)
+                   ((res/Err _) nil)
+                   ((res/Ok s1)
+                    (let ((sh (vc/vec-promote-delta s1)))
+                      (and (huge-ef-exact-loop sh 1 50 576460752303423488)
+                           (huge-ef-exact-loop sh 1 50 1000000000000000000)
+                           (huge-ef-exact-loop sh 1 50 i61-max)
+                           (match (vc/vec-search sh (v4 0.0 0.0 0.0 0.0) i61-max 64 nil nil)
+                             ((res/Ok hs) (fx= (len hs) 500))
+                             ((res/Err _) nil))))))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -772,4 +841,5 @@
     ((not (g-segment-codec-and-recovery)) 4)
     ((not (g-rescore-regimes-and-mutants)) 5)
     ((not (g-max-dim-partial-promote)) 6)
+    ((not (g-huge-ef-k-and-edges)) 7)
     (t 0)))

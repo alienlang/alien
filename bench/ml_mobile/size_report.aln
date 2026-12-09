@@ -11,10 +11,14 @@
 (import sh :as sh)
 (import str :as s)
 
-;; Find tool via env var or PATH.
+;; Find tool via env var (path or PATH lookup) or default PATH lookup.
 (def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
   (let ((ev (sh/getenv-or env-name "")))
-    (if (and (fx> (len ev) 0) (sh/exec-p ev)) ev (sh/sys-which bin-name))))
+    (cond
+      ((and (fx> (len ev) 0) (sh/exec-p ev)) ev)
+      ((fx> (len ev) 0)
+       (let ((w (sh/which ev))) (if (not (null w)) w (sh/sys-which bin-name))))
+      (t (sh/sys-which bin-name)))))
 
 ;; Base C11 production flags.
 (def- base-flags () -> (list str)

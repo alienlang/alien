@@ -284,7 +284,7 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeCopyLogits(
     if (!lg || vocab <= 0) {
         rc = AMPK_ERR_ARG;
         jni_set_err("logits unavailable");
-    } else if (cap < (jlong)vocab * 4) {
+    } else if ((uint64_t)vocab > (uint64_t)SIZE_MAX / 4u || cap < (jlong)vocab * 4) {
         rc = AMPK_ERR_ARG;
         jni_set_err("copyLogits dst ByteBuffer too small");
     } else {
@@ -309,7 +309,7 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeTokenBytes(
     size_t len = 0u;
     int rc = ampk_token_bytes(m, (int32_t)token, &bytes, &len);
     if (rc == AMPK_OK) {
-        if ((jlong)len > cap) rc = AMPK_ERR_ARG;
+        if (len > (size_t)cap || len > (size_t)INT32_MAX || (len > 0u && !bytes)) rc = AMPK_ERR_ARG;
         else if (len > 0u) memcpy(dst, bytes, len);
     }
     jni_release(slot);
@@ -328,7 +328,7 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeImageEmbed(
     jlong cap = (*env)->GetDirectBufferCapacity(env, rgb_buf);
     void *dst = (*env)->GetDirectBufferAddress(env, dst_buf);
     jlong dcap = (*env)->GetDirectBufferCapacity(env, dst_buf);
-    if (!ptr || cap < 0 || !dst || !ptr_aligned4(dst) || dcap < 0) {
+    if (!ptr || cap < 0 || (uint64_t)cap > (uint64_t)SIZE_MAX || !dst || !ptr_aligned4(dst) || dcap < 0) {
         jni_set_err("imageEmbed requires direct ByteBuffers (4-byte aligned dst)");
         return -AMPK_ERR_ARG;
     }
@@ -341,7 +341,7 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeImageEmbed(
     int rc = ampk_image_embed(m, (const uint8_t *)ptr, (size_t)cap, (int32_t)w, (int32_t)h_px,
                               (int32_t)stride, &emb, &dim, &err);
     if (rc == AMPK_OK) {
-        if (!emb || dim <= 0 || dcap < (jlong)dim * 4) {
+        if (!emb || dim <= 0 || (uint64_t)dim > (uint64_t)SIZE_MAX / 4u || dcap < (jlong)dim * 4) {
             rc = AMPK_ERR_ARG;
             jni_set_err("imageEmbed dst ByteBuffer too small");
         } else {
