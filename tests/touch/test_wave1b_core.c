@@ -3870,6 +3870,290 @@ static void test_r15_same_batch_async(void) {
     free(bc);
 }
 
+/* Regression coverage for am_rt_mk_vnode invariants:
+ *   1. Prior sticky ctx->trap is preserved across OOM retry (nb < bn) and OOM + VN_FAIL.
+ *   2. Peeked arena slot never exposes [saved_used, ...) to am_val_obj during validation.
+ *   3. Implicit AmVNodeObj struct padding bytes are deterministically zeroed in the frame arena.
+ *   4. NULL ctx->arena preserves INVALID > OOM precedence and fails closed with AM_ERR_OOM. */
+static void test_vnode_oom_trap_and_provenance(void) {
+    uint8_t buf[4096];
+    AmArena frame;
+    AmExecCtx ctx;
+    int err = 0;
+
+    /* Helper style vector (17 fields, auto w/h/basis, unbounded max). */
+    am_arena_init(&frame, buf, sizeof(buf), AM_ARENA_FRAME);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.arena = &frame;
+    ctx.spaces[0] = &frame;
+    ctx.nspaces = 1;
+    ctx.fuel = 100000;
+    ctx.work = 100000;
+
+    AmVal sv[17];
+    sv[0] = am_val_from_i59(-1); sv[1] = am_val_from_i59(-1);
+    for (int i = 2; i <= 10; ++i) sv[i] = am_val_from_i59(0);
+    sv[3] = am_val_from_i59(AM_Q4_COORD_MAX);
+    sv[5] = am_val_from_i59(AM_Q4_COORD_MAX);
+    sv[11] = am_val_from_i59(0); sv[12] = am_val_from_i59(0);
+    sv[13] = am_val_from_i59(-1);
+    sv[14] = am_val_from_i59(0); sv[15] = am_val_from_i59(0); sv[16] = am_val_from_i59(255);
+
+    AmVal st = am_rt_mk_vec(&ctx, sv, 17, &err);
+    REQUIRE(err == 0);
+    AmVal dead_b = am_rt_mk_pair(&ctx, am_val_from_i59(AM_EV_TAP), am_val_from_i59(0), &err);
+    AmVal b_arr[4] = { dead_b, dead_b, dead_b, dead_b };
+    AmVal binds = am_rt_mk_vec(&ctx, b_arr, 4, &err);
+    REQUIRE(err == 0);
+
+    /* Case 1a: prior sticky trap survives OOM retry when handler-0 binds shrink payload. */
+    size_t base = am_align8(sizeof(AmVNodeObj) - 8U);
+    frame.cap = frame.used + 8U + base + 16U;
+    ctx.trap = AM_ERR_UTF8;
+    AmVal args1[6] = {
+        am_val_from_i59(AM_VIEW_BUTTON), am_val_from_i59(1),
+        AM_NIL, binds, AM_NIL, st
+    };
+    AmVal vn1 = am_rt_mk_vnode(&ctx, args1, 6, &err);
+    CHECK(vn1 != AM_NIL);
+    CHECK_EQ(err, 0);
+    CHECK_EQ(ctx.trap, AM_ERR_UTF8);
+
+    /* Case 1b: prior sticky trap survives OOM + VN_FAIL(AM_ERR_INVALID). */
+    frame.used = 0;
+    frame.cap = sizeof(buf);
+    st = am_rt_mk_vec(&ctx, sv, 17, &err);
+    REQUIRE(err == 0);
+    frame.cap = frame.used + 8U;
+    ctx.trap = AM_ERR_FUEL;
+    AmVal args2[6] = {
+        am_val_from_i59(AM_VIEW_TEXT_FIELD), am_val_from_i59(1),
+        AM_NIL, AM_NIL, AM_NIL, st
+    };
+    AmVal vn2 = am_rt_mk_vnode(&ctx, args2, 6, &err);
+    CHECK(vn2 == AM_NIL);
+    CHECK_EQ(err, AM_ERR_INVALID);
+    CHECK_EQ(ctx.trap, AM_ERR_FUEL);
+
+    /* Case 2: forged pointer into stale bytes beyond saved_used is rejected. */
+    frame.used = 0;
+    frame.cap = sizeof(buf);
+    ctx.trap = 0;
+    st = am_rt_mk_vec(&ctx, sv, 17, &err);
+    AmVal pv_arr[1] = { AM_NIL };
+    AmVal pvec = am_rt_mk_vec(&ctx, pv_arr, 1, &err);
+    REQUIRE(err == 0);
+    void *future_ptr = frame.base + frame.used + 16U;
+    AmPairObj *stale = (AmPairObj *)future_ptr;
+    stale->hdr.kind_tag = AM_TAG_PAIR;
+    stale->hdr.arena_id = AM_ARENA_FRAME;
+    stale->hdr.flags = 0;
+    stale->hdr.payload_len = 16;
+    stale->car = am_val_from_i59(AM_PROP_BG_RGBA);
+    stale->cdr = am_val_from_i59(0x11223344);
+    am_vec_elems(am_val_obj(&ctx, pvec, AM_TAG_VEC))[0] = am_val_make_ptr(future_ptr, AM_TAG_PAIR);
+    AmVal args3[6] = {
+        am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(1),
+        pvec, AM_NIL, AM_NIL, st
+    };
+    AmVal vn3 = am_rt_mk_vnode(&ctx, args3, 6, &err);
+    CHECK(vn3 == AM_NIL);
+    CHECK_EQ(err, AM_ERR_INVALID);
+
+    /* Case 3: implicit AmVNodeObj padding bytes are deterministically zeroed. */
+    frame.used = 0;
+    frame.cap = sizeof(buf);
+    ctx.trap = 0;
+    memset(buf, 0xA5, sizeof(buf));
+    st = am_rt_mk_vec(&ctx, sv, 17, &err);
+    REQUIRE(err == 0);
+    AmVal args4[6] = {
+        am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(7),
+        AM_NIL, AM_NIL, AM_NIL, st
+    };
+    AmVal vn4 = am_rt_mk_vnode(&ctx, args4, 6, &err);
+    REQUIRE(vn4 != AM_NIL && err == 0);
+    const AmVNodeObj *vo = (const AmVNodeObj *)am_val_obj(&ctx, vn4, AM_TAG_VNODE);
+    REQUIRE(vo != NULL);
+    size_t pad0_off = offsetof(AmVNodeObj, lazy_max_overscan) + sizeof(vo->lazy_max_overscan);
+    for (size_t k = pad0_off; k < offsetof(AmVNodeObj, scroll_target_y_q4); ++k) {
+        CHECK_EQ(((const uint8_t *)vo)[k], 0);
+    }
+    size_t pad2_off = offsetof(AmVNodeObj, style) + sizeof(vo->style);
+    for (size_t k = pad2_off; k < offsetof(AmVNodeObj, props); ++k) {
+        CHECK_EQ(((const uint8_t *)vo)[k], 0);
+    }
+
+    /* Case 4: NULL ctx->arena preserves INVALID > OOM precedence and fails closed with AM_ERR_OOM. */
+    ctx.trap = 0;
+    ctx.arena = NULL;
+    AmVal args5_bad[6] = {
+        am_val_from_i59(AM_VIEW_TEXT_FIELD), am_val_from_i59(1),
+        AM_NIL, AM_NIL, AM_NIL, st
+    };
+    AmVal vn5_bad = am_rt_mk_vnode(&ctx, args5_bad, 6, &err);
+    CHECK(vn5_bad == AM_NIL);
+    CHECK_EQ(err, AM_ERR_INVALID);
+    ctx.trap = 0;
+    AmVal vn5 = am_rt_mk_vnode(&ctx, args4, 6, &err);
+    CHECK(vn5 == AM_NIL);
+    CHECK_EQ(err, AM_ERR_OOM);
+}
+
+/* am_rt_const_str's O(1) code_slot cache is valid only while ctx->spaces[3] is that slot's str_arena: with a stale
+ * cache (customized spaces holding the other slot) the literal must be interned into the slot that is actually
+ * dereferenceable through ctx->spaces, so the returned AmVal passes provenance. */
+static void test_const_str_slot_guard(void) {
+    AmApp *app = (AmApp *)calloc(1, sizeof(AmApp));
+    REQUIRE(app != NULL);
+    static uint8_t fbuf[1024], s0buf[256], s1buf[256];
+    AmVal strs0[4] = { 0 }, strs1[4] = { 0 };
+    app->cfg.bc_max_strs = 4;
+    for (int i = 0; i < 2; ++i) {
+        app->code[i].loaded = true;
+        app->code[i].is_aot = true;
+    }
+    app->code[0].strs = strs0;
+    app->code[1].strs = strs1;
+    am_arena_init(&app->code[0].str_arena, s0buf, sizeof(s0buf), AM_ARENA_CODE);
+    am_arena_init(&app->code[1].str_arena, s1buf, sizeof(s1buf), AM_ARENA_CODE);
+    AmArena frame, nur, old;
+    am_arena_init(&frame, fbuf, sizeof(fbuf), AM_ARENA_FRAME);
+    am_arena_init(&nur, NULL, 0, AM_ARENA_STATE_0);
+    am_arena_init(&old, NULL, 0, AM_ARENA_OLD_0);
+    AmExecCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.app = app;
+    ctx.arena = &frame;
+    ctx.fuel = 1000;
+    ctx.work = 1000;
+    ctx.spaces[0] = &frame;
+    ctx.spaces[1] = &nur;
+    ctx.spaces[2] = &old;
+    ctx.spaces[3] = &app->code[1].str_arena;
+    ctx.nspaces = 4;
+    ctx.code_slot = &app->code[0];   /* stale cache: spaces[3] belongs to code[1] */
+    int err = -99;
+    AmVal v = am_rt_const_str(&ctx, 0, (const uint8_t *)"ab", 2, &err);
+    CHECK_EQ(err, 0);
+    const uint8_t *p = NULL;
+    uint32_t l = 0;
+    CHECK(am_val_get_str(&ctx, v, &p, &l) && l == 2U && memcmp(p, "ab", 2) == 0);
+    CHECK(strs1[0] == v);
+    CHECK(strs0[0] == 0U);
+    free(app);
+}
+
+/* Non-OOM commit with dropped dead binds (handler 0): the VNode payload and arena->used must shrink to the exact
+ * live-bind footprint, so no slack (unwritten) bytes stay inside [base, base + used). */
+static void test_vnode_dead_bind_commit(void) {
+    static uint8_t buf[4096];
+    AmArena frame;
+    am_arena_init(&frame, buf, sizeof(buf), AM_ARENA_FRAME);
+    AmExecCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.arena = &frame;
+    ctx.spaces[0] = &frame;
+    ctx.nspaces = 1;
+    ctx.fuel = 100000;
+    ctx.work = 100000;
+    int err = 0;
+    AmVal live = am_rt_mk_pair(&ctx, am_val_from_i59(AM_EV_TAP), am_val_from_i59(5), &err);
+    AmVal dead = am_rt_mk_pair(&ctx, am_val_from_i59(AM_EV_LONG_PRESS), am_val_from_i59(0), &err);
+    AmVal b_arr[4] = { dead, live, dead, dead };
+    AmVal binds = am_rt_mk_vec(&ctx, b_arr, 4, &err);
+    REQUIRE(err == 0);
+    size_t before = frame.used;
+    AmVal args[4] = { am_val_from_i59(AM_VIEW_BUTTON), am_val_from_i59(3), AM_NIL, binds };
+    AmVal vn = am_rt_mk_vnode(&ctx, args, 4, &err);
+    REQUIRE(vn != AM_NIL && err == 0);
+    const AmVNodeObj *vo = (const AmVNodeObj *)am_val_obj(&ctx, vn, AM_TAG_VNODE);
+    REQUIRE(vo != NULL);
+    size_t base = am_align8(sizeof(AmVNodeObj) - 8U);
+    CHECK_EQ(vo->bind_count, 1);
+    CHECK_EQ(vo->hdr.payload_len, base + sizeof(AmBindEntry));
+    CHECK_EQ(frame.used - before, 8U + base + sizeof(AmBindEntry));
+}
+
+/* Peek-path commit guards in am_rt_mk_vnode: the capacity check counts the 8-byte header, the header is
+ * written in full over stale arena bytes (kind_tag, arena_id, flags, payload_len), and a NULL arena with
+ * dropped dead binds fails closed with AM_ERR_OOM instead of allocating through the NULL arena. */
+static void test_vnode_peek_commit_guards(void) {
+    static uint8_t buf[4096];
+    AmArena frame;
+    am_arena_init(&frame, buf, sizeof(buf), 3U);
+    AmExecCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.arena = &frame;
+    ctx.spaces[0] = &frame;
+    ctx.nspaces = 1;
+    ctx.fuel = 100000;
+    ctx.work = 100000;
+    int err = 0;
+    AmVal live = am_rt_mk_pair(&ctx, am_val_from_i59(AM_EV_TAP), am_val_from_i59(5), &err);
+    AmVal dead = am_rt_mk_pair(&ctx, am_val_from_i59(AM_EV_LONG_PRESS), am_val_from_i59(0), &err);
+    AmVal b_arr[2] = { dead, live };
+    AmVal binds = am_rt_mk_vec(&ctx, b_arr, 2, &err);
+    REQUIRE(err == 0);
+    size_t mark = frame.used;
+    size_t base = am_align8(sizeof(AmVNodeObj) - 8U);
+    AmVal sp[2] = { am_val_from_i59(AM_VIEW_SPACER), am_val_from_i59(7) };
+
+    /* Payload fits but the header does not: OOM, arena untouched. */
+    memset(buf + mark, 0xA5, sizeof(buf) - mark);
+    frame.cap = mark + base;
+    ctx.trap = 0;
+    AmVal v = am_rt_mk_vnode(&ctx, sp, 2, &err);
+    CHECK(v == AM_NIL);
+    CHECK_EQ(err, AM_ERR_OOM);
+    CHECK_EQ(frame.used, mark);
+    size_t dirty = 0;
+    for (size_t k = mark; k < mark + base + 8U; ++k) dirty += (buf[k] != 0xA5U);
+    CHECK_EQ(dirty, 0U);
+
+    /* Exact fit over stale bytes: every header field is written and the node passes provenance. */
+    frame.cap = mark + 8U + base;
+    ctx.trap = 0;
+    v = am_rt_mk_vnode(&ctx, sp, 2, &err);
+    REQUIRE(v != AM_NIL && err == 0);
+    CHECK_EQ(frame.used, frame.cap);
+    const AmObjHdr *h = (const AmObjHdr *)(const void *)(buf + mark);
+    CHECK_EQ(h->kind_tag, AM_TAG_VNODE);
+    CHECK_EQ(h->arena_id, 3U);
+    CHECK_EQ(h->flags, 0U);
+    CHECK_EQ(h->payload_len, base);
+    CHECK(am_val_obj(&ctx, v, AM_TAG_VNODE) == (const void *)h);
+
+    /* NULL arena with a dropped dead bind: fails closed with OOM. */
+    frame.cap = sizeof(buf);
+    ctx.arena = NULL;
+    ctx.trap = 0;
+    AmVal bt[4] = { am_val_from_i59(AM_VIEW_BUTTON), am_val_from_i59(8), AM_NIL, binds };
+    v = am_rt_mk_vnode(&ctx, bt, 4, &err);
+    CHECK(v == AM_NIL);
+    CHECK_EQ(err, AM_ERR_OOM);
+
+    /* Cold retry over stale bytes: the full 2-bind node does not fit but the exact 1-live-bind node does, so the
+     * out-of-line path allocates it; its implicit padding bytes must be zeroed exactly as on the hot path. */
+    ctx.arena = &frame;
+    frame.used = mark;
+    memset(buf + mark, 0xA5, sizeof(buf) - mark);
+    frame.cap = mark + 8U + base + am_align8(sizeof(AmBindEntry));
+    ctx.trap = 0;
+    v = am_rt_mk_vnode(&ctx, bt, 4, &err);
+    REQUIRE(v != AM_NIL && err == 0);
+    CHECK_EQ(frame.used, frame.cap);
+    const AmVNodeObj *so = (const AmVNodeObj *)am_val_obj(&ctx, v, AM_TAG_VNODE);
+    REQUIRE(so != NULL);
+    CHECK_EQ(so->bind_count, 1);
+    size_t stale_pad = 0;
+    size_t sp0 = offsetof(AmVNodeObj, lazy_max_overscan) + sizeof(so->lazy_max_overscan);
+    for (size_t k = sp0; k < offsetof(AmVNodeObj, scroll_target_y_q4); ++k) stale_pad += (((const uint8_t *)so)[k] != 0U);
+    size_t sp2 = offsetof(AmVNodeObj, style) + sizeof(so->style);
+    for (size_t k = sp2; k < offsetof(AmVNodeObj, props); ++k) stale_pad += (((const uint8_t *)so)[k] != 0U);
+    CHECK_EQ(stale_pad, 0U);
+}
+
 int main(void) {
     printf("am_app_required_bytes = %zu\n", am_app_required_bytes());
     test_lis_kernel();
@@ -3909,6 +4193,14 @@ int main(void) {
     printf("[ok] R15 regressions: viewport envelope, AMST scratch, async admission, u32 event slots\n");
     test_r15_same_batch_async();
     printf("[ok] R15 Neon HIGH-1: same-batch completions cannot consume undelivered effects\n");
+    test_vnode_oom_trap_and_provenance();
+    printf("[ok] VNode OOM sticky-trap, provenance & deterministic padding regressions\n");
+    test_const_str_slot_guard();
+    printf("[ok] am_rt_const_str stale code_slot cache falls back to the spaces scan\n");
+    test_vnode_dead_bind_commit();
+    printf("[ok] VNode dead-bind commit shrinks payload and arena->used exactly\n");
+    test_vnode_peek_commit_guards();
+    printf("[ok] VNode peek-path capacity, header and NULL-arena commit guards\n");
     printf("%s: %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

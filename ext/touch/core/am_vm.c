@@ -97,8 +97,9 @@ AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
     if (ctx != NULL && (app = ctx->app) != NULL) {
         AmCodeSlot *slot = NULL;
         /* O(1) fast path for standard turns set up via am_ctx_setup / ctx_use_staged
-         * (frame + nursery + old + at most 1 code str_arena => nspaces <= 4). */
-        if (ctx->code_slot != NULL && ctx->nspaces <= 4U) {
+         * (frame + nursery + old + active code str_arena => nspaces == 4). */
+        if (ctx->code_slot != NULL && ctx->nspaces == 4U &&
+            ctx->spaces[3] == &((AmCodeSlot *)ctx->code_slot)->str_arena) {
             slot = (AmCodeSlot *)ctx->code_slot;
         } else {
             const AmArena *sa0 = &app->code[0].str_arena;
@@ -837,12 +838,26 @@ vn_fill_body(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
     return AM_OK;
 }
 
-/* Cold OOM fallback kept out-of-line so hot am_rt_mk_vnode avoids a 1.5 KiB stack frame. */
+/* Zero implicit AmVNodeObj struct padding bytes so arena memory stays deterministic. */
+static inline void vn_zero_padding(AmVNodeObj *vn) {
+    size_t pad0_off = offsetof(AmVNodeObj, lazy_max_overscan) + sizeof(vn->lazy_max_overscan);
+    if (offsetof(AmVNodeObj, scroll_target_y_q4) > pad0_off) {
+        am_memset((uint8_t *)vn + pad0_off, 0, offsetof(AmVNodeObj, scroll_target_y_q4) - pad0_off);
+    }
+    size_t pad2_off = offsetof(AmVNodeObj, style) + sizeof(vn->style);
+    if (offsetof(AmVNodeObj, props) > pad2_off) {
+        am_memset((uint8_t *)vn + pad2_off, 0, offsetof(AmVNodeObj, props) - pad2_off);
+    }
+}
+
+/* Cold path for a NULL or full arena, kept out-of-line so hot am_rt_mk_vnode avoids a 1.5 KiB stack
+ * frame. It validates into stack scratch first (INVALID > OOM precedence) and never clears a prior
+ * sticky ctx->trap: OOM is raised only once the node is known not to fit. */
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((noinline))
 #endif
-static AmVal mk_vnode_oom_slow(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
-                               uint32_t profile, uint8_t k, int64_t key,
+static AmVal mk_vnode_oom_slow(AmExecCtx *ctx, AmArena *fa, uintptr_t s0_base, size_t s0_used,
+                               uint8_t s0_aid, uint32_t profile, uint8_t k, int64_t key,
                                const AmVal *pv, uint32_t pn, const AmVal *bv, uint32_t bn,
                                const AmVal *cv, uint32_t cn, AmVal arg_style, AmVal arg_extra,
                                size_t base, size_t props_al, int *err) {
@@ -852,13 +867,9 @@ static AmVal mk_vnode_oom_slow(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used
     VnParsedMeta m;
     int frc = vn_fill_body(ctx, s0_base, s0_used, s0_aid, profile, k, pv, pn, bv, bn, arg_style, arg_extra,
                            oom_props, oom_binds, &oom_style, &m);
-    if (frc != AM_OK) {
-        ctx->trap = 0;
-        return rt_err(ctx, err, frc);
-    }
+    if (frc != AM_OK) return rt_err(ctx, err, frc);
     size_t exact_binds = am_align8((size_t)m.nb * sizeof(AmBindEntry));
-    if (m.nb >= bn) return rt_err(ctx, err, AM_ERR_OOM);
-    ctx->trap = 0;
+    if (m.nb >= bn || fa == NULL) return rt_err(ctx, err, AM_ERR_OOM);
     AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VNODE, base + props_al + exact_binds + 8U * (size_t)cn, err);
     if (h == NULL) return AM_NIL;
     AmVNodeObj *vn = (AmVNodeObj *)h;
@@ -882,6 +893,7 @@ static AmVal mk_vnode_oom_slow(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used
     vn->scroll_target_y_q4 = m.jtarget;
     vn->scroll_jump_seq = m.jseq;
     vn->_pad1 = 0;
+    vn_zero_padding(vn);
     vn->props = props;
     vn->binds = binds;
     vn->children = (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds);
@@ -945,10 +957,16 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     size_t binds_raw = (size_t)bn * sizeof(AmBindEntry);
     size_t binds_al = am_align8(binds_raw);
     size_t payload = base + props_al + binds_al + 8U * (size_t)cn;
-    size_t saved_used = ctx->arena->used;
-    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VNODE, payload, err);
+    /* Peek at the slot without bumping arena->used: the region stays outside [base, base + used) while the
+     * inputs are validated, so no forged AmVal can pass am_arena_contains into it. A NULL or full arena takes
+     * the stack-scratch path, keeping INVALID > OOM precedence; the OOM trap is raised only once that path
+     * knows the node cannot fit, so a prior sticky trap is never touched. */
+    AmArena *fa = ctx->arena;
+    size_t saved_used = (fa != NULL) ? fa->used : 0U;
+    AmObjHdr *h = (fa != NULL && 8U + payload <= fa->cap - saved_used)
+                      ? (AmObjHdr *)(void *)(fa->base + saved_used) : NULL;
     if (h == NULL) {
-        return mk_vnode_oom_slow(ctx, s0_base, s0_used, s0_aid, profile, k, key, pv, pn, bv, bn, cv, cn,
+        return mk_vnode_oom_slow(ctx, fa, s0_base, s0_used, s0_aid, profile, k, key, pv, pn, bv, bn, cv, cn,
                                  arg_style, arg_extra, base, props_al, err);
     }
     AmVNodeObj *vn = (AmVNodeObj *)h;
@@ -957,16 +975,14 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     VnParsedMeta m;
     int frc = vn_fill_body(ctx, s0_base, s0_used, s0_aid, profile, k, pv, pn, bv, bn, arg_style, arg_extra,
                            props, binds, &vn->style, &m);
-    if (frc != AM_OK) {
-        ctx->arena->used = saved_used;
-        return rt_err(ctx, err, frc);
-    }
+    if (frc != AM_OK) return rt_err(ctx, err, frc);
     size_t exact_binds = (bn != 0U) ? am_align8((size_t)m.nb * sizeof(AmBindEntry)) : 0U;
-    if (exact_binds < binds_al) {
-        size_t shrink = binds_al - exact_binds;
-        h->payload_len = (uint32_t)(payload - shrink);
-        ctx->arena->used -= shrink;
-    }
+    size_t exact_payload = base + props_al + exact_binds + 8U * (size_t)cn;
+    h->kind_tag = AM_TAG_VNODE;
+    h->arena_id = fa->arena_id;
+    h->flags = 0;
+    h->payload_len = (uint32_t)exact_payload;
+    fa->used = saved_used + 8U + exact_payload;
     vn->kind = k;
     vn->prop_count = (uint8_t)m.np;
     vn->bind_count = (uint8_t)m.nb;
@@ -982,6 +998,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     vn->scroll_target_y_q4 = m.jtarget;
     vn->scroll_jump_seq = m.jseq;
     vn->_pad1 = 0;
+    vn_zero_padding(vn);
     vn->props = props;
     vn->binds = binds;
     vn->children = (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds);
