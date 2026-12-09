@@ -23,13 +23,14 @@
     simspislave-wip simspislave-cfg simspislave-prot simspislave-pg-sz simspislave-spare-sz
     simspislave-pages simspislave-ecc-map simspislave-loaded-page simspislave-loaded-sr
     simspislave-frame-tx simspislave-frame-rx simspislave-rx-pos simspislave-forbidden-ops
-    SimGpioCs make-simgpiocs simgpiocs-p simgpiocs-win simgpiocs-set-off simgpiocs-clr-off
-    simgpiocs-rd-off simgpiocs-mask simgpiocs-active-high simgpiocs-is-set-clr
-    simgpiocs-level simgpiocs-force-zero
+    SimGpioCs make-simgpiocs simgpiocs-p simgpiocs-win simgpiocs-gpio-kind simgpiocs-pin
+    simgpiocs-set-off simgpiocs-clr-off simgpiocs-rd-off simgpiocs-mask simgpiocs-active-high
+    simgpiocs-is-set-clr simgpiocs-level simgpiocs-force-zero simgpiocs-is-out simgpiocs-is-afsel
     SimI2cState make-simi2cstate simi2cstate-p simi2cstate-slaves simi2cstate-nack
     simi2cstate-stretch-ticks simi2cstate-cur-addr simi2cstate-cur-reg
     simi2cstate-rem simi2cstate-is-rd simi2cstate-active simi2cstate-stop-ticks
-    simi2cstate-abrt-latched simi2cstate-require-rstart simi2cstate-stop-seen simi2cstate-wr-ta-phase
+    simi2cstate-abrt-latched simi2cstate-require-rstart simi2cstate-stop-seen
+    simi2cstate-wr-ta-phase simi2cstate-en-delay
     SimDmaState make-simdmastate simdmastate-p simdmastate-ch simdmastate-dma-offset
     simdmastate-mem simdmastate-sync-log simdmastate-started simdmastate-done
     simdmastate-err simdmastate-ticks simdmastate-halt-ticks simdmastate-active
@@ -42,9 +43,11 @@
     sim-make-sfdp sim-make-sfdp-at sim-with-fault-at sim-with-stuck-reg
     sim-uart-pl011 sim-uart-16550 sim-uart-with-rx-err sim-uart-with-dlab
     sim-gpio-pl061 sim-gpio-bcm2835 sim-gpio-with-afsel
-    sim-spi-loopback sim-spi-nor sim-spi-nand sim-spi-with-gcs sim-spi-with-gcs-zero
+    sim-spi-loopback sim-spi-nor sim-spi-nand sim-spi-nand-with-cfg
+    sim-spi-with-gcs sim-spi-with-gcs-zero sim-spi-with-gcs-input sim-spi-with-gcs-afsel
     sim-spi-with-stale-rx sim-spi-nor-with-high
     sim-i2c sim-i2c-with-stop-ticks sim-i2c-with-require-rstart sim-i2c-with-missed-handoff
+    sim-i2c-with-post-ta-stop sim-i2c-with-en-delay sim-i2c-with-rx-over sim-i2c-with-comp-param
     sim-i2c-with-stale-rx sim-i2c-with-nack
     sim-dma sim-dma-with-halt-ticks sim-dma-with-pre-active sim-dma-with-bad-id
     sim-dma-with-auto-complete
@@ -94,14 +97,14 @@
 
   ;; Separate GPIO CS window wired to an SPI controller model (win < 0 means native CS).
   (struct SimGpioCs
-    (win i64) (set-off i64) (clr-off i64) (rd-off i64) (mask i64)
-    (active-high bool) (is-set-clr bool) (level bool) (force-zero bool))
+    (win i64) (gpio-kind i64) (pin i64) (set-off i64) (clr-off i64) (rd-off i64) (mask i64)
+    (active-high bool) (is-set-clr bool) (level bool) (force-zero bool) (is-out bool) (is-afsel bool))
 
-  ;; Simulated I2C bus slaves and transfer state (delayed STOP/NACK and repeated-START tracking).
+  ;; Simulated I2C bus slaves and transfer state (delayed STOP/NACK, repeated-START, ENABLE_STATUS ack).
   (struct SimI2cState
     (slaves (map i64 str)) (nack bool) (stretch-ticks i64) (cur-addr i64) (cur-reg i64)
     (rem i64) (is-rd bool) (active bool) (stop-ticks i64) (abrt-latched bool)
-    (require-rstart bool) (stop-seen bool) (wr-ta-phase i64))
+    (require-rstart bool) (stop-seen bool) (wr-ta-phase i64) (en-delay i64))
 
   ;; Simulated ARM PL080 PrimeCell DMAC channel memory, sync log and active/halt drain state.
   (struct SimDmaState
@@ -129,11 +132,11 @@
 
   ;; Disabled GPIO CS placeholder (win = -1).
   (def- no-gcs () -> SimGpioCs
-    (make-simgpiocs -1 0 0 0 0 nil nil t nil))
+    (make-simgpiocs -1 0 0 0 0 0 0 nil nil t nil nil nil))
 
   ;; Empty I2C state placeholder.
   (def- empty-i2c () -> SimI2cState
-    (make-simi2cstate (map) nil 0 0 0 0 nil nil 0 nil nil nil 0))
+    (make-simi2cstate (map) nil 0 0 0 0 nil nil 0 nil nil nil 0 0))
 
   ;; Empty PL080 DMA state placeholder.
   (def- empty-dma () -> SimDmaState
@@ -204,14 +207,35 @@
            (regs (put (simmmio-regs m) (fx* 3 rw) 128)))
       (simbus-with-mmio bus (simmmio-with-regs m regs))))
 
-  ;; Attach a separate GPIO chip-select window to an SPI model.
+  ;; Compute lowest set bit index of positive single-bit mask (0..31).
+  (def- mask-bit-idx ((m i64) (i i64)) -> i64
+    (if (or (fx>= i 32) (not (fx= (fxand m 1) 0))) i (mask-bit-idx (fxshr m 1) (fx+ i 1))))
+
+  ;; Attach a separate GPIO chip-select window to an SPI model (defaults to output GPIO mode).
   (def sim-spi-with-gcs ((bus SimBus) (win i64) (set-off i64) (clr-off i64) (rd-off i64)
                          (mask i64) (active-high bool) (is-set-clr bool)) -> SimBus
-    (simbus-with-gcs bus (make-simgpiocs win set-off clr-off rd-off mask active-high is-set-clr (not active-high) nil)))
+    (let* ((gk (if is-set-clr 2 1))
+           (bidx (mask-bit-idx mask 0))
+           (pin (if (and is-set-clr (fx= set-off 32)) (fx+ bidx 32) bidx)))
+      (simbus-with-gcs bus
+                       (make-simgpiocs win gk pin set-off clr-off rd-off mask active-high is-set-clr
+                                       (not active-high) nil t nil))))
 
   ;; Force GPIO CS readbacks on an SPI model to return 0 (triggers CS readback verification failure).
   (def sim-spi-with-gcs-zero ((bus SimBus)) -> SimBus
     (simbus-with-gcs bus (simgpiocs-with-force-zero (simbus-gcs bus) t)))
+
+  ;; Configure GPIO CS pin as input (not output) to test SPI GPIO CS ownership refusal.
+  (def sim-spi-with-gcs-input ((bus SimBus)) -> SimBus
+    (simbus-with-gcs bus (simgpiocs-with-is-out (simbus-gcs bus) nil)))
+
+  ;; Configure GPIO CS pin in alternate-function mode to test SPI GPIO CS ownership refusal.
+  (def sim-spi-with-gcs-afsel ((bus SimBus)) -> SimBus
+    (simbus-with-gcs bus (simgpiocs-with-is-afsel (simbus-gcs bus) t)))
+
+  ;; Override SPI-NAND volatile config 0xB0 register (tests live ECC/BUF drift detection).
+  (def sim-spi-nand-with-cfg ((bus SimBus) (cfg-b i64)) -> SimBus
+    (simbus-with-slave bus (simspislave-with-cfg (simbus-slave bus) cfg-b)))
 
   ;; Attach a high-offset data window (e.g. above 16 MiB) to a SPI-NOR model.
   (def sim-spi-nor-with-high ((bus SimBus) (high-off i64) (high-data str)) -> SimBus
@@ -228,6 +252,23 @@
   ;; Configure BCM2835 BSC model to simulate a missed repeated-START handoff (DONE=1 before read START).
   (def sim-i2c-with-missed-handoff ((bus SimBus)) -> SimBus
     (simbus-with-i2c bus (simi2cstate-with-wr-ta-phase (simbus-i2c bus) -1)))
+
+  ;; Configure BCM2835 BSC model to emit STOP right after TA&&TXE is sampled and before read START.
+  (def sim-i2c-with-post-ta-stop ((bus SimBus)) -> SimBus
+    (simbus-with-i2c bus (simi2cstate-with-wr-ta-phase (simbus-i2c bus) 2)))
+
+  ;; Configure DW I2C ENABLE_STATUS disable acknowledgment delay (ticks > 0 delayed, -1 stuck enabled).
+  (def sim-i2c-with-en-delay ((bus SimBus) (ticks i64)) -> SimBus
+    (simbus-with-i2c bus (simi2cstate-with-en-delay (simbus-i2c bus) ticks)))
+
+  ;; Inject DW I2C RX_OVER raw interrupt status bit (bit 1 = 2).
+  (def sim-i2c-with-rx-over ((bus SimBus)) -> SimBus
+    (simbus-with-rx-err bus 2))
+
+  ;; Override DW I2C IC_COMP_PARAM_1 register value (bits [15:8]=RX depth-1, [23:16]=TX depth-1).
+  (def sim-i2c-with-comp-param ((bus SimBus) (val i64)) -> SimBus
+    (let ((m (simbus-mmio bus)))
+      (simbus-with-mmio bus (simmmio-with-regs m (put (simmmio-regs m) 244 val)))))
 
   ;; Pre-load stale RX FIFO bytes into an I2C model to test FIFO clear before transfer.
   (def sim-i2c-with-stale-rx ((bus SimBus) (stale str)) -> SimBus
@@ -360,17 +401,19 @@
                          (make-simregrule 24 4 3 nil) (make-simregrule 28 4 3 nil)
                          (make-simregrule 32 4 3 nil) (make-simregrule 48 4 3 t)
                          (make-simregrule 52 4 1 nil) (make-simregrule 64 4 1 nil)
-                         (make-simregrule 84 4 1 nil) (make-simregrule 96 4 1 nil)
-                         (make-simregrule 108 4 3 t) (make-simregrule 112 4 1 nil)
-                         (make-simregrule 128 4 1 nil) (make-simregrule 156 4 1 nil))
+                         (make-simregrule 72 4 1 nil) (make-simregrule 84 4 1 nil)
+                         (make-simregrule 96 4 1 nil) (make-simregrule 108 4 3 t)
+                         (make-simregrule 112 4 1 nil) (make-simregrule 128 4 1 nil)
+                         (make-simregrule 156 4 1 nil) (make-simregrule 244 4 1 nil))
                    (list (make-simregrule 0 4 3 t) (make-simregrule 4 4 3 nil)
                          (make-simregrule 8 4 3 nil) (make-simregrule 12 4 3 t)
                          (make-simregrule 16 4 3 nil) (make-simregrule 20 4 3 nil)
-                         (make-simregrule 28 4 3 t)))))
+                         (make-simregrule 28 4 3 t))))
+          (regs (if (fx= kind 1) (put (map) 244 460544) (map))))
       (make-simbus (DEV-I2C) kind 4
-                   (make-simmmio win rules (map) -1 -1 0 0 0 0 0 0 0 -1 0)
+                   (make-simmmio win rules regs -1 -1 0 0 0 0 0 0 0 -1 0)
                    "" "" 0 0 nil (no-gcs) "" (empty-slave)
-                   (make-simi2cstate slaves nack stretch-ticks 0 0 0 nil nil 1 nil nil nil 0)
+                   (make-simi2cstate slaves nack stretch-ticks 0 0 0 nil nil 1 nil nil nil 0 0)
                    (empty-dma))))
 
   ;; Construct an ARM PL080 PrimeCell DMAC channel model with all 8 Peripheral/PrimeCell IDs.
@@ -457,10 +500,11 @@
     (or (fx= op 159) (fx= op 5) (fx= op 90) (fx= op 3) (fx= op 19)
         (and (fx= op 75) (fx> (len (simspislave-uid sl)) 0))))
 
-  ;; Strict v1 read-only SPI-NAND opcode allowlist (0x9F, 0x0F, 0x13, 0x03, or 0x1F ONLY on volatile reg 0xB0).
+  ;; Strict v1 read-only SPI-NAND opcode allowlist (0x9F, 0x0F on 0xA0/0xB0/0xC0, 0x13, 0x03, or 0x1F on 0xB0).
   (def- nand-allowed-p ((op i64) (pos i64) (b1 i64)) -> bool
     (cond
-      ((or (fx= op 159) (fx= op 15) (fx= op 19) (fx= op 3)) t)
+      ((or (fx= op 159) (fx= op 19) (fx= op 3)) t)
+      ((fx= op 15) (or (fx= pos 0) (fx= b1 160) (fx= b1 176) (fx= b1 192)))
       ((fx= op 31) (or (fx= pos 0) (fx= b1 176)))
       (t nil)))
 
@@ -521,7 +565,7 @@
            (busy-rej (and (fx> (simspislave-wip sl) 0) (not (or (fx= op 15) (fx= op 159)))))
            (ok (and (not busy-rej) (nand-allowed-p op pos b1)))
            (bad-cfg (and (fx= op 31) (fx= pos 2) (fx= b1 176) (not (fx= (fxand (byte ftx 2) 194) 0))))
-           (sl1 (if (or (and (fx= pos 0) (not ok)) (and (fx= pos 1) (fx= op 31) (not ok)) bad-cfg)
+           (sl1 (if (or (and (fx= pos 0) (not ok)) (and (fx= pos 1) (or (fx= op 31) (fx= op 15)) (not ok)) bad-cfg)
                   (simspislave-with-forbidden-ops sl (fx+ (simspislave-forbidden-ops sl) 1))
                   sl))
            (sl2 (simspislave-with-frame-tx sl1 ftx)))
@@ -557,13 +601,21 @@
              (vec sl2 (if plane-ok (byte-or-ff pdata (fx+ col (fx- pos 4))) 255)))))
         (t (vec sl2 255)))))
 
-  ;; Commit staged SPI-NAND SET FEATURE 0xB0 and PAGE READ 0x13 only on CS release of complete valid frames.
+  ;; Commit staged SPI-NAND SET FEATURE 0xB0 and PAGE READ 0x13 on CS release; audit complete frame policy and start OIP.
   (def- commit-slave-release ((sl SimSpiSlave)) -> SimSpiSlave
     (let ((ftx (simspislave-frame-tx sl)))
       (if (or (not (fx= (simspislave-kind sl) (SLAVE-NAND))) (fx<= (len ftx) 0))
         sl
         (let ((op (byte ftx 0)) (n (len ftx)) (idle (fx<= (simspislave-wip sl) 0)))
           (cond
+            ((fx= op 159)
+             (if (or (fx= n 4) (fx= n 5))
+               sl
+               (simspislave-with-forbidden-ops sl (fx+ (simspislave-forbidden-ops sl) 1))))
+            ((fx= op 3)
+             (if (and idle (fx>= n 5))
+               sl
+               (simspislave-with-forbidden-ops sl (fx+ (simspislave-forbidden-ops sl) 1))))
             ((fx= op 31)
              (if (and idle (fx= n 3) (fx= (byte ftx 1) 176) (fx= (fxand (byte ftx 2) 194) 0))
                (simspislave-with-cfg sl (byte ftx 2))
@@ -572,10 +624,15 @@
              (if (and idle (fx= n 4))
                (let* ((pg (fxor (fxshl (byte ftx 1) 16) (fxor (fxshl (byte ftx 2) 8) (byte ftx 3))))
                       (sr (get-or (simspislave-ecc-map sl) pg 0)))
-                 (simspislave-with-loaded-sr (simspislave-with-loaded-page sl pg) sr))
+                 (simspislave-with-wip
+                   (simspislave-with-loaded-sr (simspislave-with-loaded-page sl pg) sr)
+                   1))
                (simspislave-with-forbidden-ops sl (fx+ (simspislave-forbidden-ops sl) 1))))
-            ((and (fx= op 15) (not (fx= n 3)))
-             (simspislave-with-forbidden-ops sl (fx+ (simspislave-forbidden-ops sl) 1)))
+            ((fx= op 15)
+             (let ((b1 (if (fx>= n 2) (byte ftx 1) 0)))
+               (if (and (fx= n 3) (or (fx= b1 160) (fx= b1 176) (fx= b1 192)))
+                 sl
+                 (simspislave-with-forbidden-ops sl (fx+ (simspislave-forbidden-ops sl) 1)))))
             (t sl))))))
 
   ;; Shift one byte through the attached SPI slave; shifting while CS is inactive returns 0xFF and ignores data.
@@ -695,11 +752,20 @@
   (def- reset-slave-frame ((sl SimSpiSlave)) -> SimSpiSlave
     (simspislave-with-rx-pos (simspislave-with-frame-rx (simspislave-with-frame-tx sl "") "") 0))
 
-  ;; Execute an MMIO read on an SPI model (including optional GPIO CS window).
+  ;; Execute an MMIO read on an SPI model (including GPIO CS window with AFSEL/DIR/GPFSEL ownership registers).
   (def- spi-rd ((bus SimBus) (m SimMmio) (w i64) (off i64)) -> (vec any)
     (let ((gcs (simbus-gcs bus)))
       (if (and (fx>= (simgpiocs-win gcs) 0) (fx= w (simgpiocs-win gcs)))
-        (let ((val (if (or (simgpiocs-force-zero gcs) (not (simgpiocs-level gcs))) 0 (simgpiocs-mask gcs))))
+        (let* ((gk (simgpiocs-gpio-kind gcs)) (pin (simgpiocs-pin gcs))
+               (val (cond
+                      ((and (fx= gk 1) (fx= off 1056)) (if (simgpiocs-is-afsel gcs) (fxshl 1 pin) 0))
+                      ((and (fx= gk 1) (fx= off 1024)) (if (simgpiocs-is-out gcs) (fxshl 1 pin) 0))
+                      ((and (fx= gk 2) (fx= off (fx* (fx/ pin 10) 4)))
+                       (let ((sh (fx* (fx- pin (fx* (fx/ pin 10) 10)) 3))
+                             (fn-code (cond ((simgpiocs-is-afsel gcs) 4) ((simgpiocs-is-out gcs) 1) (t 0))))
+                         (fxshl fn-code sh)))
+                      ((or (simgpiocs-force-zero gcs) (not (simgpiocs-level gcs))) 0)
+                      (t (simgpiocs-mask gcs)))))
           (vec (simbus-with-mmio bus m) val))
         (let ((k (simbus-subkind bus)) (regs (simmmio-regs m)) (sl (simbus-slave bus)))
           (let ((sr-off (cond ((fx= k 1) 12) ((fx= k 2) 40) (t 0)))
@@ -790,9 +856,17 @@
       (cond
         ((fx= k 1)
          (cond
-           ((fx= off 156) (vec (simbus-with-mmio bus m) (fxand (get-or regs 108 0) 1)))
+           ((fx= off 156)
+            (let ((en (fxand (get-or regs 108 0) 1)) (ed (simi2cstate-en-delay ic))
+                  (started (not (fx= (get-or regs 4 0) 0))))
+              (cond
+                ((and started (fx= en 0) (fx< ed 0)) (vec (simbus-with-mmio bus m) 1))
+                ((and started (fx= en 0) (fx> ed 0))
+                 (vec (simbus-with-i2c (simbus-with-mmio bus m) (simi2cstate-with-en-delay ic (fx- ed 1))) 1))
+                (t (vec (simbus-with-mmio bus m) en)))))
+           ((fx= off 72) (vec (simbus-with-rx-err (simbus-with-mmio bus m) 0) 0))
            ((fx= off 84)
-            (vec (simbus-with-rx-err (simbus-with-i2c (simbus-with-mmio bus m) (simi2cstate-with-abrt-latched ic nil)) 0) 0))
+            (vec (simbus-with-i2c (simbus-with-mmio bus m) (simi2cstate-with-abrt-latched ic nil)) 0))
            ((fx= off 64)
             (vec (simbus-with-rx-err (simbus-with-mmio bus m) 0) 0))
            ((fx= off 96)
@@ -831,9 +905,16 @@
              ((and (simi2cstate-is-rd ic) (simi2cstate-require-rstart ic) (simi2cstate-stop-seen ic))
               (vec (simbus-with-mmio bus m) 256))
              ((simi2cstate-is-rd ic)
-              (vec (simbus-with-mmio bus m)
-                   (if (or (fx> (simi2cstate-rem ic) 0) (fx< (simbus-rx-pos bus) (len (simbus-rx-buf bus)))) 33 2)))
+              (let ((done-bit (if (simi2cstate-stop-seen ic) 2 0)))
+                (vec (simbus-with-mmio bus m)
+                     (if (or (fx> (simi2cstate-rem ic) 0) (fx< (simbus-rx-pos bus) (len (simbus-rx-buf bus))))
+                       (fxor 33 done-bit)
+                       2))))
              ((fx> (simi2cstate-rem ic) 0) (vec (simbus-with-mmio bus m) 17))
+             ((fx= (simi2cstate-wr-ta-phase ic) 2)
+              (vec (simbus-with-i2c (simbus-with-mmio bus m)
+                                    (simi2cstate-with-stop-seen (simi2cstate-with-wr-ta-phase ic 0) t))
+                   65))
              ((fx> (simi2cstate-wr-ta-phase ic) 0)
               (vec (simbus-with-i2c (simbus-with-mmio bus m)
                                     (simi2cstate-with-wr-ta-phase ic (fx- (simi2cstate-wr-ta-phase ic) 1))) 65))
@@ -886,18 +967,26 @@
         ((fx= off 8)
          (simbus-with-i2c (simbus-with-mmio bus (simmmio-with-regs m (put regs off lo)))
                           (simi2cstate-with-rem ic lo)))
+        ((fx= off 4)
+         (let ((ic2 (if (not (fx= (fxand lo 2) 0)) (simi2cstate-with-stop-seen ic nil) ic)))
+           (simbus-with-i2c (simbus-with-mmio bus (simmmio-with-regs m (put regs off lo))) ic2)))
         ((fx= off 0)
-         (let* ((is-rd (not (fx= (fxand lo 1) 0)))
-                (is-st (not (fx= (fxand lo 128) 0)))
+         (let* ((en (not (fx= (fxand lo 32768) 0)))
+                (is-rd (not (fx= (fxand lo 1) 0)))
+                (is-st (and en (not (fx= (fxand lo 128) 0))))
                 (clr (not (fx= (fxand lo 48) 0)))
                 (b0 (if clr (simbus-with-dw-fifo (simbus-with-rx-pos (simbus-with-rx-buf bus "") 0) "") bus))
                 (q (simbus-dw-fifo b0))
                 (drain (and is-st (not is-rd) (not (simi2cstate-nack ic)) (fx> (len q) 0)))
                 (ntx (if drain (cat (simbus-tx-buf b0) q) (simbus-tx-buf b0)))
-                (nrem (if drain (fx- (simi2cstate-rem ic) (len q)) (simi2cstate-rem ic)))
+                (nrem (cond ((not en) 0) (drain (fx- (simi2cstate-rem ic) (len q))) (t (simi2cstate-rem ic))))
                 (nreg (if drain (byte q (fx- (len q) 1)) (simi2cstate-cur-reg ic)))
                 (nq (if drain "" q))
-                (wtp (cond ((fx< (simi2cstate-wr-ta-phase ic) 0) -1) ((and is-st (not is-rd)) 1) (t 0)))
+                (wtp (cond ((not en) 0)
+                           ((fx< (simi2cstate-wr-ta-phase ic) 0) -1)
+                           ((fx= (simi2cstate-wr-ta-phase ic) 2) 2)
+                           ((and is-st (not is-rd)) 1)
+                           (t 0)))
                 (ic2 (simi2cstate-with-wr-ta-phase
                        (simi2cstate-with-rem
                          (simi2cstate-with-cur-reg
@@ -1067,10 +1156,13 @@
             (let* ((gcs (simbus-gcs bus))
                    (m2
                      (if (is-gcs-win-p bus w)
-                       (let* ((off-ok (fx= off (simgpiocs-rd-off gcs)))
+                       (let* ((gk (simgpiocs-gpio-kind gcs)) (pin (simgpiocs-pin gcs))
+                              (owner-rd (or (and (fx= gk 1) (or (fx= off 1024) (fx= off 1056)))
+                                            (and (fx= gk 2) (fx= off (fx* (fx/ pin 10) 4)))))
+                              (off-ok (or (fx= off (simgpiocs-rd-off gcs)) owner-rd))
                               (m-o (if off-ok m1 (simmmio-with-rw-errs m1 (fx+ (simmmio-rw-errs m1) 1)))))
                          (cond
-                           ((and (fx= wd 4) off-ok (fx= w (simmmio-pending-win m-o)))
+                           ((and (fx= wd 4) (fx= off (simgpiocs-rd-off gcs)) (fx= w (simmmio-pending-win m-o)))
                             (simmmio-with-pending-rb (simmmio-with-pending-win m-o -1) -1))
                            ((fx= wd 4) m-o)
                            (t (simmmio-with-width-errs m-o (fx+ (simmmio-width-errs m-o) 1)))))
@@ -1093,10 +1185,13 @@
                   (m2 (cond
                         ((is-gcs-win-p bus w)
                          (let* ((off-ok (or (fx= off (simgpiocs-set-off gcs)) (fx= off (simgpiocs-clr-off gcs))))
-                                (m-o (if off-ok m1 (simmmio-with-rw-errs m1 (fx+ (simmmio-rw-errs m1) 1)))))
+                                (m-o (if off-ok m1 (simmmio-with-rw-errs m1 (fx+ (simmmio-rw-errs m1) 1))))
+                                (m-rb (if (fx>= (simmmio-pending-rb m-o) 0)
+                                        (simmmio-with-rb-errs m-o (fx+ (simmmio-rb-errs m-o) 1))
+                                        m-o)))
                            (if (fx= wd 4)
-                             (simmmio-with-pending-rb (simmmio-with-pending-win m-o w) off)
-                             (simmmio-with-width-errs m-o (fx+ (simmmio-width-errs m-o) 1)))))
+                             (simmmio-with-pending-rb (simmmio-with-pending-win m-rb w) off)
+                             (simmmio-with-width-errs m-rb (fx+ (simmmio-width-errs m-rb) 1)))))
                         (u16-dlm (if (fx= wd (simbus-rw bus)) m1 (simmmio-with-width-errs m1 (fx+ (simmmio-width-errs m1) 1))))
                         (t (audit-wr m1 w off wd))))
                   (dk (simbus-dev-kind bus))
