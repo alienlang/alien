@@ -234,11 +234,20 @@
     (and (not (fx= (ht/dev-outcome-tag o) 0))
          (not (fx= (fxand (ht/dev-outcome-diag o) (SPI-DIAG-DIRTY)) 0))))
 
-  ;; Produce a healthy SpiPort handle from a successful spi-init-begin DevOutcome.
+  ;; Serialize 16 SpiCfg words starting at base with magic prefix into exact 68-byte init proof.
+  (def- ws-init-proof ((ws (vec i64)) (base i64) (i i64) (acc str)) -> str
+    (if (fx>= i 16) acc (ws-init-proof ws base (fx+ i 1) (cat acc (bytes-u32 (at ws (fx+ base i)))))))
+
+  ;; Produce a healthy SpiPort handle only from a verified spi-init-begin DevOk matching exact cfg.
   (def spi-port-from-init ((cfg SpiCfg) (out ht/DevOutcome)) -> (res/Result SpiPort str)
-    (if (and (spi-cfg-ok-p cfg) (fx= (ht/dev-outcome-tag out) 0))
-      (res/Ok (make-spiport cfg nil))
-      (res/Err "ERR_STATE")))
+    (if (not (and (spi-cfg-ok-p cfg) (fx= (ht/dev-outcome-tag out) 0)))
+      (res/Err "ERR_STATE")
+      (match (ht/dev-outcome-value out)
+        ((ht/DvBytes bs)
+         (if (equal bs (ws-init-proof (spi-cfg-to-words cfg) 0 0 (bytes-u32 1397770569)))
+           (res/Ok (make-spiport cfg nil))
+           (res/Err "ERR_RIGHTS")))
+        (_ (res/Err "ERR_STATE")))))
 
   ;; Record an SPI operation outcome on port, latching dirty quarantine on any failed cleanup.
   (def spi-port-record ((p SpiPort) (out ht/DevOutcome)) -> SpiPort
@@ -395,77 +404,73 @@
   ;; 4. Init, CS and Xfer step handlers
   ;; ---------------------------------------------------------------------------
 
-  ;; Step SPI init readbacks with strict gating: each readback is verified before dependent writes emit.
-  (def- step-init-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
-    (let ((ph (ht/drvstate-phase st))
-          (k (at ws 1))
-          (w (at ws 2))
-          (m (at ws 3))
-          (dv (at ws 5)))
+  ;; Emit controller-specific initial disable/clock BusOps once GPIO CS ownership (if any) is verified.
+  (def- init-start-step ((ws (vec i64))) -> ht/DrvStep
+    (let ((k (at ws 1)) (w (at ws 2)) (m (at ws 3)) (cs (at ws 4)) (dv (at ws 5)))
       (cond
+        ((fx= k (SPI-KIND-PL022))
+         (ht/drv-continue (next-st 1 ws 0 0 0 "") (list (ht/MmioWr w (PL022-CR1) 4 0 0) (ht/MmioRd w (PL022-CR1) 4 1))))
+        ((fx= k (SPI-KIND-DW))
+         (ht/drv-continue (next-st 1 ws 0 0 0 "") (list (ht/MmioWr w (DW-SSIENR) 4 0 0) (ht/MmioRd w (DW-SSIENR) 4 1))))
+        (t
+         (ht/drv-continue (next-st 2 ws 0 0 0 "")
+                          (list (ht/MmioWr w (BCM-SPI-CLK) 4 dv 0) (ht/MmioWr w (BCM-SPI-CS) 4 (bcm-cs-clear-val m cs) 0)
+                                (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (BCM-SPI-CS) 4 2)))))))
+
+  ;; Produce verified init DevOk carrying exact 68-byte SpiCfg proof for spi-port-from-init / spi-port-recover.
+  (def- init-ok-step ((ws (vec i64))) -> ht/DrvStep
+    (ht/drv-finish (next-st 99 ws 0 0 0 "")
+                   (core/hal-ok (ht/DvBytes (ws-init-proof ws 1 0 (bytes-u32 1397770569))) 0)))
+
+  ;; Step SPI init readbacks with strict gating: verifies GPIO CS ownership before any write, then controller setup.
+  (def- step-init-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (m (at ws 3)) (dv (at ws 5)))
+      (cond
+        ((and (fx= ph 6) (fx= tg 7))
+         (if (gcs-afsel-ok-p ws lo) (ht/drv-continue st nil) (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))))
+        ((and (fx= ph 6) (fx= tg 8))
+         (if (gcs-dir-ok-p ws lo) (init-start-step ws) (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))))
         ((and (fx= ph 1) (fx= tg 1))
          (cond
            ((fx= k (SPI-KIND-PL022))
             (if (not (fx= (fxand lo 2) 0))
               (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))
               (ht/drv-continue (next-st 3 ws 0 0 0 "")
-                               (list (ht/MmioWr w (PL022-ICR) 4 3 0)
-                                     (ht/MmioWr w (PL022-IMSC) 4 0 0)
+                               (list (ht/MmioWr w (PL022-ICR) 4 3 0) (ht/MmioWr w (PL022-IMSC) 4 0 0)
                                      (ht/MmioRd w (PL022-IMSC) 4 3)))))
-           ((not (fx= (fxand lo 1) 0))
-            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
-           (t
-            (ht/drv-continue (next-st 3 ws 0 0 0 "")
-                             (list (ht/MmioWr w (DW-IMR) 4 0 0)
-                                   (ht/MmioRd w (DW-IMR) 4 3))))))
+           ((not (fx= (fxand lo 1) 0)) (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+           (t (ht/drv-continue (next-st 3 ws 0 0 0 "") (list (ht/MmioWr w (DW-IMR) 4 0 0) (ht/MmioRd w (DW-IMR) 4 3))))))
         ((and (fx= ph 3) (fx= tg 3))
          (cond
-           ((not (fx= lo 0))
-            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+           ((not (fx= lo 0)) (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
            ((fx= k (SPI-KIND-PL022))
-            (ht/drv-continue (next-st 4 ws 0 0 0 "")
-                             (list (ht/MmioWr w (PL022-DMACR) 4 0 0) (ht/MmioRd w (PL022-DMACR) 4 6))))
+            (ht/drv-continue (next-st 4 ws 0 0 0 "") (list (ht/MmioWr w (PL022-DMACR) 4 0 0) (ht/MmioRd w (PL022-DMACR) 4 6))))
            (t
-            (let ((ctrl0 (fxor 7 (fxshl m 6))))
-              (ht/drv-continue (next-st 4 ws 0 0 0 "")
-                               (list (ht/MmioWr w (DW-CTRLR0) 4 ctrl0 0)
-                                     (ht/MmioWr w (DW-BAUDR) 4 dv 0)
-                                     (ht/MmioWr w (DW-SER) 4 0 0)
-                                     (ht/MmioRd w (DW-SER) 4 6)))))))
+            (ht/drv-continue (next-st 4 ws 0 0 0 "")
+                             (list (ht/MmioWr w (DW-CTRLR0) 4 (fxor 7 (fxshl m 6)) 0) (ht/MmioWr w (DW-BAUDR) 4 dv 0)
+                                   (ht/MmioWr w (DW-SER) 4 0 0) (ht/MmioRd w (DW-SER) 4 6))))))
         ((and (fx= ph 4) (fx= tg 6))
          (cond
-           ((not (fx= lo 0))
-            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+           ((not (fx= lo 0)) (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
            ((fx= k (SPI-KIND-PL022))
-            (let* ((pd (spi-pl022-div dv)) (cpsr (at pd 0)) (scr (at pd 1))
-                   (spo (fxand (fxshr m 1) 1)) (sph (fxand m 1))
-                   (cr0 (fxor 7 (fxor (fxshl spo 6) (fxor (fxshl sph 7) (fxshl scr 8))))))
+            (let* ((pd (spi-pl022-div dv))
+                   (cr0 (fxor 7 (fxor (fxshl (fxand (fxshr m 1) 1) 6) (fxor (fxshl (fxand m 1) 7) (fxshl (at pd 1) 8))))))
               (ht/drv-continue (next-st 5 ws 0 0 0 "")
-                               (append (list (ht/MmioWr w (PL022-CPSR) 4 cpsr 0)
-                                             (ht/MmioWr w (PL022-CR0) 4 cr0 0))
+                               (append (list (ht/MmioWr w (PL022-CPSR) 4 (at pd 0) 0) (ht/MmioWr w (PL022-CR0) 4 cr0 0))
                                        (cs-ops ws 0 4)))))
-           ((has-gcs-p ws)
-            (ht/drv-continue (next-st 5 ws 0 0 0 "") (cs-ops ws 0 4)))
-           (t
-            (ht/drv-continue (next-st 2 ws 0 0 0 "")
-                             (list (ht/MmioWr w (DW-SSIENR) 4 1 0)
-                                   (ht/Fence (ht/FENCE-WRITE))
-                                   (ht/MmioRd w (DW-SSIENR) 4 2))))))
+           ((has-gcs-p ws) (ht/drv-continue (next-st 5 ws 0 0 0 "") (cs-ops ws 0 4)))
+           (t (ht/drv-continue (next-st 2 ws 0 0 0 "")
+                               (list (ht/MmioWr w (DW-SSIENR) 4 1 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (DW-SSIENR) 4 2))))))
         ((and (fx= ph 5) (fx= tg 4))
          (cond
-           ((not (cs-rb-ok-p ws 0 lo))
-            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+           ((not (cs-rb-ok-p ws 0 lo)) (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
            ((fx= k (SPI-KIND-PL022))
             (ht/drv-continue (next-st 2 ws 0 0 0 "")
-                             (list (ht/MmioWr w (PL022-CR1) 4 2 0)
-                                   (ht/Fence (ht/FENCE-WRITE))
-                                   (ht/MmioRd w (PL022-CR1) 4 2))))
+                             (list (ht/MmioWr w (PL022-CR1) 4 2 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (PL022-CR1) 4 2))))
            ((fx= k (SPI-KIND-DW))
             (ht/drv-continue (next-st 2 ws 0 0 0 "")
-                             (list (ht/MmioWr w (DW-SSIENR) 4 1 0)
-                                   (ht/Fence (ht/FENCE-WRITE))
-                                   (ht/MmioRd w (DW-SSIENR) 4 2))))
-           (t (ht/drv-finish (next-st 99 ws 0 0 0 "") (core/hal-ok (ht/DvNone) 0)))))
+                             (list (ht/MmioWr w (DW-SSIENR) 4 1 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (DW-SSIENR) 4 2))))
+           (t (init-ok-step ws))))
         ((and (fx= ph 2) (fx= tg 2))
          (let ((okp (cond ((fx= k (SPI-KIND-PL022)) (fx= (fxand lo 2) 2))
                           ((fx= k (SPI-KIND-DW)) (fx= (fxand lo 1) 1))
@@ -474,35 +479,24 @@
              ((not okp) (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
              ((and (fx= k (SPI-KIND-BCM2835)) (has-gcs-p ws))
               (ht/drv-continue (next-st 5 ws 0 0 0 "") (cs-ops ws 0 4)))
-             (t (ht/drv-finish (next-st 99 ws 0 0 0 "") (core/hal-ok (ht/DvNone) 0))))))
-        (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg))))))
+             (t (init-ok-step ws)))))
+        (t (ht/drv-finish st (core/hal-err (if (fx= ph 6) 1 3) "ERR_STATE" tg))))))
 
-  ;; Step SPI controller init: disables, configures mode/clock/mask (PL022 SPO=CPOL, SPH=CPHA, DMACR=0), deasserts CS.
+  ;; Step SPI controller init: checks GPIO CS output ownership first, then configures controller and deasserts CS.
   (def- step-init ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
-    (let ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (m (at ws 3)) (cs (at ws 4)) (dv (at ws 5)))
+    (let ((ph (ht/drvstate-phase st)))
       (match ev
         ((ht/EvStart)
-          (cond
-            ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
-            ((fx= k (SPI-KIND-PL022))
-             (ht/drv-continue (next-st 1 ws 0 0 0 "")
-                              (list (ht/MmioWr w (PL022-CR1) 4 0 0) (ht/MmioRd w (PL022-CR1) 4 1))))
-            ((fx= k (SPI-KIND-DW))
-             (ht/drv-continue (next-st 1 ws 0 0 0 "")
-                              (list (ht/MmioWr w (DW-SSIENR) 4 0 0) (ht/MmioRd w (DW-SSIENR) 4 1))))
-            (t
-             (let ((cv (bcm-cs-clear-val m cs)))
-               (ht/drv-continue (next-st 2 ws 0 0 0 "")
-                                (list (ht/MmioWr w (BCM-SPI-CLK) 4 dv 0)
-                                      (ht/MmioWr w (BCM-SPI-CS) 4 cv 0)
-                                      (ht/Fence (ht/FENCE-WRITE))
-                                      (ht/MmioRd w (BCM-SPI-CS) 4 2)))))))
+         (cond
+           ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+           ((has-gcs-p ws) (ht/drv-continue (next-st 6 ws 0 0 0 "") (gcs-owner-ops ws 7 8)))
+           (t (init-start-step ws))))
         ((ht/EvRead tg lo _) (step-init-rd st ws tg lo))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
-        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (or (fx= ph 0) (fx= ph 6)) 1 3) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (or (fx= ph 0) (fx= ph 6)) 1 3) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
 
-  ;; Step explicit chip-select control with GPIO output ownership check and readback verification.
+  ;; Step explicit chip-select control; marks SPI-DIAG-DIRTY on any ambiguous post-write fault or timeout.
   (def- step-cs ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (on (at ws 17)))
       (match ev
@@ -522,11 +516,13 @@
            ((and (fx= ph 5) (fx= tg 5))
             (if (cs-rb-ok-p ws on lo)
               (ht/drv-finish (next-st 99 ws 0 0 0 "") (core/hal-ok (ht/DvInt on) 0))
-              (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
-           (t (ht/drv-finish st (core/hal-err (if (fx= ph 4) 1 3) "ERR_STATE" tg)))))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx<= ph 4) 1 3) "ERR_DEV_TIMEOUT" ph)))
-        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx<= ph 4) 1 3) "ERR_DEV_FAULT" c)))
-        (_ (ht/drv-finish st (core/hal-err (if (fx<= ph 4) 1 3) "ERR_STATE" ph))))))
+              (dirty-fault st "ERR_DEV_FAULT" lo)))
+           (t (if (fx= ph 4) (ht/drv-finish st (core/hal-err 1 "ERR_STATE" tg)) (dirty-fault st "ERR_STATE" tg)))))
+        ((ht/EvTimeout _)
+         (if (fx<= ph 4) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" ph)) (dirty-fault st "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c)
+         (if (fx<= ph 4) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" c)) (dirty-fault st "ERR_DEV_FAULT" c)))
+        (_ (if (fx<= ph 4) (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph)) (dirty-fault st "ERR_STATE" ph))))))
 
   ;; Classify error tag for SPI transfer: DevErrClean before any byte/SER may reach the wire, else Indeterminate.
   (def- xfer-err-tag ((dw-nat bool) (ph i64) (idx i64)) -> i64
