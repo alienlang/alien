@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "suite": "a100_gbdt_oblivious_vs_pytorch",
+  "provenance": {
+    "date_utc": "2026-12-09T23:25:00Z",
+    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_gbdt_oblivious.aln --out-elf /tmp/bench_m26 && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_m26 --call main",
+    "reproduce_pytorch": "python3 bench/ml/bench_a100_gbdt_oblivious_pt.py"
+  },
+  "hardware": {
+    "gpu": "NVIDIA A100-PG509-200",
+    "vram_gib": 39
+  },
+  "software": {
+    "pytorch_version": "2.8.0+cu128",
+    "cuda_version": "12.8"
+  },
+  "certification": {
+    "caps_none": true,
+    "ptx_kernels": 14,
+    "ptxas_sm80_sm100": "56/56 pass, 6..45 regs, 0 stack, 0 spill, 0 warnings",
+    "compute_sanitizer": "memcheck=0, racecheck=0, synccheck=0",
+    "cpu_gbdt_parity": "exact splits, max_leaf_diff=7.88e-9..1.28e-7, A/B/A bit-exact, live 719 trap pass"
+  },
+  "rows": [
+    {
+      "cell": "gbdt_train_n100k_f128_b32_d6",
+      "mode": "train_tree",
+      "n_rows": 100000,
+      "n_feats": 128,
+      "n_bins": 32,
+      "depth": 6,
+      "alien_us": 2787.8,
+      "pt_eager_us": 10793.9,
+      "pt_cudagraph_us": 8489.0,
+      "speedup_vs_pt_eager": 3.872,
+      "speedup_vs_pt_cudagraph": 3.045
+    },
+    {
+      "cell": "gbdt_train_n500k_f128_b32_d6",
+      "mode": "train_tree",
+      "n_rows": 500000,
+      "n_feats": 128,
+      "n_bins": 32,
+      "depth": 6,
+      "alien_us": 7852.6,
+      "pt_eager_us": 87117.5,
+      "pt_cudagraph_us": 86509.3,
+      "speedup_vs_pt_eager": 11.094,
+      "speedup_vs_pt_cudagraph": 11.017
+    },
+    {
+      "cell": "gbdt_train_n1m_f128_b32_d6",
+      "mode": "train_tree",
+      "n_rows": 1000000,
+      "n_feats": 128,
+      "n_bins": 32,
+      "depth": 6,
+      "alien_us": 13294.4,
+      "pt_eager_us": 256638.6,
+      "pt_cudagraph_us": 256404.9,
+      "speedup_vs_pt_eager": 19.304,
+      "speedup_vs_pt_cudagraph": 19.287
+    },
+    {
+      "cell": "gbdt_train_n5m_f128_b32_d6",
+      "mode": "train_tree",
+      "n_rows": 5000000,
+      "n_feats": 128,
+      "n_bins": 32,
+      "depth": 6,
+      "alien_us": 61385.5,
+      "pt_eager_us": 2114717.3,
+      "pt_cudagraph_us": 2114066.1,
+      "speedup_vs_pt_eager": 34.450,
+      "speedup_vs_pt_cudagraph": 34.439
+    },
+    {
+      "cell": "gbdt_train_n1m_f128_b64_d6",
+      "mode": "train_tree",
+      "n_rows": 1000000,
+      "n_feats": 128,
+      "n_bins": 64,
+      "depth": 6,
+      "alien_us": 13420.8,
+      "pt_eager_us": 282492.9,
+      "pt_cudagraph_us": 300359.5,
+      "speedup_vs_pt_eager": 21.049,
+      "speedup_vs_pt_cudagraph": 22.380
+    },
+    {
+      "cell": "gbdt_infer_n100k_f128_t100_d6",
+      "mode": "infer_100t",
+      "n_rows": 100000,
+      "n_feats": 128,
+      "n_trees": 100,
+      "depth": 6,
+      "alien_us": 155.6,
+      "pt_eager_us": 64891.5,
+      "pt_cudagraph_us": 8963.0,
+      "speedup_vs_pt_eager": 417.040,
+      "speedup_vs_pt_cudagraph": 57.603
+    },
+    {
+      "cell": "gbdt_infer_n1m_f128_t100_d6",
+      "mode": "infer_100t",
+      "n_rows": 1000000,
+      "n_feats": 128,
+      "n_trees": 100,
+      "depth": 6,
+      "alien_us": 1153.9,
+      "pt_eager_us": 64294.4,
+      "pt_cudagraph_us": 23223.7,
+      "speedup_vs_pt_eager": 55.719,
+      "speedup_vs_pt_cudagraph": 20.126
+    }
+  ]
+}
