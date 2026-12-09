@@ -5072,7 +5072,8 @@ xa_xao_unit_prelude_slice(Uforms, UidStr) ->
     case al_null(xa_umac_has_defmacro_p(U0)) of
         true -> [['xao-unit-pre', Types, Mods, nil, nil, nil, PubDefs, nil]];
         false -> case al_null(xa_xao_unit_has_exp_mac_p(U0)) of
-            true -> [['xao-unit-pre', Types, Mods, nil, nil, nil, PubDefs, nil]];
+            true -> Pr = xa_xao_priv_mac_ext_refs(U0, TypesAvl),
+            [['xao-unit-pre', Types, Mods, nil, nil, al_cdr(Pr), PubDefs, al_car(Pr)]];
             false -> case al_truthy(xa_xao_unit_has_import_p(U0)) of
                 true -> [['xao-unit-pre', Types, Mods, true, nil, true, PubDefs, nil]];
                 false -> Uid = xa_xao_parse_uid(UidStr),

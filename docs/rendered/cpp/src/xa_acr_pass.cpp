@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 131 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 137 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2967,6 +2967,117 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
+/// Scan forward from `i` while characters of `s` are lowercase hex digits (`0-9`, `a-f`).
+// local
+[[nodiscard]] AlVal xa_acr_p_skip_hex(auto s, auto i, auto n) {
+  if (i >= n) {
+    return i;
+  } else {
+    const auto c = al_at(s, i);
+    if (((c >= int64_t{48}) && (c <= int64_t{57})) || ((c >= int64_t{97}) && (c <= int64_t{102}))) {
+      return xa_acr_p_skip_hex(s, (i + int64_t{1}), n);
+    } else {
+      return i;
+    }
+  }
+}
+
+/// Scan forward from `i` while characters of `s` are ASCII digits (`0-9`).
+// local
+[[nodiscard]] AlVal xa_acr_p_skip_digits(auto s, auto i, auto n) {
+  if (i >= n) {
+    return i;
+  } else {
+    const auto c = al_at(s, i);
+    if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+      return xa_acr_p_skip_digits(s, (i + int64_t{1}), n);
+    } else {
+      return i;
+    }
+  }
+}
+
+/// True iff `s` matches `tag` starting at byte offset `off`.
+// local
+[[nodiscard]] AlVal xa_acr_p_match_at_p(auto s, auto off, auto tag) {
+  const auto n = al_len(s);
+  const auto m = al_len(tag);
+  return ((off >= int64_t{0}) && (n >= (off + m)) && al_equal(al_sub(s, off, (off + m)), tag));
+}
+
+/// True iff label string `s` is `<objpfx><tag><rest>` where `<objpfx>` is empty, `std_`, `_p<digits>_`, or
+/// `o<hex>[_<digits>]_`. Strictly anchored after the object prefix so user `xfn:`/`xclo:` labels never match.
+// local
+[[nodiscard]] AlVal xa_acr_p_obj_lbl_p(auto s, auto tag) {
+  if (!al_is_str(s)) {
+    return nullptr;
+  } else {
+    const auto n = al_len(s);
+    if (al_truthy(xa_acr_p_starts_with_p(s, tag))) {
+      return true;
+    } else if (al_truthy(xa_acr_p_starts_with_p(s, "std_")) &&
+      al_truthy(xa_acr_p_match_at_p(s, int64_t{4}, tag))) {
+      return true;
+    } else if ((n > int64_t{3}) && al_truthy(xa_acr_p_starts_with_p(s, "_p"))) {
+      const auto e = xa_acr_p_skip_digits(s, int64_t{2}, n);
+      return al_and(
+        (e > int64_t{2}),
+        [&]() -> AlVal {
+          return al_and(
+            (e < n),
+            [&]() -> AlVal {
+              return al_and(
+                (al_at(s, e) == int64_t{95}),
+                [&]() -> AlVal {
+                  return xa_acr_p_match_at_p(s, (e + int64_t{1}), tag);
+                }
+              );
+            }
+          );
+        }
+      );
+    } else if ((n > int64_t{2}) && (al_at_c<0>(s) == int64_t{111})) {
+      const auto e1 = xa_acr_p_skip_hex(s, int64_t{1}, n);
+      if ((e1 > int64_t{1}) && (e1 < n) && (al_at(s, e1) == int64_t{95})) {
+        return al_or(
+          xa_acr_p_match_at_p(s, (e1 + int64_t{1}), tag),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              const auto e2 = xa_acr_p_skip_digits(s, (e1 + int64_t{1}), n);
+              return al_and(
+                (e2 > (e1 + int64_t{1})),
+                [&]() -> AlVal {
+                  return al_and(
+                    (e2 < n),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (al_at(s, e2) == int64_t{95}),
+                        [&]() -> AlVal {
+                          return xa_acr_p_match_at_p(s, (e2 + int64_t{1}), tag);
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }();
+          }
+        );
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*`).
+// local
+[[nodiscard]] AlVal xa_acr_p_jtbl_lbl_p(auto s) {
+  return xa_acr_p_obj_lbl_p(s, "xjtbl_");
+}
+
 /// Update jump-table register tracking state across one non-terminating instruction using a strict
 /// whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 // local
@@ -2974,7 +3085,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   if (op == int64_t{15}) {
     const auto r = al_nth(int64_t{1}, ins);
     const auto lbl = al_nth(int64_t{2}, ins);
-    if (al_is_str(lbl) && al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_"))) {
+    if (al_truthy(xa_acr_p_jtbl_lbl_p(lbl))) {
       return al_list(al_sym("lea"), r, lbl);
     } else {
       return nullptr;
@@ -3451,6 +3562,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// True iff any label in lbls matches `<objpfx><tag>*` (for `xjta_`/`xjtd_` jump-table target labels).
+// local
+[[nodiscard]] AlVal xa_acr_cfg_lbls_has_obj_tag_p(auto lbls, auto tag) {
+  if (al_is_null(lbls)) {
+    return nullptr;
+  } else if (al_truthy(xa_acr_p_obj_lbl_p(al_head(lbls), tag))) {
+    return true;
+  } else {
+    return xa_acr_cfg_lbls_has_obj_tag_p(al_tail(lbls), tag);
+  }
+}
+
 /// Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
 /// contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
 // local
@@ -3459,9 +3582,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return al_reverse(acc);
   } else {
     const auto lbls = al_nth(int64_t{6}, al_at(raw_vec, i));
-    if (al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_"))) {
+    if (al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjta_"))) {
       return xa_acr_cfg_scan_local_jtbl(raw_vec, al_fx_add(i, int64_t{1}), nb, al_cons(i, acc));
-    } else if (al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))) {
+    } else if (al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjtd_"))) {
       return al_reverse(al_cons(i, acc));
     } else if (al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, ".Lswdr_"))) {
       return xa_acr_cfg_scan_local_jtbl(raw_vec, al_fx_add(i, int64_t{1}), nb, acc);
@@ -3478,8 +3601,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return al_reverse(acc);
   } else {
     const auto lbls = al_nth(int64_t{6}, al_at(raw_vec, i));
-    if (al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) ||
-      al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))) {
+    if (al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjta_")) ||
+      al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjtd_"))) {
       return xa_acr_cfg_all_jtbl_targets(raw_vec, al_fx_add(i, int64_t{1}), nb, al_cons(i, acc));
     } else {
       return xa_acr_cfg_all_jtbl_targets(raw_vec, al_fx_add(i, int64_t{1}), nb, acc);
@@ -3514,8 +3637,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
     } else if ((op == int64_t{0}) &&
       al_is_pair(al_tail(it)) &&
-      al_is_str(al_nth(int64_t{1}, it)) &&
-      al_truthy(xa_acr_p_starts_with_p(al_nth(int64_t{1}, it), "xjtbl_"))) {
+      al_truthy(xa_acr_p_jtbl_lbl_p(al_nth(int64_t{1}, it)))) {
       return xa_acr_extract_jtbls(
         al_tail(cur),
         stop_tail,
@@ -3672,8 +3794,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   if (al_is_null(lbls)) {
     return nullptr;
   } else if ((!al_truthy(xa_acr_cfg_local_lbl_p(al_head(lbls)))) &&
-    (!(al_truthy(xa_acr_p_starts_with_p(al_head(lbls), "xjta_")))) &&
-    (!(al_truthy(xa_acr_p_starts_with_p(al_head(lbls), "xjtd_"))))) {
+    (!(al_truthy(xa_acr_p_obj_lbl_p(al_head(lbls), "xjta_")))) &&
+    (!(al_truthy(xa_acr_p_obj_lbl_p(al_head(lbls), "xjtd_"))))) {
     return true;
   } else {
     return xa_acr_cfg_lbls_global_p(al_tail(lbls));
@@ -3759,8 +3881,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return true;
   } else {
     const auto lbls = al_nth(int64_t{6}, al_at(raw_vec, i));
-    if ((al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) ||
-        al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))) &&
+    if ((al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjta_")) ||
+        al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjtd_"))) &&
       (!(al_truthy(xa_sb_has_p(i, has_in))))) {
       throw std::runtime_error(al_str(xa_cat4("acr-cfg: unclaimed jump-table target in ", fn_name, " at block ", al_str(i))));
     } else {
