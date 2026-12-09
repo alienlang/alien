@@ -1,0 +1,856 @@
+;;; tests/ml/m13_cr17_moe_v2_test.aln -- Count-skipping fused Grouped-MoE v2 PTX & CUDA-Graph tests.
+;;;
+;;; Gate 1 (pure, no GPU):
+;;;   * ml.cuda_moe_v2_tc, ml.cuda_moe_v2_f32, ml.cuda_moe_v2 compile under --caps none with
+;;;     0 !dyn and 0 bra.uni.
+;;;   * Fail-closed config / dtype / arch / missing-kid / missing-ref / compile! checks.
+;;;   * ptxas -v: all 13 MoE v2 kernels have 0 stack, 0 spill, and 0 warnings across
+;;;     sm_80 / sm_86 / sm_90 / sm_100 (native sm_90 emit for sm_90 and sm_100).
+;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * FP64 forward parity across f32/bf16/f16 and swiglu/relu: cap==0 and cap>0, empty experts,
+;;;     over-cap experts, non-multiple-of-tile counts, odd & aligned dims, small K, E=64/K=8/cap=1.
+;;;   * Alternating A/B/A CUDA Graph replay verifying A2 == A1 bit-exact and zero handle leaks.
+;;;   * Live 719 trap guards across scan, permute, TC GateUp, and f32 GateUp -> ERR_SESSION_POISONED.
+;;;   * Private-temp-dir CUDA driver-API alignment probe (+2B bf16/f16, +4B f32) + odd-byte 719 traps.
+;;;   * Live BEFORE (ml.cuda_moe_gateup) vs AFTER (ml.cuda_moe_v2) benchmark on
+;;;     E=8, K=2, T=2048, D=512, H=1024, cap=640 (bf16, f16, strict f32 TF32=0).
+;;; Gate 3 (ALIEN_CR17_SANITIZE=1):
+;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors).
+
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import ml.cuda_moe_route_fused :as mr)
+(import ml.cuda_moe_gateup :as mg)
+(import ml.cuda_moe_v2_tc :as tc)
+(import ml.cuda_moe_v2_f32 :as f32k)
+(import ml.cuda_moe_v2 :as v2)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts the test with a descriptive message when pass is nil.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr17_moe_v2_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "m13_cr17_moe_v2_test " label ": " (format-sexp r)))))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
+(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+           ((v1 !f32-vec) (put v i (f64* scale u))))
+      (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+;; Generates n deterministic f32 values in (-scale, scale).
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 19)) scale))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; True when thunk raises an error.
+(def- fails-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Positive f64 square root via ml.math_pure/rsqrt.
+(def- my-sqrt ((x f64)) -> f64
+  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
+
+;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
+(def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+  (if (fx>= i n)
+    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+    (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
+      (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
+
+;; True when two f32-vecs are bit-equal over [0, n).
+(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (f64= (at a i) (at b i))) nil)
+        (t (f32-bit-eq a b (fx+ i 1) n))))
+
+;; True when a is non-NaN and a <= b in f64.
+(def- f64<= ((a f64) (b f64)) -> bool (and (f64= a a) (not (f64> a b))))
+
+;; Relative L2 tolerance by storage dtype.
+(def- dt-tol ((dt sym)) -> f64
+  (cond ((eq dt 'f32) 2e-4) ((eq dt 'f16) 2e-2) (t 6e-2)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: --caps none, 0 !dyn, 0 bra.uni, fail-closed, ptxas -v
+;; ---------------------------------------------------------------------------
+
+;; Strips ; comments from source lines.
+(def- strip-comments ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (let* ((ln (car lines))
+           (i (string-find ln ";" 0))
+           (clean (if (fx< i 0) ln (sub ln 0 i))))
+      (strip-comments (cdr lines) (cons clean acc)))))
+
+;; Checks one module file for --caps none, 0 !dyn, and 0 bra.uni.
+(def- check-mod-pure! ((alien str) (path str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((code (strip-comments (s/split-lines (read-file path)) nil))
+         (_nd (check (cat "zero !dyn in " path) (fx= 0 (count-sub code "!dyn" 0 0))))
+         (_nb (check (cat "zero bra.uni in " path) (fx= 0 (count-sub code "bra.uni" 0 0))))
+         (r (sh/exec-cmd (list alien "--file" path "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
+    (check (cat "--caps none check-only failed on " path ": " (at r 2)) (fx= (at r 0) 0))
+    t))
+
+;; Verifies all 3 MoE v2 modules compile under --caps none with 0 !dyn and 0 bra.uni.
+(def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
+  (let ((alien (if (sh/exec-p "build/alien") "build/alien" "alien")))
+    (check-mod-pure! alien "lib/ml/cuda_moe_v2_tc.aln")
+    (check-mod-pure! alien "lib/ml/cuda_moe_v2_f32.aln")
+    (check-mod-pure! alien "lib/ml/cuda_moe_v2.aln")
+    (print "[PASS] Gate 1a: ml.cuda_moe_v2{,_tc,_f32} --caps none, 0 !dyn, 0 bra.uni")
+    t))
+
+;; Populates dummy "h:1" refs for every key.
+(def- dummy-refs ((ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (dummy-refs (cdr ks) (put acc (car ks) "h:1"))))
+
+;; Populates dummy kid=1 for every kernel spec.
+(def- dummy-kids ((ks (list mr/MoeRouteKSpec)) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (dummy-kids (cdr ks) (put acc (mr/moeroutekspec-name (car ks)) 1))))
+
+;; Verifies fail-closed config, dtype, arch, missing-kid, missing-ref, and compile! checks.
+(def- gate1b-fail-closed! () -> bool (!io !try)
+  (let* ((good (mr/make-moeroutecfg 'bf16 'swiglu 32 64 4 2 64 16))
+         (good-relu (mr/make-moeroutecfg 'f32 'relu 32 64 4 2 64 0))
+         (bad-dt (mr/make-moeroutecfg 'f64 'swiglu 32 64 4 2 64 16))
+         (bad-e (mr/make-moeroutecfg 'bf16 'swiglu 32 64 65 2 64 16))
+         (bad-k (mr/make-moeroutecfg 'bf16 'swiglu 32 64 4 5 64 16))
+         (refs (dummy-refs (v2/moe-v2-input-keys) (map)))
+         (kids (dummy-kids (v2/moe-v2-kernels good) (map))))
+    (check "good swiglu cfg ok" (v2/moe-v2-cfg-ok-p good))
+    (check "good relu cap=0 cfg ok" (v2/moe-v2-cfg-ok-p good-relu))
+    (check "bad dt rejected" (not (v2/moe-v2-cfg-ok-p bad-dt)))
+    (check "E>64 rejected" (not (v2/moe-v2-cfg-ok-p bad-e)))
+    (check "K>E rejected" (not (v2/moe-v2-cfg-ok-p bad-k)))
+    (check "tc rejects f32" (fails-p (lambda () (tc/moe-tc-gateup-swiglu-ptx 'f32))))
+    (check "bad arch rejected" (fails-p (lambda () (v2/moe-v2-all-kernels-for "sm_70"))))
+    (check "missing kid rejected" (fails-p (lambda () (v2/moe-v2-plan-build good (map) refs))))
+    (check "missing ref rejected" (fails-p (lambda () (v2/moe-v2-plan-build good kids (map)))))
+    (check "compile bad cfg -> err"
+           (eq 'err (car (v2/moe-v2-plan-compile!
+                           (lambda ((_n str) (_p str) (_t i64)) (cons 'ok 1))
+                           (lambda ((_ni i64) (_o (list i64)) (_l (list str))) (cons 'ok 1))
+                           bad-dt refs 4))))
+    (check "compile n-in<4 -> err"
+           (eq 'err (car (v2/moe-v2-plan-compile!
+                           (lambda ((_n str) (_p str) (_t i64)) (cons 'ok 1))
+                           (lambda ((_ni i64) (_o (list i64)) (_l (list str))) (cons 'ok 1))
+                           good refs 3))))
+    (print "[PASS] Gate 1b: fail-closed config/dtype/arch/kid/ref/compile checks")
+    t))
+
+;; Runs ptxas -v on one kernel spec for sm, verifying 0 stack, 0 spill, and 0 warnings.
+(def- check-ptxas-one! ((ptxas str) (dir str) (sm str) (k mr/MoeRouteKSpec)) -> bool (!fs !exec !try)
+  (let* ((nm (mr/moeroutekspec-name k))
+         (ptx-p (sh/path-join dir (cat nm "_" sm ".ptx")))
+         (cub-p (sh/path-join dir (cat nm "_" sm ".cubin")))
+         (_w (write-file ptx-p (mr/moeroutekspec-ptx k)))
+         (r (sh/exec-cmd (list ptxas "-v" "-arch" sm ptx-p "-o" cub-p) ""))
+         (err (at r 2)))
+    (check (cat "ptxas " sm " failed for " nm ": " err) (fx= (at r 0) 0))
+    (check (cat "ptxas " sm " non-zero stack/spill for " nm ": " err)
+           (s/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+    (check (cat "ptxas " sm " warning for " nm ": " err) (not (s/contains err "warning")))
+    t))
+
+;; Loops check-ptxas-one! over ks.
+(def- check-ptxas-ks! ((ptxas str) (dir str) (sm str) (ks (list mr/MoeRouteKSpec))) -> bool (!fs !exec !try)
+  (if (null ks) t
+    (progn (check-ptxas-one! ptxas dir sm (car ks))
+           (check-ptxas-ks! ptxas dir sm (cdr ks)))))
+
+;; Verifies all 13 MoE v2 kernels across sm_80/86/90/100 (native sm_90 emit for sm_90/100).
+(def- gate1c-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p0 (sh/which "ptxas"))
+         (ptxas (cond ((not (null p0)) p0)
+                      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+                      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+                      (t ""))))
+    (if (equal ptxas "")
+      (progn (print "[SKIP] Gate 1c: ptxas not found") t)
+      (let ((k80 (v2/moe-v2-all-kernels-for "sm_80"))
+            (k90 (v2/moe-v2-all-kernels-for "sm_90")))
+        (check "13 v2 kernels" (fx= (length k80) 13))
+        (check-ptxas-ks! ptxas dir "sm_80" k80)
+        (check-ptxas-ks! ptxas dir "sm_86" k80)
+        (check-ptxas-ks! ptxas dir "sm_90" k90)
+        (check-ptxas-ks! ptxas dir "sm_100" k90)
+        (print "[PASS] Gate 1c: ptxas -v 13 MoE v2 kernels clean (0 stack/0 spill/0 warn, sm_80/86/90/100)")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Pure FP64 Sparse MoE Reference (SwiGLU & ReLU, cap==0 & cap>0)
+;; ---------------------------------------------------------------------------
+
+;; Scalar exp(x) in f64 via range reduction + Horner polynomial.
+(def- f64-exp ((x f64)) -> f64
+  (cond ((f64> x 88.0) 1.6516362549940018e38)
+        ((f64< x -88.0) 0.0)
+        (t (let* ((ln2 0.6931471805599453)
+                  (k (int (f64+ (f64/ x ln2) (if (f64< x 0.0) -0.5 0.5))))
+                  (r (f64- x (f64* (f64 k) ln2)))
+                  (p (f64+ 1.0 (f64* r (f64+ 1.0 (f64* r (f64+ 0.5
+                       (f64* r (f64+ 0.16666666666666666
+                         (f64* r (f64+ 0.041666666666666664
+                           (f64* r (f64+ 0.008333333333333333
+                             (f64* r 0.001388888888888889))))))))))))))
+             (scale-pow2 p k)))))
+
+;; Scales x by 2^k in f64.
+(def- scale-pow2 ((x f64) (k i64)) -> f64
+  (cond ((fx= k 0) x)
+        ((fx> k 0) (scale-pow2 (f64* x 2.0) (fx- k 1)))
+        (t (scale-pow2 (f64* x 0.5) (fx+ k 1)))))
+
+;; Scalar sigmoid(x) in f64.
+(def- f64-sig ((x f64)) -> f64
+  (f64/ 1.0 (f64+ 1.0 (f64-exp (f64- 0.0 x)))))
+
+;; Picks best available expert in row t of logits[T, E] (lowest-index tie-breaking).
+(def- ref-best-e ((logits f32-vec) (row i64) (ee i64) (used i32-vec) (e i64) (bv f64) (bi i64)) -> i64
+  (cond
+    ((fx>= e ee) bi)
+    ((fx> (at used e) 0) (ref-best-e logits row ee used (fx+ e 1) bv bi))
+    (t (let* ((raw (at logits (fx+ row e)))
+              (v (if (f64= raw raw) raw (f64/ -1.0 0.0))))
+         (if (or (fx< bi 0) (f64> v bv))
+           (ref-best-e logits row ee used (fx+ e 1) v e)
+           (ref-best-e logits row ee used (fx+ e 1) bv bi))))))
+
+;; Selects top-K experts and softmax weights for token t.
+(def- ref-tok-route ((logits f32-vec) (t-idx i64) (ee i64) (kk i64)) -> (pair i32-vec f64-vec)
+  (let* ((ids (i32-vec-make kk 0))
+         (vals (f64-vec-make kk 0.0))
+         (used (i32-vec-make ee 0))
+         (pr (ref-topk-lp logits (fx* t-idx ee) ee kk ids vals used 0))
+         (r-ids (car pr)) (r-vals (cdr pr))
+         (mx (at r-vals 0))
+         (es (ref-exp-lp r-vals mx kk 0 (f64-vec-make kk 0.0) 0.0))
+         (ws (ref-norm-lp (car es) (cdr es) kk 0 (f64-vec-make kk 0.0))))
+    (cons r-ids ws)))
+
+;; Helper loop selecting top-K experts for one token.
+(def- ref-topk-lp ((logits f32-vec) (row i64) (ee i64) (kk i64)
+                   (ids i32-vec) (vals f64-vec) (used i32-vec) (k i64)) -> (pair i32-vec f64-vec)
+  (if (fx>= k kk) (cons ids vals)
+    (let* ((e (ref-best-e logits row ee used 0 (f64/ -1.0 0.0) -1))
+           (raw (at logits (fx+ row e)))
+           (v (if (f64= raw raw) raw (f64/ -1.0 0.0))))
+      (ref-topk-lp logits row ee kk (put ids k e) (put vals k v) (put used e 1) (fx+ k 1)))))
+
+;; Helper computing unnormalized exp(v - mx) and sum.
+(def- ref-exp-lp ((vals f64-vec) (mx f64) (kk i64) (k i64) (out f64-vec) (acc f64)) -> (pair f64-vec f64)
+  (if (fx>= k kk) (cons out acc)
+    (let ((ev (f64-exp (f64- (at vals k) mx))))
+      (ref-exp-lp vals mx kk (fx+ k 1) (put out k ev) (f64+ acc ev)))))
+
+;; Helper normalizing softmax weights.
+(def- ref-norm-lp ((ev f64-vec) (sm f64) (kk i64) (k i64) (out f64-vec)) -> f64-vec
+  (if (fx>= k kk) out
+    (ref-norm-lp ev sm kk (fx+ k 1) (put out k (f64/ (at ev k) sm)))))
+
+;; Dot product of x[tok, :] and w_e[:, col] (stride nw) over K=D.
+(def- ref-dot ((x f32-vec) (xbase i64) (w f32-vec) (wbase i64) (col i64) (nw i64) (dd i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i dd) acc
+    (ref-dot x xbase w wbase col nw dd (fx+ i 1)
+             (f64+ acc (f64* (at x (fx+ xbase i)) (at w (fx+ wbase (fx+ (fx* i nw) col))))))))
+
+;; Computes hidden activation vector act[0..H) for one (tok, expert) pair in f64.
+(def- ref-hidden ((x f32-vec) (xbase i64) (wgu f32-vec) (wbase i64) (act sym) (dd i64) (hh i64)
+                  (h i64) (out f64-vec)) -> f64-vec
+  (if (fx>= h hh)
+    out
+    (let* ((nw (if (eq act 'swiglu) (fx* 2 hh) hh))
+           (g (ref-dot x xbase wgu wbase h nw dd 0 0.0))
+           (v
+             (cond
+               ((eq act 'swiglu)
+                (let ((u (ref-dot x xbase wgu wbase (fx+ hh h) nw dd 0 0.0)))
+                  (f64* (f64* g (f64-sig g)) u)))
+               ((f64> g 0.0) g)
+               (t 0.0))))
+      (ref-hidden x xbase wgu wbase act dd hh (fx+ h 1) (put out h v)))))
+
+;; Accumulates weighted Down projection for one (tok, expert, weight) into y[tok*D..].
+(def- ref-down-add! ((hid f64-vec) (wd f32-vec) (wdbase i64) (wt f64) (hh i64) (dd i64)
+                     (ybase i64) (d i64) (y f64-vec)) -> f64-vec
+  (if (fx>= d dd) y
+    (let* ((s (ref-dot-f64 hid wd wdbase d dd hh 0 0.0))
+           (idx (fx+ ybase d)))
+      (ref-down-add! hid wd wdbase wt hh dd ybase (fx+ d 1) (put y idx (f64+ (at y idx) (f64* wt s)))))))
+
+;; Dot product of f64-vec hid[0..H) with f32-vec wd_e[:, d] (stride D).
+(def- ref-dot-f64 ((hid f64-vec) (wd f32-vec) (wdbase i64) (d i64) (dd i64) (hh i64) (h i64) (acc f64)) -> f64
+  (if (fx>= h hh) acc
+    (ref-dot-f64 hid wd wdbase d dd hh (fx+ h 1)
+                 (f64+ acc (f64* (at hid h) (at wd (fx+ wdbase (fx+ (fx* h dd) d))))))))
+
+;; Pure FP64 reference forward for Sparse MoE (non-transposed W_gate_up & W_down).
+(def- ref-moe-fwd ((x f32-vec) (logits f32-vec) (wgu f32-vec) (wd f32-vec) (c mr/MoeRouteCfg)) -> f64-vec
+  (let* ((tt (mr/moeroutecfg-t-tok c)) (dd (mr/moeroutecfg-d-dim c))
+         (ee (mr/moeroutecfg-n-exp c)) (kk (mr/moeroutecfg-top-k c))
+         (hh (mr/moeroutecfg-ffn-dim c)) (ec (mr/moe-eff-cap c)))
+    (ref-moe-tok-lp x logits wgu wd (mr/moeroutecfg-act c) tt dd ee kk hh ec
+                    0 (i32-vec-make ee 0) (f64-vec-make (fx* tt dd) 0.0))))
+
+;; Token loop for ref-moe-fwd.
+(def- ref-moe-tok-lp ((x f32-vec) (logits f32-vec) (wgu f32-vec) (wd f32-vec) (act sym)
+                      (tt i64) (dd i64) (ee i64) (kk i64) (hh i64) (ec i64)
+                      (ti i64) (seen i32-vec) (y f64-vec)) -> f64-vec
+  (if (fx>= ti tt) y
+    (let* ((rt-pr (ref-tok-route logits ti ee kk))
+           (res (ref-moe-k-lp x wgu wd act dd hh ec ti (car rt-pr) (cdr rt-pr) kk 0 seen y)))
+      (ref-moe-tok-lp x logits wgu wd act tt dd ee kk hh ec (fx+ ti 1) (car res) (cdr res)))))
+
+;; Top-K loop for ref-moe-fwd (respecting per-expert capacity ec).
+(def- ref-moe-k-lp ((x f32-vec) (wgu f32-vec) (wd f32-vec) (act sym) (dd i64) (hh i64) (ec i64)
+                    (ti i64) (ids i32-vec) (ws f64-vec) (kk i64) (k i64)
+                    (seen i32-vec) (y f64-vec)) -> (pair i32-vec f64-vec)
+  (if (fx>= k kk) (cons seen y)
+    (let* ((e (at ids k))
+           (cnt (at seen e))
+           (seen1 (put seen e (fx+ cnt 1))))
+      (if (fx>= cnt ec)
+        (ref-moe-k-lp x wgu wd act dd hh ec ti ids ws kk (fx+ k 1) seen1 y)
+        (let* ((nw (if (eq act 'swiglu) (fx* 2 hh) hh))
+               (hid (ref-hidden x (fx* ti dd) wgu (fx* e (fx* dd nw)) act dd hh 0 (f64-vec-make hh 0.0)))
+               (y1 (ref-down-add! hid wd (fx* e (fx* hh dd)) (at ws k) hh dd (fx* ti dd) 0 y)))
+          (ref-moe-k-lp x wgu wd act dd hh ec ti ids ws kk (fx+ k 1) seen1 y1))))))
+
+;; ---------------------------------------------------------------------------
+;; Live CUDA helpers
+;; ---------------------------------------------------------------------------
+
+;; Uploads f32-vec to sess and casts to dt when needed.
+(def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
+  (let ((hf (ok "up-f32" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) hf
+      (let ((hc (ok (cat "cast-" (str dt)) (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (ok "free-f32" (rt/rt-free sess hf))
+        hc))))
+
+;; Downloads handle h of dtype dt as f32-vec.
+(def- download-f32! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32) (ok "dl-f32" (rt/rt-download-f32 sess h))
+    (let* ((hf (ok "c-f32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "c-f32")))
+           (v (ok "dl-f32" (rt/rt-download-f32 sess hf))))
+      (ok "free-cf32" (rt/rt-free sess hf))
+      v)))
+
+;; Frees every positive handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t
+    (progn (if (fx> (car hs) 0) (ok "free" (rt/rt-free sess (car hs))) nil)
+           (free-all! sess (cdr hs)))))
+
+;; Loads or reuses a PTX kernel on sess via BLOB_ALLOC + KERNEL_LOAD ptx.
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra)))
+                 (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp))
+                 (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+;; Builds a map from key list to "p:0", "p:1", ...
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+;; Compiles a MoE v2 plan on sess.
+(def- comp-v2! ((sess rt/RtSession) (c mr/MoeRouteCfg)) -> mr/MoeRouteHandle (!io !fs !net !try)
+  (ok "compile-v2"
+      (v2/moe-v2-plan-compile!
+        (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+        (lambda ((ni i64) (oregs (list i64)) (lns (list str))) (rt/rt-plan-create sess ni oregs lns))
+        c (param-refs (v2/moe-v2-input-keys) 0 (map)) 4)))
+
+;; Generates router logits: 'rand, 'empty (forces experts >= K to have count 0), or 'skew (forces over-cap).
+(def- make-logits ((tt i64) (ee i64) (kk i64) (kind sym) (seed i64)) -> f32-vec
+  (cond
+    ((eq kind 'empty) (fill-empty-logits! (f32-vec-make (fx* tt ee) -10.0) 0 tt ee kk))
+    ((eq kind 'skew) (fill-skew-logits! (fill-f32! (f32-vec-make (fx* tt ee) 0.0) 0 (fx* tt ee) (lcg (fx+ seed 19)) 0.2) 0 tt ee))
+    (t (gen-f32 (fx* tt ee) seed 1.0))))
+
+;; Sets logits[t, 0..K-1] = +5.0 so experts K..E-1 receive 0 tokens.
+(def- fill-empty-logits! ((v !f32-vec) (t-i i64) (tt i64) (ee i64) (kk i64)) -> !f32-vec
+  (if (fx>= t-i tt) v
+    (fill-empty-logits! (fill-row-k! v (fx* t-i ee) 0 kk) (fx+ t-i 1) tt ee kk)))
+
+;; Sets first kk entries of one logit row to +5.0.
+(def- fill-row-k! ((v !f32-vec) (base i64) (k i64) (kk i64)) -> !f32-vec
+  (if (fx>= k kk) v (fill-row-k! (put v (fx+ base k) 5.0) base (fx+ k 1) kk)))
+
+;; Boosts expert 0 logits so expert 0 overflows cap while others stay partial.
+(def- fill-skew-logits! ((v !f32-vec) (t-i i64) (tt i64) (ee i64)) -> !f32-vec
+  (if (fx>= t-i tt) v
+    (fill-skew-logits! (put v (fx* t-i ee) 5.0) (fx+ t-i 1) tt ee)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2a: FP64 parity matrix (f32/bf16/f16, swiglu/relu, cap=0/cap>0, empty, skew, odd, small-K)
+;; ---------------------------------------------------------------------------
+
+;; Tests one MoE v2 configuration against the pure FP64 reference.
+(def- test-parity-cell! ((sess rt/RtSession) (label str) (dt sym) (act sym)
+                         (tt i64) (dd i64) (ee i64) (kk i64) (hh i64) (cap i64) (lkind sym)) -> bool (!io !fs !net !try)
+  (let* ((c (mr/make-moeroutecfg dt act tt dd ee kk hh cap))
+         (nw (if (eq act 'swiglu) (fx* 2 hh) hh))
+         (sc (f64/ 1.0 (my-sqrt (f64 dd))))
+         (xv (gen-f32 (fx* tt dd) 11 sc))
+         (lv (make-logits tt ee kk lkind 29))
+         (wgu (gen-f32 (fx* ee (fx* dd nw)) 47 sc))
+         (wd (gen-f32 (fx* ee (fx* hh dd)) 61 sc))
+         (yref (ref-moe-fwd xv lv wgu wd c))
+         (hx (upload-dt! sess xv dt))
+         (hl (upload-dt! sess lv 'f32))
+         (hwgu (upload-dt! sess wgu dt))
+         (hwd (upload-dt! sess wd dt))
+         (ph (comp-v2! sess c))
+         (outs (ok (cat "run-" label) (rt/rt-plan-run sess (mr/moeroutehandle-pid ph) (list hx hl hwgu hwd) nil)))
+         (ygpu (download-f32! sess (car outs) dt))
+         (err (rel-l2-f64 ygpu yref 0 (fx* tt dd) 0.0 0.0))
+         (tol (dt-tol dt)))
+    (ok "free-plan" (rt/rt-plan-free sess (mr/moeroutehandle-pid ph)))
+    (free-all! sess outs)
+    (free-all! sess (list hx hl hwgu hwd))
+    (check (cat label " rel-L2=" (str err) " > tol=" (str tol)) (f64<= err tol))
+    t))
+
+;; Runs the full Gate 2a FP64 parity matrix across dtypes, activations, caps, and edge cases.
+(def- gate2a-parity! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+  ;; Odd dims (scalar fallback) + cap==0
+  (test-parity-cell! sess "odd-f32-sw-c0" 'f32 'swiglu 19 13 5 2 11 0 'rand)
+  (test-parity-cell! sess "odd-bf16-sw-c0" 'bf16 'swiglu 19 13 5 2 11 0 'rand)
+  (test-parity-cell! sess "odd-f16-re-c0" 'f16 'relu 19 13 5 2 11 0 'rand)
+  ;; Aligned fast path (TC & f32 tiled) + non-multiple-of-tile counts + cap>0 + empty + skew
+  (test-parity-cell! sess "aln-bf16-sw-rand" 'bf16 'swiglu 73 64 4 2 64 40 'rand)
+  (test-parity-cell! sess "aln-f16-sw-skew" 'f16 'swiglu 137 64 4 2 128 65 'skew)
+  (test-parity-cell! sess "aln-bf16-re-empty" 'bf16 'relu 65 64 6 2 128 65 'empty)
+  (test-parity-cell! sess "aln-f32-sw-skew" 'f32 'swiglu 73 64 4 2 64 35 'skew)
+  (test-parity-cell! sess "aln-f32-re-empty" 'f32 'relu 65 64 6 2 128 65 'empty)
+  ;; Small K < 32 (TC) / K = 4 (f32) and non-multiple-of-64 N_out (N=16, 72)
+  (test-parity-cell! sess "smk-bf16-sw" 'bf16 'swiglu 33 8 4 2 72 20 'rand)
+  (test-parity-cell! sess "smk-f32-sw" 'f32 'swiglu 33 4 4 2 72 20 'rand)
+  ;; E=64, K=8, cap=1 stress
+  (test-parity-cell! sess "e64-bf16-sw" 'bf16 'swiglu 16 16 64 8 16 1 'rand)
+  (print "[PASS] Gate 2a: FP64 parity clean across f32/bf16/f16, swiglu/relu, cap=0/cap>0, empty/skew/odd/small-K/E=64")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b: A/B/A bit-exact CUDA Graph replay
+;; ---------------------------------------------------------------------------
+
+;; Verifies A/B/A CUDA Graph replay produces bit-exact A2 == A1 for (dt, act, tt, dd, ee, kk, hh, cap).
+(def- test-aba-cfg! ((sess rt/RtSession) (dt sym) (act sym)
+                     (tt i64) (dd i64) (ee i64) (kk i64) (hh i64) (cap i64)) -> bool (!io !fs !net !try)
+  (let* ((nw (if (eq act 'swiglu) (fx* 2 hh) hh))
+         (c (mr/make-moeroutecfg dt act tt dd ee kk hh cap))
+         (ph (comp-v2! sess c))
+         (pid (mr/moeroutehandle-pid ph))
+         (hx-a (upload-dt! sess (gen-f32 (fx* tt dd) 101 0.1) dt))
+         (hl-a (upload-dt! sess (gen-f32 (fx* tt ee) 202 1.0) 'f32))
+         (hwgu-a (upload-dt! sess (gen-f32 (fx* ee (fx* dd nw)) 303 0.1) dt))
+         (hwd-a (upload-dt! sess (gen-f32 (fx* ee (fx* hh dd)) 404 0.1) dt))
+         (hx-b (upload-dt! sess (gen-f32 (fx* tt dd) 505 0.1) dt))
+         (hl-b (upload-dt! sess (gen-f32 (fx* tt ee) 606 1.0) 'f32))
+         (hwgu-b (upload-dt! sess (gen-f32 (fx* ee (fx* dd nw)) 707 0.1) dt))
+         (hwd-b (upload-dt! sess (gen-f32 (fx* ee (fx* hh dd)) 808 0.1) dt))
+         (oa1 (ok "aba-a1" (rt/rt-plan-run sess pid (list hx-a hl-a hwgu-a hwd-a) nil)))
+         (ob (ok "aba-b" (rt/rt-plan-run sess pid (list hx-b hl-b hwgu-b hwd-b) nil)))
+         (oa2 (ok "aba-a2" (rt/rt-plan-run sess pid (list hx-a hl-a hwgu-a hwd-a) nil)))
+         (ya1 (download-f32! sess (car oa1) dt))
+         (ya2 (download-f32! sess (car oa2) dt)))
+    (ok "free-plan" (rt/rt-plan-free sess pid))
+    (free-all! sess oa1) (free-all! sess ob) (free-all! sess oa2)
+    (free-all! sess (list hx-a hl-a hwgu-a hwd-a hx-b hl-b hwgu-b hwd-b))
+    (check (cat "A/B/A bit-exact " (str dt) "/" (str act) " T=" (str tt)) (f32-bit-eq ya1 ya2 0 (fx* tt dd)))
+    t))
+
+;; Runs A/B/A CUDA Graph replay checks across bf16/f16/f32, swiglu/relu, and multi-tile TK=1024.
+(def- gate2b-aba! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (test-aba-cfg! sess 'bf16 'swiglu 64 64 4 2 64 40)
+  (test-aba-cfg! sess 'f16 'relu 64 64 4 2 64 40)
+  (test-aba-cfg! sess 'f32 'swiglu 64 64 4 2 64 40)
+  ;; Multi-tile scan-slots (TK = 512 * 2 = 1024 > 256) A/B/A determinism regression
+  (test-aba-cfg! sess 'bf16 'swiglu 512 64 8 2 64 200)
+  (print "[PASS] Gate 2b: A/B/A CUDA Graph replay bit-exact (bf16/f16/f32, swiglu/relu, TK=1024)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2c: Live 719 trap guards -> ERR_SESSION_POISONED
+;; ---------------------------------------------------------------------------
+
+;; Builds a 1-op trap plan for a named kernel and verifies ERR_SESSION_POISONED.
+(def- run-trap! ((path str) (label str) (nm str) (ptx str) (bx i64)
+                 (build (fn (i64) (list str)))) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (ok (cat "start-" label) (rt/rt-start path "cuda")))
+         (kid (ok (cat "kload-" label) (load-ptx! sess nm ptx bx)))
+         (pid (ok (cat "c-" label) (rt/rt-plan-create sess 0 (list 0) (funcall build kid))))
+         (r (rt/rt-plan-run sess pid nil nil)))
+    (rt/rt-stop sess)
+    (check (cat "trap " label " expected ERR_SESSION_POISONED, got " (format-sexp r))
+           (and (eq (car r) 'err) (s/contains (str (cdr r)) "ERR_SESSION_POISONED")))
+    t))
+
+;; Verifies live 719 traps across all MoE v2 kernel families (scan, permute, TC & f32 swiglu/relu/down).
+(def- gate2c-traps! ((path str)) -> bool (!io !fs !net !exec !try)
+  ;; 1. scan-slots: E=0 and E*cap >= 2^32 overflow trigger guard trap
+  (run-trap! path "scan-E0" (v2/moe-v2-scan-slots-name) (v2/moe-v2-scan-slots-ptx) 256
+    (lambda ((k i64))
+      (list "ALLOC i32 4" "ALLOC i32 4" "ALLOC i32 5" "ALLOC i32 4"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:r:0 r:i32:r:1 w:i32:r:2 w:i32:r:3 s:u32:4 s:u32:0 s:u32:4"))))
+  (run-trap! path "scan-ovf" (v2/moe-v2-scan-slots-name) (v2/moe-v2-scan-slots-ptx) 256
+    (lambda ((k i64))
+      (list "ALLOC i32 4" "ALLOC i32 4" "ALLOC i32 5" "ALLOC i32 4"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:r:0 r:i32:r:1 w:i32:r:2 w:i32:r:3 s:u32:4 s:u32:4 s:u32:1073741824"))))
+  ;; 2. permute: undersized x_perm triggers guard trap
+  (run-trap! path "perm-short" (v2/moe-v2-permute-name 'bf16) (v2/moe-v2-permute-ptx 'bf16) 128
+    (lambda ((k i64))
+      (list "ALLOC bf16 64" "ALLOC i32 8" "ALLOC bf16 4"
+            (cat "KERNEL_LAUNCH " (str k) " 4 1 1 128 1 1 0 7 r:bf16:r:0 r:i32:r:1 w:bf16:r:2 s:u32:4 s:u32:16 s:u32:2 s:u32:8"))))
+  ;; 3. TC GateUp-SwiGLU, GateUp-ReLU, Down: grid.z != E / grid.y too small trigger guard trap
+  (run-trap! path "tc-sw-gz" (tc/moe-tc-gateup-swiglu-name 'bf16) (tc/moe-tc-gateup-swiglu-ptx 'bf16) 128
+    (lambda ((k i64))
+      (list "ALLOC bf16 256" "ALLOC bf16 512" "ALLOC i32 2" "ALLOC bf16 256"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 128 1 1 0 8 r:bf16:r:0 r:bf16:r:1 r:i32:r:2 w:bf16:r:3 s:u32:2 s:u32:16 s:u32:8 s:u32:8"))))
+  (run-trap! path "tc-re-gz" (tc/moe-tc-gateup-relu-name 'bf16) (tc/moe-tc-gateup-relu-ptx 'bf16) 128
+    (lambda ((k i64))
+      (list "ALLOC bf16 256" "ALLOC bf16 256" "ALLOC i32 2" "ALLOC bf16 256"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 128 1 1 0 8 r:bf16:r:0 r:bf16:r:1 r:i32:r:2 w:bf16:r:3 s:u32:2 s:u32:16 s:u32:8 s:u32:8"))))
+  (run-trap! path "tc-dn-gz" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 128
+    (lambda ((k i64))
+      (list "ALLOC bf16 256" "ALLOC bf16 256" "ALLOC i32 2" "ALLOC bf16 256"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 128 1 1 0 8 r:bf16:r:0 r:bf16:r:1 r:i32:r:2 w:bf16:r:3 s:u32:2 s:u32:16 s:u32:8 s:u32:8"))))
+  ;; 4. f32 GateUp-SwiGLU, GateUp-ReLU, Down: grid.x too small / grid.z != E trigger guard trap
+  (run-trap! path "f32-sw-gx" (f32k/moe-f32-gateup-swiglu-name) (f32k/moe-f32-gateup-swiglu-ptx) 128
+    (lambda ((k i64))
+      (list "ALLOC f32 512" "ALLOC f32 2048" "ALLOC i32 2" "ALLOC f32 1024"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 2 128 1 1 0 8 r:f32:r:0 r:f32:r:1 r:i32:r:2 w:f32:r:3 s:u32:2 s:u32:4 s:u32:128 s:u32:64"))))
+  (run-trap! path "f32-re-gx" (f32k/moe-f32-gateup-relu-name) (f32k/moe-f32-gateup-relu-ptx) 128
+    (lambda ((k i64))
+      (list "ALLOC f32 512" "ALLOC f32 1024" "ALLOC i32 2" "ALLOC f32 1024"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 2 128 1 1 0 8 r:f32:r:0 r:f32:r:1 r:i32:r:2 w:f32:r:3 s:u32:2 s:u32:4 s:u32:256 s:u32:64"))))
+  (run-trap! path "f32-dn-gz" (f32k/moe-f32-down-name) (f32k/moe-f32-down-ptx) 128
+    (lambda ((k i64))
+      (list "ALLOC f32 256" "ALLOC f32 256" "ALLOC i32 2" "ALLOC f32 256"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 128 1 1 0 8 r:f32:r:0 r:f32:r:1 r:i32:r:2 w:f32:r:3 s:u32:2 s:u32:16 s:u32:8 s:u32:8"))))
+  (print "[PASS] Gate 2c: live 719 traps -> ERR_SESSION_POISONED (scan/ovf, permute, tc/f32 swiglu/relu/down)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2d: +2B/+4B misaligned pointer fallback probe + odd-byte 719 trap
+;; ---------------------------------------------------------------------------
+
+;; C source for private-temp-dir CUDA driver-API alignment probe (tests +2B/+4B fallback + odd-byte trap).
+(def- align-probe-c () -> str
+  (string-join
+    (list
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "#include <dlfcn.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
+      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
+      "static int (*p_init)(unsigned); static int (*p_dget)(CUdevice*,int);"
+      "static int (*p_cctx)(CUcontext*,unsigned,CUdevice); static int (*p_mload)(CUmodule*,const void*);"
+      "static int (*p_gfn)(CUfunction*,CUmodule,const char*); static int (*p_alloc)(CUdeviceptr*,size_t);"
+      "static int (*p_htod)(CUdeviceptr,const void*,size_t); static int (*p_dtoh)(void*,CUdeviceptr,size_t);"
+      "static int (*p_launch)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);"
+      "static int (*p_sync)(void); static int (*p_free)(CUdeviceptr);"
+      "int main(int argc, char** argv){"
+      "  if(argc<6) return 2; const char *kind=argv[1], *mode=argv[2], *fn=argv[3], *ptxp=argv[4]; int esz=atoi(argv[5]);"
+      "  void *lib=dlopen(\"libcuda.so.1\",RTLD_NOW); if(!lib) return 3;"
+      "  p_init=dlsym(lib,\"cuInit\"); p_dget=dlsym(lib,\"cuDeviceGet\"); p_cctx=dlsym(lib,\"cuCtxCreate_v2\");"
+      "  p_mload=dlsym(lib,\"cuModuleLoadData\"); p_gfn=dlsym(lib,\"cuModuleGetFunction\");"
+      "  p_alloc=dlsym(lib,\"cuMemAlloc_v2\"); p_htod=dlsym(lib,\"cuMemcpyHtoD_v2\");"
+      "  p_dtoh=dlsym(lib,\"cuMemcpyDtoH_v2\"); p_launch=dlsym(lib,\"cuLaunchKernel\");"
+      "  p_sync=dlsym(lib,\"cuCtxSynchronize\"); p_free=dlsym(lib,\"cuMemFree_v2\");"
+      "  CUdevice dev; CUcontext ctx; CUmodule mod; CUfunction k;"
+      "  if(p_init(0)||p_dget(&dev,0)||p_cctx(&ctx,0,dev)) return 4;"
+      "  FILE *f=fopen(ptxp,\"rb\"); if(!f) return 5; fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);"
+      "  char *ptx=malloc(sz+1); if(fread(ptx,1,sz,f)!=(size_t)sz) return 5; ptx[sz]=0; fclose(f);"
+      "  if(p_mload(&mod,ptx)||p_gfn(&k,mod,fn)) return 6;"
+      "  if(strcmp(kind,\"perm\")==0){"
+      "    uint32_t T=4, D=16, K=2, erows=8; uint64_t lx=(uint64_t)T*D, ls=(uint64_t)T*K, lo=(uint64_t)erows*D;"
+      "    CUdeviceptr dx,ds,do1,do2; p_alloc(&dx,lx*esz+32); p_alloc(&ds,ls*4+32); p_alloc(&do1,lo*esz+32); p_alloc(&do2,lo*esz+32);"
+      "    uint8_t *hx=calloc(lx*esz+32,1); for(size_t i=0;i<lx*esz;i++) hx[i]=(uint8_t)((i*13+7)&63);"
+      "    int32_t hs[8]={0,4,1,-1,2,5,3,6}; p_htod(dx,hx,lx*esz); p_htod(ds,hs,ls*4);"
+      "    if(strcmp(mode,\"trap\")==0){"
+      "      CUdeviceptr bad=dx+1; void *a[]={&bad,&lx,&ds,&ls,&do1,&lo,&T,&D,&K,&erows};"
+      "      p_launch(k,T,1,1,128,1,1,0,0,a,0); return (p_sync()==719)?0:11;"
+      "    }"
+      "    void *a1[]={&dx,&lx,&ds,&ls,&do1,&lo,&T,&D,&K,&erows};"
+      "    if(p_launch(k,T,1,1,128,1,1,0,0,a1,0)||p_sync()) return 7;"
+      "    p_htod(dx+esz,hx,lx*esz); CUdeviceptr ux=dx+esz, uo=do2+esz;"
+      "    void *a2[]={&ux,&lx,&ds,&ls,&uo,&lo,&T,&D,&K,&erows};"
+      "    if(p_launch(k,T,1,1,128,1,1,0,0,a2,0)||p_sync()) return 8;"
+      "    uint8_t *o1=malloc(lo*esz), *o2=malloc(lo*esz); p_dtoh(o1,do1,lo*esz); p_dtoh(o2,uo,lo*esz);"
+      "    for(int i=0;i<8;i++) if(hs[i]>=0 && memcmp(o1+(size_t)hs[i]*D*esz,o2+(size_t)hs[i]*D*esz,(size_t)D*esz)!=0) return 9;"
+      "    p_free(dx); p_free(ds); p_free(do1); p_free(do2); return 0;"
+      "  }"
+      "  uint32_t E=2, cap=8, N=16, K=16, nmult=(strcmp(kind,\"gemm2\")==0)?2:1;"
+      "  uint64_t lx=(uint64_t)E*cap*K, lw=(uint64_t)E*K*(nmult*N), lc=E, lo=(uint64_t)E*cap*N;"
+      "  CUdeviceptr dx,dw,dc,do1,do2; p_alloc(&dx,lx*esz+32); p_alloc(&dw,lw*esz+32);"
+      "  p_alloc(&dc,lc*4+32); p_alloc(&do1,lo*esz+32); p_alloc(&do2,lo*esz+32);"
+      "  uint8_t *hx=calloc(lx*esz+32,1), *hw=calloc(lw*esz+32,1);"
+      "  uint32_t hc[2]={5,7}; for(size_t i=0;i<lx*esz;i++) hx[i]=(uint8_t)((i*7+3)&63);"
+      "  for(size_t i=0;i<lw*esz;i++) hw[i]=(uint8_t)((i*11+5)&63);"
+      "  p_htod(dx,hx,lx*esz); p_htod(dw,hw,lw*esz); p_htod(dc,hc,8);"
+      "  if(strcmp(mode,\"trap\")==0){"
+      "    CUdeviceptr bad=dx+1; void *args[]={&bad,&lx,&dw,&lw,&dc,&lc,&do1,&lo,&E,&cap,&N,&K};"
+      "    p_launch(k,1,1,E,128,1,1,0,0,args,0); int rc=p_sync();"
+      "    return (rc==719)?0:11;"
+      "  }"
+      "  void *a1[]={&dx,&lx,&dw,&lw,&dc,&lc,&do1,&lo,&E,&cap,&N,&K};"
+      "  if(p_launch(k,1,1,E,128,1,1,0,0,a1,0)||p_sync()) return 7;"
+      "  p_htod(dx+esz,hx,lx*esz); p_htod(dw+esz,hw,lw*esz);"
+      "  CUdeviceptr ux=dx+esz, uw=dw+esz, uo=do2+esz;"
+      "  void *a2[]={&ux,&lx,&uw,&lw,&dc,&lc,&uo,&lo,&E,&cap,&N,&K};"
+      "  if(p_launch(k,1,1,E,128,1,1,0,0,a2,0)||p_sync()) return 8;"
+      "  uint8_t *o1=malloc(lo*esz), *o2=malloc(lo*esz);"
+      "  p_dtoh(o1,do1,lo*esz); p_dtoh(o2,uo,lo*esz);"
+      "  for(uint32_t e=0;e<E;e++){"
+      "    size_t off=(size_t)e*cap*N*esz, len=(size_t)hc[e]*N*esz;"
+      "    if(memcmp(o1+off,o2+off,len)!=0) return 9;"
+      "  }"
+      "  p_free(dx); p_free(dw); p_free(dc); p_free(do1); p_free(do2); return 0;"
+      "}") "\n"))
+
+;; Runs alignment probe (+2B/+4B fallback + odd-byte 719 trap) on TC/f32 SwiGLU/ReLU/Down & permute.
+(def- gate2d-align! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((c0 (sh/which "cc")) (c1 (sh/which "gcc"))
+         (cc (cond ((not (null c0)) c0) ((not (null c1)) c1) (t ""))))
+    (if (equal cc "")
+      (progn (print "[SKIP] Gate 2d-align: cc/gcc not found") t)
+      (let* ((src-p (sh/path-join dir "align_v2.c"))
+             (bin-p (sh/path-join dir "align_v2"))
+             (_w (write-file src-p (align-probe-c)))
+             (rc (sh/exec-cmd (list cc "-O2" src-p "-ldl" "-o" bin-p) "")))
+        (check (cat "compile align_v2 failed: " (at rc 2)) (fx= (at rc 0) 0))
+        ;; +2B/+4B unaligned fallback exactness
+        (run-align-one! bin-p dir "gemm2" "unalign" (tc/moe-tc-gateup-swiglu-name 'bf16) (tc/moe-tc-gateup-swiglu-ptx 'bf16) 2)
+        (run-align-one! bin-p dir "gemm2" "unalign" (tc/moe-tc-gateup-swiglu-name 'f16) (tc/moe-tc-gateup-swiglu-ptx 'f16) 2)
+        (run-align-one! bin-p dir "gemm1" "unalign" (tc/moe-tc-gateup-relu-name 'bf16) (tc/moe-tc-gateup-relu-ptx 'bf16) 2)
+        (run-align-one! bin-p dir "gemm1" "unalign" (tc/moe-tc-gateup-relu-name 'f16) (tc/moe-tc-gateup-relu-ptx 'f16) 2)
+        (run-align-one! bin-p dir "gemm1" "unalign" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 2)
+        (run-align-one! bin-p dir "gemm1" "unalign" (tc/moe-tc-down-name 'f16) (tc/moe-tc-down-ptx 'f16) 2)
+        (run-align-one! bin-p dir "gemm2" "unalign" (f32k/moe-f32-gateup-swiglu-name) (f32k/moe-f32-gateup-swiglu-ptx) 4)
+        (run-align-one! bin-p dir "gemm1" "unalign" (f32k/moe-f32-gateup-relu-name) (f32k/moe-f32-gateup-relu-ptx) 4)
+        (run-align-one! bin-p dir "gemm1" "unalign" (f32k/moe-f32-down-name) (f32k/moe-f32-down-ptx) 4)
+        (run-align-one! bin-p dir "perm" "unalign" (v2/moe-v2-permute-name 'bf16) (v2/moe-v2-permute-ptx 'bf16) 2)
+        (run-align-one! bin-p dir "perm" "unalign" (v2/moe-v2-permute-name 'f16) (v2/moe-v2-permute-ptx 'f16) 2)
+        (run-align-one! bin-p dir "perm" "unalign" (v2/moe-v2-permute-name 'f32) (v2/moe-v2-permute-ptx 'f32) 4)
+        ;; Odd-byte 719 traps across all families
+        (run-align-one! bin-p dir "gemm2" "trap" (tc/moe-tc-gateup-swiglu-name 'bf16) (tc/moe-tc-gateup-swiglu-ptx 'bf16) 2)
+        (run-align-one! bin-p dir "gemm1" "trap" (tc/moe-tc-gateup-relu-name 'bf16) (tc/moe-tc-gateup-relu-ptx 'bf16) 2)
+        (run-align-one! bin-p dir "gemm1" "trap" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 2)
+        (run-align-one! bin-p dir "gemm2" "trap" (f32k/moe-f32-gateup-swiglu-name) (f32k/moe-f32-gateup-swiglu-ptx) 4)
+        (run-align-one! bin-p dir "gemm1" "trap" (f32k/moe-f32-gateup-relu-name) (f32k/moe-f32-gateup-relu-ptx) 4)
+        (run-align-one! bin-p dir "gemm1" "trap" (f32k/moe-f32-down-name) (f32k/moe-f32-down-ptx) 4)
+        (run-align-one! bin-p dir "perm" "trap" (v2/moe-v2-permute-name 'bf16) (v2/moe-v2-permute-ptx 'bf16) 2)
+        (run-align-one! bin-p dir "perm" "trap" (v2/moe-v2-permute-name 'f32) (v2/moe-v2-permute-ptx 'f32) 4)
+        (print "[PASS] Gate 2d-align: +2B/+4B unaligned fallback exact + odd-byte 719 traps (TC/f32 swiglu/relu/down + permute)")
+        t))))
+
+;; Executes one alignment probe sub-case.
+(def- run-align-one! ((bin str) (dir str) (kind str) (mode str) (nm str) (ptx str) (esz i64)) -> bool (!fs !exec !try)
+  (let* ((p (sh/path-join dir (cat nm "_" mode ".ptx")))
+         (_w (write-file p ptx))
+         (r (sh/exec-cmd (list bin kind mode nm p (str esz)) "")))
+    (check (cat "align_v2 " kind " " mode " " nm " exit=" (str (at r 0)) " " (at r 2)) (fx= (at r 0) 0))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2e: Live BEFORE (CR17-W5) vs AFTER (CR17-W11) benchmark
+;; ---------------------------------------------------------------------------
+
+;; Repeats plan execution n times without freeing inside the timed window.
+(def- bench-batch! ((sess rt/RtSession) (pid i64) (ins (list i64)) (n i64) (acc (list i64)))
+  -> (list i64) (!io !fs !net !try)
+  (if (fx<= n 0) acc
+    (let ((outs (ok "bench-run" (rt/rt-plan-run sess pid ins nil))))
+      (bench-batch! sess pid ins (fx- n 1) (append outs acc)))))
+
+;; Times one plan over a batched replay window after warmup.
+(def- time-plan-us! ((sess rt/RtSession) (pid i64) (ins (list i64)) (warmup i64) (iters i64)) -> f64 (!io !fs !net !try)
+  (let ((w-hs (bench-batch! sess pid ins warmup nil)))
+    (ok "sync0" (rt/rt-sync sess))
+    (free-all! sess w-hs))
+  (let* ((t0 (sys-time-ns))
+         (hs (bench-batch! sess pid ins iters nil))
+         (_s (ok "sync1" (rt/rt-sync sess)))
+         (dt-ns (fx- (sys-time-ns) t0)))
+    (free-all! sess hs)
+    (f64/ (f64 dt-ns) (f64* 1000.0 (f64 iters)))))
+
+;; Benchmarks BEFORE (ml.cuda_moe_gateup) vs AFTER (ml.cuda_moe_v2) on E=8,K=2,T=2048,D=512,H=1024,cap=640.
+(def- bench-one! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !net !try)
+  (let* ((tt 2048) (dd 512) (hh 1024) (ee 8) (kk 2) (cap 640)
+         (sc (f64/ 1.0 (my-sqrt (f64 dd))))
+         (c (mr/make-moeroutecfg dt 'swiglu tt dd ee kk hh cap))
+         (hx (upload-dt! sess (gen-f32 (fx* tt dd) 101 sc) dt))
+         (hl (upload-dt! sess (gen-f32 (fx* tt ee) 202 sc) 'f32))
+         (hwgu (upload-dt! sess (gen-f32 (fx* ee (fx* dd (fx* 2 hh))) 303 sc) dt))
+         (hwd (upload-dt! sess (gen-f32 (fx* ee (fx* hh dd)) 404 sc) dt))
+         (refs (param-refs (v2/moe-v2-input-keys) 0 (map)))
+         (hw5 (ok "c-w5" (mg/moe-route-plan-compile-fused-gu!
+                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((ni i64) (oregs (list i64)) (lns (list str))) (rt/rt-plan-create sess ni oregs lns))
+                           c refs 4)))
+         (hv2 (comp-v2! sess c))
+         (ins (list hx hl hwgu hwd))
+         (us-w5 (time-plan-us! sess (mr/moeroutehandle-pid hw5) ins 15 40))
+         (us-v2 (time-plan-us! sess (mr/moeroutehandle-pid hv2) ins 15 40)))
+    (ok "fw5" (rt/rt-plan-free sess (mr/moeroutehandle-pid hw5)))
+    (ok "fv2" (rt/rt-plan-free sess (mr/moeroutehandle-pid hv2)))
+    (free-all! sess ins)
+    (print (cat "[BENCH] MoE v2 (T=2048,D=512,H=1024,E=8,K=2,C=640," (str dt)
+                "): gateup=" (str us-w5) " us, v2=" (str us-v2) " us"))
+    t))
+
+;; Runs live GPU benchmarks across bf16, f16, and strict f32 (TF32=0).
+(def- gate2e-bench! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (ok "tf32-off" (rt/rt-set-tf32 sess nil))
+  (bench-one! sess 'bf16)
+  (bench-one! sess 'f16)
+  (bench-one! sess 'f32)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: compute-sanitizer (memcheck + racecheck + initcheck)
+;; ---------------------------------------------------------------------------
+
+;; Runs odd, aligned, skew/over-cap, empty-expert, multi-tile TK=1024, swiglu & relu under compute-sanitizer.
+(def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+  (test-parity-cell! sess "san-odd-f32" 'f32 'swiglu 17 13 5 2 11 0 'rand)
+  (test-parity-cell! sess "san-aln-bf16" 'bf16 'swiglu 73 64 4 2 64 40 'skew)
+  (test-parity-cell! sess "san-emp-f16" 'f16 'relu 65 64 6 2 128 65 'empty)
+  (test-parity-cell! sess "san-aln-f32" 'f32 'swiglu 73 64 4 2 64 40 'skew)
+  ;; Multi-tile scan-slots (TK = 512 * 2 = 1024 > 256) WAR-race regression
+  (test-parity-cell! sess "san-tk1024-bf16" 'bf16 'swiglu 512 64 8 2 64 200 'rand)
+  t)
+
+;; Runs sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
+(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join dir (cat tool ".log")))
+         (path (sh/path-join dir (cat "cuda-" tool)))
+         (extra (if (equal tool "racecheck") " --racecheck-detect-level info" ""))
+         (_w (check (cat "write " tool " launcher")
+                    (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
+                                               "' --tool " tool extra " --log-file '" log "' '"
+                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
+         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
+         (_b (check (cat "compute-sanitizer " tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda")))
+         (_r (sanitize-work! sess))
+         (_s (rt/rt-stop sess))
+         (txt (read-file log)))
+    (check (cat "compute-sanitizer " tool ": " txt)
+           (if (equal tool "racecheck")
+             (s/contains txt "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)")
+             (s/contains txt "ERROR SUMMARY: 0 errors")))
+    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/warnings/hazards)"))
+    t))
+
+;; Opt-in Gate 3 (ALIEN_CR17_SANITIZE=1).
+(def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((p0 (sh/which "compute-sanitizer"))
+         (cs (cond ((not (null p0)) p0)
+                   ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                   ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+                   (t ""))))
+    (cond ((not (equal (sh/getenv-or "ALIEN_CR17_SANITIZE" "") "1"))
+           (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR17_SANITIZE=1)"))
+          ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
+          (t (sanitize-tool! dir bin cs "memcheck")
+             (sanitize-tool! dir bin cs "racecheck")
+             (sanitize-tool! dir bin cs "initcheck")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
+(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (and (stringp cvd) (equal cvd ""))))
+
+;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+;; Writes a launcher wrapper enabling CUDA Graph plan replay.
+(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cg-daemon")))
+    (check "write launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
+                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Runs all gates inside dir (invoked under xa-try so main always cleans up dir).
+(def- run-all-gates! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (gate1a-caps!)
+  (gate1b-fail-closed!)
+  (gate1c-ptxas! dir)
+  (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+    (progn (print "[SKIP] Gate 2/3: CUDA_VISIBLE_DEVICES is empty")
+           (print "M13_CR17_MOE_V2_PASS") 0)
+    (let* ((bin (daemon-bin))
+           (path (cg-launcher! dir bin))
+           (sr (rt/rt-start path "cuda")))
+      (cond
+        ((eq (car sr) 'err)
+         (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
+           (error (cat "CUDA required but daemon failed: " (str (cdr sr))))
+           (progn (print (cat "[SKIP] Gate 2/3: CUDA unavailable (" (str (cdr sr)) ")"))
+                  (print "M13_CR17_MOE_V2_PASS") 0)))
+        ((not (equal (rt/rtsession-backend (cdr sr)) "cuda"))
+         (rt/rt-stop (cdr sr))
+         (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
+           (error "CUDA required but daemon fell back to cpu")
+           (progn (print "[SKIP] Gate 2/3: CUDA unavailable (cpu backend)")
+                  (print "M13_CR17_MOE_V2_PASS") 0)))
+        (t
+         (let* ((sess (cdr sr))
+                (res (xa-try (lambda ()
+                               (gate2a-parity! sess)
+                               (gate2b-aba! sess)
+                               (gate2e-bench! sess)
+                               t))))
+           (rt/rt-stop sess)
+           (if (eq (at res 0) 'err) (error (str (at res 1))) nil))
+         (gate2c-traps! path)
+         (gate2d-align! dir)
+         (gate3! dir bin)
+         (print "M13_CR17_MOE_V2_PASS")
+         0)))))
+
+;; Main test entrypoint with guaranteed temp-dir cleanup.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "m13-cr17-moe-v2"))
+         (res (xa-try (lambda () (run-all-gates! dir)))))
+    (sh/rm-rf dir)
+    (if (eq (at res 0) 'err) (error (str (at res 1))) (at res 1))))
