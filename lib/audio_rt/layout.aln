@@ -266,11 +266,11 @@
           (if (and (fx>= (layout-const-bytes l) 0) (fx<= (layout-const-bytes l) (CONST-MAX-BYTES))) nil
             (list "the constant tables must stay within 16 MiB"))
           (append
-            (if (and (pow2-p sa) (fx>= sa (placed-max-align ps nil (SLAB-MIN-ALIGN)))) nil
-              (list "the slab alignment must be a power of two covering every slab region (at least 128)"))
+            (if (and (pow2-p sa) (fx<= sa 4096) (fx>= sa (placed-max-align ps nil (SLAB-MIN-ALIGN)))) nil
+              (list "the slab alignment must be a power of two in 128..4096 covering every slab region"))
             (append
-              (if (and (pow2-p ca) (fx>= ca (placed-max-align ps t (REGION-MIN-ALIGN)))) nil
-                (list "the constant-area alignment must be a power of two covering every constant table"))
+              (if (and (pow2-p ca) (fx<= ca 4096) (fx>= ca (placed-max-align ps t (REGION-MIN-ALIGN)))) nil
+                (list "the constant-area alignment must be a power of two in 16..4096 covering every constant table"))
               (if (fx= (layout-hash l)
                        (hash60 (layout-description ps (layout-slab-bytes l) sa (layout-const-bytes l) ca)))
                 nil (list "the layout hash does not match the layout"))))))))

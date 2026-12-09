@@ -589,6 +589,34 @@
     ((equal (car args) key) (car (cdr args)))
     (t (arg-after (cdr args) key))))
 
+;; H2 + L1: vacuum stamps a fresh per-file generation into pager.db meta pages; replaying a stale pre-vacuum WAL
+;; (old generation) alongside the vacuumed pager.db fails closed with PG-ERR-WAL, while fresh post-vacuum commits
+;; carry the new generation and survive crash recovery cleanly.
+(def- gen-mismatch-case ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat root "/h2_gen"))
+         ((s0 !i64-vec) (pg/pager-open d 64 1))
+         ((s1 !i64-vec) (pg/pager-checkpoint (pg/pager-put (pg/pager-put s0 1 10) 2 20)))
+         ;; Commit key 3 into gen-0 WAL and save those WAL bytes before checkpointing & vacuuming.
+         ((s2 !i64-vec) (pg/pager-commit (pg/pager-put s1 3 30)))
+         (old-wal (read-file (cat d "/pager.wal")))
+         ((s3 !i64-vec) (pv/pager-vacuum s2))
+         (vok (and (fx= (i64-vec-ref s3 (pg/pager-ix-err)) 0) (fx= (i64-vec-ref s3 (pg/pager-ix-found)) 1)))
+         ;; Post-vacuum commit + crash-close must recover cleanly with the new generation!
+         ((s4 !i64-vec) (pg/pager-commit (pg/pager-put s3 4 40)))
+         (_cc1 (pg/pager-crash-close s4))
+         ((r1 !i64-vec) (pg/pager-open d 64 1))
+         (r1-ok (fx= (i64-vec-ref r1 (pg/pager-ix-err)) 0))
+         ((r2 !i64-vec) (pg/pager-get r1 4))
+         (v4-ok (and (fx= (i64-vec-ref r2 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref r2 (pg/pager-ix-val)) 40)))
+         (_cl (pg/pager-close r2))
+         ;; Now plant the saved gen-0 WAL beside the gen-1 vacuumed pager.db -> reopen MUST reject with PG-ERR-WAL!
+         (_pw (bytes-write-file old-wal (cat d "/pager.wal") 420))
+         ((r3 !i64-vec) (pg/pager-open d 64 1))
+         (err-gen (i64-vec-ref r3 (pg/pager-ix-err)))
+         (_cc2 (pg/pager-crash-close r3)))
+    (and (chk "H2-vacuum-fresh-gen-post-crash-recovers" (and vok r1-ok v4-ok))
+         (chk "H2-cross-gen-wal-rejected-with-PG-ERR-WAL" (fx= err-gen (pg/PG-ERR-WAL))))))
+
 ;; Every case of the test (the parent process).
 (def- run-all () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dir (scratch))
@@ -598,8 +626,9 @@
                       (b (and (overflow-case dir) (heap-case dir)))
                       (c (and (pager-case dir nil) (pager-case dir t)))
                       (d (inject-case dir))
-                      (e (strace-case dir)))
-                 (and a b c d e))))
+                      (e (strace-case dir))
+                      (f (gen-mismatch-case dir)))
+                 (and a b c d e f))))
          (_rm (if (fx> (len dir) 0) (sys-exec (list "rm" "-rf" "--" dir) "") nil)))
     (if ok
       (let ((_ (print "[PASS] w14_pager_vacuum_test: 50k-row inline table 80% deleted shrinks > 60% with full parity, reopen, further writes, overflow + heap-layout tables, plain + write-buffer pager, injected rollbacks, stale sibling, strace EIO / kill sweep"))) 0)
