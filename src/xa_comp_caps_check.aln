@@ -565,9 +565,11 @@
 (def xa-uq-ro-upd-idx (hn argc)
   (cond
     ((and (equal argc 8) (equal hn "f32-vec-dot-batch")) 7)
-    ((and (equal argc 8) (equal hn "u8-vec-blit-2d")) 0)
-    ((and (equal argc 5) (equal hn "u8-vec-copy")) 0)
-    ((and (equal argc 7) (xa-str-in hn "secret-slot-aead-seal-into" "secret-slot-aead-open-into")) 0)
+    ((and (equal argc 8) (equal hn "u8-vec-byte-op")) 1)
+    ((or (and (equal argc 8) (xa-str-in hn "u8-vec-blit-2d" "u8-vec-macc-u8" "u8-vec-resample-h" "u8-vec-resample-v16"))
+         (and (equal argc 7) (xa-str-in hn "u8-vec-deinterleave" "u8-vec-interleave" "secret-slot-aead-seal-into" "secret-slot-aead-open-into"))
+         (and (equal argc 6) (xa-str-in hn "u8-vec-lut256" "u8-vec-swizzle4"))
+         (and (equal argc 5) (equal hn "u8-vec-copy"))) 0)
     ((and (equal argc 7) (equal hn "f32-vec-dot-rows")) 6)
     ((and (equal argc 6) (xa-str-in hn "u8-vec-hamming-rows" "u8-vec-adc-rows")) 5)
     ((or (and (equal argc 4) (equal hn "f64-beam-reset")) (and (equal argc 7) (equal hn "f64-beam-merge"))
@@ -598,7 +600,9 @@
 ;; reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 (def xa-uq-ro-upd-borrows (hn ro targ env)
   (let ((bs (xa-uq-collect-ro-borrows ro env nil)))
-    (if (and (xa-str-in hn "u8-vec-blit-2d" "u8-vec-copy" "secret-slot-aead-seal-into" "secret-slot-aead-open-into")
+    (if (and (xa-str-in hn "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-byte-op" "u8-vec-lut256"
+                        "u8-vec-swizzle4" "u8-vec-deinterleave" "u8-vec-interleave" "u8-vec-macc-u8"
+                        "secret-slot-aead-seal-into" "secret-slot-aead-open-into")
              (symbolp targ) (not (null targ)))
       (xa-uq-drop-borrow-nm bs (str targ) nil)
       bs)))

@@ -528,12 +528,34 @@
                       (set! cnt (+ cnt 1))))
                   (set! i (+ i 1)))))
             (ret (if (> cnt 0) cnt 4))))))
-    ;; Upper bound (cap) on persistent pool workers for the allowed CPUs, one kept for the stealing caller.
+    ;; Parse ALIEN_POOL_MAX_WORKERS=<N> from rt_cli_envp: returns -1 if unset/empty, clamped [1..1024] if valid
+    ;; unsigned decimal digits, or 1 (fail-closed, 0 workers) on "0", non-digits, or 64-bit overflow.
+    (routine "rt_w2p_env_max_workers" () -> (i64)
+      (attrs noguard)
+      (let-mv ((vp i64) (vl i64)) (call "rt_w2p_env_get" (val->i64 (data "rt_d_w2p_env_max_workers")) 23)
+        (if (or (== vp 0) (== vl 0)) (ret -1))
+        (let ((acc i64 0) (i i64 0))
+          (while (< i vl)
+            (let ((ch i64 (zext i64 (load i8 (i64->ptr vp) i))))
+              (if (or (< ch 48) (> ch 57)) (ret 1))
+              (let ((d i64 (- ch 48)))
+                (if (or (u> acc 922337203685477580) (and (== acc 922337203685477580) (> d 7))) (ret 1))
+                (set! acc (+ (* acc 10) d))))
+            (set! i (+ i 1)))
+          (if (== acc 0) (ret 1))
+          (ret (if (> acc 1024) 1024 acc)))))
+    ;; Upper bound (cap) on persistent pool workers for the allowed CPUs, one kept for the stealing caller,
+    ;; further clamped by ALIEN_POOL_MAX_WORKERS (env_tot - 1) when set.
     (routine "rt_w2p_pool_worker_count" () -> (i64)
       (attrs noguard)
-      (let ((ncpu i64 (call "rt_w2p_count_allowed_cpus")))
-        (if (<= ncpu 0) (set! ncpu (call "rt_w2p_count_online_cpus")))
-        (ret (call "rt_w2p_pool_cap_of" ncpu))))
+      (let* ((ncpu0 i64 (call "rt_w2p_count_allowed_cpus"))
+             (ncpu i64 (if (<= ncpu0 0) (call "rt_w2p_count_online_cpus") ncpu0))
+             (base i64 (call "rt_w2p_pool_cap_of" ncpu))
+             (env_tot i64 (call "rt_w2p_env_max_workers")))
+        (if (>= env_tot 1)
+          (let ((ecap i64 (- env_tot 1)))
+            (ret (if (< ecap base) ecap base))))
+        (ret base)))
     ;; Choose worker / steal-scratch nursery size and mmap flags: preserve small semi-sizes (e.g. GC64K),
     ;; and cap at 16 MiB so worker heaps stay L3-resident during parallel compilation (avoiding page-fault
     ;; churn on dead garbage) while using MAP_NORESERVE (16418) + pre-mapped old-gen when unconstrained so
@@ -1340,6 +1362,12 @@
            (nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
            (descs i64 (ptr->i64 (alloca 280)))
            (i i64 0))
+      (if (<= cap 0)
+        (progn
+          (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
+          (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 1)
+          (call-void "rt_spin_unlock" plk)
+          (ret)))
       (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 nw)
       ;; Pass 1: single-threaded mmap + mprotect + TC init for all nw workers
       (while (< i nw)
@@ -1630,8 +1658,9 @@
                 (progn
                   (call-void "rt_w2p_enter_multicore")
                   (call-void "rt_pool_ensure_init")
-                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
-                    (if ok (progn (call-void "rt_w2p_tc_lock_set" 4) (set! use_pool 1))))))
+                  (if (> (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
+                    (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
+                      (if ok (progn (call-void "rt_w2p_tc_lock_set" 4) (set! use_pool 1)))))))
               (if (!= use_pool 0)
                 (let* ((job i64 (call "rt_w2p_pool_prep_job" 0 cnt l0lk))
                        (in_a i64 (load i64 (i64->ptr job) 32))
@@ -1724,8 +1753,9 @@
                   (progn
                     (call-void "rt_w2p_enter_multicore")
                     (call-void "rt_pool_ensure_init")
-                    (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
-                      (if ok (progn (call-void "rt_w2p_tc_lock_set" 4) (set! use_pool 1))))))
+                    (if (> (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
+                      (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
+                        (if ok (progn (call-void "rt_w2p_tc_lock_set" 4) (set! use_pool 1)))))))
                 (if (!= use_pool 0)
                   (if (<= n 126)
                     (let* ((job i64 (call "rt_w2p_pool_prep_job" 0 n l0lk))
@@ -1924,8 +1954,9 @@
         (progn
           (call-void "rt_w2p_enter_multicore")
           (call-void "rt_pool_ensure_init")
-          (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
-            (if ok (progn (call-void "rt_w2p_tc_lock_set" 4) (set! use_pool 1))))))
+          (if (> (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
+            (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
+              (if ok (progn (call-void "rt_w2p_tc_lock_set" 4) (set! use_pool 1)))))))
       (if (!= use_pool 0)
         (let ((coll val xs))
           (if (!= is_list 0)
@@ -2131,7 +2162,8 @@
       (let ((l0lk i64 (sym-addr "rt_pool_l0_lock")))
         (call-void "rt_w2p_enter_multicore")
         (call-void "rt_pool_ensure_init")
-        (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
+        (if (> (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
+          (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
           (if ok
             (progn
               (call-void "rt_w2p_tc_lock_set" 4)
@@ -2174,7 +2206,7 @@
                       (store i64 (i64->ptr (+ tc1 69672)) 0 0)
                       (store i64 (i64->ptr (+ tc1 69680)) 0 0)
                       (store i64 (i64->ptr (+ tc1 69688)) 0 0))
-                    (ret out))))))))
+                    (ret out)))))))))
    ))
 
 ;; Piece 2 of rt_b_par_run: L1 nested pool dispatch branch.
@@ -2339,18 +2371,14 @@
               (ret (i64->val (or fp 5)))))
           (call-void "rt_w2p_enter_multicore")
           (call-void "rt_pool_ensure_init")
-          ;; Android zero-worker pool (defensive fallback when pthread_create failed for worker 0): no worker would
-          ;; ever run a queued future, so build a lazy future that touch evaluates on the calling thread, exactly like
-          ;; the sandbox/JIT path above.
-          (impl
-            (android
-              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
-                (let ((fp i64 (call "rt_alloc" 24)))
-                  (store i64 (i64->ptr fp) 0 6320)
-                  (store i64 (i64->ptr fp) 16 1)
-                  (call-void "rt_rem_slot" (+ fp 8) (val->i64 thunk))
-                  (ret (i64->val (or fp 5))))))
-            (portable))
+          ;; Zero-worker pool (e.g. ALIEN_POOL_MAX_WORKERS=1 or Android pthread_create failure on worker 0): no worker
+          ;; would ever run a queued future, so build a lazy future that force evaluates on the calling thread.
+          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
+            (let ((fp i64 (call "rt_alloc" 24)))
+              (store i64 (i64->ptr fp) 0 6320)
+              (store i64 (i64->ptr fp) 16 1)
+              (call-void "rt_rem_slot" (+ fp 8) (val->i64 thunk))
+              (ret (i64->val (or fp 5)))))
           (call-void "rt_w2p_fut_gc_pressure")
           (let* ((fp0 i64 (call "rt_alloc" 24))
                  (fval val (i64->val (or fp0 5))))
