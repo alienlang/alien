@@ -1111,8 +1111,11 @@ void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 
 }
 
 /* ---- SYS_BLK_IO NET_OP_TX_IDX (7) and NET_OP_RX_IDX (8) ---- */
+static volatile u64 g_net_idx_calls;
+
 i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg) {
     (void)d;
+    __atomic_add_fetch(&g_net_idx_calls, 1, __ATOMIC_RELAXED);
     if ((arg >> 32) != 0) return AOS_EINVAL;
     u32 slot_idx = (u32)(arg & 0xffu);
     u32 arg_gen = (u32)((arg >> 8) & 0xffffffu);
@@ -1995,6 +1998,7 @@ u32 nb_test_free_pool_slots(void) {
     spin_unlock(&net_slot_lock);
     return cnt;
 }
+u64 nb_test_net_idx_calls(void) { return __atomic_load_n(&g_net_idx_calls, __ATOMIC_ACQUIRE); }
 
 u32 nb_test_grant_live_conns(u32 gid) {
     if (gid >= 4u) return 0u;
