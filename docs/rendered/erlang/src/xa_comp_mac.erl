@@ -788,7 +788,13 @@ xa_builtin_info_a(Name) ->
                     true -> [2, "rt_b_assoc", "rt_clo_assoc"];
                     false -> case (Name =:= "apply") of
                         true -> [-1, "rt_b_apply", "rt_clo_apply"];
-                        false -> nil
+                        false -> case (Name =:= "adler32-update") of
+                            true -> [4, "rt_b_adler32_update", "rt_clo_adler32_update"];
+                            false -> case (Name =:= "adler32-combine") of
+                                true -> [3, "rt_b_adler32_combine", "rt_clo_adler32_combine"];
+                                false -> xa_word_builtin_info(Name)
+                            end
+                        end
                     end
                 end
             end
@@ -902,7 +908,13 @@ xa_builtin_info_c(Name) ->
                                                     true -> [4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"];
                                                     false -> case (Name =:= "crc32c-str") of
                                                         true -> [4, "rt_b_crc32c_str", "rt_clo_crc32c_str"];
-                                                        false -> nil
+                                                        false -> case (Name =:= "crc32-ieee-u8-vec") of
+                                                            true -> [4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"];
+                                                            false -> case (Name =:= "crc32-ieee-str") of
+                                                                true -> [4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"];
+                                                                false -> xa_word_builtin_info(Name)
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1763,7 +1775,7 @@ xa_builtin_info_s(Name) ->
                     true -> [0, "rt_b_self", "rt_clo_self"];
                     false -> case (Name =:= "send") of
                         true -> [2, "rt_b_send", "rt_clo_send"];
-                        false -> nil
+                        false -> xa_word_builtin_info(Name)
                     end
                 end;
                 _ -> nil
@@ -4304,7 +4316,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 false -> case (Argc =:= 3) of
                     true -> case al_truthy(xa_str_in(
                         Hname,
-                        ["string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"]
+                        ["string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "adler32-combine", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"]
                     )) of
                         true -> 1;
                         false -> 0
@@ -4312,7 +4324,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                     false -> case (Argc =:= 4) of
                         true -> case al_truthy(xa_str_in(
                             Hname,
-                            ["bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"]
+                            ["bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"]
                         )) of
                             true -> 1;
                             false -> 0

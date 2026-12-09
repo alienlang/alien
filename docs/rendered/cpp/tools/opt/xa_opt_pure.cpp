@@ -718,6 +718,14 @@ template <typename A = AlVal, typename B = AlVal>
     return true;
   } else if (al_equal(xar_case_k, al_sym("u8-vec-sum"))) {
     return true;
+  } else if (al_equal(xar_case_k, al_sym("crc32-ieee-str"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("crc32-ieee-u8-vec"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("adler32-update"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("adler32-combine"))) {
+    return true;
   } else {
     return nullptr;
   }

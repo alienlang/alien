@@ -3245,6 +3245,14 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![4, 4, "rt_b_crc32c_u8_vec", None]
     } else if (hn == "crc32c-str") {
         vec![4, 4, "rt_b_crc32c_str", None]
+    } else if (hn == "crc32-ieee-u8-vec") {
+        vec![4, 4, "rt_b_crc32_ieee_u8_vec", None]
+    } else if (hn == "crc32-ieee-str") {
+        vec![4, 4, "rt_b_crc32_ieee_str", None]
+    } else if (hn == "adler32-update") {
+        vec![4, 4, "rt_b_adler32_update", None]
+    } else if (hn == "adler32-combine") {
+        vec![3, 3, "rt_b_adler32_combine", None]
     } else if (hn == "fd-fdatasync") {
         vec![1, 1, "rt_b_fd_fdatasync", "fs-rw"]
     } else if (hn == "fd-ftruncate") {
@@ -3421,6 +3429,8 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
         vec![0, 0, "rt_b_sys_wall_seconds", "io"]
     } else if (hn == "sys-random-bytes") {
         vec![1, 1, "rt_b_sys_random_bytes", "fs-ro"]
+    } else if (hn == "secret-slot-random") {
+        vec![1, 1, "rt_b_secret_slot_random", "fs-ro"]
     } else if (hn == "sys-fd-read-ptr") {
         vec![3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
     } else if (hn == "sys-fd-read-exact-ptr") {

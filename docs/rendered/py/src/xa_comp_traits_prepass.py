@@ -1969,7 +1969,8 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "sys-lstat") or
                 al_equal(nm, "sys-readlink") or
                 al_equal(nm, "sys-getcwd") or
-                al_equal(nm, "sys-random-bytes")):
+                al_equal(nm, "sys-random-bytes") or
+                al_equal(nm, "secret-slot-random")):
                 return "fs-ro"
             elif (al_equal(nm, "sys-mkdir") or al_equal(nm, "sys-rename") or al_equal(nm, "sys-unlink")):
                 return "fs-rw"
@@ -2631,6 +2632,12 @@ def xa_static_fix_expr_p(expr, pfix, funs):
                         "bytes-find-byte",
                         "bytes-crc32c",
                         "bytes-find-html-special",
+                        "crc32c-str",
+                        "crc32c-u8-vec",
+                        "crc32-ieee-str",
+                        "crc32-ieee-u8-vec",
+                        "adler32-update",
+                        "adler32-combine",
                         "slice-len",
                         "slice-ref",
                         "f64-vec-len",

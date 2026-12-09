@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 187 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1337,8 +1337,13 @@ pub fn xal_builtin_ternary(op: Val) -> Val {
     } else if __xar_case_k == sym("u8-vec-find") {
         "aU8VecFind"
     } else {
-        None
+        xal_bytes_builtin_ternary(op)
     }
+}
+
+/// Maps 4-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
+pub fn xal_builtin_quaternary(op: Val) -> Val {
+    xal_bytes_builtin_quaternary(op)
 }
 
 /// Emits deduplicated in-scope bound variable values so distinct closures carry distinct captured environments.
@@ -1579,6 +1584,8 @@ fn xal_emit_expr_call(hd: Val, args: Val, nf: Val, int_vars: Val, tenv: Val, bva
         concat("(", xal_builtin_binary(hd), " ", xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars), ")")
     } else if ((!xal_builtin_ternary(hd).is_none()) && (xal_proper_list_len(args) == 3)) {
         concat("(", xal_builtin_ternary(hd), " ", xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(2, args), nf, int_vars, tenv, bvars), ")")
+    } else if ((!xal_builtin_quaternary(hd).is_none()) && (xal_proper_list_len(args) == 4)) {
+        concat("(", xal_builtin_quaternary(hd), " ", xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(2, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(3, args), nf, int_vars, tenv, bvars), ")")
     } else if al_truthy(&({
         let vmap = xal_tenv_vmap(tenv);
         (

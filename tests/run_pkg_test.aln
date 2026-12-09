@@ -1250,6 +1250,7 @@
 (def- crypto-modules ()
   (list "crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct"
         "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem" "crypto_mldsa_ntt" "crypto_mldsa"
+        "crypto_slhdsa_hash" "crypto_slhdsa_internal" "crypto_slhdsa"
         "crypto_hpke" "webauth_jwks" "crypto_p256" "crypto_safe"))
 
 ;; Compiles each named pure lib/ crypto module standalone at -O2 with --caps none --strict-types.

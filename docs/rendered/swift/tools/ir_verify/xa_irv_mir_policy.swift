@@ -1024,6 +1024,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_aes256_gcm_open_iv" ||
             nm == "rt_b_bytes_chacha20_poly1305_seal" ||
             nm == "rt_b_bytes_chacha20_poly1305_open" ||
+            nm == "rt_b_bytes_aes256_gcm_siv_seal" ||
+            nm == "rt_b_bytes_aes256_gcm_siv_open" ||
             nm == "rt_b_bytes_keccak_sponge" ||
             nm == "rt_b_bytes_keccak_xof4x") {
             return 4
@@ -1304,7 +1306,9 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_sys_getcwd" ||
             nm == "rt_b_self") {
             return 0
-        } else if nm == "rt_b_sys_fd_write_bytes" {
+        } else if (nm == "rt_b_secret_slot_aead_seal" || nm == "rt_b_secret_slot_aead_open") {
+            return 5
+        } else if (nm == "rt_b_sys_fd_write_bytes" || nm == "rt_b_secret_slot_hkdf_expand") {
             return 4
         } else if nm == "rt_b_strbuf_push_slice" {
             return 4
@@ -1316,7 +1320,9 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_sys_fd_read_ptr" ||
             nm == "rt_b_sys_fd_read_exact_ptr" ||
             nm == "rt_b_sys_fd_write_ptr" ||
-            nm == "rt_b_strbuf_push_backref") {
+            nm == "rt_b_strbuf_push_backref" ||
+            nm == "rt_b_secret_slot_hmac_into" ||
+            nm == "rt_b_secret_slot_hkdf_iv12") {
             return 3
         } else if (nm == "rt_b_string_ref" ||
             nm == "rt_b_string_join" ||
@@ -1327,6 +1333,8 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_sys_fd_read_bytes" ||
             nm == "rt_b_slice_ref" ||
             nm == "rt_b_slice_eq" ||
+            nm == "rt_b_secret_slot_aes128_ecb" ||
+            nm == "rt_b_secret_slot_ct_eq" ||
             xavStrStartsWithP(nm, "rt_b_strbuf_push_") != nil) {
             return 2
         } else if (nm == "rt_b_symbolp" ||
@@ -1354,6 +1362,10 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_shm_ring_close" ||
             nm == "rt_b_strbuf_new" ||
             nm == "rt_b_sys_random_bytes" ||
+            nm == "rt_b_secret_slot_from_bytes" ||
+            nm == "rt_b_secret_slot_random" ||
+            nm == "rt_b_secret_slot_len" ||
+            nm == "rt_b_secret_slot_wipe" ||
             nm == "rt_b_strbuf_len" ||
             nm == "rt_b_strbuf_to_str" ||
             nm == "rt_b_strbuf_clear") {
