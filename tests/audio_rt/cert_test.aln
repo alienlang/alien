@@ -147,14 +147,14 @@
 (def- sections-clean-p ((secs (list str))) -> bool
   (or (null secs) (and (null (cert/cert-source-violations (car secs))) (sections-clean-p (cdr secs)))))
 
-;; Group 5: the fixed paths, the four checked-in Wave 1 kernel sections, and the required theorems.
+;; Group 5: the fixed paths, the six checked-in Wave 1 & Wave 2 kernel sections, and the required theorems.
 (def- t-paths () -> bool
   (let* ((secs (cert/cert-kernel-sections))
          (rall (cert/cert-render (clean-model) secs)))
     (and (equal (cert/cert-model-path) "bench/verify/audio_rt/AdspModel.lean.in")
          (equal (cert/cert-file-path) "bench/verify/audio_rt/AdspCertificates.lean")
          (equal (cert/cert-contract-path) "bench/verify/audio_rt/AdspContract.txt")
-         (fx= (len secs) 4)
+         (fx= (len secs) 6)
          (sections-clean-p secs)
          (null (cert/cert-missing-kernel-required rall))
          (equal (cert/cert-namespace) "AdspCertificates")
