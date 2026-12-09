@@ -8880,10 +8880,10 @@ fn xa_air_rt_w1d_ecc_inv() -> Val {
                 vec![
                     vec![sym("st"), sym("ptr"), vec![sym("alloca"), 400]],
                     vec![sym("fp"), sym("ptr"), sym("st")],
-                    vec![sym("gp"), sym("ptr"), vec![sym("+"), sym("st"), 80]],
-                    vec![sym("dv"), sym("ptr"), vec![sym("+"), sym("st"), 160]],
-                    vec![sym("ev"), sym("ptr"), vec![sym("+"), sym("st"), 240]],
-                    vec![sym("mp"), sym("ptr"), vec![sym("+"), sym("st"), 320]],
+                    vec![sym("gp"), sym("ptr"), vec![sym("ptr+"), sym("st"), 80]],
+                    vec![sym("dv"), sym("ptr"), vec![sym("ptr+"), sym("st"), 160]],
+                    vec![sym("ev"), sym("ptr"), vec![sym("ptr+"), sym("st"), 240]],
+                    vec![sym("mp"), sym("ptr"), vec![sym("ptr+"), sym("st"), 320]],
                     vec![sym("src"), sym("ptr"), vec![sym("i64->ptr"), sym("ap")]],
                     vec![sym("dst"), sym("ptr"), vec![sym("i64->ptr"), sym("dp")]],
                     vec![sym("mask"), sym("i64"), 67108863],
@@ -9516,7 +9516,7 @@ fn xa_air_rt_w1d_ecc_inv_pub() -> Val {
                 vec![
                     vec![sym("xy"), sym("ptr"), vec![sym("alloca"), 64]],
                     vec![sym("xp"), sym("ptr"), sym("xy")],
-                    vec![sym("yp"), sym("ptr"), vec![sym("+"), sym("xy"), 32]],
+                    vec![sym("yp"), sym("ptr"), vec![sym("ptr+"), sym("xy"), 32]],
                     vec![sym("s"), sym("ptr"), vec![sym("i64->ptr"), sym("ap")]],
                     vec![sym("dst"), sym("ptr"), vec![sym("i64->ptr"), sym("dp")]],
                     vec![sym("a0"), sym("i64"), vec![sym("load"), sym("i64"), sym("s"), 0]],

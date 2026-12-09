@@ -586,7 +586,8 @@
 ;; Exact fixed arity for `rt_b_*` helpers (low char buckets 'a'..'i', mirroring `xa-be-x64-rt-fixed-arity-b-lo`).
 (def- xav-amir-rt-arity-b-lo ((nm str) (c5 i64)) -> i64
   (case c5
-    (97 (cond ((equal nm "rt_b_assoc") 2) ((equal nm "rt_b_append_file") 2) ((equal nm "rt_b_at") 2) (t -1)))
+    (97 (cond ((equal nm "rt_b_assoc") 2) ((equal nm "rt_b_append_file") 2) ((equal nm "rt_b_at") 2)
+              ((equal nm "rt_b_adler32_combine") 3) ((equal nm "rt_b_adler32_update") 4) (t -1)))
     (98 (cond
           ((or (equal nm "rt_b_bytes_byte") (equal nm "rt_b_bytes_u32") (equal nm "rt_b_bytes_u64")
                (equal nm "rt_b_bytes_concat") (equal nm "rt_b_bits_to_f64")
@@ -622,7 +623,8 @@
           ((equal nm "rt_b_cli_args") 0)
           ((or (equal nm "rt_b_car") (equal nm "rt_b_cdr") (equal nm "rt_b_cadr") (equal nm "rt_b_cddr")
                (equal nm "rt_b_caar") (equal nm "rt_b_cdar") (equal nm "rt_b_char_code")) 1)
-          ((or (equal nm "rt_b_crc32c_str") (equal nm "rt_b_crc32c_u8_vec")) 4)
+          ((or (equal nm "rt_b_crc32c_str") (equal nm "rt_b_crc32c_u8_vec")
+               (equal nm "rt_b_crc32_ieee_str") (equal nm "rt_b_crc32_ieee_u8_vec")) 4)
           (t -1)))
     (101 (if (or (equal nm "rt_b_eq") (equal nm "rt_b_equal") (equal nm "rt_b_elt")) 2 -1))
     (102 (cond
