@@ -1,0 +1,187 @@
+;;; Pure section 5.4 C/Wasm ABI handle state machine and integer range guard for AlienDB Mobile
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.2, 5.4, 5.6, 15.2).
+;;; Shared identically between wasm32 (FFI state slot) and native (serve-loop contingency).
+;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive; polymorphic over payload type s.
+(module db_mobile.ffi_slot
+  (export
+    ADM-ABI-ERR-BAD-HANDLE ADM-ABI-ERR-SPAN ADM-ABI-ERR-RANGE ADM-ABI-ERR-NO-RESP
+    ADM-ABI-ERR-RESP-PENDING ADM-ABI-ERR-POISONED ADM-ABI-ERR-BUSY ADM-ABI-ERR-FULL
+    ADM-SLOT-FREE ADM-SLOT-IDLE ADM-SLOT-PENDING ADM-SLOT-POISONED
+    ADM-CMD-SHUTDOWN ADM-CMD-OPEN ADM-CMD-EXEC ADM-CMD-READ ADM-CMD-CLOSE
+    FfiSlotTable ffislottable-next-gen
+    FfiSlot ffislot-handle ffislot-state ffislot-pending ffislot-poison-after ffislot-payload
+    ffi-table-empty ffi-int-to-i61-or ffi-check-exec-len ffi-check-read-cap
+    ffi-table-open ffi-table-get-for-exec ffi-table-commit-exec ffi-table-poison
+    ffi-table-check-read ffi-table-consume-read ffi-table-close)
+
+  (import db_mobile.proto :as pr)
+
+  ;; ABI error codes (-1..-15), strictly disjoint from negative short-read lengths (<= -21).
+  (def ADM-ABI-ERR-BAD-HANDLE () -> i64 -1)
+  ;; Null pointer or byte span outside [ADMP-MIN-BYTES, ADMQ-MAX-BYTES].
+  (def ADM-ABI-ERR-SPAN () -> i64 -2)
+  ;; C-ABI i64 parameter outside signed 61-bit fixnum range [-2^60, 2^60 - 1] or invalid negative cap.
+  (def ADM-ABI-ERR-RANGE () -> i64 -4)
+  ;; adm_read_response called in Idle state with no pending response.
+  (def ADM-ABI-ERR-NO-RESP () -> i64 -5)
+  ;; adm_exec called while a response is still pending consumption.
+  (def ADM-ABI-ERR-RESP-PENDING () -> i64 -6)
+  ;; Handle was poisoned by an engine persistence failure or trap.
+  (def ADM-ABI-ERR-POISONED () -> i64 -7)
+  ;; Slot is busy (reentrant call or active serve loop).
+  (def ADM-ABI-ERR-BUSY () -> i64 -8)
+  ;; Handle table reached its capacity cap.
+  (def ADM-ABI-ERR-FULL () -> i64 -9)
+
+  ;; Maximum simultaneous handles held inside one FfiSlotTable (4 on Web per storage design section 8; 64 native).
+  (def- ADM-MAX-HANDLES () -> i64 64)
+
+  ;; Slot lifecycle states.
+  (def ADM-SLOT-FREE () -> i64 0)
+  ;; Handle ready for adm_exec.
+  (def ADM-SLOT-IDLE () -> i64 1)
+  ;; Handle holding an encoded ADMR response awaiting adm_read_response.
+  (def ADM-SLOT-PENDING () -> i64 2)
+  ;; Handle poisoned; only adm_close succeeds.
+  (def ADM-SLOT-POISONED () -> i64 3)
+
+  ;; Command opcodes exchanged across the native serve-loop host queue (section 15.2).
+  (def ADM-CMD-SHUTDOWN () -> i64 0)
+  ;; Serve-loop opcode: allocate a new database handle.
+  (def ADM-CMD-OPEN () -> i64 1)
+  ;; Serve-loop opcode: execute one ADMQ request on handle.
+  (def ADM-CMD-EXEC () -> i64 2)
+  ;; Serve-loop opcode: read the pending ADMR response from handle.
+  (def ADM-CMD-READ () -> i64 3)
+  ;; Serve-loop opcode: close and free handle.
+  (def ADM-CMD-CLOSE () -> i64 4)
+
+  ;; Per-handle slot state holding typed engine payload s, pending ADMR bytes, and post-read poison latch.
+  (struct (FfiSlot s)
+    (handle i64)
+    (state i64)
+    (pending str)
+    (poison-after bool)
+    (payload s))
+
+  ;; Table of active handle slots with monotonic generation counter (never reuses a token within one table).
+  (struct (FfiSlotTable s)
+    (next-gen i64)
+    (max-slots i64)
+    (slots (map i64 (FfiSlot s))))
+
+  ;; Create an empty handle table bounded to max-slots (clamped to [1, ADM-MAX-HANDLES]).
+  (def (ffi-table-empty s) ((max-slots i64)) -> (FfiSlotTable s)
+    (let ((cap (cond ((fx< max-slots 1) 1) ((fx> max-slots (ADM-MAX-HANDLES)) (ADM-MAX-HANDLES)) (t max-slots))))
+      (make-ffislottable 1 cap (map))))
+
+  ;; Narrow a full 64-bit C-ABI int to signed 61-bit i64, returning fallback when out of range (section 5.4).
+  (def ffi-int-to-i61-or ((x int) (fallback i64)) -> i64
+    (if (fixnump x) x fallback))
+
+  ;; Validate adm_exec byte length against [ADMP-MIN-BYTES, ADMQ-MAX-BYTES] and optional wasm total cap.
+  (def ffi-check-exec-len ((n int) (wasm-mode bool)) -> i64
+    (cond
+      ((not (fixnump n)) (ADM-ABI-ERR-RANGE))
+      ((or (fx< n (pr/ADMP-MIN-BYTES)) (fx> n (pr/ADMQ-MAX-BYTES))) (ADM-ABI-ERR-SPAN))
+      ((and wasm-mode (fx< (pr/admq-wasm-budget n (pr/ADMP-WASM-TOTAL-CAP)) (pr/ADMP-VALUE-CHARGE)))
+       (ADM-ABI-ERR-SPAN))
+      (t n)))
+
+  ;; Validate adm_read_response capacity against [0, 2^60 - 1].
+  (def ffi-check-read-cap ((cap int)) -> i64
+    (cond
+      ((not (fixnump cap)) (ADM-ABI-ERR-RANGE))
+      ((fx< cap 0) (ADM-ABI-ERR-RANGE))
+      (t cap)))
+
+  ;; Allocate a fresh handle in Idle state carrying init-payload; returns (new-table . handle-or-neg-err).
+  (def (ffi-table-open s) ((tbl (FfiSlotTable s)) (init-payload s)) -> (pair (FfiSlotTable s) i64)
+    (let ((gen (ffislottable-next-gen tbl))
+          (cap (ffislottable-max-slots tbl))
+          (slots (ffislottable-slots tbl)))
+      (cond
+        ((fx>= (len slots) cap) (cons tbl (ADM-ABI-ERR-FULL)))
+        ((fx>= gen 1152921504606846974) (cons tbl (ADM-ABI-ERR-FULL)))
+        (t (let ((sl (make-ffislot gen (ADM-SLOT-IDLE) "" nil init-payload)))
+             (cons (make-ffislottable (fx+ gen 1) cap (put slots gen sl)) gen))))))
+
+  ;; Validate handle for adm_exec; returns (status-or-0 . slot-or-nil). Status 0 means Idle and ready.
+  (def (ffi-table-get-for-exec s) ((tbl (FfiSlotTable s)) (h int)) -> (pair i64 (? (FfiSlot s)))
+    (if (not (fixnump h))
+      (cons (ADM-ABI-ERR-RANGE) nil)
+      (let ((slots (ffislottable-slots tbl)))
+        (if (or (fx< h 1) (not (has slots h)))
+          (cons (ADM-ABI-ERR-BAD-HANDLE) nil)
+          (let* ((sl (get slots h))
+                 (st (ffislot-state sl)))
+            (cond
+              ((fx= st (ADM-SLOT-IDLE)) (cons 0 sl))
+              ((fx= st (ADM-SLOT-PENDING)) (cons (ADM-ABI-ERR-RESP-PENDING) nil))
+              ((fx= st (ADM-SLOT-POISONED)) (cons (ADM-ABI-ERR-POISONED) nil))
+              (t (cons (ADM-ABI-ERR-BAD-HANDLE) nil))))))))
+
+  ;; Commit an executed step onto handle h, storing resp-bytes and moving to ResponsePending (or Poisoned if
+  ;; resp-bytes is empty, which never happens for a valid ADMR envelope). Returns (new-table . resp-len-or-err).
+  (def (ffi-table-commit-exec s) ((tbl (FfiSlotTable s)) (h i64) (new-payload s) (resp-bytes str) (poisoned bool))
+      -> (pair (FfiSlotTable s) i64)
+    (let ((rlen (len resp-bytes))
+          (slots (ffislottable-slots tbl)))
+      (if (or (fx< rlen (pr/ADMP-MIN-BYTES)) (fx> rlen (pr/ADMR-MAX-BYTES)))
+        (let ((psl (make-ffislot h (ADM-SLOT-POISONED) "" t new-payload)))
+          (cons (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl) (put slots h psl))
+                (ADM-ABI-ERR-POISONED)))
+        ;; Deliver the ADMR response once, then transition to Poisoned on consume when poisoned=t.
+        (let ((nsl (make-ffislot h (ADM-SLOT-PENDING) resp-bytes poisoned new-payload)))
+          (cons (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl) (put slots h nsl))
+                rlen)))))
+
+  ;; Explicitly poison handle h so all subsequent calls except adm_close fail with ADM-ABI-ERR-POISONED.
+  (def (ffi-table-poison s) ((tbl (FfiSlotTable s)) (h i64)) -> (FfiSlotTable s)
+    (let ((slots (ffislottable-slots tbl)))
+      (if (not (has slots h))
+        tbl
+        (let* ((sl (get slots h))
+               (nsl (make-ffislot h (ADM-SLOT-POISONED) "" t (ffislot-payload sl))))
+          (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl) (put slots h nsl))))))
+
+  ;; Inspect handle h for adm_read_response with capacity cap; returns (rc . resp-bytes).
+  ;; rc > 0 means ready to copy and consume; rc <= -21 means cap < len (do NOT consume); -1..-15 means ABI error.
+  (def (ffi-table-check-read s) ((tbl (FfiSlotTable s)) (h int) (cap int)) -> (pair i64 str)
+    (let ((cap-rc (ffi-check-read-cap cap)))
+      (cond
+        ((not (fixnump h)) (cons (ADM-ABI-ERR-RANGE) ""))
+        ((fx< cap-rc 0) (cons cap-rc ""))
+        (t (let ((slots (ffislottable-slots tbl)))
+             (if (or (fx< h 1) (not (has slots h)))
+               (cons (ADM-ABI-ERR-BAD-HANDLE) "")
+               (let* ((sl (get slots h))
+                      (st (ffislot-state sl)))
+                 (cond
+                   ((fx= st (ADM-SLOT-IDLE)) (cons (ADM-ABI-ERR-NO-RESP) ""))
+                   ((fx= st (ADM-SLOT-POISONED)) (cons (ADM-ABI-ERR-POISONED) ""))
+                   ((not (fx= st (ADM-SLOT-PENDING))) (cons (ADM-ABI-ERR-BAD-HANDLE) ""))
+                   (t (let* ((resp (ffislot-pending sl))
+                             (rlen (len resp)))
+                        (if (fx< cap-rc rlen)
+                          (cons (fx- 0 rlen) "")
+                          (cons rlen resp))))))))))))
+
+  ;; Consume pending response of handle h after copying into caller buffer; transitions to Idle or Poisoned.
+  (def (ffi-table-consume-read s) ((tbl (FfiSlotTable s)) (h i64)) -> (FfiSlotTable s)
+    (let ((slots (ffislottable-slots tbl)))
+      (if (not (has slots h))
+        tbl
+        (let* ((sl (get slots h))
+               (pois (ffislot-poison-after sl))
+               (nsl (make-ffislot h (if pois (ADM-SLOT-POISONED) (ADM-SLOT-IDLE)) "" pois (ffislot-payload sl))))
+          (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl) (put slots h nsl))))))
+
+  ;; Close handle h from Idle, ResponsePending, or Poisoned; returns (new-table . 0) or (tbl . neg-err).
+  (def (ffi-table-close s) ((tbl (FfiSlotTable s)) (h int)) -> (pair (FfiSlotTable s) i64)
+    (if (not (fixnump h))
+      (cons tbl (ADM-ABI-ERR-RANGE))
+      (let ((slots (ffislottable-slots tbl)))
+        (if (or (fx< h 1) (not (has slots h)))
+          (cons tbl (ADM-ABI-ERR-BAD-HANDLE))
+          (cons (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl) (del slots h)) 0))))))
