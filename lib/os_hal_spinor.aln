@@ -82,13 +82,19 @@
     (part SpinorPart) (addr-bytes i64) (has-4b-ops bool) (uid str)
     (cfg-fp i64) (gen i64) (qualified bool))
 
-  ;; Compute deterministic 32-bit attachment fingerprint for SpiCfg (kind, win, cs, gpio-cs).
+  ;; Hash 16-word SpiCfg vector into a 31-bit fingerprint covering controller, CS, offsets, polarity and full mask.
+  (def- hash-words ((ws (vec i64)) (i i64) (acc i64)) -> i64
+    (if (fx>= i 16)
+      acc
+      (let* ((v (at ws i))
+             (lo (fxand v 65535))
+             (hi (fxand (fxshr v 16) 65535))
+             (h1 (fxand (fx+ (fx* acc 33) lo) 2147483647)))
+        (hash-words ws (fx+ i 1) (fxand (fx+ (fx* h1 33) hi) 2147483647)))))
+
+  ;; Compute deterministic 31-bit attachment fingerprint for SpiCfg (all 16 config/GPIO-CS words).
   (def- spi-cfg-fp ((cfg spi/SpiCfg)) -> i64
-    (let* ((cw (spi/spi-cfg-to-words cfg))
-           (base (fxor (fxshl (at cw 0) 24) (fxor (fxshl (at cw 1) 16) (fxshl (at cw 3) 8)))))
-      (if (fx= (at cw 8) 1)
-        (fxand (fxor base (fxor (fxshl (at cw 9) 4) (fxand (at cw 13) 255))) 2147483647)
-        (fxand base 2147483647))))
+    (hash-words (spi/spi-cfg-to-words cfg) 0 5381))
 
   ;; Compute attachment fingerprint directly from outer state words [1..16].
   (def- ws-cfg-fp ((ws (vec i64))) -> i64
@@ -181,7 +187,34 @@
   (def- disjoint-p ((a i64) (la i64) (b i64) (lb i64)) -> bool
     (or (fx<= (fx+ a la) b) (fx<= (fx+ b lb) a)))
 
-  ;; Parse a complete SFDP buffer (rev major == 1, BFPT >= 9 DWORDs, optional non-erased 4BAIT >= 2 DWORDs).
+  ;; Validate BFPT DWORDs (DW1 4K+opcode+amode, DW2 density, DW8 erase type-1 geometry, DW11 page size).
+  ;; Shared by spinor-parse-sfdp and staged discovery; exp-* == 0 skips part-specific match.
+  (def- bfpt-validate ((bbuf str) (bdw i64) (exp-den i64) (exp-eblk i64) (exp-ppage i64)) -> (res/Result (vec i64) str)
+    (if (or (fx< bdw 9) (fx< (len bbuf) 36))
+      (res/Err "ERR_CORRUPT")
+      (let* ((dw1 (bytes-u32-at bbuf 0))
+             (dw2 (bytes-u32-at bbuf 4))
+             (dw8 (bytes-u32-at bbuf 28))
+             (den (decode-sfdp-density dw2))
+             (amode (fxand (fxshr dw1 17) 3))
+             (has4k (fx= (fxand dw1 3) 1))
+             (op4k (fxand (fxshr dw1 8) 255))
+             (sz1 (fxand dw8 255))
+             (op1 (fxand (fxshr dw8 8) 255))
+             (pg-ok (if (and (fx>= bdw 11) (fx>= (len bbuf) 44) (fx> exp-ppage 0))
+                      (let ((psz (fxand (fxshr (bytes-u32-at bbuf 40) 4) 15)))
+                        (or (fx= psz 0) (fx= (fxshl 1 psz) exp-ppage)))
+                      t)))
+        (if (and has4k (not (fx= op4k 0)) (not (fx= op4k 255))
+                 (fx> den 0) (pow2-p den) (sfdp-amode-ok-p den amode)
+                 (or (fx= exp-den 0) (fx= den exp-den))
+                 (fx>= sz1 12) (fx<= sz1 20) (not (fx= op1 0)) (not (fx= op1 255))
+                 (or (fx= exp-eblk 0) (fx= (fxshl 1 sz1) exp-eblk))
+                 pg-ok)
+          (res/Ok (vec den amode))
+          (res/Err "ERR_CORRUPT")))))
+
+  ;; Parse a complete SFDP buffer (rev major == 1, BFPT >= 9 DWORDs with erase/page geometry, optional 4BAIT).
   (def spinor-parse-sfdp ((buf str)) -> (res/Result SpinorSfdp str)
     (cond
       ((fx< (len buf) 16) (res/Err "ERR_CORRUPT"))
@@ -198,28 +231,24 @@
              (if (or (not (fx= herr 0)) (fx< bo hdr-end) (fx< bdw 9)
                      (fx> bo (len buf)) (fx> (fx* bdw 4) (fx- (len buf) bo)))
                (res/Err "ERR_CORRUPT")
-               (let* ((dw1 (bytes-u32-at buf bo))
-                      (dw2 (bytes-u32-at buf (fx+ bo 4)))
-                      (den (decode-sfdp-density dw2))
-                      (amode (fxand (fxshr dw1 17) 3))
-                      (has4k (fx= (fxand dw1 3) 1))
-                      (t4-present (fx>= t4o 0))
-                      (t4-fit (and t4-present (fx>= t4o hdr-end) (fx>= t4dw 2)
-                                   (fx<= t4o (len buf)) (fx<= (fx* t4dw 4) (fx- (len buf) t4o))
-                                   (disjoint-p bo (fx* bdw 4) t4o (fx* t4dw 4)))))
-                 (cond
-                   ((and t4-present (not t4-fit)) (res/Err "ERR_CORRUPT"))
-                   ((or (fx<= den 0) (not (pow2-p den)) (not has4k) (not (sfdp-amode-ok-p den amode)))
-                    (res/Err "ERR_CORRUPT"))
-                   (t
-                    (let* ((t4w1 (if t4-fit (bytes-u32-at buf t4o) 0))
-                           (t4-erased (and t4-fit (fx= (fxand t4w1 4294967295) 4294967295)))
-                           (h4r (and t4-fit (sfdp-4bait-read-p t4w1)))
-                           (h4f (and t4-fit (not t4-erased) (not (fx= (fxand t4w1 2) 0)))))
-                      (cond
-                        (t4-erased (res/Err "ERR_CORRUPT"))
-                        ((and (fx> den (SPINOR-LIMIT-3B)) (not h4r)) (res/Err "ERR_KIND"))
-                        (t (res/Ok (make-spinorsfdp rmaj rmin den amode has4k h4r h4f)))))))))))))))
+               (match (bfpt-validate (sub buf bo (fx+ bo (fx* bdw 4))) bdw 0 0 0)
+                 ((res/Err tok) (res/Err tok))
+                 ((res/Ok da)
+                  (let* ((den (at da 0)) (amode (at da 1))
+                         (t4-present (fx>= t4o 0))
+                         (t4-fit (and t4-present (fx>= t4o hdr-end) (fx>= t4dw 2)
+                                      (fx<= t4o (len buf)) (fx<= (fx* t4dw 4) (fx- (len buf) t4o))
+                                      (disjoint-p bo (fx* bdw 4) t4o (fx* t4dw 4)))))
+                    (if (and t4-present (not t4-fit))
+                      (res/Err "ERR_CORRUPT")
+                      (let* ((t4w1 (if t4-fit (bytes-u32-at buf t4o) 0))
+                             (t4-erased (and t4-fit (fx= (fxand t4w1 4294967295) 4294967295)))
+                             (h4r (and t4-fit (sfdp-4bait-read-p t4w1)))
+                             (h4f (and t4-fit (not t4-erased) (not (fx= (fxand t4w1 2) 0)))))
+                        (cond
+                          (t4-erased (res/Err "ERR_CORRUPT"))
+                          ((and (fx> den (SPINOR-LIMIT-3B)) (not h4r)) (res/Err "ERR_KIND"))
+                          (t (res/Ok (make-spinorsfdp rmaj rmin den amode t h4r h4f))))))))))))))))
 
   ;; Verify that bound is a qualified discovery attachment bound to cfg, gen and a listed supported part.
   (def spinor-bound-ok-p ((cfg spi/SpiCfg) (bound SpinorBound) (gen i64)) -> bool
@@ -377,25 +406,26 @@
            (bad-state 1)
            (init-ws 3 cfg off rlen (if u4 1 0) (spinorpart-max-read-us part) 0))))))
 
-  ;; Build a read-only FlashChip interface record from a qualified SpinorBound bound to cfg and live gen.
-  (def spinor-make-flashchip ((cfg spi/SpiCfg) (bound SpinorBound) (gen i64)) -> (res/Result ht/FlashChip str)
-    (cond
-      ((not (spi/spi-cfg-ok-p cfg)) (res/Err "ERR_ARG"))
-      ((not (spinor-bound-ok-p cfg bound gen)) (res/Err "ERR_KIND"))
-      ((fx<= (len (spinorbound-uid bound)) 0) (res/Err "ERR_KIND"))
-      (t
-       (let* ((part (spinorbound-part bound))
-              (raw-u (spinorbound-uid bound))
-              (uid16 (cat raw-u (zero-pad (fx- 16 (len raw-u)) "")))
-              (fc (ht/make-flashchip
-                    1 (spinorpart-jedec-id part) (spinorpart-density part) (spinorpart-eblk part)
-                    1 (spinorpart-ppage part) (spinorbound-addr-bytes bound)
-                    (spinorbound-has-4b-ops bound) 0 0
-                    (spinorpart-max-read-us part) uid16 t
-                    (lambda () (spinor-id-begin cfg))
-                    (lambda (o l) (spinor-read-begin cfg bound gen o l))
-                    spinor-step)))
-         (if (core/hal-flash-ok-p fc) (res/Ok fc) (res/Err "ERR_ARG"))))))
+  ;; Build a read-only FlashChip from a qualified SpinorBound; gen-fn is consulted live on every read.
+  (def spinor-make-flashchip ((cfg spi/SpiCfg) (bound SpinorBound) (gen-fn (fn () i64))) -> (res/Result ht/FlashChip str)
+    (let ((gen (funcall gen-fn)))
+      (cond
+        ((not (spi/spi-cfg-ok-p cfg)) (res/Err "ERR_ARG"))
+        ((not (spinor-bound-ok-p cfg bound gen)) (res/Err "ERR_KIND"))
+        ((fx<= (len (spinorbound-uid bound)) 0) (res/Err "ERR_KIND"))
+        (t
+         (let* ((part (spinorbound-part bound))
+                (raw-u (spinorbound-uid bound))
+                (uid16 (cat raw-u (zero-pad (fx- 16 (len raw-u)) "")))
+                (fc (ht/make-flashchip
+                      1 (spinorpart-jedec-id part) (spinorpart-density part) (spinorpart-eblk part)
+                      1 (spinorpart-ppage part) (spinorbound-addr-bytes bound)
+                      (spinorbound-has-4b-ops bound) 0 0
+                      (spinorpart-max-read-us part) uid16 t
+                      (lambda () (spinor-id-begin cfg))
+                      (lambda (o l) (spinor-read-begin cfg bound (funcall gen-fn) o l))
+                      spinor-step)))
+           (if (core/hal-flash-ok-p fc) (res/Ok fc) (res/Err "ERR_ARG")))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Transducer step handlers
@@ -490,31 +520,33 @@
              (ht/drv-finish st (core/hal-err 1 "ERR_CORRUPT" (at ws 23)))
              (let* ((hs (scan-sfdp-hdrs hbuf 0 nph -1 0 -1 0))
                     (bo (at hs 0)) (bdw (at hs 1)) (t4o (at hs 2)) (t4dw (at hs 3)) (herr (at hs 4)))
-               (if (or (not (fx= herr 0)) (fx< bo hdr-end) (fx> bo 16777151) (fx< bdw 9)
+               (if (or (not (fx= herr 0)) (fx< bo hdr-end) (fx< bdw 9)
+                       (fx> (fx+ bo (fx* bdw 4)) 16777216)
                        (and (fx>= t4o 0)
                             (or (fx< t4o hdr-end) (fx< t4dw 2)
+                                (fx> (fx+ t4o (fx* t4dw 4)) 16777216)
                                 (not (disjoint-p bo (fx* bdw 4) t4o (fx* t4dw 4))))))
                  (ht/drv-finish st (core/hal-err 1 "ERR_CORRUPT" (at ws 23)))
                  (let ((blen (if (fx> bdw 16) 64 (fx* bdw 4))))
-                   (start-spi 22 ws (at ws 23) (at ws 24) t4o blen 0 "" (sfdp-at-frame bo blen)))))))))
+                   (start-spi 22 ws (at ws 23) (at ws 24) t4o blen bdw "" (sfdp-at-frame bo blen)))))))))
       ((fx= ph 22)
-       (let ((blen (at ws 26)) (t4o (at ws 25)))
+       (let ((blen (at ws 26)) (t4o (at ws 25)) (bdw (at ws 27)))
          (if (fx< (len rx) (fx+ 5 blen))
            (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
-           (let* ((bbuf (sub rx 5 (fx+ 5 blen)))
-                  (dw1 (bytes-u32-at bbuf 0)) (dw2 (bytes-u32-at bbuf 4))
-                  (den (decode-sfdp-density dw2)) (amode (fxand (fxshr dw1 17) 3))
-                  (has4k (fx= (fxand dw1 3) 1)))
-             (cond
-               ((or (not has4k) (not (fx= den (at ws 24))) (not (sfdp-amode-ok-p den amode)))
-                (ht/drv-finish st (core/hal-err 1 "ERR_CORRUPT" (at ws 23))))
-               ((fx>= t4o 8)
-                (if (fx> t4o 16777207)
-                  (ht/drv-finish st (core/hal-err 1 "ERR_CORRUPT" (at ws 23)))
-                  (start-spi 23 ws (at ws 23) (at ws 24) 0 0 0 "" (sfdp-at-frame t4o 8))))
-               ((fx> den (SPINOR-LIMIT-3B))
-                (ht/drv-finish st (core/hal-err 1 "ERR_KIND" (at ws 23))))
-               (t (id-finish-or-uid ws (at ws 23) 3 0)))))))
+           (match (spinor-lookup-part (at ws 23))
+             ((res/None) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" (at ws 23))))
+             ((res/Some part)
+              (match (bfpt-validate (sub rx 5 (fx+ 5 blen)) bdw (spinorpart-density part)
+                                    (spinorpart-eblk part) (spinorpart-ppage part))
+                ((res/Err tok) (ht/drv-finish st (core/hal-err 1 tok (at ws 23))))
+                ((res/Ok da)
+                 (let ((den (at da 0)))
+                   (cond
+                     ((fx>= t4o 8)
+                      (start-spi 23 ws (at ws 23) den 0 0 0 "" (sfdp-at-frame t4o 8)))
+                     ((fx> den (SPINOR-LIMIT-3B))
+                      (ht/drv-finish st (core/hal-err 1 "ERR_KIND" (at ws 23))))
+                     (t (id-finish-or-uid ws (at ws 23) 3 0)))))))))))
       ((fx= ph 23)
        (if (fx< (len rx) 13)
          (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
@@ -554,12 +586,16 @@
                 (read-fail st o)
                 (id-done st ws ph (spi-rx-bytes o)))))))))
 
+  ;; Bounded wire time in microseconds for an n-byte SPI frame (1 us per 16 bytes, minimum 1 us).
+  (def- frame-wire-us ((n i64)) -> i64
+    (let ((u (fx/ (fx+ n 15) 16))) (if (fx< u 1) 1 u)))
+
   ;; Handle completed sub-SPI frame during range read (op 3): cumulative elapsed-us deadline across WIP and chunks.
   ;; Words [23]=off [24]=rem [25]=u4 [26]=deadline-us [27]=elapsed-us
   (def- read-done ((st ht/DrvState) (ws (vec i64)) (ph i64) (rx str)) -> ht/DrvStep
     (let* ((alen (at ws 22)) (fbuf (sub (ht/drvstate-bytes st) 0 alen))
            (off (at ws 23)) (rem (at ws 24)) (u4 (at ws 25)) (dl (at ws 26))
-           (el (fx+ (at ws 27) (if (fx> (len rx) 0) (len rx) 1))))
+           (el (fx+ (at ws 27) (frame-wire-us (len rx)))))
       (cond
         ((fx>= el dl) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" el)))
         ((fx= ph 30)
