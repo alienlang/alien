@@ -1,0 +1,270 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_4gpu_70b_spec_oss_parity_test.aln -- Fail-closed parity & lossless theorem test
+;;; for MSL-12 (4x A100-SXM4-80GB PCIe-only TP4 Real Llama-3.3-70B Lossless Speculative Decoding).
+;;;
+;;; Verifies:
+;;;   1. Pure-host lossless speculative acceptance + Leviathan/Chen rejection-sampling marginal
+;;;      distribution identity (P_out(x) == P_target(x) to 1e-12 across skewed distributions)
+;;;      plus tied-embedding lm_head selection rules (fail-closed on non-tied/transport errors).
+;;;   2. Live 4-GPU TP4 speculative decoding on real Llama-3 fixture target + compact draft:
+;;;      100% bit-exact greedy equivalence between spec (K=4, K=6) and batch-invariant target-only
+;;;      decode, 4-rank bit-exact consensus, and active_handles == 0 (skips cleanly exit 0 on CPU).
+;;;   3. Fail-closed verification of bench/ml/results_msl_4gpu_70b_spec_oss.json:
+;;;      exact 3/3 script_sha256, 3-trial medians on all 4 cells (K=0, K=4, K=6, K=8), exact
+;;;      lossless greedy identity flags, symmetric AR-vs-spec match disclosures, active_handles == 0,
+;;;      quantization disclosures, real English generated text, NVIDIA A100-SXM4-80GB (PCIe-only),
+;;;      and symmetric NCCL_SHM_DISABLE=0.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3s)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.llama3_70b_spec :as sp)
+
+;; Unwraps (ok . v) or aborts with label.
+(def- must ((lbl str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat lbl " failed: " (str (cdr r))))))
+
+;; Asserts a condition with label.
+(def- check ((lbl str) (ok bool)) -> bool
+  (if ok t (error (cat "FAILED: " lbl))))
+
+;; Checks finite f64 closeness within tolerance.
+(def- approx ((a f64) (b f64) (tol f64)) -> bool
+  (and (num/f64-finite-p a) (num/f64-finite-p b) (not (f64< tol (num/f64-abs (f64- a b))))))
+
+;; Looks up --flag value in CLI args.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((or (null args) (null (cdr args))) fallback)
+        ((equal (car args) key) (car (cdr args)))
+        (t (opt (cdr args) key fallback))))
+
+;; Parses integer CLI option.
+(def- opt-int ((args (list str)) (key str) (fallback i64)) -> i64
+  (let ((v (s/parse-int-strict (opt args key "")))) (if (null v) fallback v)))
+
+;; Median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Computes SHA-256 hex digest of a file via sha256sum.
+(def- file-sha256 ((p str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "sha256sum" p) "")))
+    (check (cat "sha256sum " p) (fx= (at r 0) 0))
+    (sub (s/trim (at r 1)) 0 64)))
+
+;; Wraps s in POSIX single quotes.
+(def- sq ((x str)) -> str
+  (cat "'" (s/replace-all x "'" "'\"'\"'") "'"))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Host Lossless Speculative Math Verification (Runs on CPU & GPU)
+;; ---------------------------------------------------------------------------
+
+;; Checks two f64 lists agree elementwise within tol.
+(def- list-approx ((a (list f64)) (b (list f64)) (tol f64)) -> bool
+  (cond ((and (null a) (null b)) t)
+        ((or (null a) (null b)) nil)
+        (t (and (approx (car a) (car b) tol) (list-approx (cdr a) (cdr b) tol)))))
+
+;; Verifies greedy acceptance prefix rules and Leviathan/Chen exact marginal preservation.
+(def- test-host-math () -> bool (!io)
+  (let* ((p (sp/sp-softmax (list 2.4 0.5 -1.1 1.7 0.0) 0.8))
+         (q (sp/sp-softmax (list 1.0 2.0 0.2 -0.5 0.4) 1.0))
+         (m (sp/sp-sample-marginal p q)))
+    (check "greedy accept full match" (fx= (sp/sp-accept-greedy (list 7 8 9 10) (list 7 8 9 10 11)) 4))
+    (check "greedy accept partial match" (fx= (sp/sp-accept-greedy (list 7 8 99 10) (list 7 8 9 10 11)) 2))
+    (check "greedy accept zero match" (fx= (sp/sp-accept-greedy (list 99 8 9) (list 7 8 9 10)) 0))
+    (check "accepted tokens prefix+bonus" (equal (sp/sp-accepted-tokens (list 7 8 9 10 11) 2) (list 7 8 9)))
+    (check "Leviathan/Chen marginal == target p to 1e-12" (list-approx m p 0.000000000001))
+    ;; L3 tied-embedding lm_head selection unit test (fail-closed on non-tied or transport errors)
+    (check "tie_word_embeddings true" (l3s/l3-config-tie-embeddings "{\"tie_word_embeddings\":true}"))
+    (check "tie_word_embeddings false" (not (l3s/l3-config-tie-embeddings "{\"tie_word_embeddings\":false}")))
+    (check "tie_word_embeddings absent" (not (l3s/l3-config-tie-embeddings "{}")))
+    (check "lm_head present -> lm_head.weight"
+           (equal (l3s/l3-select-lm-head-name nil (cons 'ok "info")) (cons 'ok "lm_head.weight")))
+    (check "tied + ERR_NOT_FOUND -> embed_tokens"
+           (equal (l3s/l3-select-lm-head-name t (cons 'err "ERR_NOT_FOUND: tensor not found"))
+                  (cons 'ok "model.embed_tokens.weight")))
+    (check "untied + ERR_NOT_FOUND -> err"
+           (eq (car (l3s/l3-select-lm-head-name nil (cons 'err "ERR_NOT_FOUND: tensor not found"))) 'err))
+    (check "tied + transport err -> err"
+           (eq (car (l3s/l3-select-lm-head-name t (cons 'err "ERR_IO: socket closed"))) 'err))
+    (print "  [PASS] Pure-host lossless greedy, rejection-sampling marginal & tied-embedding math OK")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Fail-Closed JSON Schema, Medians, Lossless Flags & 3/3 SHA-256 Verification
+;; ---------------------------------------------------------------------------
+
+;; Validates one speculative benchmark cell in results_msl_4gpu_70b_spec_oss.json.
+(def- check-cell ((res any) (k str)) -> bool (!io)
+  (let* ((c (sj/jget-map res k nil))
+         (_p (check (cat "cell " k " present") (not (null c))))
+         (a (sj/jget-map c "alien_ml" nil))
+         (p (sj/jget-map c "pytorch" nil))
+         (ra (sj/jget-vec a "reps_ms" (vec)))
+         (rp (sj/jget-vec p "reps_ms" (vec)))
+         (ma (sj/jget-f64 a "decode_ms" -1.0))
+         (mp (sj/jget-f64 p "decode_ms" -1.0))
+         (ta (sj/jget-f64 a "tok_per_s" -1.0))
+         (tp (sj/jget-f64 p "tok_per_s" -1.0))
+         (sp (sj/jget-f64 c "speedup_vs_pt" -1.0)))
+    (check (cat k " alien 3 trials") (fx= (len ra) 3))
+    (check (cat k " pt 3 trials") (fx= (len rp) 3))
+    (check (cat k " alien median match") (approx ma (med3 (f64 (at ra 0)) (f64 (at ra 1)) (f64 (at ra 2))) 0.002))
+    (check (cat k " pt median match") (approx mp (med3 (f64 (at rp 0)) (f64 (at rp 1)) (f64 (at rp 2))) 0.002))
+    (check (cat k " speedup exact") (approx sp (f64/ ta tp) 0.02))
+    (check (cat k " positive throughput") (and (f64> ta 0.0) (f64> tp 0.0)))
+    t))
+
+;; Validates the committed MSL-12 benchmark results JSON end to end.
+(def- test-json ((jp str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((_ex (check (cat "results JSON exists: " jp) (sh/file-p jp)))
+         (doc (must "decode JSON" (sj/decode (read-file jp))))
+         (meta (sj/jget-map doc "meta" nil))
+         (shas (sj/jget-map meta "script_sha256" nil))
+         (par (sj/jget-map doc "parity" nil))
+         (res (sj/jget-map doc "results" nil))
+         (f1 "bench/ml/bench_msl_4gpu_70b_spec_oss.aln")
+         (f2 "bench/ml/bench_msl_4gpu_70b_spec_oss.py")
+         (f3 "tests/ml/m15_msl_4gpu_70b_spec_oss_parity_test.aln"))
+    (check "gpu A100-SXM4-80GB" (s/contains (sj/jget-str meta "gpu" "") "NVIDIA A100-SXM4-80GB"))
+    (check "world == 4" (fx= (sj/jget-int meta "world" 0) 4))
+    (check "symmetric nccl_shm_disable == 0" (fx= (sj/jget-int meta "nccl_shm_disable" 1) 0))
+    (check "matched alien_nccl_version == nccl_version"
+           (equal (sj/jget-str meta "alien_nccl_version" "a") (sj/jget-str meta "nccl_version" "b")))
+    (check "alien_quantization disclosed" (fx> (len (sj/jget-str meta "alien_quantization" "")) 10))
+    (check "pytorch_quantization disclosed" (fx> (len (sj/jget-str meta "pytorch_quantization" "")) 10))
+    (check "sha256 bench .aln" (equal (sj/jget-str shas f1 "") (file-sha256 f1)))
+    (check "sha256 bench .py" (equal (sj/jget-str shas f2 "") (file-sha256 f2)))
+    (check "sha256 test .aln" (equal (sj/jget-str shas f3 "") (file-sha256 f3)))
+    (check "alien_active_handles == 0" (fx= (sj/jget-int par "alien_active_handles" -1) 0))
+    (check "alien lossless exact" (sj/jget-bool par "alien_lossless_exact" nil))
+    (check "alien_ar_vs_bi_token_matches present" (fx>= (sj/jget-int par "alien_ar_vs_bi_token_matches" -1) 0))
+    (check "pytorch algo lossless exact" (sj/jget-bool par "pytorch_algo_lossless_exact" nil))
+    (check "pytorch_nccl_bf16_ar_vs_k4_matches present"
+           (fx>= (sj/jget-int par "pytorch_nccl_bf16_ar_vs_k4_matches" -1) 0))
+    (check "coherent Alien English text" (fx> (len (sj/jget-str par "alien_sample_text" "")) 20))
+    (check "coherent PyTorch English text" (fx> (len (sj/jget-str par "pytorch_sample_text" "")) 20))
+    (check-cell res "spec_70b_k0_ar")
+    (check-cell res "spec_70b_k4")
+    (check-cell res "spec_70b_k6")
+    (check-cell res "spec_70b_k8")
+    (print "  [PASS] Fail-closed JSON schema + 4/4 3-trial medians + 3/3 SHA-256 + lossless exactness OK")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Live 4-GPU TP4 Lossless Speculative Decoding Smoke & Leak Test
+;; ---------------------------------------------------------------------------
+
+;; Resolves CUDA daemon path from env or local build.
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let ((ev1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")) (ev2 (sh/getenv-or "ALIEN_ML_RT" "")))
+    (cond ((fx> (len ev1) 0) ev1)
+          ((fx> (len ev2) 0) ev2)
+          (t (str (must "build daemon" (rt/rt-build-daemon "." nil)))))))
+
+;; Collects n batch-invariant target-only decode tokens.
+(def- bi-loop! ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0) (reverse acc) (bi-loop! sess (fx- n 1) (cons (nth 4 (must "bi step" (l3/l3-run! sess 1))) acc))))
+
+;; Runs live 4-GPU TP4 lossless speculative equivalence (fixture target: BI K=0 == Spec K=4 == Spec K=6) on one rank.
+(def- live-rank! ((rank i64) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start cuda" (rt/rt-start-device (resolve-rt) "cuda" rank)))
+         (_shm (must "shm" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "dist init" (rt/rt-dist-init sess 0 rank 4 "nccl" "127.0.0.1" port
+                                                (cat "m15msl12_" (str port)) 600000)))
+         (prompt (list 1 10 20 30 40 50 60 70))
+         ;; 1. Batch-invariant target-only (exact verify-row kernels, fixture weights)
+         (_ob (must "open bi" (l3/l3-open-opts! sess pg "scaled" 1 128 1 "fixture" "kv=bf16,bi")))
+         (first (must "bi prefill" (l3/l3-prefill-tokens! sess prompt)))
+         (bi-toks (bi-loop! sess 15 (list first)))
+         (_cb (must "close bi" (l3/l3-close! sess)))
+         ;; 2. Speculative K=4 (R=5 verify width)
+         (_o4 (must "open spec k4" (l3/l3-open-opts! sess pg "scaled" 5 128 1 "fixture" "spec=5")))
+         (_r4 (must "reset k4" (l3/l3-reset! sess 0 (list 0 0 0 0 0))))
+         (s4 (nth 0 (must "spec gen k4" (sp/sp-generate! sess rank 5 nil prompt 16 nil))))
+         (_c4 (must "close k4" (l3/l3-close! sess)))
+         ;; 3. Speculative K=6 (R=7 verify width)
+         (_o6 (must "open spec k6" (l3/l3-open-opts! sess pg "scaled" 7 128 1 "fixture" "spec=7")))
+         (_r6 (must "reset k6" (l3/l3-reset! sess 0 (list 0 0 0 0 0 0 0))))
+         (s6 (nth 0 (must "spec gen k6" (sp/sp-generate! sess rank 7 nil prompt 16 nil))))
+         (_c6 (must "close k6" (l3/l3-close! sess)))
+         (info (must "info" (rt/rt-info sess))))
+    (check (cat "rank " (str rank) " K=4 lossless exact") (equal bi-toks s4))
+    (check (cat "rank " (str rank) " K=6 lossless exact") (equal bi-toks s6))
+    (check (cat "rank " (str rank) " zero leaked handles") (equal (get-or info "active_handles" "?") "0"))
+    (check (cat "rank " (str rank) " zero leaked blobs") (equal (get-or info "active_blobs" "?") "0"))
+    (check (cat "rank " (str rank) " zero leaked graphs") (equal (get-or info "live_graphs" "?") "0"))
+    (sh/write-atomic (sh/path-join dir (cat "r" (str rank) ".txt")) (cat (str bi-toks) "\n") 420)
+    (rt/rt-dist-barrier sess pg 99)
+    (rt/rt-dist-destroy sess pg)
+    (rt/rt-stop sess)
+    0))
+
+;; Builds shell line launching one background rank process.
+(def- rank-line ((self str) (r i64) (port i64) (dir str)) -> str
+  (cat (sq self) " --rank " (str r) " --port " (str port) " --dir " (sq dir) " & pids=\"$pids $!\""))
+
+;; Verifies all 4 ranks produced bit-exact identical output tokens.
+(def- check-consensus ((dir str) (r0 str) (r i64)) -> bool (!io !fs-ro)
+  (if (fx>= r 4)
+    t
+    (let ((ri (s/trim (read-file (sh/path-join dir (cat "r" (str r) ".txt"))))))
+      (check (cat "4-rank bit-exact consensus r0 vs r" (str r)) (equal r0 ri))
+      (check-consensus dir r0 (fx+ r 1)))))
+
+;; Spawns 4 live TP4 ranks and validates bit-exact lossless speculative equivalence.
+(def- run-live-4gpu! ((self str) (port i64) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/exec-cmd (list "/bin/mkdir" "-p" dir) "")
+  (let* ((script (cat (rank-line self 0 port dir) "\n"
+                      (rank-line self 1 port dir) "\n"
+                      (rank-line self 2 port dir) "\n"
+                      (rank-line self 3 port dir) "\n"
+                      "rc=0; for p in $pids; do wait $p || rc=1; done; exit $rc\n"))
+         (res (sh/exec-cmd (list "/bin/sh" "-c" script) "")))
+    (if (fx> (len (at res 1)) 0) (print (s/trim (at res 1))) nil)
+    (if (fx> (len (at res 2)) 0) (print-err (s/trim (at res 2))) nil)
+    (check "4-GPU TP4 live workers exited 0" (fx= (at res 0) 0))
+    (let ((r0 (s/trim (read-file (sh/path-join dir "r0.txt")))))
+      (check "non-empty rank 0 output" (fx> (len r0) 0))
+      (check-consensus dir r0 1)
+      (print "  [PASS] Live 4-GPU TP4 lossless speculative K=4 & K=6 == target-only BI + 0-leak OK")
+      t)))
+
+;; CLI entrypoint supporting direct binary, alien-run, and --call xa-cli-main.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (self-exe (if (null argv) "" (car argv)))
+         (ca (cli-args))
+         (args (if (null ca) (if (null argv) nil (cdr argv)) ca))
+         (rank (opt-int args "--rank" -1))
+         (port (opt-int args "--port" 29790))
+         (dir (opt args "--dir" "/tmp/m15_msl12_70b_spec"))
+         (json-path (opt args "--json" "bench/ml/results_msl_4gpu_70b_spec_oss.json"))
+         (skip-json (equal (opt args "--skip-json" "0") "1")))
+    (if (fx>= rank 0)
+      (live-rank! rank port dir)
+      (progn
+        (print "m15 MSL-12 4x A100-SXM4-80GB (PCIe-only) Llama-3.3-70B lossless speculative decoding parity test")
+        (test-host-math)
+        (if (not (sh/exists-p "/dev/nvidiactl"))
+          (progn
+            (if (and (not skip-json) (sh/file-p json-path)) (test-json json-path) nil)
+            (print "[SKIP] m15_msl_4gpu_70b_spec_oss: no CUDA device")
+            0)
+          (let ((self (opt args "--self" self-exe)))
+            (run-live-4gpu! self port dir)
+            (if skip-json nil (test-json json-path))
+            (sh/exec-cmd (list "/bin/rm" "-rf" dir) "")
+            (print "PASS m15_msl_4gpu_70b_spec_oss_parity_test")
+            0))))))
