@@ -203,20 +203,33 @@
   (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
     (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
 
+  ;; Validates that lens is non-empty and all lengths are >= 0; returns "" or an error string.
+  (def- lens-nonneg-error ((lens (list i64)) (i i64)) -> str
+    (cond
+      ((null lens) (if (fx= i 0) "lens must be non-empty" ""))
+      ((fx< (car lens) 0) (cat "negative sequence length " (str (car lens)) " at index " (str i)))
+      (t (lens-nonneg-error (cdr lens) (fx+ i 1)))))
+
   ;; Uploads cu_seqlens (i32 [B+1]) for a list of sequence lengths.
   (def ja-upload-cu! ((sess rt/RtSession) (lens (list i64))) -> (pair sym any) (!io !fs !net !try)
-    (let* ((cu (ja-cu-seqlens lens))
-           ((v !i32-vec) (i32-vec-make (length cu) 0)))
-      (rt/rt-upload-i32 sess (fill-i32 cu v 0))))
+    (let ((ve (lens-nonneg-error lens 0)))
+      (if (not (equal ve ""))
+        (cons 'err (cat "ja-upload-cu!: " ve))
+        (let* ((cu (ja-cu-seqlens lens))
+               ((v !i32-vec) (i32-vec-make (length cu) 0)))
+          (rt/rt-upload-i32 sess (fill-i32 cu v 0))))))
 
   ;; Rewrites cu_seqlens in place (stream-ordered copy) so captured CUDA Graphs replay new lengths.
   (def ja-update-cu! ((sess rt/RtSession) (dst i64) (lens (list i64))) -> (pair sym any) (!io !fs !net !try)
-    (let ((up (ja-upload-cu! sess lens)))
-      (if (eq (car up) 'err)
-        up
-        (let ((cp (rpc! sess (cat "COPY_INTO " (str (cdr up)) " " (str dst)))))
-          (rt/rt-free sess (cdr up))
-          cp))))
+    (let ((ve (lens-nonneg-error lens 0)))
+      (if (not (equal ve ""))
+        (cons 'err (cat "ja-update-cu!: " ve))
+        (let ((up (ja-upload-cu! sess lens)))
+          (if (eq (car up) 'err)
+            up
+            (let ((cp (rpc! sess (cat "COPY_INTO " (str (cdr up)) " " (str dst)))))
+              (rt/rt-free sess (cdr up))
+              cp))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure helpers
