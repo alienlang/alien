@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 21 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 38 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -10,6 +10,11 @@ class AlienError(RuntimeError): pass
 def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -32,6 +37,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
@@ -338,4 +345,341 @@ def xa_be_wasm_env_import_p(imps, field):
         return True
     else:
         return xa_be_wasm_env_import_p(tail(imps), field)
+
+# Scan one forward unresolved Wasm body for direct call/ref targets (`call`/`return_call`/`ref.func`/`tbr`) and
+# data-label placeholders (`a32`/`a64`), returning `(cons targets refs)`.
+def xa_be_wasm_scan_rec_body(xs, oob_fidx, tgs, refs):
+    if (xs is None):
+        return cons(tgs, refs)
+    elif pairp(head(xs)):
+        h = head(head(xs))
+        if (al_eq(h, sym("a32")) or al_eq(h, sym("a64"))):
+            return xa_be_wasm_scan_rec_body(tail(xs), oob_fidx, tgs, cons(nth(1, head(xs)), refs))
+        elif al_eq(h, sym("tbr")):
+            return xa_be_wasm_scan_rec_body(tail(xs), oob_fidx, cons(oob_fidx, tgs), refs)
+        else:
+            return xa_be_wasm_scan_rec_body(tail(xs), oob_fidx, tgs, refs)
+    elif (al_num_eq(head(xs), 16) or al_num_eq(head(xs), 18) or al_num_eq(head(xs), 210)):
+        r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        return xa_be_wasm_scan_rec_body(tail(r), oob_fidx, cons(head(r), tgs), refs)
+    else:
+        return xa_be_wasm_scan_rec_body(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), oob_fidx, tgs, refs)
+
+# Scan all pre-finished records starting at index `idx`, building `(cons callmap refmap)`.
+def xa_be_wasm_scan_recs(recs, idx, oob_fidx, cmap, rmap):
+    if (recs is None):
+        return cons(cmap, rmap)
+    else:
+        sr = xa_be_wasm_scan_rec_body(reverse(nth(4, head(recs))), oob_fidx, None, None)
+        return xa_be_wasm_scan_recs(tail(recs), al_wrap((idx + 1)), oob_fidx, map_put(cmap, idx, head(sr)), map_put(rmap, idx, tail(sr)))
+
+# First non-label opcode in a forward data block, or -1 if none.
+# local
+def xa_be_wasm_blk_first_op(ins):
+    if (ins is None):
+        return -1
+    elif al_num_eq(head(head(ins)), 0):
+        return xa_be_wasm_blk_first_op(tail(ins))
+    else:
+        return head(head(ins))
+
+# Finalize one reversed data block with its leading align directives, enforcing align8 before quad/zero payloads.
+# local
+def xa_be_wasm_finalize_blk(al_rev, body_rev):
+    body = reverse(body_rev)
+    fop = xa_be_wasm_blk_first_op(body)
+    if pairp(al_rev):
+        return xa_append_fast(reverse(al_rev), body)
+    elif (al_num_eq(fop, 46) or al_num_eq(fop, 47) or al_num_eq(fop, 49)):
+        return cons([50], body)
+    else:
+        return body
+
+# Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
+# Fails closed if any data payload appears without a preceding label.
+def xa_be_wasm_split_data_blocks(ins, al, lbls, body, in_roots, acc):
+    if (ins is None):
+        if (pairp(body) and (lbls is None)):
+            raise RuntimeError("xa-be-wasm-split-data-blocks: unlabeled data item")
+        else:
+            return reverse((cons([lbls, xa_be_wasm_finalize_blk(al, body)], acc) if pairp(lbls) else acc))
+    else:
+        x = head(ins)
+        op = head(x)
+        if al_truthy(in_roots):
+            lbls1 = (cons(nth(1, x), lbls) if al_num_eq(op, 0) else lbls)
+            body1 = cons(x, body)
+            if (al_num_eq(op, 0) and al_equal(nth(1, x), "rt_static_roots_end")):
+                return xa_be_wasm_split_data_blocks(tail(ins), None, None, None, None, cons([lbls1, xa_be_wasm_finalize_blk(al, body1)], acc))
+            else:
+                return xa_be_wasm_split_data_blocks(tail(ins), al, lbls1, body1, True, acc)
+        elif (al_num_eq(op, 50) or al_num_eq(op, 51)):
+            if pairp(body):
+                if (lbls is None):
+                    raise RuntimeError("xa-be-wasm-split-data-blocks: unlabeled data item")
+                else:
+                    return xa_be_wasm_split_data_blocks(tail(ins), [x], None, None, None, cons([lbls, xa_be_wasm_finalize_blk(al, body)], acc))
+            else:
+                return xa_be_wasm_split_data_blocks(tail(ins), cons(x, al), lbls, body, None, acc)
+        elif al_num_eq(op, 0):
+            nm = nth(1, x)
+            if al_equal(nm, "rt_static_roots_start"):
+                if (pairp(body) and (lbls is None)):
+                    raise RuntimeError("xa-be-wasm-split-data-blocks: unlabeled data item")
+                else:
+                    acc1 = (cons([lbls, xa_be_wasm_finalize_blk(al, body)], acc) if pairp(lbls) else acc)
+                    return xa_be_wasm_split_data_blocks(tail(ins), (None if pairp(body) else al), [nm], [x], True, acc1)
+            elif (pairp(body) and (not al_num_eq(head(head(body)), 0))):
+                if (lbls is None):
+                    raise RuntimeError("xa-be-wasm-split-data-blocks: unlabeled data item")
+                else:
+                    return xa_be_wasm_split_data_blocks(tail(ins), None, [nm], [x], None, cons([lbls, xa_be_wasm_finalize_blk(al, body)], acc))
+            else:
+                return xa_be_wasm_split_data_blocks(tail(ins), al, cons(nm, lbls), cons(x, body), None, acc)
+        elif (lbls is None):
+            raise RuntimeError(("xa-be-wasm-split-data-blocks: unlabeled data item op " + str(op)))
+        else:
+            return xa_be_wasm_split_data_blocks(tail(ins), al, lbls, cons(x, body), None, acc)
+
+# True when any label in `lbls` is present in `ref`.
+# local
+def xa_be_wasm_blk_live_p(lbls, ref):
+    if (lbls is None):
+        return None
+    elif (not (ref.get(head(lbls)) is None)):
+        return True
+    else:
+        return xa_be_wasm_blk_live_p(tail(lbls), ref)
+
+# Collect quad-label references from every block in `blks` that is currently live in `ref`.
+# local
+def xa_be_wasm_filter_blks_refs(blks, ref):
+    if (blks is None):
+        return ref
+    else:
+        b = head(blks)
+        return xa_be_wasm_filter_blks_refs(tail(blks), (
+            xa_be_wasm_collect_data_refs(nth(1, b), ref)
+            if al_truthy(xa_be_wasm_blk_live_p(head(b), ref))
+            else ref
+        ))
+
+# Flatten instructions of all live blocks in `blks` in original emission order.
+def xa_be_wasm_flatten_live_blks(blks, ref, acc):
+    if (blks is None):
+        return reverse(acc)
+    else:
+        b = head(blks)
+        return xa_be_wasm_flatten_live_blks(tail(blks), ref, (xa_rev_prepend(nth(1, b), acc) if al_truthy(xa_be_wasm_blk_live_p(head(b), ref)) else acc))
+
+# Insert every string in `xs` into label-set map `m`.
+# local
+def xa_be_wasm_put_lbls(xs, m):
+    if (xs is None):
+        return m
+    else:
+        return xa_be_wasm_put_lbls(tail(xs), map_put(m, head(xs), True))
+
+# Add all data-label references of reachable function indices `ks` from `rmap` into `ref`.
+# local
+def xa_be_wasm_add_fidx_refs(ks, rmap, ref):
+    if (ks is None):
+        return ref
+    else:
+        return xa_be_wasm_add_fidx_refs(tail(ks), rmap, xa_be_wasm_put_lbls(rmap.get(head(ks)), ref))
+
+# Compute least-fixpoint data reachability across `rt-blks`, `raw-blks`, `fnclos`, and `strs`.
+# local
+def xa_be_wasm_data_fix(mod, funord, strord, rt_blks, raw_blks, ref):
+    ref1 = xa_be_wasm_filter_blks_refs(rt_blks, ref)
+    ref2 = xa_be_wasm_filter_blks_refs(raw_blks, ref1)
+    used_clos = xa_be_wasm_used_fnclos(funord, mod, ref2, None)
+    used_strs = xa_be_wasm_used_strs(strord, mod, ref2, None)
+    ref3 = xa_be_wasm_collect_data_refs(
+        xa_norm_insts(reverse(xa_emit_data_fnclos(used_clos, mod, None))),
+        ref2
+    )
+    ref4 = xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(xa_emit_data_strs(used_strs, mod, None))), ref3)
+    if (al_len(ref4) > al_len(ref)):
+        return xa_be_wasm_data_fix(mod, funord, strord, rt_blks, raw_blks, ref4)
+    else:
+        return [ref4, used_strs, used_clos]
+
+# Scan closure-thunk bodies for any newly reached code labels in `ks`, collecting new call targets and data refs.
+# local
+def xa_be_wasm_scan_code_thunks(ks, mc3, oob_fidx, seen_th, tgs, refs):
+    if (ks is None):
+        return [seen_th, tgs, refs]
+    else:
+        fnm = xa_be_wasm_code_lbl_name(head(ks), mc3)
+        if ((fnm is None) or (not (seen_th.get(fnm) is None))):
+            return xa_be_wasm_scan_code_thunks(tail(ks), mc3, oob_fidx, seen_th, tgs, refs)
+        else:
+            sr = xa_be_wasm_scan_rec_body(reverse(xa_be_wasm_thunk_body(fnm, mc3)), oob_fidx, tgs, refs)
+            return xa_be_wasm_scan_code_thunks(tail(ks), mc3, oob_fidx, map_put(seen_th, fnm, True), head(sr), tail(sr))
+
+# Scan pre-allocated dynamic-closure thunks in `ord` for initial call targets and data refs.
+# local
+def xa_be_wasm_scan_dyn_thunks(ord, mc3, oob_fidx, seen_th, tgs, refs):
+    if (ord is None):
+        return [seen_th, tgs, refs]
+    else:
+        fnm = head(ord)
+        if (not (seen_th.get(fnm) is None)):
+            return xa_be_wasm_scan_dyn_thunks(tail(ord), mc3, oob_fidx, seen_th, tgs, refs)
+        else:
+            sr = xa_be_wasm_scan_rec_body(reverse(xa_be_wasm_thunk_body(fnm, mc3)), oob_fidx, tgs, refs)
+            return xa_be_wasm_scan_dyn_thunks(tail(ord), mc3, oob_fidx, map_put(seen_th, fnm, True), head(sr), tail(sr))
+
+# Filter `tgs` to function indices not yet present in `seen`.
+# local
+def xa_be_wasm_unseen_tgs(tgs, seen, acc):
+    if (tgs is None):
+        return acc
+    elif (not (seen.get(head(tgs)) is None)):
+        return xa_be_wasm_unseen_tgs(tail(tgs), seen, acc)
+    else:
+        return xa_be_wasm_unseen_tgs(tail(tgs), seen, cons(head(tgs), acc))
+
+# Iterate joint function + data + closure-thunk reachability to a fixed point.
+# local
+def xa_be_wasm_joint_loop(roots, seen, seen_th, ref, cmap, rmap, mod, funord, strord, rt_blks, raw_blks, mc3, oob_fidx):
+    seen1 = xa_obj_wasm_pp_reach(roots, cmap, seen)
+    ref1 = xa_be_wasm_add_fidx_refs(map_keys(seen1), rmap, ref)
+    df = xa_be_wasm_data_fix(mod, funord, strord, rt_blks, raw_blks, ref1)
+    ref2 = nth(0, df)
+    tr = xa_be_wasm_scan_code_thunks(map_keys(ref2), mc3, oob_fidx, seen_th, None, None)
+    seen_th2 = nth(0, tr)
+    new_tgs = xa_be_wasm_unseen_tgs(nth(1, tr), seen1, None)
+    ref3 = xa_be_wasm_put_lbls(nth(2, tr), ref2)
+    if (pairp(new_tgs) or (al_len(ref3) > al_len(ref2))):
+        return xa_be_wasm_joint_loop(new_tgs, seen1, seen_th2, ref3, cmap, rmap, mod, funord, strord, rt_blks, raw_blks, mc3, oob_fidx)
+    else:
+        return [seen1, ref3, nth(1, df), nth(2, df)]
+
+# Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
+# Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
+    mod = mc3.get("cmod")
+    oob_fidx = xa_be_wasm_fidx("rt_wasm_oob_trap", mc3)
+    sr = xa_be_wasm_scan_recs(pre_recs, nimp, oob_fidx, {}, {})
+    dt = xa_be_wasm_scan_dyn_thunks(mc3.get("thunk-ord"), mc3, oob_fidx, {}, export_fidxs, None)
+    rt_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_be_wasm_rt_data(bclo_refs)), None, None, None, None, None)
+    owndata = xa_be_wasm_own_data()
+    rbigs = reverse(xa_cmod_xcmbigord(mod))
+    rsyms = reverse(xa_cmod_xcmsymord(mod))
+    d7 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    xa_emit_data_bigstrs(rbigs, mod, __th_10)
+                                                                            )(xa_emit_data_symstrs(rsyms, mod, __th_9))
+                                                                    )(xa_asm_lbl("xa_user_globals_end", __th_8))
+                                                            )(xa_asm_lbl("xa_mut_globals_end", __th_7))
+                                                    )(xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod)), mod, __th_6))
+                                            )(xa_asm_lbl("xa_mut_globals_start", __th_5))
+                                    )(xa_asm_lbl("xa_const_globals_end", __th_4))
+                            )(xa_emit_data_symslots(rsyms, mod, __th_3))
+                    )(xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod)), mod, __th_2))
+            )(xa_emit_data_bigslots(rbigs, mod, __th_1))
+    )(xa_asm(None, label("xa_user_globals_start"), label("xa_const_globals_start")))
+    tail_rev = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (lambda __th_3: xa_emit_data_prof_table(mod, __th_3))(xa_emit_exports_term_onto(__th_2))
+            )(xa_emit_data_exports_body(xa_export_names_for(mod), mod, __th_1))
+    )(xa_asm(None, label("xa_exports_table")))
+    raw_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(mod))), None, None, None, None, None)
+    base_ref = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(tail_rev)), __th_4)
+                            )(xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(d7)), __th_3))
+                    )(xa_be_wasm_collect_data_refs(owndata, __th_2))
+            )(xa_be_wasm_put_lbls(nth(2, dt), __th_1))
+    )(map_put(map_put(map_put({}, "rt_static_roots_start", True), "rt_str_empty", True), "rt_semi_size", True))
+    jf = xa_be_wasm_joint_loop(nth(1, dt), {}, nth(0, dt), base_ref, head(sr), tail(sr), mod, xa_cmod_xcmfunord(mod), reverse(xa_cmod_xcmstrord(mod)), rt_blks, raw_blks, mc3, oob_fidx)
+    live_seen = nth(0, jf)
+    ref_final = nth(1, jf)
+    rtdata = xa_be_wasm_flatten_live_blks(rt_blks, ref_final, None)
+    raw_kept = xa_be_wasm_flatten_live_blks(raw_blks, ref_final, None)
+    udata = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (lambda __th_6: xa_norm_insts(__th_6))(reverse(__th_5))
+                                    )(xa_rev_prepend(reverse(tail_rev), __th_4))
+                            )(xa_emit_data_fnclos(nth(3, jf), mod, __th_3))
+                    )(xa_rev_prepend(raw_kept, __th_2))
+            )(xa_emit_data_strs(nth(2, jf), mod, __th_1))
+    )(d7)
+    data_all = xa_append_fast(rtdata, xa_append_fast(udata, owndata))
+    base = xa_be_wasm_data_base(mc3)
+    p1 = xa_be_wasm_data_pass1(data_all, base, {})
+    ffi_base = xa_be_wasm_align(head(p1), 65536)
+    ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3))
+    mmap_base = ffi_limit
+    amap = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_be_wasm_mput("rt_wasm_ffi_limit", ffi_limit, __th_4)
+                            )(xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, __th_3))
+                    )(xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, __th_2))
+            )(xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(mc3), __th_1))
+    )(tail(p1))
+    p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, None)
+    segs = xa_be_wasm_segments(reverse(head(p2)), base)
+    return [segs, amap, ffi_base, ffi_limit, mmap_base, tail(p2), live_seen]
+
+# Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
+def xa_be_wasm_finish_funcs_live(recs, idx, thunk_base, live_seen, amap, mc, acc, names):
+    if (recs is None):
+        return [reverse(acc), mc, reverse(names)]
+    else:
+        r = head(recs)
+        if ((idx < thunk_base) and (live_seen.get(idx) is None)):
+            return xa_be_wasm_finish_funcs_live(tail(recs), al_wrap((idx + 1)), thunk_base, live_seen, amap, mc, cons([0, None, None, None, None], acc), cons(nth(0, r), names))
+        else:
+            tr = xa_be_wasm_type_idx(nth(1, r), nth(2, r), mc)
+            pp = xa_obj_wasm_pp_body(
+                xa_be_wasm_resolve_body(nth(4, r), amap, None),
+                xa_obj_wasm_len(nth(1, r)),
+                nth(3, r),
+                nth(2, r),
+                xa_be_wasm_fidx("rt_wasm_oob_trap", mc)
+            )
+            return xa_be_wasm_finish_funcs_live(tail(recs), al_wrap((idx + 1)), thunk_base, live_seen, amap, tail(tr), cons([head(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)], acc), cons(nth(0, r), names))
 

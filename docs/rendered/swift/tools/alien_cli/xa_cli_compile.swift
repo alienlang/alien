@@ -180,7 +180,9 @@ func xacBuildXao(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ binPa
                                 }
                             }())
                             let fpc = opts["fp-contract"]
-                            let cmd = reverse((fpc == nil ? r7 : ("--fp-contract=" + fpc, r7)))
+                            let r8 = (fpc == nil ? r7 : ("--fp-contract=" + fpc, r7))
+                            let lseF = (xacA64TargetP(opts) != nil ? xacA64LseFlag(opts) : nil)
+                            let cmd = reverse((lseF == nil ? r8 : (lseF, r8)))
                             let ex = sysExec(cmd, "")
                             let rc = nth(0, ex)
                             let out = nth(1, ex)
@@ -1100,7 +1102,9 @@ func xacAppleAcrObjArgv(_ opts: XacOpts, _ compiler: String, _ objPath: String) 
     let r2s = xacPushOptFlag(r2c, "--strict-c-abi", opts["strict-c-abi"])
     let lseF = (xacAnyA64TargetP(opts) != nil ? xacA64LseFlag(opts) : nil)
     let r2d = (lseF != nil ? (lseF, r2s) : r2s)
-    let r3 = ((opts["o2"] != nil ? "-O2" : "-O1"), r2d)
+    let fpc = opts["fp-contract"]
+    let r2e = (fpc == nil ? r2d : ("--fp-contract=" + fpc, r2d))
+    let r3 = ((opts["o2"] != nil ? "-O2" : "-O1"), r2e)
     let r4 = xacPushOptKv(r3, "--file", opts["file"])
     return reverse(r4)
 }

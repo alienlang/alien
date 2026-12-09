@@ -755,6 +755,291 @@
                     (run-tc1-engine name js (cdr cases) (fx+ acc 1)))
              (error (cat "tc1 " name " " (nth 0 c) " mismatch\nexpected: " (nth 4 c) "\nactual:   " out))))))))
 
+;; H1 source: export-c reads/writes a >2 GiB host-grown buffer and calls an extern-c import that grows memory.
+(def- h1-host-grow-source () -> str
+  (cat "(extern-c host-grow-buf \"host_grow_buf\" ((pages i64)) -> c-ptr)\n"
+       "(def check-hi-buf ((p int) (n i64)) -> i64 !ffi\n"
+       "  (let ((s (ffi-read-str p n)))\n"
+       "    (if (equal s \"h1-above-2gib-ok\")\n"
+       "      (progn (ffi-write-bytes p n \"h1-reply-2gib-ok\") n)\n"
+       "      -1)))\n"
+       "(def touch-oob ((p int)) -> i64 !ffi\n"
+       "  (len (ffi-read-str p 8)))\n"
+       "(def grow-via-import ((pages i64)) -> i64 !ffi\n"
+       "  (let* ((p (host-grow-buf pages))\n"
+       "         (s (ffi-read-str p 16)))\n"
+       "    (if (equal s \"grown-in-import!\")\n"
+       "      (progn (ffi-write-bytes p 16 \"written-by-aln!!\") 16)\n"
+       "      -2)))\n"
+       "(export-c \"check_hi_buf\" check-hi-buf ((p c-ptr) (n i64)) -> i64)\n"
+       "(export-c \"touch_oob\" touch-oob ((p c-ptr)) -> i64)\n"
+       "(export-c \"grow_via_import\" grow-via-import ((pages i64)) -> i64)\n"))
+
+;; Live Node/Bun verifier for H1: host memory.grow past 2 GiB before export-c AND inside an extern-c import.
+(def- h1-host-grow-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "if (!WebAssembly.validate(bytes)) throw new Error('WebAssembly.validate failed');\n"
+       "const mem = new WebAssembly.Memory({ initial: 128, maximum: 65536 });\n"
+       "let lastImportBase = 0;\n"
+       "const env = {\n"
+       "  memory: mem,\n"
+       "  host_grow_buf(pages) {\n"
+       "    const prev = mem.grow(Number(pages));\n"
+       "    if (prev < 0) throw new Error('host_grow_buf mem.grow failed');\n"
+       "    const base = prev * 65536;\n"
+       "    lastImportBase = base;\n"
+       "    new Uint8Array(mem.buffer, base, 16).set(new TextEncoder().encode('grown-in-import!'));\n"
+       "    return base | 0;\n"
+       "  },\n"
+       "};\n"
+       "const { instance } = await WebAssembly.instantiate(bytes, { env });\n"
+       "const e = instance.exports;\n"
+       "if (e.alien_lib_init() !== 0) throw new Error('alien_lib_init failed');\n"
+       "// (b1) host mem.grow inside extern-c import (< 2 GiB)\n"
+       "const rImp1 = e.grow_via_import(4n);\n"
+       "if (rImp1 !== 16n) throw new Error('grow_via_import(4) returned ' + rImp1);\n"
+       "const got1 = new TextDecoder().decode(new Uint8Array(mem.buffer, lastImportBase, 16));\n"
+       "if (got1 !== 'written-by-aln!!') throw new Error('import1 reply mismatch: ' + got1);\n"
+       "// (a) host mem.grow past 2 GiB BEFORE export-c\n"
+       "const curPages = mem.buffer.byteLength / 65536;\n"
+       "const delta = 32776 - curPages;\n"
+       "if (mem.grow(delta) < 0) throw new Error('host grow past 2 GiB failed');\n"
+       "const hiOff = 0x80040000;\n"
+       "new Uint8Array(mem.buffer, hiOff, 16).set(new TextEncoder().encode('h1-above-2gib-ok'));\n"
+       "const rHi = e.check_hi_buf(hiOff | 0, 16n);\n"
+       "if (rHi !== 16n) throw new Error('check_hi_buf returned ' + rHi);\n"
+       "const gotHi = new TextDecoder().decode(new Uint8Array(mem.buffer, hiOff, 16));\n"
+       "if (gotHi !== 'h1-reply-2gib-ok') throw new Error('hi reply mismatch: ' + gotHi);\n"
+       "// (b2) host mem.grow inside extern-c import ABOVE 2 GiB\n"
+       "const rImp2 = e.grow_via_import(4n);\n"
+       "if (rImp2 !== 16n) throw new Error('grow_via_import above 2 GiB returned ' + rImp2);\n"
+       "if (lastImportBase < 0x80000000) throw new Error('expected >2 GiB import base, got ' + lastImportBase);\n"
+       "const got2 = new TextDecoder().decode(new Uint8Array(mem.buffer, lastImportBase, 16));\n"
+       "if (got2 !== 'written-by-aln!!') throw new Error('import2 reply mismatch: ' + got2);\n"
+       "// Verify strictly out-of-bounds address above grown memory still traps cleanly\n"
+       "const oobAddr = (mem.buffer.byteLength + 64) | 0;\n"
+       "let trapped = false;\n"
+       "try { e.touch_oob(oobAddr); } catch (_) { trapped = true; }\n"
+       "if (!trapped) throw new Error('expected OOB trap above grown memory');\n"
+       "console.log('h1=ok imp1=16 hi2g=16 imp2g=16 oob=trap');\n"))
+
+;; Run H1 host-grow live regressions (Node + Bun) and M2-Neon non-compile/parse-time CLI rejections.
+(def- run-h1-and-m2 ((src str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((h1src (cat dir "/h1_host_grow.aln"))
+         (h1wasm (cat dir "/h1_host_grow.wasm"))
+         (h1js (cat dir "/h1_host_grow.mjs"))
+         (_w0 (write-file h1src (h1-host-grow-source)))
+         (_w1 (write-file h1js (h1-host-grow-js)))
+         (_b0 (emb-run "build h1 host-grow"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-import-memory"
+                      "--wasm-max-pages" "65536" "--wasm-compact" "--wasm-no-eh"
+                      "--file" h1src "--out-obj" h1wasm)))
+         (run-one (lambda ((eng str))
+                    (let ((exe (emb-engine eng)))
+                      (if (null exe)
+                        (progn (print (cat "[SKIP] h1 host-grow live: " eng " not found")) 0)
+                        (let ((out (trim-ws (emb-run (cat "h1 " eng) (list exe h1js h1wasm)))))
+                          (if (equal out "h1=ok imp1=16 hi2g=16 imp2g=16 oob=trap")
+                            (progn (print (cat "[PASS] h1 " eng " host-grow (>2 GiB pre-call + extern-c import): " out)) 1)
+                            (error (cat "h1 " eng " mismatch: " out))))))))
+         (n-live (+ (run-one "node") (run-one "bun")))
+         (m2 (+ (emb-reject "--wasm-compact rejected with --jit-aln" "cannot be combined with --jit-aln"
+                  (list "./build/alien" "--jit-aln" src "--wasm-compact"))
+                (emb-reject "--wasm-no-eh rejected with --lean" "cannot be combined with --lean"
+                  (list "./build/alien" "--lean" "--file" src "--wasm-no-eh"))
+                (emb-reject "--wasm-strip rejected with --render" "cannot be combined with --render"
+                  (list "./build/alien" "--render" "py" "--file" src "--wasm-strip"))
+                (emb-reject "--wasm-min-pages rejected with --eval-fast" "cannot be combined with --eval-fast"
+                  (list "./build/alien" "--eval-fast" "(+ 1 2)" "--wasm-min-pages" "16"))
+                (emb-reject "parse-time --wasm-min-pages 0 rejected before --help" "expects a page count from 1 to 65536"
+                  (list "./build/alien" "--wasm-min-pages" "0" "--help"))
+                (emb-reject "parse-time --wasm-max-pages 65537 rejected before --help" "expects a page count from 1 to 65536"
+                  (list "./build/alien" "--wasm-max-pages" "65537" "--help")))))
+    (+ n-live m2)))
+
+;; Quoted-bignum wasm32 regression source (HIGH-1): bignums exist ONLY inside quoted list/vector literals.
+(def- qbig-source () -> str
+  (cat "(def main () -> i64 !io\n"
+       "  (let* ((ql '(1180591620717411303424))\n"
+       "         (qv '#(1 99999999999999999999999))\n"
+       "         (s1 (number-to-string (car ql)))\n"
+       "         (s2 (number-to-string (at qv 1)))\n"
+       "         (s3 (number-to-string (+ (car ql) (at qv 1)))))\n"
+       "    (print (cat s1 \",\" s2 \",\" s3))\n"
+       "    0))\n"))
+
+;; Memory-ownership regression source: heavy-alloc allocates 128 KiB f64 vectors (for 60x grow+alloc leak test and
+;; 2048-page fixed import), heavy-alloc-64k allocates 64 KiB f64 vectors (200 live inside 1024-page fixed import),
+;; churn-alloc allocates 128 KiB vectors through GC, and grow-and-alloc grows memory in an extern-c import first.
+(def- mem-contract-source () -> str
+  (cat "(extern-c host-grow-one \"host_grow_one\" () -> i64)\n"
+       "(def keep-alloc ((n i64) (sz i64) (acc list)) -> i64\n"
+       "  (if (fx<= n 0)\n"
+       "    (len acc)\n"
+       "    (let ((v (f64-vec-make sz 1.25)))\n"
+       "      (keep-alloc (fx- n 1) sz (cons v acc)))))\n"
+       "(def heavy-alloc ((n i64)) -> i64\n"
+       "  (keep-alloc n 16384 nil))\n"
+       "(def heavy-alloc-64k ((n i64)) -> i64\n"
+       "  (keep-alloc n 8192 nil))\n"
+       "(def churn-alloc ((n i64) (acc f64)) -> f64\n"
+       "  (if (fx<= n 0)\n"
+       "    acc\n"
+       "    (let ((v (f64-vec-make 16384 1.25)))\n"
+       "      (churn-alloc (fx- n 1) (f64+ acc (f64-vec-ref v 0))))))\n"
+       "(def grow-and-alloc ((n i64)) -> i64 !ffi\n"
+       "  (let ((ok (host-grow-one)))\n"
+       "    (if (fx= ok 1) (heavy-alloc n) -1)))\n"
+       "(export-c \"heavy_alloc\" heavy-alloc ((n i64)) -> i64)\n"
+       "(export-c \"heavy_alloc_64k\" heavy-alloc-64k ((n i64)) -> i64)\n"
+       "(export-c \"churn_alloc\" churn-alloc ((n i64) (acc f64)) -> f64)\n"
+       "(export-c \"grow_and_alloc\" grow-and-alloc ((n i64)) -> i64)\n"))
+
+;; Live Node/Bun verifier for H1-R2 (60x host mem.grow(1) + heavy_alloc(40) zero-leak) and M1-R2 (persistent host
+;; buffer allocated via alien_wasm_alloc stays 0xAB-intact across heavy Alien GC/mmap + host mem.grow, then freed).
+(def- mem-contract-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "if (!WebAssembly.validate(bytes)) throw new Error('WebAssembly.validate failed');\n"
+       "let memRef = null;\n"
+       "const env = {\n"
+       "  host_grow_one() {\n"
+       "    if (memRef.grow(1) < 0) throw new Error('host_grow_one mem.grow failed');\n"
+       "    return 1n;\n"
+       "  },\n"
+       "};\n"
+       "const { instance } = await WebAssembly.instantiate(bytes, { env });\n"
+       "const e = instance.exports;\n"
+       "memRef = e.memory;\n"
+       "const BUF_BYTES = 262144;\n"
+       "const ptr = e.alien_wasm_alloc(BUF_BYTES) >>> 0;\n"
+       "if (ptr === 0) throw new Error('alien_wasm_alloc failed');\n"
+       "new Uint8Array(memRef.buffer, ptr, BUF_BYTES).fill(0xAB);\n"
+       "function checkBuf(phase) {\n"
+       "  const v = new Uint8Array(memRef.buffer, ptr, BUF_BYTES);\n"
+       "  for (let i = 0; i < BUF_BYTES; i++) {\n"
+       "    if (v[i] !== 0xAB) throw new Error(phase + ': FFI buf corrupted at ' + i + ' got=0x' + v[i].toString(16));\n"
+       "  }\n"
+       "}\n"
+       "for (let i = 0; i < 60; i++) {\n"
+       "  if (memRef.grow(1) < 0) throw new Error('iter ' + i + ' mem.grow(1) failed');\n"
+       "  if (e.heavy_alloc(40n) !== 40n) throw new Error('iter ' + i + ' heavy_alloc(40) failed');\n"
+       "}\n"
+       "checkBuf('after-60x-grow-and-heavy-alloc');\n"
+       "const pagesAfter60 = memRef.buffer.byteLength / 65536;\n"
+       "if (pagesAfter60 >= 1024) throw new Error('unexpected page leak after 60x grow+alloc: ' + pagesAfter60);\n"
+       "if (e.grow_and_alloc(40n) !== 40n) throw new Error('grow_and_alloc(40) failed');\n"
+       "checkBuf('after-import-grow-and-alloc');\n"
+       "e.alien_wasm_free(ptr, BUF_BYTES);\n"
+       "console.log('contract=ok iters=60 ffi_bytes=' + BUF_BYTES + ' pages_lt_1024=1');\n"))
+
+;; Live Node/Bun verifier for M2-R2: fixed pre-sized --wasm-import-memory ({initial: N, maximum: N}) runs heavy
+;; allocations cleanly while preserving an alien_wasm_alloc host buffer under default and --wasm-compact --wasm-no-eh.
+(def- fixed-import-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const label = process.argv[2];\n"
+       "const pages = Number(process.argv[3]);\n"
+       "const bytes = fs.readFileSync(process.argv[4]);\n"
+       "if (!WebAssembly.validate(bytes)) throw new Error(label + ': WebAssembly.validate failed');\n"
+       "const mem = new WebAssembly.Memory({ initial: pages, maximum: pages });\n"
+       "const env = { memory: mem, host_grow_one() { return 1n; } };\n"
+       "const { instance } = await WebAssembly.instantiate(bytes, { env });\n"
+       "const e = instance.exports;\n"
+       "const ptr = e.alien_wasm_alloc(32768) >>> 0;\n"
+       "if (ptr === 0) throw new Error(label + ': alien_wasm_alloc failed');\n"
+       "new Uint8Array(mem.buffer, ptr, 32768).fill(0xAB);\n"
+       "if (pages >= 2048) {\n"
+       "  if (e.heavy_alloc(200n) !== 200n) throw new Error(label + ': heavy_alloc(200) failed');\n"
+       "} else {\n"
+       "  if (e.heavy_alloc_64k(200n) !== 200n) throw new Error(label + ': heavy_alloc_64k(200) failed');\n"
+       "  if (e.churn_alloc(200n, 0.0) !== 250.0) throw new Error(label + ': churn_alloc(200) failed');\n"
+       "}\n"
+       "const v = new Uint8Array(mem.buffer, ptr, 32768);\n"
+       "for (let i = 0; i < 32768; i++) {\n"
+       "  if (v[i] !== 0xAB) throw new Error(label + ': FFI buf corrupted at ' + i);\n"
+       "}\n"
+       "e.alien_wasm_free(ptr, 32768);\n"
+       "if (mem.buffer.byteLength !== pages * 65536) throw new Error(label + ': memory size changed');\n"
+       "console.log(label + '=ok pages=' + pages + ' heavy=200');\n"))
+
+;; Run one Node/Bun regression command and verify exact trimmed stdout (SKIP if engine is absent).
+(def- run-live-check ((eng str) (tag str) (args list) (want str)) -> i64 (!fs-ro !exec !io)
+  (let ((exe (emb-engine eng)))
+    (if (null exe)
+      (progn (print (cat "[SKIP] " tag " live: " eng " not found")) 0)
+      (let ((out (trim-ws (emb-run (cat tag " " eng) (cons exe args)))))
+        (if (equal out want)
+          (progn (print (cat "[PASS] " tag " " eng ": " out)) 1)
+          (error (cat tag " " eng " mismatch\nexpected: " want "\nactual:   " out)))))))
+
+;; Run HIGH-1 quoted-bignum and H1-R2/M1-R2/M2-R2 memory-ownership live regressions on Node and Bun.
+(def- run-r1-regressions ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((qsrc (cat dir "/qbig.aln")) (qwasm (cat dir "/qbig.wasm")) (qjs (cat dir "/qbig.mjs"))
+         (_wq0 (write-file qsrc (qbig-source)))
+         (_wq1 (write-file qjs
+                 (cat "import fs from 'node:fs';\n"
+                      "const { instance } = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});\n"
+                      "const e = instance.exports;\n"
+                      "if (Number(e.main()) !== 0) throw new Error('qbig main failed');\n"
+                      "process.stdout.write(new TextDecoder().decode(new Uint8Array(e.memory.buffer, e.alien_out_ptr(), e.alien_out_len())));\n")))
+         (_bq (emb-run "build qbig wasm32-web"
+                (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-embedded"
+                      "--file" qsrc "--out-obj" qwasm)))
+         (qwant "1180591620717411303424,99999999999999999999999,101180591620717411303423")
+         (msrc (cat dir "/mem_contract.aln"))
+         (mcwasm (cat dir "/mem_contract_compact.wasm"))
+         (mfdwasm (cat dir "/mem_fixed_default.wasm"))
+         (mfcwasm (cat dir "/mem_fixed_compact.wasm"))
+         (mf2dwasm (cat dir "/mem_fixed2048_default.wasm"))
+         (mf2cwasm (cat dir "/mem_fixed2048_compact.wasm"))
+         (mcjs (cat dir "/mem_contract.mjs"))
+         (mfjs (cat dir "/mem_fixed.mjs"))
+         (_wm0 (write-file msrc (mem-contract-source)))
+         (_wm1 (write-file mcjs (mem-contract-js)))
+         (_wm2 (write-file mfjs (fixed-import-js)))
+         (_bm0 (emb-run "build mem-contract compact"
+                 (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh"
+                       "--file" msrc "--out-obj" mcwasm)))
+         (_bm1 (emb-run "build fixed1024 default"
+                 (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
+                       "--wasm-import-memory" "--wasm-min-pages" "1024" "--wasm-max-pages" "1024"
+                       "--file" msrc "--out-obj" mfdwasm)))
+         (_bm2 (emb-run "build fixed1024 compact"
+                 (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh"
+                       "--wasm-import-memory" "--wasm-min-pages" "1024" "--wasm-max-pages" "1024"
+                       "--file" msrc "--out-obj" mfcwasm)))
+         (_bm3 (emb-run "build fixed2048 default"
+                 (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
+                       "--wasm-import-memory" "--wasm-min-pages" "2048" "--wasm-max-pages" "2048"
+                       "--file" msrc "--out-obj" mf2dwasm)))
+         (_bm4 (emb-run "build fixed2048 compact"
+                 (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh"
+                       "--wasm-import-memory" "--wasm-min-pages" "2048" "--wasm-max-pages" "2048"
+                       "--file" msrc "--out-obj" mf2cwasm)))
+         (cwant "contract=ok iters=60 ffi_bytes=262144 pages_lt_1024=1")
+         (n1 (+ (run-live-check "node" "qbig" (list qjs qwasm) qwant)
+                (run-live-check "bun" "qbig" (list qjs qwasm) qwant)
+                (run-live-check "node" "mem-contract" (list mcjs mcwasm) cwant)
+                (run-live-check "bun" "mem-contract" (list mcjs mcwasm) cwant)))
+         (n2 (+ (run-live-check "node" "fixed1024-default" (list mfjs "fixed1024_default" "1024" mfdwasm)
+                  "fixed1024_default=ok pages=1024 heavy=200")
+                (run-live-check "bun" "fixed1024-default" (list mfjs "fixed1024_default" "1024" mfdwasm)
+                  "fixed1024_default=ok pages=1024 heavy=200")
+                (run-live-check "node" "fixed1024-compact" (list mfjs "fixed1024_compact" "1024" mfcwasm)
+                  "fixed1024_compact=ok pages=1024 heavy=200")
+                (run-live-check "bun" "fixed1024-compact" (list mfjs "fixed1024_compact" "1024" mfcwasm)
+                  "fixed1024_compact=ok pages=1024 heavy=200")))
+         (n3 (+ (run-live-check "node" "fixed2048-default" (list mfjs "fixed2048_default" "2048" mf2dwasm)
+                  "fixed2048_default=ok pages=2048 heavy=200")
+                (run-live-check "bun" "fixed2048-default" (list mfjs "fixed2048_default" "2048" mf2dwasm)
+                  "fixed2048_default=ok pages=2048 heavy=200")
+                (run-live-check "node" "fixed2048-compact" (list mfjs "fixed2048_compact" "2048" mf2cwasm)
+                  "fixed2048_compact=ok pages=2048 heavy=200")
+                (run-live-check "bun" "fixed2048-compact" (list mfjs "fixed2048_compact" "2048" mf2cwasm)
+                  "fixed2048_compact=ok pages=2048 heavy=200"))))
+    (+ n1 n2 n3)))
+
 ;; Build all fixtures in a private scratch directory and run every check.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io)
   (let* ((_tools (if (and (sh/file-p "./build/alien-compiler") (sh/file-p "./build/alien")) nil
@@ -767,7 +1052,9 @@
          (built (build-all src dir vs 0 nil))
          (rej (emb-rejects src dir))
          (runs (+ (run-engine "node" js dir vs (cdr built) 0) (run-engine "bun" js dir vs (cdr built) 0)))
-         (tc1 (run-tc1 dir)))
+         (tc1 (run-tc1 dir))
+         (h1m2 (run-h1-and-m2 src dir))
+         (r1 (run-r1-regressions dir)))
     (sh/rm-rf dir)
-    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1)) " FAIL=0"))
+    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1 h1m2 r1)) " FAIL=0"))
     0))

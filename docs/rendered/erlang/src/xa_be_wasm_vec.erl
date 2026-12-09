@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 21 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 38 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/4, xa_be_wasm_scan_recs/5, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_finish_funcs_live/8]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -366,6 +366,469 @@ xa_be_wasm_env_import_p(Imps, Field) ->
         end
     end.
 
+%% Scan one forward unresolved Wasm body for direct call/ref targets (`call`/`return_call`/`ref.func`/`tbr`) and
+%% data-label placeholders (`a32`/`a64`), returning `(cons targets refs)`.
+xa_be_wasm_scan_rec_body(Xs, OobFidx, Tgs, Refs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(Tgs, Refs);
+        false -> case al_pairp(al_car(Xs)) of
+            true -> H = al_car(al_car(Xs)),
+            case ((H =:= a32) orelse (H =:= a64)) of
+                true -> xa_be_wasm_scan_rec_body(al_cdr(Xs), OobFidx, Tgs, al_cons(al_nth(1, al_car(Xs)), Refs));
+                false -> case (H =:= tbr) of
+                    true -> xa_be_wasm_scan_rec_body(al_cdr(Xs), OobFidx, al_cons(OobFidx, Tgs), Refs);
+                    false -> xa_be_wasm_scan_rec_body(al_cdr(Xs), OobFidx, Tgs, Refs)
+                end
+            end;
+            false -> case ((al_car(Xs) =:= 16) orelse (al_car(Xs) =:= 18) orelse (al_car(Xs) =:= 210)) of
+                true -> R = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+                xa_be_wasm_scan_rec_body(al_cdr(R), OobFidx, al_cons(al_car(R), Tgs), Refs);
+                false -> xa_be_wasm_scan_rec_body(
+                    al_car(xa_obj_wasm_pp_copy_imm(al_car(Xs), al_cdr(Xs), nil)),
+                    OobFidx,
+                    Tgs,
+                    Refs
+                )
+            end
+        end
+    end.
+
+%% Scan all pre-finished records starting at index `idx`, building `(cons callmap refmap)`.
+xa_be_wasm_scan_recs(Recs, Idx, OobFidx, Cmap, Rmap) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> al_cons(Cmap, Rmap);
+        false ->
+            Sr = xa_be_wasm_scan_rec_body(lists:reverse(al_nth(4, al_car(Recs))), OobFidx, nil, nil),
+            xa_be_wasm_scan_recs(
+                al_cdr(Recs),
+                al_wrap((Idx + 1)),
+                OobFidx,
+                al_put(Cmap, Idx, al_car(Sr)),
+                al_put(Rmap, Idx, al_cdr(Sr))
+            )
+    end.
+
+%% First non-label opcode in a forward data block, or -1 if none.
+% local
+xa_be_wasm_blk_first_op(Ins) ->
+    case (Ins =:= nil orelse Ins =:= []) of
+        true -> -1;
+        false -> case (al_car(al_car(Ins)) =:= 0) of
+            true -> xa_be_wasm_blk_first_op(al_cdr(Ins));
+            false -> al_car(al_car(Ins))
+        end
+    end.
+
+%% Finalize one reversed data block with its leading align directives, enforcing align8 before quad/zero payloads.
+% local
+xa_be_wasm_finalize_blk(AlRev, BodyRev) ->
+    Body = lists:reverse(BodyRev),
+    Fop = xa_be_wasm_blk_first_op(Body),
+    case (is_list(AlRev) andalso AlRev =/= []) of
+        true -> xa_append_fast(lists:reverse(AlRev), Body);
+        false -> case ((Fop =:= 46) orelse (Fop =:= 47) orelse (Fop =:= 49)) of
+            true -> al_cons([50], Body);
+            false -> Body
+        end
+    end.
+
+%% Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
+%% Fails closed if any data payload appears without a preceding label.
+xa_be_wasm_split_data_blocks(Ins, Al, Lbls, Body, InRoots, Acc) ->
+    case (Ins =:= nil orelse Ins =:= []) of
+        true ->
+            case ((is_list(Body) andalso Body =/= []) andalso (Lbls =:= nil orelse Lbls =:= [])) of
+                true -> error("xa-be-wasm-split-data-blocks: unlabeled data item");
+                false -> lists:reverse(case (is_list(Lbls) andalso Lbls =/= []) of
+    true -> al_cons([Lbls, xa_be_wasm_finalize_blk(Al, Body)], Acc);
+    false -> Acc
+end)
+            end;
+        false ->
+            X = al_car(Ins),
+            Op = al_car(X),
+            case al_truthy(InRoots) of
+                true -> Lbls1 = case (Op =:= 0) of
+                    true -> al_cons(al_nth(1, X), Lbls);
+                    false -> Lbls
+                end,
+                Body1 = al_cons(X, Body),
+                case ((Op =:= 0) andalso (al_nth(1, X) =:= "rt_static_roots_end")) of
+                    true ->
+                        xa_be_wasm_split_data_blocks(
+                            al_cdr(Ins),
+                            nil,
+                            nil,
+                            nil,
+                            nil,
+                            al_cons([Lbls1, xa_be_wasm_finalize_blk(Al, Body1)], Acc)
+                        );
+                    false -> xa_be_wasm_split_data_blocks(al_cdr(Ins), Al, Lbls1, Body1, true, Acc)
+                end;
+                false -> case ((Op =:= 50) orelse (Op =:= 51)) of
+                    true -> case (is_list(Body) andalso Body =/= []) of
+                        true ->
+                            case (Lbls =:= nil orelse Lbls =:= []) of
+                                true -> error("xa-be-wasm-split-data-blocks: unlabeled data item");
+                                false ->
+                                    xa_be_wasm_split_data_blocks(
+                                        al_cdr(Ins),
+                                        [X],
+                                        nil,
+                                        nil,
+                                        nil,
+                                        al_cons([Lbls, xa_be_wasm_finalize_blk(Al, Body)], Acc)
+                                    )
+                            end;
+                        false -> xa_be_wasm_split_data_blocks(al_cdr(Ins), al_cons(X, Al), Lbls, Body, nil, Acc)
+                    end;
+                    false -> case (Op =:= 0) of
+                        true -> Nm = al_nth(1, X),
+                        case (Nm =:= "rt_static_roots_start") of
+                            true -> case ((is_list(Body) andalso Body =/= []) andalso (Lbls =:= nil orelse Lbls =:= [])) of
+                                true -> error("xa-be-wasm-split-data-blocks: unlabeled data item");
+                                false ->
+                                    Acc1 = case (is_list(Lbls) andalso Lbls =/= []) of
+                                        true -> al_cons([Lbls, xa_be_wasm_finalize_blk(Al, Body)], Acc);
+                                        false -> Acc
+                                    end,
+                                    xa_be_wasm_split_data_blocks(
+                                        al_cdr(Ins),
+                                        case (is_list(Body) andalso Body =/= []) of
+                                            true -> nil;
+                                            false -> Al
+                                        end,
+                                        [Nm],
+                                        [X],
+                                        true,
+                                        Acc1
+                                    )
+                            end;
+                            false -> case ((is_list(Body) andalso Body =/= []) andalso (not (al_car(al_car(Body)) =:= 0))) of
+                                true -> case (Lbls =:= nil orelse Lbls =:= []) of
+                                    true -> error("xa-be-wasm-split-data-blocks: unlabeled data item");
+                                    false ->
+                                        xa_be_wasm_split_data_blocks(
+                                            al_cdr(Ins),
+                                            nil,
+                                            [Nm],
+                                            [X],
+                                            nil,
+                                            al_cons([Lbls, xa_be_wasm_finalize_blk(Al, Body)], Acc)
+                                        )
+                                end;
+                                false -> xa_be_wasm_split_data_blocks(al_cdr(Ins), Al, al_cons(Nm, Lbls), al_cons(X, Body), nil, Acc)
+                            end
+                        end;
+                        false -> case (Lbls =:= nil orelse Lbls =:= []) of
+                            true -> error(("xa-be-wasm-split-data-blocks: unlabeled data item op " ++ al_str(Op)));
+                            false -> xa_be_wasm_split_data_blocks(al_cdr(Ins), Al, Lbls, al_cons(X, Body), nil, Acc)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% True when any label in `lbls` is present in `ref`.
+% local
+xa_be_wasm_blk_live_p(Lbls, Ref) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> nil;
+        false -> case (not al_null(maps:get(al_car(Lbls), Ref, nil))) of
+            true -> true;
+            false -> xa_be_wasm_blk_live_p(al_cdr(Lbls), Ref)
+        end
+    end.
+
+%% Collect quad-label references from every block in `blks` that is currently live in `ref`.
+% local
+xa_be_wasm_filter_blks_refs(Blks, Ref) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> Ref;
+        false ->
+            B = al_car(Blks),
+            xa_be_wasm_filter_blks_refs(
+                al_cdr(Blks),
+                case al_truthy(xa_be_wasm_blk_live_p(al_car(B), Ref)) of
+                    true -> xa_be_wasm_collect_data_refs(al_nth(1, B), Ref);
+                    false -> Ref
+                end
+            )
+    end.
+
+%% Flatten instructions of all live blocks in `blks` in original emission order.
+xa_be_wasm_flatten_live_blks(Blks, Ref, Acc) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            B = al_car(Blks),
+            xa_be_wasm_flatten_live_blks(
+                al_cdr(Blks),
+                Ref,
+                case al_truthy(xa_be_wasm_blk_live_p(al_car(B), Ref)) of
+                    true -> xa_rev_prepend(al_nth(1, B), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Insert every string in `xs` into label-set map `m`.
+% local
+xa_be_wasm_put_lbls(Xs, M) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> M;
+        false -> xa_be_wasm_put_lbls(al_cdr(Xs), al_put(M, al_car(Xs), true))
+    end.
+
+%% Add all data-label references of reachable function indices `ks` from `rmap` into `ref`.
+% local
+xa_be_wasm_add_fidx_refs(Ks, Rmap, Ref) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Ref;
+        false ->
+            xa_be_wasm_add_fidx_refs(
+                al_cdr(Ks),
+                Rmap,
+                xa_be_wasm_put_lbls(maps:get(al_car(Ks), Rmap, nil), Ref)
+            )
+    end.
+
+%% Compute least-fixpoint data reachability across `rt-blks`, `raw-blks`, `fnclos`, and `strs`.
+% local
+xa_be_wasm_data_fix(Mod, Funord, Strord, RtBlks, RawBlks, Ref) ->
+    Ref1 = xa_be_wasm_filter_blks_refs(RtBlks, Ref),
+    Ref2 = xa_be_wasm_filter_blks_refs(RawBlks, Ref1),
+    UsedClos = xa_be_wasm_used_fnclos(Funord, Mod, Ref2, nil),
+    UsedStrs = xa_be_wasm_used_strs(Strord, Mod, Ref2, nil),
+    Ref3 = xa_be_wasm_collect_data_refs(
+        xa_norm_insts(lists:reverse(xa_emit_data_fnclos(UsedClos, Mod, nil))),
+        Ref2
+    ),
+    Ref4 = xa_be_wasm_collect_data_refs(
+        xa_norm_insts(lists:reverse(xa_emit_data_strs(UsedStrs, Mod, nil))),
+        Ref3
+    ),
+    case (al_len(Ref4) > al_len(Ref)) of
+        true -> xa_be_wasm_data_fix(Mod, Funord, Strord, RtBlks, RawBlks, Ref4);
+        false -> [Ref4, UsedStrs, UsedClos]
+    end.
+
+%% Scan closure-thunk bodies for any newly reached code labels in `ks`, collecting new call targets and data refs.
+% local
+xa_be_wasm_scan_code_thunks(Ks, Mc3, OobFidx, SeenTh, Tgs, Refs) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> [SeenTh, Tgs, Refs];
+        false ->
+            Fnm = xa_be_wasm_code_lbl_name(al_car(Ks), Mc3),
+            case ((Fnm =:= nil orelse Fnm =:= []) orelse (not al_null(maps:get(Fnm, SeenTh, nil)))) of
+                true -> xa_be_wasm_scan_code_thunks(al_cdr(Ks), Mc3, OobFidx, SeenTh, Tgs, Refs);
+                false ->
+                    Sr = xa_be_wasm_scan_rec_body(lists:reverse(xa_be_wasm_thunk_body(Fnm, Mc3)), OobFidx, Tgs, Refs),
+                    xa_be_wasm_scan_code_thunks(
+                        al_cdr(Ks),
+                        Mc3,
+                        OobFidx,
+                        al_put(SeenTh, Fnm, true),
+                        al_car(Sr),
+                        al_cdr(Sr)
+                    )
+            end
+    end.
+
+%% Scan pre-allocated dynamic-closure thunks in `ord` for initial call targets and data refs.
+% local
+xa_be_wasm_scan_dyn_thunks(Ord, Mc3, OobFidx, SeenTh, Tgs, Refs) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> [SeenTh, Tgs, Refs];
+        false ->
+            Fnm = al_car(Ord),
+            case (not al_null(maps:get(Fnm, SeenTh, nil))) of
+                true -> xa_be_wasm_scan_dyn_thunks(al_cdr(Ord), Mc3, OobFidx, SeenTh, Tgs, Refs);
+                false ->
+                    Sr = xa_be_wasm_scan_rec_body(lists:reverse(xa_be_wasm_thunk_body(Fnm, Mc3)), OobFidx, Tgs, Refs),
+                    xa_be_wasm_scan_dyn_thunks(
+                        al_cdr(Ord),
+                        Mc3,
+                        OobFidx,
+                        al_put(SeenTh, Fnm, true),
+                        al_car(Sr),
+                        al_cdr(Sr)
+                    )
+            end
+    end.
+
+%% Filter `tgs` to function indices not yet present in `seen`.
+% local
+xa_be_wasm_unseen_tgs(Tgs, Seen, Acc) ->
+    case (Tgs =:= nil orelse Tgs =:= []) of
+        true -> Acc;
+        false -> case (not al_null(maps:get(al_car(Tgs), Seen, nil))) of
+            true -> xa_be_wasm_unseen_tgs(al_cdr(Tgs), Seen, Acc);
+            false -> xa_be_wasm_unseen_tgs(al_cdr(Tgs), Seen, al_cons(al_car(Tgs), Acc))
+        end
+    end.
+
+%% Iterate joint function + data + closure-thunk reachability to a fixed point.
+% local
+xa_be_wasm_joint_loop(Roots, Seen, SeenTh, Ref, Cmap, Rmap, Mod, Funord, Strord, RtBlks, RawBlks, Mc3, OobFidx) ->
+    Seen1 = xa_obj_wasm_pp_reach(Roots, Cmap, Seen),
+    Ref1 = xa_be_wasm_add_fidx_refs(maps:keys(Seen1), Rmap, Ref),
+    Df = xa_be_wasm_data_fix(Mod, Funord, Strord, RtBlks, RawBlks, Ref1),
+    Ref2 = al_nth(0, Df),
+    Tr = xa_be_wasm_scan_code_thunks(maps:keys(Ref2), Mc3, OobFidx, SeenTh, nil, nil),
+    SeenTh2 = al_nth(0, Tr),
+    NewTgs = xa_be_wasm_unseen_tgs(al_nth(1, Tr), Seen1, nil),
+    Ref3 = xa_be_wasm_put_lbls(al_nth(2, Tr), Ref2),
+    case ((is_list(NewTgs) andalso NewTgs =/= []) orelse (al_len(Ref3) > al_len(Ref2))) of
+        true ->
+            xa_be_wasm_joint_loop(
+                NewTgs,
+                Seen1,
+                SeenTh2,
+                Ref3,
+                Cmap,
+                Rmap,
+                Mod,
+                Funord,
+                Strord,
+                RtBlks,
+                RawBlks,
+                Mc3,
+                OobFidx
+            );
+        false -> [Seen1, Ref3, al_nth(1, Df), al_nth(2, Df)]
+    end.
+
+%% Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
+%% Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
+    Mod = maps:get("cmod", Mc3, nil),
+    OobFidx = xa_be_wasm_fidx("rt_wasm_oob_trap", Mc3),
+    Sr = xa_be_wasm_scan_recs(PreRecs, Nimp, OobFidx, #{}, #{}),
+    Dt = xa_be_wasm_scan_dyn_thunks(maps:get("thunk-ord", Mc3, nil), Mc3, OobFidx, #{}, ExportFidxs, nil),
+    RtBlks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_be_wasm_rt_data(BcloRefs)), nil, nil, nil, nil, nil),
+    Owndata = xa_be_wasm_own_data(),
+    Rbigs = lists:reverse(xa_cmod_xcmbigord(Mod)),
+    Rsyms = lists:reverse(xa_cmod_xcmsymord(Mod)),
+    D7 = begin
+        _Th1 = xa_asm(nil, label("xa_user_globals_start"), label("xa_const_globals_start")),
+        _Th2 = xa_emit_data_bigslots(Rbigs, Mod, _Th1),
+        _Th3 = xa_emit_data_quoslots(lists:reverse(xa_cmod_xcmquos(Mod)), Mod, _Th2),
+        _Th4 = xa_emit_data_symslots(Rsyms, Mod, _Th3),
+        _Th5 = xa_asm_lbl("xa_const_globals_end", _Th4),
+        _Th6 = xa_asm_lbl("xa_mut_globals_start", _Th5),
+        _Th7 = xa_emit_data_globs(lists:reverse(xa_cmod_xcmglobord(Mod)), Mod, _Th6),
+        _Th8 = xa_asm_lbl("xa_mut_globals_end", _Th7),
+        _Th9 = xa_asm_lbl("xa_user_globals_end", _Th8),
+        _Th10 = xa_emit_data_symstrs(Rsyms, Mod, _Th9),
+        xa_emit_data_bigstrs(Rbigs, Mod, _Th10)
+    end,
+    TailRev = begin
+        _Th1_1 = xa_asm(nil, label("xa_exports_table")),
+        _Th2_1 = xa_emit_data_exports_body(xa_export_names_for(Mod), Mod, _Th1_1),
+        _Th3_1 = xa_emit_exports_term_onto(_Th2_1),
+        xa_emit_data_prof_table(Mod, _Th3_1)
+    end,
+    RawBlks = xa_be_wasm_split_data_blocks(
+        xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(Mod))),
+        nil,
+        nil,
+        nil,
+        nil,
+        nil
+    ),
+    BaseRef = begin
+        _Th1_2 = al_put(al_put(al_put(#{}, "rt_static_roots_start", true), "rt_str_empty", true), "rt_semi_size", true),
+        _Th2_2 = xa_be_wasm_put_lbls(al_nth(2, Dt), _Th1_2),
+        _Th3_2 = xa_be_wasm_collect_data_refs(Owndata, _Th2_2),
+        _Th4_1 = xa_be_wasm_collect_data_refs(xa_norm_insts(lists:reverse(D7)), _Th3_2),
+        xa_be_wasm_collect_data_refs(xa_norm_insts(lists:reverse(TailRev)), _Th4_1)
+    end,
+    Jf = xa_be_wasm_joint_loop(
+        al_nth(1, Dt),
+        #{},
+        al_nth(0, Dt),
+        BaseRef,
+        al_car(Sr),
+        al_cdr(Sr),
+        Mod,
+        xa_cmod_xcmfunord(Mod),
+        lists:reverse(xa_cmod_xcmstrord(Mod)),
+        RtBlks,
+        RawBlks,
+        Mc3,
+        OobFidx
+    ),
+    LiveSeen = al_nth(0, Jf),
+    RefFinal = al_nth(1, Jf),
+    Rtdata = xa_be_wasm_flatten_live_blks(RtBlks, RefFinal, nil),
+    RawKept = xa_be_wasm_flatten_live_blks(RawBlks, RefFinal, nil),
+    Udata = begin
+        _Th1_3 = D7,
+        _Th2_3 = xa_emit_data_strs(al_nth(2, Jf), Mod, _Th1_3),
+        _Th3_3 = xa_rev_prepend(RawKept, _Th2_3),
+        _Th4_2 = xa_emit_data_fnclos(al_nth(3, Jf), Mod, _Th3_3),
+        _Th5_1 = xa_rev_prepend(lists:reverse(TailRev), _Th4_2),
+        _Th6_1 = lists:reverse(_Th5_1),
+        xa_norm_insts(_Th6_1)
+    end,
+    DataAll = xa_append_fast(Rtdata, xa_append_fast(Udata, Owndata)),
+    Base = xa_be_wasm_data_base(Mc3),
+    P1 = xa_be_wasm_data_pass1(DataAll, Base, #{}),
+    FfiBase = xa_be_wasm_align(al_car(P1), 65536),
+    FfiLimit = (FfiBase + xa_be_wasm_ffi_size(Mc3)),
+    MmapBase = FfiLimit,
+    Amap = begin
+        _Th1_4 = al_cdr(P1),
+        _Th2_4 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(Mc3), _Th1_4),
+        _Th3_4 = xa_be_wasm_mput("rt_wasm_mmap_base", MmapBase, _Th2_4),
+        _Th4_3 = xa_be_wasm_mput("rt_wasm_ffi_base", FfiBase, _Th3_4),
+        xa_be_wasm_mput("rt_wasm_ffi_limit", FfiLimit, _Th4_3)
+    end,
+    P2 = xa_be_wasm_data_pass2(DataAll, Base, Amap, Mc3, nil),
+    Segs = xa_be_wasm_segments(lists:reverse(al_car(P2)), Base),
+    [Segs, Amap, FfiBase, FfiLimit, MmapBase, al_cdr(P2), LiveSeen].
+
+%% Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
+xa_be_wasm_finish_funcs_live(Recs, Idx, ThunkBase, LiveSeen, Amap, Mc, Acc, Names) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> [lists:reverse(Acc), Mc, lists:reverse(Names)];
+        false ->
+            R = al_car(Recs),
+            case ((Idx < ThunkBase) andalso al_null(maps:get(Idx, LiveSeen, nil))) of
+                true ->
+                    xa_be_wasm_finish_funcs_live(
+                        al_cdr(Recs),
+                        al_wrap((Idx + 1)),
+                        ThunkBase,
+                        LiveSeen,
+                        Amap,
+                        Mc,
+                        al_cons([0, nil, nil, nil, nil], Acc),
+                        al_cons(al_nth(0, R), Names)
+                    );
+                false ->
+                    Tr = xa_be_wasm_type_idx(al_nth(1, R), al_nth(2, R), Mc),
+                    Pp = xa_obj_wasm_pp_body(
+                        xa_be_wasm_resolve_body(al_nth(4, R), Amap, nil),
+                        xa_obj_wasm_len(al_nth(1, R)),
+                        al_nth(3, R),
+                        al_nth(2, R),
+                        xa_be_wasm_fidx("rt_wasm_oob_trap", Mc)
+                    ),
+                    xa_be_wasm_finish_funcs_live(
+                        al_cdr(Recs),
+                        al_wrap((Idx + 1)),
+                        ThunkBase,
+                        LiveSeen,
+                        Amap,
+                        al_cdr(Tr),
+                        al_cons([al_car(Tr), al_nth(2, Pp), al_nth(0, Pp), al_nth(1, Pp), al_nth(3, Pp)], Acc),
+                        al_cons(al_nth(0, R), Names)
+                    )
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -391,6 +854,12 @@ al_put({al_vec, L}, I, V) ->
     {Prefix, [_ | Suffix]} = lists:split(K, L),
     {al_vec, Prefix ++ [V | Suffix]}.
 
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
         true -> lists:nth(I + 1, L);
@@ -412,6 +881,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

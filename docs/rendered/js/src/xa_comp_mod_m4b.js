@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 193 fns, 0 structs | 20 effectful]
+// [Alien pure view (js) | 194 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2579,10 +2579,19 @@ function xaAirM4bStage1UserMt(forms, capsStr, shk, pure, o2, mtOpts) {
 /** Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant. */
 /** @caps (!jit !io !try) */
 function xaAirM4bStage1UserMtOpts(forms, capsStr, shk, pure, o2, mtOpts, preemptP) {
+  return xaAirM4bStage1UserMtFpc(forms, capsStr, shk, pure, o2, mtOpts, preemptP, null);
+}
+
+/** `xa-air-m4b-stage1-user-mt-opts` threading an explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback). */
+/** @caps (!jit !io !try) */
+function xaAirM4bStage1UserMtFpc(forms, capsStr, shk, pure, o2, mtOpts, preemptP, fpContract) {
   const cmod00 = (
     (mtOpts === null)
-      ? xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true)
-      : xaXaoCmodFpContract(
+      ? xaXaoCmodFpContractMode(
+        xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true),
+        fpContract
+      )
+      : xaXaoCmodFpContractMode(
         xaAirPrepCmodCore(
           forms,
           capsStr,
@@ -2597,7 +2606,8 @@ function xaAirM4bStage1UserMtOpts(forms, capsStr, shk, pure, o2, mtOpts, preempt
           null,
           null,
           mtOpts
-        )
+        ),
+        fpContract
       )
   );
   const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod00) : cmod00);

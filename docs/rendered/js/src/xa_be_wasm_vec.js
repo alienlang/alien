@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 21 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 38 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -16,6 +17,18 @@ function al_equal(a, b) { // equal: structural; returns true or null
     return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
   return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -352,6 +365,349 @@ function xaBeWasmEnvImportP(imps, field) {
     return true;
   } else {
     return xaBeWasmEnvImportP(tail(imps), field);
+  }
+}
+
+/**
+ * Scan one forward unresolved Wasm body for direct call/ref targets (`call`/`return_call`/`ref.func`/`tbr`) and
+ * data-label placeholders (`a32`/`a64`), returning `(cons targets refs)`.
+ */
+function xaBeWasmScanRecBody(xs, oobFidx, tgs, refs) {
+  if ((xs === null)) {
+    return cons(tgs, refs);
+  } else if (pairp(head(xs))) {
+    const h = head(head(xs));
+    if ((al_eq(h, sym("a32")) || al_eq(h, sym("a64")))) {
+      return xaBeWasmScanRecBody(tail(xs), oobFidx, tgs, cons(nth(1n, head(xs)), refs));
+    } else if (al_eq(h, sym("tbr"))) {
+      return xaBeWasmScanRecBody(tail(xs), oobFidx, cons(oobFidx, tgs), refs);
+    } else {
+      return xaBeWasmScanRecBody(tail(xs), oobFidx, tgs, refs);
+    }
+  } else if (((head(xs) === 16n) || (head(xs) === 18n) || (head(xs) === 210n))) {
+    const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    return xaBeWasmScanRecBody(tail(r), oobFidx, cons(head(r), tgs), refs);
+  } else {
+    return xaBeWasmScanRecBody(head(xaObjWasmPpCopyImm(head(xs), tail(xs), null)), oobFidx, tgs, refs);
+  }
+}
+
+/** Scan all pre-finished records starting at index `idx`, building `(cons callmap refmap)`. */
+function xaBeWasmScanRecs(recs, idx, oobFidx, cmap, rmap) {
+  if ((recs === null)) {
+    return cons(cmap, rmap);
+  } else {
+    const sr = xaBeWasmScanRecBody(reverse(nth(4n, head(recs))), oobFidx, null, null);
+    return xaBeWasmScanRecs(tail(recs), al_wrap((idx + 1n)), oobFidx, mapPut(cmap, idx, head(sr)), mapPut(rmap, idx, tail(sr)));
+  }
+}
+
+/** First non-label opcode in a forward data block, or -1 if none. */
+// local
+function xaBeWasmBlkFirstOp(ins) {
+  if ((ins === null)) {
+    return -1n;
+  } else if ((head(head(ins)) === 0n)) {
+    return xaBeWasmBlkFirstOp(tail(ins));
+  } else {
+    return head(head(ins));
+  }
+}
+
+/** Finalize one reversed data block with its leading align directives, enforcing align8 before quad/zero payloads. */
+// local
+function xaBeWasmFinalizeBlk(alRev, bodyRev) {
+  const body = reverse(bodyRev);
+  const fop = xaBeWasmBlkFirstOp(body);
+  if (pairp(alRev)) {
+    return xaAppendFast(reverse(alRev), body);
+  } else if (((fop === 46n) || (fop === 47n) || (fop === 49n))) {
+    return cons([50n], body);
+  } else {
+    return body;
+  }
+}
+
+/**
+ * Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
+ * Fails closed if any data payload appears without a preceding label.
+ */
+function xaBeWasmSplitDataBlocks(ins, al, lbls, body, inRoots, acc) {
+  if ((ins === null)) {
+    if ((pairp(body) && (lbls === null))) {
+      throw new Error("xa-be-wasm-split-data-blocks: unlabeled data item");
+    } else {
+      return reverse((pairp(lbls) ? cons([lbls, xaBeWasmFinalizeBlk(al, body)], acc) : acc));
+    }
+  } else {
+    const x = head(ins);
+    const op = head(x);
+    if (al_truthy(inRoots)) {
+      const lbls1 = ((op === 0n) ? cons(nth(1n, x), lbls) : lbls);
+      const body1 = cons(x, body);
+      if (((op === 0n) && al_equal(nth(1n, x), "rt_static_roots_end"))) {
+        return xaBeWasmSplitDataBlocks(tail(ins), null, null, null, null, cons([lbls1, xaBeWasmFinalizeBlk(al, body1)], acc));
+      } else {
+        return xaBeWasmSplitDataBlocks(tail(ins), al, lbls1, body1, true, acc);
+      }
+    } else if (((op === 50n) || (op === 51n))) {
+      if (pairp(body)) {
+        if ((lbls === null)) {
+          throw new Error("xa-be-wasm-split-data-blocks: unlabeled data item");
+        } else {
+          return xaBeWasmSplitDataBlocks(tail(ins), [x], null, null, null, cons([lbls, xaBeWasmFinalizeBlk(al, body)], acc));
+        }
+      } else {
+        return xaBeWasmSplitDataBlocks(tail(ins), cons(x, al), lbls, body, null, acc);
+      }
+    } else if ((op === 0n)) {
+      const nm = nth(1n, x);
+      if (al_equal(nm, "rt_static_roots_start")) {
+        if ((pairp(body) && (lbls === null))) {
+          throw new Error("xa-be-wasm-split-data-blocks: unlabeled data item");
+        } else {
+          const acc1 = (pairp(lbls) ? cons([lbls, xaBeWasmFinalizeBlk(al, body)], acc) : acc);
+          return xaBeWasmSplitDataBlocks(tail(ins), (pairp(body) ? null : al), [nm], [x], true, acc1);
+        }
+      } else if ((pairp(body) && (!(head(head(body)) === 0n)))) {
+        if ((lbls === null)) {
+          throw new Error("xa-be-wasm-split-data-blocks: unlabeled data item");
+        } else {
+          return xaBeWasmSplitDataBlocks(tail(ins), null, [nm], [x], null, cons([lbls, xaBeWasmFinalizeBlk(al, body)], acc));
+        }
+      } else {
+        return xaBeWasmSplitDataBlocks(tail(ins), al, cons(nm, lbls), cons(x, body), null, acc);
+      }
+    } else if ((lbls === null)) {
+      throw new Error(("xa-be-wasm-split-data-blocks: unlabeled data item op " + al_str(op)));
+    } else {
+      return xaBeWasmSplitDataBlocks(tail(ins), al, lbls, cons(x, body), null, acc);
+    }
+  }
+}
+
+/** True when any label in `lbls` is present in `ref`. */
+// local
+function xaBeWasmBlkLiveP(lbls, ref) {
+  if ((lbls === null)) {
+    return null;
+  } else if ((!((ref.get(head(lbls)) ?? null) === null))) {
+    return true;
+  } else {
+    return xaBeWasmBlkLiveP(tail(lbls), ref);
+  }
+}
+
+/** Collect quad-label references from every block in `blks` that is currently live in `ref`. */
+// local
+function xaBeWasmFilterBlksRefs(blks, ref) {
+  if ((blks === null)) {
+    return ref;
+  } else {
+    const b = head(blks);
+    return xaBeWasmFilterBlksRefs(tail(blks), (al_truthy(xaBeWasmBlkLiveP(head(b), ref)) ? xaBeWasmCollectDataRefs(nth(1n, b), ref) : ref));
+  }
+}
+
+/** Flatten instructions of all live blocks in `blks` in original emission order. */
+function xaBeWasmFlattenLiveBlks(blks, ref, acc) {
+  if ((blks === null)) {
+    return reverse(acc);
+  } else {
+    const b = head(blks);
+    return xaBeWasmFlattenLiveBlks(tail(blks), ref, (al_truthy(xaBeWasmBlkLiveP(head(b), ref)) ? xaRevPrepend(nth(1n, b), acc) : acc));
+  }
+}
+
+/** Insert every string in `xs` into label-set map `m`. */
+// local
+function xaBeWasmPutLbls(xs, m) {
+  if ((xs === null)) {
+    return m;
+  } else {
+    return xaBeWasmPutLbls(tail(xs), mapPut(m, head(xs), true));
+  }
+}
+
+/** Add all data-label references of reachable function indices `ks` from `rmap` into `ref`. */
+// local
+function xaBeWasmAddFidxRefs(ks, rmap, ref) {
+  if ((ks === null)) {
+    return ref;
+  } else {
+    return xaBeWasmAddFidxRefs(tail(ks), rmap, xaBeWasmPutLbls((rmap.get(head(ks)) ?? null), ref));
+  }
+}
+
+/** Compute least-fixpoint data reachability across `rt-blks`, `raw-blks`, `fnclos`, and `strs`. */
+// local
+function xaBeWasmDataFix(mod, funord, strord, rtBlks, rawBlks, ref) {
+  const ref1 = xaBeWasmFilterBlksRefs(rtBlks, ref);
+  const ref2 = xaBeWasmFilterBlksRefs(rawBlks, ref1);
+  const usedClos = xaBeWasmUsedFnclos(funord, mod, ref2, null);
+  const usedStrs = xaBeWasmUsedStrs(strord, mod, ref2, null);
+  const ref3 = xaBeWasmCollectDataRefs(xaNormInsts(reverse(xaEmitDataFnclos(usedClos, mod, null))), ref2);
+  const ref4 = xaBeWasmCollectDataRefs(xaNormInsts(reverse(xaEmitDataStrs(usedStrs, mod, null))), ref3);
+  if ((al_len(ref4) > al_len(ref))) {
+    return xaBeWasmDataFix(mod, funord, strord, rtBlks, rawBlks, ref4);
+  } else {
+    return [ref4, usedStrs, usedClos];
+  }
+}
+
+/** Scan closure-thunk bodies for any newly reached code labels in `ks`, collecting new call targets and data refs. */
+// local
+function xaBeWasmScanCodeThunks(ks, mc3, oobFidx, seenTh, tgs, refs) {
+  if ((ks === null)) {
+    return [seenTh, tgs, refs];
+  } else {
+    const fnm = xaBeWasmCodeLblName(head(ks), mc3);
+    if (((fnm === null) || (!((seenTh.get(fnm) ?? null) === null)))) {
+      return xaBeWasmScanCodeThunks(tail(ks), mc3, oobFidx, seenTh, tgs, refs);
+    } else {
+      const sr = xaBeWasmScanRecBody(reverse(xaBeWasmThunkBody(fnm, mc3)), oobFidx, tgs, refs);
+      return xaBeWasmScanCodeThunks(tail(ks), mc3, oobFidx, mapPut(seenTh, fnm, true), head(sr), tail(sr));
+    }
+  }
+}
+
+/** Scan pre-allocated dynamic-closure thunks in `ord` for initial call targets and data refs. */
+// local
+function xaBeWasmScanDynThunks(ord, mc3, oobFidx, seenTh, tgs, refs) {
+  if ((ord === null)) {
+    return [seenTh, tgs, refs];
+  } else {
+    const fnm = head(ord);
+    if ((!((seenTh.get(fnm) ?? null) === null))) {
+      return xaBeWasmScanDynThunks(tail(ord), mc3, oobFidx, seenTh, tgs, refs);
+    } else {
+      const sr = xaBeWasmScanRecBody(reverse(xaBeWasmThunkBody(fnm, mc3)), oobFidx, tgs, refs);
+      return xaBeWasmScanDynThunks(tail(ord), mc3, oobFidx, mapPut(seenTh, fnm, true), head(sr), tail(sr));
+    }
+  }
+}
+
+/** Filter `tgs` to function indices not yet present in `seen`. */
+// local
+function xaBeWasmUnseenTgs(tgs, seen, acc) {
+  if ((tgs === null)) {
+    return acc;
+  } else if ((!((seen.get(head(tgs)) ?? null) === null))) {
+    return xaBeWasmUnseenTgs(tail(tgs), seen, acc);
+  } else {
+    return xaBeWasmUnseenTgs(tail(tgs), seen, cons(head(tgs), acc));
+  }
+}
+
+/** Iterate joint function + data + closure-thunk reachability to a fixed point. */
+// local
+function xaBeWasmJointLoop(roots, seen, seenTh, ref, cmap, rmap, mod, funord, strord, rtBlks, rawBlks, mc3, oobFidx) {
+  const seen1 = xaObjWasmPpReach(roots, cmap, seen);
+  const ref1 = xaBeWasmAddFidxRefs(mapKeys(seen1), rmap, ref);
+  const df = xaBeWasmDataFix(mod, funord, strord, rtBlks, rawBlks, ref1);
+  const ref2 = nth(0n, df);
+  const tr = xaBeWasmScanCodeThunks(mapKeys(ref2), mc3, oobFidx, seenTh, null, null);
+  const seenTh2 = nth(0n, tr);
+  const newTgs = xaBeWasmUnseenTgs(nth(1n, tr), seen1, null);
+  const ref3 = xaBeWasmPutLbls(nth(2n, tr), ref2);
+  if ((pairp(newTgs) || (al_len(ref3) > al_len(ref2)))) {
+    return xaBeWasmJointLoop(newTgs, seen1, seenTh2, ref3, cmap, rmap, mod, funord, strord, rtBlks, rawBlks, mc3, oobFidx);
+  } else {
+    return [seen1, ref3, nth(1n, df), nth(2n, df)];
+  }
+}
+
+/**
+ * Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
+ * Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+ */
+function xaBeWasmLayoutDataShaken(preRecs, nimp, exportFidxs, bcloRefs, mc3) {
+  const mod = (mc3.get("cmod") ?? null);
+  const oobFidx = xaBeWasmFidx("rt_wasm_oob_trap", mc3);
+  const sr = xaBeWasmScanRecs(preRecs, nimp, oobFidx, new Map(), new Map());
+  const dt = xaBeWasmScanDynThunks((mc3.get("thunk-ord") ?? null), mc3, oobFidx, new Map(), exportFidxs, null);
+  const rtBlks = xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), null, null, null, null, null);
+  const owndata = xaBeWasmOwnData();
+  const rbigs = reverse(xaCmodXcmbigord(mod));
+  const rsyms = reverse(xaCmodXcmsymord(mod));
+  const d7 = (() => {
+    const __th_1 = xaAsm(null, label("xa_user_globals_start"), label("xa_const_globals_start"));
+    const __th_2 = xaEmitDataBigslots(rbigs, mod, __th_1);
+    const __th_3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, __th_2);
+    const __th_4 = xaEmitDataSymslots(rsyms, mod, __th_3);
+    const __th_5 = xaAsmLbl("xa_const_globals_end", __th_4);
+    const __th_6 = xaAsmLbl("xa_mut_globals_start", __th_5);
+    const __th_7 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, __th_6);
+    const __th_8 = xaAsmLbl("xa_mut_globals_end", __th_7);
+    const __th_9 = xaAsmLbl("xa_user_globals_end", __th_8);
+    const __th_10 = xaEmitDataSymstrs(rsyms, mod, __th_9);
+    return xaEmitDataBigstrs(rbigs, mod, __th_10);
+  })();
+  const tailRev = (() => {
+    const __th_1 = xaAsm(null, label("xa_exports_table"));
+    const __th_2 = xaEmitDataExportsBody(xaExportNamesFor(mod), mod, __th_1);
+    const __th_3 = xaEmitExportsTermOnto(__th_2);
+    return xaEmitDataProfTable(mod, __th_3);
+  })();
+  const rawBlks = xaBeWasmSplitDataBlocks(xaNormInsts(xaAirPoolRawData(xaCmodXcmdata(mod))), null, null, null, null, null);
+  const baseRef = (() => {
+    const __th_1 = mapPut(mapPut(mapPut(new Map(), "rt_static_roots_start", true), "rt_str_empty", true), "rt_semi_size", true);
+    const __th_2 = xaBeWasmPutLbls(nth(2n, dt), __th_1);
+    const __th_3 = xaBeWasmCollectDataRefs(owndata, __th_2);
+    const __th_4 = xaBeWasmCollectDataRefs(xaNormInsts(reverse(d7)), __th_3);
+    return xaBeWasmCollectDataRefs(xaNormInsts(reverse(tailRev)), __th_4);
+  })();
+  const jf = xaBeWasmJointLoop(nth(1n, dt), new Map(), nth(0n, dt), baseRef, head(sr), tail(sr), mod, xaCmodXcmfunord(mod), reverse(xaCmodXcmstrord(mod)), rtBlks, rawBlks, mc3, oobFidx);
+  const liveSeen = nth(0n, jf);
+  const refFinal = nth(1n, jf);
+  const rtdata = xaBeWasmFlattenLiveBlks(rtBlks, refFinal, null);
+  const rawKept = xaBeWasmFlattenLiveBlks(rawBlks, refFinal, null);
+  const udata = (() => {
+    const __th_1 = d7;
+    const __th_2 = xaEmitDataStrs(nth(2n, jf), mod, __th_1);
+    const __th_3 = xaRevPrepend(rawKept, __th_2);
+    const __th_4 = xaEmitDataFnclos(nth(3n, jf), mod, __th_3);
+    const __th_5 = xaRevPrepend(reverse(tailRev), __th_4);
+    const __th_6 = reverse(__th_5);
+    return xaNormInsts(__th_6);
+  })();
+  const dataAll = xaAppendFast(rtdata, xaAppendFast(udata, owndata));
+  const base = xaBeWasmDataBase(mc3);
+  const p1 = xaBeWasmDataPass1(dataAll, base, new Map());
+  const ffiBase = xaBeWasmAlign(head(p1), 65536n);
+  const ffiLimit = (ffiBase + xaBeWasmFfiSize(mc3));
+  const mmapBase = ffiLimit;
+  const amap = (() => {
+    const __th_1 = tail(p1);
+    const __th_2 = xaBeWasmMput("rt_wasm_scratch_cells", xaBeWasmScratch(mc3), __th_1);
+    const __th_3 = xaBeWasmMput("rt_wasm_mmap_base", mmapBase, __th_2);
+    const __th_4 = xaBeWasmMput("rt_wasm_ffi_base", ffiBase, __th_3);
+    return xaBeWasmMput("rt_wasm_ffi_limit", ffiLimit, __th_4);
+  })();
+  const p2 = xaBeWasmDataPass2(dataAll, base, amap, mc3, null);
+  const segs = xaBeWasmSegments(reverse(head(p2)), base);
+  return [segs, amap, ffiBase, ffiLimit, mmapBase, tail(p2), liveSeen];
+}
+
+/** Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs. */
+function xaBeWasmFinishFuncsLive(recs, idx, thunkBase, liveSeen, amap, mc, acc, names) {
+  if ((recs === null)) {
+    return [reverse(acc), mc, reverse(names)];
+  } else {
+    const r = head(recs);
+    if (((idx < thunkBase) && ((liveSeen.get(idx) ?? null) === null))) {
+      return xaBeWasmFinishFuncsLive(tail(recs), al_wrap((idx + 1n)), thunkBase, liveSeen, amap, mc, cons([0n, null, null, null, null], acc), cons(nth(0n, r), names));
+    } else {
+      const tr = xaBeWasmTypeIdx(nth(1n, r), nth(2n, r), mc);
+      const pp = xaObjWasmPpBody(
+        xaBeWasmResolveBody(nth(4n, r), amap, null),
+        xaObjWasmLen(nth(1n, r)),
+        nth(3n, r),
+        nth(2n, r),
+        xaBeWasmFidx("rt_wasm_oob_trap", mc)
+      );
+      return xaBeWasmFinishFuncsLive(tail(recs), al_wrap((idx + 1n)), thunkBase, liveSeen, amap, tail(tr), cons([head(tr), nth(2n, pp), nth(0n, pp), nth(1n, pp), nth(3n, pp)], acc), cons(nth(0n, r), names));
+    }
   }
 }
 
