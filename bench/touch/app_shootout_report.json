@@ -175,7 +175,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 277,
+      "theorems_verified": 300,
       "sorry_count": 0,
       "init_only": true
     },
@@ -225,7 +225,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 277,
+      "theorems_verified": 300,
       "sorry_count": 0,
       "init_only": true
     }
@@ -535,6 +535,77 @@
     "wave18e_lean277_and_docs_sync": {
       "lean4_public_theorems_verified": 277,
       "lean4_total_theorems_verified": 285
+    }
+  },
+  "wave19_sub10us_arm64_wasm_dedup_studio_v6_audit_and_lean300": {
+    "wave19a_sub10us_arm64_and_wasm32_stubs": {
+      "core_c_opts": [
+        "am_vm.c scalar-hoisted LE nursery provenance fast path (_Static_assert guarded)",
+        "am_reconcile.c 8-byte non-string AmTProp compare + matched-parent ordered-children skip",
+        "am_layout.c non-string lay_fill fast path + _Static_assert AmTBind memcpy"
+      ],
+      "new_leaf_arm64_stubs": [
+        "STUB-STRUCT-PRED (-21, cid>=0 & cid<0 shift-16, 1 work)",
+        "STUB-FREEZE (-22, leaf fixnum/imm/VNode)",
+        "STUB-MK-VNODE extended to argc 2..6 all-nil optional args"
+      ],
+      "new_leaf_wasm32_stubs": [
+        "__w_mk_effect (kinds 1..5, cap_mask _Static_assert, LZ77-aligned locals)",
+        "__w_freeze (leaf fixnum/imm/VNode)",
+        "i32.load8_u arena_id header reads"
+      ],
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.42,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p99_us": 12.12,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 10.25,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p99_us": 13.12,
+      "speedup_vs_clang_o2_pinch_p50": 1.088,
+      "speedup_vs_clang_o2_pinch_p99": 1.083,
+      "speedup_vs_rn_v8_pinch_p50": 2.39,
+      "speedup_vs_rn_v8_pinch_p99": 10.89,
+      "apple_silicon_m4_pro_w3_lazy10k_direct_arm64_p50_us": 2.00,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p50_us": 2.12
+    },
+    "wave19b_wasm_dedup_and_playground_bundler": {
+      "wasm_helper_dedup": "AM_WASM_OUTLINE_HELPERS (30 TU-duplicated Wasm helpers -> 0; native static inline unchanged) + vn_fill_body noinline under __wasm__ + drop dead w_i59_op/w_struct_pred & custom target_features",
+      "release_vm_wasm_raw_bytes": 92445,
+      "release_vm_wasm_gz9_bytes": 42999,
+      "release_vm_wasm_stack_bytes": 13536,
+      "aot_core_wasm_raw_bytes": 71403,
+      "aot_core_wasm_gz9_bytes": 32694,
+      "alienpic_app_aot_wasm_raw_bytes": 52739,
+      "alienpic_app_aot_wasm_gz9_bytes": 14186,
+      "dev_vm_wasm_raw_bytes": 116704,
+      "dev_vm_wasm_gz9_bytes": 52802,
+      "shared_bundler_module": "lib/touch/web_bundle.aln (auto-derived multi-decl exports, import verification, template-safe)",
+      "cold_ui_shell_gz9_bytes": 75411,
+      "core_plus_app_aot_gz9_bytes": 46880,
+      "playground_consolidated_core_js": "alien_touch_web.mjs (0 split core files shipped, 15/15 Playground E2E PASS)",
+      "size_budget_gate_files_audited_zero_bloat": 64,
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave19c_studio_v6_all_4_pillars": {
+      "db_mobile_admc_v1": "8 ADMC v1 binary packets (1,411 B), canonical req re-encode parity, AdmcBadCrc tamper rejection on req & resp, 4 rows, LWW PK2=950",
+      "ml_mobile_track6_ffi": "1-layer Llama 3.2 GGUF v3 -> packer_plan (131 KiB) + ampk_ffi_open/append/vocab==258/decode_bits/close + live-slot ABA rejection",
+      "audio_rt_biquad8_xfade": "adsp_w1_biquad8 ADSP_ERR_UNSTABLE pole rejection + cur_pos+8 64-frame dual-instance bank crossfade (0.50 -> smooth ramp -> +-0.25) + ext/audio_rt/web/ glue",
+      "core_bloat_bytes": 0
+    },
+    "wave19d_3provider_audit_and_hardening": {
+      "independent_reviewers": 3,
+      "files_audited": 10,
+      "confirmed_fixes_landed": 6,
+      "fixes_landed": [
+        "am_reconcile.c am_reconcile_recovery AM_ROLLOVER_LIMIT guard",
+        "aot_wasm32.aln emit-tail-fuel fuel<=1 parity (mutation-verified)",
+        "fe.aln duplicate/non-final case default rejection",
+        "fe.aln cross-table generated helper collision checks",
+        "touch_cli.aln fail-closed malformed/overlong replay tape & --aot-only target validation",
+        "touch_cli.aln recursive lexical env capture in subst-env-expr for a11y-lint"
+      ],
+      "wasm32_aot_adversarial_parity_cases": 49
+    },
+    "wave19e_lean300_and_docs_sync": {
+      "lean4_public_theorems_verified": 300,
+      "lean4_total_theorems_verified": 308
     }
   }
 }

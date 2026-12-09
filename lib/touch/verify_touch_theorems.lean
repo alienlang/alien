@@ -4132,4 +4132,357 @@ theorem touch_fe_mirtype_same_symm (a b : Nat) :
 #print axioms touch_fe_mirtype_same_refl
 #print axioms touch_fe_mirtype_same_symm
 
+/-! Wave 19 Formal Verification Theorems (278..300):
+    Executable Init-only models and inductive/structural proofs covering:
+    - Wave 19A: nurseryFastLookup bounds soundness & underflow rejection, recChildrenOrdered
+      list induction & unmatched-child rejection, a64StructPred/a64StructTag injectivity,
+      a64FreezeFast heap-tag exclusion, a64MkVNodeAllNil loop invariant, and wasmMkEffectCapOk
+      cross-cap isolation & cap-bit distinctness;
+    - Wave 19B: scanBackticksLine // comment & quoted-backtick immunity, and outline helper
+      deduplication strict shrink;
+    - Wave 19C: admcWireFrameLen/admcFrameAdmitted wire bounds, ampkFfiEncode/Decode
+      generation round-trip & live-slot ABA rejection, and biquad8XfadeEnd block window;
+    - Wave 19D: recovEpochStep rollover guard, wasmTailFuelStep fuel<=1 parity,
+      caseArmsCheck unique-final default, helperNameTaken 3-table disjointness, and mutual-
+      inductive structural induction proving substEnvModel eliminates all LintExpr.var nodes. -/
+
+def nurseryFastLookup (s0Base s0Used s0Aid p plen minPlen expectTag hdrTag hdrAid : Nat) : Bool :=
+  decide (s0Base ≤ p ∧ minPlen + 8 ≤ s0Used ∧ p - s0Base ≤ s0Used - (minPlen + 8) ∧
+          hdrTag = expectTag ∧ hdrAid = s0Aid ∧ plen ≥ minPlen ∧ plen ≤ (s0Used - (p - s0Base)) - 8)
+
+theorem touch_w19a_nursery_fast_lookup_sound
+    (s0Base s0Used s0Aid p plen minPlen expectTag hdrTag hdrAid : Nat)
+    (h : nurseryFastLookup s0Base s0Used s0Aid p plen minPlen expectTag hdrTag hdrAid = true) :
+    s0Base ≤ p ∧ p + 8 + plen ≤ s0Base + s0Used ∧ hdrTag = expectTag ∧ hdrAid = s0Aid := by
+  simp [nurseryFastLookup] at h
+  omega
+
+theorem touch_w19a_nursery_fast_lookup_rejects_underflow
+    (s0Base s0Used s0Aid p plen minPlen expectTag hdrTag hdrAid : Nat)
+    (hlt : p < s0Base) :
+    nurseryFastLookup s0Base s0Used s0Aid p plen minPlen expectTag hdrTag hdrAid = false := by
+  simp [nurseryFastLookup]
+  omega
+
+def recChildrenOrdered (prev : Nat) : List Nat → Bool
+  | [] => true
+  | m :: ms => if prev < m then recChildrenOrdered m ms else false
+
+theorem touch_w19a_rec_children_ordered_all_gt (prev : Nat) (xs : List Nat)
+    (h : recChildrenOrdered prev xs = true) :
+    ∀ m, m ∈ xs → prev < m := by
+  induction xs generalizing prev with
+  | nil => intro m hm; cases hm
+  | cons x xs ih =>
+    simp [recChildrenOrdered] at h
+    rcases h with ⟨hpx, htail⟩
+    intro m hm
+    cases hm with
+    | head => exact hpx
+    | tail _ hmem => exact Nat.lt_trans hpx (ih x htail m hmem)
+
+theorem touch_w19a_rec_children_ordered_rejects_unmatched (prev : Nat) (xs : List Nat)
+    (hmem : 0 ∈ xs) :
+    recChildrenOrdered prev xs = false := by
+  cases h : recChildrenOrdered prev xs with
+  | false => rfl
+  | true =>
+    have hgt := touch_w19a_rec_children_ordered_all_gt prev xs h 0 hmem
+    omega
+
+def a64StructTag (tid cid : Nat) : Nat := tid * 65536 + cid
+def a64StructPred (tag expected shift : Nat) : Bool := decide ((tag >>> shift) = expected)
+
+theorem touch_w19a_a64_struct_pred_typewide_exact (tid cid : Nat) (hc : cid < 65536) :
+    a64StructPred (a64StructTag tid cid) tid 16 = true := by
+  simp [a64StructPred, a64StructTag, Nat.shiftRight_eq_div_pow]
+  omega
+
+theorem touch_w19a_a64_struct_tag_injective (t1 c1 t2 c2 : Nat)
+    (hc1 : c1 < 65536) (hc2 : c2 < 65536)
+    (heq : a64StructTag t1 c1 = a64StructTag t2 c2) :
+    t1 = t2 ∧ c1 = c2 := by
+  simp [a64StructTag] at heq
+  omega
+
+def a64FreezeFast (tag : Nat) : Bool := decide (tag ≤ 1 ∨ tag = 5)
+
+theorem touch_w19a_a64_freeze_fast_excludes_heap_objs (tag : Nat)
+    (hheap : tag = 2 ∨ tag = 3 ∨ tag = 4 ∨ tag = 6) :
+    a64FreezeFast tag = false := by
+  rcases hheap with rfl | rfl | rfl | rfl <;> decide
+
+def a64MkVNodeAllNil : List Nat → Bool
+  | [] => true
+  | v :: vs => if v = 1 then a64MkVNodeAllNil vs else false
+
+theorem touch_w19a_a64_mk_vnode_all_nil_sound (xs : List Nat)
+    (h : a64MkVNodeAllNil xs = true) :
+    ∀ v, v ∈ xs → v = 1 := by
+  induction xs with
+  | nil => intro v hv; cases hv
+  | cons x xs ih =>
+    simp [a64MkVNodeAllNil] at h
+    rcases h with ⟨rfl, htail⟩
+    intro v hv
+    cases hv with
+    | head => rfl
+    | tail _ hm => exact ih htail v hm
+
+def wasmMkEffectCapOk (capMask kind : Nat) : Bool :=
+  decide (1 ≤ kind ∧ kind ≤ 5 ∧ (capMask &&& (1 <<< (kind - 1))) ≠ 0)
+
+theorem touch_w19a_wasm_mk_effect_cross_cap_isolated :
+    wasmMkEffectCapOk 4 3 = true ∧
+    wasmMkEffectCapOk 4 2 = false ∧
+    wasmMkEffectCapOk 0 2 = false := by
+  decide
+
+theorem touch_w19a_wasm_mk_effect_cap_bits_distinct (k1 k2 : Nat)
+    (h1 : 1 ≤ k1 ∧ k1 ≤ 5) (h2 : 1 ≤ k2 ∧ k2 ≤ 5) (hne : k1 ≠ k2) :
+    (1 <<< (k1 - 1)) ≠ (1 <<< (k2 - 1)) ∧ 0 < (1 <<< (k1 - 1)) := by
+  have hk1 : k1 = 1 ∨ k1 = 2 ∨ k1 = 3 ∨ k1 = 4 ∨ k1 = 5 := by omega
+  have hk2 : k2 = 1 ∨ k2 = 2 ∨ k2 = 3 ∨ k2 = 4 ∨ k2 = 5 := by omega
+  rcases hk1 with rfl | rfl | rfl | rfl | rfl <;>
+    rcases hk2 with rfl | rfl | rfl | rfl | rfl <;>
+    first | contradiction | decide
+
+def scanBackticksLine : List Nat → Bool → Nat → Bool
+  | [], inTmpl, _ => inTmpl
+  | 92 :: _ :: rest, true, _ => scanBackticksLine rest true 0
+  | 96 :: rest, true, _ => scanBackticksLine rest false 0
+  | _ :: rest, true, _ => scanBackticksLine rest true 0
+  | 92 :: _ :: rest, false, q => if q > 0 then scanBackticksLine rest false q else scanBackticksLine rest false 0
+  | c :: rest, false, q =>
+    if q > 0 then
+      if c = q then scanBackticksLine rest false 0 else scanBackticksLine rest false q
+    else
+      match c, rest with
+      | 47, 47 :: _ => false
+      | 34, _ => scanBackticksLine rest false 34
+      | 39, _ => scanBackticksLine rest false 39
+      | 96, _ => scanBackticksLine rest true 0
+      | _, _ => scanBackticksLine rest false 0
+
+theorem touch_w19b_scan_backticks_comment_immune (rest : List Nat) :
+    scanBackticksLine (47 :: 47 :: rest) false 0 = false := by
+  rfl
+
+theorem touch_w19b_scan_backticks_quoted_backtick_immune :
+    scanBackticksLine [34, 96, 34] false 0 = false ∧
+    scanBackticksLine [96, 97, 96] false 0 = false ∧
+    scanBackticksLine [96, 97] false 0 = true := by
+  decide
+
+theorem touch_w19b_outline_dedup_strict_shrink (extraCopies helperBytes baseBytes : Nat)
+    (hc : 1 ≤ extraCopies) (hs : 0 < helperBytes) :
+    baseBytes + helperBytes < baseBytes + (extraCopies + 1) * helperBytes := by
+  have h1 : 1 * helperBytes < (extraCopies + 1) * helperBytes :=
+    Nat.mul_lt_mul_of_pos_right (by omega) hs
+  omega
+
+def admcWireFrameLen (bodyLen : Nat) : Nat := 64 + bodyLen + 4
+def admcFrameAdmitted (bodyLen : Nat) : Bool := decide (admcWireFrameLen bodyLen ≤ 3670016)
+
+theorem touch_w19c_admc_frame_bounds_sound (bodyLen : Nat)
+    (h : admcFrameAdmitted bodyLen = true) :
+    68 ≤ admcWireFrameLen bodyLen ∧ admcWireFrameLen bodyLen ≤ 3670016 ∧ bodyLen ≤ 3669948 := by
+  simp [admcFrameAdmitted, admcWireFrameLen] at h ⊢
+  omega
+
+def ampkFfiEncode (gen slot : Nat) : Nat := gen * 128 + (slot + 1)
+def ampkFfiDecodeGen (h : Nat) : Nat := h / 128
+def ampkFfiDecodeSlot (h : Nat) : Nat := (h % 128) - 1
+def ampkFfiHandleLive (slotGen : Nat) (live : Bool) (h : Nat) : Bool :=
+  live && decide (ampkFfiDecodeGen h = slotGen)
+
+theorem touch_w19c_ampk_ffi_handle_roundtrip (gen slot : Nat)
+    (hg : 0 < gen) (hs : slot < 64) :
+    let h := ampkFfiEncode gen slot
+    0 < h ∧ ampkFfiDecodeGen h = gen ∧ ampkFfiDecodeSlot h = slot := by
+  simp [ampkFfiEncode, ampkFfiDecodeGen, ampkFfiDecodeSlot]
+  omega
+
+theorem touch_w19c_ampk_ffi_live_slot_aba_rejected (gen slot : Nat) (hs : slot < 64) :
+    let hOld := ampkFfiEncode gen slot
+    let hNew := ampkFfiEncode (gen + 1) slot
+    ampkFfiHandleLive (gen + 1) true hNew = true ∧
+    ampkFfiHandleLive (gen + 1) true hOld = false ∧
+    ampkFfiDecodeSlot hNew = ampkFfiDecodeSlot hOld := by
+  have h1 : ampkFfiDecodeGen (ampkFfiEncode (gen + 1) slot) = gen + 1 := by
+    simp [ampkFfiDecodeGen, ampkFfiEncode]; omega
+  have h2 : ampkFfiDecodeGen (ampkFfiEncode gen slot) ≠ gen + 1 := by
+    simp [ampkFfiDecodeGen, ampkFfiEncode]; omega
+  refine ⟨?_, ?_, ?_⟩
+  · simp [ampkFfiHandleLive, h1]
+  · simp [ampkFfiHandleLive, h2]
+  · simp [ampkFfiEncode, ampkFfiDecodeSlot]
+
+def biquad8XfadeEnd (blockStart relOffset xfadeLen : Nat) : Nat :=
+  blockStart + relOffset + xfadeLen
+
+theorem touch_w19c_biquad8_xfade_completes_in_block (blockStart relOffset : Nat)
+    (hr : relOffset ≤ 64) :
+    blockStart + relOffset ≤ biquad8XfadeEnd blockStart relOffset 64 ∧
+    biquad8XfadeEnd blockStart relOffset 64 ≤ blockStart + 128 := by
+  simp [biquad8XfadeEnd]
+  omega
+
+def recovEpochStep (ep rolloverLim : Nat) : Option Nat :=
+  if ep < rolloverLim then some (ep + 1) else none
+
+theorem touch_w19d_recovery_epoch_step_sound (ep lim ep' : Nat)
+    (h : recovEpochStep ep lim = some ep') :
+    ep < ep' ∧ ep' ≤ lim ∧ recovEpochStep lim lim = none := by
+  simp [recovEpochStep] at h ⊢
+  omega
+
+def wasmTailFuelStep (fuel : Nat) : Option Nat :=
+  if fuel ≤ 1 then none else some (fuel - 1)
+
+theorem touch_w19d_wasm_tail_fuel_parity (fuel : Nat) :
+    wasmTailFuelStep 0 = none ∧
+    wasmTailFuelStep 1 = none ∧
+    (∀ f', wasmTailFuelStep fuel = some f' → 1 ≤ f' ∧ f' < fuel) := by
+  refine ⟨rfl, rfl, ?_⟩
+  intro f' h
+  simp [wasmTailFuelStep] at h
+  omega
+
+def caseArmsCheck : List Bool → Bool → Bool
+  | [], _ => true
+  | isDef :: rest, seenDef =>
+    if seenDef then false else caseArmsCheck rest isDef
+
+theorem touch_w19d_case_arms_no_arm_after_default (a : Bool) (rest : List Bool) :
+    caseArmsCheck (a :: rest) true = false := by
+  rfl
+
+theorem touch_w19d_case_arms_at_most_one_default (xs : List Bool) (seenDef : Bool)
+    (h : caseArmsCheck xs seenDef = true) :
+    (seenDef = true → xs = []) ∧ (xs.count true ≤ 1) := by
+  induction xs generalizing seenDef with
+  | nil => simp
+  | cons a rest ih =>
+    cases seenDef with
+    | true => simp [caseArmsCheck] at h
+    | false =>
+      simp [caseArmsCheck] at h
+      have ⟨hrest, hcnt⟩ := ih a h
+      constructor
+      · intro hf; cases hf
+      · cases a with
+        | false =>
+          simpa [List.count_cons] using hcnt
+        | true =>
+          have hnil := hrest rfl
+          subst hnil
+          simp
+
+def helperNameTaken (nm : Nat) (ctors accs preds : List Nat) : Bool :=
+  ctors.contains nm || accs.contains nm || preds.contains nm
+
+theorem touch_w19d_fe_helper_collision_guard_disjoint (nm : Nat) (ctors accs preds : List Nat)
+    (h : helperNameTaken nm ctors accs preds = false) :
+    nm ∉ ctors ∧ nm ∉ accs ∧ nm ∉ preds := by
+  simp [helperNameTaken, List.contains_eq_mem] at h
+  exact ⟨h.1.1, h.1.2, h.2⟩
+
+inductive LintExpr where
+  | lit : Nat → LintExpr
+  | var : Nat → LintExpr
+  | prim : List LintExpr → LintExpr
+  | dyn : LintExpr
+
+mutual
+  def lintExprHasVar : LintExpr → Bool
+    | .lit _ => false
+    | .var _ => true
+    | .prim args => lintListHasVar args
+    | .dyn => false
+
+  def lintListHasVar : List LintExpr → Bool
+    | [] => false
+    | e :: es => lintExprHasVar e || lintListHasVar es
+end
+
+mutual
+  def substEnvModel (lookup : Nat → Option LintExpr) : Nat → LintExpr → LintExpr
+    | 0, _ => .dyn
+    | _ + 1, .lit n => .lit n
+    | _ + 1, .var k =>
+      match lookup k with
+      | some v => v
+      | none => .dyn
+    | d + 1, .prim args => .prim (substEnvListModel lookup d args)
+    | _ + 1, .dyn => .dyn
+
+  def substEnvListModel (lookup : Nat → Option LintExpr) : Nat → List LintExpr → List LintExpr
+    | _, [] => []
+    | d, e :: es => substEnvModel lookup d e :: substEnvListModel lookup d es
+end
+
+theorem touch_w19d_cli_subst_env_eliminates_vars
+    (lookup : Nat → Option LintExpr)
+    (hclosed : ∀ k v, lookup k = some v → lintExprHasVar v = false) :
+    (∀ d e, lintExprHasVar (substEnvModel lookup d e) = false) ∧
+    (∀ d es, lintListHasVar (substEnvListModel lookup d es) = false) := by
+  have main : ∀ d,
+      (∀ e, lintExprHasVar (substEnvModel lookup d e) = false) ∧
+      (∀ es, lintListHasVar (substEnvListModel lookup d es) = false) := by
+    intro d
+    induction d with
+    | zero =>
+      refine ⟨fun e => by simp [substEnvModel, lintExprHasVar], ?_⟩
+      intro es
+      induction es with
+      | nil => simp [substEnvListModel, lintListHasVar]
+      | cons e es ihes => simp [substEnvListModel, substEnvModel, lintListHasVar, lintExprHasVar, ihes]
+    | succ d ih =>
+      have hlist : ∀ es, lintListHasVar (substEnvListModel lookup d es) = false := ih.2
+      have hexpr : ∀ e, lintExprHasVar (substEnvModel lookup (d + 1) e) = false := by
+        intro e
+        cases e with
+        | lit n => simp [substEnvModel, lintExprHasVar]
+        | var k =>
+          rw [substEnvModel]
+          cases hk : lookup k with
+          | none => simp [lintExprHasVar]
+          | some v => exact hclosed k v hk
+        | prim args =>
+          simp [substEnvModel, lintExprHasVar]
+          exact hlist args
+        | dyn => simp [substEnvModel, lintExprHasVar]
+      refine ⟨hexpr, ?_⟩
+      intro es
+      induction es with
+      | nil => simp [substEnvListModel, lintListHasVar]
+      | cons e es ihes =>
+        simp [substEnvListModel, lintListHasVar, hexpr e, ihes]
+  exact ⟨fun d => (main d).1, fun d => (main d).2⟩
+
+#print axioms touch_w19a_nursery_fast_lookup_sound
+#print axioms touch_w19a_nursery_fast_lookup_rejects_underflow
+#print axioms touch_w19a_rec_children_ordered_all_gt
+#print axioms touch_w19a_rec_children_ordered_rejects_unmatched
+#print axioms touch_w19a_a64_struct_pred_typewide_exact
+#print axioms touch_w19a_a64_struct_tag_injective
+#print axioms touch_w19a_a64_freeze_fast_excludes_heap_objs
+#print axioms touch_w19a_a64_mk_vnode_all_nil_sound
+#print axioms touch_w19a_wasm_mk_effect_cross_cap_isolated
+#print axioms touch_w19a_wasm_mk_effect_cap_bits_distinct
+#print axioms touch_w19b_scan_backticks_comment_immune
+#print axioms touch_w19b_scan_backticks_quoted_backtick_immune
+#print axioms touch_w19b_outline_dedup_strict_shrink
+#print axioms touch_w19c_admc_frame_bounds_sound
+#print axioms touch_w19c_ampk_ffi_handle_roundtrip
+#print axioms touch_w19c_ampk_ffi_live_slot_aba_rejected
+#print axioms touch_w19c_biquad8_xfade_completes_in_block
+#print axioms touch_w19d_recovery_epoch_step_sound
+#print axioms touch_w19d_wasm_tail_fuel_parity
+#print axioms touch_w19d_case_arms_no_arm_after_default
+#print axioms touch_w19d_case_arms_at_most_one_default
+#print axioms touch_w19d_fe_helper_collision_guard_disjoint
+#print axioms touch_w19d_cli_subst_env_eliminates_vars
+
 end AlienTouch
