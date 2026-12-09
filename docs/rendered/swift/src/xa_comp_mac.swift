@@ -861,8 +861,12 @@ func xaBuiltinInfoA(_ name: Any?) -> Any? {
         return [2, "rt_b_assoc", "rt_clo_assoc"]
     } else if name == "apply" {
         return [-1, "rt_b_apply", "rt_clo_apply"]
+    } else if name == "adler32-update" {
+        return [4, "rt_b_adler32_update", "rt_clo_adler32_update"]
+    } else if name == "adler32-combine" {
+        return [3, "rt_b_adler32_combine", "rt_clo_adler32_combine"]
     } else {
-        return nil
+        return xaWordBuiltinInfo(name)
     }
 }
 
@@ -951,8 +955,12 @@ func xaBuiltinInfoC(_ name: Any?) -> Any? {
         return [4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"]
     } else if name == "crc32c-str" {
         return [4, "rt_b_crc32c_str", "rt_clo_crc32c_str"]
+    } else if name == "crc32-ieee-u8-vec" {
+        return [4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"]
+    } else if name == "crc32-ieee-str" {
+        return [4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"]
     } else {
-        return nil
+        return xaWordBuiltinInfo(name)
     }
 }
 
@@ -1619,7 +1627,7 @@ func xaBuiltinInfoS(_ name: Any?) -> Any? {
             } else if name == "send" {
                 return [2, "rt_b_send", "rt_clo_send"]
             } else {
-                return nil
+                return xaWordBuiltinInfo(name)
             }
         default:
             return nil
@@ -3973,6 +3981,7 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "bytes-crc32c",
             "u8-vec-find",
             "ffi-write-bytes",
+            "adler32-combine",
             "bytes-find-json-special",
             "bytes-skip-json-ws",
             "ffi-find-json-special",
@@ -3996,6 +4005,9 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "sys-fd-write-bytes",
             "crc32c-u8-vec",
             "crc32c-str",
+            "crc32-ieee-u8-vec",
+            "crc32-ieee-str",
+            "adler32-update",
             "ffi-write-leb128",
             "ffi-write-zigzag",
             "ffi-write-i64-dec"

@@ -5282,6 +5282,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xa_asm(
     acc,
     label("rt_sha512_hw_probe"),
+    xor_rr(int64_t{11}, int64_t{11}),
     mov_rrip(int64_t{8}, "rt_cli_envp"),
     cmp_ri(int64_t{8}, int64_t{0}),
     jcc("e", ".Lshap_cpuid"),
@@ -5315,14 +5316,24 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     label(".Lshap_env_hit"),
     movzx_rm8(int64_t{0}, int64_t{9}, int64_t{0}),
     cmp_ri(int64_t{0}, int64_t{49}),
-    jcc("ne", ".Lshap_env_lp"),
+    jcc("ne", ".Lshap_env_chk2"),
     movzx_rm8(int64_t{0}, int64_t{9}, int64_t{1}),
     cmp_ri(int64_t{0}, int64_t{0}),
     jcc("ne", ".Lshap_env_lp"),
     add_ri(int64_t{4}, int64_t{24}),
     mov_ri(int64_t{0}, int64_t{1}),
     ret(),
+    label(".Lshap_env_chk2"),
+    cmp_ri(int64_t{0}, int64_t{50}),
+    jcc("ne", ".Lshap_env_lp"),
+    movzx_rm8(int64_t{0}, int64_t{9}, int64_t{1}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("ne", ".Lshap_env_lp"),
+    mov_ri(int64_t{11}, int64_t{1}),
+    jmp(".Lshap_env_done"),
     label(".Lshap_env_none"),
+    xor_rr(int64_t{11}, int64_t{11}),
+    label(".Lshap_env_done"),
     add_ri(int64_t{4}, int64_t{24}),
     label(".Lshap_cpuid"),
     push(int64_t{3}),
@@ -5335,6 +5346,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jcc("ne", ".Lshap_done"),
     xor_rr(int64_t{1}, int64_t{1}),
     xgetbv(),
+    mov_rr(int64_t{10}, int64_t{0}),
     and_ri(int64_t{0}, int64_t{6}),
     cmp_ri(int64_t{0}, int64_t{6}),
     jcc("ne", ".Lshap_done"),
@@ -5346,10 +5358,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_ri(int64_t{0}, int64_t{7}),
     xor_rr(int64_t{1}, int64_t{1}),
     cpuid(),
+    mov_rr(int64_t{9}, int64_t{3}),
     and_ri(int64_t{3}, int64_t{264}),
     cmp_ri(int64_t{3}, int64_t{264}),
     jcc("ne", ".Lshap_done"),
     mov_ri(int64_t{8}, int64_t{3}),
+    test_rr(int64_t{11}, int64_t{11}),
+    jcc("ne", ".Lshap_done"),
+    and_ri(int64_t{10}, int64_t{230}),
+    cmp_ri(int64_t{10}, int64_t{230}),
+    jcc("ne", ".Lshap_done"),
+    mov_ri(int64_t{0}, int64_t{3221291040LL}),
+    and_rr(int64_t{9}, int64_t{0}),
+    cmp_rr(int64_t{9}, int64_t{0}),
+    jcc("ne", ".Lshap_done"),
+    mov_ri(int64_t{8}, int64_t{7}),
     label(".Lshap_done"),
     pop(int64_t{3}),
     mov_rr(int64_t{0}, int64_t{8}),
@@ -7255,6 +7278,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open_iv", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_seal", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_open", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_seal", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_open", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_sha512", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_sha384", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)))));
@@ -7262,21 +7292,24 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 [[nodiscard]] AlVal xa_rt_aead_x64_ir() {
-  return al_reverse([&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = nullptr;
-    [[maybe_unused]] const auto _x_th_2 = xa_rt_aead_probe_onto(_x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_rt_aead_ecb_onto(_x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_rt_aead_gcm128_onto(_x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = xa_rt_aead_gcm256_onto(_x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = xa_rt_aead_chacha20_onto(_x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = xa_rt_sha512_probe_onto(_x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = xa_rt_sha512_blocks_onto(_x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = xa_rt_pqc_probe_onto(_x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = xa_rt_keccak1x_onto(_x_th_9);
-    [[maybe_unused]] const auto _x_th_11 = xa_rt_keccak4x_onto(_x_th_10);
-    [[maybe_unused]] const auto _x_th_12 = xa_rt_ntt_avx2_onto(_x_th_11);
-    return xa_rt_pqmul_avx2_onto(_x_th_12);
-  }());
+  return xa_append_fast(
+    al_reverse([&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = nullptr;
+      [[maybe_unused]] const auto _x_th_2 = xa_rt_aead_probe_onto(_x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_rt_aead_ecb_onto(_x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_rt_aead_gcm128_onto(_x_th_3);
+      [[maybe_unused]] const auto _x_th_5 = xa_rt_aead_gcm256_onto(_x_th_4);
+      [[maybe_unused]] const auto _x_th_6 = xa_rt_aead_chacha20_onto(_x_th_5);
+      [[maybe_unused]] const auto _x_th_7 = xa_rt_sha512_probe_onto(_x_th_6);
+      [[maybe_unused]] const auto _x_th_8 = xa_rt_sha512_blocks_onto(_x_th_7);
+      [[maybe_unused]] const auto _x_th_9 = xa_rt_pqc_probe_onto(_x_th_8);
+      [[maybe_unused]] const auto _x_th_10 = xa_rt_keccak1x_onto(_x_th_9);
+      [[maybe_unused]] const auto _x_th_11 = xa_rt_keccak4x_onto(_x_th_10);
+      [[maybe_unused]] const auto _x_th_12 = xa_rt_ntt_avx2_onto(_x_th_11);
+      return xa_rt_pqmul_avx2_onto(_x_th_12);
+    }()),
+    xa_rt_aead_simd_x64_ir()
+  );
 }
 
 /// Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.

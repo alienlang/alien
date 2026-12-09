@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 15 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 16 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -4181,10 +4181,82 @@ def xa_acr_reactor_uring_inline_routines():
         ]
     ]
 
-# Emit deadline expiry, SQ staging of parked waiters and ring failure fallback.
+# Emit deferred relative-timeout arming and shard deadline expiry under the shard lock.
 # local
-def xa_acr_reactor_uring_stage_routines():
+def xa_acr_reactor_expire_routines():
     return [
+        [
+            sym("routine"),
+            "rt_acr_reactor_arm_rel_locked",
+            [[sym("sb"), sym("i64")], [sym("now"), sym("i64")], [sym("wake0"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("store-rel"),
+                sym("i64"),
+                [sym("i64->ptr"), sym("sb")],
+                80,
+                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 80], -3]
+            ],
+            [
+                sym("let"),
+                [
+                    [sym("whd"), sym("i64"), [sym("+"), sym("sb"), 24]],
+                    [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("sb"), 24]], 0]],
+                    [sym("wake"), sym("i64"), sym("wake0")]
+                ],
+                [
+                    sym("while"),
+                    [sym("!="), sym("cur"), 0],
+                    [
+                        sym("let"),
+                        [
+                            [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
+                            [sym("tns"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 144]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("!="), sym("tns"), 0],
+                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 88], 0]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("<"), sym("now"), 4611686018427387904],
+                                [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 32, [sym("+"), sym("now"), sym("tns")]],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 144, 0],
+                                    [
+                                        sym("if"),
+                                        [sym("<"), [sym("call"), "rt_acr_reactor_heap_push", sym("sb"), sym("cur")], 0],
+                                        [
+                                            sym("progn"),
+                                            [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48, 0],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("wake")],
+                                            [sym("set!"), sym("wake"), sym("cur")]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 144, 0],
+                                    [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48, 0],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("wake")],
+                                    [sym("set!"), sym("wake"), sym("cur")]
+                                ]
+                            ]
+                        ],
+                        [sym("set!"), sym("cur"), sym("nxt")]
+                    ]
+                ],
+                [sym("ret"), sym("wake")]
+            ]
+        ],
         [
             sym("routine"),
             "rt_acr_reactor_expire_locked",
@@ -4201,8 +4273,21 @@ def xa_acr_reactor_uring_stage_routines():
                         [sym("if"), [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 64], 0], 32, 40]
                     ],
                     [sym("whd"), sym("i64"), [sym("+"), sym("sb"), 24]],
+                    [
+                        sym("wake"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 64], 0],
+                                [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 80], 2], 0]
+                            ],
+                            [sym("call"), "rt_acr_reactor_arm_rel_locked", sym("sb"), sym("now"), sym("wake0")],
+                            sym("wake0")
+                        ]
+                    ],
                     [sym("hp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 96]],
-                    [sym("wake"), sym("i64"), sym("wake0")],
                     [sym("cnt"), sym("i64"), 0]
                 ],
                 [
@@ -4228,18 +4313,25 @@ def xa_acr_reactor_uring_stage_routines():
                                 [sym("<"), sym("now"), 4611686018427387904]
                             ],
                             [
-                                sym("progn"),
+                                sym("let"),
                                 [
-                                    sym("store"),
-                                    sym("i64"),
-                                    [sym("i64->ptr"), sym("w")],
-                                    32,
-                                    [sym("+"), sym("now"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 144]]
+                                    [
+                                        sym("adl"),
+                                        sym("i64"),
+                                        [sym("+"), sym("now"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 144]]
+                                    ]
                                 ],
+                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 32, sym("adl")],
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 144, 0],
-                                [sym("call-void"), "rt_acr_reactor_heap_remove", sym("sb"), sym("w")],
-                                [sym("call"), "rt_acr_reactor_heap_push", sym("sb"), sym("w")],
-                                [sym("set!"), sym("hp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 96]],
+                                [
+                                    sym("call-void"),
+                                    "rt_acr_reactor_heap_down",
+                                    sym("hp"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 104],
+                                    0,
+                                    sym("adl"),
+                                    sym("w")
+                                ],
                                 [sym("set!"), sym("cnt"), [sym("+"), sym("cnt"), 1]],
                                 [sym("continue")]
                             ]
@@ -4314,7 +4406,13 @@ def xa_acr_reactor_uring_stage_routines():
                     [sym("ret"), sym("next"), sym("wake")]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Emit SQ staging of parked waiters and ring failure fallback under the shard lock.
+# local
+def xa_acr_reactor_uring_stage_routines():
+    return [
         [
             sym("routine"),
             "rt_acr_uring_stage_locked",
@@ -4996,6 +5094,7 @@ def xa_acr_reactor_uring_routines():
             xa_acr_reactor_uring_harvest_routines(),
             xa_acr_reactor_uring_wait_routines(),
             xa_acr_reactor_uring_inline_routines(),
+            xa_acr_reactor_expire_routines(),
             xa_acr_reactor_uring_stage_routines(),
             xa_acr_reactor_uring_entry_routines()
         ]

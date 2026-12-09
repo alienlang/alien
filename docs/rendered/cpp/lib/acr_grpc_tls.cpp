@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 32 fns, 3 structs | 21 effectful]
+// [Alien pure view (cpp) | 34 fns, 3 structs | 21 effectful]
 // effects: spawn=2
 
 #include <any>
@@ -198,6 +198,30 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -458,17 +482,20 @@ namespace acr_grpc_tls {
 // namespace gc = acr_grpc_codec  (import acr_grpc_codec)
 // namespace sup = acr_supervisor  (import acr_supervisor)
 
-/// A single TLS application direction; each actor owns only its own record keys and sequence.
+/// A single TLS application direction; each actor owns its non-moving SecretSlots (zero GC key copies) and sequence.
 struct GrpcTlsDir {
   std::string secret;
   std::string key;
   std::string iv;
   int64_t seq_hi;
   int64_t seq_lo;
+  int64_t cipher;
+  int64_t key_slot;
+  int64_t sec_slot;
 };
 
-[[nodiscard]] inline GrpcTlsDir make_grpctlsdir(std::string secret, std::string key, std::string iv, int64_t seq_hi, int64_t seq_lo) {
-  return GrpcTlsDir{std::move(secret), std::move(key), std::move(iv), std::move(seq_hi), std::move(seq_lo)};
+[[nodiscard]] inline GrpcTlsDir make_grpctlsdir(std::string secret, std::string key, std::string iv, int64_t seq_hi, int64_t seq_lo, int64_t cipher, int64_t key_slot, int64_t sec_slot) {
+  return GrpcTlsDir{std::move(secret), std::move(key), std::move(iv), std::move(seq_hi), std::move(seq_lo), std::move(cipher), std::move(key_slot), std::move(sec_slot)};
 }
 
 /// A bounded in-progress post-handshake message, with fragments held newest first.
@@ -539,12 +566,28 @@ template <typename M = AlVal>
   return ((d.seq_hi > hi) || ((d.seq_hi == hi) && (d.seq_lo >= (n & int64_t{4294967295LL}))));
 }
 
+/// Effective key-length tag of a direction for RFC 8446 5.5 record budgets.
+// local
+[[nodiscard]] int64_t tls_dir_klen(GrpcTlsDir d) {
+  if (d.key_slot > int64_t{0}) {
+    return tpq::tls_slot_klen_tag(d.cipher);
+  } else {
+    return al_len(d.key);
+  }
+}
+
+/// Wipe a direction's SecretSlots deterministically on actor exit/teardown.
+// local
+[[nodiscard]] bool tls_dir_wipe_bang(GrpcTlsDir d) {
+  return al_truthy(tpq::tls_slot_wipe_all_bang(d.key_slot, d.sec_slot, int64_t{0}, int64_t{0}));
+}
+
 /// The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
 // local
 [[nodiscard]] bool tls_dir_tx_full(GrpcTlsDir d) {
   return tls_dir_count_ge(
     d,
-    al_fx_sub(tls::acr_tls_record_limit(al_len(d.key), nullptr), int64_t{1})
+    al_fx_sub(tls::acr_tls_record_limit(tls_dir_klen(d), nullptr), int64_t{1})
   );
 }
 
@@ -561,11 +604,33 @@ template <typename M = AlVal>
   }
 }
 
-/// KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
-/// direction at sequence zero.
+/// KeyUpdate installs the next traffic secret directly SecretSlot -> SecretSlot (wiping old slots) and restarts at seq 0.
 [[nodiscard]] GrpcTlsDir tls_dir_rotate(GrpcTlsDir d) {
-  const auto nx = tpq::tls_next_traffic(d.secret, d.key);
-  return make_grpctlsdir(al_at_c<0>(nx), al_at_c<1>(nx), al_at_c<2>(nx), int64_t{0}, int64_t{0});
+  if (d.sec_slot > int64_t{0}) {
+    const auto nx = tpq::tls_slot_next_traffic(d.cipher, d.sec_slot, d.key_slot);
+    return make_grpctlsdir(
+      "",
+      "",
+      al_at_c<2>(nx),
+      int64_t{0},
+      int64_t{0},
+      d.cipher,
+      al_at_c<1>(nx),
+      al_at_c<0>(nx)
+    );
+  } else {
+    const auto nx = tpq::tls_next_traffic(d.secret, d.key);
+    return make_grpctlsdir(
+      al_at_c<0>(nx),
+      al_at_c<1>(nx),
+      al_at_c<2>(nx),
+      int64_t{0},
+      int64_t{0},
+      d.cipher,
+      int64_t{0},
+      int64_t{0}
+    );
+  }
 }
 
 /// XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
@@ -595,18 +660,18 @@ template <typename M = AlVal>
   );
 }
 
-/// Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
+/// Encrypt one TLSInnerPlaintext using the negotiated cipher's SecretSlot (or legacy key) and outer header as AAD.
 // effects: !io
 [[nodiscard]] bool tls_record_write(int64_t fd, GrpcTlsDir d, int64_t typ, std::string body, int64_t until) {
   if ((!tls_dir_live(d)) ||
-    tls_dir_count_ge(d, tls::acr_tls_record_limit(al_len(d.key), nullptr))) {
+    tls_dir_count_ge(d, tls::acr_tls_record_limit(tls_dir_klen(d), nullptr))) {
     return false;
   } else {
-    const auto key = d.key;
     const auto nonce = tls_dir_nonce(d);
     const auto header = al_cat(al_bytes_byte(int64_t{23}), gc::u16_be(int64_t{771}), gc::u16_be(al_fx_add(al_len(body), int64_t{17})));
     const auto inner = al_cat(body, al_bytes_byte(typ));
-    const auto wire = al_cat(header, tpq::tls_record_seal(key, nonce, header, inner));
+    const auto ct = al_if((d.key_slot > int64_t{0}), [&]() { return tpq::tls_slot_seal(d.cipher, d.key_slot, nonce, header, inner); }, [&]() { return tpq::tls_record_seal(d.key, nonce, header, inner); });
+    const auto wire = al_cat(header, ct);
     const auto left = tls_left(until);
     return ((!(left == int64_t{0})) && al_equal(net::acr_tcp_write_opt(fd, wire, left), al_len(wire)));
   }
@@ -690,7 +755,7 @@ template <typename M = AlVal>
 [[nodiscard]] std::optional<std::pair<std::pair<int64_t, std::string>, std::string>> tls_record_read(int64_t fd, GrpcTlsDir d, std::string raw, int64_t until) {
   const auto buf = [&]() -> AlVal {
     if (tls_dir_live(d) &&
-      (!(tls_dir_count_ge(d, tls::acr_tls_record_limit(al_len(d.key), true))))) {
+      (!(tls_dir_count_ge(d, tls::acr_tls_record_limit(tls_dir_klen(d), true))))) {
       return tls_fill(fd, raw, int64_t{5}, until);
     } else {
       return nullptr;
@@ -708,9 +773,8 @@ template <typename M = AlVal>
     } else {
       const auto header = al_sub(all, int64_t{0}, int64_t{5});
       const auto wire = al_sub(all, int64_t{5}, al_fx_add(int64_t{5}, n));
-      const auto key = d.key;
       const auto nonce = tls_dir_nonce(d);
-      const auto inner = tpq::tls_record_open(key, nonce, header, wire);
+      const auto inner = al_if((d.key_slot > int64_t{0}), [&]() { return tpq::tls_slot_open(d.cipher, d.key_slot, nonce, header, wire); }, [&]() { return tpq::tls_record_open(d.key, nonce, header, wire); });
       const auto rec = al_if(al_is_null(inner), [&]() { return nullptr; }, [&]() { return tls_inner(inner, al_fx_sub(al_len(inner), int64_t{1})); });
       if (al_is_null(rec)) {
         return std::nullopt;
@@ -878,18 +942,18 @@ template <typename M = AlVal>
     if (const auto* xar_v = al_get_if<GrpcTlsPeerUpdated>(xar_m)) {
       (void)xar_v;
       const auto next = tls_write_update(fd, d, false, until);
-      if (al_is_null(next)) {
-        return std::nullopt;
-      } else {
-        return tls_write_owed(fd, (*next), until);
+      const auto res = al_if(al_is_null(next), [&]() { return nullptr; }, [&]() { return tls_write_owed(fd, (*next), until); });
+      if ((!al_is_null(next)) && al_is_null(res)) {
+        (void)(tls_dir_wipe_bang((*next)));
       }
+      return res;
     }
     return std::nullopt;
   }
 }
 
 /// Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
-/// KeyUpdate before a key reaches its record budget.
+/// KeyUpdate before a key reaches its record budget; wipe any rotated slots before returning nil on failure.
 // local
 // effects: (!io !actors)
 [[nodiscard]] std::optional<GrpcTlsDir> tls_write_data(int64_t fd, GrpcTlsDir d, std::string data, int64_t off, int64_t until) {
@@ -898,12 +962,32 @@ template <typename M = AlVal>
   } else {
     const auto end = gc::imin(al_len(data), al_fx_add(off, int64_t{16384}));
     const auto owed = tls_write_owed(fd, d, until);
-    const auto ready = al_if((al_is_null(owed) || (!tls_dir_tx_full((*owed)))), [&]() { return owed; }, [&]() { return tls_write_update(fd, (*owed), false, until); });
-    if ((!al_is_null(ready)) &&
-      tls_record_write(fd, ready, int64_t{23}, al_sub(data, off, end), until)) {
-      return tls_write_data(fd, tls_dir_next(ready), data, end, until);
-    } else {
+    const auto ready = [&]() -> AlVal {
+      if (al_is_null(owed) || (!tls_dir_tx_full((*owed)))) {
+        return owed;
+      } else {
+        const auto r = tls_write_update(fd, (*owed), false, until);
+        if (al_is_null(r)) {
+          (void)(tls_dir_wipe_bang((*owed)));
+          return nullptr;
+        } else {
+          return r;
+        }
+      }
+    }();
+    if (al_is_null(ready)) {
       return std::nullopt;
+    } else if (!(tls_record_write(fd, ready, int64_t{23}, al_sub(data, off, end), until))) {
+      (void)(tls_dir_wipe_bang(ready));
+      return std::nullopt;
+    } else {
+      const auto res = tls_write_data(fd, tls_dir_next(ready), data, end, until);
+      if (al_is_null(res)) {
+        (void)(tls_dir_wipe_bang(ready));
+        return std::nullopt;
+      } else {
+        return al_narrow<std::optional<GrpcTlsDir>>(res);
+      }
     }
   }
 }
@@ -917,6 +1001,7 @@ template <typename M = AlVal>
   const auto xar_msg = al_recv(); // recv-match
   if (false) {
     const auto next = al_if(al_is_null(d), [&]() { return nullptr; }, [&]() { return tls_write_data(fd, (*d), data, int64_t{0}, tls_until(ms)); });
+    [[maybe_unused]] const auto _w = al_if(((!al_is_null(d)) && al_is_null(next)), [&]() { return tls_dir_wipe_bang((*d)); }, [&]() { return nullptr; });
     const auto done = al_if((al_is_null(d) || (!al_is_null(next))), [&]() { return closed; }, [&]() { return net::acr_tcp_close(fd); });
     if (grpc_send(
       reply,
@@ -930,6 +1015,7 @@ template <typename M = AlVal>
       if (al_is_null(next)) {
         (void)(nullptr);
       } else {
+        (void)(tls_dir_wipe_bang(next));
         (void)(net::acr_tcp_close(fd));
       }
       return al_sym("reply-failed");
@@ -959,6 +1045,7 @@ template <typename M = AlVal>
           gc::u16_be(int64_t{256}),
           tls_until(int64_t{500})
         ));
+        (void)(tls_dir_wipe_bang((*d)));
         return net::acr_tcp_close(fd);
       }
     }();
@@ -980,6 +1067,9 @@ template <typename M = AlVal>
     return tls_writer_loop(fd, std::nullopt, closed);
   } else {
     const auto next = tls_write_update(fd, (*d), request, tls_until(int64_t{1500}));
+    if (al_is_null(next)) {
+      (void)(tls_dir_wipe_bang((*d)));
+    }
     return tls_writer_loop(
       fd,
       next,
@@ -1062,7 +1152,7 @@ template <typename M = AlVal>
       if (al_is_null(up)) {
         return std::nullopt;
       } else {
-        return tls_read_data(
+        const auto r2 = tls_read_data(
           fd,
           al_head(up),
           rest,
@@ -1072,6 +1162,12 @@ template <typename M = AlVal>
           al_tail(up),
           al_fx_sub(budget, int64_t{1})
         );
+        if (al_is_null(r2)) {
+          (void)(tls_dir_wipe_bang(al_head(up)));
+          return std::nullopt;
+        } else {
+          return al_narrow<std::optional<std::tuple<GrpcTlsDir, std::string, std::string>>>(r2);
+        }
       }
     } else if (!(p.have == int64_t{0})) {
       return std::nullopt;
@@ -1112,6 +1208,7 @@ template <typename M = AlVal>
       }
     }();
     if (al_is_null(r) || (al_len(al_at_c<1>(r)) == int64_t{0})) {
+      (void)(tls_dir_wipe_bang(d));
       if (al_is_null(r)) {
         (void)(net::acr_tcp_close(fd));
       }
@@ -1130,11 +1227,13 @@ template <typename M = AlVal>
       if (grpc_send(reply, h2::h2trreadres(me, al_sub(data, int64_t{0}, take)))) {
         return tls_reader_loop(fd, al_at_c<0>(r), al_sub(data, take, n), al_at_c<2>(r), client, writer);
       } else {
+        (void)(tls_dir_wipe_bang(al_at_c<0>(r)));
         return al_sym("reply-failed");
       }
     }
   }
   if (false) {
+    (void)(tls_dir_wipe_bang(d));
     (void)(grpc_send(reply, h2::h2trcloseres(me, true)));
     return al_sym("closed");
   }
@@ -1157,6 +1256,8 @@ template <typename M = AlVal>
       }, nullptr);
     });
     if (!(al_is_vec(w) && al_eq(al_at_c<0>(w), al_sym("ok")))) {
+      (void)(tls_dir_wipe_bang(out));
+      (void)(tls_dir_wipe_bang(in));
       (void)(net::acr_tcp_close(fd));
       return nullptr;
     } else {
@@ -1168,6 +1269,8 @@ template <typename M = AlVal>
         }, nullptr);
       });
       if (!(al_is_vec(r) && al_eq(al_at_c<0>(r), al_sym("ok")))) {
+        (void)(tls_dir_wipe_bang(out));
+        (void)(tls_dir_wipe_bang(in));
         (void)(net::acr_tcp_close(fd));
         (void)(sup::exit_actor(w_cmd, al_sym("kill")));
         return nullptr;
@@ -1193,13 +1296,34 @@ template <typename M = AlVal>
     } else {
       (void)(owned);
       if (false) {
-        const auto c = make_grpctlsdir(cs, ck, ci, al_at_c<1>(cq), al_at_c<2>(cq));
-        const auto s = make_grpctlsdir(ss, sk, si, al_at_c<1>(sq), al_at_c<2>(sq));
+        const auto sl = tls::acr_tls_dir_slots(owned);
+        const auto c = make_grpctlsdir(
+          cs,
+          ck,
+          ci,
+          al_at_c<1>(cq),
+          al_at_c<2>(cq),
+          al_at_c<0>(sl),
+          al_at_c<1>(sl),
+          al_at_c<3>(sl)
+        );
+        const auto s = make_grpctlsdir(
+          ss,
+          sk,
+          si,
+          al_at_c<1>(sq),
+          al_at_c<2>(sq),
+          al_at_c<0>(sl),
+          al_at_c<2>(sl),
+          al_at_c<4>(sl)
+        );
         const auto raw = tls::acr_tls_read_ahead(owned);
         const auto out = al_if(al_truthy(client), [&]() { return c; }, [&]() { return s; });
         const auto in = al_if(al_truthy(client), [&]() { return s; }, [&]() { return c; });
         const auto ready = al_if(al_truthy(tls::acr_tls_update_owed(owned)), [&]() { return tls_write_update(fd, out, false, tls_until(int64_t{1500})); }, [&]() { return out; });
         if (al_is_null(ready)) {
+          (void)(tls_dir_wipe_bang(out));
+          (void)(tls_dir_wipe_bang(in));
           (void)(net::acr_tcp_close(fd));
           return nullptr;
         } else {

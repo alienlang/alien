@@ -2083,10 +2083,20 @@ private fun xaAirRtW1dAeadCcBuiltins(): Any? {
             ),
             listOf("store", "i64", "ctx", 64L, "isdec"),
             listOf("store", "i64", "ctx", 72L, listOf("ptr->i64", "otk")),
-            listOf("store", "i64", "ctx", 80L, listOf("call", "rt_w1d_aead_hw_flags")),
             listOf(
                 "let",
-                listOf(listOf("rc", "i64", listOf("call", "rt_aead_chacha20_avx2", listOf("ptr->i64", "ctx")))),
+                listOf(listOf("fl", "i64", listOf("call", "rt_w1d_aead_hw_flags")), listOf("rc", "i64", -1L)),
+                listOf("store", "i64", "ctx", 80L, "fl"),
+                listOf(
+                    "if",
+                    listOf("!=", listOf("and", "fl", 16L), 0L),
+                    listOf("set!", "rc", listOf("call", "rt_aead_chacha20_avx512", listOf("ptr->i64", "ctx")))
+                ),
+                listOf(
+                    "if",
+                    listOf("<", "rc", 0L),
+                    listOf("set!", "rc", listOf("call", "rt_aead_chacha20_avx2", listOf("ptr->i64", "ctx")))
+                ),
                 listOf("store", "i64", "otk", 0L, 0L),
                 listOf("store", "i64", "otk", 8L, 0L),
                 listOf("store", "i64", "otk", 16L, 0L),
@@ -5288,15 +5298,32 @@ private fun xaAirRtW1dSha512Drivers(): Any? {
                 "let",
                 listOf(
                     listOf("kp", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sha512_k")))),
+                    listOf("fl", "i64", listOf("call", "rt_w1d_sha512_hw_flags")),
                     listOf("i", "i64", 0L)
                 ),
                 listOf(
                     "if",
+                    listOf("and", listOf(">", "n", 0L), listOf("!=", listOf("and", "fl", 4L), 0L)),
                     listOf(
-                        "and",
-                        listOf(">", "n", 0L),
-                        listOf("!=", listOf("and", listOf("call", "rt_w1d_sha512_hw_flags"), 2L), 0L)
-                    ),
+                        "if",
+                        listOf(
+                            "==",
+                            listOf(
+                                "call",
+                                "rt_sha512_blocks_avx512",
+                                listOf("ptr->i64", "st"),
+                                "blk",
+                                "n",
+                                listOf("ptr->i64", "kp")
+                            ),
+                            1L
+                        ),
+                        listOf("set!", "i", "n")
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf("and", listOf("<", "i", "n"), listOf("!=", listOf("and", "fl", 2L), 0L)),
                     listOf(
                         "if",
                         listOf(
@@ -8967,255 +8994,258 @@ fun xaAirRtW1dEccRoutines(): Any? {
     )
 }
 
-// Portable stubs for the 21 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+// Portable stubs for the 24 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 fun xaAirRtW1dAeadNonx64Stubs(): Any? {
-    return listOf(
+    return xaAppendFast(
+        xaAirRtW1dSimdX64Stubs(),
         listOf(
-            "routine",
-            "rt_sha512_hw_probe",
-            listOf(listOf("dummy", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 1L)
-        ),
-        listOf(
-            "routine",
-            "rt_sha512_blocks_hw",
-            listOf(listOf("st", "i64"), listOf("blk", "i64"), listOf("n", "i64"), listOf("kp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_hw_probe",
-            listOf(listOf("dummy", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 1L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_aes128_ecb_hw",
-            listOf(listOf("ctx", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_aes128_gcm_hw",
-            listOf(listOf("ctx", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_aes256_gcm_hw",
-            listOf(listOf("ctx", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_chacha20_avx2",
-            listOf(listOf("ctx", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_pqc_hw_probe",
-            listOf(listOf("dummy", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 1L)
-        ),
-        listOf(
-            "routine",
-            "rt_keccak4x_hw",
-            listOf(listOf("stp", "i64"), listOf("rcp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_keccak1x_hw",
-            listOf(listOf("stp", "i64"), listOf("rcp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_ntt_avx2",
-            listOf(listOf("vp", "i64"), listOf("mode", "i64"), listOf("zt", "i64"), listOf("aux", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_pqmul_avx2",
             listOf(
-                listOf("dp", "i64"),
-                listOf("ap", "i64"),
-                listOf("bp", "i64"),
-                listOf("ctl", "i64"),
-                listOf("asb", "i64"),
-                listOf("zt", "i64")
+                "routine",
+                "rt_sha512_hw_probe",
+                listOf(listOf("dummy", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 1L)
             ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_ecc_hw_probe",
-            listOf(listOf("dummy", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 1L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_mul_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_sq_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("n", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_mont_mul_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_mont_sq_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("n", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_add_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_sub_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_add_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_sub_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_dbl_hw",
-            listOf(listOf("pp", "i64"), listOf("cnt", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_madd_hw",
-            listOf(listOf("pp", "i64"), listOf("qp", "i64"), listOf("neg", "i64"), listOf("rp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_ed_dbl_hw",
-            listOf(listOf("pp", "i64"), listOf("cnt", "i64"), listOf("wt", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_ed_add_hw",
-            listOf(listOf("pp", "i64"), listOf("qp", "i64"), listOf("neg", "i64"), listOf("fl", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_ecc_lookup_hw",
             listOf(
-                listOf("dp", "i64"),
-                listOf("tp", "i64"),
-                listOf("c", "i64"),
-                listOf("e", "i64"),
-                listOf("k", "i64")
+                "routine",
+                "rt_sha512_blocks_hw",
+                listOf(listOf("st", "i64"), listOf("blk", "i64"), listOf("n", "i64"), listOf("kp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
             ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
+            listOf(
+                "routine",
+                "rt_aead_hw_probe",
+                listOf(listOf("dummy", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 1L)
+            ),
+            listOf(
+                "routine",
+                "rt_aead_aes128_ecb_hw",
+                listOf(listOf("ctx", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_aead_aes128_gcm_hw",
+                listOf(listOf("ctx", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_aead_aes256_gcm_hw",
+                listOf(listOf("ctx", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_aead_chacha20_avx2",
+                listOf(listOf("ctx", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_pqc_hw_probe",
+                listOf(listOf("dummy", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 1L)
+            ),
+            listOf(
+                "routine",
+                "rt_keccak4x_hw",
+                listOf(listOf("stp", "i64"), listOf("rcp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_keccak1x_hw",
+                listOf(listOf("stp", "i64"), listOf("rcp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_ntt_avx2",
+                listOf(listOf("vp", "i64"), listOf("mode", "i64"), listOf("zt", "i64"), listOf("aux", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_pqmul_avx2",
+                listOf(
+                    listOf("dp", "i64"),
+                    listOf("ap", "i64"),
+                    listOf("bp", "i64"),
+                    listOf("ctl", "i64"),
+                    listOf("asb", "i64"),
+                    listOf("zt", "i64")
+                ),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_ecc_hw_probe",
+                listOf(listOf("dummy", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 1L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_mul_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_sq_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("n", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_mont_mul_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_mont_sq_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("n", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_add_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_sub_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_add_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_sub_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_dbl_hw",
+                listOf(listOf("pp", "i64"), listOf("cnt", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_madd_hw",
+                listOf(listOf("pp", "i64"), listOf("qp", "i64"), listOf("neg", "i64"), listOf("rp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_ed_dbl_hw",
+                listOf(listOf("pp", "i64"), listOf("cnt", "i64"), listOf("wt", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_ed_add_hw",
+                listOf(listOf("pp", "i64"), listOf("qp", "i64"), listOf("neg", "i64"), listOf("fl", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_ecc_lookup_hw",
+                listOf(
+                    listOf("dp", "i64"),
+                    listOf("tp", "i64"),
+                    listOf("c", "i64"),
+                    listOf("e", "i64"),
+                    listOf("k", "i64")
+                ),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            )
         )
     )
 }
@@ -9224,253 +9254,256 @@ fun xaAirRtW1dAeadNonx64Stubs(): Any? {
 // hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
 // with the builtins that call them).
 fun xaAirRtW1dAeadA64Stubs(): Any? {
-    return listOf(
+    return xaAppendFast(
+        xaAirRtW1dSimdX64Stubs(),
         listOf(
-            "routine",
-            "rt_sha512_hw_probe",
-            listOf(listOf("dummy", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 1L)
-        ),
-        listOf(
-            "routine",
-            "rt_sha512_blocks_hw",
-            listOf(listOf("st", "i64"), listOf("blk", "i64"), listOf("n", "i64"), listOf("kp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_hw_probe",
-            listOf(listOf("dummy", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 1L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_aes128_ecb_hw",
-            listOf(listOf("ctx", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_aes128_gcm_hw",
-            listOf(listOf("ctx", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_aes256_gcm_hw",
-            listOf(listOf("ctx", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_aead_chacha20_avx2",
-            listOf(listOf("ctx", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_pqc_hw_probe",
-            listOf(listOf("dummy", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 1L)
-        ),
-        listOf(
-            "routine",
-            "rt_keccak4x_hw",
-            listOf(listOf("stp", "i64"), listOf("rcp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_keccak1x_hw",
-            listOf(listOf("stp", "i64"), listOf("rcp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_ntt_avx2",
-            listOf(listOf("vp", "i64"), listOf("mode", "i64"), listOf("zt", "i64"), listOf("aux", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_pqmul_avx2",
             listOf(
-                listOf("dp", "i64"),
-                listOf("ap", "i64"),
-                listOf("bp", "i64"),
-                listOf("ctl", "i64"),
-                listOf("asb", "i64"),
-                listOf("zt", "i64")
+                "routine",
+                "rt_sha512_hw_probe",
+                listOf(listOf("dummy", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 1L)
             ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_ecc_hw_probe",
-            listOf(listOf("dummy", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 1L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_mul_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_sq_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("n", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_mont_mul_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_mont_sq_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("n", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_add_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_sub_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_add_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_sub_hw",
-            listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_dbl_hw",
-            listOf(listOf("pp", "i64"), listOf("cnt", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_p256_madd_hw",
-            listOf(listOf("pp", "i64"), listOf("qp", "i64"), listOf("neg", "i64"), listOf("rp", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_ed_dbl_hw",
-            listOf(listOf("pp", "i64"), listOf("cnt", "i64"), listOf("wt", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_fe25519_ed_add_hw",
-            listOf(listOf("pp", "i64"), listOf("qp", "i64"), listOf("neg", "i64"), listOf("fl", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
-        ),
-        listOf(
-            "routine",
-            "rt_ecc_lookup_hw",
             listOf(
-                listOf("dp", "i64"),
-                listOf("tp", "i64"),
-                listOf("c", "i64"),
-                listOf("e", "i64"),
-                listOf("k", "i64")
+                "routine",
+                "rt_sha512_blocks_hw",
+                listOf(listOf("st", "i64"), listOf("blk", "i64"), listOf("n", "i64"), listOf("kp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 0L)
             ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("ret", 0L)
+            listOf(
+                "routine",
+                "rt_aead_hw_probe",
+                listOf(listOf("dummy", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 1L)
+            ),
+            listOf(
+                "routine",
+                "rt_aead_aes128_ecb_hw",
+                listOf(listOf("ctx", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_aead_aes128_gcm_hw",
+                listOf(listOf("ctx", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_aead_aes256_gcm_hw",
+                listOf(listOf("ctx", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_aead_chacha20_avx2",
+                listOf(listOf("ctx", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_pqc_hw_probe",
+                listOf(listOf("dummy", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 1L)
+            ),
+            listOf(
+                "routine",
+                "rt_keccak4x_hw",
+                listOf(listOf("stp", "i64"), listOf("rcp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_keccak1x_hw",
+                listOf(listOf("stp", "i64"), listOf("rcp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_ntt_avx2",
+                listOf(listOf("vp", "i64"), listOf("mode", "i64"), listOf("zt", "i64"), listOf("aux", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_pqmul_avx2",
+                listOf(
+                    listOf("dp", "i64"),
+                    listOf("ap", "i64"),
+                    listOf("bp", "i64"),
+                    listOf("ctl", "i64"),
+                    listOf("asb", "i64"),
+                    listOf("zt", "i64")
+                ),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_ecc_hw_probe",
+                listOf(listOf("dummy", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 1L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_mul_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_sq_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("n", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_mont_mul_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_mont_sq_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("n", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_add_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_sub_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_add_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_sub_hw",
+                listOf(listOf("dp", "i64"), listOf("ap", "i64"), listOf("bp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_dbl_hw",
+                listOf(listOf("pp", "i64"), listOf("cnt", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_p256_madd_hw",
+                listOf(listOf("pp", "i64"), listOf("qp", "i64"), listOf("neg", "i64"), listOf("rp", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_ed_dbl_hw",
+                listOf(listOf("pp", "i64"), listOf("cnt", "i64"), listOf("wt", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_fe25519_ed_add_hw",
+                listOf(listOf("pp", "i64"), listOf("qp", "i64"), listOf("neg", "i64"), listOf("fl", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            ),
+            listOf(
+                "routine",
+                "rt_ecc_lookup_hw",
+                listOf(
+                    listOf("dp", "i64"),
+                    listOf("tp", "i64"),
+                    listOf("c", "i64"),
+                    listOf("e", "i64"),
+                    listOf("k", "i64")
+                ),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("ret", 0L)
+            )
         )
     )
 }
