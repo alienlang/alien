@@ -103,12 +103,12 @@ a64_vectors:
   stp   x10, x11, [sp, #256]
 .endm
 
-/* Synchronous EL0 entry (SVC #0): zero X5..X18 (including X8) on return, preserve X19..X30 */
+/* Synchronous EL0 entry (SVC #0 vs fault): zero X5..X18 (including X8) on return, preserve X19..X30 */
 .Lel0_sync:
   SAVE_EL0_FRAME
   mov   x0, sp
   mrs   x1, esr_el1
-  bl    a64_handle_svc
+  bl    a64_handle_el0_sync
   ldp   x10, x11, [sp, #256]
   msr   elr_el1, x10
   msr   spsr_el1, x11
@@ -168,19 +168,79 @@ a64_vectors:
   add   sp, sp, #272
   eret
 
+/* Asynchronous EL1 IRQ: save caller-saved registers, ack/EOI via a64_handle_irq, restore, eret */
 .Lel1_irq:
+  sub   sp, sp, #192
+  stp   x0,  x1,  [sp, #0]
+  stp   x2,  x3,  [sp, #16]
+  stp   x4,  x5,  [sp, #32]
+  stp   x6,  x7,  [sp, #48]
+  stp   x8,  x9,  [sp, #64]
+  stp   x10, x11, [sp, #80]
+  stp   x12, x13, [sp, #96]
+  stp   x14, x15, [sp, #112]
+  stp   x16, x17, [sp, #128]
+  stp   x18, x29, [sp, #144]
+  mrs   x9,  elr_el1
+  mrs   x10, spsr_el1
+  stp   x30, x9,  [sp, #160]
+  str   x10,      [sp, #176]
+  mov   x0, xzr
+  bl    a64_handle_irq
+  ldr   x10,      [sp, #176]
+  ldp   x30, x9,  [sp, #160]
+  msr   elr_el1, x9
+  msr   spsr_el1, x10
+  ldp   x18, x29, [sp, #144]
+  ldp   x16, x17, [sp, #128]
+  ldp   x14, x15, [sp, #112]
+  ldp   x12, x13, [sp, #96]
+  ldp   x10, x11, [sp, #80]
+  ldp   x8,  x9,  [sp, #64]
+  ldp   x6,  x7,  [sp, #48]
+  ldp   x4,  x5,  [sp, #32]
+  ldp   x2,  x3,  [sp, #16]
+  ldp   x0,  x1,  [sp, #0]
+  add   sp, sp, #192
   eret
 
+/* EL1 synchronous fault: redirect faulting a64_copy_from_user_safe load to .Lcfu_fault, else halt */
 .Lel1_sync_fault:
+  stp   x9, x10, [sp, #-16]!
+  mrs   x9, elr_el1
+  adrp  x10, .Lcfu_load_inst
+  add   x10, x10, :lo12:.Lcfu_load_inst
+  cmp   x9, x10
+  b.ne  .Lel1_sync_halt
+  adrp  x10, .Lcfu_fault
+  add   x10, x10, :lo12:.Lcfu_fault
+  msr   elr_el1, x10
+  ldp   x9, x10, [sp], #16
+  eret
+.Lel1_sync_halt:
+  ldp   x9, x10, [sp], #16
+.Lel1_sync_spin:
   wfe
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_spin
 
-/* PAN-bracketed EL0 byte copy: int64_t a64_copy_from_user_safe(void *dst, const void *usrc, uint64_t n) */
+/* Bounds-checked, PAN-safe EL0 byte copy using unprivileged ldtrb with EL1 fault fixup:
+ * int64_t a64_copy_from_user_safe(void *dst, const void *usrc, uint64_t n) */
 a64_copy_from_user_safe:
   cbz   x2, .Lcfu_ok
-  msr   pan, #0
+  /* Enforce [usrc, usrc + n) subset of [A64_U_LO=0x40000000, A64_U_HI=0x40200000) without overflow */
+  movz  x4, #0x4000, lsl #16
+  cmp   x1, x4
+  b.lo  .Lcfu_fault
+  movz  x5, #0x4020, lsl #16
+  cmp   x1, x5
+  b.hs  .Lcfu_fault
+  sub   x5, x5, x1
+  cmp   x2, x5
+  b.hi  .Lcfu_fault
 .Lcfu_loop:
-  ldrb  w3, [x1], #1
+.Lcfu_load_inst:
+  ldtrb w3, [x1]
+  add   x1, x1, #1
   strb  w3, [x0], #1
   subs  x2, x2, #1
   b.ne  .Lcfu_loop
