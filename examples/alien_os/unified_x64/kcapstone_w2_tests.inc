@@ -662,7 +662,9 @@ static _Noreturn void w2_test_neg5_nogesture(void) {
         err1 != CAP_ERR_PERM)
         test_fail("neg5f_rep2", (i64)err1);
 
-    /* (4) Real KEY_E gesture token #2 -> kill ap_s & respawn ap2_s (new dom_gen) -> wrong generation denied! */
+    /* (4) Real KEY_E gesture token #2 -> kill ap_s & respawn ap2_s (new dom_gen) -> ap2_s SUBMIT_DL moves focus
+     *     to ap2_s's new generation (Group 2 is harmless KEY_A, so no new gesture token is minted), then ap2_s tries
+     *     to redeem gtok2 minted for gen N -> denied strictly by Finding-1's generation/focus-change guard! */
     if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, dl_ok, sizeof dl_ok, 557ull, 0, &derr) < 0 ||
         derr != CAP_ERR_OK)
         test_fail("neg5f_dl2", (i64)derr);
@@ -681,17 +683,20 @@ static _Noreturn void w2_test_neg5_nogesture(void) {
     while (capstone_reaper_step()) {
     }
     unsigned ap2_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, dl_ok, sizeof dl_ok, 559ull, 0, &derr) < 0 ||
+        derr != CAP_ERR_OK)
+        test_fail("neg5f_dl2_refocus", (i64)derr);
     p64(creq, 0, gtok2);
-    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 559ull, 0, &err1) < 0 ||
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 560ull, 0, &err1) < 0 ||
         err1 != CAP_ERR_PERM)
         test_fail("neg5f_wrong_gen", (i64)err1);
 
     /* (5) Real KEY_E gesture token #3 -> wait > GESTURE_TTL_MS (5000 ms) -> stale TTL denied! */
-    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, dl_ok, sizeof dl_ok, 560ull, 0, &derr) < 0 ||
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, dl_ok, sizeof dl_ok, 561ull, 0, &derr) < 0 ||
         derr != CAP_ERR_OK)
         test_fail("neg5f_dl3", (i64)derr);
     gpva = 0;
-    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_POLL_GESTURE, poll_pl, 8, 561ull, &gpva, &gerr) < 0 ||
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_POLL_GESTURE, poll_pl, 8, 562ull, &gpva, &gerr) < 0 ||
         gerr != CAP_ERR_OK || !gpva)
         test_fail("neg5f_poll3", (i64)gerr);
     if (!dom_copy_from_user(ap2_s, gbuf, gpva + 72, 16)) test_fail("neg5f_gcp3", -1);
@@ -701,16 +706,35 @@ static _Noreturn void w2_test_neg5_nogesture(void) {
 
     test_spin_ms(5100);
     p64(creq, 0, gtok3);
-    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 562ull, 0, &err1) < 0 ||
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 563ull, 0, &err1) < 0 ||
         err1 != CAP_ERR_PERM)
         test_fail("neg5f_stale_ttl", (i64)err1);
+
+    /* (6) Real KEY_E gesture token #4 -> inject kernel input ring overflow -> redemption denied! */
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, dl_ok, sizeof dl_ok, 564ull, 0, &derr) < 0 ||
+        derr != CAP_ERR_OK)
+        test_fail("neg5f_dl4", (i64)derr);
+    gpva = 0;
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_POLL_GESTURE, poll_pl, 8, 565ull, &gpva, &gerr) < 0 ||
+        gerr != CAP_ERR_OK || !gpva)
+        test_fail("neg5f_poll4", (i64)gerr);
+    if (!dom_copy_from_user(ap2_s, gbuf, gpva + 72, 16)) test_fail("neg5f_gcp4", -1);
+    (void)sys_mem_cap(ap2_s, SYS_MEM_UNMAP, gpva, 1);
+    u64 gtok4 = g64(gbuf, 0);
+    if (gtok4 <= gtok3) test_fail("neg5f_gtok4", (i64)gtok4);
+
+    capstone_inp_test_inject_overflow();
+    p64(creq, 0, gtok4);
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 566ull, 0, &err1) < 0 ||
+        err1 != CAP_ERR_PERM)
+        test_fail("neg5f_overflow", (i64)err1);
 
     test_stop_smp_timer();
     /* Verify zero overlay pixels were painted into G_DMA_GPU_OVL across all denied attempts. */
     for (u32 i = 0; i < VGPU_W * VGPU_OVL_H; ++i)
         if (g32(ovl, (u64)i * 4ull) != 0u) test_fail("neg5f_ovl_nonzero", (i64)i);
 
-    print("CAPSTONE_NEG5_NOGESTURE_OK init_zero=1 zero_tok=1 forged_tok=1 replay=1 wrong_gen=1 stale_ttl=1 zero_ovl=1\n");
+    print("CAPSTONE_NEG5_NOGESTURE_OK init_zero=1 zero_tok=1 forged_tok=1 replay=1 wrong_gen=1 stale_ttl=1 overflow=1 zero_ovl=1\n");
     poweroff(0);
 }
 

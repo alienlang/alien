@@ -796,10 +796,12 @@
                            (list "--capstone-test" "neg5_nogesture"
                                  "--input-event" "1:18:1" "--input-event" "1:18:0"
                                  "--input-event" "1:18:1" "--input-event" "1:18:0"
+                                 "--input-event" "1:30:1" "--input-event" "1:30:0"
+                                 "--input-event" "1:18:1" "--input-event" "1:18:0"
                                  "--input-event" "1:18:1" "--input-event" "1:18:0")))
          (st6 (report (and (fx= (at r6 0) 0)
-                           (has-sub (at r6 1) "CAPSTONE_NEG5_NOGESTURE_OK init_zero=1 zero_tok=1 forged_tok=1 replay=1 wrong_gen=1 stale_ttl=1 zero_ovl=1"))
-                      "NEG-5(F): init-zero, missing/forged/replayed/wrong-gen/stale-TTL Root 10 gesture -> Root 12 denial"
+                           (has-sub (at r6 1) "CAPSTONE_NEG5_NOGESTURE_OK init_zero=1 zero_tok=1 forged_tok=1 replay=1 wrong_gen=1 stale_ttl=1 overflow=1 zero_ovl=1"))
+                      "NEG-5(F): init-zero, missing/forged/replayed/wrong-gen-after-refocus/stale-TTL/overflow Root 10 gesture -> Root 12 denial"
                       (if (fx= (at r6 0) 0) "" (cat (s/trim (at r6 1)) " / " (why r6))))))
     (list st1 st2 st2p st3 st4 st5 st6)))
 
