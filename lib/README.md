@@ -1,6 +1,6 @@
 # Alien Opt-In Library Tier (`lib/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to opt-in library packages"*), `lib/` provides an **opt-in package tier** (242 documented package entries: 234 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, particle fluids and deformable-body physics, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 8 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to opt-in library packages"*), `lib/` provides an **opt-in package tier** (243 documented package entries: 234 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, particle fluids and deformable-body physics, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 9 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -2516,6 +2516,10 @@ Additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alie
   - **File:** [`san_probe.aln`](san_probe.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)
   - **Role:** Cached sanitizer compiler probe: `probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`
+- **`prof`:**
+  - **File:** [`prof.aln`](prof.aln)
+  - **Capabilities (max):** `pure` (`--caps none --strict-types`)
+  - **Role:** Profile parsing (`--profile-json`/`--profile`/`--trace`/`--gc-stats`/folded/`perf script`), static ELF64 `BTBL` symbolization, hotspot/diff reports, and self-contained SVG flamegraphs for [`alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln)
 
 ### `suffix_array` ([`suffix_array.aln`](suffix_array.aln))
 
