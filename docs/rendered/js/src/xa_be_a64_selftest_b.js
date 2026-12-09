@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1807,6 +1807,109 @@ function xaBeA64Selftest() {
 }
 
 /**
+ * Verify AArch64 `raw-mv` peephole/liveness/RCS invariants: `(str-x 31 28 224)` after an unknown call must NEVER kill
+ * live `x1..x7` return lanes, enable `ret1-m` `fold-mov-cmp-br`, or narrow the RCS/peephole `ret` exit-live masks.
+ * Every case also runs the legacy (`raw-mv-p = nil`) path and requires it to differ, so no check passes vacuously.
+ */
+function xaBeA64RawMvPeepSelftest() {
+  const dceIr = [
+    [sym("lbl"), "rmv_dce"],
+    [sym("bl"), "xfn_rmv_callee"],
+    [sym("str-x"), 31n, 28n, 224n],
+    [sym("movz"), 1n, 5n, 0n],
+    [sym("movz"), 2n, 7n, 0n],
+    [sym("ret")]
+  ];
+  const dceRmv = xaBeA64PeepholeCoreSvEx(dceIr, -1000000000n, true, null, null, true);
+  const dceSv = xaBeA64PeepholeCoreSvEx(dceIr, -1000000000n, true, null, null, null);
+  const r1Ir = [
+    [sym("lbl"), "rmv_ret1"],
+    [sym("mov-rr"), 1n, 0n],
+    [sym("cmp-i"), 1n, 0n],
+    [sym("bcond"), "eq", 10n],
+    [sym("movz"), 1n, 9n, 0n],
+    [sym("ret")],
+    [sym("lbl"), 10n],
+    [sym("str-x"), 31n, 28n, 224n],
+    [sym("ret")]
+  ];
+  const r1Rmv = xaBeA64PeepholeCoreSvEx(r1Ir, -1000000000n, true, null, null, true);
+  const r1Sv = xaBeA64PeepholeCoreSvEx(r1Ir, -1000000000n, true, null, null, null);
+  const exIr = [
+    [sym("lbl"), "rmv_ex"],
+    [sym("bl"), "xfn_rmv_callee"],
+    [sym("str-x"), 31n, 28n, 224n],
+    [sym("ret")]
+  ];
+  const pbRmv = head(nth(
+    0n,
+    xaBeA64PeepSplitBlksEx(
+      exIr,
+      0n,
+      null,
+      null,
+      null,
+      0n,
+      0n,
+      477630463n,
+      477626369n,
+      null,
+      true,
+      null,
+      new Map(),
+      null
+    )
+  ));
+  const pbSv = head(nth(
+    0n,
+    xaBeA64PeepSplitBlksEx(
+      exIr,
+      0n,
+      null,
+      null,
+      null,
+      0n,
+      0n,
+      477630463n,
+      477626369n,
+      null,
+      null,
+      null,
+      new Map(),
+      null
+    )
+  ));
+  const rbRmv = head(head(xaBeA64RcsSplitBlksEx(exIr, 0n, null, null, null, 0n, 0n, 0n, null, true, new Map(), null)));
+  const rbSv = head(head(xaBeA64RcsSplitBlksEx(exIr, 0n, null, null, null, 0n, 0n, 0n, null, null, new Map(), null)));
+  return (
+    al_truthy(xaBeA64IrHasExactOpP(dceRmv, [sym("movz"), 1n, 5n, 0n]))
+      ? (
+        al_truthy(xaBeA64IrHasExactOpP(dceRmv, [sym("movz"), 2n, 7n, 0n]))
+          ? (
+            (!(al_truthy(xaBeA64IrHasExactOpP(dceSv, [sym("movz"), 1n, 5n, 0n]))))
+              ? (
+                al_truthy(xaBeA64IrHasExactOpP(r1Rmv, [sym("mov-rr"), 1n, 0n]))
+                  ? (
+                    al_bool((!(al_truthy(xaBeA64IrHasExactOpP(r1Sv, [sym("mov-rr"), 1n, 0n]))))) &&
+                    (
+                      al_bool((nth(5n, pbRmv) === 536346879n)) &&
+                      (
+                        al_bool((nth(5n, pbSv) === 536346625n)) &&
+                        (al_bool((nth(5n, rbRmv) === 536346879n)) && al_bool((nth(5n, rbSv) === 536346625n)))
+                      )
+                    )
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Check segment of `xa-be-a64-selftest`: Encoder bit-pattern spot checks
  * Evaluates bindings `_r16-pair` through `_e4d` in order and returns the list (lmod cmod0 fmap irs ir-arith ir-reg mfr mfn cas-ir) consumed by later checks.
  */
@@ -1821,6 +1924,11 @@ function xaBeA64SelftestEncoderBitPatternSpot() {
     al_truthy(xaBeA64R16BranchSelftest())
       ? true
       : (() => { throw new Error("a64 R16 branch range selftest failed"); })()
+  );
+  const _rawMvPeep = (
+    al_truthy(xaBeA64RawMvPeepSelftest())
+      ? true
+      : (() => { throw new Error("a64 raw-mv peephole selftest failed"); })()
   );
   const _acrBssCheck = (
     al_truthy(xaBeA64AcrBssSelftest())

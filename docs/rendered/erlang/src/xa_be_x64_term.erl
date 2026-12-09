@@ -4442,12 +4442,12 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
             case (not is_number(Op)) of
                 true -> al_cons(("non-integer opcode at #" ++ al_str(Idx)), Errs);
                 false -> case ((Op < 0) orelse
-                    (Op > 242) orelse
+                    (Op > 244) orelse
                     (Op =:= 146) orelse
                     (Op =:= 147) orelse
                     (Op =:= 149) orelse
                     (Op =:= 182)) of
-                    true -> al_cons(("opcode out of range 0..242 at #" ++ al_str(Idx)), Errs);
+                    true -> al_cons(("opcode out of range 0..244 at #" ++ al_str(Idx)), Errs);
                     false -> case (Op =:= 191) of
                         true -> case (al_null(al_cdr(Ins)) orelse
                             (al_null(al_cdr(al_cdr(Ins))) andalso
@@ -4679,7 +4679,7 @@ xa_be_x64_chk_one_inst_ext(Ins, Op, Idx, Errs) ->
                 true -> Errs;
                 false -> al_cons(("invalid rdrand/rdseed operand at #" ++ al_str(Idx)), Errs)
             end;
-            false -> case (((Op >= 227) andalso (Op =< 234)) orelse (Op =:= 237)) of
+            false -> case (((Op >= 227) andalso (Op =< 234)) orelse (Op =:= 237) orelse (Op =:= 243) orelse (Op =:= 244)) of
                 true -> case (al_truthy(xa_proper_list_p(Ins)) andalso (xa_list_len(Ins) =:= 1)) of
                     true -> Errs;
                     false -> al_cons(("unexpected operand on 0-arg ISA op at #" ++ al_str(Idx)), Errs)

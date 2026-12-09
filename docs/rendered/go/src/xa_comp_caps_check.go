@@ -2155,7 +2155,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 						(alEqual(argc, 4) &&
 							alTruthy(xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
 						(alEqual(argc, 5) &&
-							alTruthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) {
+							alTruthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))) {
 						return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
 					} else if (xaUqRoUpdIdx(bhn, argc) >= 0) {
 						return xaUqEvalRoUpd(bhn, args, xaUqRoUpdIdx(bhn, argc), env, dead, uid, kstk, state)

@@ -2615,7 +2615,7 @@ function xavT2StepTokX64(ins: unknown, idx: bigint, rmap: unknown, proSp: unknow
       const so = (tmap.has("sp") ? xavT2ParseFpOff((tmap.get("sp") ?? null)) : null);
       const t1 = ((dst === 5n) ? xavT2DropAllMem(mapKeys(tmap), mapDel(tmap, "sp")) : (al_truthy(fixnump(so)) ? mapPut(tmap, "sp", ("fp:" + al_str(al_wrap((so + 8n))))) : tmap));
       return mapPut(t1, ("g:" + al_str(dst)), ("inst:" + al_str(idx)));
-    } else if ((al_equal(op, 54n) || al_equal(op, 55n))) {
+    } else if ((al_equal(op, 54n) || al_equal(op, 55n) || al_equal(op, 243n) || al_equal(op, 244n))) {
       return xavT2StepTokX64Default(ins, idx, xavT2DropAllMem(mapKeys(tmap), mapDel(mapDel(tmap, "hclean"), "f64clean")));
     } else if ((al_equal(op, 4n) &&
       (xavListLen(ins) >= 3n) &&

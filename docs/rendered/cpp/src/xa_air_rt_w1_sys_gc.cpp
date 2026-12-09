@@ -1463,11 +1463,92 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         sexp(sexp(al_sym("depth"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-depth")))),
         sexp(
           al_sym("if"),
-          sexp(al_sym("u>="), al_sym("depth"), int64_t{64}),
+          sexp(al_sym("!="), al_sym("depth"), int64_t{0}),
           sexp(
             al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_err_arena_depth"),
-            sexp(al_sym("ret"))
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("u>="), al_sym("depth"), int64_t{64}),
+              sexp(
+                al_sym("progn"),
+                sexp(al_sym("call-void"), "rt_err_arena_depth"),
+                sexp(al_sym("ret"))
+              )
+            ),
+            sexp(
+              al_sym("let*"),
+              sexp(
+                sexp(al_sym("tc"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("base"))),
+                sexp(
+                  al_sym("ent"),
+                  al_sym("ptr"),
+                  sexp(
+                    al_sym("i64->ptr"),
+                    sexp(
+                      al_sym("+"),
+                      sexp(al_sym("+"), al_sym("tc"), int64_t{63424}),
+                      sexp(al_sym("shl"), al_sym("depth"), int64_t{5})
+                    )
+                  )
+                ),
+                sexp(al_sym("cur_hp"), al_sym("i64"), sexp(al_sym("hp-get"))),
+                sexp(
+                  al_sym("caller_fp"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), sexp(al_sym("fp-get"))),
+                    int64_t{0}
+                  )
+                )
+              ),
+              sexp(al_sym("store"), al_sym("i64"), al_sym("ent"), int64_t{0}, al_sym("cur_hp")),
+              sexp(
+                al_sym("store"),
+                al_sym("i64"),
+                al_sym("ent"),
+                int64_t{8},
+                sexp(
+                  al_sym("or"),
+                  sexp(
+                    al_sym("and"),
+                    sexp(
+                      al_sym("+"),
+                      sexp(al_sym("tc-load"), al_sym("gc-minor-cnt")),
+                      sexp(al_sym("tc-load"), al_sym("gc-major-cnt"))
+                    ),
+                    int64_t{4294967295LL}
+                  ),
+                  sexp(al_sym("shl"), sexp(al_sym("tc-load"), al_sym("remset-count")), int64_t{32})
+                )
+              ),
+              sexp(
+                al_sym("store"),
+                al_sym("i64"),
+                al_sym("ent"),
+                int64_t{16},
+                sexp(al_sym("shl"), sexp(al_sym("tc-load"), al_sym("catch-top")), int64_t{1})
+              ),
+              sexp(al_sym("store"), al_sym("i64"), al_sym("ent"), int64_t{24}, al_sym("caller_fp")),
+              sexp(al_sym("tc-store"), al_sym("arena-base"), al_sym("cur_hp")),
+              sexp(
+                al_sym("tc-store"),
+                al_sym("arena-depth"),
+                sexp(al_sym("+"), al_sym("depth"), int64_t{1})
+              ),
+              sexp(
+                al_sym("storex"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{72192})),
+                al_sym("depth"),
+                int64_t{8},
+                int64_t{0},
+                sexp(al_sym("tc-load"), al_sym("arena-epoch"))
+              ),
+              sexp(al_sym("tc-store"), al_sym("arena-epoch"), int64_t{0}),
+              sexp(al_sym("ret"))
+            )
           )
         ),
         sexp(
@@ -1476,12 +1557,8 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             sexp(al_sym("tc"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("base"))),
             sexp(
               al_sym("ent"),
-              al_sym("i64"),
-              sexp(
-                al_sym("+"),
-                sexp(al_sym("+"), al_sym("tc"), int64_t{63424}),
-                sexp(al_sym("shl"), al_sym("depth"), int64_t{5})
-              )
+              al_sym("ptr"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{63424}))
             ),
             sexp(al_sym("cur_hp"), al_sym("i64"), sexp(al_sym("hp-get"))),
             sexp(
@@ -1495,17 +1572,11 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               )
             )
           ),
+          sexp(al_sym("store"), al_sym("i64"), al_sym("ent"), int64_t{0}, al_sym("cur_hp")),
           sexp(
             al_sym("store"),
             al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("ent")),
-            int64_t{0},
-            al_sym("cur_hp")
-          ),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("ent")),
+            al_sym("ent"),
             int64_t{8},
             sexp(
               al_sym("or"),
@@ -1524,22 +1595,21 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
           sexp(
             al_sym("store"),
             al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("ent")),
+            al_sym("ent"),
             int64_t{16},
             sexp(al_sym("shl"), sexp(al_sym("tc-load"), al_sym("catch-top")), int64_t{1})
           ),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("ent")),
-            int64_t{24},
-            al_sym("caller_fp")
-          ),
+          sexp(al_sym("store"), al_sym("i64"), al_sym("ent"), int64_t{24}, al_sym("caller_fp")),
           sexp(al_sym("tc-store"), al_sym("arena-base"), al_sym("cur_hp")),
           sexp(
             al_sym("tc-store"),
             al_sym("arena-depth"),
             sexp(al_sym("+"), al_sym("depth"), int64_t{1})
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("!="), sexp(al_sym("tc-load"), al_sym("arena-epoch")), int64_t{0}),
+            sexp(al_sym("tc-store"), al_sym("arena-epoch"), al_sym("depth"))
           ),
           sexp(al_sym("ret"))
         )
@@ -1555,7 +1625,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
       sexp(
         al_sym("let*"),
         sexp(
-          sexp(al_sym("depth"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-depth"))),
+          sexp(
+            al_sym("orig_depth"),
+            al_sym("i64"),
+            sexp(al_sym("tc-load"), al_sym("arena-depth"))
+          ),
+          sexp(al_sym("depth"), al_sym("i64"), al_sym("orig_depth")),
           sexp(
             al_sym("arr"),
             al_sym("i64"),
@@ -1645,7 +1720,27 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
           )
         ),
         sexp(al_sym("tc-store"), al_sym("arena-depth"), al_sym("depth")),
-        sexp(al_sym("tc-store"), al_sym("arena-base"), al_sym("new_abase"))
+        sexp(al_sym("tc-store"), al_sym("arena-base"), al_sym("new_abase")),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("<"), al_sym("depth"), al_sym("orig_depth")),
+            sexp(al_sym(">"), al_sym("depth"), int64_t{0})
+          ),
+          sexp(
+            al_sym("tc-store"),
+            al_sym("arena-epoch"),
+            sexp(
+              al_sym("loadx"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("arr"), int64_t{8768})),
+              al_sym("depth"),
+              int64_t{8},
+              int64_t{0}
+            )
+          )
+        )
       )
     )
   );
@@ -1736,6 +1831,18 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               al_sym("tc-store"),
               al_sym("arena-base"),
               sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("ent")), int64_t{0})
+            ),
+            sexp(
+              al_sym("tc-store"),
+              al_sym("arena-epoch"),
+              sexp(
+                al_sym("loadx"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{72192})),
+                al_sym("target_depth"),
+                int64_t{8},
+                int64_t{0}
+              )
             ),
             sexp(
               al_sym("if"),
@@ -4198,6 +4305,18 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                 )
               ),
               sexp(
+                al_sym("tc-store"),
+                al_sym("arena-epoch"),
+                sexp(
+                  al_sym("loadx"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{72192})),
+                  al_sym("new_depth"),
+                  int64_t{8},
+                  int64_t{0}
+                )
+              ),
+              sexp(
                 al_sym("store"),
                 al_sym("i64"),
                 sexp(al_sym("i64->ptr"), al_sym("outer")),
@@ -4667,7 +4786,23 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             )
           ),
           sexp(al_sym("tc-store"), al_sym("arena-depth"), al_sym("new_depth")),
-          sexp(al_sym("tc-store"), al_sym("arena-base"), al_sym("new_abase"))
+          sexp(al_sym("tc-store"), al_sym("arena-base"), al_sym("new_abase")),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym(">"), al_sym("new_depth"), int64_t{0}),
+            sexp(
+              al_sym("tc-store"),
+              al_sym("arena-epoch"),
+              sexp(
+                al_sym("loadx"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{72192})),
+                al_sym("new_depth"),
+                int64_t{8},
+                int64_t{0}
+              )
+            )
+          )
         ),
         sexp(
           al_sym("let*"),
@@ -4741,6 +4876,18 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               )
             ),
             sexp(
+              al_sym("tc-store"),
+              al_sym("arena-epoch"),
+              sexp(
+                al_sym("loadx"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{72192})),
+                al_sym("new_depth"),
+                int64_t{8},
+                int64_t{0}
+              )
+            ),
+            sexp(
               al_sym("store"),
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), al_sym("outer")),
@@ -4799,6 +4946,163 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
     sexp(
       al_sym("routine"),
       "rt_arena_exit",
+      sexp(sexp(al_sym("v"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("let"),
+        sexp(sexp(al_sym("depth"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-depth")))),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("!="), al_sym("depth"), int64_t{1}),
+          sexp(al_sym("tailcall"), "rt_w1s_arena_exit_nest", al_sym("v"))
+        ),
+        sexp(
+          al_sym("let*"),
+          sexp(
+            sexp(al_sym("tc"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("base"))),
+            sexp(al_sym("ent"), al_sym("i64"), sexp(al_sym("+"), al_sym("tc"), int64_t{63424})),
+            sexp(
+              al_sym("flags"),
+              al_sym("i64"),
+              sexp(
+                al_sym("load"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), al_sym("ent")),
+                int64_t{16}
+              )
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("!="), sexp(al_sym("and"), al_sym("flags"), int64_t{1}), int64_t{0}),
+            sexp(al_sym("tailcall"), "rt_w1s_arena_exit_dirty", al_sym("v"))
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("!="),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("ent")), int64_t{8}),
+                int64_t{4294967295LL}
+              ),
+              sexp(
+                al_sym("and"),
+                sexp(
+                  al_sym("+"),
+                  sexp(al_sym("tc-load"), al_sym("gc-minor-cnt")),
+                  sexp(al_sym("tc-load"), al_sym("gc-major-cnt"))
+                ),
+                int64_t{4294967295LL}
+              )
+            ),
+            sexp(al_sym("tailcall"), "rt_w1s_arena_exit_dirty", al_sym("v"))
+          ),
+          sexp(
+            al_sym("let"),
+            sexp(
+              sexp(
+                al_sym("saved_hp"),
+                al_sym("i64"),
+                sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("ent")), int64_t{0})
+              ),
+              sexp(al_sym("cur_hp"), al_sym("i64"), sexp(al_sym("hp-get")))
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("u<="), al_sym("cur_hp"), al_sym("saved_hp")),
+              sexp(al_sym("tailcall"), "rt_w1s_arena_exit_dirty", al_sym("v"))
+            ),
+            sexp(al_sym("tc-store"), al_sym("mv-roots"), int64_t{0}, sexp(nullptr)),
+            sexp(al_sym("tc-store"), al_sym("mv-roots"), int64_t{1}, sexp(nullptr)),
+            sexp(al_sym("tc-store"), al_sym("mv-roots"), int64_t{2}, sexp(nullptr)),
+            sexp(al_sym("tc-store"), al_sym("mv-roots"), int64_t{3}, sexp(nullptr)),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("!="), sexp(al_sym("and"), al_sym("flags"), int64_t{2}), int64_t{0}),
+              sexp(al_sym("tailcall"), "rt_w1s_arena_exit_remchk", al_sym("v"))
+            ),
+            sexp(
+              al_sym("let"),
+              sexp(sexp(al_sym("z"), al_sym("i64"), sexp(al_sym("-"), al_sym("depth"), int64_t{1}))),
+              sexp(al_sym("tc-store"), al_sym("arena-depth"), al_sym("z")),
+              sexp(al_sym("tc-store"), al_sym("arena-base"), al_sym("z"))
+            ),
+            sexp(
+              al_sym("let*"),
+              sexp(
+                sexp(al_sym("vw"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("v"))),
+                sexp(al_sym("tg"), al_sym("i64"), sexp(al_sym("and"), al_sym("vw"), int64_t{7}))
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym("u<"), sexp(al_sym("-"), al_sym("tg"), int64_t{1}), int64_t{6}),
+                  sexp(
+                    al_sym("u<"),
+                    sexp(al_sym("-"), sexp(al_sym("-"), al_sym("vw"), al_sym("tg")), al_sym("saved_hp")),
+                    sexp(al_sym("-"), al_sym("cur_hp"), al_sym("saved_hp"))
+                  )
+                ),
+                sexp(
+                  al_sym("tailcall"),
+                  "rt_w1s_arena_exit_evac",
+                  al_sym("v"),
+                  al_sym("saved_hp"),
+                  al_sym("cur_hp"),
+                  int64_t{0}
+                )
+              )
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("or"),
+                sexp(
+                  al_sym("!="),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69720})),
+                    int64_t{0}
+                  ),
+                  int64_t{0}
+                ),
+                sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2})
+              ),
+              sexp(
+                al_sym("tailcall"),
+                "rt_w1s_arena_reset_ret",
+                al_sym("v"),
+                al_sym("tc"),
+                al_sym("saved_hp")
+              )
+            ),
+            sexp(al_sym("hp-set"), al_sym("saved_hp")),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("u<"),
+                sexp(
+                  al_sym("+"),
+                  sexp(al_sym("tc-load"), al_sym("nursery-start")),
+                  sexp(al_sym("tc-load"), al_sym("nursery-size"))
+                ),
+                sexp(al_sym("tc-load"), al_sym("nursery-end"))
+              ),
+              sexp(al_sym("tailcall"), "rt_w1s_arena_shrink_ret", al_sym("v"))
+            ),
+            sexp(al_sym("ret"), al_sym("v"))
+          )
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1s_arena_exit_nest",
       sexp(sexp(al_sym("v"), al_sym("val"))),
       al_sym("->"),
       sexp(al_sym("val")),
@@ -4891,15 +5195,22 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               al_sym("tc-store"),
               al_sym("arena-base"),
               sexp(
-                al_sym("if"),
-                sexp(al_sym("=="), al_sym("new_depth"), int64_t{0}),
-                int64_t{0},
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("-"), al_sym("ent"), int64_t{32})),
-                  int64_t{0}
-                )
+                al_sym("load"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("-"), al_sym("ent"), int64_t{32})),
+                int64_t{0}
+              )
+            ),
+            sexp(
+              al_sym("tc-store"),
+              al_sym("arena-epoch"),
+              sexp(
+                al_sym("loadx"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{72192})),
+                al_sym("new_depth"),
+                int64_t{8},
+                int64_t{0}
               )
             ),
             sexp(
@@ -4954,23 +5265,6 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               )
             ),
             sexp(al_sym("hp-set"), al_sym("saved_hp")),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("=="), al_sym("new_depth"), int64_t{0}),
-              sexp(
-                al_sym("if"),
-                sexp(
-                  al_sym("u<"),
-                  sexp(
-                    al_sym("+"),
-                    sexp(al_sym("tc-load"), al_sym("nursery-start")),
-                    sexp(al_sym("tc-load"), al_sym("nursery-size"))
-                  ),
-                  sexp(al_sym("tc-load"), al_sym("nursery-end"))
-                ),
-                sexp(al_sym("tailcall"), "rt_w1s_arena_shrink_ret", al_sym("v"))
-              )
-            ),
             sexp(al_sym("ret"), al_sym("v"))
           )
         )

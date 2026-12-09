@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 86 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1037,7 +1037,8 @@ func xaBeA64RcsMaskSr(xs any, offM any, acc any) any {
 }
 
 // Partition masked IR into basic blocks for callee-saved interference liveness (excluding `cs-mask` from `ret` exits).
-func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any, buse any, bdef any, csMask any, callUseM any, lblM any, acc any) any {
+// When `raw-mv-p` is true, `(ret)` keeps `x1..x7` live even after `(str-x 31 28 224)`.
+func xaBeA64RcsSplitBlksEx(xs any, bid any, curRev any, curNonlbl any, seenClr any, buse any, bdef any, csMask any, callUseM any, rawMvP any, lblM any, acc any) any {
 	if (xs == nil) {
 		acc1 := func() any { if (curRev == nil) { return acc }; return alCons([]any{bid, curRev, buse, bdef, nil, 536870911, nil}, acc) }()
 		return alCons(acc1, lblM)
@@ -1051,7 +1052,7 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 			l := nth(1, ins)
 			if alTruthy(curNonlbl) {
 				nbid := alWrap((bid + 1))
-				return xaBeA64RcsSplitBlks(
+				return xaBeA64RcsSplitBlksEx(
 					r1,
 					nbid,
 					[]any{ins},
@@ -1061,11 +1062,12 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 					0,
 					csMask,
 					callUseM,
+					rawMvP,
 					alPut(lblM, l, nbid),
 					alCons([]any{bid, curRev, buse, bdef, nil, 0, true}, acc),
 				)
 			} else {
-				return xaBeA64RcsSplitBlks(
+				return xaBeA64RcsSplitBlksEx(
 					r1,
 					bid,
 					alCons(ins, curRev),
@@ -1075,12 +1077,13 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 					bdef,
 					csMask,
 					callUseM,
+					rawMvP,
 					alPut(lblM, l, bid),
 					acc,
 				)
 			}
 		case alSym("b"), alSym("b-far"):
-			return xaBeA64RcsSplitBlks(
+			return xaBeA64RcsSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -1090,6 +1093,7 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 				0,
 				csMask,
 				callUseM,
+				rawMvP,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse, bdef, []any{nth(1, ins)}, 0, nil}, acc),
 			)
@@ -1106,7 +1110,7 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 					return nth(2, ins)
 				}
 			}()
-			return xaBeA64RcsSplitBlks(
+			return xaBeA64RcsSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -1116,12 +1120,13 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 				0,
 				csMask,
 				callUseM,
+				rawMvP,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse1, bdef, []any{tgt}, 0, true}, acc),
 			)
 		case alSym("ret"):
-			ex := (func() any { if alTruthy(seenClr) { return 536346625 }; return 536346879 }() & (536870911 ^ csMask))
-			return xaBeA64RcsSplitBlks(
+			ex := (func() any { if (alTruthy(seenClr) && (!alTruthy(rawMvP))) { return 536346625 }; return 536346879 }() & (536870911 ^ csMask))
+			return xaBeA64RcsSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -1131,11 +1136,12 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 				0,
 				csMask,
 				callUseM,
+				rawMvP,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse, bdef, nil, ex, nil}, acc),
 			)
 		case alSym("brk"):
-			return xaBeA64RcsSplitBlks(
+			return xaBeA64RcsSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -1145,13 +1151,14 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 				0,
 				csMask,
 				callUseM,
+				rawMvP,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse, bdef, nil, 0, nil}, acc),
 			)
 		case alSym("br"):
 			u := xaBeA64PeepGbit(nth(1, ins))
 			buse1 := (buse | (u & (536870911 ^ bdef)))
-			return xaBeA64RcsSplitBlks(
+			return xaBeA64RcsSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -1161,6 +1168,7 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 				0,
 				csMask,
 				callUseM,
+				rawMvP,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse1, bdef, nil, 536870911, nil}, acc),
 			)
@@ -1179,7 +1187,7 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 					return seenClr
 				}
 			}()
-			return xaBeA64RcsSplitBlks(
+			return xaBeA64RcsSplitBlksEx(
 				r1,
 				bid,
 				alCons(ins, curRev),
@@ -1189,11 +1197,30 @@ func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any
 				bdef1,
 				csMask,
 				callUseM,
+				rawMvP,
 				lblM,
 				acc,
 			)
 		}
 	}
+}
+
+// Legacy wrapper for `xa-be-a64-rcs-split-blks-ex` (`raw-mv-p = nil`).
+func xaBeA64RcsSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any, buse any, bdef any, csMask any, callUseM any, lblM any, acc any) any {
+	return xaBeA64RcsSplitBlksEx(
+		xs,
+		bid,
+		curRev,
+		curNonlbl,
+		seenClr,
+		buse,
+		bdef,
+		csMask,
+		callUseM,
+		nil,
+		lblM,
+		acc,
+	)
 }
 
 // Compute block `live-out` for callee-saved interference (masking out `cs-mask` on external tailcall exits).
@@ -1687,7 +1714,8 @@ func xaBeA64RcsStripFrame(xs any, seenPro any, acc any) any {
 // Post-liveness AArch64 callee-saved GPR remapper (`x19..x25` in uncounted frames, `x23..x25` raw saves in counted frames):
 // remaps non-interfering callee-saved GPRs into free caller-saved `x9..x15`/`x8..x0`, drops their saves/restores,
 // and recovers a 100% frameless leaf when all callee saves, calls, and frame accesses are eliminated.
-func xaBeA64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM any) any {
+// When `raw-mv-p` is true, keeps `x1..x7` interfering with `(ret)` even after `(str-x 31 28 224)`.
+func xaBeA64RemapCalleeSavedEx(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM any, rawMvP any) any {
 	if ((ir == nil) ||
 		alTruthy(xaBeA64FrFramelessP(fr)) ||
 		(!(xaBeA64FrProfFid(fr) == nil)) ||
@@ -1714,7 +1742,7 @@ func xaBeA64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, cal
 				} else {
 					hasCall := alTail(chk)
 					irM := xaBeA64RcsMaskSr(ir, csOffM, nil)
-					sp := xaBeA64RcsSplitBlks(irM, 0, nil, nil, nil, 0, 0, csMask, callUseM, map[any]any{}, nil)
+					sp := xaBeA64RcsSplitBlksEx(irM, 0, nil, nil, nil, 0, 0, csMask, callUseM, rawMvP, map[any]any{}, nil)
 					revBlks := alHead(sp)
 					lblM := alTail(sp)
 					if (revBlks == nil) {
@@ -1757,6 +1785,11 @@ func xaBeA64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, cal
 			}
 		}
 	}
+}
+
+// Legacy wrapper for `xa-be-a64-remap-callee-saved-ex` (`raw-mv-p = nil`).
+func xaBeA64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM any) any {
+	return xaBeA64RemapCalleeSavedEx(ir, fr, cloSelfVids, hasFpGetP, callUseM, nil)
 }
 
 // Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.

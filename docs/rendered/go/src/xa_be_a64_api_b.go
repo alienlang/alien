@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1450,9 +1450,9 @@ func xaBeA64CcswAssign(csList any, ecAl any, restMask any, usedM any, remapM any
 
 // Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
 // if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.
-func xaBeA64CcswSolveColdLives(rest any, csMask any, csOffM any, coldLblM any, callUseM any) any {
+func xaBeA64CcswSolveColdLives(rest any, csMask any, csOffM any, coldLblM any, callUseM any, rawMvP any) any {
 	irM := xaBeA64RcsMaskSr(rest, csOffM, nil)
-	sp := xaBeA64RcsSplitBlks(irM, 0, nil, nil, nil, 0, 0, csMask, callUseM, map[any]any{}, nil)
+	sp := xaBeA64RcsSplitBlksEx(irM, 0, nil, nil, nil, 0, 0, csMask, callUseM, rawMvP, map[any]any{}, nil)
 	revBlks := alHead(sp)
 	lblM := alTail(sp)
 	if (revBlks == nil) {
@@ -1706,7 +1706,7 @@ func xaBeA64CcswEmitItems(items any, fr any, pro any, anyFp any, csGc any, csRaw
 // (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 // stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
 // GPRs on the hot path, and materialize counted GC-safe bridge frames strictly inside each cold call block.
-func xaBeA64ColdCallSw(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM any, cmod any) any {
+func xaBeA64ColdCallSwEx(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM any, rawMvP any, cmod any) any {
 	if ((ir == nil) ||
 		alTruthy(xaBeA64FrFramelessP(fr)) ||
 		(!(xaBeA64FrProfFid(fr) == nil)) ||
@@ -1761,7 +1761,7 @@ func xaBeA64ColdCallSw(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM 
 						csOffM := nth(1, sb)
 						csMask := (allMask & 66584576)
 						coldLblM := xaBeA64CcswColdLblSet(items, map[any]any{})
-						coldLiveM := xaBeA64CcswSolveColdLives(rest, csMask, csOffM, coldLblM, callUseM)
+						coldLiveM := xaBeA64CcswSolveColdLives(rest, csMask, csOffM, coldLblM, callUseM, rawMvP)
 						if (coldLiveM == nil) {
 							return ir
 						} else {
@@ -1775,6 +1775,11 @@ func xaBeA64ColdCallSw(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM 
 			}
 		}
 	}
+}
+
+// Legacy wrapper for `xa-be-a64-cold-call-sw-ex` (`raw-mv-p = nil`).
+func xaBeA64ColdCallSw(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM any, cmod any) any {
+	return xaBeA64ColdCallSwEx(ir, fr, cloSelfVids, hasFpGetP, callUseM, nil, cmod)
 }
 
 // Early-exit AArch64 prologue shrink-wrapping: hoists pure entry checks, temp-renamed checks (`x10..x15, x8`),
@@ -2170,6 +2175,7 @@ func xaBeA64SvScanBlks(blks any, i any, n any, fnLblMap any, deps any) any {
 }
 
 // Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
+// `raw-mv` functions omit `[x28+224]` clears on `ret`, so they never enter `sv-m`.
 func xaBeA64SvInitLoop(funcs any, fnLblMap any, svM any, deps any) any {
 	if (funcs == nil) {
 		return alCons(svM, deps)
@@ -2177,7 +2183,7 @@ func xaBeA64SvInitLoop(funcs any, fnLblMap any, svM any, deps any) any {
 		fn := alHead(funcs)
 		blks := xaAirFnBlocks(fn)
 		flbl := xaBeA64FnLbl(xaAirFnName(fn), fnLblMap)
-		sr := xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil)
+		sr := func() any { if alTruthy(xaAirIntFnRawMvP(fn)) { return alCons(nil, nil) }; return xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil) }()
 		if alTruthy(alHead(sr)) {
 			return xaBeA64SvInitLoop(
 				alTail(funcs),
@@ -3806,8 +3812,8 @@ func xaBeA64PpFixRetLive(rblks any, acc any) any {
 
 // Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`movz 0` elision, `subs-i`, and bottom-tested loop rotation).
 // local
-func xaBeA64PostPeep(ir any, callUseM any, singleRetP any) any {
-	sp := xaBeA64PeepSplitBlks(
+func xaBeA64PostPeep(ir any, callUseM any, singleRetP any, rawMvP any) any {
+	sp := xaBeA64PeepSplitBlksEx(
 		ir,
 		0,
 		nil,
@@ -3818,6 +3824,7 @@ func xaBeA64PostPeep(ir any, callUseM any, singleRetP any) any {
 		477630463,
 		477626369,
 		callUseM,
+		rawMvP,
 		nil,
 		map[any]any{},
 		nil,
@@ -4337,14 +4344,22 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			}
 		}()
 		isrP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
+		rawMvP := xaAirIntFnRawMvP(airLFn)
 		irPre := func() any { if alTruthy(isrP) { return alHead(em) }; return xaBeA64PeepPre(alHead(em)) }()
-		irPeep := func() any { if alTruthy(isrP) { return irPre }; return xaBeA64PeepholeCoreSv(irPre, safeSlotMin, hasSw, callUseM, svM) }()
-		irTco := func() any { if alTruthy(isrP) { return irPeep }; return xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM) }()
-		irRcs := func() any { if alTruthy(isrP) { return irTco }; return xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM) }()
+		irPeep := func() any { if alTruthy(isrP) { return irPre }; return xaBeA64PeepholeCoreSvEx(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP) }()
+		irTco := func() any { if (alTruthy(isrP) || alTruthy(rawMvP)) { return irPeep }; return xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM) }()
+		irRcs := func() any { if alTruthy(isrP) { return irTco }; return xaBeA64RemapCalleeSavedEx(irTco, fr, cloSelfVids, hasFp, callUseM, rawMvP) }()
 		irDss := func() any { if alTruthy(isrP) { return irRcs }; return xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp) }()
 		irTrim := xaBeA64TrimFrame(irDss, fr)
-		irCcsw := func() any { if alTruthy(isrP) { return irTrim }; return xaBeA64ColdCallSw(irTrim, fr, cloSelfVids, hasFp, callUseM, alTail(em)) }()
-		swRes := func() any { if alTruthy(isrP) { return alCons(irCcsw, alTail(em)) }; return xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, alTail(em)) }()
+		irCcsw := func() any { if alTruthy(isrP) { return irTrim }; return xaBeA64ColdCallSwEx(irTrim, fr, cloSelfVids, hasFp, callUseM, rawMvP, alTail(em)) }()
+		swRes := func() any {
+			if (alTruthy(isrP) ||
+				(alTruthy(rawMvP) && alTruthy(xaBeA64IrHasExactOpP(irCcsw, []any{alSym("str-x"), 31, 28, 224})))) {
+				return alCons(irCcsw, alTail(em))
+			} else {
+				return xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, alTail(em))
+			}
+		}()
 		irScm := xaBeA64PeepSinkColdMov(alHead(swRes))
 		irThr := xaBeA64PeepThreadJmpsLate(irScm)
 		hasVol := xaBeA64FnHasVolP(blks, 0, nblks)
@@ -4356,14 +4371,19 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			noTcP,
 			func() any {
 				return alAnd(
-					(xaListLen(xaAirFnRets(airLFn)) <= 1),
+					(!alTruthy(rawMvP)),
 					func() any {
-						return xaBeA64NoMvFwdBlksP(blks, 0, nblks)
+						return alAnd(
+							(xaListLen(xaAirFnRets(airLFn)) <= 1),
+							func() any {
+								return xaBeA64NoMvFwdBlksP(blks, 0, nblks)
+							},
+						)
 					},
 				)
 			},
 		)
-		irPp := func() any { if alTruthy(isrP) { return irRelo }; return xaBeA64PostPeep(irRelo, callUseM, singleRetP) }()
+		irPp := func() any { if alTruthy(isrP) { return irRelo }; return xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP) }()
 		newCmod := alTail(swRes)
 		nGcSlots := xaBeA64FrNTot(fr)
 		totBytes := xaBeA64FrTotBelow(fr)

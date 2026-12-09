@@ -1249,6 +1249,12 @@ export function xaAirTcSlotInfoLo(name: unknown): unknown {
     return [65488n, null];
   } else if (al_equal(name, "arena-depth")) {
     return [65496n, null];
+  } else if (al_equal(name, "arena-epoch")) {
+    return [70112n, null];
+  } else if (al_equal(name, "arena-epoch-gen")) {
+    return [70120n, null];
+  } else if (al_equal(name, "arena-epochs")) {
+    return [72192n, null];
   } else if (al_equal(name, "arena-stack")) {
     return [63424n, null];
   } else if (al_equal(name, "base")) {
@@ -1407,6 +1413,8 @@ export function xaAirTcSlotQwords(slot: unknown): unknown {
     return 6836n;
   } else if (al_equal(slot, "arena-stack")) {
     return 256n;
+  } else if (al_equal(slot, "arena-epochs")) {
+    return 64n;
   } else if (al_equal(slot, "errbuf")) {
     return 128n;
   } else if (al_equal(slot, "efw")) {

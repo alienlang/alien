@@ -804,7 +804,8 @@ pub fn xa_word_rt_arity5_p(rtn: Val) -> Val {
         "rt_b_secret_slot_aead_seal",
         "rt_b_secret_slot_aead_open",
         "rt_b_u8_vec_copy",
-        "rt_fbip_u8_vec_copy"
+        "rt_fbip_u8_vec_copy",
+        "rt_b_u8_vec_eq_range"
     )
 }
 
@@ -891,7 +892,8 @@ pub fn xa_word_abi_selftest() -> Val {
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_copy", 5))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_copy", 5))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_fill", 4))) &&
-        al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_fill", 4)))) {
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_fill", 4))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_u8_vec_eq_range", 5)))) {
         true
     } else {
         panic!("{}", "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");

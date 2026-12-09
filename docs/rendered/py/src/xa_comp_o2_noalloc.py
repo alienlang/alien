@@ -148,6 +148,8 @@ def xa_o2_noalloc_builtin_p(hn, args, hasraw):
         return xa_o2_noalloc_builtin1_p(hn)
     elif al_equal(argc, 2):
         return xa_o2_noalloc_builtin2_p(hn, args, hasraw)
+    elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-eq-range")):
+        return True
     else:
         return (
             xa_str_in(hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")

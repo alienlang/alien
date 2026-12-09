@@ -2248,6 +2248,9 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
   return sexp(
     sexp("arena-base", nullptr, int64_t{1}, nullptr),
     sexp("arena-depth", nullptr, int64_t{1}, nullptr),
+    sexp("arena-epoch", nullptr, int64_t{1}, nullptr),
+    sexp("arena-epoch-gen", nullptr, int64_t{1}, nullptr),
+    sexp("arena-epochs", nullptr, int64_t{64}, nullptr),
     sexp("arena-stack", nullptr, int64_t{256}, nullptr),
     sexp("base", nullptr, int64_t{1}, nullptr),
     sexp("caps-mask", nullptr, int64_t{1}, nullptr),
@@ -2748,6 +2751,7 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     "u8-vec-copy",
     "u8-vec-copy-str-2d",
     "u8-vec-fill",
+    "u8-vec-eq-range",
     "u8-vec-hamming-rows",
     "u8-vec-set-u16",
     "u8-vec-set-u32",

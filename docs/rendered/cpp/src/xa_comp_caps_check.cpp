@@ -2854,7 +2854,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             (al_equal(argc, int64_t{4}) &&
               al_truthy(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
             (al_equal(argc, int64_t{5}) &&
-              al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) {
+              al_truthy(xa_str_in(
+                bhn,
+                "fd-pwrite-u8",
+                "fd-pwrite-u8-slice",
+                "f32-vec-dot-at",
+                "u8-vec-eq-range"
+              )))) {
             return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state);
           } else if (xa_uq_ro_upd_idx(bhn, argc) >= int64_t{0}) {
             return xa_uq_eval_ro_upd(bhn, args, xa_uq_ro_upd_idx(bhn, argc), env, dead, uid, kstk, state);

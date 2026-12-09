@@ -920,6 +920,12 @@ fun xaOpId(op: Any?): Long {
                         op == "rep-movsq" -> {
                             return 55L
                         }
+                        op == "rep-stosb" -> {
+                            return 243L
+                        }
+                        op == "rep-stosq" -> {
+                            return 244L
+                        }
                         op == "rdtsc" -> {
                             return 68L
                         }
@@ -3847,7 +3853,7 @@ fun xaGcdMemop(ins: Any?): Any? {
 // Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 fun xaGcdRegpos(op: Any?): Any? {
     when (op) {
-        0L, 5L, 6L, 7L, 8L, 9L, 20L, 21L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 52L, 53L, 54L, 55L, 68L, 75L, 103L, 104L, 105L, 142L, 150L, 186L, 227L, 228L, 229L, 230L, 231L, 232L, 233L, 234L, 237L -> {
+        0L, 5L, 6L, 7L, 8L, 9L, 20L, 21L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 52L, 53L, 54L, 55L, 68L, 75L, 103L, 104L, 105L, 142L, 150L, 186L, 227L, 228L, 229L, 230L, 231L, 232L, 233L, 234L, 237L, 243L, 244L -> {
             return null
         }
         1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 77L, 78L, 189L, 139L, 163L -> {
@@ -5626,6 +5632,12 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
         }
         242L -> {
             return xaGasXx("  sha1msg2 ", nth(1L, ins), nth(2L, ins))
+        }
+        243L -> {
+            return "  rep stosb\n"
+        }
+        244L -> {
+            return "  rep stosq\n"
         }
         161L -> {
             return xaGasXxx("  vfmadd231sd ", nth(1L, ins), nth(2L, ins), nth(3L, ins))

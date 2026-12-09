@@ -1564,6 +1564,9 @@ fun xavInstRwMasks(ins: Any?): Any? {
         54L, 55L -> {
             return listOf(194L, 194L, 0L, 0L)
         }
+        243L, 244L -> {
+            return listOf(131L, 130L, 0L, 0L)
+        }
         56L, 69L, 189L -> {
             return listOf(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0L, 0L)
         }

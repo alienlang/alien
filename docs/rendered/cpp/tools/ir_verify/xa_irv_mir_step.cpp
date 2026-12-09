@@ -1622,6 +1622,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         (op == int64_t{53}) ||
         (op == int64_t{54}) ||
         (op == int64_t{55}) ||
+        (op == int64_t{243}) ||
+        (op == int64_t{244}) ||
         (op == int64_t{71}) ||
         (op == int64_t{79}) ||
         (op == int64_t{92}) ||
@@ -4376,7 +4378,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (op == int64_t{59}) ||
       (op == int64_t{53}) ||
       (op == int64_t{54}) ||
-      (op == int64_t{55})) {
+      (op == int64_t{55}) ||
+      (op == int64_t{243}) ||
+      (op == int64_t{244})) {
       return nullptr;
     } else if (!((xav_gpr_write_superset(ins) & xav_bit(dst_reg)) == int64_t{0})) {
       return nullptr;
@@ -5605,8 +5609,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (!((alen > int64_t{0}) &&
       al_is_int(al_head(ins)) &&
       (al_head(ins) >= int64_t{0}) &&
-      (al_head(ins) <= int64_t{242}))) {
-      return std::make_tuple(al_cat(fname, "@", al_str(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..242): ", al_str(ins)), code_lbls, owners, dup_err, ll);
+      (al_head(ins) <= int64_t{244}))) {
+      return std::make_tuple(al_cat(fname, "@", al_str(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..244): ", al_str(ins)), code_lbls, owners, dup_err, ll);
     } else if ((!(al_eq(al_head(ins), int64_t{0}))) || (alen < int64_t{2})) {
       return xav_amir_pre_insts(
         al_tail(insts),

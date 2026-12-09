@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 60 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5723,6 +5723,160 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+/// Checked byte-range equality between two u8-vecs: (u8-vec-eq-range a a-off b b-off count) -> bool.
+/// Validates both u8-vec receivers and unsigned bounds, charges Tier-1 sandbox fuel, and tailcalls the SIMD comparator.
+[[nodiscard]] AlVal xa_air_rt_w1f_u8_vec_eq_range_routine() {
+  return sexp(
+    al_sym("routine"),
+    "rt_b_u8_vec_eq_range",
+    sexp(
+      sexp(al_sym("a"), al_sym("val")),
+      sexp(al_sym("aoff_v"), al_sym("val")),
+      sexp(al_sym("b"), al_sym("val")),
+      sexp(al_sym("boff_v"), al_sym("val")),
+      sexp(al_sym("cnt_v"), al_sym("val"))
+    ),
+    al_sym("->"),
+    sexp(al_sym("val")),
+    sexp(
+      al_sym("let"),
+      sexp(
+        sexp(al_sym("aw"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("a"))),
+        sexp(al_sym("bw"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("b")))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("!="), sexp(al_sym("and"), al_sym("aw"), int64_t{7}), int64_t{5}),
+        sexp(al_sym("tailcall"), "rt_w1d_err_not_u8v_val", al_sym("aw"))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("aw")), int64_t{-5}),
+            int64_t{248}
+          ),
+          int64_t{248}
+        ),
+        sexp(al_sym("tailcall"), "rt_w1d_err_not_u8v_val", al_sym("aw"))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("!="), sexp(al_sym("and"), al_sym("bw"), int64_t{7}), int64_t{5}),
+        sexp(al_sym("tailcall"), "rt_w1d_err_not_u8v_val", al_sym("bw"))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("bw")), int64_t{-5}),
+            int64_t{248}
+          ),
+          int64_t{248}
+        ),
+        sexp(al_sym("tailcall"), "rt_w1d_err_not_u8v_val", al_sym("bw"))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(
+            al_sym("and"),
+            sexp(
+              al_sym("or"),
+              sexp(al_sym("val->i64"), al_sym("aoff_v")),
+              sexp(
+                al_sym("or"),
+                sexp(al_sym("val->i64"), al_sym("boff_v")),
+                sexp(al_sym("val->i64"), al_sym("cnt_v"))
+              )
+            ),
+            int64_t{7}
+          ),
+          int64_t{0}
+        ),
+        sexp(al_sym("tailcall"), "rt_prim_oob_val")
+      ),
+      sexp(
+        al_sym("let"),
+        sexp(
+          sexp(
+            al_sym("aoff"),
+            al_sym("i64"),
+            sexp(al_sym("sar"), sexp(al_sym("val->i64"), al_sym("aoff_v")), int64_t{3})
+          ),
+          sexp(
+            al_sym("boff"),
+            al_sym("i64"),
+            sexp(al_sym("sar"), sexp(al_sym("val->i64"), al_sym("boff_v")), int64_t{3})
+          ),
+          sexp(
+            al_sym("cnt"),
+            al_sym("i64"),
+            sexp(al_sym("sar"), sexp(al_sym("val->i64"), al_sym("cnt_v")), int64_t{3})
+          ),
+          sexp(
+            al_sym("alen"),
+            al_sym("i64"),
+            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("aw")), int64_t{3})
+          ),
+          sexp(
+            al_sym("blen"),
+            al_sym("i64"),
+            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("bw")), int64_t{3})
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("or"),
+            sexp(al_sym("u>"), al_sym("aoff"), al_sym("alen")),
+            sexp(al_sym("u>"), al_sym("boff"), al_sym("blen")),
+            sexp(al_sym("u>"), al_sym("cnt"), sexp(al_sym("-"), al_sym("alen"), al_sym("aoff"))),
+            sexp(al_sym("u>"), al_sym("cnt"), sexp(al_sym("-"), al_sym("blen"), al_sym("boff")))
+          ),
+          sexp(al_sym("tailcall"), "rt_prim_oob_val")
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
+          sexp(
+            al_sym("call-void"),
+            "rt_w1d_sb_charge",
+            sexp(al_sym("+"), int64_t{1}, sexp(al_sym("shr"), al_sym("cnt"), int64_t{6}))
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("cnt"), int64_t{0}),
+          sexp(al_sym("ret"), sexp(al_sym("true")))
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("=="), al_sym("aw"), al_sym("bw")),
+            sexp(al_sym("=="), al_sym("aoff"), al_sym("boff"))
+          ),
+          sexp(al_sym("ret"), sexp(al_sym("true")))
+        ),
+        sexp(
+          al_sym("tailcall"),
+          "rt_w1d_eq_bytes_val",
+          sexp(al_sym("+"), sexp(al_sym("+"), al_sym("aw"), int64_t{11}), al_sym("aoff")),
+          al_sym("cnt"),
+          sexp(al_sym("+"), sexp(al_sym("+"), al_sym("bw"), int64_t{11}), al_sym("boff")),
+          al_sym("cnt")
+        )
+      )
+    )
+  );
+}
+
 /// Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, and u8-vec word/copy/fill routines into one flat list.
 [[nodiscard]] AlVal xa_air_rt_w1f_routines() {
   return al_list(
@@ -5773,7 +5927,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xa_air_rt_w1f_fbip_u8_vec_copy_routine(),
     xa_air_rt_w1f_u8_fill_routine(),
     xa_air_rt_w1f_u8_vec_fill_routine(),
-    xa_air_rt_w1f_fbip_u8_vec_fill_routine()
+    xa_air_rt_w1f_fbip_u8_vec_fill_routine(),
+    xa_air_rt_w1f_u8_vec_eq_range_routine()
   );
 }
 

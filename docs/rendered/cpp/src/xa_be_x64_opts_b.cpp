@@ -1639,6 +1639,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       {
         return int64_t{194};
       }
+      case int64_t{243}:
+      case int64_t{244}:
+      {
+        return int64_t{131};
+      }
       case int64_t{57}:
       case int64_t{58}:
       case int64_t{67}:
@@ -1836,6 +1841,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{53}:
       case int64_t{54}:
       case int64_t{55}:
+      case int64_t{243}:
+      case int64_t{244}:
       case int64_t{68}:
       case int64_t{75}:
       case int64_t{186}:
@@ -2296,6 +2303,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (op == int64_t{52}) ||
         (op == int64_t{54}) ||
         (op == int64_t{55}) ||
+        (op == int64_t{243}) ||
+        (op == int64_t{244}) ||
         (op == int64_t{68}) ||
         (op == int64_t{75}) ||
         (op == int64_t{186}) ||
@@ -5905,6 +5914,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (op == int64_t{53}) ||
     (op == int64_t{54}) ||
     (op == int64_t{55}) ||
+    (op == int64_t{243}) ||
+    (op == int64_t{244}) ||
     (op == int64_t{59}) ||
     (op == int64_t{60}) ||
     (op == int64_t{103}) ||
@@ -8131,6 +8142,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
       case int64_t{54}:
       case int64_t{55}:
+      case int64_t{243}:
+      case int64_t{244}:
       {
         return al_sym("all");
       }

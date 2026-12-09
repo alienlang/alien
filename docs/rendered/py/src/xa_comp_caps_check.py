@@ -1432,7 +1432,7 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                         (al_equal(argc, 4) and
                             al_truthy(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) or
                         (al_equal(argc, 5) and
-                            al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))):
+                            al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))):
                         return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)
                     elif (xa_uq_ro_upd_idx(bhn, argc) >= 0):
                         return xa_uq_eval_ro_upd(bhn, args, xa_uq_ro_upd_idx(bhn, argc), env, dead, uid, kstk, state)

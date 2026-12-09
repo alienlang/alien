@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1782,6 +1782,107 @@ pub fn xa_be_a64_selftest() -> Val {
     }
 }
 
+/// Verify AArch64 `raw-mv` peephole/liveness/RCS invariants: `(str-x 31 28 224)` after an unknown call must NEVER kill
+/// live `x1..x7` return lanes, enable `ret1-m` `fold-mov-cmp-br`, or narrow the RCS/peephole `ret` exit-live masks.
+/// Every case also runs the legacy (`raw-mv-p = nil`) path and requires it to differ, so no check passes vacuously.
+pub fn xa_be_a64_raw_mv_peep_selftest() -> Val {
+    let dce_ir = vec![
+        vec![sym("lbl"), "rmv_dce"],
+        vec![sym("bl"), "xfn_rmv_callee"],
+        vec![sym("str-x"), 31, 28, 224],
+        vec![sym("movz"), 1, 5, 0],
+        vec![sym("movz"), 2, 7, 0],
+        vec![sym("ret")]
+    ];
+    let dce_rmv = xa_be_a64_peephole_core_sv_ex(dce_ir, -1000000000, true, None, None, true);
+    let dce_sv = xa_be_a64_peephole_core_sv_ex(dce_ir, -1000000000, true, None, None, None);
+    let r1_ir = vec![
+        vec![sym("lbl"), "rmv_ret1"],
+        vec![sym("mov-rr"), 1, 0],
+        vec![sym("cmp-i"), 1, 0],
+        vec![sym("bcond"), "eq", 10],
+        vec![sym("movz"), 1, 9, 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), 10],
+        vec![sym("str-x"), 31, 28, 224],
+        vec![sym("ret")]
+    ];
+    let r1_rmv = xa_be_a64_peephole_core_sv_ex(r1_ir, -1000000000, true, None, None, true);
+    let r1_sv = xa_be_a64_peephole_core_sv_ex(r1_ir, -1000000000, true, None, None, None);
+    let ex_ir = vec![
+        vec![sym("lbl"), "rmv_ex"],
+        vec![sym("bl"), "xfn_rmv_callee"],
+        vec![sym("str-x"), 31, 28, 224],
+        vec![sym("ret")]
+    ];
+    let pb_rmv = head(nth(
+        0,
+        xa_be_a64_peep_split_blks_ex(
+            ex_ir,
+            0,
+            None,
+            None,
+            None,
+            0,
+            0,
+            477630463,
+            477626369,
+            None,
+            true,
+            None,
+            HashMap::new(),
+            None
+        )
+    ));
+    let pb_sv = head(nth(
+        0,
+        xa_be_a64_peep_split_blks_ex(
+            ex_ir,
+            0,
+            None,
+            None,
+            None,
+            0,
+            0,
+            477630463,
+            477626369,
+            None,
+            None,
+            None,
+            HashMap::new(),
+            None
+        )
+    ));
+    let rb_rmv = head(head(xa_be_a64_rcs_split_blks_ex(ex_ir, 0, None, None, None, 0, 0, 0, None, true, HashMap::new(), None)));
+    let rb_sv = head(head(xa_be_a64_rcs_split_blks_ex(ex_ir, 0, None, None, None, 0, 0, 0, None, None, HashMap::new(), None)));
+    if al_truthy(&(xa_be_a64_ir_has_exact_op_p(dce_rmv, vec![sym("movz"), 1, 5, 0]))) {
+        if al_truthy(&(xa_be_a64_ir_has_exact_op_p(dce_rmv, vec![sym("movz"), 2, 7, 0]))) {
+            if (!(al_truthy(&(xa_be_a64_ir_has_exact_op_p(dce_sv, vec![sym("movz"), 1, 5, 0]))))) {
+                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(r1_rmv, vec![sym("mov-rr"), 1, 0]))) {
+                    (
+                        (!(al_truthy(&(xa_be_a64_ir_has_exact_op_p(r1_sv, vec![sym("mov-rr"), 1, 0]))))) &&
+                        (
+                            (nth(5, pb_rmv) == 536346879) &&
+                            (
+                                (nth(5, pb_sv) == 536346625) &&
+                                ((nth(5, rb_rmv) == 536346879) && (nth(5, rb_sv) == 536346625))
+                            )
+                        )
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Check segment of `xa-be-a64-selftest`: Encoder bit-pattern spot checks
 /// Evaluates bindings `_r16-pair` through `_e4d` in order and returns the list (lmod cmod0 fmap irs ir-arith ir-reg mfr mfn cas-ir) consumed by later checks.
 // local
@@ -1795,6 +1896,11 @@ fn xa_be_a64_selftest_encoder_bit_pattern_spot() -> Val {
         true
     } else {
         panic!("{}", "a64 R16 branch range selftest failed")
+    };
+    let _raw_mv_peep = if al_truthy(&(xa_be_a64_raw_mv_peep_selftest())) {
+        true
+    } else {
+        panic!("{}", "a64 raw-mv peephole selftest failed")
     };
     let _acr_bss_check = if al_truthy(&(xa_be_a64_acr_bss_selftest())) {
         true

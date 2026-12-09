@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1713,6 +1713,101 @@ def xa_be_a64_selftest():
     ]
 )))
 
+# Verify AArch64 `raw-mv` peephole/liveness/RCS invariants: `(str-x 31 28 224)` after an unknown call must NEVER kill
+# live `x1..x7` return lanes, enable `ret1-m` `fold-mov-cmp-br`, or narrow the RCS/peephole `ret` exit-live masks.
+# Every case also runs the legacy (`raw-mv-p = nil`) path and requires it to differ, so no check passes vacuously.
+def xa_be_a64_raw_mv_peep_selftest():
+    dce_ir = [
+        [sym("lbl"), "rmv_dce"],
+        [sym("bl"), "xfn_rmv_callee"],
+        [sym("str-x"), 31, 28, 224],
+        [sym("movz"), 1, 5, 0],
+        [sym("movz"), 2, 7, 0],
+        [sym("ret")]
+    ]
+    dce_rmv = xa_be_a64_peephole_core_sv_ex(dce_ir, -1000000000, True, None, None, True)
+    dce_sv = xa_be_a64_peephole_core_sv_ex(dce_ir, -1000000000, True, None, None, None)
+    r1_ir = [
+        [sym("lbl"), "rmv_ret1"],
+        [sym("mov-rr"), 1, 0],
+        [sym("cmp-i"), 1, 0],
+        [sym("bcond"), "eq", 10],
+        [sym("movz"), 1, 9, 0],
+        [sym("ret")],
+        [sym("lbl"), 10],
+        [sym("str-x"), 31, 28, 224],
+        [sym("ret")]
+    ]
+    r1_rmv = xa_be_a64_peephole_core_sv_ex(r1_ir, -1000000000, True, None, None, True)
+    r1_sv = xa_be_a64_peephole_core_sv_ex(r1_ir, -1000000000, True, None, None, None)
+    ex_ir = [[sym("lbl"), "rmv_ex"], [sym("bl"), "xfn_rmv_callee"], [sym("str-x"), 31, 28, 224], [sym("ret")]]
+    pb_rmv = head(nth(
+        0,
+        xa_be_a64_peep_split_blks_ex(
+            ex_ir,
+            0,
+            None,
+            None,
+            None,
+            0,
+            0,
+            477630463,
+            477626369,
+            None,
+            True,
+            None,
+            {},
+            None
+        )
+    ))
+    pb_sv = head(nth(
+        0,
+        xa_be_a64_peep_split_blks_ex(
+            ex_ir,
+            0,
+            None,
+            None,
+            None,
+            0,
+            0,
+            477630463,
+            477626369,
+            None,
+            None,
+            None,
+            {},
+            None
+        )
+    ))
+    rb_rmv = head(head(xa_be_a64_rcs_split_blks_ex(ex_ir, 0, None, None, None, 0, 0, 0, None, True, {}, None)))
+    rb_sv = head(head(xa_be_a64_rcs_split_blks_ex(ex_ir, 0, None, None, None, 0, 0, 0, None, None, {}, None)))
+    return (
+        (
+            (
+                (
+                    (
+                        al_bool((not al_truthy(xa_be_a64_ir_has_exact_op_p(r1_sv, [sym("mov-rr"), 1, 0])))) and
+                        (
+                            al_bool(al_num_eq(nth(5, pb_rmv), 536346879)) and
+                            (
+                                al_bool(al_num_eq(nth(5, pb_sv), 536346625)) and
+                                (al_bool(al_num_eq(nth(5, rb_rmv), 536346879)) and al_bool(al_num_eq(nth(5, rb_sv), 536346625)))
+                            )
+                        )
+                    )
+                    if al_truthy(xa_be_a64_ir_has_exact_op_p(r1_rmv, [sym("mov-rr"), 1, 0]))
+                    else None
+                )
+                if (not al_truthy(xa_be_a64_ir_has_exact_op_p(dce_sv, [sym("movz"), 1, 5, 0])))
+                else None
+            )
+            if al_truthy(xa_be_a64_ir_has_exact_op_p(dce_rmv, [sym("movz"), 2, 7, 0]))
+            else None
+        )
+        if al_truthy(xa_be_a64_ir_has_exact_op_p(dce_rmv, [sym("movz"), 1, 5, 0]))
+        else None
+    )
+
 # Check segment of `xa-be-a64-selftest`: Encoder bit-pattern spot checks
 # Evaluates bindings `_r16-pair` through `_e4d` in order and returns the list (lmod cmod0 fmap irs ir-arith ir-reg mfr mfn cas-ir) consumed by later checks.
 # local
@@ -1726,6 +1821,11 @@ def xa_be_a64_selftest_encoder_bit_pattern_spot():
         True
         if al_truthy(xa_be_a64_r16_branch_selftest())
         else raise_err("a64 R16 branch range selftest failed")
+    )
+    _raw_mv_peep = (
+        True
+        if al_truthy(xa_be_a64_raw_mv_peep_selftest())
+        else raise_err("a64 raw-mv peephole selftest failed")
     )
     _acr_bss_check = (
         True

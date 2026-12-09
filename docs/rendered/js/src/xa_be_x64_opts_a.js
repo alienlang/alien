@@ -350,6 +350,11 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     {
       return (live | 194n);
     }
+    case 243n:
+    case 244n:
+    {
+      return (live | 131n);
+    }
     case 56n:
     case 77n:
     case 78n:
@@ -828,6 +833,11 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 55n:
       {
         return xaBeX64LvBodyUd(rem, (u | 194n), k, callArityM);
+      }
+      case 243n:
+      case 244n:
+      {
+        return xaBeX64LvBodyUd(rem, (u | 131n), k, callArityM);
       }
       case 57n:
       case 58n:

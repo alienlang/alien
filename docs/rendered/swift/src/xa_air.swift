@@ -1079,6 +1079,12 @@ func xaAirTcSlotInfoLo(_ name: Any?) -> Any? {
         return [65488, nil]
     } else if name == "arena-depth" {
         return [65496, nil]
+    } else if name == "arena-epoch" {
+        return [70112, nil]
+    } else if name == "arena-epoch-gen" {
+        return [70120, nil]
+    } else if name == "arena-epochs" {
+        return [72192, nil]
     } else if name == "arena-stack" {
         return [63424, nil]
     } else if name == "base" {
@@ -1235,6 +1241,8 @@ func xaAirTcSlotQwords(_ slot: Any?) -> Any? {
         return 6836
     } else if slot == "arena-stack" {
         return 256
+    } else if slot == "arena-epochs" {
+        return 64
     } else if slot == "errbuf" {
         return 128
     } else if slot == "efw" {

@@ -3682,7 +3682,9 @@ pub fn xa_be_x64_lower_inst_op_lm(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
         let ltl = head(ltl_r);
         let lb_r = xa_be_x64_new_lbl(".Lmset_", tail(ltl_r));
         let lb = head(lb_r);
-        let ldn_r = xa_be_x64_new_lbl(".Lmsdn_", tail(lb_r));
+        let lrep_r = xa_be_x64_new_lbl(".Lmsr_", tail(lb_r));
+        let lrep = head(lrep_r);
+        let ldn_r = xa_be_x64_new_lbl(".Lmsdn_", tail(lrep_r));
         let ldn = head(ldn_r);
         let __th_1 = tail(ldn_r);
         let __th_2 = xa_be_x64_emit_fixed_args_setup(args, None, valtbl, loc_map, vmap, fr, data_map, __th_1);
@@ -3693,21 +3695,32 @@ pub fn xa_be_x64_lower_inst_op_lm(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
         let __th_7 = xa_be_x64_emit(vec![31, 6, 255], __th_6);
         let __th_8 = xa_be_x64_emit(vec![4, 0, 72340172838076673], __th_7);
         let __th_9 = xa_be_x64_emit(vec![37, 0, 6], __th_8);
-        let __th_10 = xa_be_x64_emit(vec![0, lqw], __th_9);
-        let __th_11 = xa_be_x64_emit(vec![3, 7, 0, 0], __th_10);
-        let __th_12 = xa_be_x64_emit(vec![11, 7, 8], __th_11);
-        let __th_13 = xa_be_x64_emit(vec![12, 2, 8], __th_12);
-        let __th_14 = xa_be_x64_emit(vec![10, 2, 8], __th_13);
-        let __th_15 = xa_be_x64_emit(vec![5, "ge", lqw], __th_14);
-        let __th_16 = xa_be_x64_emit(vec![0, ltl], __th_15);
-        let __th_17 = xa_be_x64_emit(vec![28, 2, 2], __th_16);
-        let __th_18 = xa_be_x64_emit(vec![5, "e", ldn], __th_17);
-        let __th_19 = xa_be_x64_emit(vec![0, lb], __th_18);
-        let __th_20 = xa_be_x64_emit(vec![39, 7, 0, 6], __th_19);
-        let __th_21 = xa_be_x64_emit(vec![11, 7, 1], __th_20);
-        let __th_22 = xa_be_x64_emit(vec![12, 2, 1], __th_21);
-        let __th_23 = xa_be_x64_emit(vec![5, "ne", lb], __th_22);
-        xa_be_x64_emit(vec![0, ldn], __th_23)
+        let __th_10 = xa_be_x64_emit(vec![10, 2, 64], __th_9);
+        let __th_11 = xa_be_x64_emit(vec![5, "ae", lrep], __th_10);
+        let __th_12 = xa_be_x64_emit(vec![0, lqw], __th_11);
+        let __th_13 = xa_be_x64_emit(vec![3, 7, 0, 0], __th_12);
+        let __th_14 = xa_be_x64_emit(vec![11, 7, 8], __th_13);
+        let __th_15 = xa_be_x64_emit(vec![12, 2, 8], __th_14);
+        let __th_16 = xa_be_x64_emit(vec![10, 2, 8], __th_15);
+        let __th_17 = xa_be_x64_emit(vec![5, "ge", lqw], __th_16);
+        let __th_18 = xa_be_x64_emit(vec![0, ltl], __th_17);
+        let __th_19 = xa_be_x64_emit(vec![28, 2, 2], __th_18);
+        let __th_20 = xa_be_x64_emit(vec![5, "e", ldn], __th_19);
+        let __th_21 = xa_be_x64_emit(vec![0, lb], __th_20);
+        let __th_22 = xa_be_x64_emit(vec![39, 7, 0, 6], __th_21);
+        let __th_23 = xa_be_x64_emit(vec![11, 7, 1], __th_22);
+        let __th_24 = xa_be_x64_emit(vec![12, 2, 1], __th_23);
+        let __th_25 = xa_be_x64_emit(vec![5, "ne", lb], __th_24);
+        let __th_26 = xa_be_x64_emit(vec![7, ldn], __th_25);
+        let __th_27 = xa_be_x64_emit(vec![0, lrep], __th_26);
+        let __th_28 = xa_be_x64_emit(vec![1, 1, 2], __th_27);
+        let __th_29 = xa_be_x64_emit(vec![35, 1, 3], __th_28);
+        let __th_30 = xa_be_x64_emit(vec![244], __th_29);
+        let __th_31 = xa_be_x64_emit(vec![31, 2, 7], __th_30);
+        let __th_32 = xa_be_x64_emit(vec![5, "e", ldn], __th_31);
+        let __th_33 = xa_be_x64_emit(vec![1, 1, 2], __th_32);
+        let __th_34 = xa_be_x64_emit(vec![243], __th_33);
+        xa_be_x64_emit(vec![0, ldn], __th_34)
     } else {
         panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));
     }

@@ -801,6 +801,8 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     al_list(al_sym("u64"), int64_t{0}),
     al_list(al_sym("lbl"), "rt_nur_rsv_end"),
     al_list(al_sym("u64"), int64_t{0}),
+    al_list(al_sym("lbl"), "rt_arena_epoch_gen"),
+    al_list(al_sym("u64"), int64_t{0}),
     al_list(al_sym("lbl"), "rt_const_frozen"),
     al_list(al_sym("u64"), int64_t{0}),
     al_list(al_sym("lbl"), "rt_perm_lock"),

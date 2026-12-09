@@ -680,6 +680,10 @@ pub fn xa_op_id(op: Val) -> i64 {
                     54
                 } else if (op == "rep-movsq") {
                     55
+                } else if (op == "rep-stosb") {
+                    243
+                } else if (op == "rep-stosq") {
+                    244
                 } else if (op == "rdtsc") {
                     68
                 } else if (op == "ror-ri32") {
@@ -3280,7 +3284,7 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
 /// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 pub fn xa_gcd_regpos(op: Val) -> Val {
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 237 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 237 | 243 | 244 => {
             None
         }
         1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 => {
@@ -4731,6 +4735,12 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         242 => {
             xa_gas_xx("  sha1msg2 ", nth(1, ins), nth(2, ins))
+        }
+        243 => {
+            "  rep stosb\n"
+        }
+        244 => {
+            "  rep stosq\n"
         }
         161 => {
             xa_gas_xxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))

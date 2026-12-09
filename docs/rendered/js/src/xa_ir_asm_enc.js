@@ -206,6 +206,7 @@ function xaInstSize(ins, pos) {
     case 231n:
     case 233n:
     case 234n:
+    case 243n:
     {
       return 2n;
     }
@@ -688,6 +689,7 @@ function xaInstSize(ins, pos) {
     case 66n:
     case 67n:
     case 182n:
+    case 244n:
     {
       return 3n;
     }
@@ -1587,6 +1589,14 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     case 242n:
     {
       return xaEnc0f38XxRaw(202n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 243n:
+    {
+      return cons(xaPk2(243n, 170n), acc);
+    }
+    case 244n:
+    {
+      return cons(xaPk3(243n, 72n, 171n), acc);
     }
     case 161n:
     {
