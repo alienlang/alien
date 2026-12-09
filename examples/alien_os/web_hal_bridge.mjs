@@ -2,7 +2,7 @@
 //
 // Binds the AlienOS T3-Wasm broker cores to browser/host primitives:
 //   - monoUs() / coarseMonoUs(): performance.now() -> checked 52-bit integer microseconds
-//   - wallMs(coarse): Date.now() HOST-TRUSTED wall time (rounded to 1 ms when coarse)
+//   - wallMs(coarse): Date.now() HOST-TRUSTED wall time (quantized to 10 ms when coarse)
 //   - sampleHostEntropy(n): draws HOST-CSPRNG bytes via crypto.getRandomValues and feeds
 //     opts.onEntropySample({ srcKind: 7, sampleSeq, bytes }) into the os_rng broker
 //   - getRandomBytes(n): routes strictly through opts.releaseGate(n) (os_rng + Root 17);
@@ -15,6 +15,7 @@
 export const HAL_MAX_SAFE_INT = 4503599627370495; // 2^52 - 1
 export const HAL_RNG_MAX_BYTES = 65536;
 export const HAL_COARSE_QUANTUM_US = 1000;
+export const HAL_COARSE_WALL_QUANTUM_MS = 10;
 export const HAL_RNG_SRC_HOST_CSPRNG = 7;
 
 /**
@@ -83,14 +84,16 @@ export function createWebHalBridge(opts = {}) {
   }
 
   /**
-   * Read HOST-TRUSTED wall time in integer milliseconds (rounded to 1 ms when coarse).
+   * Read HOST-TRUSTED wall time in integer milliseconds (quantized down to 10 ms steps when coarse).
    */
   function wallMs(coarse = false) {
     const raw = dateNow();
     if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
       throw new RangeError("HAL wallMs: invalid Date.now() reading");
     }
-    const ms = coarse ? Math.floor(raw) : Math.trunc(raw);
+    const ms = coarse
+      ? Math.floor(raw / HAL_COARSE_WALL_QUANTUM_MS) * HAL_COARSE_WALL_QUANTUM_MS
+      : Math.trunc(raw);
     return assertSafeHalInt(ms, "wallMs");
   }
 
@@ -191,6 +194,8 @@ export function createWebHalBridge(opts = {}) {
 
   /**
    * Poll all registered workers at nowMs; invoke worker.terminate() on any missed deadline.
+   * Records whose lastHbMs exceeds nowMs (e.g. mixed explicit clocks) are skipped in isolation
+   * so one anomalous record never aborts termination of other expired workers.
    */
   function pollWatchdog(nowMs = undefined) {
     const tMs = nowMs === undefined
@@ -202,7 +207,7 @@ export function createWebHalBridge(opts = {}) {
         continue;
       }
       if (tMs < rec.lastHbMs) {
-        throw new RangeError("HAL pollWatchdog: nowMs precedes lastHbMs");
+        continue;
       }
       if (tMs > rec.deadlineMs) {
         rec.terminated = true;
@@ -275,7 +280,7 @@ export function createWebHalBridge(opts = {}) {
  * Bind an instantiated Alien Wasm32 os_rng broker module's exports to WebHalBridge hooks.
  * Expects Wasm exports: memory, alien_wasm_alloc, alien_wasm_free, hal_rng_ingest, hal_rng_release.
  */
-export function createWasmRngHooks(wasmExports, getNowMs = () => Date.now()) {
+export function createWasmRngHooks(wasmExports, getNowMs = () => Math.floor(globalThis.performance.now())) {
   if (!wasmExports || !wasmExports.memory || typeof wasmExports.alien_wasm_alloc !== "function"
       || typeof wasmExports.alien_wasm_free !== "function"
       || typeof wasmExports.hal_rng_ingest !== "function"
@@ -302,7 +307,7 @@ export function createWasmRngHooks(wasmExports, getNowMs = () => Date.now()) {
     try {
       new Uint8Array(wasmExports.memory.buffer, ptr, n).set(sample.bytes);
       const rc = Number(wasmExports.hal_rng_ingest(BigInt(seq), ptr, BigInt(n)));
-      if (rc < 0) {
+      if (!Number.isSafeInteger(rc) || rc < 0) {
         throw new Error(`HAL Wasm os_rng ingest failed: rc=${rc}`);
       }
       return rc;
@@ -329,7 +334,7 @@ export function createWasmRngHooks(wasmExports, getNowMs = () => Date.now()) {
     }
     try {
       const rc = Number(wasmExports.hal_rng_release(BigInt(n), BigInt(nowMs), ptr, BigInt(n)));
-      if (rc !== n) {
+      if (!Number.isSafeInteger(rc) || rc !== n) {
         return null;
       }
       return new Uint8Array(wasmExports.memory.buffer, ptr, n).slice();
