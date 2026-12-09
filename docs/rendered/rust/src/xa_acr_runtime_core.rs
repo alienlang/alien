@@ -6096,29 +6096,41 @@ fn xa_acr_rt_core_peer_wake() -> Val {
                     ],
                     vec![sym("tailcall"), "rt_acr_signal_sleeping_peer", sym("w")]
                 ],
-                vec![sym("if"), vec![sym("<="), sym("ql"), 1], vec![sym("ret")]]
-            ],
-            vec![
-                sym("let"),
+                vec![sym("if"), vec![sym("<="), sym("ql"), 1], vec![sym("ret")]],
                 vec![
-                    vec![sym("ep"), sym("i64"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 160]],
+                    sym("let"),
                     vec![
-                        sym("slot"),
-                        sym("i64"),
-                        vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 48], 124120]
+                        vec![sym("ep"), sym("i64"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 160]],
+                        vec![
+                            sym("slot"),
+                            sym("i64"),
+                            vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 48], 124120]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("ep"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("slot")], 0]],
+                        vec![
+                            sym("progn"),
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("slot")], 0, sym("ep")],
+                            vec![sym("ret")]
+                        ]
                     ]
                 ],
                 vec![
                     sym("if"),
-                    vec![sym("!="), sym("ep"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("slot")], 0]],
                     vec![
-                        sym("progn"),
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("slot")], 0, sym("ep")],
-                        vec![sym("ret")]
-                    ]
+                        sym("or"),
+                        vec![sym("=="), sym("ql"), 2],
+                        vec![
+                            sym("and"),
+                            vec![sym(">="), sym("ql"), 256],
+                            vec![sym("=="), vec![sym("and"), sym("ql"), 255], 0]
+                        ]
+                    ],
+                    vec![sym("tailcall"), "rt_acr_signal_sleeping_peer", sym("w")]
                 ]
-            ],
-            vec![sym("tailcall"), "rt_acr_wake_sleeping_peer", sym("w")]
+            ]
         ],
         vec![
             sym("routine"),
@@ -6914,8 +6926,7 @@ fn xa_acr_rt_core_io_wake() -> Val {
                 vec![sym("progn"), vec![sym("call-void"), "rt_spin_unlock", sym("w")], vec![sym("ret"), 0]]
             ],
             vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("waiter")], 56, 1],
-            vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 216, 1],
-            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 128, 0],
+            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 128, 1],
             vec![
                 sym("store"),
                 sym("i64"),
@@ -7002,8 +7013,7 @@ fn xa_acr_rt_core_io_wake_batch() -> Val {
                                     ]
                                 ],
                                 vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 56, 1],
-                                vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 216, 1],
-                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 128, 0],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 128, 1],
                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 16, sym("take")],
                                 vec![
                                     sym("if"),

@@ -194,18 +194,35 @@
   (cond ((null ps) (error "no follower")) ((and (fx= (da/danproc-gid (car ps)) gid) (not (da/danproc-primary (car ps)))) (car ps))
         (t (follower-proc (cdr ps) gid))))
 
-;; M7 regression: send a forged stale-epoch (epoch 0) REPL frame to a fenced follower and verify it is rejected (4).
+;; M7 regression: send forged stale-epoch REPL and network INSTALL frames (1-byte phase 0, stale-epoch 9-byte
+;; phase 0, forged high-epoch 9-byte phase 0, and stale-epoch phase 2) to a fenced follower and verify every one
+;; is rejected with status 4 while leaving seq intact.
 (def- check-stale-epoch-fenced ((fport i64)) -> bool !io
   (let* ((fseq (seq-at fport))
          (row-b (match (dbt/enc-dbrow 1 (dbt/make-dbrow 899999 (vec (dbt/DbInt 899999) (dbt/DbInt 12345) (dbt/DbInt 1))))
                   ((res/Ok bs) bs) ((res/Err _) (error "enc-dbrow failed"))))
          (put-body (cat (bytes-u32 1) row-b))
          (repl-body (cat (dn/dan-i61 0) (dn/dan-i61 (fx+ fseq 1)) (bytes-byte 3) put-body))
+         (inst0-1b (bytes-byte 0))
+         (inst0-stale (cat (bytes-byte 0) (dn/dan-i61 0)))
+         (inst0-high (cat (bytes-byte 0) (dn/dan-i61 999999)))
+         (inst2-body (cat (bytes-byte 2) (dn/dan-i61 0) (dn/dan-i61 100) (dn/dan-i61 1) (dn/dan-i61 0) (dn/dan-i61 999) (dn/dan-i61 0)))
          (fd (net/acr-tcp-connect-opt "127.0.0.1" fport 2000))
          (r (if (null fd) nil (rpc/alnr-client-call fd 57 1 repl-body)))
-         (_ (if (null fd) t (net/acr-tcp-close fd))))
-    (check "M7 fenced follower rejects stale-epoch (epoch 0) REPL frame with status 4 and keeps seq unchanged"
-      (and (not (null r)) (fx>= (len r) 1) (fx= (byte r 0) 4) (fx= (seq-at fport) fseq)))))
+         (ri0-1b (if (null fd) nil (rpc/alnr-client-call fd 61 2 inst0-1b)))
+         (ri0-st (if (null fd) nil (rpc/alnr-client-call fd 61 3 inst0-stale)))
+         (ri0-hi (if (null fd) nil (rpc/alnr-client-call fd 61 4 inst0-high)))
+         (ri2 (if (null fd) nil (rpc/alnr-client-call fd 61 5 inst2-body)))
+         (_ (if (null fd) t (net/acr-tcp-close fd)))
+         (ok1 (check "M7 fenced follower rejects stale-epoch (epoch 0) REPL frame with status 4 and keeps seq unchanged"
+                (and (not (null r)) (fx>= (len r) 1) (fx= (byte r 0) 4) (fx= (seq-at fport) fseq))))
+         (ok2 (check "fenced follower rejects 1-byte, stale-epoch, high-epoch and phase-2 network INSTALL frames with status 4 without wiping seq"
+                (and (not (null ri0-1b)) (fx>= (len ri0-1b) 1) (fx= (byte ri0-1b 0) 4)
+                     (not (null ri0-st)) (fx>= (len ri0-st) 1) (fx= (byte ri0-st 0) 4)
+                     (not (null ri0-hi)) (fx>= (len ri0-hi) 1) (fx= (byte ri0-hi 0) 4)
+                     (not (null ri2)) (fx>= (len ri2) 1) (fx= (byte ri2 0) 4)
+                     (fx= (seq-at fport) fseq)))))
+    (and ok1 ok2)))
 
 ;; Phase 2: kill the primary under writes, promote, restart the old primary as a rejoining follower until rf = 3
 ;; is restored, kill the new primary and promote the rejoined replica: every acknowledged write must survive.
