@@ -1626,7 +1626,7 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
         true,
         true,
         O2P,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(Td1, true, LibP1, Pfx, nil, nil), xa_be_a64_cli_lse_p()),
+        xa_mt_opts_mk_cli(Td1, true, LibP1, Pfx, nil, nil, xa_be_a64_cli_lse_p()),
         PreemptP
     ),
     TopFn = al_nth(0, S1),

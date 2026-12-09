@@ -1414,7 +1414,7 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
     true,
     true,
     o2P,
-    xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, null, null), xaBeA64CliLseP()),
+    xaMtOptsMkCli(td1, true, libP1, pfx, null, null, xaBeA64CliLseP()),
     preemptP
   );
   const topFn = nth(0n, s1);

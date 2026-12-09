@@ -1589,7 +1589,7 @@ fun xaAcrCompileA64ObjTd(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, libP:
         true,
         true,
         o2P,
-        xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, null, null), xaBeA64CliLseP()),
+        xaMtOptsMkCli(td1, true, libP1, pfx, null, null, xaBeA64CliLseP()),
         preemptP
     )
     val topFn = nth(0L, s1)

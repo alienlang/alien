@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 135 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 137 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2061,15 +2061,22 @@ function xaBeA64TrampMarshalRet(retTy, retOff, acc) {
   }
 }
 
-/** Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`). */
-function xaBeA64TrampZeroRet(retTy, acc) {
+/** Emit the C-ABI error return sentinel in `x0` (or `d0` for `f32`/`f64`); `on-err=0` keeps `movz x0, #0` byte-identical. */
+function xaBeA64TrampErrRet(retTy, onErr, acc) {
   if (al_equal(retTy, "void")) {
     return acc;
   } else if ((al_equal(retTy, "f64") || al_equal(retTy, "f32"))) {
     return cons([sym("fmov-dx"), 0n, 31n], acc);
-  } else {
+  } else if (((onErr === null) || al_equal(onErr, 0n))) {
     return cons([sym("movz"), 0n, 0n, 0n], acc);
+  } else {
+    return xaBeA64EmitImm64Onto(0n, onErr, acc);
   }
+}
+
+/** Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`). */
+function xaBeA64TrampZeroRet(retTy, acc) {
+  return xaBeA64TrampErrRet(retTy, 0n, acc);
 }
 
 /**
@@ -2129,9 +2136,9 @@ function xaBeA64TrampClearErrOnto(libP, lseP, done, retry, acc) {
 
 /**
  * Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
- * with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
+ * with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
  */
-function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP) {
+function xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr) {
   const m = xaListLen(params);
   const clsList = xaBeA64ClassifyArgs(params, tgtDesc, 0n);
   const gcBytes = xaBeA64AlignUp(al_wrap((al_wrap((m + 3n)) * 8n)), 16n);
@@ -2272,13 +2279,13 @@ function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, l
     const __th_21 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_20);
     const __th_22 = cons([sym("sub-i"), 16n, 16n, 1n], __th_21);
     const __th_23 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_22);
-    const __th_24 = xaBeA64TrampZeroRet(retTy, __th_23);
+    const __th_24 = xaBeA64TrampErrRet(retTy, onErr, __th_23);
     return cons([sym("b"), epiLbl], __th_24);
   })();
   const a15 = (() => {
     const __th_1 = a14;
     const __th_2 = cons([sym("lbl"), failLbl], __th_1);
-    const __th_3 = xaBeA64TrampZeroRet(retTy, __th_2);
+    const __th_3 = xaBeA64TrampErrRet(retTy, onErr, __th_2);
     const __th_4 = cons([sym("lbl"), epiLbl], __th_3);
     const __th_5 = xaBeA64TrampLoadRegs(sym("d"), cFprs, __th_4);
     const __th_6 = xaBeA64TrampLoadRegs(sym("x"), cGprs, __th_5);
@@ -2286,6 +2293,11 @@ function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, l
     return cons([sym("ret")], __th_7);
   })();
   return reverse(a15);
+}
+
+/** Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel. */
+function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP) {
+  return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, 0n);
 }
 
 /**
@@ -3248,7 +3260,8 @@ function xaBeA64EmitExportCTrampLblOptsLse(exportDecl, libPfx, tgtDesc, alienFnL
   const alienFn = (stringp(alienFnLbl) ? alienFnLbl : al_str(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
   const retTy = xaFfiExpRet(exportDecl);
-  return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP);
+  const onErr = xaFfiExpOnError(exportDecl);
+  return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr);
 }
 
 /** Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label. */

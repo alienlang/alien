@@ -239,12 +239,13 @@
 
 ;; Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 (def xa-be-x64-emit-export-c-tramp-lbl-opts (export-decl lib-pfx alien-fn-lbl)
-  (xa-be-x64-emit-export-c-tramp-sysv-v2
+  (xa-be-x64-emit-export-c-tramp-sysv-v2-err
     (xa-ffi-exp-c-sym export-decl)
     (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl)))
     (xa-ffi-exp-params export-decl)
     (str (xa-ffi-exp-ret export-decl))
-    nil))
+    nil
+    (xa-ffi-exp-on-error export-decl)))
 
 ;; Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
 (def xa-be-x64-emit-export-c-tramp-lbl (export-decl lib-pfx alien-fn-lbl)
@@ -961,15 +962,23 @@
     (xa-be-x64-win64-restore-xmms (fx+ k 1)
       (cons (list 81 k 4 (fx+ 32 (fx* (fx- k 6) 16))) acc))))
 
-;; Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
-(def xa-be-x64-emit-export-c-tramp-win64 (c-sym alien-fn params ret-ty)
+;; Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
+(def xa-be-x64-tramp-err-ret-onto (ret-ty on-err acc)
+  (let* ((fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
+         (r0 (if (or (null on-err) (equal on-err 0))
+               (cons (list 163 0 0) acc)
+               (cons (list 4 0 on-err) acc))))
+    (if fp-ret-p (cons (list 168 0 0) r0) r0)))
+
+;; Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+;; preserves LastError, pins r15=tc).
+(def xa-be-x64-emit-export-c-tramp-win64-err (c-sym alien-fn params ret-ty on-err)
   (let* ((nparams (xa-list-len params))
          (m-slots (if (fx> nparams 0) nparams 1))
          (base-off (fx- -16 (fx* m-slots 8)))
          (outer-off (fx- base-off 120))
          (raw-frame (fx+ (fx* m-slots 8) 128))
          (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
-         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
          (l-catch (cat ".Ltramp_catch_" c-sym))
@@ -1088,8 +1097,7 @@
                 (cons (list 12 11 1))
                 (cons (list 71 70040 11))
                 (cons (list 2 10 5 outer-off))))
-         (a18 (let ((z1 (cons (list 163 0 0) a17)))
-                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a18 (xa-be-x64-tramp-err-ret-onto ret-ty on-err a17))
          (a19 (xa-be-x64-win64-restore-xmms 6 (cons (list 1 4 10) a18)))
          (a20 (->> a19
                 (cons (list 11 4 264))
@@ -1097,10 +1105,7 @@
                 (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21))))
          ;; Init/attach failure path
-         (a21 (->> a20
-                (cons (list 0 l-fail))
-                (cons (list 163 0 0))))
-         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a22 (xa-be-x64-tramp-err-ret-onto ret-ty on-err (cons (list 0 l-fail) a20)))
          (a23 (xa-be-x64-win64-restore-xmms 6 a22))
          (a24 (->> a23
                 (cons (list 11 4 264))
@@ -1108,6 +1113,10 @@
                 (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21)))))
     (reverse a24)))
+
+;; Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel.
+(def xa-be-x64-emit-export-c-tramp-win64 (c-sym alien-fn params ret-ty)
+  (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty 0))
 
 ;; Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
 ;; else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
@@ -1320,9 +1329,10 @@
       (cons (list 2 10 5 outer-off))
       (cons (list 0 l-epi-er)))))
 
-;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-;; saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
-(def xa-be-x64-emit-export-c-tramp-sysv-v2 (c-sym alien-fn params ret-ty tc-r15-p)
+;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+;; and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+;; non-reentrant fast path on gs:.
+(def xa-be-x64-emit-export-c-tramp-sysv-v2-err (c-sym alien-fn params ret-ty tc-r15-p on-err)
   (let* ((nparams (xa-list-len params))
          (arg-cnts (xa-be-x64-count-param-tys params 0 0))
          (ngpr (car arg-cnts))
@@ -1332,7 +1342,6 @@
          (outer-off (fx- base-off 120))
          (raw-frame (fx+ (fx* m-slots 8) 128))
          (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
-         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
          (l-pr-ok (cat ".Ltramp_prok_" c-sym))
@@ -1401,24 +1410,24 @@
                 (cons (list 21))))
          (a17 (xa-be-x64-tramp-sysv-catch-onto c-sym tc-offs base-off outer-off tc-r15-p a14))
          (a18 (if tc-r15-p a17 (xa-be-x64-tramp-emit-gs-restore l-pr-er l-dn-er a17)))
-         (a19 (let ((z1 (cons (list 163 0 0) a18)))
-                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a19 (xa-be-x64-tramp-err-ret-onto ret-ty on-err a18))
          (a20 (->> a19
                 (cons (list 1 4 10))
                 (cons (list 11 4 152))
                 (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
                 (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21))))
-         (a21 (->> a20
-                (cons (list 0 l-fail))
-                (cons (list 163 0 0))))
-         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a22 (xa-be-x64-tramp-err-ret-onto ret-ty on-err (cons (list 0 l-fail) a20)))
          (a23 (->> a22
                 (cons (list 11 4 152))
                 (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
                 (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21)))))
     (reverse a23)))
+
+;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
+(def xa-be-x64-emit-export-c-tramp-sysv-v2 (c-sym alien-fn params ret-ty tc-r15-p)
+  (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty tc-r15-p 0))
 
 ;; Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
 (def xa-be-x64-count-param-tys (params ng nf)
@@ -1435,17 +1444,18 @@
          (alien-fn (if (stringp flbl) flbl (str (xa-ffi-exp-alien-fn export-decl))))
          (params (xa-ffi-exp-params export-decl))
          (ret-ty (str (xa-ffi-exp-ret export-decl)))
+         (on-err (xa-ffi-exp-on-error export-decl))
          (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
     (cond
       (win64-p
-       (xa-be-x64-emit-export-c-tramp-win64 c-sym alien-fn params ret-ty))
+       (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err))
       (tc-r15-p
-       (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty t))
+       (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty t on-err))
       ;; Every other x86-64 target (Linux, gs: TC) takes the unified FFI v2 trampoline, which also maintains
       ;; rt_lib_err_active exactly; xa-be-x64-emit-export-c-tramps-td puts the TC-free leaf entry in front of it for
       ;; qualifying --lib exports.
-      (t (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil)))))
+      (t (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty nil on-err)))))
 
 ;; Push a catch-return barrier record {prev, rbp, rsp, rt_bad_ret} above the outer frames' records onto the reversed
 ;; trampoline IR (gs:[208] is saved and restored by the caller on both exits), matching the SysV v1 export-c trampoline:

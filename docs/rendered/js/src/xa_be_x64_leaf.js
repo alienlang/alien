@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1114,13 +1114,14 @@ function xaBeX64LeafCloneIr(uIr, flbl, leafLbl, pfx, fixr, retTy) {
 }
 
 /**
- * Emit a SysV x86-64 --lib export-c trampoline that tries the leaf path first: guard the library state, range check
- * and tag the C scalars in place, then fall into the verified clone, which returns straight to the C caller. A guard
- * miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym> with every C argument register intact.
+ * Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first:
+ * guard the library state, range check and tag the C scalars in place, then fall into the verified clone, which
+ * returns straight to the C caller. A guard miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym>
+ * with every C argument register intact.
  */
-function xaBeX64EmitExportCTrampLeaf(cSym, alienFn, params, retTy, clone) {
+function xaBeX64EmitExportCTrampLeafErr(cSym, alienFn, params, retTy, onErr, clone) {
   const lSlow = (".Ltramp_slow_" + cSym);
-  const slow = xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, null);
+  const slow = xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, null, onErr);
   const g0 = (() => {
     const __th_1 = [[0n, cSym]];
     const __th_2 = cons([16n, 11n, "rt_lib_init_state"], __th_1);
@@ -1138,6 +1139,11 @@ function xaBeX64EmitExportCTrampLeaf(cSym, alienFn, params, retTy, clone) {
   } else {
     throw new Error(("xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: " + cSym));
   }
+}
+
+/** Emit a SysV x86-64 --lib export-c leaf-entry trampoline with default zero error sentinel. */
+function xaBeX64EmitExportCTrampLeaf(cSym, alienFn, params, retTy, clone) {
+  return xaBeX64EmitExportCTrampLeafErr(cSym, alienFn, params, retTy, 0n, clone);
 }
 
 /**
@@ -1198,7 +1204,7 @@ function xaBeX64LeafTrampTry(d, flbl, idx) {
   if ((clone === null)) {
     return null;
   } else {
-    return xaBeX64EmitExportCTrampLeaf(cSym, flbl, params, retTy, clone);
+    return xaBeX64EmitExportCTrampLeafErr(cSym, flbl, params, retTy, xaFfiExpOnError(d), clone);
   }
 }
 

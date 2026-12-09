@@ -1963,7 +1963,7 @@ func xaAcrCompileX64ObjTd(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP: An
         true,
         true,
         o2P,
-        xaMtOptsMk(td1, true, libP, pfx, nil, nil),
+        xaMtOptsMkCli(td1, true, libP, pfx, nil, nil, nil),
         preemptP
     )
     let topFn = nth(0, s1)

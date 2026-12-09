@@ -4190,7 +4190,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     true,
     true,
     o2_p,
-    xa_mt_opts_mk(td1, true, lib_p, pfx, nullptr, nullptr),
+    xa_mt_opts_mk_cli(td1, true, lib_p, pfx, nullptr, nullptr, nullptr),
     preempt_p
   );
   const auto top_fn = al_nth(int64_t{0}, s1);

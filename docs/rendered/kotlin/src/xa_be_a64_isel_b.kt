@@ -789,7 +789,8 @@ fun xaBeA64MtOptsWithLse(mo: Any?, lseMode: Any?): Any? {
     if (lseMode == null) {
         return mo
     } else {
-        return listOf(
+        val strictC = if (pairp(mo)) xaNthSafe(7L, mo) else null
+        val base = listOf(
             if (pairp(mo)) xaNthSafe(0L, mo) else null,
             if (pairp(mo)) xaNthSafe(1L, mo) else null,
             if (pairp(mo)) xaNthSafe(2L, mo) else null,
@@ -798,6 +799,11 @@ fun xaBeA64MtOptsWithLse(mo: Any?, lseMode: Any?): Any? {
             if (pairp(mo)) xaNthSafe(5L, mo) else 0L,
             if (lseMode == "off") "off" else "on"
         )
+        if (strictC == null) {
+            return base
+        } else {
+            return xaAppendFast(base, listOf(strictC))
+        }
     }
 }
 

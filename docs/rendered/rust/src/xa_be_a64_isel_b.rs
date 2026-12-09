@@ -693,7 +693,8 @@ pub fn xa_be_a64_mt_opts_with_lse(mo: Val, lse_mode: Val) -> Val {
     if lse_mode.is_none() {
         mo
     } else {
-        vec![
+        let strict_c = (if pairp(mo) { xa_nth_safe(7, mo) } else { None });
+        let base = vec![
             (if pairp(mo) { xa_nth_safe(0, mo) } else { None }),
             (if pairp(mo) { xa_nth_safe(1, mo) } else { None }),
             (if pairp(mo) { xa_nth_safe(2, mo) } else { None }),
@@ -701,7 +702,12 @@ pub fn xa_be_a64_mt_opts_with_lse(mo: Val, lse_mode: Val) -> Val {
             (if pairp(mo) { xa_nth_safe(4, mo) } else { 0 }),
             (if pairp(mo) { xa_nth_safe(5, mo) } else { 0 }),
             (if al_eq(lse_mode, sym("off")) { sym("off") } else { sym("on") })
-        ]
+        ];
+        if strict_c.is_none() {
+            base
+        } else {
+            xa_append_fast(base, vec![strict_c])
+        }
     }
 }
 

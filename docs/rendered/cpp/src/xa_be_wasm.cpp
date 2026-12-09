@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 266 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 267 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5782,21 +5782,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   );
 }
 
-/// Zero/sentinel value of an FFI result valtype for error returns.
-[[nodiscard]] AlVal xa_be_wasm_ffi_zero(auto ty, auto acc) {
+/// Error sentinel value of an FFI result valtype for export-c error returns.
+[[nodiscard]] AlVal xa_be_wasm_ffi_err_val(auto ty, auto on_err, auto acc) {
   const auto vt = xa_be_wasm_ffi_vt(ty);
   const auto s = al_str(ty);
+  const auto v = al_if(al_is_null(on_err), [&]() { return int64_t{0}; }, [&]() { return on_err; });
   if (al_equal(s, "void")) {
     return acc;
   } else if (vt == int64_t{126}) {
-    return xa_obj_wasm_i64_const(int64_t{0}, acc);
+    return xa_obj_wasm_i64_const(v, acc);
   } else if (vt == int64_t{124}) {
     return xa_obj_wasm_f64_const_bits(int64_t{0}, acc);
   } else if (vt == int64_t{125}) {
     return xa_obj_wasm_f32_const_bits(int64_t{0}, acc);
   } else {
-    return xa_obj_wasm_i32_const(int64_t{0}, acc);
+    return xa_obj_wasm_i32_const(v, acc);
   }
+}
+
+/// Zero/sentinel value of an FFI result valtype for error returns.
+[[nodiscard]] AlVal xa_be_wasm_ffi_zero(auto ty, auto acc) {
+  return xa_be_wasm_ffi_err_val(ty, int64_t{0}, acc);
 }
 
 /// Convert each export parameter into a val stored in frame slot i.
@@ -5882,7 +5888,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     xa_be_wasm_acc_append(call),
     xa_be_wasm_ffi_out(ret, mc)
   );
-  const auto a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_zero(ret, nullptr), mc);
+  const auto a0 = xa_be_wasm_helper_guard(
+    sv,
+    bt,
+    body,
+    xa_be_wasm_ffi_err_val(ret, xa_ffi_exp_on_error(d), nullptr),
+    mc
+  );
   return al_list(
     csym,
     pvts,
