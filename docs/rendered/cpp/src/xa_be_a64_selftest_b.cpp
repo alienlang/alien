@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 60 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5820,6 +5820,12 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   return al_cat("(air-module a64_w256_bad\n", "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n", "    (attrs (effects read write div sync) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n", "      (= (l4 i64) (l.sub n (i 4)))\n      (= (l2 i64) (l.sub n (i 2)))\n      (jump sel))\n", "    (block sel () (attrs lv-avx2)\n      (= (hx b1) (l.cpu.has (sym avx2-fma)))\n      (br hx (h4 (i 0)) (h2 (i 0))))\n", "    (block h4 ((i4 i64)) (attrs loop-header)\n      (= (c4 b1) (l.le i4 l4))\n      (br c4 b4 vz))\n", "    (block b4 ()\n      (= (s4 i64) (l.shl i4 (i 3)))\n      (= (o4 i64) (l.add s4 (i 11)))\n", "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4))\n", "      (v.store (type (vec f64 4)) d o4 va)\n      (= (n4 i64) (l.add i4 (i 4)))\n      (jump h4 n4))\n", "    (block vz ()\n      (v.zeroupper)\n      (jump done i4))\n", "    (block h2 ((i2 i64)) (attrs loop-header)\n      (= (c2 b1) (l.le i2 l2))\n      (br c2 b2 (done2 i2)))\n", "    (block b2 ()\n      (= (s2 i64) (l.shl i2 (i 3)))\n      (= (o2 i64) (l.add s2 (i 11)))\n", "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2))\n", "      (v.store (type (vec f64 2)) d o2 va2)\n      (= (n2 i64) (l.add i2 (i 2)))\n      (jump h2 n2))\n", "    (block done ((ix i64))\n      (ret d))\n", "    (block done2 ((iy i64))\n      (ret a))))\n");
 }
 
+/// Preheader-chained `lv-avx2` fixture with intra-header `(len-of d2)` param fact and `v.div` f32 fixture.
+// local
+[[nodiscard]] AlVal xa_be_a64_w256_lenof_src() {
+  return al_cat("(air-module a64_w256_lf\n", "  (func w256_lf ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n", "    (attrs (effects read write div sync) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n", "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n", "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx p4 p2))\n", "    (block p4 () (jump (h4 (i 0) d)))\n", "    (block h4 ((i4 i64 ((len-of d4))) (d4 val ((kind f64-vec)))) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n", "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11))) (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (v.store (type (vec f64 4)) d4 o4 va) (= (n4 i64) (l.add i4 (i 4))) (jump (h4 n4 d4)))\n", "    (block vz () (v.zeroupper) (jump (done i4)))\n", "    (block p2 () (jump (h2 (i 0) d)))\n", "    (block h2 ((i2 i64 ((len-of d2))) (d2 val ((kind f64-vec)))) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done i2)))\n", "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11))) (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (v.store (type (vec f64 2)) d2 o2 va2) (= (n2 i64) (l.add i2 (i 2))) (jump (h2 n2 d2)))\n", "    (block done ((ix i64)) (ret d)))\n", "  (func f32_vdiv ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec)))) -> (val)\n", "    (attrs (effects read write) loop-opt)\n", "    (block entry ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec))))\n", "      (= (va (vec f32 4)) (v.load (type (vec f32 4)) a (i 11))) (= (vb (vec f32 4)) (v.load (type (vec f32 4)) b (i 11)))\n", "      (= (vr (vec f32 4)) (v.div va vb)) (v.store (type (vec f32 4)) d (i 11) vr) (ret d))))\n");
+}
+
 /// Self-test for AArch64 dual-128-bit NEON legalization (`xa-be-a64-neon-w256-fn`), `f32` quieting, and `ldp`/`stp q`.
 [[nodiscard]] AlVal xa_be_a64_w256_selftest() {
   const auto fwd = xa_be_a64_peep_pair_ldst_ex(
@@ -5868,6 +5874,26 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     nullptr,
     nullptr
   );
+  const auto clob_ldp = xa_be_a64_peep_pair_ldst_ex(
+    sexp(
+      sexp(al_sym("add-i"), int64_t{2}, int64_t{1}, int64_t{16}),
+      sexp(al_sym("ldp-post"), int64_t{5}, int64_t{6}, int64_t{1}, int64_t{16}),
+      sexp(al_sym("ldr-rq"), int64_t{0}, int64_t{20}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ldr-rq"), int64_t{1}, int64_t{20}, int64_t{2}, int64_t{0})
+    ),
+    nullptr,
+    nullptr
+  );
+  const auto clob_stp = xa_be_a64_peep_pair_ldst_ex(
+    sexp(
+      sexp(al_sym("add-i"), int64_t{2}, int64_t{1}, int64_t{16}),
+      sexp(al_sym("stp-pre"), int64_t{5}, int64_t{6}, int64_t{1}, int64_t{-16}),
+      sexp(al_sym("ldr-rq"), int64_t{0}, int64_t{20}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ldr-rq"), int64_t{1}, int64_t{20}, int64_t{2}, int64_t{0})
+    ),
+    nullptr,
+    nullptr
+  );
   const auto vol = xa_be_a64_peep_pair_ldst_ex(
     sexp(
       sexp(al_sym("add-i"), int64_t{2}, int64_t{1}, int64_t{16}),
@@ -5885,6 +5911,27 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto bfn1 = al_if(al_is_null(bfn0), [&]() { return nullptr; }, [&]() { return xa_be_a64_neon_w256_fn(bfn0); });
   const auto b_strip = al_if(al_is_null(bfn1), [&]() { return nullptr; }, [&]() { return al_equal(xa_air_blk_name(al_at_c<1>(xa_air_fn_blocks(bfn1))), "sel"); });
   const auto b_no_h4 = al_if(al_is_null(bfn1), [&]() { return nullptr; }, [&]() { return al_is_null(al_get(xa_air_fn_blkidx(bfn1), "h4")); });
+  const auto lpr = xa_air_parse_str(xa_be_a64_w256_lenof_src());
+  const auto lf0 = al_if(al_truthy(al_head(lpr)), [&]() { return al_nth(int64_t{0}, xa_air_mod_funcs(al_tail(lpr))); }, [&]() { return nullptr; });
+  const auto lf1 = al_if(al_is_null(lf0), [&]() { return nullptr; }, [&]() { return xa_be_a64_neon_w256_fn(lf0); });
+  const auto lp2 = [&]() -> AlVal {
+    if (al_is_null(lf1)) {
+      return nullptr;
+    } else {
+      const auto pi = al_get(xa_air_fn_blkidx(lf1), "p2");
+      if (al_is_int(pi)) {
+        return al_vec_ref(xa_air_fn_blocks(lf1), pi);
+      } else {
+        return nullptr;
+      }
+    }
+  }();
+  const auto lf_ok = ((!al_is_null(lp2)) &&
+    al_equal(xa_air_v_param_facts(al_head(xa_air_blk_params(lp2))), al_list(al_list("len-of", xa_air_v_param_name(al_nth(int64_t{1}, xa_air_blk_params(lp2)))))));
+  const auto dv0 = al_if(al_truthy(al_head(lpr)), [&]() { return al_nth(int64_t{1}, xa_air_mod_funcs(al_tail(lpr))); }, [&]() { return nullptr; });
+  const auto dv1 = al_if(al_is_null(dv0), [&]() { return nullptr; }, [&]() { return xa_be_a64_neon_f32_quiet_fn(dv0); });
+  const auto dv_ok = ((!al_is_null(dv1)) &&
+    (al_len(xa_air_blk_insts(al_at_c<0>(xa_air_fn_blocks(dv1)))) > al_len(xa_air_blk_insts(al_at_c<0>(xa_air_fn_blocks(dv0))))));
   const auto cr = al_if(al_is_null(fn0), [&]() { return xa_air_err("parse"); }, [&]() { return xa_be_a64_compile_mod_opts(al_tail(pr), AlMap{}, xa_cmod_new(), nullptr, true); });
   const auto ir = al_if(al_truthy(xa_air_err_p(cr)), [&]() { return nullptr; }, [&]() { return al_head(al_nth(int64_t{0}, al_tail(cr))); });
   const auto ok = al_and(
@@ -5924,40 +5971,70 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
                     )),
                     [&]() -> AlVal {
                       return al_and(
-                        al_equal(vol, sexp(
+                        al_equal(clob_ldp, sexp(
                           sexp(al_sym("add-i"), int64_t{2}, int64_t{1}, int64_t{16}),
+                          sexp(al_sym("ldp-post"), int64_t{5}, int64_t{6}, int64_t{1}, int64_t{16}),
                           sexp(al_sym("ldr-rq"), int64_t{0}, int64_t{20}, int64_t{1}, int64_t{0}),
                           sexp(al_sym("ldr-rq"), int64_t{1}, int64_t{20}, int64_t{2}, int64_t{0})
                         )),
                         [&]() -> AlVal {
                           return al_and(
-                            (!al_is_null(fn1)),
+                            al_equal(clob_stp, sexp(
+                              sexp(al_sym("add-i"), int64_t{2}, int64_t{1}, int64_t{16}),
+                              sexp(al_sym("stp-pre"), int64_t{5}, int64_t{6}, int64_t{1}, int64_t{-16}),
+                              sexp(al_sym("ldr-rq"), int64_t{0}, int64_t{20}, int64_t{1}, int64_t{0}),
+                              sexp(al_sym("ldr-rq"), int64_t{1}, int64_t{20}, int64_t{2}, int64_t{0})
+                            )),
                             [&]() -> AlVal {
                               return al_and(
-                                (!al_truthy(xa_air_opt_lv_avx2_p(fn1))),
+                                al_equal(vol, sexp(
+                                  sexp(al_sym("add-i"), int64_t{2}, int64_t{1}, int64_t{16}),
+                                  sexp(al_sym("ldr-rq"), int64_t{0}, int64_t{20}, int64_t{1}, int64_t{0}),
+                                  sexp(al_sym("ldr-rq"), int64_t{1}, int64_t{20}, int64_t{2}, int64_t{0})
+                                )),
                                 [&]() -> AlVal {
                                   return al_and(
-                                    (!al_is_null(bfn1)),
+                                    (!al_is_null(fn1)),
                                     [&]() -> AlVal {
                                       return al_and(
-                                        (!al_truthy(xa_air_opt_lv_avx2_p(bfn1))),
+                                        (!al_truthy(xa_air_opt_lv_avx2_p(fn1))),
                                         [&]() -> AlVal {
                                           return al_and(
-                                            b_strip,
+                                            (!al_is_null(bfn1)),
                                             [&]() -> AlVal {
                                               return al_and(
-                                                b_no_h4,
+                                                (!al_truthy(xa_air_opt_lv_avx2_p(bfn1))),
                                                 [&]() -> AlVal {
                                                   return al_and(
-                                                    (!al_is_null(ir)),
+                                                    b_strip,
                                                     [&]() -> AlVal {
                                                       return al_and(
-                                                        xa_be_a64_ir_has_op_p(ir, al_sym("ldp-q-off")),
+                                                        b_no_h4,
                                                         [&]() -> AlVal {
                                                           return al_and(
-                                                            xa_be_a64_ir_has_op_p(ir, al_sym("stp-q-off")),
+                                                            lf_ok,
                                                             [&]() -> AlVal {
-                                                              return xa_be_a64_ir_has_op_p(ir, al_sym("v-fadd"));
+                                                              return al_and(
+                                                                dv_ok,
+                                                                [&]() -> AlVal {
+                                                                  return al_and(
+                                                                    (!al_is_null(ir)),
+                                                                    [&]() -> AlVal {
+                                                                      return al_and(
+                                                                        xa_be_a64_ir_has_op_p(ir, al_sym("ldp-q-off")),
+                                                                        [&]() -> AlVal {
+                                                                          return al_and(
+                                                                            xa_be_a64_ir_has_op_p(ir, al_sym("stp-q-off")),
+                                                                            [&]() -> AlVal {
+                                                                              return xa_be_a64_ir_has_op_p(ir, al_sym("v-fadd"));
+                                                                            }
+                                                                          );
+                                                                        }
+                                                                      );
+                                                                    }
+                                                                  );
+                                                                }
+                                                              );
                                                             }
                                                           );
                                                         }
@@ -6002,6 +6079,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   al_head(bpr),
   al_sym("b-no-h4"),
   b_no_h4,
+  al_sym("lf-ok"),
+  lf_ok,
+  al_sym("dv-ok"),
+  dv_ok,
+  al_sym("clob-ldp"),
+  clob_ldp,
+  al_sym("clob-stp"),
+  clob_stp,
   al_sym("cr"),
   al_if(al_truthy(xa_air_err_p(cr)), [&]() { return cr; }, [&]() { return al_sym("ok"); }),
   al_sym("ldp"),

@@ -1,0 +1,263 @@
+;;; tests/ml/m27_cuda_recsys_loss_test.aln -- Unit + live CUDA verification for ml.cuda_recsys_loss.
+;;;
+;;; Gate 1 (pure CPU): RlLossCfg bounds, 7-kernel sm_80/sm_90 PTX emission (zero warp-unsafe
+;;; branches), BCE & Focal PLAN_CREATE structure checks.
+;;; Gate 2 (ALIEN_ML_CUDA_LIVE=1): live FP64 oracle parity across f32/bf16/f16 for Multi-Task
+;;; Masked/Weighted BCE (with zero-weight masked rows, inverse-sampling weights, and loss-scale)
+;;; AND Multi-Task Weighted Focal Loss (gamma=0.0 exact BCE parity + gamma=2.0 focal parity),
+;;; verifying d_logits, task_stats (loss_sum, pred_sum, pos_sum, w_sum), and scalar total_loss;
+;;; bit-exact A/B/A CUDA-Graph replay determinism; and live fail-closed 719 trap check.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_recsys_loss :as rl)
+
+(def- unwrap ((lbl str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+(def- assert-true ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERT_FAIL: " msg))))
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- str-contains ((hay str) (needle str)) -> bool (fx>= (s/index-of hay needle) 0))
+
+(def- check-kspecs ((ks (list rl/RlKSpec))) -> bool
+  (if (null ks) t
+    (let* ((k (car ks)) (ptx (rl/rlkspec-ptx k)))
+      (assert-true (cat "ptx-len " (rl/rlkspec-name k)) (fx> (len ptx) 100))
+      (assert-true (cat "ptx-ent " (rl/rlkspec-name k)) (str-contains ptx (rl/rlkspec-name k)))
+      (assert-true (cat "ptx-no-bu " (rl/rlkspec-name k)) (not (str-contains ptx "bra.uni")))
+      (check-kspecs (cdr ks)))))
+
+(def- test-cpu-pure () -> bool
+  (assert-true "cfg-ok-f32" (rl/rl-cfg-ok-p (rl/make-rllosscfg 'f32 4096 7 0 (rl/rl-f32-bits-one))))
+  (assert-true "cfg-ok-bf16-focal" (rl/rl-cfg-ok-p (rl/make-rllosscfg 'bf16 1024 8 (rl/rl-f32-bits-two) (rl/rl-f32-bits-one))))
+  (assert-true "cfg-bad-dt" (not (rl/rl-cfg-ok-p (rl/make-rllosscfg 'i32 64 4 0 (rl/rl-f32-bits-one)))))
+  (assert-true "cfg-bad-zero" (not (rl/rl-cfg-ok-p (rl/make-rllosscfg 'f32 0 4 0 (rl/rl-f32-bits-one)))))
+  (assert-true "cfg-bad-neg-gamma" (not (rl/rl-cfg-ok-p (rl/make-rllosscfg 'f32 64 4 -1 (rl/rl-f32-bits-one)))))
+  (let ((k80 (rl/rl-all-kernels-for "sm_80")) (k90 (rl/rl-all-kernels-for "sm_90")))
+    (assert-true "n-k80" (fx= (length k80) 7))
+    (assert-true "n-k90" (fx= (length k90) 7))
+    (check-kspecs k80) (check-kspecs k90))
+  (let* ((c (rl/make-rllosscfg 'bf16 512 7 (rl/rl-f32-bits-two) (rl/rl-f32-bits-one)))
+         (kids (put (put (put (map) (rl/rl-bce-name 'bf16) 1) (rl/rl-focal-name 'bf16) 2) (rl/rl-reduce-name) 3))
+         (refs (param-refs (rl/rl-input-keys) 0 (map)))
+         (pb (rl/rl-bce-plan-build c refs kids))
+         (pf (rl/rl-focal-plan-build c refs kids)))
+    (assert-true "bce-3-outs" (fx= (length (rl/rlplan-out-regs pb)) 3))
+    (assert-true "focal-3-outs" (fx= (length (rl/rlplan-out-regs pf)) 3))
+    t))
+
+;; Deterministic test data & independent FP64 oracle
+(def- fill-det-loop ((out !f64-vec) (i i64) (n i64) (salt i64) (scale f64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((h (fxmod (fx+ (fx* (fx+ i 1) 2654435761) (fx* salt 1013904223)) 1000003))
+           (v (f64* scale (f64- (f64/ (f64 h) 500001.5) 1.0))))
+      (fill-det-loop (f64-vec-set out i v) (fx+ i 1) n salt scale))))
+
+(def- mk-det-f64 ((n i64) (salt i64) (scale f64)) -> f64-vec
+  (let (((v !f64-vec) (f64-vec-make n 0.0))) (fill-det-loop v 0 n salt scale)))
+
+(def- fill-bin-loop ((out !f64-vec) (i i64) (n i64) (salt i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((h (fxmod (fx+ (fx* (fx+ i 1) 1103515245) (fx* salt 12345)) 1000))
+           (v (if (fx< h 280) 1.0 0.0)))
+      (fill-bin-loop (f64-vec-set out i v) (fx+ i 1) n salt))))
+
+(def- mk-bin-f64 ((n i64) (salt i64)) -> f64-vec
+  (let (((v !f64-vec) (f64-vec-make n 0.0))) (fill-bin-loop v 0 n salt)))
+
+(def- fill-w-loop ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) out
+    ;; Every 7th row is masked out (weight = 0.0) to test zero-weight mask handling!
+    (let ((v (if (fx= (fxmod i 7) 0) 0.0 (f64+ 0.5 (f64* 0.1 (f64 (fxmod i 11)))))))
+      (fill-w-loop (f64-vec-set out i v) (fx+ i 1) n))))
+
+(def- mk-row-w ((n i64)) -> f64-vec
+  (let (((v !f64-vec) (f64-vec-make n 0.0))) (fill-w-loop v 0 n)))
+
+(def- f64->f32-loop ((a f64-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out (f64->f32-loop a (f32-vec-set out i (f64-vec-ref a i)) (fx+ i 1) n)))
+
+(def- f64->f32 ((a f64-vec)) -> f32-vec
+  (let* ((n (len a)) ((o !f32-vec) (f32-vec-make n 0.0))) (f64->f32-loop a o 0 n)))
+
+(def- oracle-loop ((z f64-vec) (y f64-vec) (rw f64-vec) (tw f64-vec) (bb i64) (tt i64)
+                   (gscale f64) (gamma f64) (b i64) (t-i i64)
+                   (dl !f64-vec) (st !f64-vec)) -> (pair f64-vec f64-vec)
+  (cond
+    ((fx>= b bb) (cons dl st))
+    ((fx>= t-i tt) (oracle-loop z y rw tw bb tt gscale gamma (fx+ b 1) 0 dl st))
+    (t
+     (let* ((idx (fx+ (fx* b tt) t-i))
+            (w (f64-vec-ref rw b)))
+       (if (not (f64> w 0.0))
+         (oracle-loop z y rw tw bb tt gscale gamma b (fx+ t-i 1) (f64-vec-set dl idx 0.0) st)
+         (let* ((zv (f64-vec-ref z idx))
+                (yv (f64-vec-ref y idx))
+                (twv (f64-vec-ref tw t-i))
+                (az (if (f64< zv 0.0) (f64- 0.0 zv) zv))
+                (pos (if (f64> zv 0.0) zv 0.0))
+                (sp (f64+ pos (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 az))))))
+                (p (if (not (f64< zv 0.0)) (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 zv))))
+                     (let ((e (mp/exp zv))) (f64/ e (f64+ 1.0 e)))))
+                (bce (f64- sp (f64* yv zv)))
+                (diff (f64- p yv))
+                (q (if (f64< diff 0.0) (f64- 0.0 diff) diff))
+                (pt (f64- 1.0 q))
+                (qg
+                  (cond
+                    ((f64= gamma 0.0) 1.0)
+                    ((not (f64> q 0.0)) 0.0)
+                    (t (mp/pow q gamma))))
+                (lv (f64* qg bce))
+                (gv (if (f64= gamma 0.0) diff
+                      (f64* qg (f64+ diff (f64* (f64* (f64* gamma pt) (f64- 1.0 (f64* 2.0 yv))) bce)))))
+                (gout (f64* (f64* gv w) (f64* twv gscale)))
+                (so (fx* t-i 4))
+                ((st1 !f64-vec) (f64-vec-set st so (f64+ (f64-vec-ref st so) (f64* lv w))))
+                ((st2 !f64-vec) (f64-vec-set st1 (fx+ so 1) (f64+ (f64-vec-ref st1 (fx+ so 1)) (f64* p w))))
+                ((st3 !f64-vec) (f64-vec-set st2 (fx+ so 2) (f64+ (f64-vec-ref st2 (fx+ so 2)) (f64* yv w))))
+                ((st4 !f64-vec) (f64-vec-set st3 (fx+ so 3) (f64+ (f64-vec-ref st3 (fx+ so 3)) w))))
+           (oracle-loop z y rw tw bb tt gscale gamma b (fx+ t-i 1) (f64-vec-set dl idx gout) st4)))))))
+
+(def- sum-total-loss ((st f64-vec) (tw f64-vec) (t-i i64) (tt i64) (acc f64)) -> f64
+  (if (fx>= t-i tt) acc
+    (let* ((ls (f64-vec-ref st (fx* t-i 4)))
+           (ws (f64-vec-ref st (fx+ (fx* t-i 4) 3)))
+           (den (if (f64> ws 1.0e-12) ws 1.0e-12)))
+      (sum-total-loss st tw (fx+ t-i 1) tt (f64+ acc (f64* (f64-vec-ref tw t-i) (f64/ ls den)))))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- upload-as-dt! ((sess rt/RtSession) (v f64-vec) (dt sym)) -> i64 (!io !fs !net !try)
+  (let ((hf (unwrap "up" (rt/rt-upload-f32 sess (f64->f32 v)))))
+    (if (eq dt 'f32) hf
+      (let ((hc (unwrap "cast" (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (unwrap "f" (rt/rt-free sess hf)) hc))))
+
+(def- download-as-f32! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs-ro !net !try)
+  (if (eq dt 'f32) (unwrap "dl" (rt/rt-download-f32 sess h))
+    (let* ((hf (unwrap "cast" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cast")))
+           (fv (unwrap "dl" (rt/rt-download-f32 sess hf))))
+      (unwrap "f" (rt/rt-free sess hf)) fv)))
+
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (unwrap "f" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+(def- max-rel-diff ((got f32-vec) (ref f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((r (f64-vec-ref ref i)) (d (f64- (f32-vec-ref got i) r))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+           (ar (if (f64< r 0.0) (f64- 0.0 r) r))
+           (den (if (f64> ar 1.0) ar 1.0))
+           (rd (f64/ ad den)))
+      (max-rel-diff got ref (fx+ i 1) n (if (f64> rd mx) rd mx)))))
+
+(def- exact-eq-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((f64= (f32-vec-ref a i) (f32-vec-ref b i))
+     (exact-eq-f32 a b (fx+ i 1) n))
+    (t nil)))
+
+(def- run-live-case! ((sess rt/RtSession) (lbl str) (dt sym) (focal bool) (gamma f64) (gbits i64)
+                      (bb i64) (tt i64) (tol f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((z (mk-det-f64 (fx* bb tt) 41 3.0))
+         (y (mk-bin-f64 (fx* bb tt) 42))
+         (rw (mk-row-w bb))
+         (tw (mk-det-f64 tt 43 0.5))
+         ;; shift tw to positive [0.7, 1.7]
+         (twp (f64-vec-make tt 1.25))
+         ((dl0 !f64-vec) (f64-vec-make (fx* bb tt) 0.0))
+         ((st0 !f64-vec) (f64-vec-make (fx* tt 4) 0.0))
+         (ref (oracle-loop z y rw twp bb tt 1.0 (if focal gamma 0.0) 0 0 dl0 st0))
+         (ref-dl (car ref)) (ref-st (cdr ref))
+         (ref-tl (f64-vec-make 1 (sum-total-loss ref-st twp 0 tt 0.0)))
+         (cfg (rl/make-rllosscfg dt bb tt gbits (rl/rl-f32-bits-one)))
+         (hz (upload-as-dt! sess z dt)) (hy (upload-as-dt! sess y dt))
+         (hrw (upload-as-dt! sess rw 'f32)) (htw (upload-as-dt! sess twp 'f32))
+         (in-hs (list hz hy hrw htw))
+         (hp (unwrap "comp"
+               (if focal
+                 (rl/rl-focal-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rl/rl-input-keys) 0 (map)) 4)
+                 (rl/rl-bce-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rl/rl-input-keys) 0 (map)) 4))))
+         (o-a1 (unwrap "a1" (rl/rl-plan-run! (lambda ((pid i64) (ih (list i64)) (oh (list i64))) (rt/rt-plan-run sess pid ih oh)) hp in-hs nil)))
+         (zb (mk-det-f64 (fx* bb tt) 91 2.0)) (hzb (upload-as-dt! sess zb dt))
+         (o-b  (unwrap "b"  (rl/rl-plan-run! (lambda ((pid i64) (ih (list i64)) (oh (list i64))) (rt/rt-plan-run sess pid ih oh)) hp (list hzb hy hrw htw) nil)))
+         (o-a2 (unwrap "a2" (rl/rl-plan-run! (lambda ((pid i64) (ih (list i64)) (oh (list i64))) (rt/rt-plan-run sess pid ih oh)) hp in-hs nil)))
+         (g-dl (download-as-f32! sess (at o-a1 0) dt)) (g-dl2 (download-as-f32! sess (at o-a2 0) dt))
+         (g-st (download-as-f32! sess (at o-a1 1) 'f32)) (g-st2 (download-as-f32! sess (at o-a2 1) 'f32))
+         (g-tl (download-as-f32! sess (at o-a1 2) 'f32)) (g-tl2 (download-as-f32! sess (at o-a2 2) 'f32))
+         (e-dl (max-rel-diff g-dl ref-dl 0 (len ref-dl) 0.0))
+         (e-st (max-rel-diff g-st ref-st 0 (len ref-st) 0.0))
+         (e-tl (max-rel-diff g-tl ref-tl 0 1 0.0)))
+    (assert-true (cat lbl " dl err=" (str e-dl)) (not (f64> e-dl tol)))
+    (assert-true (cat lbl " st err=" (str e-st)) (not (f64> e-st tol)))
+    (assert-true (cat lbl " tl err=" (str e-tl)) (not (f64> e-tl tol)))
+    (assert-true (cat lbl " bitexact dl") (exact-eq-f32 g-dl g-dl2 0 (len g-dl)))
+    (assert-true (cat lbl " bitexact st") (exact-eq-f32 g-st g-st2 0 (len g-st)))
+    (assert-true (cat lbl " bitexact tl") (exact-eq-f32 g-tl g-tl2 0 1))
+    (unwrap "fp" (rl/rl-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hp))
+    (free-hs! sess (append in-hs (cons hzb (append o-a1 (append o-b o-a2)))))
+    (print (cat "  PASS " lbl " (dl=" (str e-dl) " st=" (str e-st) " tl=" (str e-tl) ")"))
+    t))
+
+(def- run-trap-test! ((bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (unwrap "ts" (rt/rt-start bin "cuda")))
+         (kid (unwrap "kl" (load-ptx! sess (rl/rl-bce-name 'f32) (rl/rl-bce-ptx 'f32) 256)))
+         (hz (unwrap "uz" (rt/rt-upload-f32 sess (f32-vec-make 32 0.1))))
+         (hy (unwrap "uy" (rt/rt-upload-f32 sess (f32-vec-make 32 1.0))))
+         (hrw (unwrap "uw" (rt/rt-upload-f32 sess (f32-vec-make 8 1.0))))
+         (htw (unwrap "ut" (rt/rt-upload-f32 sess (f32-vec-make 4 1.0))))
+         ;; Intentionally undersized d_logits (4 elements instead of 32!) -> must fail-closed 719 trap!
+         (hdl (unwrap "ud" (rt/rt-upload-f32 sess (f32-vec-make 4 0.0))))
+         (hps (unwrap "up" (rt/rt-upload-f32 sess (f32-vec-make 16 0.0))))
+         (pid (unwrap "pl" (rt/rt-plan-create sess 6 nil
+                             (list (cat "KERNEL_LAUNCH " (str kid)
+                                        " 4 1 1 256 1 1 0 10 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 w:f32:p:4 w:f32:p:5 s:u32:8 s:u32:4 s:u32:1 s:u32:1065353216")))))
+         (r (rt/rt-plan-run sess pid (list hz hy hrw htw hdl hps) nil))
+         (sy (rt/rt-sync sess)))
+    (rt/rt-stop sess)
+    (assert-true "trap-719" (or (eq (car r) 'err) (eq (car sy) 'err)))
+    (print "  PASS live_trap_719_undersized_d_logits")
+    t))
+
+(def- run-live-suite! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (let ((e (sh/getenv-or "ALIEN_ML_RT_BIN" ""))) (if (equal e "") "ext/ml/build/alien-ml-rt" e)))
+         (sess (unwrap "rt" (rt/rt-start bin "cuda"))))
+    (unwrap "cg" (rt/rt-set-plan-cgraph sess t))
+    (run-live-case! sess "bce_f32_b512_t7"    'f32  nil 0.0 0                     512 7 5.0e-5)
+    (run-live-case! sess "bce_bf16_b512_t7"   'bf16 nil 0.0 0                     512 7 2.5e-2)
+    (run-live-case! sess "bce_f16_b512_t7"    'f16  nil 0.0 0                     512 7 5.0e-3)
+    (run-live-case! sess "focal0_f32_b333_t4" 'f32  t   0.0 0                     333 4 5.0e-5)
+    (run-live-case! sess "focal2_f32_b512_t7" 'f32  t   2.0 (rl/rl-f32-bits-two)  512 7 5.0e-5)
+    (run-live-case! sess "focal2_bf16_b512_t7" 'bf16 t  2.0 (rl/rl-f32-bits-two)  512 7 2.5e-2)
+    (run-live-case! sess "focal2_f16_b333_t4"  'f16  t  2.0 (rl/rl-f32-bits-two)  333 4 5.0e-3)
+    (rt/rt-stop sess)
+    (if (not (equal (sh/getenv-or "ALIEN_SKIP_TRAP_TEST" "") "1")) (run-trap-test! bin) nil)
+    t))
+
+(def main () -> str (!io !fs !fs-ro !net !exec !try)
+  (test-cpu-pure)
+  (if (equal (sh/getenv-or "ALIEN_ML_CUDA_LIVE" "") "1") (run-live-suite!) nil)
+  "M27_CUDA_RECSYS_LOSS_PASS")

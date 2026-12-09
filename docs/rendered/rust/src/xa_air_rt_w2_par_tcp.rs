@@ -911,11 +911,28 @@ fn xa_air_rt_w2p_xfer_part_03() -> Val {
                 vec![sym("ret"), vec![sym("=="), 0, 1]]
             ],
             vec![
-                sym("ret"),
+                sym("let*"),
                 vec![
-                    sym("=="),
-                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], -16],
-                    vec![sym("call"), "rt_w2p_xf_map_bytes", vec![sym("+"), vec![sym("shr"), sym("hdr"), 8], 24]]
+                    vec![sym("got"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], -16]],
+                    vec![sym("need"), sym("i64"), vec![sym("+"), vec![sym("shr"), sym("hdr"), 8], 24]],
+                    vec![
+                        sym("mask"),
+                        sym("i64"),
+                        vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16383, 4095]
+                    ],
+                    vec![
+                        sym("pg_bytes"),
+                        sym("i64"),
+                        vec![sym("and"), vec![sym("+"), sym("need"), sym("mask")], vec![sym("xor"), sym("mask"), -1]]
+                    ]
+                ],
+                vec![
+                    sym("ret"),
+                    vec![
+                        sym("or"),
+                        vec![sym("=="), sym("got"), sym("pg_bytes")],
+                        vec![sym("=="), sym("got"), vec![sym("call"), "rt_w2p_xf_map_bytes", sym("need")]]
+                    ]
                 ]
             ]
         ],

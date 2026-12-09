@@ -26,6 +26,7 @@
           STUB-TRAP STUB-VAL-EQ STUB-STR-EQ STUB-STR-FROM-INT
           STUB-MK-EFFECT STUB-MK-STRUCT STUB-VEC-SET STUB-VEC-PUSH
           STUB-STR-BYTE-LEN STUB-STRUCT-TAG-OF STUB-STRUCT-PRED STUB-FREEZE
+          STUB-MK-VEC1 STUB-MK-VEC2
           emit-used-stubs)
 
   ;; Negative FnCallFixup IDs for module-local runtime stubs.
@@ -62,6 +63,10 @@
   (def STUB-STRUCT-PRED () -> i64 -21)
   ;; -22: __a64_freeze(x0=v) -> x0=v, w1=0 / !=0
   (def STUB-FREEZE () -> i64 -22)
+  ;; -23: __a64_mk_vec1(x0=e0) -> x0=AM_TAG_VEC (or AM_NIL on err)
+  (def STUB-MK-VEC1 () -> i64 -23)
+  ;; -24: __a64_mk_vec2(x1=e0, x0=e1) -> x0=AM_TAG_VEC (or AM_NIL on err)
+  (def STUB-MK-VEC2 () -> i64 -24)
 
   (struct StubReloc
     (widx i64)
@@ -1226,11 +1231,62 @@
            (s17 (sb-w s16 (enc/ins-ret 30))))
       (sb-finish (STUB-FREEZE) s17)))
 
+  ;; -23 / -24: zero-spill register-arg small vector allocators:
+  ;;   STUB-MK-VEC1(x0=e0) -> x0=AM_TAG_VEC (work=2, alloc=16B, single STP hdr+e0)
+  ;;   STUB-MK-VEC2(x1=e0, x0=e1) -> x0=AM_TAG_VEC (work=3, alloc=24B, STR hdr + STP e0,e1)
+  (def- build-mk-vec-reg ((two? bool)) -> StubChunk
+    (let* ((n (if two? 2 1))
+           (work-cost (+ 1 n))
+           (plen (* n 8))
+           (total (+ 8 plen))
+           (s0 (sb-new))
+           (s1 (sb-w s0 (enc/ins-ldr-x 9 19 12))) ; ctx->work (offset 96)
+           (s2 (sb-w s1 (enc/ins-subs-imm 9 9 work-cost)))
+           (s3 (sb-bcond s2 (enc/cc-lt) 1))
+           (s4 (sb-w s3 (enc/ins-ldr-x 10 19 1))) ; ctx->arena (offset 8)
+           (s5 (sb-cbz s4 10 t 1))
+           (s6 (sb-w s5 (enc/ins-ldp 11 12 10 0))) ; base, cap
+           (s7 (sb-cbz s6 11 t 1))
+           (s8 (sb-w s7 (enc/ins-ldr-x 13 10 2))) ; used
+           (s9 (sb-w s8 (enc/ins-subs-reg 14 12 13))) ; avail = cap - used
+           (s10 (sb-bcond s9 (enc/cc-lo) 1))
+           (s11 (sb-w s10 (enc/ins-cmp-imm 14 total)))
+           (s12 (sb-bcond s11 (enc/cc-lo) 1))
+           (s13 (sb-w s12 (enc/ins-str-x 9 19 12))) ; commit work
+           (s14 (sb-w s13 (enc/ins-add-imm 14 13 total)))
+           (s15 (sb-w s14 (enc/ins-str-x 14 10 2))) ; commit used
+           (s16 (sb-w s15 (enc/ins-add-reg 11 11 13))) ; p = base + old_used
+           (s17 (sb-w s16 (enc/ins-ldrb 12 10 24))) ; arena_id
+           (s18 (sb-w s17 (enc/ins-movz 13 3 0))) ; AM_TAG_VEC = 3
+           (s19 (sb-w s18 (enc/ins-movk 13 plen 2))) ; payload_len << 32
+           (s20 (sb-w s19 (enc/ins-orr-lsl 13 13 12 8)))
+           (s21 (if two?
+                  (sb-w (sb-w s20 (enc/ins-str-x 13 11 0)) (enc/ins-stp 1 0 11 1))
+                  (sb-w s20 (enc/ins-stp 13 0 11 0))))
+           (s22 (sb-w s21 (enc/ins-add-imm 0 11 3))) ; tag AM_TAG_VEC
+           (s23 (sb-w s22 (enc/ins-ret 30)))
+           ;; Slow path: spill element register(s) onto a 32B aligned stack frame and call am_rt_mk_vec.
+           (s24 (sb-lbl s23 1))
+           (s25 (sb-w s24 (enc/ins-sub-imm 31 31 32)))
+           (s26 (sb-w s25 (enc/ins-stp 29 30 31 2)))
+           (s27 (if two? (sb-w s26 (enc/ins-stp 1 0 31 0)) (sb-w s26 (enc/ins-str-x 0 31 0))))
+           (s28 (sb-w s27 (enc/ins-mov 0 19)))
+           (s29 (sb-w s28 (enc/ins-add-imm 1 31 0)))
+           (s30 (sb-w s29 (enc/ins-movz 2 n 0)))
+           (s31 (sb-w s30 (enc/ins-mov 3 20)))
+           (s32 (sb-ext s31 "am_rt_mk_vec" nil))
+           (s33 (sb-w s32 (enc/ins-ldp 29 30 31 2)))
+           (s34 (sb-w s33 (enc/ins-add-imm 31 31 32)))
+           (s35 (sb-w s34 (enc/ins-ret 30))))
+      (sb-finish (if two? (STUB-MK-VEC2) (STUB-MK-VEC1)) s35)))
+
   ;; Select the instruction template for each referenced module-local stub.
   (def- build-one-stub ((id i64)) -> StubChunk
     (cond
       ((= id (STUB-MK-PAIR)) (build-mk-pair))
       ((= id (STUB-MK-VEC)) (build-mk-vec))
+      ((= id (STUB-MK-VEC1)) (build-mk-vec-reg nil))
+      ((= id (STUB-MK-VEC2)) (build-mk-vec-reg t))
       ((= id (STUB-STRUCT-GET)) (build-struct-get))
       ((= id (STUB-VEC-GET)) (build-vec-get))
       ((= id (STUB-CAR)) (build-pair-acc nil))
@@ -1270,5 +1326,6 @@
             (STUB-VAL-EQ) (STUB-STR-EQ) (STUB-STR-FROM-INT) (STUB-MK-EFFECT)
             (STUB-MK-STRUCT) (STUB-VEC-SET) (STUB-VEC-PUSH)
             (STUB-STR-BYTE-LEN) (STUB-STRUCT-TAG-OF)
-            (STUB-STRUCT-PRED) (STUB-FREEZE))
+            (STUB-STRUCT-PRED) (STUB-FREEZE)
+            (STUB-MK-VEC1) (STUB-MK-VEC2))
       used nil)))
