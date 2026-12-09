@@ -2290,20 +2290,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return int64_t{0};
       } else if (al_equal(nm, "rt_b_uring_open") || al_equal(nm, "rt_b_uring_close")) {
         return int64_t{1};
-      } else if (al_equal(nm, "rt_b_uring_batch_pwrite_sync") || al_equal(nm, "rt_b_uring_ring_pread_u8")) {
+      } else if (al_equal(nm, "rt_b_uring_batch_pwrite_sync") ||
+        al_equal(nm, "rt_b_uring_ring_pread_u8") ||
+        al_equal(nm, "rt_b_u8_vec_fill")) {
         return int64_t{4};
-      } else if (al_equal(nm, "rt_b_uring_ring_pwrite_sync") || al_equal(nm, "rt_b_u8_vec_copy_str_2d")) {
+      } else if (al_equal(nm, "rt_b_uring_ring_pwrite_sync") ||
+        al_equal(nm, "rt_b_u8_vec_copy_str_2d") ||
+        al_equal(nm, "rt_b_u8_vec_copy")) {
         return int64_t{5};
       } else if (al_equal(nm, "rt_b_unix_read_line_bounded") ||
         al_equal(nm, "rt_b_unix_write_bounded") ||
         al_equal(nm, "rt_b_u8_vec_set") ||
+        al_equal(nm, "rt_b_u8_vec_set_u16") ||
+        al_equal(nm, "rt_b_u8_vec_set_u32") ||
+        al_equal(nm, "rt_b_u8_vec_set_u56") ||
         al_equal(nm, "rt_b_u8_vec_find") ||
         al_equal(nm, "rt_b_u8_vec_copy_str") ||
         al_equal(nm, "rt_b_uring_batch_pread_u8")) {
         return int64_t{3};
       } else if (al_equal(nm, "rt_b_unix_write") ||
         al_equal(nm, "rt_b_u8_vec_make") ||
-        al_equal(nm, "rt_b_u8_vec_ref")) {
+        al_equal(nm, "rt_b_u8_vec_ref") ||
+        al_equal(nm, "rt_b_u8_vec_u16_at") ||
+        al_equal(nm, "rt_b_u8_vec_u32_at") ||
+        al_equal(nm, "rt_b_u8_vec_u56_at")) {
         return int64_t{2};
       } else if (al_equal(nm, "rt_b_unix_listen") ||
         al_equal(nm, "rt_b_unix_accept") ||

@@ -65,7 +65,10 @@ export function xaAirPwfRtKind(rtn: unknown): unknown {
     return sym("i32");
   } else if (al_equal(rtn, "rt_fbip_f32_vec_set")) {
     return sym("f32");
-  } else if (al_equal(rtn, "rt_fbip_u8_vec_set")) {
+  } else if ((al_equal(rtn, "rt_fbip_u8_vec_set") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u56"))) {
     return sym("u8");
   } else if (al_truthy(stringEqAt(rtn, 0n, "rt_fbip_strbuf_push_"))) {
     return sym("strbuf");
