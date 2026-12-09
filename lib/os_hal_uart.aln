@@ -17,9 +17,8 @@
     uartcfg-baud uartcfg-poll-us uartcfg-max-polls
     UartRegSpec make-uartregspec uartregspec-p uartregspec-off uartregspec-width
     uartregspec-rw uartregspec-readback
-    UartPort make-uartport uartport-p uartport-cfg uartport-rx-err-latch uartport-rx-quarantined
-    uart-cfg-ok-p uart-reg-table uart-init-begin uart-tx-begin uart-rx-begin
-    uart-rx-begin-with-err uart-state-rx-err uart-port-open uart-port-init-begin
+    UartPort uartport-p uartport-cfg uartport-rx-err-latch uartport-rx-quarantined
+    uart-cfg-ok-p uart-reg-table uart-state-rx-err uart-port-open uart-port-init-begin
     uart-port-tx-begin uart-port-rx-begin uart-port-update uart-step)
 
   (import result :as res)
@@ -139,7 +138,7 @@
     (ht/make-drvstate 0 (vec 0 0 0 0 code-id 0 0 0 0) ""))
 
   ;; Begin polled UART initialization (waits for PL011 idle, clears 16550 DLAB first, verifies readbacks).
-  (def uart-init-begin ((cfg UartCfg)) -> ht/DrvState
+  (def- uart-init-begin ((cfg UartCfg)) -> ht/DrvState
     (if (not (uart-cfg-ok-p cfg))
       (bad-state 1)
       (let* ((k (uartcfg-kind cfg)) (clk (uartcfg-clk-hz cfg)) (b (uartcfg-baud cfg))
@@ -155,21 +154,8 @@
                                  (uartcfg-poll-us cfg) (uartcfg-max-polls cfg) 0)
                             "")))))
 
-  ;; Begin a polled TX of data (1..UART-MAX-XFER bytes); waits for TX idle after the final byte.
-  (def uart-tx-begin ((cfg UartCfg) (data str)) -> ht/DrvState
-    (if (or (not (uart-cfg-ok-p cfg)) (fx<= (len data) 0) (fx> (len data) (UART-MAX-XFER)))
-      (bad-state 1)
-      (ht/make-drvstate 0
-                        (vec 2 (uartcfg-kind cfg) (uartcfg-win cfg) (uartcfg-reg-width cfg)
-                             0 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg) 0)
-                        data)))
-
-  ;; Begin a polled RX of exactly count bytes (1..UART-MAX-XFER) with bounded polling and line-error checks.
-  (def uart-rx-begin ((cfg UartCfg) (count i64)) -> ht/DrvState
-    (uart-rx-begin-with-err cfg count 0))
-
   ;; Begin a polled RX carrying any 16550 LSR[4:1] RX error bits latched during an earlier TX poll.
-  (def uart-rx-begin-with-err ((cfg UartCfg) (count i64) (latched-err i64)) -> ht/DrvState
+  (def- uart-rx-begin-with-err ((cfg UartCfg) (count i64) (latched-err i64)) -> ht/DrvState
     (if (or (not (uart-cfg-ok-p cfg)) (fx<= count 0) (fx> count (UART-MAX-XFER)))
       (bad-state 1)
       (ht/make-drvstate 0
@@ -183,11 +169,11 @@
     (let ((ws (ht/drvstate-words st)))
       (if (fx>= (len ws) 9) (fxand (at ws 8) (U16550-LSR-ERR-MASK)) 0)))
 
-  ;; Open an attachment-scoped UART port handle for cfg with clean RX latch and quarantine state.
+  ;; Open an attachment-scoped UART port handle for cfg; kernel adapter holds one UartPort per attachment.
   (def uart-port-open ((cfg UartCfg)) -> UartPort
     (make-uartport cfg 0 nil))
 
-  ;; Begin polled UART init on port (clears RX error latch and quarantine on DevOk).
+  ;; Begin polled UART init on port (clears RX error latch and quarantine on matching DevOk).
   (def uart-port-init-begin ((p UartPort)) -> ht/DrvState
     (uart-init-begin (uartport-cfg p)))
 
@@ -212,10 +198,15 @@
   (def uart-port-update ((p UartPort) (st ht/DrvState) (out ht/DevOutcome)) -> UartPort
     (let* ((cfg (uartport-cfg p)) (ws (ht/drvstate-words st)) (ph (ht/drvstate-phase st))
            (op (if (fx>= (len ws) 1) (at ws 0) 0))
+           (same-hw (and (fx>= (len ws) 4)
+                         (fx= (at ws 1) (uartcfg-kind cfg))
+                         (fx= (at ws 2) (uartcfg-win cfg))
+                         (fx= (at ws 3) (uartcfg-reg-width cfg))))
            (prev (uartport-rx-err-latch p)) (q (uartport-rx-quarantined p))
            (st-err (uart-state-rx-err st)) (tg (ht/dev-outcome-tag out)))
       (cond
-        ((and (fx= op 1) (fx= tg 0)) (make-uartport cfg 0 nil))
+        ((not same-hw) p)
+        ((and (fx= op 1) (fx= tg 0) (fx= ph 99)) (make-uartport cfg 0 nil))
         ((fx= op 2) (make-uartport cfg (fxor prev st-err) q))
         ((fx= op 3)
          (cond
