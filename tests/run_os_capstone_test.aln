@@ -225,14 +225,14 @@
          (r2 (sh/exec-timeout 120 nil
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/unified_x64/test_capstone_leaves.aln") ""))
-         (st2 (report (and (fx= (at r2 0) 0) (has-sub (at r2 1) "CAPSTONE-LEAVES-DIFF: passed=178 failed=0"))
-                      "offline: test_capstone_leaves.aln (48/48 x64+a64 MIR + 178/178 differential)"
+         (st2 (report (and (fx= (at r2 0) 0) (has-sub (at r2 1) "CAPSTONE-LEAVES-DIFF: passed=290 failed=0"))
+                      "offline: test_capstone_leaves.aln (55/55 x64+a64 MIR + 290/290 differential)"
                       (if (fx= (at r2 0) 0) "" (why r2)))))
     (list st1 st2)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 
-;; Verify release unified.elf has ZERO Wave-1/Wave-2 test symbols or marker strings and --check-mir passes 48/48.
+;; Verify release unified.elf has ZERO Wave-1/Wave-2 test symbols or marker strings and --check-mir passes 55/55.
 (def- check-release-hygiene ((work str)) -> (list sym) (!io !fs-ro !exec)
   (let* ((elf-path (cat work "/unified.elf"))
          (nm (sh/which "nm"))
@@ -263,8 +263,8 @@
          (mout (at rmir 1))
          (mir-ok (and (fx= (at rmir 0) 0)
                       (has-sub mout "MIR-GATE PASS x64=60/60 a64=60/60 isa=6/6 exports=66/66 parity=ok")
-                      (has-sub mout "CAPSTONE-GATE PASS capstone=48/48 parity=ok")))
-         (st2 (report mir-ok "build: --check-mir verifies legacy (60/60+6/6) AND Capstone (48/48 + wrapper parity)"
+                      (has-sub mout "CAPSTONE-GATE PASS capstone=55/55 parity=ok")))
+         (st2 (report mir-ok "build: --check-mir verifies legacy (60/60+6/6) AND Capstone (55/55 + wrapper parity)"
                       (if mir-ok "" (why rmir)))))
     (list st1 st1b st2)))
 
