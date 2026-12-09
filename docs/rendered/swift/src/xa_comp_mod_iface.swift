@@ -4292,7 +4292,8 @@ func xaXaoSpecialFormP(_ nm: Any?) -> Any? {
         xaStrIn(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values") != nil)
 }
 
-/// Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+/// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+/// strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 func xaXaoCollectPubDefs(_ forms: Any?, _ acc: Any?) -> Any? {
     if pairp(forms) == nil {
         if acc == nil {
@@ -4334,6 +4335,8 @@ func xaXaoCollectPubDefs(_ forms: Any?, _ acc: Any?) -> Any? {
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp((nth(1, f)).0)))) {
                 let tn = nth(0, xaParseTypeHdr(nth(1, f), "Type error"))
                 return xaXaoCollectPubDefs(forms.1, xaAvlPut("@t:" + tn, true, xaAvlPut(tn, true, acc)))
+            } else if (hn == "defmacro" && symbolp(nth(1, f))) {
+                return xaXaoCollectPubDefs(forms.1, xaAvlPut(stringDowncase(String(nth(1, f))), true, acc))
             } else {
                 return xaXaoCollectPubDefs(forms.1, acc)
             }
@@ -4428,37 +4431,25 @@ func xaXaoUnitPreludeSlice(_ uforms: Any?, _ uidStr: Any?) -> Any? {
         let tmap = nth(2, p2)
         let pubRaw = (nth(3, p2)).1
         if tmacs0 == nil {
-            return [
-                [
-                    "xao-unit-pre",
-                    types,
-                    mods,
-                    nil,
-                    nil,
-                    nil,
-                    pubDefs,
-                    (hasm != nil ? (xaXaoPrivMacExtRefs(u0, typesAvl)).0 : nil)
-                ]
-            ]
+            let pmr = (hasm != nil ? xaXaoPrivMacExtRefs(u0, typesAvl) : (nil, nil))
+            return [["xao-unit-pre", types, mods, nil, nil, pmr.1, pubDefs, pmr.0]]
         } else if (xaXaoMacgenSet(tmacs0, nil)) != nil {
             return [["xao-unit-pre", types, mods, true, nil, true, pubDefs, nil]]
         } else {
+            let pmr = (hasm != nil ? xaXaoPrivMacExtRefs(u0, typesAvl) : (nil, nil))
             let mmap0 = xaXaoIndexMacMap(tmacs0, nil)
             let todo0 = xaXaoSeedMacSyms(tmacs0, hmap, tmap, nil)
-            let helpers0 = xaXaoReachAll(todo0, hmap, tmap, mmap0, (nil, nil), (nil, nil), nil, nil)
-            let ext0 = xaXaoCollectMacTypeExtRefs(
-                tmacs0,
-                hmap,
-                tmap,
-                xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, nil)
-            )
-            let extRefs = xaAppendFast(
-                xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0),
-                (hasm != nil ? (xaXaoPrivMacExtRefs(u0, typesAvl)).0 : nil)
-            )
+            let rr0 = xaXaoReachAllExt(todo0, hmap, tmap, mmap0, (nil, nil), (nil, nil), nil, nil, nil, p1.0)
+            let helpers0 = rr0.0
+            let ext0 = xaXaoCollectMacTypeExtRefs(tmacs0, hmap, tmap, rr0.1)
+            let extRefs = xaAppendFast(xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0), pmr.0)
             let pal = xaXaoCollectPubAliases(helpers0, pubRaw, nil, nil)
             let items = xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), nil)
-            return [["xao-unit-pre", types, mods, true, xaAppendFast(items, pal.1), nil, pubDefs, extRefs]]
+            if pmr.1 != nil {
+                return [["xao-unit-pre", types, mods, true, nil, true, pubDefs, nil]]
+            } else {
+                return [["xao-unit-pre", types, mods, true, xaAppendFast(items, pal.1), nil, pubDefs, extRefs]]
+            }
         }
     }
 }

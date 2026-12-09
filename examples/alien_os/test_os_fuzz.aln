@@ -182,7 +182,20 @@
     (need (starts-p (at (k/os-frame-read reclaimed "ramfs" "f2") 1) "TRAP ERR_MOVED") "reclaim" "dead mapping is live")
     (need (starts-p (at (k/os-frame-read reclaimed "kernel" "f2") 1) "TRAP ERR_PERM") "reclaim" "kernel custody mapped")
     (need (equal (get s2 "frames") (get st "frames")) "denied moves" "a denied move changed ownership")
-    (at ruam 1)))
+    ;; Capstone V2 vertical slice transitions + overlong argument + quota boundary
+    (let* ((rcb (ft-step st (at ruam 1) "capstone-boot" 0 "CAPSTONE V2 BOOT OK" "capstone boot"))
+           (rcc1 (ft-step (at rcb 0) (at rcb 1) "cap consent sunset 100" 0 "ERR_PERM" "capstone short quiet"))
+           (rcc2 (ft-step (at rcc1 0) (at rcc1 1) "cap consent sunset 450" 0 "AOSD1 CONSENT OK" "capstone consent sunset"))
+           (rce1 (ft-step (at rcc2 0) (at rcc2 1) (cat "cap export h1 10.42.0.1 " (s/repeat "X" 300)) 0 "ERR_ZONE" "capstone overlong caller"))
+           (rce2 (ft-step (at rce1 0) (at rce1 1) "cap export h1 10.42.0.1 alien-pic" 0 "AOSN1 EXPORT OK" "capstone export sunset"))
+           (rce3 (ft-step (at rce2 0) (at rce2 1) "cap export h1 10.42.0.1 alien-pic" 0 "ERR_STALE" "capstone replay"))
+           (rcs0 (ft-step (at rce3 0) (at rce3 1) "cap status" 0 "Capstone V2 Status:" "capstone status"))
+           ;; Quota boundary: next_h == 1000 must refuse consent cleanly with ERR_QUOTA
+           (cs-full (put (get (at rcs0 0) "capstone") "next_h" 1000))
+           (st-full (put (at rcs0 0) "capstone" cs-full))
+           (r-quota (shell/os-exec-cmd st-full "cap consent sunset 450")))
+      (need (starts-p (at r-quota 1) "ERR_QUOTA:") "capstone quota" "next_h >= 1000 must fail ERR_QUOTA")
+      (at rcs0 1))))
 
 ;; Check new slot provenance and the exact bitwise intersection against the pre-transition parent.
 (def- checked-grant ((st (map str any)) (parent str) (owner str) (mask i64) (tag str)) -> (map str any)

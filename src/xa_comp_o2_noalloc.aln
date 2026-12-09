@@ -44,6 +44,7 @@
     (cond
       ((equal argc 1) (xa-o2-noalloc-builtin1-p hn))
       ((equal argc 2) (xa-o2-noalloc-builtin2-p hn args hasraw))
+      ((and (equal argc 5) (equal hn "u8-vec-eq-range")) t)
       (t
        (and (equal argc 3)
          (xa-str-in hn "bytes-find-byte" "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))))))

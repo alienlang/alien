@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -445,6 +445,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_mty_slot_ok_p(auto s, auto f, auto cx);
 [[nodiscard]] AlVal xa_mty_chk_rec_opt_only(auto fs, auto r, auto cx);
 [[nodiscard]] AlVal xa_mty_nt_over_loop(auto ms, auto nm, auto cx);
+[[nodiscard]] AlVal xa_mty_cx(auto state, auto dyn);
 [[nodiscard]] AlVal xa_mty_drop_nil(auto ts, auto acc);
 [[nodiscard]] AlVal xa_mty_join_raw(auto ts, auto dflt, auto dyn);
 [[nodiscard]] AlVal xa_mty_join_fold(auto ts, auto dyn, auto bail_p);
@@ -609,9 +610,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Classes a base-type string occupies.
+/// Classes a base-type string occupies (`"__unk__"` is an opaque unknown value of any runtime class).
 [[nodiscard]] AlVal xa_mty_base_classes(auto m, auto st0) {
-  if (al_truthy(xa_nt_code_p(m))) {
+  if (al_equal(m, "__unk__")) {
+    return al_list("ANY");
+  } else if (al_truthy(xa_nt_code_p(m))) {
     return xa_mty_nt_classes(xa_nt_code_name(m), st0);
   } else if (al_truthy(xa_str_in(m, "i64", "fixnum"))) {
     return al_list("FIX");
@@ -846,14 +849,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(__xa_refined T)` because refinement aliases are erased to their base before this point.
 [[nodiscard]] AlVal xa_mty_ty_term(auto rawt, auto cx) {
   if (al_equal(xa_mpat_hn(rawt), "__xa_refined")) {
-    return al_cons(xa_gtyp_raw_eval(
-      al_nth(int64_t{1}, rawt),
-      al_nth(int64_t{2}, cx),
-      al_nth(int64_t{1}, cx),
+    return al_cons(xa_gtyp_deref(
+      xa_gtyp_raw_eval(
+        al_nth(int64_t{1}, rawt),
+        al_nth(int64_t{2}, cx),
+        al_nth(int64_t{1}, cx),
+        nullptr
+      ),
       nullptr
     ), true);
   } else {
-    return al_cons(xa_gtyp_raw_eval(rawt, al_nth(int64_t{2}, cx), al_nth(int64_t{1}, cx), nullptr), nullptr);
+    return al_cons(xa_gtyp_deref(
+      xa_gtyp_raw_eval(rawt, al_nth(int64_t{2}, cx), al_nth(int64_t{1}, cx), nullptr),
+      nullptr
+    ), nullptr);
   }
 }
 
@@ -861,9 +870,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// member with an `any` hole (`(vec any)`, `(fn (any) i64)`) unless it equals `tm`: gradual unification would accept
 /// it, but the runtime test checks no element, so the pattern would launder `any` into the narrower type.
 [[nodiscard]] AlVal xa_mty_sub_p(auto m, auto tm, auto cx) {
-  if (al_is_null(tm)) {
+  if (al_is_null(tm) || al_truthy(xa_gtyp_ea_p(tm))) {
     return true;
-  } else if (al_is_null(m)) {
+  } else if (al_is_null(m) || al_truthy(xa_gtyp_ea_p(m)) || al_equal(m, "__unk__")) {
     return nullptr;
   } else if (al_equal(m, tm)) {
     return true;
@@ -883,7 +892,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto d = xa_gtyp_deref(al_head(stk), subst);
     const auto rem = al_tail(stk);
-    if (al_is_pair(d) &&
+    if ((n > int64_t{0}) && al_is_null(d)) {
+      return true;
+    } else if (al_is_pair(d) &&
       al_truthy(xa_str_in(al_head(d), "g", "h", "m")) &&
       al_is_pair(al_tail(d)) &&
       al_is_pair(al_tail(al_tail(d)))) {
@@ -1895,7 +1906,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return " (a newtype is erased to its base representation, so no runtime test tells them apart)";
   } else if (al_truthy(xa_mty_rigid_p(m))) {
     return " (its values may have any representation, so no runtime test tells them apart)";
-  } else if (al_is_null(m)) {
+  } else if (al_is_null(m) || al_equal(m, "__unk__")) {
     return " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)";
   } else {
     return al_cat(" (match ", al_cat(xa_mty_fmt(m, cx), " first or test the elements)"));
@@ -2010,9 +2021,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
 /// newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
 /// checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
-/// `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
-/// when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
-/// would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+/// `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` / `"__unk__"`
+/// value when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`), when `m` is `"__unk__"` on a boxed nominal,
+/// or under `--strict-types` when a boxed nominal pattern would type a declared field (`xa-mty-payload-p`). Unboxed raw
+/// structs are exempt for both `any` and `"__unk__"` because their module-qualified raw tag cannot be forged by a vector.
 [[nodiscard]] AlVal xa_mty_forge_p(auto nm, auto v, auto m, auto cls, auto cx) {
   const auto nt = xa_mty_open_adt(al_cat("struct:", nm), cx);
   if (al_equal(cls, "VEC")) {
@@ -2037,15 +2049,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_mty_rigid_p(m),
       [&]() -> AlVal {
         return al_or(
-          xa_gtyp_eff_cast_bad_p(nt, al_nth(int64_t{0}, cx)),
+          (al_equal(m, "__unk__") && al_is_null(xa_mty_raw_struct_p(nm, cx))),
           [&]() -> AlVal {
-            return al_and(
-              al_is_null(m),
+            return al_or(
+              xa_gtyp_eff_cast_bad_p(nt, al_nth(int64_t{0}, cx)),
               [&]() -> AlVal {
                 return al_and(
-                  xa_gtyp_subst_strict_p(al_nth(int64_t{0}, cx)),
+                  al_is_null(m),
                   [&]() -> AlVal {
-                    return xa_mty_payload_p(nm, v, cx);
+                    return al_and(
+                      al_is_null(xa_mty_raw_struct_p(nm, cx)),
+                      [&]() -> AlVal {
+                        return al_and(
+                          xa_gtyp_subst_strict_p(al_nth(int64_t{0}, cx)),
+                          [&]() -> AlVal {
+                            return xa_mty_payload_p(nm, v, cx);
+                          }
+                        );
+                      }
+                    );
                   }
                 );
               }
@@ -2257,7 +2279,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         [&]() -> AlVal {
           return al_and(
             al_or(
-              al_is_null(s),
+              al_is_null(xa_gtyp_deref(s, al_nth(int64_t{0}, cx))),
               [&]() -> AlVal {
                 return xa_mty_holes_p(al_list(s), al_nth(int64_t{0}, cx), int64_t{0});
               }
@@ -2454,6 +2476,165 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Resolves an ADT discriminant integer `tagk` to `(adt-name . variant-name)` via `st0`, or nil when unknown.
+[[nodiscard]] AlVal xa_mty_tag_var_info(auto tagk, auto st0) {
+  const auto dt = xa_sb_get_val(al_cat("datatag:", al_str(tagk)), st0);
+  if (al_is_str(dt) && al_truthy(xa_typ_is_struct_p(dt))) {
+    const auto adt = al_sub(dt, int64_t{7}, al_len(dt));
+    const auto dhit = xa_sb_get_val(al_cat("data:", adt), st0);
+    const auto tm = xa_sb_get_val(al_cat(" ?typmeta:", adt), st0);
+    if (al_is_pair(dhit) &&
+      al_is_int(al_head(dhit)) &&
+      al_is_pair(tm) &&
+      al_is_pair(al_nth(int64_t{2}, tm))) {
+      const auto idx = (tagk - al_head(dhit));
+      const auto rvs = al_nth(int64_t{2}, tm);
+      if ((idx >= int64_t{0}) && (idx < xa_list_len(rvs))) {
+        const auto v = al_nth(idx, rvs);
+        return al_cons(adt, al_string_downcase(al_str(al_if(al_is_pair(v), [&]() { return al_head(v); }, [&]() { return v; }))));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Runs `xa-mty-chk-nom-adm` for a legacy struct/variant pattern when local `vnm` contains opaque `"__unk__"`.
+[[nodiscard]] AlVal xa_mty_chk_legacy_unk_nom(auto vnm, auto sum, auto pat, auto env, auto state, auto dyn) {
+  const auto hit = xa_avl_get(vnm, al_head(env));
+  if (al_is_null(hit)) {
+    return true;
+  } else {
+    const auto st = xa_gtyp_deref(al_tail(hit), al_head(dyn));
+    const auto ms = xa_mty_members(st, al_head(dyn));
+    if (al_is_null(xa_mpat_member_equal_p("__unk__", ms))) {
+      return true;
+    } else {
+      const auto cx = xa_mty_cx(state, dyn);
+      const auto atoms = xa_mty_atoms(ms, int64_t{0}, al_nth(int64_t{1}, cx), nullptr);
+      return xa_mty_chk_nom_adm(sum, pat, atoms, ms, st, cx);
+    }
+  }
+}
+
+/// Admissibility check for a legacy `match` boxed-struct or ADT-variant header `and`-test against `"__unk__"`,
+/// emitting the clean typed-match diagnostic before the lowered `vec-len`/`vec-ref` checks run.
+[[nodiscard]] AlVal xa_mty_chk_legacy_and(auto expr, auto env, auto state, auto dyn) {
+  const auto spr = xa_struct_match_test_pair(expr);
+  if (!al_is_null(spr)) {
+    return xa_mty_chk_legacy_unk_nom(
+      al_head(spr),
+      al_list("struct", al_tail(spr), true),
+      al_sym(al_tail(spr)),
+      env,
+      state,
+      dyn
+    );
+  } else if (al_equal(xa_list_len(al_tail(expr)), int64_t{2}) &&
+    al_is_pair(al_nth(int64_t{1}, expr)) &&
+    al_equal(xa_list_len(al_tail(al_nth(int64_t{1}, expr))), int64_t{1}) &&
+    al_is_sym(al_nth(int64_t{1}, al_nth(int64_t{1}, expr))) &&
+    al_is_pair(al_nth(int64_t{2}, expr)) &&
+    al_is_sym(al_head(al_nth(int64_t{2}, expr))) &&
+    al_equal(al_str(al_head(al_nth(int64_t{2}, expr))), "and") &&
+    al_equal(xa_list_len(al_tail(al_nth(int64_t{2}, expr))), int64_t{2})) {
+    const auto p2b = al_nth(int64_t{2}, al_nth(int64_t{2}, expr));
+    if (al_is_pair(p2b) &&
+      al_is_sym(al_head(p2b)) &&
+      al_equal(al_str(al_head(p2b)), "__xa_b_eq") &&
+      al_equal(xa_list_len(al_tail(p2b)), int64_t{2}) &&
+      al_is_int(al_nth(int64_t{2}, p2b))) {
+      const auto vi = xa_mty_tag_var_info(al_nth(int64_t{2}, p2b), al_at_c<3>(state));
+      if (al_is_null(vi)) {
+        return true;
+      } else {
+        return xa_mty_chk_legacy_unk_nom(
+          al_str(al_nth(int64_t{1}, al_nth(int64_t{1}, expr))),
+          al_list("var", al_head(vi), al_tail(vi), true),
+          al_sym(al_tail(vi)),
+          env,
+          state,
+          dyn
+        );
+      }
+    } else {
+      return true;
+    }
+  } else {
+    return true;
+  }
+}
+
+/// Tail-recursive arm loop for `xa-mty-chk-legacy-case` checking each numeric ADT tag clause against `"__unk__"`.
+[[nodiscard]] AlVal xa_mty_chk_legacy_case_arms(auto cls, auto atoms, auto ms, auto st, auto cx) {
+  if (al_is_null(cls)) {
+    return true;
+  } else {
+    const auto cl = al_head(cls);
+    const auto ks = al_if(al_is_pair(cl), [&]() { return al_head(cl); }, [&]() { return nullptr; });
+    if (al_is_pair(ks) && al_is_null(al_tail(ks)) && al_is_int(al_head(ks))) {
+      const auto vi = xa_mty_tag_var_info(al_head(ks), al_nth(int64_t{1}, cx));
+      [[maybe_unused]] const auto _c = [&]() -> AlVal {
+        if (al_is_null(vi)) {
+          return true;
+        } else {
+          return xa_mty_chk_nom_adm(
+            al_list("var", al_head(vi), al_tail(vi), true),
+            al_sym(al_tail(vi)),
+            atoms,
+            ms,
+            st,
+            cx
+          );
+        }
+      }();
+      return xa_mty_chk_legacy_case_arms(al_tail(cls), atoms, ms, st, cx);
+    } else {
+      return xa_mty_chk_legacy_case_arms(al_tail(cls), atoms, ms, st, cx);
+    }
+  }
+}
+
+/// Admissibility check for a legacy `match` ADT jump-table `case` against `"__unk__"`, emitting the clean typed-match
+/// diagnostic before the lowered `vec-len`/`vec-ref` tag probe runs.
+[[nodiscard]] AlVal xa_mty_chk_legacy_case(auto scrut, auto cls, auto env, auto state, auto dyn) {
+  if (al_is_pair(scrut) &&
+    al_equal(al_head(scrut), al_sym("if")) &&
+    al_equal(xa_list_len(al_tail(scrut)), int64_t{3}) &&
+    al_equal(al_nth(int64_t{3}, scrut), int64_t{-1})) {
+    const auto vref = al_nth(int64_t{2}, scrut);
+    if (al_is_pair(vref) &&
+      al_is_sym(al_head(vref)) &&
+      al_equal(al_str(al_head(vref)), "__xa_b_vec-ref") &&
+      al_equal(xa_list_len(al_tail(vref)), int64_t{2}) &&
+      al_is_sym(al_nth(int64_t{1}, vref)) &&
+      al_equal(al_nth(int64_t{2}, vref), int64_t{0})) {
+      const auto hit = xa_avl_get(al_str(al_nth(int64_t{1}, vref)), al_head(env));
+      if (al_is_null(hit)) {
+        return true;
+      } else {
+        const auto st = xa_gtyp_deref(al_tail(hit), al_head(dyn));
+        const auto ms = xa_mty_members(st, al_head(dyn));
+        if (al_is_null(xa_mpat_member_equal_p("__unk__", ms))) {
+          return true;
+        } else {
+          const auto cx = xa_mty_cx(state, dyn);
+          const auto atoms = xa_mty_atoms(ms, int64_t{0}, al_nth(int64_t{1}, cx), nullptr);
+          return xa_mty_chk_legacy_case_arms(cls, atoms, ms, st, cx);
+        }
+      }
+    } else {
+      return true;
+    }
+  } else {
+    return true;
+  }
+}
+
 /// Analysis context from the checker state and the current `dyn`.
 [[nodiscard]] AlVal xa_mty_cx(auto state, auto dyn) {
   return al_list(al_head(dyn), al_at_c<3>(state), al_at_c<7>(state), dyn, al_at_c<0>(state));
@@ -2538,7 +2719,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto r = xa_gtyp_join2(al_head(ts), al_nth(int64_t{1}, ts), dyn);
     if (al_truthy(bail_p) &&
       al_is_pair(al_tail(al_tail(ts))) &&
-      (al_is_null(al_head(r)) || al_truthy(xa_mty_loose_p(al_head(r), al_head(al_tail(r)))))) {
+      (al_is_null(xa_gtyp_deref(al_head(r), al_head(al_tail(r)))) ||
+        al_truthy(xa_mty_loose_p(al_head(r), al_head(al_tail(r)))))) {
       return al_cons(nullptr, al_tail(r));
     } else {
       return xa_mty_join_fold(al_cons(al_head(r), al_tail(al_tail(ts))), al_tail(r), bail_p);
@@ -2554,7 +2736,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_mty_join_lossy_p(auto r, auto ts, auto subst) {
   if (al_truthy(xa_mty_any_cand_p(ts, subst))) {
     return nullptr;
-  } else if (al_is_null(r)) {
+  } else if (al_is_null(xa_gtyp_deref(r, subst))) {
     return true;
   } else if (al_is_null(xa_mty_loose_p(r, subst))) {
     return nullptr;
@@ -2666,7 +2848,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
 /// (message 18) and a value owing a negative effect obligation would lose it; both are refused.
 [[nodiscard]] AlVal xa_mty_chk_widen(auto m, auto term, auto cx) {
-  if (al_is_null(m)) {
+  if (al_is_null(m) || al_truthy(xa_gtyp_ea_p(m))) {
     return term;
   } else {
     [[maybe_unused]] const auto _nt = xa_nt_gchk_refined_in(m, term, al_nth(int64_t{1}, cx), al_nth(int64_t{0}, cx));
