@@ -606,7 +606,7 @@ func xavAmirJtblBoundsErr(ins []any, st XaiAmirSt, tlbl string, span int64, fnNa
 // Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 // Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 // raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 // local
 func xavAmirRtCoreAllowP(lbl string) bool {
 	if (alLen(lbl) < 6) {
@@ -1250,7 +1250,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_to_f32_vec") ||
 			alEqual(nm, "rt_b_bytes_crc32c") ||
 			alEqual(nm, "rt_b_bytes_keccak_absorb") ||
-			alEqual(nm, "rt_b_bytes_blake2b")) {
+			alEqual(nm, "rt_b_bytes_blake2b") ||
+			alEqual(nm, "rt_b_bytes_modexp_ct")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_bytes_find_byte_in") ||
 			alEqual(nm, "rt_b_bytes_xxh32") ||
@@ -2096,7 +2097,8 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_str_range_to_str") ||
 		alEqual(tgt, "rt_str_range_to_sym") ||
 		alEqual(tgt, "rt_crc32c_hw") ||
-		alEqual(tgt, "rt_sha256_blocks_shani")) {
+		alEqual(tgt, "rt_sha256_blocks_shani") ||
+		alEqual(tgt, "rt_sha1_blocks_shani")) {
 		return 3
 	} else if (alEqual(tgt, "rt_map_get_str_range") ||
 		alEqual(tgt, "rt_str_range_eq") ||

@@ -4273,9 +4273,17 @@ function xaBeA64RematSelftest() {
 
 /** `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`. */
 function xaBeA64CompileFnWithTgtSvNhrIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra) {
-  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw"))) {
+  const fattrs = xaAirFnAttrs(airLFn0);
+  if (al_truthy(xaAirVHasAttrP(fattrs, "a64-aead-hw"))) {
     const fname = xaAirFnName(airLFn0);
     return xaAirOk([xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else if (al_truthy(xaAirVHasAttrP(fattrs, "a64-media-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    return xaAirOk([xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else if ((al_truthy(xaAirVHasAttrP(fattrs, "hw-sha1")) &&
+    al_truthy(xaAirVHasAttrP(fattrs, "noguard")) &&
+    al_equal(xaAirFnName(airLFn0), "rt_sha1_blocks_shani"))) {
+    return xaAirOk([xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
   } else {
     return xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra);
   }

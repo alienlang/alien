@@ -2133,6 +2133,9 @@
       ((xa-air-v-has-attr-p fattrs "a64-media-hw")
        (let ((fname (xa-air-fn-name air-l-fn0)))
          (xa-air-ok (list (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast)))))
+      ((and (xa-air-v-has-attr-p fattrs "hw-sha1") (xa-air-v-has-attr-p fattrs "noguard")
+            (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani"))
+       (xa-air-ok (list (xa-a64-sha1-hw-ir (xa-be-a64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map)) cmod (list 0 0 0 'fast))))
       (t (xa-be-a64-compile-air-fn-sv-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)))))
 
 ;; `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map).

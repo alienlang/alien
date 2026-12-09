@@ -5172,7 +5172,21 @@ func xaAirVVerifyFnOpts(fn any, modAttrs any, fnMap any, dataMap any, allowPrivP
 	)
 	e0a := func() any { if ((privP == nil) && alTruthy(xaAirVHasAttrP(fattrs, "noguard"))) { return xaAirVPushErr(e0p, fnName, nil, nil, "Function attr noguard requires privileged module") }; return e0p }()
 	e0b := func() any { if ((privP == nil) && alTruthy(xaAirVHasAttrP(fattrs, "entry"))) { return xaAirVPushErr(e0a, fnName, nil, nil, "Function attr entry requires privileged module") }; return e0a }()
-	e1a := xaAirVCheckFnRets(frets, 0, fnName, e0b)
+	e0c := func() any {
+		if ((privP == nil) &&
+			(alTruthy(xaAirVHasAttrP(fattrs, "hw-sha1")) || alTruthy(xaAirVHasAttrP(fattrs, "a64-aead-hw")))) {
+			return xaAirVPushErr(
+				e0b,
+				fnName,
+				nil,
+				nil,
+				"Function attr hw-sha1/a64-aead-hw requires privileged module",
+			)
+		} else {
+			return e0b
+		}
+	}()
+	e1a := xaAirVCheckFnRets(frets, 0, fnName, e0c)
 	rmvc := xaAirVCountMvTypes(frets, 0, 0)
 	e1b := func() any {
 		if (alTruthy(xaAirVHasAttrP(fattrs, "var-results")) &&
