@@ -264,15 +264,17 @@
   (def- build-ro-engine ((m sg/Manifest) (sel-slot i64) (max-cid i64) (max-seq i64) (gc-headroom i64)
                          (fmap (map str str)) (rep rc/ReplayResult) (step1-flushed bool))
       -> (res/Result en/Engine SimErr)
-    (let* ((gen-b (get fmap "genesis.adms"))
-           (al-seq (sg/manifest-active-log-seq m))
-           (al-salt (active-log-salt-of (sg/manifest-logs m) al-seq))
-           (lsz (build-log-sizes (sg/manifest-logs m) fmap (map))))
-      (match (en/eng-open-for-recovery gen-b gc-headroom al-seq al-salt (sg/manifest-logs m)
-               (sg/manifest-segs m) lsz (sg/manifest-generation m) sel-slot max-cid max-seq t)
-        ((res/Err e) (res/Err (SimEngErr e)))
-        ((res/Ok e0)
-         (load-recovery-eng fmap (sg/manifest-segs m) rep e0 step1-flushed (sg/manifest-durable-frontier m))))))
+    (if (not (has fmap "genesis.adms"))
+      (res/Err (SimRecErr (rc/RecMissingFile)))
+      (let* ((gen-b (get fmap "genesis.adms"))
+             (al-seq (sg/manifest-active-log-seq m))
+             (al-salt (active-log-salt-of (sg/manifest-logs m) al-seq))
+             (lsz (build-log-sizes (sg/manifest-logs m) fmap (map))))
+        (match (en/eng-open-for-recovery gen-b gc-headroom al-seq al-salt (sg/manifest-logs m)
+                 (sg/manifest-segs m) lsz (sg/manifest-generation m) sel-slot max-cid max-seq t)
+          ((res/Err e) (res/Err (SimEngErr e)))
+          ((res/Ok e0)
+           (load-recovery-eng fmap (sg/manifest-segs m) rep e0 step1-flushed (sg/manifest-durable-frontier m)))))))
 
   ;; Partition editions under nm into non-garbage `(ed . EdState)` list and garbage-count without writing to disk.
   (def- scan-editions-ro ((fs st/SimFs) (nm str) (eds (list str)) (ng (list (pair str st/EdState))) (ngarb i64))
@@ -793,25 +795,27 @@
                                                 new-log-seq new-log-salt)
                                          ((res/Err e) (res/Err (make-simfail fs-orig nil free-bytes (SimRecErr e))))
                                          ((res/Ok plan)
-                                          (let* ((nm-m (rc/openendplan-manifest plan))
-                                                 (nl-name (rc/openendplan-new-log-name plan))
-                                                 (nl-hdr (rc/openendplan-new-log-header plan))
-                                                 (fmap-p (put fmap nl-name nl-hdr))
-                                                 (lsz (build-log-sizes (sg/manifest-logs nm-m) fmap-p (map)))
-                                                 (gen-b (get fmap "genesis.adms")))
-                                            (match (en/eng-open-for-recovery gen-b gc-headroom new-log-seq new-log-salt
-                                                     (sg/manifest-logs nm-m) (sg/manifest-segs nm-m) lsz
-                                                     (sg/manifest-generation nm-m) (rc/openendplan-target-slot plan)
-                                                     max-cid new-log-seq nil)
-                                              ((res/Err e)
-                                               (res/Err (make-simfail fs-orig nil free-bytes (SimEngErr e))))
-                                              ((res/Ok e0)
-                                               (match (load-recovery-eng fmap-p (sg/manifest-segs nm-m) rep e0 t 0)
-                                                 ((res/Err e) (res/Err (make-simfail fs-orig nil free-bytes e)))
-                                                 ((res/Ok e-loaded)
-                                                  (admit-writable-open-a fs-orig fs-ro nm ed free-bytes m sel-slot isum
-                                                    fmap rep plan e-loaded gc-headroom require-writable
-                                                    is-unstable)))))))))))))))))))))))))))))))
+                                          (if (not (has fmap "genesis.adms"))
+                                            (res/Err (make-simfail fs-orig nil free-bytes (SimRecErr (rc/RecMissingFile))))
+                                            (let* ((nm-m (rc/openendplan-manifest plan))
+                                                   (nl-name (rc/openendplan-new-log-name plan))
+                                                   (nl-hdr (rc/openendplan-new-log-header plan))
+                                                   (fmap-p (put fmap nl-name nl-hdr))
+                                                   (lsz (build-log-sizes (sg/manifest-logs nm-m) fmap-p (map)))
+                                                   (gen-b (get fmap "genesis.adms")))
+                                              (match (en/eng-open-for-recovery gen-b gc-headroom new-log-seq new-log-salt
+                                                       (sg/manifest-logs nm-m) (sg/manifest-segs nm-m) lsz
+                                                       (sg/manifest-generation nm-m) (rc/openendplan-target-slot plan)
+                                                       max-cid new-log-seq nil)
+                                                ((res/Err e)
+                                                 (res/Err (make-simfail fs-orig nil free-bytes (SimEngErr e))))
+                                                ((res/Ok e0)
+                                                 (match (load-recovery-eng fmap-p (sg/manifest-segs nm-m) rep e0 t 0)
+                                                   ((res/Err e) (res/Err (make-simfail fs-orig nil free-bytes e)))
+                                                   ((res/Ok e-loaded)
+                                                    (admit-writable-open-a fs-orig fs-ro nm ed free-bytes m sel-slot isum
+                                                      fmap rep plan e-loaded gc-headroom require-writable
+                                                      is-unstable))))))))))))))))))))))))))))))))
 
   ;; Reopen an existing database on SimFs without crashing first (section 6.8 + storage design section 5.2):
   ;; - For writable opens on EdGarbage-only or EdDestroying names, delegates directly to st/sim-open-name so
@@ -875,16 +879,15 @@
                                   (or read-only-req deg) deg require-writable nil))))))))))
 
   ;; Full crash-and-reopen helper: runs `st/sim-crash(fs, power-loss)`, credits any power-loss-discarded pending
-  ;; bytes back into simulated free-bytes so `used + free` stays invariant, then calls `sim-db-reopen`.
+  ;; bytes across all editions of `nm` back into simulated free-bytes so `used + free` stays invariant, then reopens.
   (def sim-db-crash-and-reopen ((sdb SimDb) (power-loss bool) (new-log-seq i64) (new-log-salt str)
                                 (gc-headroom i64) (read-only-req bool) (require-writable bool))
       -> (res/Result SimDb SimFail)
     (let* ((fs0 (simdb-fs sdb))
            (nm (simdb-name sdb))
-           (ed (simdb-ed-id sdb))
-           (used0 (sim-ed-used-bytes fs0 nm ed))
+           (used0 (sim-name-used-bytes fs0 nm))
            (fsc (st/sim-crash fs0 power-loss))
-           (used1 (sim-ed-used-bytes fsc nm ed))
+           (used1 (sim-name-used-bytes fsc nm))
            (free1 (adjust-free-by-delta (simdb-free-bytes sdb) used0 used1)))
       (sim-db-reopen fsc nm free1 new-log-seq new-log-salt gc-headroom read-only-req require-writable)))
 )
