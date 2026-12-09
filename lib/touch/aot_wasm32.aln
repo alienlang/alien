@@ -900,13 +900,73 @@
                 (epi (build-fn-epilogue has-call has-tail)))
            (res/Ok (cons (wrap-code-body locs (cat pro (cat mid epi))) (wfnst-pool st1))))))))
 
-  (def- compile-all-fns ((fns (list fe/MirFn)) (wp WPool) (acc (list str)))
+  ;; Collect user function indices directly called inside a MirExpr so unreachable
+  ;; private functions never compile or pollute the 64 KiB Wasm rodata literal pool.
+  (def- expr-callees ((e fe/MirExpr) (acc (list i64))) -> (list i64)
+    (match e
+      ((fe/MELet bs body) (expr-callees body (let-callees bs acc)))
+      ((fe/MEIf c t-e e-e) (expr-callees e-e (expr-callees t-e (expr-callees c acc))))
+      ((fe/MECase sc arms def-e) (expr-callees def-e (case-arms-callees arms (expr-callees sc acc))))
+      ((fe/MEMatch sc arms) (match-arms-callees arms (expr-callees sc acc)))
+      ((fe/MEAnd es) (exprs-callees es acc))
+      ((fe/MEOr es) (exprs-callees es acc))
+      ((fe/MENot a) (expr-callees a acc))
+      ((fe/MEProgn es) (exprs-callees es acc))
+      ((fe/MEBinOp _ l r) (expr-callees r (expr-callees l acc)))
+      ((fe/MEStrOp _ args) (exprs-callees args acc))
+      ((fe/MEPrim _ args) (exprs-callees args acc))
+      ((fe/MEMkStruct _ _ args) (exprs-callees args acc))
+      ((fe/MEStructGet obj _ _) (expr-callees obj acc))
+      ((fe/MEStructPred obj _ _) (expr-callees obj acc))
+      ((fe/MEMkVNode k key pr b ch st ex)
+       (exprs-callees (opt/trim-vnode-args k key pr b ch st ex) acc))
+      ((fe/MECall _ fn-idx args _ _) (exprs-callees args (cons fn-idx acc)))
+      (_ acc)))
+
+  (def- exprs-callees ((es (list fe/MirExpr)) (acc (list i64))) -> (list i64)
+    (if (null es) acc (exprs-callees (cdr es) (expr-callees (car es) acc))))
+
+  (def- let-callees ((bs (list fe/MirBind)) (acc (list i64))) -> (list i64)
+    (if (null bs) acc (let-callees (cdr bs) (expr-callees (fe/mirbind-val (car bs)) acc))))
+
+  (def- case-arms-callees ((arms (list fe/MirCaseArm)) (acc (list i64))) -> (list i64)
+    (if (null arms) acc (case-arms-callees (cdr arms) (expr-callees (fe/mircasearm-body (car arms)) acc))))
+
+  (def- match-arms-callees ((arms (list fe/MirMatchArm)) (acc (list i64))) -> (list i64)
+    (if (null arms) acc (match-arms-callees (cdr arms) (expr-callees (fe/mirmatcharm-body (car arms)) acc))))
+
+  (def- index-mir-fns ((fns (list fe/MirFn)) (i i64) (acc (map i64 fe/MirFn))) -> (map i64 fe/MirFn)
+    (if (null fns) acc (index-mir-fns (cdr fns) (+ i 1) (put acc i (car fns)))))
+
+  (def- live-mir-dfs ((todo (list i64)) (fmap (map i64 fe/MirFn)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null todo)
+      seen
+      (let ((id (car todo)))
+        (if (or (has seen id) (not (has fmap id)))
+          (live-mir-dfs (cdr todo) fmap seen)
+          (live-mir-dfs (expr-callees (fe/mirfn-body (get fmap id)) (cdr todo)) fmap (put seen id t))))))
+
+  (def- reachable-mir-fns ((m fe/MirMod)) -> (map i64 bool)
+    (let* ((fmap (index-mir-fns (fe/mirmod-fns m) 0 (map)))
+           (rrow (fe/mirmod-entry-render-row m))
+           (roots (list (fe/mirmod-entry-init m) (fe/mirmod-entry-update m) (fe/mirmod-entry-view m)))
+           (roots1 (if (= rrow 65535) roots (cons rrow roots))))
+      (live-mir-dfs roots1 fmap (map))))
+
+  (def- dead-stub-body () -> str
+    (wrap-code-body (we/u32-leb 0)
+                    (cat (bytes-byte (we/OP-I64-CONST)) (we/s64-leb 1) (bytes-byte (we/OP-END)))))
+
+  (def- compile-all-fns ((fns (list fe/MirFn)) (idx i64) (live (map i64 bool))
+                         (wp WPool) (acc (list str)))
       -> (res/Result (pair (list str) WPool) (pair i64 str))
     (if (null fns)
       (res/Ok (cons (reverse acc) wp))
-      (match (compile-one-fn (car fns) wp)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr) (compile-all-fns (cdr fns) (cdr pr) (cons (car pr) acc))))))
+      (if (not (has live idx))
+        (compile-all-fns (cdr fns) (+ idx 1) live wp (cons (dead-stub-body) acc))
+        (match (compile-one-fn (car fns) wp)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr) (compile-all-fns (cdr fns) (+ idx 1) live (cdr pr) (cons (car pr) acc)))))))
 
   ;; Exported vtable wrappers:
   ;;   kind 0: init(ctx:i32, out:i32) -> i32
@@ -1233,8 +1293,9 @@
 
   ;; Public API: compile a checked MirMod directly to a standalone Wasm 1.0 binary.
   (def aot-wasm32-emit ((m fe/MirMod)) -> WasmAotResult
-    (let ((wp0 (wpool-new (fe/mirmod-schema-desc m))))
-      (match (compile-all-fns (fe/mirmod-fns m) wp0 nil)
+    (let ((wp0 (wpool-new (fe/mirmod-schema-desc m)))
+          (live (reachable-mir-fns m)))
+      (match (compile-all-fns (fe/mirmod-fns m) 0 live wp0 nil)
         ((res/Err ep) (WasmAotErr (car ep) (cdr ep)))
         ((res/Ok pr)
          (let ((wp-end (cdr pr)))
