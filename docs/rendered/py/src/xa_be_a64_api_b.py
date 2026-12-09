@@ -3235,9 +3235,23 @@ def xa_be_a64_remat_selftest():
 
 # `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 def xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra):
-    if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "a64-aead-hw")):
+    fattrs = xa_air_fn_attrs(air_l_fn0)
+    if al_truthy(xa_air_v_has_attr_p(fattrs, "a64-aead-hw")):
         fname = xa_air_fn_name(air_l_fn0)
         return xa_air_ok([xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)), cmod, [0, 0, 0, sym("fast")]])
+    elif al_truthy(xa_air_v_has_attr_p(fattrs, "a64-media-hw")):
+        fname = xa_air_fn_name(air_l_fn0)
+        return xa_air_ok([xa_a64_media_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)), cmod, [0, 0, 0, sym("fast")]])
+    elif (al_truthy(xa_air_v_has_attr_p(fattrs, "hw-sha1")) and
+        al_truthy(xa_air_v_has_attr_p(fattrs, "noguard")) and
+        al_equal(xa_air_fn_name(air_l_fn0), "rt_sha1_blocks_shani")):
+        return xa_air_ok(
+            [
+                xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map)),
+                cmod,
+                [0, 0, 0, sym("fast")]
+            ]
+        )
     else:
         return xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra)
 

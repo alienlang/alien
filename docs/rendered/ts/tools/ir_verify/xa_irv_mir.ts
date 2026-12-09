@@ -1048,12 +1048,12 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 238n) ||
+      (op > 242n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..238: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..242: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1346,6 +1346,9 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 206n:
         case 208n:
         case 209n:
+        case 240n:
+        case 241n:
+        case 242n:
         {
           if (((alen === 3n) && al_truthy(xavRegOkP(xavI1(ins))) && al_truthy(xavRegOkP(xavI2(ins))))) {
             return null;
@@ -1355,6 +1358,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         }
         case 155n:
         case 157n:
+        case 239n:
         {
           if (((alen === 4n) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -2608,7 +2612,7 @@ function xavAmirNhrScanInsts(insts: readonly unknown[], idx: bigint, blkStart: b
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 238n) ||
+      (op > 242n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||

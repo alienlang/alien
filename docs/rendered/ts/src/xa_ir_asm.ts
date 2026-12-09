@@ -462,6 +462,14 @@ export function xaOpIdS(op: string): bigint {
     return 159n;
   } else if (al_equal(op, "sha256msg2-xx")) {
     return 160n;
+  } else if (al_equal(op, "sha1rnds4-xxi")) {
+    return 239n;
+  } else if (al_equal(op, "sha1nexte-xx")) {
+    return 240n;
+  } else if (al_equal(op, "sha1msg1-xx")) {
+    return 241n;
+  } else if (al_equal(op, "sha1msg2-xx")) {
+    return 242n;
   } else if (al_equal(op, "shufps-xxi")) {
     return 221n;
   } else {
@@ -4190,6 +4198,10 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 224n:
     case 225n:
     case 226n:
+    case 239n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
       return null;
     }
@@ -5946,6 +5958,22 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 160n:
     {
       return xaGasXx("  sha256msg2 ", nth(1n, ins), nth(2n, ins));
+    }
+    case 239n:
+    {
+      return xaCat5("  sha1rnds4 ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", al_str(nth(3n, ins)), "\n"));
+    }
+    case 240n:
+    {
+      return xaGasXx("  sha1nexte ", nth(1n, ins), nth(2n, ins));
+    }
+    case 241n:
+    {
+      return xaGasXx("  sha1msg1 ", nth(1n, ins), nth(2n, ins));
+    }
+    case 242n:
+    {
+      return xaGasXx("  sha1msg2 ", nth(1n, ins), nth(2n, ins));
     }
     case 161n:
     {

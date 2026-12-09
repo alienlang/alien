@@ -2245,6 +2245,18 @@ template <typename A = AlVal>
     return xa_be_a64_dproc2_word(int64_t{2596297728LL}, a1, a2, a3);
   } else if (al_equal(xar_case_k, al_sym("v-rev32"))) {
     return xa_be_a64_dproc2_word(int64_t{1847592960}, a1, a2, int64_t{0});
+  } else if (al_equal(xar_case_k, al_sym("v-sha1c"))) {
+    return xa_be_a64_dproc2_word(int64_t{1577058304}, a1, a2, a3);
+  } else if (al_equal(xar_case_k, al_sym("v-sha1p"))) {
+    return xa_be_a64_dproc2_word(int64_t{1577062400}, a1, a2, a3);
+  } else if (al_equal(xar_case_k, al_sym("v-sha1m"))) {
+    return xa_be_a64_dproc2_word(int64_t{1577066496}, a1, a2, a3);
+  } else if (al_equal(xar_case_k, al_sym("v-sha1su0"))) {
+    return xa_be_a64_dproc2_word(int64_t{1577070592}, a1, a2, a3);
+  } else if (al_equal(xar_case_k, al_sym("v-sha1h"))) {
+    return xa_be_a64_dproc2_word(int64_t{1579681792}, a1, a2, int64_t{0});
+  } else if (al_equal(xar_case_k, al_sym("v-sha1su1"))) {
+    return xa_be_a64_dproc2_word(int64_t{1579685888}, a1, a2, int64_t{0});
   } else if (al_equal(xar_case_k, al_sym("v-sha256h"))) {
     return xa_be_a64_dproc2_word(int64_t{1577074688}, a1, a2, a3);
   } else if (al_equal(xar_case_k, al_sym("v-sha256h2"))) {

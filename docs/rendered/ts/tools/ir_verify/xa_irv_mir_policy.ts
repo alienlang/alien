@@ -490,7 +490,7 @@ export function xavAmirJtblBoundsErr(ins: readonly unknown[], st: XaiAmirSt, tlb
  * Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
  * Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
  * raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
- * rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+ * rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
  */
 // local
 function xavAmirRtCoreAllowP(lbl: string): boolean {
@@ -2335,7 +2335,8 @@ function xavAmirRtArity(tgt: string): bigint {
     al_equal(tgt, "rt_str_range_to_str") ||
     al_equal(tgt, "rt_str_range_to_sym") ||
     al_equal(tgt, "rt_crc32c_hw") ||
-    al_equal(tgt, "rt_sha256_blocks_shani"))) {
+    al_equal(tgt, "rt_sha256_blocks_shani") ||
+    al_equal(tgt, "rt_sha1_blocks_shani"))) {
     return 3n;
   } else if ((al_equal(tgt, "rt_map_get_str_range") ||
     al_equal(tgt, "rt_str_range_eq") ||

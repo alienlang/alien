@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 96 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_a64_aead_leaf_ir/2]).
+-export([xa_a64_aead_leaf_ir/2, xa_a64_sha1_hw_ir/1]).
 
 %% Emit `dst = SubWord(src)` for a 32-bit word: broadcast it to all four columns so ShiftRows is the identity, then
 %% AESE against the zero key in v6 (clobbers v7).
@@ -1994,6 +1994,113 @@ xa_a64_aead_leaf_ir(Fname, Lbl) ->
             end
         end
     end.
+
+%% Materialize a 32-bit SHA-1 round constant (`lo` | `hi << 16`) broadcast across all 4S lanes of `vreg`.
+% local
+xa_a64_sha1_k(Acc, Vreg, Lo, Hi) ->
+    _Th1 = Acc,
+    _Th2 = al_cons([movz, 3, Lo, 0], _Th1),
+    _Th3 = al_cons([movk, 3, Hi, 1], _Th2),
+    al_cons(['v-dup-gpr', s4, Vreg, 3], _Th3).
+
+%% Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc.
+% local
+xa_a64_sha1_group(Acc, G) ->
+    M0 = (4 + (G band 3)),
+    M1 = (4 + ((G + 1) band 3)),
+    M2 = (4 + ((G + 2) band 3)),
+    M3 = (4 + ((G + 3) band 3)),
+    Kreg = (16 + al_div(G, 5)),
+    ECur = case ((G band 1) == 0) of
+        true -> 1;
+        false -> 2
+    end,
+    ENxt = case ((G band 1) == 0) of
+        true -> 2;
+        false -> 1
+    end,
+    Op = case (G < 5) of
+        true -> 'v-sha1c';
+        false -> case (G < 10) of
+            true -> 'v-sha1p';
+            false -> case (G < 15) of
+                true -> 'v-sha1m';
+                false -> 'v-sha1p'
+            end
+        end
+    end,
+    A1 = begin
+        _Th1 = Acc,
+        _Th2 = al_cons(['v-add', s4, 3, M0, Kreg], _Th1),
+        _Th3 = al_cons(['v-sha1h', ENxt, 0], _Th2),
+        al_cons([Op, 0, ECur, 3], _Th3)
+    end,
+    case (G < 16) of
+        true ->
+            _Th1_1 = A1,
+            _Th2_1 = al_cons(['v-sha1su0', M0, M1, M2], _Th1_1),
+            al_cons(['v-sha1su1', M0, M3], _Th2_1);
+        false -> A1
+    end.
+
+%% Tail-recursively emit all 20 4-round ARMv8 SHA-1 groups (rounds 0..79).
+% local
+xa_a64_sha1_groups(Acc, G) ->
+    case (G >= 20) of
+        true -> Acc;
+        false -> xa_a64_sha1_groups(xa_a64_sha1_group(Acc, G), (G + 1))
+    end.
+
+%% Emit the frameless ARMv8.0-Crypto multi-block SHA-1 leaf at label `lbl`; zeroes scratch vector regs before ret.
+xa_a64_sha1_hw_ir(Lbl) ->
+    A0 = begin
+        _Th1 = [[lbl, Lbl]],
+        _Th2 = al_cons(['cmp-i', 2, 0], _Th1),
+        al_cons([bcond, "le", ".La_sha1_done"], _Th2)
+    end,
+    A1 = xa_a64_sha1_k(
+        xa_a64_sha1_k(
+            xa_a64_sha1_k(xa_a64_sha1_k(A0, 16, 31129, 23170), 17, 60321, 28377),
+            18,
+            48348,
+            36635
+        ),
+        19,
+        49622,
+        51810
+    ),
+    A2 = begin
+        _Th1_1 = A1,
+        _Th2_1 = al_cons([movz, 3, 0, 0], _Th1_1),
+        _Th3 = al_cons(['ldr-q', 0, 0, 0], _Th2_1),
+        _Th4 = al_cons(['ldr-s', 1, 0, 16], _Th3),
+        _Th5 = al_cons([lbl, ".La_sha1_blk"], _Th4),
+        _Th6 = al_cons(['v-mov', 20, 0], _Th5),
+        _Th7 = al_cons(['v-mov', 21, 1], _Th6),
+        _Th8 = al_cons(['ldr-q', 4, 1, 0], _Th7),
+        _Th9 = al_cons(['v-rev32', 4, 4], _Th8),
+        _Th10 = al_cons(['ldr-q', 5, 1, 16], _Th9),
+        _Th11 = al_cons(['v-rev32', 5, 5], _Th10),
+        _Th12 = al_cons(['ldr-q', 6, 1, 32], _Th11),
+        _Th13 = al_cons(['v-rev32', 6, 6], _Th12),
+        _Th14 = al_cons(['ldr-q', 7, 1, 48], _Th13),
+        _Th15 = al_cons(['v-rev32', 7, 7], _Th14),
+        al_cons(['add-i', 1, 1, 64], _Th15)
+    end,
+    A3 = begin
+        _Th1_2 = xa_a64_sha1_groups(A2, 0),
+        _Th2_2 = al_cons(['v-add', s4, 0, 0, 20], _Th1_2),
+        _Th3_1 = al_cons(['v-add', s4, 1, 1, 21], _Th2_2),
+        _Th4_1 = al_cons(['subs-i', 2, 2, 1], _Th3_1),
+        _Th5_1 = al_cons([bcond, "ne", ".La_sha1_blk"], _Th4_1),
+        _Th6_1 = al_cons(['str-q', 0, 0, 0], _Th5_1),
+        al_cons(['str-s', 1, 0, 16], _Th6_1)
+    end,
+    lists:reverse(begin
+    _Th1_3 = xa_a64ae_zero_vregs(A3, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21]),
+    _Th2_3 = al_cons([lbl, ".La_sha1_done"], _Th1_3),
+    al_cons([ret], _Th2_3)
+end).
 
 %% Alien semantics helpers
 
