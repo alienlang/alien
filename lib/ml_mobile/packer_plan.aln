@@ -367,17 +367,19 @@
     (cond ((null m) t) ((not (fx= (car m) 4294967295)) nil) (t (all-256-seen-p (cdr m)))))
 
   ;; Decode & validate all tokens into `(t . (sp-bytes . tok-section-bytes))` or `(nil . (0 . err))`.
-  (def- build-validated-tok ((fam i64) (vocab i64) (gpt2-p bool) (toks (list str)) (types (list i64)))
+  ;; When `emit-ranges` is false (e.g. GGUF carries merges not yet packed), sets ranges=0 so the
+  ;; package opens cleanly as decode-only and ampk_tokenize returns AMPK_ERR_UNSUPPORTED.
+  (def- build-validated-tok ((fam i64) (vocab i64) (gpt2-p bool) (emit-ranges bool) (toks (list str)) (types (list i64)))
     -> (pair bool (pair i64 str))
     (cond
       ((not (fx= (len toks) vocab))
        (cons nil (cons 0 "tokenizer.ggml.tokens missing or count != vocab")))
       ((and (not (null types)) (not (fx= (len types) vocab)))
        (cons nil (cons 0 "tokenizer.ggml.token_type length != vocab")))
-      (t (dec-tok-loop fam vocab gpt2-p toks types 0 0 0 0 (list 0 0 0 0 0 0 0 0) nil nil nil))))
+      (t (dec-tok-loop fam vocab gpt2-p emit-ranges toks types 0 0 0 0 (list 0 0 0 0 0 0 0 0) nil nil nil))))
 
   ;; Loop decoding & validating tokens against Appendix A.8 / ampk_validate_tokenizer rules.
-  (def- dec-tok-loop ((fam i64) (vocab i64) (gpt2-p bool) (toks (list str)) (types (list i64))
+  (def- dec-tok-loop ((fam i64) (vocab i64) (gpt2-p bool) (emit-ranges bool) (toks (list str)) (types (list i64))
                       (id i64) (off i64) (sp-cnt i64) (sp-bytes i64) (bmask (list i64))
                       (t-acc (list str)) (b-acc (list str)) (sp-acc (list (pair i64 str))))
     -> (pair bool (pair i64 str))
@@ -392,8 +394,8 @@
         (t (let ((sorted-sp (sort-specials sp-acc)))
              (if (not (specials-strict-p sorted-sp))
                (cons nil (cons 0 "duplicate special token text in tokenizer"))
-               (let* ((nr (if (fx<= fam 3) (tu/unicode-range-count) 0))
-                      (rb (if (fx<= fam 3) (tu/unicode-ranges-bytes) ""))
+               (let* ((nr (if (and emit-ranges (fx<= fam 3)) (tu/unicode-range-count) 0))
+                      (rb (if (and emit-ranges (fx<= fam 3)) (tu/unicode-ranges-bytes) ""))
                       (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 vocab) (ad/le32 0) (ad/le32 nr)
                                                (ad/le32 off) (ad/le32 sp-cnt) (ad/le32 sp-bytes) (ad/le32 0))))
                       (sec (bytes-concat (list hdr (bytes-concat (reverse t-acc))
@@ -413,7 +415,7 @@
               ((and is-sp (fx= bl 0)) (cons nil (cons 0 (cat "empty special token " (str id)))))
               ((fx> (fx+ off bl) 50331648) (cons nil (cons 0 "tokenizer blob exceeds 48 MiB")))
               (t (let ((bm2 (if (and (not is-sp) (fx= bl 1)) (mark-byte-32 bmask (byte bs 0)) bmask)))
-                   (dec-tok-loop fam vocab gpt2-p (cdr toks) (if (null types) nil (cdr types))
+                   (dec-tok-loop fam vocab gpt2-p emit-ranges (cdr toks) (if (null types) nil (cdr types))
                                  (fx+ id 1) (fx+ off bl)
                                  (if is-sp (fx+ sp-cnt 1) sp-cnt)
                                  (if is-sp (fx+ sp-bytes bl) sp-bytes)
@@ -996,7 +998,9 @@
            (tt-list (if (and (not (null tt-kv)) (fx= (gs/ggufkv-vtype tt-kv) 9)) (gs/ggufkv-iarr tt-kv) nil))
            (tm-kv (gs/gguf-find-kv kvs "tokenizer.ggml.model"))
            (gpt2-p (and (not (null tm-kv)) (equal (gs/ggufkv-sval tm-kv) "gpt2")))
-           (tok-r (build-validated-tok 1 vocab gpt2-p tok-list tt-list)))
+           (mg-kv (gs/gguf-find-kv kvs "tokenizer.ggml.merges"))
+           (has-src-merges (and (not (null mg-kv)) (fx= (gs/ggufkv-vtype mg-kv) 9) (pairp (gs/ggufkv-arr mg-kv))))
+           (tok-r (build-validated-tok 1 vocab gpt2-p (not has-src-merges) tok-list tt-list)))
       (if (not (car tok-r))
         (cons nil (cons (cdr (cdr tok-r)) nil))
         (let* ((sp-bytes (car (cdr tok-r)))

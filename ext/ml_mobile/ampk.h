@@ -115,7 +115,7 @@ int ampk_decode(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_
 int ampk_reset(ampk_model *m, int32_t keep_pos, ampk_err *e);
 const float *ampk_logits(const ampk_model *m, int32_t *out_vocab);
 
-/* Tokenizer. */
+/* Tokenizer: text and out must not overlap; out and out_n are written only on AMPK_OK (Section 7.2). */
 int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags,
                   int32_t *out, int32_t cap, int32_t *out_n, ampk_err *e);
 int ampk_token_bytes(const ampk_model *m, int32_t token, const uint8_t **bytes, size_t *len);
