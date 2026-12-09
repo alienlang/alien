@@ -160,7 +160,10 @@
                       "[PASS] runtime negatives")
           (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (admission)")
                            (list rt "admission" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
-                      "[PASS] admission"))))
+                      "[PASS] admission")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (ffi)")
+                           (list rt "ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
+                      "[PASS] ffi handle-table"))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)

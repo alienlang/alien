@@ -1062,7 +1062,12 @@
                 "--export=ampk_compute_layout" "--export=ampk_init_roles" "--export=ampk_validate_tokenizer"
                 "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode"
                 "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
-                "--export=ampk_ffi_open" "--export=ampk_ffi_decode" "--export=ampk_ffi_close"
+                "--export=ampk_ffi_open" "--export=ampk_ffi_close" "--export=ampk_ffi_prefill_hex"
+                "--export=ampk_ffi_append" "--export=ampk_ffi_sample" "--export=ampk_ffi_decode"
+                "--export=ampk_ffi_sample_bits" "--export=ampk_ffi_decode_bits" "--export=ampk_ffi_reset"
+                "--export=ampk_ffi_vocab" "--export=ampk_ffi_logit_bits" "--export=ampk_ffi_token_len"
+                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_last_err" "--export=ampk_ffi_last_err_len"
+                "--export=ampk_ffi_last_err_byte"
                 "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
 ;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
@@ -1231,21 +1236,22 @@
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
 
 ;; Unlanded / host-sysroot-stubbed component reservations (Section 7.11):
-;;   - hosted open+pool reserve (12,000 B, covering POSIX open/mmap/cgroup/pthread when cross-built without sysroot)
+;;   - hosted open+pool+ffi reserve (20,000 B, strictly above hosted x86-64 -Os text+data ~16 KB)
 ;;   - BPE encode reserve (8,000 B, Wave 2)
+;;   - Wave 2 text kernels + JNI/Apple glue reserve (20,000 B: I8MM, Q4_K/Q6_K, mobile bindings)
 ;;   - speech (14,000 B, Wave 5) + vision (8,000 B, Wave 6) + Metal host & MSL (34,000 B, Wave 4) for full profile.
-(def- core-unlanded-reserve () -> i64 20000)
+(def- core-unlanded-reserve () -> i64 28000)
 
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
-  (append (list (cons "hosted open/pool" 12000) (cons "BPE encode" 8000))
+  (append (list (cons "hosted open/pool/ffi" 20000) (cons "BPE encode" 8000) (cons "W2 text kernels+glue" 20000))
           (if full (list (cons "speech front end" 14000) (cons "vision" 8000) (cons "Metal host+MSL" 34000)) nil)))
 
 ;; Combined budget of text kernels (64,000) + attention and norms (14,000) = 78,000 bytes (Section 7.11).
 (def- kernel-budget () -> i64 78000)
 
-;; Wave 1 calibrated core + sampler/tokenizer prototype budget (including the 20,000 B hosted open/pool + BPE encode
+;; Wave 1 calibrated core + sampler/tokenizer prototype budget (including 28,000 B hosted open/pool/ffi + BPE
 ;; reservation charged explicitly in gate-footprint; total text & full profiles stay strictly below 200,000 B).
-(def- core-budget () -> i64 68000)
+(def- core-budget () -> i64 78000)
 
 ;; The cold validation units the Makefile builds with MLM_COLD_FLAGS (Section 7.1).
 (def- cold-unit-p ((path str)) -> bool !fs-ro (has-word (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")) path))

@@ -38,8 +38,9 @@ lib/ml_mobile/ampk_check.aln pure,format,plan,runtime,packer,fmt
 lib/ml_mobile/ampk_plan_check.aln pure,format,plan,runtime,packer,fmt
 lib/ml_mobile/ampk_plan_ops_check.aln pure,format,plan,runtime,packer,fmt
 lib/ml_mobile/gguf_stream.aln pure,packer,fmt
+lib/ml_mobile/gguf_pack_io.aln pure,packer,fmt
 lib/ml_mobile/packer_plan.aln pure,packer,fmt
-lib/ml_mobile/rt.aln pure,fmt
+lib/ml_mobile/rt.aln pure,packer,fmt
 lib/ml_mobile/verify_quant.aln pure,fmt
 lib/ml_mobile/verify_layout.aln pure,fmt
 lib/ml_mobile/verify_plan.aln pure,fmt
