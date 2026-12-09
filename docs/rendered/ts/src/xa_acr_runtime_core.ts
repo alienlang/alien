@@ -5515,29 +5515,37 @@ function xaAcrRtCorePeerWake(): unknown {
           ],
           [sym("tailcall"), "rt_acr_signal_sleeping_peer", sym("w")]
         ],
-        [sym("if"), [sym("<="), sym("ql"), 1n], [sym("ret")]]
-      ],
-      [
-        sym("let"),
+        [sym("if"), [sym("<="), sym("ql"), 1n], [sym("ret")]],
         [
-          [sym("ep"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 160n]],
+          sym("let"),
           [
-            sym("slot"),
-            sym("i64"),
-            [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 48n], 124120n]
+            [sym("ep"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 160n]],
+            [
+              sym("slot"),
+              sym("i64"),
+              [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 48n], 124120n]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("!="), sym("ep"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n]],
+            [
+              sym("progn"),
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n, sym("ep")],
+              [sym("ret")]
+            ]
           ]
         ],
         [
           sym("if"),
-          [sym("!="), sym("ep"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n]],
           [
-            sym("progn"),
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n, sym("ep")],
-            [sym("ret")]
-          ]
+            sym("or"),
+            [sym("=="), sym("ql"), 2n],
+            [sym("and"), [sym(">="), sym("ql"), 256n], [sym("=="), [sym("and"), sym("ql"), 255n], 0n]]
+          ],
+          [sym("tailcall"), "rt_acr_signal_sleeping_peer", sym("w")]
         ]
-      ],
-      [sym("tailcall"), "rt_acr_wake_sleeping_peer", sym("w")]
+      ]
     ],
     [
       sym("routine"),
@@ -6237,8 +6245,7 @@ function xaAcrRtCoreIoWake(): unknown {
         [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("w")], [sym("ret"), 0n]]
       ],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("waiter")], 56n, 1n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 216n, 1n],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 128n, 0n],
+      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 128n, 1n],
       [
         sym("store"),
         sym("i64"),
@@ -6316,8 +6323,7 @@ function xaAcrRtCoreIoWakeBatch(): unknown {
                   ]
                 ],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("cur")], 56n, 1n],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 216n, 1n],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 128n, 0n],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 128n, 1n],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 16n, sym("take")],
                 [
                   sym("if"),

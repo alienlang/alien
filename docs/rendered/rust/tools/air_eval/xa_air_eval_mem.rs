@@ -3083,6 +3083,18 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_i64_clz" => {
             cons(1, i64_clz)
         }
+        "rt_b_crc32_ieee_str" => {
+            cons(4, crc32_ieee_str)
+        }
+        "rt_b_crc32_ieee_u8_vec" => {
+            cons(4, crc32_ieee_u8_vec)
+        }
+        "rt_b_adler32_update" => {
+            cons(4, adler32_update)
+        }
+        "rt_b_adler32_combine" => {
+            cons(3, adler32_combine)
+        }
         _ => {
             None
         }

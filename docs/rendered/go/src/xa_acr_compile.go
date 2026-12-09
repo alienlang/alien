@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 59 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1782,9 +1782,9 @@ func xaAcrLibStopRoutines() any {
 	}
 }
 
-// Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
+// Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
 // local
-func xaAcrLibFreeRoutines() any {
+func xaAcrLibFreeReactorRoutines() any {
 	return []any{
 		[]any{
 			alSym("routine"),
@@ -1925,6 +1925,16 @@ func xaAcrLibFreeRoutines() any {
 							0,
 						},
 					},
+					[]any{
+						alSym("pins"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_pins_raw"}},
+							0,
+						},
+					},
 					[]any{alSym("i"), alSym("i64"), 0},
 				},
 				[]any{
@@ -1963,6 +1973,11 @@ func xaAcrLibFreeRoutines() any {
 					alSym("if"),
 					[]any{alSym("!="), alSym("rbufs"), 0},
 					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("rbufs"), 12451840},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("pins"), 0},
+					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("pins"), 4096},
 				},
 				[]any{
 					alSym("let"),
@@ -2102,6 +2117,20 @@ func xaAcrLibFreeRoutines() any {
 				[]any{
 					alSym("store-rel"),
 					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_pins"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_pins_raw"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
 					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_reactor_inited"}},
 					0,
 					0,
@@ -2144,6 +2173,13 @@ func xaAcrLibFreeRoutines() any {
 				[]any{alSym("ret")},
 			},
 		},
+	}
+}
+
+// Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+// local
+func xaAcrLibFreeSchedRoutines() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_lib_zero_words",
@@ -3233,8 +3269,11 @@ func xaAcrLibForms() any {
 		xaAppendFast(
 			xaAcrLibStopRoutines(),
 			xaAppendFast(
-				xaAcrLibFreeRoutines(),
-				xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines()),
+				xaAcrLibFreeReactorRoutines(),
+				xaAppendFast(
+					xaAcrLibFreeSchedRoutines(),
+					xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines()),
+				),
 			),
 		),
 	)
