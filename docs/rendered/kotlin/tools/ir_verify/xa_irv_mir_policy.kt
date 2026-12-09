@@ -1157,6 +1157,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_keccak_f1600" ||
                     nm == "rt_b_bytes_sha512" ||
                     nm == "rt_b_bytes_sha384" ||
+                    nm == "rt_b_bytes_sha1" ||
                     nm == "rt_b_bytes_keccak_f1600_4x") -> {
                     return 1L
                 }
@@ -1174,7 +1175,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_find_non_ascii" ||
                     nm == "rt_b_bytes_scan_atom" ||
                     nm == "rt_b_bytes_find_html_special" ||
-                    nm == "rt_b_bytes_aes128_ecb_block") -> {
+                    nm == "rt_b_bytes_aes128_ecb_block" ||
+                    nm == "rt_b_bytes_hmac_sha1") -> {
                     return 2L
                 }
                 (nm == "rt_b_bytes_patch_u32" ||

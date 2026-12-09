@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 154 fns, 0 structs | 65 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 66 effectful]
 // effects: sys-exec=14
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -218,8 +218,12 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                                 r1
                             };
                             let r3 = xac_push_opt_flag(r2, "--verify-ir", opts.get("verify-ir"));
+                            let r4 = xac_push_opt_flag(r3, "--strict-types", opts.get("strict-types"));
+                            let r5 = xac_push_opt_flag(r4, "--no-typecheck", opts.get("no-typecheck"));
+                            let r6 = xac_push_opt_flag(r5, "-O2", opts.get("o2"));
+                            let r7 = (if al_truthy(&(opts.get("acr-coop"))) { cons("--acr-coop", r6) } else { (if al_truthy(&(opts.get("acr"))) { cons("--acr", r6) } else { r6 }) });
                             let fpc = opts.get("fp-contract");
-                            let cmd = reverse((if fpc.is_none() { r3 } else { cons(concat("--fp-contract=", fpc), r3) }));
+                            let cmd = reverse((if fpc.is_none() { r7 } else { cons(concat("--fp-contract=", fpc), r7) }));
                             let ex = sys_exec(cmd, "");
                             let rc = nth(0, ex);
                             let out = nth(1, ex);
@@ -228,7 +232,13 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             if ((!(rc == 0)) &&
                                 al_truthy(&(opts.get("xao-nan-fallback"))) &&
                                 man_opt.is_none() &&
-                                (string_find(concat(out, err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) {
+                                al_truthy(&({
+                                    let comb = concat(out, err);
+                                    (
+                                        (string_find(comb, "Cannot serialize f64 NaN as Alien source", 0) >= 0) ||
+                                        (string_find(comb, "defined in a separately compiled unit", 0) >= 0)
+                                    )
+                                }))) {
                                 -2
                             } else if (!(rc == 0)) {
                                 xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0)
@@ -1880,16 +1890,17 @@ pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0
                     (if al_truthy(&(opts.get("acr"))) { destination.is_none() } else { None })
                 };
                 let emit_ok = (if al_truthy(&(opts.get("check-only"))) { None } else { (if al_truthy(&(opts.get("json"))) { (!al_truthy(&(will_run))) } else { (if (al_truthy(&(opts.get("acr"))) && destination.is_none()) { None } else { true }) }) });
-                let res = (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {
+                let res = (if al_truthy(&(opts.get("xao-cache"))) { cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") } else { (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {
                     let bname = (if al_truthy(&(xac_a64_target_p(opts))) { "acr-a64" } else { "acr" });
                     cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
-                } } else { (if al_truthy(&(opts.get("xao-cache"))) { cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") } else { (if al_truthy(&(xac_a64_target_p(opts))) { cons(xac_build_elf_as(opts, compiler, staged, "aarch64", t0, emit_ok), "aarch64") } else { (if (al_truthy(&(xac_fast_eligible_p(opts))) &&
+                } } else { (if al_truthy(&(xac_a64_target_p(opts))) { cons(xac_build_elf_as(opts, compiler, staged, "aarch64", t0, emit_ok), "aarch64") } else { (if (al_truthy(&(xac_fast_eligible_p(opts))) &&
                     al_truthy(&(xac_try_build_fast(opts, compiler, fast_staged)))) { cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") } else { cons(xac_build_elf(opts, compiler, staged, t0, emit_ok), "x86-64") }) }) }) });
                 let brc = head(res);
                 let used_backend = tail(res);
                 if (brc == -2) {
                     let xfiles = opts.get("xao-files");
-                    let fb_file = (if pairp(xfiles) { head(xfiles) } else { opts.get("file") });
+                    let multi_x = (pairp(xfiles) && pairp(tail(xfiles)));
+                    let fb_file = (if (pairp(xfiles) && (!al_truthy(&(multi_x)))) { head(xfiles) } else { opts.get("file") });
                     let fb_opts = map_put(map_del(map_del(map_del(map_del(opts, "xao-cache"), "auto-xao"), "xao-files"), "xao-nan-fallback"), "file", fb_file);
                     if (!tmp_dir.is_none()) {
                         xac_rm_temp_dir(tmp_dir);
@@ -1903,7 +1914,11 @@ pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0
                     } else {
                         None;
                     }
-                    xac_do_compile_with(fb_opts, compiler, self_dir, t0)
+                    if al_truthy(&(multi_x)) {
+                        xac_do_compile_file(fb_opts, fb_file, compiler, self_dir, t0)
+                    } else {
+                        xac_do_compile_with(fb_opts, compiler, self_dir, t0)
+                    }
                 } else {
                     let run_path = if al_truthy(&(destination)) {
                         destination
@@ -2444,18 +2459,40 @@ pub fn xac_acr_source_actor_free_p(path: String) -> bool {
     }
 }
 
+/// Extract canonical manifest-safe file paths from resolved `(path . src)` pairs, returning nil if any path has CR/LF.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xac_xao_pair_paths_loop(pairs: Vec<XacStrpair>, acc: XacStrlist) -> Val {
+    if pairs.is_none() {
+        reverse(acc)
+    } else {
+        let raw = head(head(pairs));
+        let p = al_or(xac_realpath(raw), || raw);
+        if ((string_find(p, "\n", 0) >= 0) || (string_find(p, "\r", 0) >= 0)) {
+            None
+        } else {
+            xac_xao_pair_paths_loop(tail(pairs), cons(p, acc))
+        }
+    }
+}
+
 /// Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 // local
 // !caps: (!io !fs !net !exec !try)
 fn xac_do_compile_file_ex(opts: XacOpts, file_p: String, compiler: String, self_dir: String, t0: i64, lib_ok: bool) -> i64 {
+    let want_xao = ((!opts.get("xao-cache").is_none()) || (!opts.get("auto-xao").is_none()));
     let acr_fp = if al_truthy(&(opts.get("acr"))) {
-        if opts.get("acr-coop").is_none() {
-            if opts.get("acr-rt-qos").is_none() {
-                if opts.get("acr-workers").is_none() {
-                    if opts.get("no-actor-fastpath").is_none() {
-                        if (!al_truthy(&(xac_a64_target_p(opts)))) {
-                            if (!al_truthy(&(xac_apple_target_p(opts)))) {
-                                xac_acr_source_actor_free_p(file_p)
+        if (!al_truthy(&(want_xao))) {
+            if opts.get("acr-coop").is_none() {
+                if opts.get("acr-rt-qos").is_none() {
+                    if opts.get("acr-workers").is_none() {
+                        if opts.get("no-actor-fastpath").is_none() {
+                            if (!al_truthy(&(xac_a64_target_p(opts)))) {
+                                if (!al_truthy(&(xac_apple_target_p(opts)))) {
+                                    xac_acr_source_actor_free_p(file_p)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -2497,14 +2534,20 @@ fn xac_do_compile_file_ex(opts: XacOpts, file_p: String, compiler: String, self_
             if al_eq(head(dres), sym("err")) {
                 xac_err_opts(eff_opts, "compile", tail(dres), 1, t0)
             } else if al_eq(head(dres), sym("direct")) {
-                xac_do_compile_with(map_put(map_put(eff_opts, "xao-files", vec![file_p]), "xao-nan-fallback", true), compiler, self_dir, t0)
+                let abs_f = al_or(xac_realpath(file_p), || file_p);
+                xac_do_compile_with(map_put(map_put(eff_opts, "xao-files", vec![abs_f]), "xao-nan-fallback", true), compiler, self_dir, t0)
             } else {
-                let bsrc = xac_concat_pair_contents_loop(tail(dres), None);
-                xac_let_ok_with(
-                    e(xac_err_opts(eff_opts, "compile", e, 1, t0)),
-                    (cached(xac_ensure_bundle_cached(xao_dir, bsrc)))(),
-                    xac_do_compile_with(map_put(map_put(map_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "xao-files", vec![cached]), "xao-nan-fallback", true), compiler, self_dir, t0)
-                )
+                let xpaths = xac_xao_pair_paths_loop(tail(dres), None);
+                if (!xpaths.is_none()) {
+                    xac_do_compile_with(map_put(map_put(map_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "xao-files", xpaths), "xao-nan-fallback", true), compiler, self_dir, t0)
+                } else {
+                    let bsrc = xac_concat_pair_contents_loop(tail(dres), None);
+                    xac_let_ok_with(
+                        e(xac_err_opts(eff_opts, "compile", e, 1, t0)),
+                        (cached(xac_ensure_bundle_cached(xao_dir, bsrc)))(),
+                        xac_do_compile_with(map_put(map_put(map_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "xao-files", vec![cached]), "xao-nan-fallback", true), compiler, self_dir, t0)
+                    )
+                }
             }
         }
     } else {

@@ -1,7 +1,7 @@
 # Progressive Universal AlienMVC: Verified Privacy, AlienDW (Warehouse), and Alien-ML Integration
 
 - **Status**: Approved v4.2 (Unanimous 3/3 APPROVE)
-- **Target Repo**: `yariv/alien` (strictly additive: `lib/privacy/`, `lib/mvc/{privacy,warehouse,ml}.aln`, `bench/verify/privacy/`, `tests/privacy/`, `examples/alienpic/mvc/`, `docs/`)
+- **Target Repo**: `alienlang/alien` (strictly additive: `lib/privacy/`, `lib/mvc/{privacy,warehouse,ml}.aln`, `bench/verify/privacy/`, `tests/privacy/`, `examples/alienpic/mvc/`, `docs/`)
 - **Non-Disruption Guarantee**: Zero edits to `src/`, zero edits to `lib/crypto*`, zero edits to `lib/db/*`, `lib/dw/*`, `lib/ml/*`, `lib/web/*`, and zero edits to existing `lib/mvc/{core,schema,router,view,model,app,controller}.aln`.
 - **Prerequisites (Already Landed on `origin/main`)**:
   - Universal AlienMVC (`docs/ALIEN-MVC-UNIVERSAL-DESIGN.md`, `lib/mvc/{universal,sync,sync_broker,display,desktop,os}.aln`, `bench/verify/mvc/AlienMvcSafety.lean`)

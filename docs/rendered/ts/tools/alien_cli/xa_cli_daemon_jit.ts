@@ -949,19 +949,19 @@ export function xacUnsupportedSecFlagsErr(opts: XacOpts, mode: string): unknown 
 }
 
 /**
- * Reject compiler flags (--caps, --check-contracts, --no-typecheck, -O2, --shake, --profile, --trace) unsupported by
+ * Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
  * XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
  */
 export function xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: string): unknown {
   const secErr = xacUnsupportedSecFlagsErr(opts, mode);
   if ((!(secErr === null))) {
     return secErr;
-  } else if (al_truthy((opts.get("no-typecheck") ?? null))) {
-    return (mode + " does not support --no-typecheck");
-  } else if (al_truthy((opts.get("strict-types") ?? null))) {
-    return (mode + " does not support --strict-types");
-  } else if (al_truthy((opts.get("o2") ?? null))) {
-    return (mode + " does not support -O2");
+  } else if ((al_truthy((opts.get("o2") ?? null)) && al_truthy(xacA64TargetP(opts)))) {
+    return (mode + " does not support -O2 for aarch64-linux yet");
+  } else if ((al_truthy((opts.get("acr") ?? null)) && al_truthy(xacA64TargetP(opts)))) {
+    return (mode + " does not support --acr for aarch64-linux yet");
+  } else if ((al_truthy((opts.get("acr") ?? null)) && al_truthy((opts.get("acr-rt-qos") ?? null)))) {
+    return (mode + " does not support --acr-rt-qos");
   } else if (al_truthy((opts.get("shake") ?? null))) {
     return (mode + " does not support --shake");
   } else if (al_truthy((opts.get("profile") ?? null))) {

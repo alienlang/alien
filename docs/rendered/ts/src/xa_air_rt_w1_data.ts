@@ -964,7 +964,10 @@ export function xaAirRtW1dData(): unknown {
                                 mask8Idx,
                                 xaAppendFast(
                                   strs,
-                                  xaAppendFast(xaAirRtW1dHtmlData(), xaAppendFast(xaAirRtW1dAeadData(), xaAirRtW1dBlake2bData()))
+                                  xaAppendFast(
+                                    xaAirRtW1dHtmlData(),
+                                    xaAppendFast(xaAirRtW1dAeadData(), xaAppendFast(xaAirRtW1dBlake2bData(), xaAirRtW1dSha1Data()))
+                                  )
                                 )
                               )
                             )
@@ -9944,6 +9947,7 @@ export function xaAirRtW1dRoutines(): unknown {
   const __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12);
   const __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13);
   const __th_15 = xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14);
-  return xaAppendFast(xaAirRtW1dBlake2bRoutines(), __th_15);
+  const __th_16 = xaAppendFast(xaAirRtW1dBlake2bRoutines(), __th_15);
+  return xaAppendFast(xaAirRtW1dSha1Routines(), __th_16);
 }
 

@@ -1258,11 +1258,12 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_b_bytes_keccak_sponge") ||
         (name == "rt_b_bytes_sha512") ||
         (name == "rt_b_bytes_sha384") ||
+        (name == "rt_b_bytes_sha1") ||
         (name == "rt_b_sha256") ||
         (name == "rt_b_bytes_keccak_f1600_4x") ||
         (name == "rt_b_bytes_keccak_xof4x")) {
         "keccak"
-    } else if (name == "rt_b_hmac_sha256") {
+    } else if ((name == "rt_b_hmac_sha256") || (name == "rt_b_bytes_hmac_sha1")) {
         "hmac"
     } else if ((name == "rt_b_bytes_blake2b") || (name == "rt_b_bytes_blake2b_param")) {
         "blake2b"
@@ -1624,6 +1625,7 @@ pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
         (name == "rt_b_bytes_sha512") ||
         (name == "rt_b_sha256") ||
         (name == "rt_b_bytes_sha384") ||
+        (name == "rt_b_bytes_sha1") ||
         (name == "rt_b_bytes_keccak_f1600_4x")) { 1 } else { (if (name == "rt_b_bytes_keccak_absorb") { 3 } else { 4 }) });
     let c1 = xct_need_pub(c, a0, concat("string pointer passed to ", name), where_);
     let c2 = if (na < 3) {
@@ -1645,9 +1647,9 @@ pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
     }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, 3))))
 }
 
-/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-/// key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-/// `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+/// pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+/// hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
 pub fn xct_rt_hmac(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
     let k = xct_base_ids(xct_arg(args, 0));
     let m = xct_base_ids(xct_arg(args, 1));
@@ -1666,7 +1668,8 @@ pub fn xct_rt_hmac(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, whe
     } else {
         c2
     };
-    (xct_rg_put(c3, site, None, (if al_truthy(&(kc)) { kc } else { mc }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), 32, true)))
+    let dlen = (if (name == "rt_b_bytes_hmac_sha1") { 20 } else { 32 });
+    (xct_rg_put(c3, site, None, (if al_truthy(&(kc)) { kc } else { mc }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), dlen, true)))
 }
 
 /// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
@@ -1709,9 +1712,11 @@ pub fn xct_rt_blake2b(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, 
     }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
 }
 
-/// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+/// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 pub fn xct_hash_ln(name: String, a3: Val) -> Val {
-    if (name == "rt_b_sha256") {
+    if (name == "rt_b_bytes_sha1") {
+        map_put(HashMap::new(), 20, true)
+    } else if (name == "rt_b_sha256") {
         map_put(HashMap::new(), 32, true)
     } else if (name == "rt_b_bytes_sha512") {
         map_put(HashMap::new(), 64, true)

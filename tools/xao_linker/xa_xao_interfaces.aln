@@ -229,6 +229,7 @@
     ((equal fn "xa-compile-stdlib-xao-air-x64") "xa-compile-stdlib-xao7-air-x64")
     ((equal fn "xa-compile-rt-xao-a64") "xa-compile-rt-xao7-a64")
     ((equal fn "xa-compile-rt-xao-air-x64") "xa-compile-rt-xao7-air-x64")
+    ((equal fn "xa-compile-rt-acr-xao-air-x64") "xa-compile-rt-acr-xao7-air-x64")
     (t nil)))
 
 ;; Return whether a compiler argv token consumes the following argument as its value.
@@ -451,10 +452,9 @@
   (let ((i (string-find mode "+" 0)))
     (if (fx< i 0) mode (sub mode 0 i))))
 
-;; Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+;; Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
 (def- xal-build-dd-flags ((mode str)) -> xal-StrList
-  (append (if (xal-verify-ir-mode-p mode) (list "--verify-ir") nil)
-          (if (fx>= (string-find mode "+fp-contract=fast" 0) 0) (list "--fp-contract=fast") nil)))
+  (xal-build-dd-flags-ext mode))
 
 ;; Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 (def xal-exec-compile-job-xao-nt ((job vec) (ts str)) (!io !fs !exec)
@@ -462,11 +462,14 @@
         (comp (at job 1))
         (out-xao2 (at job 5)))
     (if (eq kind 'base)
-      (let ((call-fn (at job 2))
-            (label (at job 3))
-            (cdir (at job 4)))
-        (xal-compile-one-xao-mode (list comp "--call" call-fn) out-xao2 label cdir label (at job 7) ts
-          (if (vec-get-or job 8 nil) (list "--verify-ir") nil)))
+      (let* ((call-fn (at job 2))
+             (label (at job 3))
+             (cdir (at job 4))
+             (bmode (vec-get-or job 8 nil))
+             (dd (cond ((stringp bmode) (xal-build-dd-flags-ext bmode))
+                       (bmode (list "--verify-ir"))
+                       (t nil))))
+        (xal-compile-one-xao-mode (list comp "--call" call-fn) out-xao2 label cdir label (at job 7) ts dd))
       (let* ((src-path (at job 2))
              (obj-id (at job 3))
              (meta (at job 4))
@@ -543,6 +546,7 @@
          (sys-unlink (xal-path-join cdir (cat ".tmp_mpre_" suffix)))
          (sys-unlink (xal-path-join cdir (cat ".tmp_xme_" suffix)))
          (xal-cleanup-atomic-tmps out (cat "xme" (str idx)) ts)))
+      ((eq kind 'upre) (xal-cleanup-upre-tmps job ts))
       ((eq kind 'base)
        (let ((label (at job 3))
              (cdir (at job 4)))
@@ -561,11 +565,12 @@
          (sys-unlink (xal-path-join cdir (cat ".tmp_x1_" tag "_" ts ".xao")))
          (xal-cleanup-atomic-tmps out tag ts))))))
 
-;; Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+;; Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 (def xal-exec-compile-job-nt ((job vec) (ts str)) (!io !fs !exec)
   (cond
     ((eq (at job 0) 'iface) (xal-exec-iface-job-nt job ts))
     ((eq (at job 0) 'mexp) (xal-exec-mexp-job-nt job ts))
+    ((eq (at job 0) 'upre) (xal-exec-upre-job-nt job ts))
     (t (xal-exec-compile-job-xao-nt job ts))))
 
 ;; Run a compile job under xa-try, cleaning up all temporary files if an exception occurs.

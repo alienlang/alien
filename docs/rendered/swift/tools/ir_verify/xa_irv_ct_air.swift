@@ -1242,11 +1242,12 @@ func xctRtKind(_ name: String) -> Any? {
         name == "rt_b_bytes_keccak_sponge" ||
         name == "rt_b_bytes_sha512" ||
         name == "rt_b_bytes_sha384" ||
+        name == "rt_b_bytes_sha1" ||
         name == "rt_b_sha256" ||
         name == "rt_b_bytes_keccak_f1600_4x" ||
         name == "rt_b_bytes_keccak_xof4x") {
         return "keccak"
-    } else if name == "rt_b_hmac_sha256" {
+    } else if (name == "rt_b_hmac_sha256" || name == "rt_b_bytes_hmac_sha1") {
         return "hmac"
     } else if (name == "rt_b_bytes_blake2b" || name == "rt_b_bytes_blake2b_param") {
         return "blake2b"
@@ -1620,6 +1621,7 @@ func xctRtKeccak(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, 
             name == "rt_b_bytes_sha512" ||
             name == "rt_b_sha256" ||
             name == "rt_b_bytes_sha384" ||
+            name == "rt_b_bytes_sha1" ||
             name == "rt_b_bytes_keccak_f1600_4x") {
             return 1
         } else if name == "rt_b_bytes_keccak_absorb" {
@@ -1654,9 +1656,9 @@ func xctRtKeccak(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, 
     ), xctWithLn(xctPtrAv(site, "str"), xctHashLn(name, xctArg(args, 3))))
 }
 
-/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-/// key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-/// `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+/// pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+/// hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
 func xctRtHmac(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _ `where`: String) -> Any? {
     let k = xctBaseIds(xctArg(args, 0))
     let m = xctBaseIds(xctArg(args, 1))
@@ -1672,7 +1674,8 @@ func xctRtHmac(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _ 
     let (mc, mcfx) = xctRgReadLoop(c1, m, 16, nil, true)
     let c2 = (ks != nil ? xctViol(c1, `where` + ": secret key length passed to " + name) : c1)
     let c3 = (ms != nil ? xctViol(c2, `where` + ": secret message length passed to " + name) : c2)
-    return (xctRgPut(c3, site, nil, (kc != nil || mc != nil), nil, "str"), xctWithLn(xctPtrAv(site, "str"), [:].merging([32: true]) { _, new in new }))
+    let dlen = (name == "rt_b_bytes_hmac_sha1" ? 20 : 32)
+    return (xctRgPut(c3, site, nil, (kc != nil || mc != nil), nil, "str"), xctWithLn(xctPtrAv(site, "str"), [:].merging([dlen: true]) { _, new in new }))
 }
 
 /// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
@@ -1724,9 +1727,11 @@ func xctRtBlake2b(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String,
     ), xctWithLn(xctPtrAv(site, "str"), ln))
 }
 
-/// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+/// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 func xctHashLn(_ name: String, _ a3: Any?) -> Any? {
-    if name == "rt_b_sha256" {
+    if name == "rt_b_bytes_sha1" {
+        return [:].merging([20: true]) { _, new in new }
+    } else if name == "rt_b_sha256" {
         return [:].merging([32: true]) { _, new in new }
     } else if name == "rt_b_bytes_sha512" {
         return [:].merging([64: true]) { _, new in new }

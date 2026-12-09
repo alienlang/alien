@@ -46,6 +46,7 @@ fun xacCompilerModules(): XacStrlist {
         "xa_air_rt_w1_data_poly.aln",
         "xa_air_rt_w1_data_aead.aln",
         "xa_air_rt_w1_data_blake2b.aln",
+        "xa_air_rt_w1_data_sha1.aln",
         "xa_air_rt_w1_sys.aln",
         "xa_air_rt_w1_sys_gc.aln",
         "xa_air_rt_w1_sys_gc_b.aln",
@@ -847,8 +848,11 @@ fun xacAcrConflictErr(opts: XacOpts): Any? {
         opts["fast"] != null -> {
             return Pair("compile", "--acr cannot be combined with --fast")
         }
-        (opts["xao-cache"] != null || opts["auto-xao"] != null) -> {
-            return Pair("compile", "--acr cannot be combined with --xao-cache or --auto-xao")
+        ((opts["xao-cache"] != null || opts["auto-xao"] != null) && xacA64TargetP(opts) != null) -> {
+            return Pair("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
+        }
+        ((opts["xao-cache"] != null || opts["auto-xao"] != null) && opts["acr-rt-qos"] != null) -> {
+            return Pair("compile", "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao")
         }
         opts["eval-fast"] != null -> {
             return Pair("cli", "--acr cannot be combined with --eval-fast")
