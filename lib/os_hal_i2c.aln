@@ -10,7 +10,7 @@
 (module os_hal_i2c
   (export
     I2C-KIND-DW I2C-KIND-BCM2835 I2C-SPEED-STD I2C-SPEED-FAST
-    I2C-MAX-XFER I2C-POLL-MAX I2C-STRETCH-US-MAX BCM-BSC-FIFO-DEPTH
+    I2C-MAX-XFER I2C-POLL-MAX I2C-STRETCH-US-MAX BCM-BSC-FIFO-DEPTH DW-I2C-FIFO-CAP
     DW-I2C-CON DW-I2C-TAR DW-I2C-DATA-CMD DW-I2C-SS-HCNT DW-I2C-SS-LCNT
     DW-I2C-FS-HCNT DW-I2C-FS-LCNT DW-I2C-INTR-MASK DW-I2C-RAW-INTR
     DW-I2C-CLR-INTR DW-I2C-CLR-TX-ABRT DW-I2C-CLR-STOP DW-I2C-ENABLE
@@ -47,6 +47,8 @@
   (def I2C-STRETCH-US-MAX () -> i64 50000)
   ;; BCM2835 BSC hardware TX/RX FIFO depth in bytes.
   (def BCM-BSC-FIFO-DEPTH () -> i64 16)
+  ;; Conservative DesignWare APB I2C RX/TX FIFO depth cap for pipelined reads.
+  (def DW-I2C-FIFO-CAP () -> i64 8)
 
   ;; DesignWare I2C Control Register offset.
   (def DW-I2C-CON () -> i64 0)
@@ -181,7 +183,11 @@
 
   ;; Build a refused initial state (code-id 1 ERR_ARG, 2 ERR_LIMIT).
   (def- bad-state ((code-id i64)) -> ht/DrvState
-    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 code-id) ""))
+    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 code-id 0) ""))
+
+  ;; Wire time in microseconds per 9-bit I2C byte at bus-hz (90 us at 100 kHz, 23 us at 400 kHz).
+  (def- bus-byte-us ((bus-hz i64)) -> i64
+    (if (fx= bus-hz (I2C-SPEED-FAST)) 23 90))
 
   ;; Compute bounded clock-stretch timeout in SCL cycles (1..65535).
   (def- stretch-cycles ((bus-hz i64) (stretch-us i64)) -> i64
@@ -198,7 +204,7 @@
              (b (if (fx= k (I2C-KIND-DW)) (at dwc 1) (stretch-cycles bus (i2ccfg-stretch-us cfg)))))
         (ht/make-drvstate 0
                           (vec 1 k (i2ccfg-win cfg) a b bus (i2ccfg-poll-us cfg)
-                               (i2ccfg-max-polls cfg) 0 0 0 (i2ccfg-stretch-us cfg) 0)
+                               (i2ccfg-max-polls cfg) 0 0 0 (i2ccfg-stretch-us cfg) 0 0)
                           ""))))
 
   ;; Begin a polled I2C write of data (1..I2C-MAX-XFER bytes) to 7-bit slave addr.
@@ -209,7 +215,7 @@
       (ht/make-drvstate 0
                         (vec 2 (i2ccfg-kind cfg) (i2ccfg-win cfg) addr (len data) 0
                              (i2ccfg-poll-us cfg) (i2ccfg-max-polls cfg) 0 0 0
-                             (i2ccfg-stretch-us cfg) 0)
+                             (i2ccfg-stretch-us cfg) 0 (bus-byte-us (i2ccfg-bus-hz cfg)))
                         data)))
 
   ;; Begin a polled I2C read of rlen (1..I2C-MAX-XFER) bytes from 7-bit slave addr.
@@ -220,7 +226,7 @@
       (ht/make-drvstate 0
                         (vec 3 (i2ccfg-kind cfg) (i2ccfg-win cfg) addr 0 rlen
                              (i2ccfg-poll-us cfg) (i2ccfg-max-polls cfg) 0 0 0
-                             (i2ccfg-stretch-us cfg) 0)
+                             (i2ccfg-stretch-us cfg) 0 (bus-byte-us (i2ccfg-bus-hz cfg)))
                         "")))
 
   ;; Begin a combined write-then-read transaction (repeated START) to 7-bit slave addr; BCM2835 caps wdata at 16 B.
@@ -236,7 +242,7 @@
        (ht/make-drvstate 0
                          (vec 4 (i2ccfg-kind cfg) (i2ccfg-win cfg) addr (len wdata) rlen
                               (i2ccfg-poll-us cfg) (i2ccfg-max-polls cfg) 0 0 0
-                              (i2ccfg-stretch-us cfg) 0)
+                              (i2ccfg-stretch-us cfg) 0 (bus-byte-us (i2ccfg-bus-hz cfg)))
                          wdata))))
 
   ;; ---------------------------------------------------------------------------
@@ -245,11 +251,11 @@
 
   ;; Build updated DrvState preserving config words and updating idx, polls, ridx, elapsed-us and bytes.
   ;; Words: [0]=op [1]=kind [2]=win [3]=addr/a [4]=wlen/b [5]=rlen/bus [6]=poll-us [7]=max-polls
-  ;;        [8]=idx [9]=polls [10]=ridx [11]=deadline-us [12]=elapsed-us
+  ;;        [8]=idx [9]=polls [10]=ridx [11]=deadline-us [12]=elapsed-us [13]=byte-us
   (def- next-st ((ph i64) (ws (vec i64)) (idx i64) (polls i64) (ridx i64) (el i64) (bs str)) -> ht/DrvState
     (ht/make-drvstate ph
                       (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5)
-                           (at ws 6) (at ws 7) idx polls ridx (at ws 11) el)
+                           (at ws 6) (at ws 7) idx polls ridx (at ws 11) el (at ws 13))
                       bs))
 
   ;; Mutation error tag: DevErrClean for pure read or before START/first write, else DevErrIndeterminate.
@@ -353,9 +359,9 @@
                      (list (ht/MmioRd w (DW-I2C-TX-ABRT) 4 35)
                            (ht/MmioRd w (DW-I2C-CLR-TX-ABRT) 4 36))))
 
-  ;; Enter DW bounded disable recovery on timeout so the controller is never left active.
+  ;; Enter DW bounded disable recovery on timeout: writes ENABLE=0 and polls ENABLE_STATUS.IC_EN == 0.
   (def- dw-enter-to-recover ((ws (vec i64)) (w i64) (idx i64) (polls i64) (ridx i64) (el i64) (bs str)) -> ht/DrvStep
-    (ht/drv-continue (next-st 37 ws idx polls ridx el bs)
+    (ht/drv-continue (next-st 37 ws idx polls 0 el bs)
                      (list (ht/MmioWr w (DW-I2C-ENABLE) 4 0 0)
                            (ht/Fence (ht/FENCE-WRITE))
                            (ht/MmioRd w (DW-I2C-ENABLE-STAT) 4 37))))
@@ -402,20 +408,28 @@
         ((and (fx= ph 36) (fx= tg 36))
          (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_FAULT" ridx)))
         ((and (fx= ph 37) (fx= tg 37))
-         (ht/drv-continue (next-st 38 ws idx polls ridx el bs)
-                          (list (ht/MmioRd w (DW-I2C-CLR-TX-ABRT) 4 38))))
+         (cond
+           ((fx= (fxand lo 1) 0)
+            (ht/drv-continue (next-st 38 ws idx polls ridx el bs)
+                             (list (ht/MmioRd w (DW-I2C-CLR-TX-ABRT) 4 38))))
+           ((fx>= ridx 16)
+            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+           (t
+            (ht/drv-continue (next-st 37 ws idx polls (fx+ ridx 1) el bs)
+                             (list (ht/WaitEvent (ht/WAIT-POLL) (at ws 6))
+                                   (ht/MmioRd w (DW-I2C-ENABLE-STAT) 4 37))))))
         ((and (fx= ph 38) (fx= tg 38))
          (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" polls)))
         (t (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" tg))))))
 
-  ;; Step DW completion wait (30: poll RAW_INTR for TX_ABRT or STOP_DET, 31: verify TFE && !MST_ACTIVITY).
+  ;; Step DW completion wait (30: poll RAW_INTR for TX_ABRT/RX_OVER/STOP_DET, 31: TFE && !MST_ACTIVITY, 32: deadline+ok).
   (def- step-dw-finish ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (op (at ws 0)) (w (at ws 2)) (wlen (at ws 4)) (rlen (at ws 5))
           (idx (at ws 8)) (polls (at ws 9)) (ridx (at ws 10)) (el (fx+ (at ws 12) 1)) (bs (ht/drvstate-bytes st)))
       (cond
         ((and (fx= ph 30) (fx= tg 30))
          (cond
-           ((not (fx= (fxand lo 64) 0)) (dw-enter-abort ws w idx polls ridx el bs))
+           ((not (fx= (fxand lo 66) 0)) (dw-enter-abort ws w idx polls ridx el bs))
            ((not (fx= (fxand lo 512) 0))
             (ht/drv-continue (next-st 31 ws idx polls ridx el bs)
                              (list (ht/MmioRd w (DW-I2C-STATUS) 4 31))))
@@ -439,6 +453,7 @@
            ((not (fx= lo 0))
             (ht/drv-continue (next-st 36 ws idx polls lo el bs)
                              (list (ht/MmioRd w (DW-I2C-CLR-TX-ABRT) 4 36))))
+           ((deadline-hit-p ws polls el) (dw-enter-to-recover ws w idx polls ridx el bs))
            ((fx> rlen 0)
             (ht/drv-finish (next-st 99 ws idx polls ridx el "")
                            (core/hal-ok (ht/DvBytes (sub bs wlen (len bs))) 0)))
@@ -446,17 +461,19 @@
             (ht/drv-finish (next-st 99 ws idx polls 0 el "") (core/hal-ok (ht/DvInt wlen) 0)))))
         (t (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_STATE" tg))))))
 
-  ;; Step DW data phases: write (11/12/13) and pipelined TX-FIFO read (20/21/23/24) with TX_ABRT monitoring.
+  ;; Step DW data phases: write (11/12/13) and FIFO-bounded pipelined read (20/21/23/24) with TX_ABRT/RX_OVER checks.
   (def- step-dw-data ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (op (at ws 0)) (w (at ws 2)) (wlen (at ws 4)) (rlen (at ws 5))
-          (idx (at ws 8)) (polls (at ws 9)) (ridx (at ws 10)) (el (fx+ (at ws 12) 1)) (bs (ht/drvstate-bytes st)))
+          (idx (at ws 8)) (polls (at ws 9)) (ridx (at ws 10)) (el (fx+ (at ws 12) 1))
+          (bus-u (at ws 13)) (bs (ht/drvstate-bytes st)))
       (cond
         ((and (fx= ph 11) (fx= tg 11))
          (cond
+           ((deadline-hit-p ws polls el) (dw-enter-to-recover ws w idx polls 0 el bs))
            ((not (fx= (fxand lo 2) 0))
             (let* ((last-w (fx= (fx+ idx 1) wlen))
                    (cmd (fxor (byte bs idx) (if (and last-w (fx= rlen 0)) 512 0))))
-              (ht/drv-continue (next-st 12 ws (fx+ idx 1) polls 0 el bs)
+              (ht/drv-continue (next-st 12 ws (fx+ idx 1) polls 0 (fx+ el bus-u) bs)
                                (list (ht/MmioWr w (DW-I2C-DATA-CMD) 4 cmd 0)
                                      (ht/Fence (ht/FENCE-WRITE))
                                      (ht/MmioRd w (DW-I2C-RAW-INTR) 4 12)))))
@@ -480,7 +497,10 @@
             (ht/drv-continue (next-st 30 ws idx polls 0 el bs) (list (ht/MmioRd w (DW-I2C-RAW-INTR) 4 30))))))
         ((and (fx= ph 20) (fx= tg 20))
          (cond
-           ((and (fx< idx rlen) (not (fx= (fxand lo 2) 0)))
+           ((deadline-hit-p ws polls el) (dw-enter-to-recover ws w idx polls ridx el bs))
+           ((and (fx< ridx idx) (not (fx= (fxand lo 8) 0)))
+            (ht/drv-continue (next-st 23 ws idx polls ridx el bs) (list (ht/MmioRd w (DW-I2C-DATA-CMD) 4 23))))
+           ((and (fx< idx rlen) (fx< (fx- idx ridx) (DW-I2C-FIFO-CAP)) (not (fx= (fxand lo 2) 0)))
             (let* ((first-r (and (fx= idx 0) (fx> wlen 0)))
                    (last-r (fx= (fx+ idx 1) rlen))
                    (cmd (fxor 256 (fxor (if first-r 1024 0) (if last-r 512 0)))))
@@ -488,31 +508,30 @@
                                (list (ht/MmioWr w (DW-I2C-DATA-CMD) 4 cmd 0)
                                      (ht/Fence (ht/FENCE-WRITE))
                                      (ht/MmioRd w (DW-I2C-RAW-INTR) 4 21)))))
-           ((and (fx< ridx idx) (not (fx= (fxand lo 8) 0)))
-            (ht/drv-continue (next-st 23 ws idx polls ridx el bs) (list (ht/MmioRd w (DW-I2C-DATA-CMD) 4 23))))
            (t (ht/drv-continue (next-st 24 ws idx polls ridx el bs) (list (ht/MmioRd w (DW-I2C-RAW-INTR) 4 24))))))
         ((and (fx= ph 21) (fx= tg 21))
-         (if (not (fx= (fxand lo 64) 0))
+         (if (not (fx= (fxand lo 66) 0))
            (dw-enter-abort ws w idx polls ridx el bs)
            (ht/drv-continue (next-st 20 ws idx polls ridx el bs) (list (ht/MmioRd w (DW-I2C-STATUS) 4 20)))))
         ((and (fx= ph 24) (fx= tg 24))
          (cond
-           ((not (fx= (fxand lo 64) 0)) (dw-enter-abort ws w idx polls ridx el bs))
+           ((not (fx= (fxand lo 66) 0)) (dw-enter-abort ws w idx polls ridx el bs))
            ((deadline-hit-p ws polls el) (dw-enter-to-recover ws w idx polls ridx el bs))
            (t (let ((sl (wait-slice ws el)))
                 (ht/drv-continue (next-st 20 ws idx (fx+ polls 1) ridx (fx+ el sl) bs)
                                  (list (ht/WaitEvent (ht/WAIT-POLL) sl)
                                        (ht/MmioRd w (DW-I2C-STATUS) 4 20)))))))
         ((and (fx= ph 23) (fx= tg 23))
-         (let ((nbs (cat bs (bytes-byte (fxand lo 255)))) (nr (fx+ ridx 1)))
+         (let ((nbs (cat bs (bytes-byte (fxand lo 255)))) (nr (fx+ ridx 1)) (nel (fx+ el bus-u)))
            (if (fx< nr rlen)
-             (ht/drv-continue (next-st 20 ws idx polls nr el nbs) (list (ht/MmioRd w (DW-I2C-STATUS) 4 20)))
-             (ht/drv-continue (next-st 30 ws idx polls nr el nbs) (list (ht/MmioRd w (DW-I2C-RAW-INTR) 4 30))))))
+             (ht/drv-continue (next-st 20 ws idx polls nr nel nbs) (list (ht/MmioRd w (DW-I2C-STATUS) 4 20)))
+             (ht/drv-continue (next-st 30 ws idx polls nr nel nbs) (list (ht/MmioRd w (DW-I2C-RAW-INTR) 4 30))))))
         (t (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" tg))))))
 
   ;; Step DesignWare I2C transfer (write, read, or combined write-read with repeated START).
   (def- step-dw ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
-    (let ((ph (ht/drvstate-phase st)) (op (at ws 0)) (w (at ws 2)) (idx (at ws 8)) (bs (ht/drvstate-bytes st)))
+    (let ((ph (ht/drvstate-phase st)) (op (at ws 0)) (w (at ws 2)) (idx (at ws 8))
+          (polls (at ws 9)) (ridx (at ws 10)) (el (at ws 12)) (bs (ht/drvstate-bytes st)))
       (match ev
         ((ht/EvStart)
          (if (not (fx= ph 0))
@@ -525,12 +544,15 @@
            ((or (fx= ph 9) (fx= ph 10) (fx= ph 35) (fx= ph 36) (fx= ph 37) (fx= ph 38)) (step-dw-setup st ws tg lo))
            ((or (fx= ph 30) (fx= ph 31) (fx= ph 32)) (step-dw-finish st ws tg lo))
            (t (step-dw-data st ws tg lo))))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx)))
+        ((ht/EvTimeout _)
+         (if (and (fx>= ph 11) (fx< ph 35))
+           (dw-enter-to-recover ws w idx polls ridx el bs)
+           (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx))))
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" ph))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 6. BCM2835 BSC transfer step handler (with active-transfer repeated START)
+  ;; 6. BCM2835 BSC transfer step handler (FIFO clear, gated START, repeated START)
   ;; ---------------------------------------------------------------------------
 
   ;; Build prefill FIFO write ops for bytes bs[i..n).
@@ -539,50 +561,69 @@
       (reverse acc)
       (bcm-prefill-ops w bs (fx+ i 1) n (cons (ht/MmioWr w (BCM-BSC-FIFO) 4 (byte bs i) 0) acc))))
 
-  ;; Issue BCM2835 BSC start ops for write (is-rd = nil) or read (is-rd = t) segment.
-  (def- bcm-start-ops ((w i64) (addr i64) (slen i64) (is-rd bool) (tg i64)) -> (list ht/BusOp)
-    (let ((ctrl (if is-rd 32897 32896)))
-      (list (ht/MmioWr w (BCM-BSC-S) 4 770 0)
-            (ht/MmioWr w (BCM-BSC-A) 4 addr 0)
-            (ht/MmioRd w (BCM-BSC-A) 4 8)
-            (ht/MmioWr w (BCM-BSC-DLEN) 4 slen 0)
-            (ht/MmioWr w (BCM-BSC-C) 4 ctrl 0)
-            (ht/Fence (ht/FENCE-WRITE))
-            (ht/MmioRd w (BCM-BSC-C) 4 tg))))
+  ;; Emit BCM2835 BSC pre-START setup: clear sticky status and FIFO, verify C and target address A before ST=1.
+  (def- bcm-prep-ops ((w i64) (addr i64)) -> (list ht/BusOp)
+    (list (ht/MmioWr w (BCM-BSC-S) 4 770 0)
+          (ht/MmioWr w (BCM-BSC-C) 4 32816 0)
+          (ht/MmioRd w (BCM-BSC-C) 4 7)
+          (ht/MmioWr w (BCM-BSC-A) 4 addr 0)
+          (ht/MmioRd w (BCM-BSC-A) 4 8)))
 
-  ;; Issue BCM2835 BSC combined write-read start: clear FIFO, prefill wlen-1 bytes (holding last byte), start write.
-  (def- bcm-wr-start-ops ((w i64) (addr i64) (bs str) (wlen i64)) -> (list ht/BusOp)
-    (append (list (ht/MmioWr w (BCM-BSC-S) 4 770 0)
-                  (ht/MmioWr w (BCM-BSC-C) 4 32816 0)
-                  (ht/MmioRd w (BCM-BSC-C) 4 7)
-                  (ht/MmioWr w (BCM-BSC-A) 4 addr 0)
-                  (ht/MmioRd w (BCM-BSC-A) 4 8)
-                  (ht/MmioWr w (BCM-BSC-DLEN) 4 wlen 0))
-            (append (bcm-prefill-ops w bs 0 (fx- wlen 1) nil)
-                    (list (ht/MmioWr w (BCM-BSC-C) 4 32896 0)
-                          (ht/Fence (ht/FENCE-WRITE))
-                          (ht/MmioRd w (BCM-BSC-C) 4 10)))))
+  ;; Emit BCM2835 BSC START ops after A readback succeeds (prefills wlen-1 bytes for op 4).
+  (def- bcm-launch-ops ((op i64) (w i64) (bs str) (wlen i64) (rlen i64)) -> (list ht/BusOp)
+    (cond
+      ((fx= op 4)
+       (append (list (ht/MmioWr w (BCM-BSC-DLEN) 4 wlen 0))
+               (append (bcm-prefill-ops w bs 0 (fx- wlen 1) nil)
+                       (list (ht/MmioWr w (BCM-BSC-C) 4 32896 0)
+                             (ht/Fence (ht/FENCE-WRITE))
+                             (ht/MmioRd w (BCM-BSC-C) 4 10)))))
+      ((fx> wlen 0)
+       (list (ht/MmioWr w (BCM-BSC-DLEN) 4 wlen 0)
+             (ht/MmioWr w (BCM-BSC-C) 4 32896 0)
+             (ht/Fence (ht/FENCE-WRITE))
+             (ht/MmioRd w (BCM-BSC-C) 4 10)))
+      (t
+       (list (ht/MmioWr w (BCM-BSC-DLEN) 4 rlen 0)
+             (ht/MmioWr w (BCM-BSC-C) 4 32897 0)
+             (ht/Fence (ht/FENCE-WRITE))
+             (ht/MmioRd w (BCM-BSC-C) 4 20)))))
 
-  ;; Step BCM2835 BSC write, read or combined write-read (reserved-last-byte active-handoff repeated START).
+  ;; Enter BCM2835 BSC error/timeout cleanup (phase 39): clears FIFO (C=I2CEN|CLEAR) and sticky S=0x302.
+  ;; Packs saved (et, ec) into ridx: ec 1=ERR_DEV_TIMEOUT, 2=ERR_DEV_FAULT.
+  (def- bcm-enter-cleanup ((ws (vec i64)) (w i64) (idx i64) (polls i64) (et i64) (ec i64) (el i64)) -> ht/DrvStep
+    (ht/drv-continue (next-st 39 ws idx polls (fx+ (fx* et 16) ec) el "")
+                     (list (ht/MmioWr w (BCM-BSC-C) 4 32816 0)
+                           (ht/MmioWr w (BCM-BSC-S) 4 770 0)
+                           (ht/Fence (ht/FENCE-WRITE))
+                           (ht/MmioRd w (BCM-BSC-C) 4 39))))
+
+  ;; Step BCM2835 BSC write, read or combined write-read (gated START, TA-checked repeated START, FIFO cleanup).
   (def- step-bcm-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (op (at ws 0)) (w (at ws 2)) (addr (at ws 3)) (wlen (at ws 4))
           (rlen (at ws 5)) (idx (at ws 8)) (polls (at ws 9)) (ridx (at ws 10)) (el (fx+ (at ws 12) 1))
-          (bs (ht/drvstate-bytes st)))
+          (bus-u (at ws 13)) (bs (ht/drvstate-bytes st)))
       (cond
-        ((and (or (fx= ph 10) (fx= ph 20)) (fx= tg 7)) (ht/drv-continue st nil))
-        ((and (or (fx= ph 10) (fx= ph 20)) (fx= tg 8))
-         (if (fx= (fxand lo 127) addr) (ht/drv-continue st nil) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" lo))))
+        ((and (fx= ph 8) (fx= tg 7))
+         (if (fx= (fxand lo 32768) 32768) (ht/drv-continue st nil) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" lo))))
+        ((and (fx= ph 8) (fx= tg 8))
+         (if (not (fx= (fxand lo 127) addr))
+           (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" lo))
+           (let ((nph (if (fx= op 3) 20 10))
+                 (el1 (if (fx= op 4) (fx+ el (fx* (fx- wlen 1) bus-u)) el)))
+             (ht/drv-continue (next-st nph ws 0 polls 0 el1 bs) (bcm-launch-ops op w bs wlen rlen)))))
         ((and (fx= ph 10) (fx= tg 10))
-         (let ((ni (if (fx= op 4) (fx- wlen 1) 0)))
-           (ht/drv-continue (next-st 11 ws ni polls 0 el bs) (list (ht/MmioRd w (BCM-BSC-S) 4 11)))))
+         (if (not (fx= (fxand lo 32768) 32768))
+           (bcm-enter-cleanup ws w idx polls 3 2 el)
+           (let ((ni (if (fx= op 4) (fx- wlen 1) 0)))
+             (ht/drv-continue (next-st 11 ws ni polls 0 el bs) (list (ht/MmioRd w (BCM-BSC-S) 4 11))))))
         ((and (fx= ph 11) (fx= tg 11))
          (cond
-           ((not (fx= (fxand lo 512) 0)) (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" lo)))
-           ((not (fx= (fxand lo 256) 0)) (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_FAULT" lo)))
-           ((and (fx= op 4) (not (fx= (fxand lo 2) 0)))
-            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
-           ((and (fx< idx wlen) (not (fx= (fxand lo 16) 0)))
-            (ht/drv-continue (next-st 11 ws (fx+ idx 1) polls 0 el bs)
+           ((not (fx= (fxand lo 512) 0)) (bcm-enter-cleanup ws w idx polls (if (fx= op 3) 1 3) 1 el))
+           ((not (fx= (fxand lo 256) 0)) (bcm-enter-cleanup ws w idx polls (if (fx= op 3) 1 3) 2 el))
+           ((and (fx= op 4) (not (fx= (fxand lo 2) 0))) (bcm-enter-cleanup ws w idx polls 3 2 el))
+           ((and (fx< idx wlen) (not (fx= (fxand lo 16) 0)) (or (not (fx= op 4)) (not (fx= (fxand lo 1) 0))))
+            (ht/drv-continue (next-st 11 ws (fx+ idx 1) polls 0 (fx+ el bus-u) bs)
                              (list (ht/MmioWr w (BCM-BSC-FIFO) 4 (byte bs idx) 0)
                                    (ht/Fence (ht/FENCE-WRITE))
                                    (ht/MmioRd w (BCM-BSC-S) 4 11))))
@@ -593,51 +634,63 @@
                                    (ht/Fence (ht/FENCE-WRITE))
                                    (ht/MmioRd w (BCM-BSC-C) 4 20))))
            ((and (fx= op 2) (fx>= idx wlen) (not (fx= (fxand lo 2) 0)))
-            (ht/drv-finish (next-st 99 ws idx polls 0 el "") (core/hal-ok (ht/DvInt wlen) 0)))
-           ((deadline-hit-p ws polls el) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx)))
+            (if (deadline-hit-p ws polls el)
+              (bcm-enter-cleanup ws w idx polls 3 1 el)
+              (ht/drv-finish (next-st 99 ws idx polls 0 el "") (core/hal-ok (ht/DvInt wlen) 0))))
+           ((deadline-hit-p ws polls el) (bcm-enter-cleanup ws w idx polls (err-tag op ph idx) 1 el))
            (t (let ((sl (wait-slice ws el)))
                 (ht/drv-continue (next-st 11 ws idx (fx+ polls 1) 0 (fx+ el sl) bs)
                                  (list (ht/WaitEvent (ht/WAIT-POLL) sl) (ht/MmioRd w (BCM-BSC-S) 4 11)))))))
         ((and (fx= ph 20) (fx= tg 20))
-         (ht/drv-continue (next-st 21 ws idx polls 0 el bs) (list (ht/MmioRd w (BCM-BSC-S) 4 21))))
+         (if (not (fx= (fxand lo 32768) 32768))
+           (bcm-enter-cleanup ws w idx polls (if (fx= op 3) 1 3) 2 el)
+           (ht/drv-continue (next-st 21 ws idx polls 0 el bs) (list (ht/MmioRd w (BCM-BSC-S) 4 21)))))
         ((and (fx= ph 21) (fx= tg 21))
          (cond
-           ((not (fx= (fxand lo 512) 0)) (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" lo)))
-           ((not (fx= (fxand lo 256) 0)) (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_FAULT" lo)))
+           ((not (fx= (fxand lo 512) 0)) (bcm-enter-cleanup ws w ridx polls (if (fx= op 3) 1 3) 1 el))
+           ((not (fx= (fxand lo 256) 0)) (bcm-enter-cleanup ws w ridx polls (if (fx= op 3) 1 3) 2 el))
            ((and (fx< ridx rlen) (not (fx= (fxand lo 32) 0)))
             (ht/drv-continue (next-st 22 ws idx polls ridx el bs) (list (ht/MmioRd w (BCM-BSC-FIFO) 4 22))))
            ((and (fx>= ridx rlen) (not (fx= (fxand lo 2) 0)))
-            (ht/drv-finish (next-st 99 ws idx polls ridx el "")
-                           (core/hal-ok (ht/DvBytes (sub bs wlen (len bs))) 0)))
-           ((deadline-hit-p ws polls el) (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" ridx)))
+            (if (deadline-hit-p ws polls el)
+              (bcm-enter-cleanup ws w ridx polls (if (fx= op 3) 1 3) 1 el)
+              (ht/drv-finish (next-st 99 ws idx polls ridx el "")
+                             (core/hal-ok (ht/DvBytes (sub bs wlen (len bs))) 0))))
+           ((deadline-hit-p ws polls el) (bcm-enter-cleanup ws w ridx polls (if (fx= op 3) 1 3) 1 el))
            (t (let ((sl (wait-slice ws el)))
                 (ht/drv-continue (next-st 21 ws idx (fx+ polls 1) ridx (fx+ el sl) bs)
                                  (list (ht/WaitEvent (ht/WAIT-POLL) sl) (ht/MmioRd w (BCM-BSC-S) 4 21)))))))
         ((and (fx= ph 22) (fx= tg 22))
          (let ((nbs (cat bs (bytes-byte (fxand lo 255)))))
-           (ht/drv-continue (next-st 21 ws idx polls (fx+ ridx 1) el nbs) (list (ht/MmioRd w (BCM-BSC-S) 4 21)))))
+           (ht/drv-continue (next-st 21 ws idx polls (fx+ ridx 1) (fx+ el bus-u) nbs)
+                            (list (ht/MmioRd w (BCM-BSC-S) 4 21)))))
+        ((and (fx= ph 39) (fx= tg 39))
+         (let ((et (fx/ ridx 16)) (ec (fxand ridx 15)))
+           (ht/drv-finish (next-st 99 ws idx polls 0 el "")
+                          (core/hal-err et (if (fx= ec 1) "ERR_DEV_TIMEOUT" "ERR_DEV_FAULT") idx))))
         (t (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" tg))))))
 
   ;; Step BCM2835 BSC event dispatch.
   (def- step-bcm ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (op (at ws 0)) (w (at ws 2)) (addr (at ws 3))
-          (wlen (at ws 4)) (rlen (at ws 5)) (idx (at ws 8)) (bs (ht/drvstate-bytes st)))
+          (idx (at ws 8)) (polls (at ws 9)) (el (at ws 12)) (bs (ht/drvstate-bytes st)))
       (match ev
         ((ht/EvStart)
-         (cond
-           ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_STATE" ph)))
-           ((fx= op 4) (ht/drv-continue (next-st 10 ws 0 0 0 0 bs) (bcm-wr-start-ops w addr bs wlen)))
-           ((fx> wlen 0) (ht/drv-continue (next-st 10 ws 0 0 0 0 bs) (bcm-start-ops w addr wlen nil 10)))
-           (t (ht/drv-continue (next-st 20 ws 0 0 0 0 bs) (bcm-start-ops w addr rlen t 20)))))
+         (if (not (fx= ph 0))
+           (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_STATE" ph))
+           (ht/drv-continue (next-st 8 ws 0 0 0 0 bs) (bcm-prep-ops w addr))))
         ((ht/EvRead tg lo _) (step-bcm-rd st ws tg lo))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx)))
+        ((ht/EvTimeout _)
+         (if (and (fx>= ph 10) (fx< ph 39))
+           (bcm-enter-cleanup ws w idx polls (err-tag op ph idx) 1 el)
+           (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx))))
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" ph))))))
 
   ;; Total I2C control-plane transducer (DrvState, DevEvent) -> DrvStep.
   (def i2c-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ws (ht/drvstate-words st)))
-      (if (fx< (len ws) 13)
+      (if (fx< (len ws) 14)
         (ht/drv-finish st (core/hal-err 3 "ERR_STATE" 0))
         (let ((op (at ws 0)) (k (at ws 1)))
           (cond

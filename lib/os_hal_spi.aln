@@ -9,7 +9,7 @@
 
 (module os_hal_spi
   (export
-    SPI-KIND-PL022 SPI-KIND-DW SPI-KIND-BCM2835 SPI-MAX-XFER SPI-POLL-MAX
+    SPI-KIND-PL022 SPI-KIND-DW SPI-KIND-BCM2835 SPI-MAX-XFER SPI-POLL-MAX SPI-DIAG-DIRTY
     PL022-CR0 PL022-CR1 PL022-DR PL022-SR PL022-CPSR PL022-IMSC PL022-ICR PL022-DMACR
     DW-CTRLR0 DW-SSIENR DW-SER DW-BAUDR DW-SR DW-IMR DW-DR
     BCM-SPI-CS BCM-SPI-FIFO BCM-SPI-CLK
@@ -20,8 +20,8 @@
     SpiRegSpec make-spiregspec spiregspec-p spiregspec-off spiregspec-width
     spiregspec-rw spiregspec-readback
     spi-pl022-div spi-gpio-cs-ok-p spi-cfg-ok-p spi-reg-table
-    spi-cfg-to-words spi-words-to-cfg
-    spi-init-begin spi-cs-begin spi-xfer-begin spi-step)
+    spi-cfg-to-words spi-words-to-cfg spi-outcome-dirty-p
+    spi-init-begin spi-cs-begin spi-xfer-begin spi-xfer-begin-checked spi-step)
 
   (import result :as res)
   (import os_hal_core :as core)
@@ -41,6 +41,8 @@
   (def SPI-MAX-XFER () -> i64 4096)
   ;; Maximum poll iterations per FIFO/busy check.
   (def SPI-POLL-MAX () -> i64 4096)
+  ;; Diagnostic flag (bit 24) indicating failed cleanup left controller dirty until re-init.
+  (def SPI-DIAG-DIRTY () -> i64 16777216)
 
   ;; PL022 Control Register 0 offset (DSS[3:0], FRF[5:4], SPO[6]=CPOL, SPH[7]=CPHA, SCR[15:8]).
   (def PL022-CR0 () -> i64 0)
@@ -119,7 +121,7 @@
            (fx>= so 0) (fx= (fxand so 3) 0)
            (fx>= co 0) (fx= (fxand co 3) 0)
            (fx>= ro 0) (fx= (fxand ro 3) 0)
-           (fx>= m 1) (fx<= m 4294967295))))
+           (fx>= m 1) (fx<= m 4294967295) (fx= (fxand m (fx- m 1)) 0))))
 
   ;; True iff cfg satisfies controller, window, mode, chip-select, clock-divider, FIFO and GPIO-CS invariants.
   (def spi-cfg-ok-p ((cfg SpiCfg)) -> bool
@@ -219,6 +221,15 @@
       ((and (fx= (spicfg-kind cfg) (SPI-KIND-DW)) (match (spicfg-cs-gpio cfg) ((res/None) t) (_ nil)))
        (bad-state 1))
       (t (ht/make-drvstate 0 (make-spi-ws 2 cfg (if assert 1 0) 0 0) ""))))
+
+  ;; True iff an SPI error outcome indicates failed cleanup (controller dirty until re-init).
+  (def spi-outcome-dirty-p ((o ht/DevOutcome)) -> bool
+    (and (not (fx= (ht/dev-outcome-tag o) 0))
+         (not (fx= (fxand (ht/dev-outcome-diag o) (SPI-DIAG-DIRTY)) 0))))
+
+  ;; Begin a full-duplex SPI transfer guarded by controller health; refuses with ERR_STATE while dirty.
+  (def spi-xfer-begin-checked ((cfg SpiCfg) (dirty bool) (tx-bytes str) (cs-hold bool)) -> ht/DrvState
+    (if dirty (bad-state 3) (spi-xfer-begin cfg tx-bytes cs-hold)))
 
   ;; Begin a full-duplex SPI transfer; DW native CS requires !cs-hold and len <= fifo-depth.
   (def spi-xfer-begin ((cfg SpiCfg) (tx-bytes str) (cs-hold bool)) -> ht/DrvState
@@ -466,9 +477,9 @@
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
 
-  ;; Classify error tag for SPI transfer: DevErrClean before any byte is clocked, else DevErrIndeterminate.
-  (def- xfer-err-tag ((ph i64) (idx i64)) -> i64
-    (if (and (fx= idx 0) (fx<= ph 11)) 1 3))
+  ;; Classify error tag for SPI transfer: DevErrClean before any byte/SER may reach the wire, else Indeterminate.
+  (def- xfer-err-tag ((dw-nat bool) (ph i64) (idx i64)) -> i64
+    (if (and (not dw-nat) (fx= idx 0) (fx<= ph 11)) 1 3))
 
   ;; Enter bounded CS-release and FIFO-drain/controller-reset cleanup (phases 18..24) on error/timeout.
   ;; ec: 1=ERR_DEV_TIMEOUT, 2=ERR_DEV_FAULT, 3=ERR_STATE.
@@ -492,11 +503,17 @@
   (def- cleanup-tok ((ec i64)) -> str
     (cond ((fx= ec 1) "ERR_DEV_TIMEOUT") ((fx= ec 2) "ERR_DEV_FAULT") (t "ERR_STATE")))
 
-  ;; Step cleanup/FIFO-drain readbacks (phases 18..24): retires controller FIFOs and verifies CS release.
+  ;; Build a dirty-controller fault outcome (sets SPI-DIAG-DIRTY so caller must re-init before reuse).
+  (def- dirty-fault ((st ht/DrvState) (tok str) (lo i64)) -> ht/DrvStep
+    (ht/drv-finish st (core/hal-err 3 tok (fxor (SPI-DIAG-DIRTY) (fxand lo 16777215)))))
+
+  ;; Step cleanup/FIFO-drain readbacks (phases 18..24): retires controller FIFOs, checks idle, verifies CS release.
   (def- step-cleanup-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
     (let* ((ph (ht/drvstate-phase st))
            (k (at ws 1))
            (w (at ws 2))
+           (pu (at ws 6))
+           (mp (at ws 7))
            (fd (at ws 8))
            (ip (at ws 18))
            (idx (unpack-idx ip))
@@ -509,50 +526,53 @@
          (cond
            ((fx= k (SPI-KIND-DW))
             (if (not (fx= lo 0))
-              (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))
+              (dirty-fault st "ERR_DEV_FAULT" lo)
               (ht/drv-continue (next-st 21 ws ip et ec bs)
                                (list (ht/MmioWr w (DW-SSIENR) 4 0 0)
                                      (ht/Fence (ht/FENCE-WRITE))
                                      (ht/MmioRd w (DW-SSIENR) 4 21)))))
-           ((not (fx= (fxand lo 128) 0))
-            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+           ((not (fx= (fxand lo 128) 0)) (dirty-fault st "ERR_DEV_FAULT" lo))
            ((has-gcs-p ws)
             (ht/drv-continue (next-st 18 ws ip et ec bs) (cs-ops ws 0 18)))
            (t
             (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
         ((and (fx= ph 21) (fx= tg 21))
          (if (not (fx= (fxand lo 1) 0))
-           (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))
+           (dirty-fault st "ERR_DEV_FAULT" lo)
            (ht/drv-continue (next-st 22 ws ip et ec bs)
                             (list (ht/MmioWr w (DW-SSIENR) 4 1 0)
                                   (ht/Fence (ht/FENCE-WRITE))
                                   (ht/MmioRd w (DW-SSIENR) 4 22)))))
         ((and (fx= ph 22) (fx= tg 22))
          (cond
-           ((not (fx= (fxand lo 1) 1))
-            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+           ((not (fx= (fxand lo 1) 1)) (dirty-fault st "ERR_DEV_FAULT" lo))
            ((has-gcs-p ws)
             (ht/drv-continue (next-st 18 ws ip et ec bs) (cs-ops ws 0 18)))
            (t
             (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
         ((and (fx= ph 18) (fx= tg 18))
          (cond
-           ((not (cs-rb-ok-p ws 0 lo))
-            (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+           ((not (cs-rb-ok-p ws 0 lo)) (dirty-fault st "ERR_DEV_FAULT" lo))
            ((fx= k (SPI-KIND-PL022))
             (ht/drv-continue (next-st 23 ws (pack-ip idx 0) et ec bs) (list (ht/MmioRd w (PL022-SR) 4 23))))
            (t
             (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
         ((and (fx= ph 23) (fx= tg 23))
-         (if (rx-ready-p k lo)
-           (if (fx> drn fd)
-             (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))
-             (ht/drv-continue (next-st 24 ws (pack-ip idx (fx+ drn 1)) et ec bs)
-                              (list (ht/MmioRd w (PL022-DR) 4 24))))
-           (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx))))
+         (cond
+           ((rx-ready-p k lo)
+            (if (fx> drn fd)
+              (dirty-fault st "ERR_DEV_FAULT" lo)
+              (ht/drv-continue (next-st 24 ws (pack-ip idx (fx+ drn 1)) et ec bs)
+                               (list (ht/MmioRd w (PL022-DR) 4 24)))))
+           ((idle-p k lo)
+            (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))
+           ((fx>= drn mp) (dirty-fault st "ERR_DEV_TIMEOUT" lo))
+           (t
+            (ht/drv-continue (next-st 23 ws (pack-ip idx (fx+ drn 1)) et ec bs)
+                             (list (ht/WaitEvent (ht/WAIT-POLL) pu) (ht/MmioRd w (PL022-SR) 4 23))))))
         ((and (fx= ph 24) (fx= tg 24))
          (ht/drv-continue (next-st 23 ws ip et ec bs) (list (ht/MmioRd w (PL022-SR) 4 23))))
-        (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg))))))
+        (t (dirty-fault st "ERR_STATE" tg)))))
 
   ;; Step normal SPI transfer read events (ph 7..17); delegates cleanup phases 18..24 to step-cleanup-rd.
   (def- step-xfer-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
@@ -612,7 +632,7 @@
                              (list (ht/MmioWr w (dr-off k) 4 (byte bs idx) 0)
                                    (ht/Fence (ht/FENCE-WRITE))
                                    (ht/MmioRd w (sr-off k) 4 12))))
-           ((fx>= polls mp) (enter-cleanup ws (xfer-err-tag ph idx) 1 bs))
+           ((fx>= polls mp) (enter-cleanup ws (xfer-err-tag dw-nat ph idx) 1 bs))
            (t (ht/drv-continue (next-st 11 ws (pack-ip idx (fx+ polls 1)) 0 0 bs)
                                (list (ht/WaitEvent (ht/WAIT-POLL) pu) (ht/MmioRd w (sr-off k) 4 11))))))
         ((and (fx= ph 12) (fx= tg 12))
@@ -670,8 +690,8 @@
          (if (cs-rb-ok-p ws 0 lo)
            (ht/drv-finish (next-st 99 ws (pack-ip idx 0) 0 0 "")
                           (core/hal-ok (ht/DvBytes (sub bs tlen (len bs))) 0))
-           (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
-        (t (enter-cleanup ws (xfer-err-tag ph idx) 3 bs)))))
+           (dirty-fault st "ERR_DEV_FAULT" lo)))
+        (t (enter-cleanup ws (xfer-err-tag dw-nat ph idx) 3 bs)))))
 
   ;; Step full-duplex SPI transfer: drain stale RX (PL022), assert CS+TA, clock bytes, verify idle, release CS.
   (def- step-xfer ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
@@ -683,8 +703,8 @@
          (cond
            ((not (fx= ph 0))
             (if (or (fx< ph 10) (fx>= ph 18))
-              (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
-              (enter-cleanup ws (xfer-err-tag ph idx) 3 bs)))
+              (if (fx>= ph 18) (dirty-fault st "ERR_STATE" ph) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+              (enter-cleanup ws (xfer-err-tag dw-nat ph idx) 3 bs)))
            ((fx= k (SPI-KIND-PL022))
             (ht/drv-continue (next-st 8 ws 0 0 0 bs) (list (ht/MmioRd w (PL022-SR) 4 8))))
            (dw-nat
@@ -693,17 +713,20 @@
            (t (ht/drv-continue (next-st 10 ws 0 0 0 bs) (cs-ops ws 1 10)))))
         ((ht/EvRead tg lo _) (step-xfer-rd st ws tg lo))
         ((ht/EvTimeout _)
-         (if (or (fx< ph 10) (fx>= ph 18))
-           (ht/drv-finish st (core/hal-err (if (fx< ph 10) 1 3) "ERR_DEV_TIMEOUT" idx))
-           (enter-cleanup ws (xfer-err-tag ph idx) 1 bs)))
+         (cond
+           ((fx>= ph 18) (dirty-fault st "ERR_DEV_TIMEOUT" idx))
+           ((fx< ph 10) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" idx)))
+           (t (enter-cleanup ws (xfer-err-tag dw-nat ph idx) 1 bs))))
         ((ht/EvFault c)
-         (if (or (fx< ph 10) (fx>= ph 18))
-           (ht/drv-finish st (core/hal-err (if (fx< ph 10) 1 3) "ERR_DEV_FAULT" c))
-           (enter-cleanup ws (xfer-err-tag ph idx) 2 bs)))
+         (cond
+           ((fx>= ph 18) (dirty-fault st "ERR_DEV_FAULT" c))
+           ((fx< ph 10) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" c)))
+           (t (enter-cleanup ws (xfer-err-tag dw-nat ph idx) 2 bs))))
         (_
-         (if (or (fx< ph 10) (fx>= ph 18))
-           (ht/drv-finish st (core/hal-err (if (fx< ph 10) 1 3) "ERR_STATE" ph))
-           (enter-cleanup ws (xfer-err-tag ph idx) 3 bs))))))
+         (cond
+           ((fx>= ph 18) (dirty-fault st "ERR_STATE" ph))
+           ((fx< ph 10) (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph)))
+           (t (enter-cleanup ws (xfer-err-tag dw-nat ph idx) 3 bs)))))))
 
   ;; Total SPI control-plane transducer (DrvState, DevEvent) -> DrvStep.
   (def spi-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
@@ -713,7 +736,13 @@
         (let ((op (at ws 0)))
           (cond
             ((fx= op 0)
-             (ht/drv-finish st (core/hal-err 1 (if (fx= (at ws 21) 2) "ERR_LIMIT" "ERR_ARG") 0)))
+             (let ((cid (at ws 21)))
+               (ht/drv-finish st
+                              (core/hal-err 1
+                                            (cond ((fx= cid 2) "ERR_LIMIT")
+                                                  ((fx= cid 3) "ERR_STATE")
+                                                  (t "ERR_ARG"))
+                                            0))))
             ((fx= op 1) (step-init st ws ev))
             ((fx= op 2) (step-cs st ws ev))
             ((fx= op 3) (step-xfer st ws ev))

@@ -25,7 +25,8 @@
     SpinandBound spinandbound-p spinandbound-part spinandbound-cfg-byte
     spinandbound-cfg-fp spinandbound-gen spinandbound-qualified
     spinand-ro-frame-ok-p spinand-supported-parts spinand-lookup-part spinand-lookup-bytes
-    spinand-part-ok-p spinand-classify-ecc spinand-bind-from-id spinand-bound-ok-p
+    spinand-part-ok-p spinand-classify-ecc spinand-ecc-class spinand-ecc-corr-pages
+    spinand-ecc-refresh-pages spinand-bind-from-id spinand-bound-ok-p
     spinand-get-feature-begin spinand-id-begin spinand-read-page-begin
     spinand-read-range-begin spinand-make-flashchip spinand-step)
 
@@ -86,7 +87,7 @@
   (def SPINAND-CHUNK-SZ () -> i64 256)
 
   ;; True iff SPI command frame is strictly in the v1 read-only SPI-NAND allowlist with complete frame checks.
-  ;; Set Feature (0x1F) is allowed ONLY for volatile config 0xB0 with OTP/CFG mode bits (0xE2) cleared.
+  ;; Set Feature (0x1F) is allowed ONLY for volatile config 0xB0 with writable OTP/CFG mode bits (0xC2) cleared.
   (def spinand-ro-frame-ok-p ((frame str)) -> bool
     (let ((n (len frame)))
       (if (fx<= n 0)
@@ -104,7 +105,7 @@
             ((fx= op (SPINAND-OP-SET-FEAT))
              (and (fx= n 3)
                   (fx= (byte frame 1) (SPINAND-REG-CFG))
-                  (fx= (fxand (byte frame 2) 226) 0)))
+                  (fx= (fxand (byte frame 2) 194) 0)))
             (t nil))))))
 
   ;; Supported SPI-NAND part descriptor keyed by exact length-aware JEDEC ID (2-byte or 3-byte).
@@ -116,13 +117,19 @@
   (struct SpinandBound
     (part SpinandPart) (cfg-byte i64) (cfg-fp i64) (gen i64) (qualified bool))
 
-  ;; Compute deterministic 32-bit attachment fingerprint for SpiCfg (kind, win, cs, gpio-cs).
+  ;; Hash 16-word SpiCfg vector into a 31-bit fingerprint covering controller, CS, offsets, polarity and full mask.
+  (def- hash-words ((ws (vec i64)) (i i64) (acc i64)) -> i64
+    (if (fx>= i 16)
+      acc
+      (let* ((v (at ws i))
+             (lo (fxand v 65535))
+             (hi (fxand (fxshr v 16) 65535))
+             (h1 (fxand (fx+ (fx* acc 33) lo) 2147483647)))
+        (hash-words ws (fx+ i 1) (fxand (fx+ (fx* h1 33) hi) 2147483647)))))
+
+  ;; Compute deterministic 31-bit attachment fingerprint for SpiCfg (all 16 config/GPIO-CS words).
   (def- spi-cfg-fp ((cfg spi/SpiCfg)) -> i64
-    (let* ((cw (spi/spi-cfg-to-words cfg))
-           (base (fxor (fxshl (at cw 0) 24) (fxor (fxshl (at cw 1) 16) (fxshl (at cw 3) 8)))))
-      (if (fx= (at cw 8) 1)
-        (fxand (fxor base (fxor (fxshl (at cw 9) 4) (fxand (at cw 13) 255))) 2147483647)
-        (fxand base 2147483647))))
+    (hash-words (spi/spi-cfg-to-words cfg) 0 5381))
 
   ;; Compute attachment fingerprint directly from outer state words [1..16].
   (def- ws-cfg-fp ((ws (vec i64))) -> i64
@@ -130,12 +137,12 @@
 
   ;; Supported-part table for v1 SPI-NAND devices with exact JEDEC ID lengths, spare geometry and vendor ECC kinds.
   ;; Winbond W25N01GV (3B: 0xEFAA21, 64B spare, BUF=0x08), GigaDevice GD5F1GQ5 (2B: 0xC851, 128B spare),
-  ;; Micron MT29F2G01ABAGD (2B: 0x2C24, 128B spare, plane bit), Kioxia TC58CVG2S0H (2B: 0x98ED, 256B spare).
+  ;; Micron MT29F2G01ABAGD (2B: 0x2C24, 128B spare, plane bit), Kioxia TC58CVG2S0HRAIJ (3B: 0x98ED51, 256B spare).
   (def spinand-supported-parts () -> (list SpinandPart)
     (list (make-spinandpart 15706657 3 134217728 131072 2048 64 (SPINAND-ECC-KIND-WINBOND) (SPINAND-CFG-BUF-EN) nil 50000)
           (make-spinandpart 51281 2 134217728 131072 2048 128 (SPINAND-ECC-KIND-GD) 0 nil 50000)
           (make-spinandpart 11300 2 268435456 131072 2048 128 (SPINAND-ECC-KIND-MICRON) 0 t 50000)
-          (make-spinandpart 39149 2 536870912 262144 4096 256 (SPINAND-ECC-KIND-KIOXIA) 0 nil 50000)))
+          (make-spinandpart 10022225 3 536870912 262144 4096 256 (SPINAND-ECC-KIND-KIOXIA) 0 nil 50000)))
 
   ;; Search supported-part list for exact jedec-id match.
   (def- lookup-loop ((jid i64) (ps (list SpinandPart))) -> (res/Option SpinandPart)
@@ -164,10 +171,11 @@
   (def spinand-lookup-bytes ((b0 i64) (b1 i64) (b2 i64)) -> (res/Option SpinandPart)
     (lookup-bytes-loop b0 b1 b2 (spinand-supported-parts)))
 
-  ;; Per-vendor must-be-zero bitmask for volatile config 0xB0 (clears OTP/CFG/param-page modes).
+  ;; Per-vendor must-be-zero bitmask for volatile config 0xB0 readback (writable OTP/CFG bits only;
+  ;; preserves sticky lock-status bits like Winbond OTP-L/SR1-L and GigaDevice OTP_PRT).
   (def- cfg-mbz-mask ((ek i64)) -> i64
     (cond
-      ((fx= ek (SPINAND-ECC-KIND-WINBOND)) 224)
+      ((or (fx= ek (SPINAND-ECC-KIND-WINBOND)) (fx= ek (SPINAND-ECC-KIND-GD))) 64)
       ((fx= ek (SPINAND-ECC-KIND-MICRON)) 194)
       (t 192)))
 
@@ -202,6 +210,18 @@
   ;; Classify on-die ECC status from SR3 byte stat according to part's vendor-specific ecc-kind.
   (def spinand-classify-ecc ((part SpinandPart) (stat i64)) -> i64
     (classify-ecc-kind (spinandpart-ecc-kind part) stat))
+
+  ;; Decode worst ECC class (0..3) from a read-range outcome diagnostic word.
+  (def spinand-ecc-class ((diag i64)) -> i64
+    (fxand diag 3))
+
+  ;; Decode count of corrected-below-threshold pages from a read-range outcome diagnostic word.
+  (def spinand-ecc-corr-pages ((diag i64)) -> i64
+    (fxand (fxshr diag 2) 1023))
+
+  ;; Decode count of refresh-threshold pages from a read-range outcome diagnostic word.
+  (def spinand-ecc-refresh-pages ((diag i64)) -> i64
+    (fxand (fxshr diag 12) 1023))
 
   ;; Required volatile config 0xB0 bitmask for part (always ECC_EN plus optional BUF bit).
   (def- req-cfg-mask ((part SpinandPart)) -> i64
@@ -378,22 +398,23 @@
                   (ek-pb (fx+ (fx* (spinandpart-ecc-kind part) 2) (if (spinandpart-plane-bit part) 1 0))))
              (init-ws 5 cfg page col rlen pg ek-pb 0 (spinandpart-max-read-us part) 0)))))))
 
-  ;; Build a read-only FlashChip interface record from a qualified SpinandBound bound to cfg, gen and 16-byte UID.
-  (def spinand-make-flashchip ((cfg spi/SpiCfg) (bound SpinandBound) (gen i64) (uid str)) -> (res/Result ht/FlashChip str)
-    (cond
-      ((not (spi/spi-cfg-ok-p cfg)) (res/Err "ERR_ARG"))
-      ((not (spinand-bound-ok-p cfg bound gen)) (res/Err "ERR_KIND"))
-      ((not (fx= (len uid) 16)) (res/Err "ERR_ARG"))
-      (t
-       (let* ((part (spinandbound-part bound))
-              (fc (ht/make-flashchip
-                    2 (spinandpart-jedec-id part) (spinandpart-density part) (spinandpart-eblk part)
-                    (spinandpart-pg-sz part) (spinandpart-pg-sz part) 3 nil 0 1
-                    (spinandpart-max-read-us part) uid t
-                    (lambda () (spinand-id-begin cfg))
-                    (lambda (o l) (spinand-read-range-begin cfg bound gen o l))
-                    spinand-step)))
-         (if (core/hal-flash-ok-p fc) (res/Ok fc) (res/Err "ERR_ARG"))))))
+  ;; Build a read-only FlashChip from a qualified SpinandBound; gen-fn is consulted live on every read.
+  (def spinand-make-flashchip ((cfg spi/SpiCfg) (bound SpinandBound) (gen-fn (fn () i64)) (uid str)) -> (res/Result ht/FlashChip str)
+    (let ((gen (funcall gen-fn)))
+      (cond
+        ((not (spi/spi-cfg-ok-p cfg)) (res/Err "ERR_ARG"))
+        ((not (spinand-bound-ok-p cfg bound gen)) (res/Err "ERR_KIND"))
+        ((not (fx= (len uid) 16)) (res/Err "ERR_ARG"))
+        (t
+         (let* ((part (spinandbound-part bound))
+                (fc (ht/make-flashchip
+                      2 (spinandpart-jedec-id part) (spinandpart-density part) (spinandpart-eblk part)
+                      (spinandpart-pg-sz part) (spinandpart-pg-sz part) 3 nil 0 1
+                      (spinandpart-max-read-us part) uid t
+                      (lambda () (spinand-id-begin cfg))
+                      (lambda (o l) (spinand-read-range-begin cfg bound (funcall gen-fn) o l))
+                      spinand-step)))
+           (if (core/hal-flash-ok-p fc) (res/Ok fc) (res/Err "ERR_ARG")))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Transducer step handlers
@@ -447,7 +468,11 @@
                     (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "")
                                    (core/hal-ok (ht/DvInt (byte rx 2)) 0)))))))))))
 
-  ;; Handle completed sub-SPI frame during discovery (op 2: length-aware RDID -> clean 0xB0 ECC_EN+BUF -> readback).
+  ;; Bounded wire time in microseconds for an n-byte SPI frame (1 us per 16 bytes, minimum 1 us).
+  (def- frame-wire-us ((n i64)) -> i64
+    (let ((u (fx/ (fx+ n 15) 16))) (if (fx< u 1) 1 u)))
+
+  ;; Handle completed sub-SPI frame during discovery (op 2: RDID -> 0xB0 -> wait OIP=0 -> SET 0xB0 -> verify).
   (def- id-done ((st ht/DrvState) (ws (vec i64)) (ph i64) (rx str)) -> ht/DrvStep
     (cond
       ((fx= ph 20)
@@ -463,11 +488,27 @@
        (if (fx< (len rx) 3)
          (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
          (let* ((cfg-b (byte rx 2)) (pk (at ws 24)) (rm (fxand pk 255)) (mbz (fxshr pk 8))
-                (clean (fxor (fxand cfg-b (fx- 255 mbz)) rm)))
+                (clean (fxor (fxand cfg-b (fx- 255 (fxor mbz 194))) rm)))
            (if (and (fx= (fxand cfg-b rm) rm) (fx= (fxand cfg-b mbz) 0))
              (let ((out (cat (bytes-u32 (at ws 23)) (bytes-byte cfg-b) (bytes-u32 (ws-cfg-fp ws)))))
                (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "") (core/hal-ok (ht/DvBytes out) 0)))
-             (start-spi 22 ws (at ws 23) pk 0 0 0 0 0 0 "" (set-cfg-frame clean))))))
+             (start-spi 24 ws (at ws 23) pk clean 0 0 0 0 0 "" (get-feat-frame (SPINAND-REG-STAT)))))))
+      ((fx= ph 24)
+       (if (fx< (len rx) 3)
+         (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+         (let ((sr (byte rx 2)) (polls (at ws 26)))
+           (cond
+             ((fx= (fxand sr (SPINAND-STAT-OIP)) 0)
+              (start-spi 22 ws (at ws 23) (at ws 24) (at ws 25) 0 0 0 0 0 "" (set-cfg-frame (at ws 25))))
+             ((fx>= polls (at ws 7))
+              (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" polls)))
+             (t
+              (let ((step2 (start-spi 24 ws (at ws 23) (at ws 24) (at ws 25) (fx+ polls 1) 0 0 0 0 ""
+                                      (get-feat-frame (SPINAND-REG-STAT)))))
+                (if (ht/drvstep-done step2)
+                  step2
+                  (ht/drv-continue (ht/drvstep-state step2)
+                                   (cons (ht/WaitEvent (ht/WAIT-POLL) (at ws 6)) (ht/drvstep-ops step2))))))))))
       ((fx= ph 22)
        (start-spi 23 ws (at ws 23) (at ws 24) 0 0 0 0 0 0 "" (get-feat-frame (SPINAND-REG-CFG))))
       ((fx= ph 23)
@@ -495,16 +536,38 @@
                 (read-fail st o)
                 (id-done st ws ph (spi-rx-bytes o)))))))))
 
-  ;; Handle completed sub-SPI frame during single-page read (op 3) with cumulative elapsed-us deadline.
+  ;; Handle completed sub-SPI frame during single-page read (op 3) with readiness check & cumulative deadline.
   ;; Words [23]=page [24]=col [25]=rem [26]=ek-pb [27]=ecc [28]=dl [29]=el [30]=chunk
   (def- page-done ((st ht/DrvState) (ws (vec i64)) (ph i64) (rx str)) -> ht/DrvStep
-    (let* ((alen (at ws 22)) (fbuf (sub (ht/drvstate-bytes st) 0 alen))
-           (page (at ws 23)) (col (at ws 24)) (rem (at ws 25)) (ek-pb (at ws 26))
-           (ecc (at ws 27)) (dl (at ws 28))
-           (el (fx+ (at ws 29) (if (fx> (len rx) 0) (len rx) 1))) (ch (at ws 30))
-           (ek (fx/ ek-pb 2)) (pb (fxand ek-pb 1)))
+    (let* ((alen (at ws 22))
+           (fbuf (sub (ht/drvstate-bytes st) 0 alen))
+           (page (at ws 23))
+           (col (at ws 24))
+           (rem (at ws 25))
+           (ek-pb (at ws 26))
+           (ecc (at ws 27))
+           (dl (at ws 28))
+           (el (fx+ (at ws 29) (frame-wire-us (len rx))))
+           (ch (at ws 30))
+           (ek (fx/ ek-pb 2))
+           (pb (fxand ek-pb 1)))
       (cond
         ((fx>= el dl) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" el)))
+        ((fx= ph 29)
+         (cond
+           ((fx< (len rx) 3)
+            (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0)))
+           ((fx= (fxand (byte rx 2) (SPINAND-STAT-OIP)) 0)
+            (start-spi 30 ws page col rem ek-pb 0 dl el 0 fbuf (page-read-frame page)))
+           (t
+            (let* ((pu (at ws 6)) (ru (fx- dl el))
+                   (sl (if (fx< ru pu) (if (fx< ru 1) 1 ru) pu))
+                   (step2 (start-spi 29 ws page col rem ek-pb 0 dl (fx+ el sl) 0 fbuf
+                                     (get-feat-frame (SPINAND-REG-STAT)))))
+              (if (ht/drvstep-done step2)
+                step2
+                (ht/drv-continue (ht/drvstep-state step2)
+                                 (cons (ht/WaitEvent (ht/WAIT-POLL) sl) (ht/drvstep-ops step2))))))))
         ((fx= ph 30)
          (start-spi 31 ws page col rem ek-pb 0 dl el 0 fbuf (get-feat-frame (SPINAND-REG-STAT))))
         ((fx= ph 31)
@@ -537,14 +600,14 @@
                             (cache-read-frame ncol page pb nch)))))))
         (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))))
 
-  ;; Step single-page read (op 3).
+  ;; Step single-page read (op 3): verifies OIP=0 readiness before issuing PAGE READ.
   (def- step-page ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)))
       (if (fx= ph 0)
         (match ev
           ((ht/EvStart)
-           (start-spi 30 ws (at ws 23) (at ws 24) (at ws 25) (at ws 26) 0 (at ws 28) 0 0 ""
-                      (page-read-frame (at ws 23))))
+           (start-spi 29 ws (at ws 23) (at ws 24) (at ws 25) (at ws 26) 0 (at ws 28) 0 0 ""
+                      (get-feat-frame (SPINAND-REG-STAT))))
           (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
         (let ((r (step-inner-spi st ws ev)))
           (if (not (ht/drvstep-done r))
@@ -554,16 +617,48 @@
                 (read-fail st o)
                 (page-done st ws ph (spi-rx-bytes o)))))))))
 
-  ;; Handle completed sub-SPI frame during multi-page range read (op 5) with cumulative elapsed-us deadline.
-  ;; Words [23]=page [24]=col [25]=rem [26]=pg [27]=ek-pb [28]=wecc [29]=dl [30]=el
+  ;; Accumulate per-page ECC class ec (0..2) into packed summary (worst-class | corr<<2 | refresh<<12).
+  (def- accum-ecc ((acc i64) (ec i64)) -> i64
+    (let* ((w0 (spinand-ecc-class acc))
+           (c0 (spinand-ecc-corr-pages acc))
+           (r0 (spinand-ecc-refresh-pages acc))
+           (w1 (if (fx> ec w0) ec w0))
+           (c1 (if (and (fx= ec 1) (fx< c0 1023)) (fx+ c0 1) c0))
+           (r1 (if (and (fx= ec 2) (fx< r0 1023)) (fx+ r0 1) r0)))
+      (fxor w1 (fxor (fxshl c1 2) (fxshl r1 12)))))
+
+  ;; Handle completed sub-SPI frame during multi-page range read (op 5) with readiness check & per-page ECC summary.
+  ;; Words [23]=page [24]=col [25]=rem [26]=pg [27]=ek-pb [28]=wecc-or-packed [29]=dl [30]=el
   (def- range-done ((st ht/DrvState) (ws (vec i64)) (ph i64) (rx str)) -> ht/DrvStep
-    (let* ((alen (at ws 22)) (fbuf (sub (ht/drvstate-bytes st) 0 alen))
-           (page (at ws 23)) (col (at ws 24)) (rem (at ws 25)) (pg (at ws 26))
-           (ek-pb (at ws 27)) (wecc (at ws 28)) (dl (at ws 29))
-           (el (fx+ (at ws 30) (if (fx> (len rx) 0) (len rx) 1)))
-           (ek (fx/ ek-pb 2)) (pb (fxand ek-pb 1)))
+    (let* ((alen (at ws 22))
+           (fbuf (sub (ht/drvstate-bytes st) 0 alen))
+           (page (at ws 23))
+           (col (at ws 24))
+           (rem (at ws 25))
+           (pg (at ws 26))
+           (ek-pb (at ws 27))
+           (wecc (at ws 28))
+           (dl (at ws 29))
+           (el (fx+ (at ws 30) (frame-wire-us (len rx))))
+           (ek (fx/ ek-pb 2))
+           (pb (fxand ek-pb 1)))
       (cond
         ((fx>= el dl) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" el)))
+        ((fx= ph 39)
+         (cond
+           ((fx< (len rx) 3)
+            (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0)))
+           ((fx= (fxand (byte rx 2) (SPINAND-STAT-OIP)) 0)
+            (start-spi 40 ws page col rem pg ek-pb wecc dl el fbuf (page-read-frame page)))
+           (t
+            (let* ((pu (at ws 6)) (ru (fx- dl el))
+                   (sl (if (fx< ru pu) (if (fx< ru 1) 1 ru) pu))
+                   (step2 (start-spi 39 ws page col rem pg ek-pb wecc dl (fx+ el sl) fbuf
+                                     (get-feat-frame (SPINAND-REG-STAT)))))
+              (if (ht/drvstep-done step2)
+                step2
+                (ht/drv-continue (ht/drvstep-state step2)
+                                 (cons (ht/WaitEvent (ht/WAIT-POLL) sl) (ht/drvstep-ops step2))))))))
         ((fx= ph 40)
          (start-spi 41 ws page col rem pg ek-pb wecc dl el fbuf (get-feat-frame (SPINAND-REG-STAT))))
         ((fx= ph 41)
@@ -582,14 +677,14 @@
                (let ((ec (classify-ecc-kind ek sr)))
                  (if (fx= ec (SPINAND-ECC-UNCORRECTABLE))
                    (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" ec))
-                   (let* ((nw (if (fx> ec wecc) ec wecc))
+                   (let* ((nw (accum-ecc wecc ec))
                           (pg-rem (fx- pg col))
                           (take (if (fx< rem pg-rem) rem pg-rem))
                           (ch (if (fx> take (SPINAND-CHUNK-SZ)) (SPINAND-CHUNK-SZ) take)))
-                     (start-spi 42 ws page col rem pg ek-pb (fx+ (fx* nw 4096) ch) dl el fbuf
+                     (start-spi 42 ws page col rem pg ek-pb (fx+ (fx* ch 4194304) nw) dl el fbuf
                                 (cache-read-frame col page pb ch)))))))))
         ((fx= ph 42)
-         (let ((nw (fx/ wecc 4096)) (ch (fxand wecc 4095)))
+         (let ((ch (fx/ wecc 4194304)) (nw (fxand wecc 4194303)))
            (if (fx< (len rx) (fx+ 4 ch))
              (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
              (let ((nfbuf (cat fbuf (sub rx 4 (fx+ 4 ch)))) (ncol (fx+ col ch)) (nrem (fx- rem ch)))
@@ -597,22 +692,22 @@
                  ((fx<= nrem 0)
                   (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "") (core/hal-ok (ht/DvBytes nfbuf) nw)))
                  ((fx>= ncol pg)
-                  (start-spi 40 ws (fx+ page 1) 0 nrem pg ek-pb nw dl el nfbuf (page-read-frame (fx+ page 1))))
+                  (start-spi 39 ws (fx+ page 1) 0 nrem pg ek-pb nw dl el nfbuf (get-feat-frame (SPINAND-REG-STAT))))
                  (t
                   (let* ((pg-rem (fx- pg ncol)) (take (if (fx< nrem pg-rem) nrem pg-rem))
                          (nch (if (fx> take (SPINAND-CHUNK-SZ)) (SPINAND-CHUNK-SZ) take)))
-                    (start-spi 42 ws page ncol nrem pg ek-pb (fx+ (fx* nw 4096) nch) dl el nfbuf
+                    (start-spi 42 ws page ncol nrem pg ek-pb (fx+ (fx* nch 4194304) nw) dl el nfbuf
                                (cache-read-frame ncol page pb nch)))))))))
         (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))))
 
-  ;; Step multi-page range read (op 5).
+  ;; Step multi-page range read (op 5): verifies OIP=0 readiness before each PAGE READ.
   (def- step-range ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)))
       (if (fx= ph 0)
         (match ev
           ((ht/EvStart)
-           (start-spi 40 ws (at ws 23) (at ws 24) (at ws 25) (at ws 26) (at ws 27) 0 (at ws 29) 0 ""
-                      (page-read-frame (at ws 23))))
+           (start-spi 39 ws (at ws 23) (at ws 24) (at ws 25) (at ws 26) (at ws 27) 0 (at ws 29) 0 ""
+                      (get-feat-frame (SPINAND-REG-STAT))))
           (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
         (let ((r (step-inner-spi st ws ev)))
           (if (not (ht/drvstep-done r))
