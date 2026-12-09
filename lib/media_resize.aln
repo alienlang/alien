@@ -196,27 +196,52 @@
              ((w1 !i64-vec) (i64-vec-set wt pos ov)))
         (build-area-row n-src n-dst d (fx+ i 1) e (fx+ pos 1) off i1 w1))))
 
-  ;; Builds precomputed horizontal and vertical tap tables for ResizeMode.
+  ;; Builds precomputed horizontal and vertical tap tables for ResizeMode (clamps invalid dims defensively).
   (def resize-build-plan ((src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (ch i64) (mode ResizeMode)) -> ResizePlan
-    (let* ((tx (axis-taps mode src-w dst-w))
-           (ty (axis-taps mode src-h dst-h))
-           (nx (fx* dst-w tx))
-           (ny (fx* dst-h ty))
+    (let* ((sw
+             (cond
+               ((fx< src-w 1) 1)
+               ((fx> src-w 1048576) 1048576)
+               (t src-w)))
+           (sh
+             (cond
+               ((fx< src-h 1) 1)
+               ((fx> src-h 1048576) 1048576)
+               (t src-h)))
+           (dw
+             (cond
+               ((fx< dst-w 1) 1)
+               ((fx> dst-w 1048576) 1048576)
+               (t dst-w)))
+           (dh
+             (cond
+               ((fx< dst-h 1) 1)
+               ((fx> dst-h 1048576) 1048576)
+               (t dst-h)))
+           (cc
+             (cond
+               ((fx< ch 1) 1)
+               ((fx> ch 4) 4)
+               (t ch)))
+           (tx (axis-taps mode sw dw))
+           (ty (axis-taps mode sh dh))
+           (nx (fx* dw tx))
+           (ny (fx* dh ty))
            (xt (match mode
                  ((ResizeBilinear)
-                  (build-bilin-axis src-w dst-w 0 (i64-vec-make (fx+ dst-w 1) 0)
+                  (build-bilin-axis sw dw 0 (i64-vec-make (fx+ dw 1) 0)
                                     (i64-vec-make nx 0) (i64-vec-make nx 0)))
                  ((ResizeArea)
-                  (build-area-axis src-w dst-w 0 0 (i64-vec-make (fx+ dst-w 1) 0)
+                  (build-area-axis sw dw 0 0 (i64-vec-make (fx+ dw 1) 0)
                                    (i64-vec-make nx 0) (i64-vec-make nx 0)))))
            (yt (match mode
                  ((ResizeBilinear)
-                  (build-bilin-axis src-h dst-h 0 (i64-vec-make (fx+ dst-h 1) 0)
+                  (build-bilin-axis sh dh 0 (i64-vec-make (fx+ dh 1) 0)
                                     (i64-vec-make ny 0) (i64-vec-make ny 0)))
                  ((ResizeArea)
-                  (build-area-axis src-h dst-h 0 0 (i64-vec-make (fx+ dst-h 1) 0)
+                  (build-area-axis sh dh 0 0 (i64-vec-make (fx+ dh 1) 0)
                                    (i64-vec-make ny 0) (i64-vec-make ny 0))))))
-      (make-ResizePlan mode src-w src-h dst-w dst-h ch
+      (make-ResizePlan mode sw sh dw dh cc
                        (at xt 0) (at xt 1) (at xt 2)
                        (at yt 0) (at yt 1) (at yt 2))))
 
@@ -351,14 +376,23 @@
                                 ks ke (resizeplan-src-h plan) dst drow 0))))))
         (v-pass-rows! plan hbuf sy0 y0 (fx+ y 1) y1 d1 dst-off dst-stride))))
 
-  ;; Resizes band source rows [sy0, sy1) (starting at src-off) into output band [y0, y1) at dst-off.
+  ;; Resizes band source rows [sy0, sy1) (starting at src-off) into output band [y0, y1) at dst-off (totality-guarded).
   (def resize-band-into! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
                           (sy0 i64) (sy1 i64) (y0 i64) (y1 i64)
                           (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (let* ((nrows (fx- sy1 sy0))
-           (row-elems (fx* (resizeplan-dst-w plan) (resizeplan-ch plan)))
-           (hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
-      (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride)))
+           (orows (fx- y1 y0))
+           (ch (resizeplan-ch plan))
+           (srow-span (fx* (resizeplan-src-w plan) ch))
+           (row-elems (fx* (resizeplan-dst-w plan) ch)))
+      (if (or (fx< sy0 0) (fx<= nrows 0) (fx> sy1 (resizeplan-src-h plan))
+              (fx< y0 0) (fx<= orows 0) (fx> y1 (resizeplan-dst-h plan))
+              (fx> (mf/sat-bytes-mul 4 (mf/sat-bytes-mul nrows row-elems)) 268435456)
+              (not (mg/plane-in-bounds? (u8-vec-len src) src-off nrows src-stride srow-span 8589934592))
+              (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off orows dst-stride row-elems 8589934592)))
+        dst
+        (let ((hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
+          (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride)))))
 
   ;; Runs serial banded resize loop for bands b = 0..bands-1 into affine dst.
   (def- resize-bands-go! ((plan ResizePlan) (src u8-vec) (soff i64) (sstride i64)
