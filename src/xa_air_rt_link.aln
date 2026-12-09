@@ -131,6 +131,11 @@
     (xa-sb-put "rt_fe25519_sub_hw" (list "rt_fe25519_sub_hw" nil 3))
     (xa-sb-put "rt_p256_add_hw" (list "rt_p256_add_hw" nil 3))
     (xa-sb-put "rt_p256_sub_hw" (list "rt_p256_sub_hw" nil 3))
+    (xa-sb-put "rt_p256_dbl_hw" (list "rt_p256_dbl_hw" nil 2))
+    (xa-sb-put "rt_p256_madd_hw" (list "rt_p256_madd_hw" nil 4))
+    (xa-sb-put "rt_fe25519_ed_dbl_hw" (list "rt_fe25519_ed_dbl_hw" nil 3))
+    (xa-sb-put "rt_fe25519_ed_add_hw" (list "rt_fe25519_ed_add_hw" nil 4))
+    (xa-sb-put "rt_ecc_lookup_hw" (list "rt_ecc_lookup_hw" nil 5))
     (xa-sb-put "rt_ffi_bmi2_probe" (list "rt_ffi_bmi2_probe" nil 1))
     (xa-sb-put "rt_ffi_leb128_dec_bmi2" (list "rt_ffi_leb128_dec_bmi2" nil 5))
     (xa-sb-put "rt_ffi_leb128_enc_bmi2" (list "rt_ffi_leb128_enc_bmi2" nil 5))))
@@ -1438,7 +1443,8 @@
                        "rt_pqc_hw_probe" "rt_keccak4x_hw" "rt_keccak1x_hw" "rt_ntt_avx2"
                        "rt_pqmul_avx2" "rt_ecc_hw_probe" "rt_fe25519_mul_hw" "rt_fe25519_sq_hw"
                        "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
-                       "rt_p256_add_hw" "rt_p256_sub_hw"
+                       "rt_p256_add_hw" "rt_p256_sub_hw" "rt_p256_dbl_hw" "rt_p256_madd_hw"
+                       "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"

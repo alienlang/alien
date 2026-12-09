@@ -37,8 +37,8 @@ public enum AMSwiftUIBridge {
             kind,
             create: { _, initialConfig, parentVC, emitObjC in
                 let box = MainActor.assumeIsolated {
-                    AMSwiftUIConfigBox(config: initialConfig) { code, arg1, arg2, payload in
-                        emitObjC(code, arg1, arg2, payload)
+                    AMSwiftUIConfigBox(config: initialConfig ?? "") { code, arg1, arg2, payload in
+                        emitObjC?(code, arg1, arg2, payload)
                     }
                 }
                 let hosting = MainActor.assumeIsolated {
@@ -51,7 +51,7 @@ public enum AMSwiftUIBridge {
                 container.configBox = box
 
                 // Exact §5.1 containment order: addChild -> insert view -> didMove(toParent:)
-                parentVC.addChild(hosting)
+                parentVC?.addChild(hosting)
                 hosting.view.frame = container.bounds
                 hosting.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 container.addSubview(hosting.view)
@@ -61,9 +61,10 @@ public enum AMSwiftUIBridge {
             update: { view, newConfig in
                 guard let container = view as? AMSwiftUIHostContainerView,
                       let box = container.configBox else { return }
+                let cfg = newConfig ?? ""
                 let apply = {
                     MainActor.assumeIsolated {
-                        box.config = newConfig
+                        box.config = cfg
                     }
                 }
                 if Thread.isMainThread {
