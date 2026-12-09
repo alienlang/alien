@@ -32,17 +32,19 @@
     permit-init permit-mint-receipt permit-bump-minter-gen permit-bump-consent-epoch
     permit-bump-consumer-gen permit-set-lock-fence permit-consumed-p
     ;; Transition request, state and result
+    power-xn-action-digest
     PowerConsentReq make-powerconsentreq powerconsentreq-p powerconsentreq-req-id
     powerconsentreq-consent-id powerconsentreq-cap-active powerconsentreq-cap-holder
     powerconsentreq-caller-dom powerconsentreq-cap-gen powerconsentreq-caller-gen
     powerconsentreq-cap-boot powerconsentreq-kind powerconsentreq-kind-mask
-    powerconsentreq-cap-oneshot powerconsentreq-target-digest powerconsentreq-minter-gen
-    powerconsentreq-consent-epoch powerconsentreq-consumer-gen powerconsentreq-expires-ms
+    powerconsentreq-cap-oneshot powerconsentreq-reason powerconsentreq-plat-dev
+    powerconsentreq-minter-gen powerconsentreq-consent-epoch powerconsentreq-consumer-gen
+    powerconsentreq-expires-ms
     PowerXnState make-powerxnstate powerxnstate-p powerxnstate-phase powerxnstate-req-id
-    powerxnstate-kind powerxnstate-eff-kind powerxnstate-committed-plat-dev
-    powerxnstate-fs-quiesced powerxnstate-net-ifcs powerxnstate-net-quiesced-ifcs
-    powerxnstate-net-quiesced powerxnstate-quiesce-timed-out powerxnstate-devs-fenced
-    powerxnstate-power-fail-latched powerxnstate-platform-action
+    powerxnstate-kind powerxnstate-bound-plat-dev powerxnstate-eff-kind
+    powerxnstate-committed-plat-dev powerxnstate-fs-quiesced powerxnstate-net-ifcs
+    powerxnstate-net-quiesced-ifcs powerxnstate-net-quiesced powerxnstate-quiesce-timed-out
+    powerxnstate-devs-fenced powerxnstate-power-fail-latched powerxnstate-platform-action
     PowerXnRes make-powerxnres powerxnres-p powerxnres-xn powerxnres-broker powerxnres-reg
     powerxnres-permit powerxnres-outcome powerxnres-burned powerxnres-acts
     ;; Steps 1..7 and brown-out latch
@@ -184,16 +186,22 @@
   ;; 3. Transition request, state and Steps 1-2 (Preflight, Reserve/Burn/Latch)
   ;; ---------------------------------------------------------------------------
 
-  ;; Incoming consented REBOOT or POWEROFF request carrying canonical target-digest (no caller binding-ok bit).
+  ;; Canonical injective encoding of a consented power action's bound arguments (boot-id, kind, reason, plat-dev).
+  ;; Used both when minting PermitReceipt and when recomputing target-digest inside PermitLock at admission/burn.
+  (def power-xn-action-digest ((boot-id i64) (kind i64) (reason str) (plat-dev i64)) -> str
+    (cat "AOS-PWR-XN-V1:" (str boot-id) ":" (str kind) ":" (str plat-dev) ":" (str (len reason)) ":" reason))
+
+  ;; Incoming consented REBOOT or POWEROFF request carrying actual action arguments (reason, plat-dev);
+  ;; target-digest is never caller-supplied and is recomputed under PermitLock from these arguments.
   (struct PowerConsentReq
     (req-id i64) (consent-id i64) (cap-active i64) (cap-holder i64) (caller-dom i64)
     (cap-gen i64) (caller-gen i64) (cap-boot i64) (kind i64) (kind-mask i64)
-    (cap-oneshot i64) (target-digest str) (minter-gen i64) (consent-epoch i64)
+    (cap-oneshot i64) (reason str) (plat-dev i64) (minter-gen i64) (consent-epoch i64)
     (consumer-gen i64) (expires-ms i64))
 
   ;; Stateful progress record for an active consented power transition.
   (struct PowerXnState
-    (phase i64) (req-id i64) (kind i64) (eff-kind i64) (committed-plat-dev i64)
+    (phase i64) (req-id i64) (kind i64) (bound-plat-dev i64) (eff-kind i64) (committed-plat-dev i64)
     (fs-quiesced bool) (net-ifcs (list i64)) (net-quiesced-ifcs (list i64)) (net-quiesced bool)
     (quiesce-timed-out bool) (devs-fenced bool) (power-fail-latched bool) (platform-action i64))
 
@@ -204,7 +212,7 @@
 
   ;; Initialize idle PowerXnState with configured network interface IDs net-ifcs.
   (def power-xn-init ((net-ifcs (list i64))) -> PowerXnState
-    (make-powerxnstate (XN-IDLE) 0 0 0 0 nil net-ifcs nil (null net-ifcs) nil nil nil (PLAT-ACT-NONE)))
+    (make-powerxnstate (XN-IDLE) 0 0 0 0 0 nil net-ifcs nil (null net-ifcs) nil nil nil (PLAT-ACT-NONE)))
 
   ;; Build a clean error PowerXnRes with zero burn.
   (def- xn-err ((xn PowerXnState) (pb pwr/PowerBroker) (reg hc/HalReg) (pm PermitState) (code str)) -> PowerXnRes
@@ -228,17 +236,19 @@
       (pwr/powerbroker-last-cnt-hi pb) (pwr/powerbroker-last-cnt-ms pb)
       (pwr/powerbroker-op-seq pb) (pwr/powerbroker-pending pb)))
 
-  ;; Recompute binding-ok under PermitLock by comparing request fields against kernel-held PermitReceipt.
+  ;; Recompute canonical action digest under PermitLock from the actual request arguments and verify against rcpt.
   (def- receipt-binding-ok-p ((rcpt PermitReceipt) (req PowerConsentReq) (live-boot i64)) -> bool
-    (and (fx= (permitreceipt-boot-id rcpt) live-boot)
-         (fx= (permitreceipt-action-kind rcpt) (powerconsentreq-kind req))
-         (equal (permitreceipt-target-digest rcpt) (powerconsentreq-target-digest req))
-         (fx= (permitreceipt-minter-gen rcpt) (powerconsentreq-minter-gen req))
-         (fx= (permitreceipt-consent-epoch rcpt) (powerconsentreq-consent-epoch req))
-         (fx= (permitreceipt-consumer-gen rcpt) (powerconsentreq-consumer-gen req))
-         (fx= (permitreceipt-expires-ms rcpt) (powerconsentreq-expires-ms req))))
+    (let ((recomp (power-xn-action-digest live-boot (powerconsentreq-kind req)
+                                          (powerconsentreq-reason req) (powerconsentreq-plat-dev req))))
+      (and (fx= (permitreceipt-boot-id rcpt) live-boot)
+           (fx= (permitreceipt-action-kind rcpt) (powerconsentreq-kind req))
+           (equal (permitreceipt-target-digest rcpt) recomp)
+           (fx= (permitreceipt-minter-gen rcpt) (powerconsentreq-minter-gen req))
+           (fx= (permitreceipt-consent-epoch rcpt) (powerconsentreq-consent-epoch req))
+           (fx= (permitreceipt-consumer-gen rcpt) (powerconsentreq-consumer-gen req))
+           (fx= (permitreceipt-expires-ms rcpt) (powerconsentreq-expires-ms req)))))
 
-  ;; Validate Root 20 + Root 28 (with recomputed receipt binding) + lock/boot preconditions.
+  ;; Validate Root 20 + Root 28 (with recomputed canonical action digest) + lock/boot preconditions.
   (def- check-admit-preconds ((xn PowerXnState) (pb pwr/PowerBroker) (reg hc/HalReg)
                               (pm PermitState) (req PowerConsentReq)) -> str
     (let* ((cfg (pwr/powerbroker-cfg pb))
@@ -253,7 +263,7 @@
       (cond ((or (not (fx= (hc/halreg-boot reg) live-boot))
                  (not (fx= (permitstate-boot-id pm) live-boot)))
              "ERR_STALE")
-            ((not (and (idp rid) (idp cid))) "ERR_ARG")
+            ((not (and (idp rid) (idp cid) (idp (powerconsentreq-plat-dev req)))) "ERR_ARG")
             ((not (fx= (pwr/wdtpending-kind (pwr/powerbroker-pending pb)) (pwr/WDT-OP-NONE))) "ERR_STATE")
             ((fx= tp 1) "ERR_STATE")
             ((permit-consumed-p pm cid) "ERR_ONESHOT")
@@ -297,7 +307,8 @@
             (xn-err xn pb reg pm (hc/halres-code lr))
             (let* ((pm2 (permit-burn pm (powerconsentreq-consent-id req)))
                    (pb2 (pb-set-admitted pb rid (powerconsentreq-kind req)))
-                   (xn2 (make-powerxnstate (XN-LATCHED) rid (powerconsentreq-kind req) 0 0 nil
+                   (xn2 (make-powerxnstate (XN-LATCHED) rid (powerconsentreq-kind req)
+                                           (powerconsentreq-plat-dev req) 0 0 nil
                                            (powerxnstate-net-ifcs xn) nil (null (powerxnstate-net-ifcs xn))
                                            nil nil (powerxnstate-power-fail-latched xn) (PLAT-ACT-NONE))))
               (make-powerxnres xn2 pb2 (hc/halres-reg lr) pm2 (hc/hal-ok (ht/DvInt rid) 0) t nil)))))))
@@ -326,7 +337,8 @@
              (adv (fx= (pwr/powerbroker-transition-state pb2) (pwr/PWR-ST-FINAL-PET)))
              (xn2 (if adv
                     (make-powerxnstate (XN-FINAL-PET) (powerxnstate-req-id xn) (powerxnstate-kind xn)
-                                       (powerxnstate-eff-kind xn) (powerxnstate-committed-plat-dev xn)
+                                       (powerxnstate-bound-plat-dev xn) (powerxnstate-eff-kind xn)
+                                       (powerxnstate-committed-plat-dev xn)
                                        (powerxnstate-fs-quiesced xn) (powerxnstate-net-ifcs xn)
                                        (powerxnstate-net-quiesced-ifcs xn) (powerxnstate-net-quiesced xn)
                                        (powerxnstate-quiesce-timed-out xn) (powerxnstate-devs-fenced xn)
@@ -341,7 +353,8 @@
       (let* ((both (powerxnstate-net-quiesced xn))
              (nph (if (and both (fx= (powerxnstate-phase xn) (XN-FINAL-PET))) (XN-QUIESCED) (powerxnstate-phase xn))))
         (res/Ok (make-powerxnstate nph (powerxnstate-req-id xn) (powerxnstate-kind xn)
-                                   (powerxnstate-eff-kind xn) (powerxnstate-committed-plat-dev xn) t
+                                   (powerxnstate-bound-plat-dev xn) (powerxnstate-eff-kind xn)
+                                   (powerxnstate-committed-plat-dev xn) t
                                    (powerxnstate-net-ifcs xn) (powerxnstate-net-quiesced-ifcs xn)
                                    (powerxnstate-net-quiesced xn) (powerxnstate-quiesce-timed-out xn)
                                    (powerxnstate-devs-fenced xn) (powerxnstate-power-fail-latched xn)
@@ -358,7 +371,8 @@
                     (nph (if (and all-net (powerxnstate-fs-quiesced xn) (fx= (powerxnstate-phase xn) (XN-FINAL-PET)))
                            (XN-QUIESCED) (powerxnstate-phase xn))))
                (res/Ok (make-powerxnstate nph (powerxnstate-req-id xn) (powerxnstate-kind xn)
-                                          (powerxnstate-eff-kind xn) (powerxnstate-committed-plat-dev xn)
+                                          (powerxnstate-bound-plat-dev xn) (powerxnstate-eff-kind xn)
+                                          (powerxnstate-committed-plat-dev xn)
                                           (powerxnstate-fs-quiesced xn) (powerxnstate-net-ifcs xn)
                                           nxt all-net (powerxnstate-quiesce-timed-out xn)
                                           (powerxnstate-devs-fenced xn) (powerxnstate-power-fail-latched xn)
@@ -369,7 +383,8 @@
     (if (or (fx< (powerxnstate-phase xn) (XN-FINAL-PET)) (fx>= (powerxnstate-phase xn) (XN-DEVS-FENCED)))
       (res/Err "ERR_STATE")
       (res/Ok (make-powerxnstate (XN-QUIESCED) (powerxnstate-req-id xn) (powerxnstate-kind xn)
-                                 (powerxnstate-eff-kind xn) (powerxnstate-committed-plat-dev xn)
+                                 (powerxnstate-bound-plat-dev xn) (powerxnstate-eff-kind xn)
+                                 (powerxnstate-committed-plat-dev xn)
                                  (powerxnstate-fs-quiesced xn) (powerxnstate-net-ifcs xn)
                                  (powerxnstate-net-quiesced-ifcs xn) (powerxnstate-net-quiesced xn)
                                  t (powerxnstate-devs-fenced xn) (powerxnstate-power-fail-latched xn)
@@ -448,7 +463,8 @@
            (nph (if (and fenced (fx= (powerxnstate-phase xn) (XN-QUIESCED)))
                   (XN-DEVS-FENCED) (powerxnstate-phase xn))))
       (make-powerxnstate nph (powerxnstate-req-id xn) (powerxnstate-kind xn)
-                         (powerxnstate-eff-kind xn) (powerxnstate-committed-plat-dev xn)
+                         (powerxnstate-bound-plat-dev xn) (powerxnstate-eff-kind xn)
+                         (powerxnstate-committed-plat-dev xn)
                          (powerxnstate-fs-quiesced xn) (powerxnstate-net-ifcs xn)
                          (powerxnstate-net-quiesced-ifcs xn) (powerxnstate-net-quiesced xn)
                          (powerxnstate-quiesce-timed-out xn) fenced
@@ -458,12 +474,14 @@
   ;; 6. Step 6 Commit (Root 21), Step 7 Platform Action & Power-Fail Warning
   ;; ---------------------------------------------------------------------------
 
-  ;; Step 6: commit the transition through os_power/power-commit (Root 21), binding eff-kind and plat-dev.
+  ;; Step 6: commit the transition through os_power/power-commit (Root 21), enforcing consented bound-plat-dev
+  ;; and binding eff-kind and plat-dev into PowerXnState.
   (def power-xn-commit ((xn PowerXnState) (pb pwr/PowerBroker) (reg hc/HalReg) (pm PermitState)
                         (plat-dev i64) (force i64) (caller-dom i64)) -> PowerXnRes
     (let ((ph (powerxnstate-phase xn))
           (imm (pwr/powerbroker-needs-immediate-reset pb)))
       (cond ((or (fx< ph (XN-LATCHED)) (fx>= ph (XN-COMMITTED))) (xn-err xn pb reg pm "ERR_STATE"))
+            ((not (fx= plat-dev (powerxnstate-bound-plat-dev xn))) (xn-err xn pb reg pm "ERR_ARG"))
             ((and (fx= force 0) (fx< ph (XN-QUIESCED))) (xn-err xn pb reg pm "ERR_STATE"))
             ((and (fx= force 1) (fx= ph (XN-LATCHED)) (not imm)) (xn-err xn pb reg pm "ERR_STATE"))
             (t (let* ((xn1 (power-xn-check-all-fenced xn reg))
@@ -476,7 +494,8 @@
                       (eff-k (match (ht/dev-outcome-value out) ((ht/DvInt k) k) (_ 0)))
                       (xn2 (if (and okp (or (fx= eff-k (pwr/PWR-REBOOT)) (fx= eff-k (pwr/PWR-POWEROFF))))
                              (make-powerxnstate (XN-COMMITTED) (powerxnstate-req-id xn1) (powerxnstate-kind xn1)
-                                                eff-k plat-dev (powerxnstate-fs-quiesced xn1)
+                                                (powerxnstate-bound-plat-dev xn1) eff-k plat-dev
+                                                (powerxnstate-fs-quiesced xn1)
                                                 (powerxnstate-net-ifcs xn1) (powerxnstate-net-quiesced-ifcs xn1)
                                                 (powerxnstate-net-quiesced xn1) (powerxnstate-quiesce-timed-out xn1)
                                                 (powerxnstate-devs-fenced xn1) (powerxnstate-power-fail-latched xn1)
@@ -502,7 +521,8 @@
                                        ((and (fx= eff-k (pwr/PWR-POWEROFF)) off-avail poweroff-ok) (PLAT-ACT-POWEROFF))
                                        (t (PLAT-ACT-POWEROFF-FALLBACK-REBOOT))))
                        (xn2 (make-powerxnstate (XN-ACTION-DONE) (powerxnstate-req-id xn) (powerxnstate-kind xn)
-                                               eff-k plat-dev (powerxnstate-fs-quiesced xn)
+                                               (powerxnstate-bound-plat-dev xn) eff-k plat-dev
+                                               (powerxnstate-fs-quiesced xn)
                                                (powerxnstate-net-ifcs xn) (powerxnstate-net-quiesced-ifcs xn)
                                                (powerxnstate-net-quiesced xn) (powerxnstate-quiesce-timed-out xn)
                                                (powerxnstate-devs-fenced xn) (powerxnstate-power-fail-latched xn)
@@ -512,7 +532,8 @@
   ;; Latch the broker-side brown-out power-fail warning admission flag in PowerXnState.
   (def power-xn-latch-power-fail ((xn PowerXnState)) -> PowerXnState
     (make-powerxnstate (powerxnstate-phase xn) (powerxnstate-req-id xn) (powerxnstate-kind xn)
-                       (powerxnstate-eff-kind xn) (powerxnstate-committed-plat-dev xn)
+                       (powerxnstate-bound-plat-dev xn) (powerxnstate-eff-kind xn)
+                       (powerxnstate-committed-plat-dev xn)
                        (powerxnstate-fs-quiesced xn) (powerxnstate-net-ifcs xn)
                        (powerxnstate-net-quiesced-ifcs xn) (powerxnstate-net-quiesced xn)
                        (powerxnstate-quiesce-timed-out xn) (powerxnstate-devs-fenced xn)
