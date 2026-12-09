@@ -1230,6 +1230,14 @@ verify-os-extract: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_extract_lean_test.aln --require-lean
 
+# Verify the extracted unified_x64 Typed Alien-S refinement proofs (Cap32 one-shot/ABA, VirtIO-GPU trusted overlay,
+# linear moved-page IPC, D4a 8/16-bit VirtIO/IOAPIC ring bounds) in bench/verify/os/extract/ (0-drift re-extraction,
+# tail & mid-file mutation rejection, Init-only lean -DwarningAsError=true, 45/45 #print axioms audited).
+verify-os-unified-extract: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_unified_extract_test.aln --require-lean
+
 # Verify the AlienFS Proven Access Lean 4 proofs (bench/verify/os/{OsAccessExtracted,OsAccessSafety,
 # OsAccessObligations,AlienOsAccessCert}.lean: 0-drift re-extraction from lib/os_access.aln, byte-exact
 # cert freshness, static gate, lean -DwarningAsError=true, 100% #print axioms, negative mutation tests,
@@ -1421,7 +1429,7 @@ check: all stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 	@$(MAKE) --no-print-directory test-db-mobile
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-alienboot verify-os-ui verify-audio-rt
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienboot verify-os-ui verify-audio-rt
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
@@ -1498,7 +1506,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 
