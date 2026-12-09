@@ -674,6 +674,14 @@
           (ck "build_hal native T3-Wasm sizes" (s/contains out "[SIZE] T3-Wasm native probe"))
           (ck "build_hal wasm or skip" (or (s/contains out "[SIZE] T3-Wasm wasm32-web probe") (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")))
           (ck "build_hal wasm audit" (or (s/contains out "[SYMS] T3-Wasm wasm32-web probe") (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")))
+          (ck "build_hal wasm T3-Wasm links crypto & non-negative HAL deltas"
+              (or (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")
+                  (let* ((sy (line-with out "[SYMS] T3-Wasm wasm32-web probe linked modules:"))
+                         (sz (line-with out "[SIZE] T3-Wasm wasm32-web probe hal:")))
+                    (and (s/contains sy " crypto ")
+                         (s/contains sy "violations: 0")
+                         (s/contains sz "hal: code=+")
+                         (s/contains sz " data=+")))))
           (ck "build_hal native-only profiles skip wasm" (s/contains out "[SKIP] T0 wasm32-web: not a wasm32-web profile"))
           (ck "build_hal symbol rules" (and (s/contains out "[SYMS] T0 native probe")
                                             (s/contains out "[SYMS] T1 native probe")
@@ -683,6 +691,13 @@
           (ck "build_hal BOOT-STAGE1 & T3-HW complete" (and (s/contains out "PROFILE BOOT-STAGE1") (s/contains out "on-disk=4 pending=0") (s/contains out "PROFILE T3-HW") (s/contains out "on-disk=20 pending=0") (s/contains out "[SIZE] T3-HW native probe")))
           (ck "build_hal no violation" (not (s/contains out "[FAIL]"))))))
 
+;; First line of text containing needle, or "".
+(def- line-with ((text str) (needle str)) -> str
+  (let ((i (string-find text needle 0)))
+    (if (fx< i 0) ""
+      (let ((e (string-find text "\n" i)))
+        (sub text i (if (fx< e 0) (len text) e))))))
+
 ;; Write file path with text, creating its directory.
 (def- put-file ((path str) (text str)) -> bool (!fs !fs-ro !exec)
   (and (sh/mkdir-p (sh/dirname path)) (progn (write-file path text) t)))
@@ -691,26 +706,32 @@
 ;; the core closure needs plus a fake os_hal_spinor that os_hal_uart imports, exporting flash-erase (mode 1), a
 ;; read-only flash-read (mode 0), an !exec flash-read that builds natively but not for wasm32-web (mode 2), a
 ;; manifest requiring a missing symbol from a sys module (mode 3), a flash-read containing a lifted lambda
-;; audited with a module-qualified negative rule matching only the lifted name (mode 4), or a T1 profile whose
-;; os_hal_spinor exports flash-program caught by T1's -*flash-program* rule (mode 5).
+;; audited with a module-qualified negative rule matching only the lifted name (mode 4), a T1 profile whose
+;; os_hal_spinor exports flash-program caught by T1's -*flash-program* rule (mode 5), or affine/generic
+;; forbidden functions caught on both native and wasm32-web under --no-shake (mode 6).
 (def- scratch-root ((root str) (dir str) (mode i64)) -> bool (!fs !fs-ro !exec)
   (let* ((lib (sh/path-join dir "lib"))
          (fn (cond ((fx= mode 1) "flash-erase") ((fx= mode 5) "flash-program") (t "flash-read")))
          (body (cond ((fx= mode 2) "-> i64 !exec (at (sys-exec (list \"true\") \"\") 0)")
                      ((fx= mode 4) "-> i64 (let ((f (lambda ((y i64)) -> i64 (fx+ y 1)))) (funcall f x))")
                      (t "-> i64 (fx+ x 1)")))
+         (spinor-src (if (fx= mode 6)
+                       (cat "(module os_hal_spinor (export Aff flash-erase flash-program)\n  (import result :as res)\n"
+                            "  ;; Affine handle type.\n  (newtype Aff (!vec any))\n"
+                            "  ;; Forbidden affine-parameter operation.\n  (def flash-erase ((st Aff)) -> i64 1)\n"
+                            "  ;; Forbidden generic operation.\n  (def (flash-program a) ((x a)) -> i64 1))\n")
+                       (cat "(module os_hal_spinor (export " fn ")\n  (import result :as res)\n"
+                            "  ;; Scratch probe operation.\n  (def " fn " ((x i64)) " body "))\n")))
          (req (cond ((fx= mode 3) "\"+os_hal_types/no-such-symbol\" ")
                     ((fx= mode 4) "\"+os_hal_types/bus-op-valid-p\" \"-os_hal_spinor/flash-read_*\" \"+os_hal_spinor/flash-read_*\" ")
                     (t "\"+os_hal_types/bus-op-valid-p\" ")))
          (prof (if (fx= mode 5) "T1S" "T0S"))
-         (bans (if (fx= mode 5)
-                 "\"-*flash-erase*\" \"-*flash-program*\" \"-os_hal_spinor/*program*\""
-                 "\"-*flash-erase*\" \"-os_hal_spinor/*erase*\"")))
+         (bans (cond ((fx= mode 5) "\"-*flash-erase*\" \"-*flash-program*\" \"-os_hal_spinor/*program*\"")
+                     ((fx= mode 6) "\"-os_hal_spinor/flash-erase\" \"-os_hal_spinor/flash-program\"")
+                     (t "\"-*flash-erase*\" \"-os_hal_spinor/*erase*\""))))
     (and (sh/mkdir-p lib) (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build") (sh/path-join dir "build")) "") 0) 0)
          (copy-mods root lib (list "result" "str" "os_sys" "os_dev_access" "os_hal_types" "os_hal_core"))
-         (put-file (sh/path-join lib "os_hal_spinor.aln")
-                   (cat "(module os_hal_spinor (export " fn ")\n  (import result :as res)\n"
-                        "  ;; Scratch probe operation.\n  (def " fn " ((x i64)) " body "))\n"))
+         (put-file (sh/path-join lib "os_hal_spinor.aln") spinor-src)
          (put-file (sh/path-join lib "os_hal_uart.aln")
                    "(module os_hal_uart (export uart-x)\n  (import os_hal_spinor :as nor)\n  ;; Scratch probe.\n  (def uart-x () -> i64 0))\n")
          (put-file (sh/path-join dir "manifest.aln")
@@ -739,14 +760,17 @@
 (def- test-sym-audit ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
   (let ((d1 (sh/mktemp-dir "alien-hal-sym")) (d2 (sh/mktemp-dir "alien-hal-sym"))
         (d3 (sh/mktemp-dir "alien-hal-sym")) (d4 (sh/mktemp-dir "alien-hal-sym"))
-        (d5 (sh/mktemp-dir "alien-hal-sym")) (d6 (sh/mktemp-dir "alien-hal-sym")))
-    (if (or (null d1) (null d2) (null d3) (null d4) (null d5) (null d6)) (list (ck "scratch dirs" nil))
+        (d5 (sh/mktemp-dir "alien-hal-sym")) (d6 (sh/mktemp-dir "alien-hal-sym"))
+        (d7 (sh/mktemp-dir "alien-hal-sym")))
+    (if (or (null d1) (null d2) (null d3) (null d4) (null d5) (null d6) (null d7)) (list (ck "scratch dirs" nil))
       (let* ((ok (and (scratch-root root d1 1) (scratch-root root d2 0) (scratch-root root d3 2)
-                      (scratch-root root d4 3) (scratch-root root d5 4) (scratch-root root d6 5)))
+                      (scratch-root root d4 3) (scratch-root root d5 4) (scratch-root root d6 5)
+                      (scratch-root root d7 6)))
              (bad (scratch-build root d1)) (good (scratch-build root d2)) (wx (scratch-build root d3))
              (ms (scratch-build root d4)) (lam (scratch-build root d5)) (t1p (scratch-build root d6))
+             (aff (scratch-build root d7))
              (wasm-ok (s/contains (at good 1) "[SYMS] T0S wasm32-web probe")))
-        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3) (sh/rm-rf d4) (sh/rm-rf d5) (sh/rm-rf d6)
+        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3) (sh/rm-rf d4) (sh/rm-rf d5) (sh/rm-rf d6) (sh/rm-rf d7)
         (if (not wasm-ok) (print "[SKIP] symbol audit fixture wasm32-web legs: toolchain cannot build wasm32-web"))
         (list (ck "scratch roots" ok)
               (ck "erase inside an allowed module fails" (and (not (fx= (at bad 0) 0)) (s/contains (at bad 1) "native probe linked symbols: forbidden os_hal_spinor/flash-erase")))
@@ -761,7 +785,12 @@
                        (s/contains (at lam 1) "missing os_hal_spinor/flash-read_*")))
               (ck "T1 flash-program inside an allowed module fails"
                   (and (not (fx= (at t1p 0) 0))
-                       (s/contains (at t1p 1) "native probe linked symbols: forbidden os_hal_spinor/flash-program"))))))))
+                       (s/contains (at t1p 1) "native probe linked symbols: forbidden os_hal_spinor/flash-program")))
+              (ck "affine and generic forbidden functions caught on native and wasm32-web"
+                  (and (not (fx= (at aff 0) 0))
+                       (s/contains (at aff 1) "native probe linked symbols: forbidden os_hal_spinor/flash-erase forbidden os_hal_spinor/flash-program")
+                       (or (not wasm-ok)
+                           (s/contains (at aff 1) "wasm32-web probe linked symbols: forbidden os_hal_spinor/flash-erase forbidden os_hal_spinor/flash-program")))))))))
 
 ;; True iff path p is crypto-owned (Hard Boundaries: CRYPTO_HITS = 0).
 (def- crypto-owned-p ((p str)) -> bool
