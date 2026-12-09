@@ -447,12 +447,6 @@
          (res/Ok (bytes-from-tvec d 0 (u8-vec-len d)))
          (res/Err (s/DwErrInvalidArg "nimble: bool value must be 0 or 1"))))))
 
-  ;; Wire byte length of one encoded element of payload p (for single-stream staging bounds).
-  (def- elem-enc-bytes ((p NimbleStreamData) (i i64)) -> i64
-    (match p
-      ((NsI32 _ _) 4) ((NsI64 _ _) 8) ((NsF32 _ _) 4) ((NsF64 _ _) 8)
-      ((NsBool _ _) 1) ((NsStr d _) (fx+ 4 (len (pvec-ref d i))))))
-
   ;; Append one encoded element of payload p at index i into sb (shared by RLE and Dict).
   (def- push-elem! ((p NimbleStreamData) (i i64) (sb !strbuf)) -> !strbuf
     (match p
@@ -1296,10 +1290,19 @@
          (_ (res/Err (s/DwErrTypeError "nimble: expected NsI32 keys stream for weighted map")))))
       (_ (res/Err (s/DwErrTypeError "nimble: expected NsI32 lengths stream for weighted map")))))
 
-  ;; Extract strings from ChunkStrView offsets/bytes into a pvec of strings.
-  (def- str-view->pvec-lp ((offs i64-vec) (bs str) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
-    (if (fx>= i n) acc
-      (str-view->pvec-lp offs bs (fx+ i 1) n (pvec-push acc (sub bs (i64-vec-ref offs i) (i64-vec-ref offs (fx+ i 1)))))))
+  ;; Extract strings from ChunkStrView offsets/bytes into a pvec, validating offs length >= n + 1 and 0 <= s0 <= s1 <= blen.
+  (def- str-view->pvec-lp ((offs i64-vec) (bs str) (blen i64) (i i64) (n i64) (acc (pvec str)))
+                          -> (res/Result (pvec str) s/DwErr)
+    (cond
+      ((or (fx< n 0) (fx< (i64-vec-len offs) (fx+ n 1)))
+       (res/Err (s/DwErrInvalidArg "nimble: ChunkStrView offsets length < nrows + 1")))
+      ((fx>= i n) (res/Ok acc))
+      (t
+       (let ((s0 (i64-vec-ref offs i))
+             (s1 (i64-vec-ref offs (fx+ i 1))))
+         (if (or (not (fixnump s0)) (not (fixnump s1)) (fx< s0 0) (fx< s1 s0) (fx> s1 blen))
+           (res/Err (s/DwErrInvalidArg "nimble: malformed ChunkStrView offsets"))
+           (str-view->pvec-lp offs bs blen (fx+ i 1) n (pvec-push acc (sub bs s0 s1))))))))
 
   ;; Convert a DwColChunk (flat numeric/bool/string or ChunkListI64) into NimbleStreamSpec list.
   (def dw-nimble-from-dw-col-chunk ((col-idx i64) (col c/DwColChunk) (enc NimbleEncoding) (comp NimbleComp))
@@ -1311,10 +1314,12 @@
       ((c/ChunkF64 d bm) (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsF64 d bm)))))
       ((c/ChunkBool d bm) (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsBool d bm)))))
       ((c/ChunkStrView offs bs _ bm)
-       (if (fx> (len bs) (s/DW-MAX-COL-UNCOMP))
-         (res/Err (s/DwErrValueTooLarge "nimble: string column exceeds 16 MiB uncompressed byte limit"))
-         (let ((vs (str-view->pvec-lp offs bs 0 (fx- (i64-vec-len offs) 1) (pvec-empty))))
-           (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsStr vs bm)))))))
+       (let ((blen (len bs)))
+         (if (fx> blen (s/DW-MAX-COL-UNCOMP))
+           (res/Err (s/DwErrValueTooLarge "nimble: string column exceeds 16 MiB uncompressed byte limit"))
+           (res/result-map (str-view->pvec-lp offs bs blen 0 (fx- (i64-vec-len offs) 1) (pvec-empty))
+             (lambda ((vs (pvec str))) -> (list NimbleStreamSpec)
+               (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsStr vs bm))))))))
       ((c/ChunkListI64 offs vals bm)
        (dw-nimble-jagged-list-streams col-idx (make-nimblejaggedlist offs vals bm) enc enc comp))
       (_ (res/Err (s/DwErrUnsupported "nimble: DwColChunk variant not directly mapped")))))

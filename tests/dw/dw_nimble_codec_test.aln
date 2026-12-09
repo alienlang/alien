@@ -639,6 +639,21 @@
     (check-single-rt 0 empty-i64 (nb/EncBitPack 0) (nb/CompZstd) "empty-bp0-zstd"))
   t)
 
+;; Regression test for NEON-M4: malformed ChunkStrView offsets must fail cleanly with Err, never panic.
+(def- test-malformed-str-view-offsets () -> bool
+  (let* ((empty-offs (c/ChunkStrView (i64-vec-make 0 0) "abcd" (i64-vec-make 0 0) nil))
+         (neg-offs (c/ChunkStrView (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 -1) 1 2) "abcd" (i64-vec-make 1 0) nil))
+         (dec-offs (c/ChunkStrView (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 0) 1 3) 2 1) "abcd" (i64-vec-make 2 0) nil))
+         (oob-offs (c/ChunkStrView (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 0) 1 10) "abcd" (i64-vec-make 1 0) nil))
+         (ok-offs (c/ChunkStrView (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 0) 1 2) 2 4) "abcd" (i64-vec-make 2 0) nil)))
+    (assert-err (nb/dw-nimble-from-dw-col-chunk 0 empty-offs (nb/EncTrivial) (nb/CompNone)) "m4: empty offs rejected")
+    (assert-err (nb/dw-nimble-from-dw-col-chunk 0 neg-offs (nb/EncTrivial) (nb/CompNone)) "m4: negative offs rejected")
+    (assert-err (nb/dw-nimble-from-dw-col-chunk 0 dec-offs (nb/EncTrivial) (nb/CompNone)) "m4: decreasing offs rejected")
+    (assert-err (nb/dw-nimble-from-dw-col-chunk 0 oob-offs (nb/EncTrivial) (nb/CompNone)) "m4: out-of-bounds offs rejected")
+    (let ((specs (unwrap-ok (nb/dw-nimble-from-dw-col-chunk 0 ok-offs (nb/EncTrivial) (nb/CompNone)) "m4: valid offs ok")))
+      (assert-true (fx= (length specs) 1) "m4: valid offs yields 1 stream spec"))
+    t))
+
 ;; Entry point returning pass marker when all round-trip, projection, jagged, and 500 fuzz tests pass.
 (def main () -> str
   (test-all-encodings)
@@ -648,6 +663,7 @@
   (test-regressions-r2)
   (test-memory-bomb-r3)
   (test-string-memory-guards)
+  (test-malformed-str-view-offsets)
   (let* ((b-rle (check-single-rt 60 (nb/NsI64 (mk-rle-i64 0 60 (i64-vec-make 60 0)) nil) (nb/EncRle) (nb/CompNone) "corp-rle"))
          (b-dict (check-single-rt 60 (nb/NsStr (mk-str-sample 0 60 (pvec-empty)) nil) (nb/EncDict) (nb/CompNone) "corp-dict"))
          (b-bp (check-single-rt 60 (nb/NsI64 (mk-bp-i64 0 60 255 (i64-vec-make 60 0)) nil) (nb/EncBitPack 8) (nb/CompNone) "corp-bp"))
