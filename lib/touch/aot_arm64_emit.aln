@@ -5,6 +5,7 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_arm64_emit
+  (import result :as res)
   (import touch.proto_ids :as p)
   (import touch.fe :as fe)
   (import touch.aot_arm64_opt :as opt)
@@ -31,10 +32,11 @@
          emit-load-loc emit-store-loc emit-slot-addr pool-intern-cstr pool-intern-kvec
          pool-intern-ext with-pool push-treloc emit-call-ext emit-cstr-addr emit-kvec-addr
          emit-call-fn emit-err-check emit-err-tbz emit-err-w1 emit-br-trap-inv emit-br-trap-ovf
+         emit-charge-work1
          emit-trap emit-bool-box emit-br-falsy emit-br-truthy emit-sp-adj emit-save-base
          emit-save-regs emit-restore-regs emit-ctx-trap-w emit-err-stub emit-cold-stubs
-         build-lfix-map apply-patches shift-trelocs shift-fcalls merge-shifted-labels
-         merge-lbl-keys shift-lfix pool-arena-bytes emit-vtable-wrapper build-fcall-map
+         build-lfix-map build-lfix-map-checked apply-patches shift-trelocs shift-fcalls merge-shifted-labels
+         merge-lbl-keys shift-lfix pool-arena-bytes emit-vtable-wrapper build-fcall-map build-fcall-map-checked
          collect-used-stubs intern-stub-relocs append-stubs emit-signed-const-divmod emit-inline-entry
          has-inline-entry?)
 
@@ -391,6 +393,13 @@
   (def emit-br-trap-ovf ((st FnEmit) (cc i64)) -> FnEmit
     (emit-bcond (mark-cold st 4) cc 5))
 
+  ;; Charge 1 work unit inline (matches am_ctx_charge_work(ctx, 1)); clobbers only x10 + flags.
+  (def emit-charge-work1 ((st FnEmit)) -> FnEmit
+    (let* ((s1 (emit-w (mark-cold st 64) (enc/ins-ldr-x 10 19 12))) ; ctx->work (offset 96)
+           (s2 (emit-w s1 (enc/ins-subs-imm 10 10 1)))
+           (s3 (emit-bcond s2 (enc/cc-lt) 12)))
+      (emit-w s3 (enc/ins-str-x 10 19 12))))
+
   ;; Granlund-Montgomery signed reciprocal on a tagged dividend x0 = 8*n.
   ;; SMULH then ASR k computes floor(n*m / 2^(61+k)). The rounding error has
   ;; magnitude < 1/d over i59 (2^58*d < 2^(61+k)), so it cannot cross any
@@ -535,22 +544,66 @@
            ;; Stack depth > 256 on fn entry (depth not yet stored -> jump to .epi_noleave).
            (t0 (bind-lbl s5 8))
            (t1 (emit-ctx-trap-w t0 (p/AM-ERR-STACK)))
-           (t2 (emit-b t1 2)))
-      (if has-inline (emit-err-stub t2 11 (p/AM-ERR-STACK)) t2)))
+           (t2 (emit-b t1 2))
+           (t3 (if has-inline (emit-err-stub t2 11 (p/AM-ERR-STACK)) t2)))
+      ;; Work exhausted in body (zero ctx->work & leave caller cleanly).
+      (if (= (fxand flags 64) 0)
+        t3
+        (let* ((w0 (bind-lbl t3 12))
+               (w1 (emit-w w0 (enc/ins-str-x 31 19 12)))
+               (w2 (emit-ctx-trap-w w1 (p/AM-ERR-FUEL))))
+          (emit-b w2 1)))))
+
+  (def- disp-in-range? ((d i64) (lo i64) (hi i64)) -> bool
+    (and (>= d lo) (<= d hi)))
+
+  ;; Checked local-fixup patcher: rejects missing labels & out-of-range signed branch displacements.
+  (def build-lfix-map-checked ((fxs (list LocalFixup)) (lbls (map i64 i64))
+                               (acc (map i64 i64))) -> (res/Result (map i64 i64) str)
+    (if (null fxs)
+      (res/Ok acc)
+      (match (car fxs)
+        ((FixB wi lbl)
+         (if (not (has lbls lbl))
+           (res/Err (cat "aot_arm64: missing B target label: " (str lbl)))
+           (let ((d (- (get lbls lbl) wi)))
+             (if (disp-in-range? d -33554432 33554431)
+               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-b d)))
+               (res/Err (cat "aot_arm64: B branch displacement out of range: " (str d)))))))
+        ((FixBCond wi cc lbl)
+         (if (not (has lbls lbl))
+           (res/Err (cat "aot_arm64: missing B.cond target label: " (str lbl)))
+           (let ((d (- (get lbls lbl) wi)))
+             (if (disp-in-range? d -262144 262143)
+               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-bcond cc d)))
+               (res/Err (cat "aot_arm64: B.cond branch displacement out of range: " (str d)))))))
+        ((FixCbz wi r is64 lbl)
+         (if (not (has lbls lbl))
+           (res/Err (cat "aot_arm64: missing CBZ target label: " (str lbl)))
+           (let ((d (- (get lbls lbl) wi)))
+             (if (disp-in-range? d -262144 262143)
+               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-cbz r is64 d)))
+               (res/Err (cat "aot_arm64: CBZ branch displacement out of range: " (str d)))))))
+        ((FixCbnz wi r is64 lbl)
+         (if (not (has lbls lbl))
+           (res/Err (cat "aot_arm64: missing CBNZ target label: " (str lbl)))
+           (let ((d (- (get lbls lbl) wi)))
+             (if (disp-in-range? d -262144 262143)
+               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-cbnz r is64 d)))
+               (res/Err (cat "aot_arm64: CBNZ branch displacement out of range: " (str d)))))))
+        ((FixTbz wi r bit lbl)
+         (if (not (has lbls lbl))
+           (res/Err (cat "aot_arm64: missing TBZ target label: " (str lbl)))
+           (let ((d (- (get lbls lbl) wi)))
+             (if (disp-in-range? d -8192 8191)
+               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-tbz r bit d)))
+               (res/Err (cat "aot_arm64: TBZ branch displacement out of range: " (str d))))))))))
 
   (def build-lfix-map ((fxs (list LocalFixup)) (lbls (map i64 i64))
                         (acc (map i64 i64))) -> (map i64 i64)
-    (if (null fxs)
-      acc
-      (let* ((fx (car fxs))
-             (entry
-               (match fx
-                 ((FixB wi lbl) (cons wi (enc/ins-b (- (get lbls lbl) wi))))
-                 ((FixBCond wi cc lbl) (cons wi (enc/ins-bcond cc (- (get lbls lbl) wi))))
-                 ((FixCbz wi r is64 lbl) (cons wi (enc/ins-cbz r is64 (- (get lbls lbl) wi))))
-                 ((FixCbnz wi r is64 lbl) (cons wi (enc/ins-cbnz r is64 (- (get lbls lbl) wi))))
-                 ((FixTbz wi r bit lbl) (cons wi (enc/ins-tbz r bit (- (get lbls lbl) wi)))))))
-        (build-lfix-map (cdr fxs) lbls (put acc (car entry) (cdr entry))))))
+    (match (build-lfix-map-checked fxs lbls acc)
+      ((res/Ok m) m)
+      ((res/Err msg) (error msg))))
 
   (def apply-patches ((ws (list i64)) (i i64) (pm (map i64 i64)) (acc (list i64))) -> (list i64)
     (if (null ws)
@@ -658,14 +711,25 @@
                      (fnemit-pool s24))))
 
 
-  (def build-fcall-map ((fcs (list FnCallFixup)) (fn-offs (map i64 i64))
-                         (acc (map i64 i64))) -> (map i64 i64)
+  (def build-fcall-map-checked ((fcs (list FnCallFixup)) (fn-offs (map i64 i64))
+                                (acc (map i64 i64))) -> (res/Result (map i64 i64) str)
     (if (null fcs)
-      acc
+      (res/Ok acc)
       (let* ((fc (car fcs))
              (wi (fncallfixup-widx fc))
-             (dst (get fn-offs (fncallfixup-fn-idx fc))))
-        (build-fcall-map (cdr fcs) fn-offs (put acc wi (enc/ins-bl (- dst wi)))))))
+             (fid (fncallfixup-fn-idx fc)))
+        (if (not (has fn-offs fid))
+          (res/Err (cat "aot_arm64: missing BL call target: " (str fid)))
+          (let ((d (- (get fn-offs fid) wi)))
+            (if (disp-in-range? d -33554432 33554431)
+              (build-fcall-map-checked (cdr fcs) fn-offs (put acc wi (enc/ins-bl d)))
+              (res/Err (cat "aot_arm64: BL call displacement out of range: " (str d)))))))))
+
+  (def build-fcall-map ((fcs (list FnCallFixup)) (fn-offs (map i64 i64))
+                         (acc (map i64 i64))) -> (map i64 i64)
+    (match (build-fcall-map-checked fcs fn-offs acc)
+      ((res/Ok m) m)
+      ((res/Err msg) (error msg))))
 
   (def collect-used-stubs ((fcs (list FnCallFixup)) (acc (map i64 i64))) -> (map i64 i64)
     (if (null fcs)
