@@ -156,10 +156,11 @@
                "(g0 (match (z/gzip-compress-opts \"hello\" 6 (z/make-gzipopts \"a\" \"c\" \"x\" 7 t)) ((res/Ok s) s) ((res/Err _) \"\"))) "
                "(g1 (match (z/gzip-compress-opts \"world\" 6 (z/make-gzipopts \"b\" \"\" \"\" 9 t)) ((res/Ok s) s) ((res/Err _) \"\"))) "
                "(gdec (match (z/gzip-decompress-limit (cat g0 g1) 1024) ((res/Ok s) s) ((res/Err e) e))) "
+               "(zdec (match (z/zlib-decompress-limit (z/zlib-compress \"alien-deflate-w4-parity-check-0123456789\") 1024) ((res/Ok s) s) ((res/Err e) e))) "
                "(s43 (phex-dec \"" (w4-sec43-hex) "\")) "
                "(zsec (match (z/deflate-decompress-limit s43 65536) ((res/Ok o) (cat (str (len o)) \":\" (psha o))) ((res/Err e) e)))) "
-               "(cat (str c0) \":\" (str c1) \":\" (str c2) \":\" (str cs) \"|\" (str a0) \":\" (str a1) \":\" (str a2) \":\" (str as) \"|\" gdec \"|\" zsec))")
-          "bdcc57349fef1aed0ffde2458896b14b062f10bdecdf3444d4e54ec3dc7e7d82"))))
+               "(cat (str c0) \":\" (str c1) \":\" (str c2) \":\" (str cs) \"|\" (str a0) \":\" (str a1) \":\" (str a2) \":\" (str as) \"|\" gdec \"|\" zdec \"|\" zsec))")
+          "fcaadc1b722262287ef2d4e55a3e2c6182bbde98c0af42be6b35062d4ac93b33"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
