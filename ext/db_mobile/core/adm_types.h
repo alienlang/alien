@@ -75,6 +75,16 @@ typedef enum AdmStatus {
 #define ADM_CMD_READ                INT64_C(3)
 #define ADM_CMD_CLOSE               INT64_C(4)
 
+/* Engine C/Wasm ABI error codes (lib/db_mobile/ffi_slot.aln, disjoint from -len <= -21). */
+#define ADM_ABI_ERR_BAD_HANDLE      INT64_C(-1)
+#define ADM_ABI_ERR_SPAN            INT64_C(-2)
+#define ADM_ABI_ERR_RANGE           INT64_C(-4)
+#define ADM_ABI_ERR_NO_RESP         INT64_C(-5)
+#define ADM_ABI_ERR_RESP_PENDING    INT64_C(-6)
+#define ADM_ABI_ERR_POISONED        INT64_C(-7)
+#define ADM_ABI_ERR_BUSY            INT64_C(-8)
+#define ADM_ABI_ERR_FULL            INT64_C(-9)
+
 /* Edition classification states in strict Storage Design section 3.2 priority order. */
 typedef enum AdmEdStateKind {
     ADM_ED_DESTROYING = 1,
@@ -161,6 +171,7 @@ bool adm_raw_name_valid(const char *name);
 bool adm_enc_name_valid(const char *enc_name);
 AdmStatus adm_encode_name(const char *raw_name, char *out, size_t out_cap);
 bool adm_boot_id_valid(const char *boot_id);
+bool adm_bridge_query_tag_valid(const char *query_tag);
 bool adm_engine_file_name_valid(const char *fname);
 bool adm_post_create_engine_file(const char *fname);
 
