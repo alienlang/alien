@@ -637,7 +637,7 @@ fun xalXmeLoadFstats(entries: List<Any?>, secret: String, idx: Long, pathsRev: X
 
 // Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 fun xalUprePath(cacheDir: String, compKey: String, idx: Long, srcSha: String, mayMac: Boolean): String {
-    val parts = if (mayMac) listOf(compKey, "xpu2", idx.toString(), srcSha) else listOf(compKey, "xpu2", srcSha)
+    val parts = if (mayMac) listOf(compKey, "xpu3", idx.toString(), srcSha) else listOf(compKey, "xpu3", srcSha)
     return xalPathJoin(cacheDir, "xpu_" + xalSha256MultiHex(parts) + ".xpu")
 }
 
@@ -944,7 +944,7 @@ fun xalFormatSexpLines(xs: Any?, acc: Any?): String {
 fun xalUpreLoadMerge(entries: Any?, secret: Any?, tmap: Any?, mseen: Any?, modsRev: Any?, macseen: Any?, itemsRev: Any?, pubSet: Any?, extSet: Any?, hasExp: Any?, needFull: Any?): Any? {
     if (entries == null) {
         val typesList = if (tmap.size == 0L) null else xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, null)
-        val hitPub = (hasExp != null && xalUpreRefsHitPubP(mapKeys(extSet), pubSet))
+        val hitPub = xalUpreRefsHitPubP(mapKeys(extSet), pubSet)
         when {
             (needFull != null || hitPub != null) -> {
                 return Triple("full", "", null)

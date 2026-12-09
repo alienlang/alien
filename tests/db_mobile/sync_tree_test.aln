@@ -1,0 +1,368 @@
+;;; Pure tests for lib/db_mobile/sync_tree.aln: independent digit-by-digit oracle (non-circular), all-depth 0..16
+;;; prefix bit-masking & child arithmetic (incl. depth 7 hi31/lo30 straddle, depth 8..14 shifts, depth 15 2-way LSB),
+;;; strict sub-leaf queries with full fpt-keys order/digest checks, nested multi-level FpInner split/collapse
+;;; node-count propagation with explicit StepRes ok flags, persistence, cursor pruning below/inside/above non-zero
+;;; compressed subtrees, and invalid-input validation across all APIs. Pure (--caps none --strict-types).
+;;; Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract FptErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a ft/FptErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (ft/fpt-err-code e))))
+
+;; Explicit step result carrying ok flag so an invariant failure can never masquerade as a valid empty tree.
+(struct StepRes (ok bool) (tree ft/FpTree) (oracle (map i64 rg/RowDigest)))
+
+;; Deterministic non-zero 120-bit digest derived from pk and generation tag.
+(def- mk-dig ((pk i64) (gen i64)) -> rg/RowDigest
+  (rg/make-rowdigest (fx+ 1000003 (fx* (fx+ pk 17) (fx+ gen 31)))
+                     (fx+ 7000007 (fx* (fx+ pk 53) (fx+ gen 97)))))
+
+;; Independent non-circular prefix-membership oracle comparing rg/mixedkey-digit digit-by-digit for lvl in [0..d-1].
+(def- indep-digits-match-p ((a rg/MixedKey) (b rg/MixedKey) (lvl i64) (d i64)) -> bool
+  (cond
+    ((fx>= lvl d) t)
+    ((not (fx= (rg/mixedkey-digit a lvl) (rg/mixedkey-digit b lvl))) nil)
+    (t (indep-digits-match-p a b (fx+ lvl 1) d))))
+
+;; Independent non-circular oracle: mk matches prefix q iff digits 0..depth-1 match.
+(def- indep-contains-p ((q ft/Prefix) (mk rg/MixedKey)) -> bool
+  (indep-digits-match-p (ft/prefix-key q) mk 0 (ft/prefix-depth q)))
+
+;; Independent brute-force oracle summary over map `pk -> RowDigest` restricted to prefix q (tail-rec).
+(def- oracle-loop ((ks (list i64)) (m (map i64 rg/RowDigest)) (q ft/Prefix) (c i64) (x rg/RowDigest))
+    -> ft/FpSummary
+  (if (null ks)
+    (ft/make-fpsummary c x)
+    (let* ((pk (car ks)) (mk (rg/mix-pk pk)))
+      (if (indep-contains-p q mk)
+        (oracle-loop (cdr ks) m q (fx+ c 1) (rg/digest-xor x (get m pk)))
+        (oracle-loop (cdr ks) m q c x)))))
+
+;; Independent brute-force oracle summary for prefix q.
+(def- oracle-summary ((m (map i64 rg/RowDigest)) (q ft/Prefix)) -> ft/FpSummary
+  (oracle-loop (map-keys m) m q 0 (rg/rowdigest-zero)))
+
+;; Independent oracle summary for prefix q restricted strictly to mixed keys > after.
+(def- oracle-after-loop ((ks (list i64)) (m (map i64 rg/RowDigest)) (q ft/Prefix) (after rg/MixedKey) (c i64)
+                         (x rg/RowDigest)) -> ft/FpSummary
+  (if (null ks)
+    (ft/make-fpsummary c x)
+    (let* ((pk (car ks)) (mk (rg/mix-pk pk)))
+      (if (and (indep-contains-p q mk) (fx> (rg/mixedkey-cmp mk after) 0))
+        (oracle-after-loop (cdr ks) m q after (fx+ c 1) (rg/digest-xor x (get m pk)))
+        (oracle-after-loop (cdr ks) m q after c x)))))
+
+;; Insert pks [i..n] with gen into BOTH FpTree and oracle map, returning StepRes with explicit ok flag.
+(def- insert-range ((i i64) (n i64) (gen i64) (tr ft/FpTree) (om (map i64 rg/RowDigest))) -> StepRes
+  (if (fx> i n)
+    (make-stepres t tr om)
+    (let* ((d (mk-dig i gen))
+           (tr1 (ft/fpt-put tr i d))
+           (om1 (put om i d)))
+      (if (ft/fpt-check-invariants tr1)
+        (insert-range (fx+ i 1) n gen tr1 om1)
+        (make-stepres nil tr1 om1)))))
+
+;; Delete pks [i..n] from BOTH FpTree and oracle map, returning StepRes with explicit ok flag.
+(def- delete-range ((i i64) (n i64) (tr ft/FpTree) (om (map i64 rg/RowDigest))) -> StepRes
+  (if (fx> i n)
+    (make-stepres t tr om)
+    (let ((tr1 (ft/fpt-delete tr i))
+          (om1 (del om i)))
+      (if (ft/fpt-check-invariants tr1)
+        (delete-range (fx+ i 1) n tr1 om1)
+        (make-stepres nil tr1 om1)))))
+
+;; Insert explicit MixedKeys (via rg/unmix-pk) into BOTH FpTree and oracle map, returning StepRes with ok flag.
+(def- insert-mks ((mks (list rg/MixedKey)) (gen i64) (tr ft/FpTree) (om (map i64 rg/RowDigest))) -> StepRes
+  (if (null mks)
+    (make-stepres t tr om)
+    (let* ((pk (rg/unmix-pk (car mks)))
+           (d (mk-dig pk gen))
+           (tr1 (ft/fpt-put tr pk d))
+           (om1 (put om pk d)))
+      (if (ft/fpt-check-invariants tr1)
+        (insert-mks (cdr mks) gen tr1 om1)
+        (make-stepres nil tr1 om1)))))
+
+;; Delete explicit MixedKeys from BOTH FpTree and oracle map, returning StepRes with explicit ok flag.
+(def- delete-mks ((mks (list rg/MixedKey)) (tr ft/FpTree) (om (map i64 rg/RowDigest))) -> StepRes
+  (if (null mks)
+    (make-stepres t tr om)
+    (let* ((pk (rg/unmix-pk (car mks)))
+           (tr1 (ft/fpt-delete tr pk))
+           (om1 (del om pk)))
+      (if (ft/fpt-check-invariants tr1)
+        (delete-mks (cdr mks) tr1 om1)
+        (make-stepres nil tr1 om1)))))
+
+;; Build sequential MixedKeys (hi31, lo30) for lo in [i..n] with fixed hi31 (100% tail-recursive).
+(def- mk-seq-lo ((hi i64) (i i64) (n i64) (acc (list rg/MixedKey))) -> (list rg/MixedKey)
+  (if (fx> i n) (reverse acc) (mk-seq-lo hi (fx+ i 1) n (cons (rg/make-mixedkey hi i) acc))))
+
+;; Verify tree's fpt-children(q) matches independent oracle for every direct child of q (100% tail-recursive).
+(def- check-children-vs-oracle ((q ft/Prefix) (i i64) (cs (list ft/FpSummary)) (om (map i64 rg/RowDigest))) -> bool
+  (if (null cs)
+    (fx= i (ft/prefix-child-count q))
+    (match (ft/prefix-child q i)
+      ((res/Err _) nil)
+      ((res/Ok cp)
+       (if (ft/fpsummary-eq (car cs) (oracle-summary om cp))
+         (check-children-vs-oracle q (fx+ i 1) (cdr cs) om)
+         nil)))))
+
+;; Verify returned fpt-keys entry list is strictly ascending by mk, inside q, matches oracle digests, and equals want.
+(def- check-keys-entries ((es (list ft/LeafEntry)) (q ft/Prefix) (om (map i64 rg/RowDigest)) (has-p bool)
+                          (prev rg/MixedKey) (cnt i64) (xr rg/RowDigest) (want ft/FpSummary)) -> bool
+  (if (null es)
+    (ft/fpsummary-eq (ft/make-fpsummary cnt xr) want)
+    (let* ((e (car es)) (mk (ft/leafentry-mk e)) (pk (ft/leafentry-pk e)) (dg (ft/leafentry-digest e)))
+      (if (and (indep-contains-p q mk)
+               (or (not has-p) (fx> (rg/mixedkey-cmp mk prev) 0))
+               (fx= (rg/mixedkey-cmp (rg/mix-pk pk) mk) 0)
+               (has om pk)
+               (rg/digest-eq (get om pk) dg))
+        (check-keys-entries (cdr es) q om t mk (fx+ cnt 1) (rg/digest-xor xr dg) want)
+        nil))))
+
+;; Walk entire prefix q via paginated fpt-range-after with page size `pg`, verifying strict mk order & summary.
+(def- walk-pages ((tr ft/FpTree) (q ft/Prefix) (pg i64) (has-a bool) (after rg/MixedKey) (seen i64)
+                  (acc-x rg/RowDigest)) -> (pair bool ft/FpSummary)
+  (match (ft/fpt-range-after tr q has-a after pg)
+    ((res/Err _) (cons nil (ft/fpsummary-empty)))
+    ((res/Ok es)
+     (if (null es)
+       (cons t (ft/make-fpsummary seen acc-x))
+       (walk-page-fold tr q pg es has-a after seen acc-x)))))
+
+;; Fold one page checking strict ascending mixed-key order & membership in q, then continue to next page.
+(def- walk-page-fold ((tr ft/FpTree) (q ft/Prefix) (pg i64) (es (list ft/LeafEntry)) (has-p bool)
+                      (prev rg/MixedKey) (seen i64) (x rg/RowDigest)) -> (pair bool ft/FpSummary)
+  (if (null es)
+    (walk-pages tr q pg t prev seen x)
+    (let* ((e (car es)) (mk (ft/leafentry-mk e)))
+      (if (or (not (indep-contains-p q mk)) (and has-p (fx<= (rg/mixedkey-cmp mk prev) 0)))
+        (cons nil (ft/fpsummary-empty))
+        (walk-page-fold tr q pg (cdr es) t mk (fx+ seen 1) (rg/digest-xor x (ft/leafentry-digest e)))))))
+
+;; Verify prefix-canonicalize, prefix-child, and all 4 query APIs against independent oracle at EVERY depth d in 0..16.
+(def- check-all-depths-loop ((d i64) (mk rg/MixedKey) (tr ft/FpTree) (om (map i64 rg/RowDigest))) -> bool
+  (if (fx> d 16)
+    t
+    (match (ft/prefix-canonicalize d mk)
+      ((res/Err _) nil)
+      ((res/Ok q)
+       (let* ((want (oracle-summary om q))
+              (ok-sum (match (ft/fpt-prefix-summary tr q)
+                        ((res/Ok s) (ft/fpsummary-eq s want)) ((res/Err _) nil)))
+              (ok-ch (if (fx= d 16)
+                       (fx= (err-code (ft/fpt-children tr q)) 1)
+                       (match (ft/fpt-children tr q)
+                         ((res/Ok cs) (and (fx= (len cs) (if (fx= d 15) 2 16))
+                                           (check-children-vs-oracle q 0 cs om)))
+                         ((res/Err _) nil))))
+              (ok-keys (match (ft/fpt-keys tr q)
+                         ((res/Err _) nil)
+                         ((res/Ok pr)
+                          (if (fx> (ft/fpsummary-count want) 64)
+                            (and (car pr) (null (cdr pr)))
+                            (and (not (car pr))
+                                 (check-keys-entries (cdr pr) q om nil (rg/make-mixedkey 0 0) 0
+                                                     (rg/rowdigest-zero) want))))))
+              (wp (walk-pages tr q 7 nil (rg/make-mixedkey 0 0) 0 (rg/rowdigest-zero)))
+              (ok-rng (and (car wp) (ft/fpsummary-eq (cdr wp) want))))
+         (if (and (ft/prefix-valid-p q) (indep-contains-p q mk) ok-sum ok-ch ok-keys ok-rng)
+           (check-all-depths-loop (fx+ d 1) mk tr om)
+           nil))))))
+
+;; Verify digits [0..d-1] are max (15 or 1) and digits [d..15] are 0 (independent of mask-mk-to-depth).
+(def- check-digits-mask ((mk rg/MixedKey) (lvl i64) (d i64)) -> bool
+  (if (fx>= lvl 16)
+    t
+    (let ((got (rg/mixedkey-digit mk lvl))
+          (want (if (fx< lvl d) (if (fx= lvl 15) 1 15) 0)))
+      (if (fx= got want) (check-digits-mask mk (fx+ lvl 1) d) nil))))
+
+;; Verify prefix-canonicalize zeroes exact low bits for all depths 0..16 on all-ones MixedKey (2^31-1, 2^30-1).
+(def- check-all-ones-mask ((d i64)) -> bool
+  (if (fx> d 16)
+    t
+    (let ((all1 (rg/make-mixedkey 2147483647 1073741823)))
+      (match (ft/prefix-canonicalize d all1)
+        ((res/Err _) nil)
+        ((res/Ok p)
+         (if (and (check-digits-mask (ft/prefix-key p) 0 d)
+                  (if (fx< d 16)
+                    (let ((dig (if (fx= d 15) 1 15)))
+                      (match (ft/prefix-child p dig)
+                        ((res/Err _) nil)
+                        ((res/Ok cp) (check-digits-mask (ft/prefix-key cp) 0 (fx+ d 1)))))
+                    t))
+           (check-all-ones-mask (fx+ d 1))
+           nil))))))
+
+;; Group 1: Exact all-depth 0..16 bit-masking & child arithmetic, hi31/lo30 bounds at depth 8/16, & parent check.
+(def- g-prefixes () -> bool
+  (let* ((mk (rg/mix-pk 12345))
+         (rt (ft/prefix-root))
+         (p8z (ft/make-prefix 8 (rg/make-mixedkey 0 0)))
+         (p15z (ft/make-prefix 15 (rg/make-mixedkey 0 0)))
+         (p16 (ft/make-prefix 16 mk))
+         (bad-unaligned (ft/make-prefix 1 (rg/make-mixedkey 1 1)))
+         (bad-hi-neg (rg/make-mixedkey -1 0))
+         (bad-hi-big (rg/make-mixedkey 2147483648 0))
+         (bad-lo-neg (rg/make-mixedkey 0 -1))
+         (bad-lo-big (rg/make-mixedkey 0 1073741824)))
+    (and (chk "FptErr codes/messages, constants (64/32/16), & exact all-depth 0..16 masking + child bit checks"
+              (and (fx= (ft/FPT-LEAF-MAX) 64) (fx= (ft/FPT-MERGE-MAX) 32) (fx= (ft/FPT-MAX-DEPTH) 16)
+                   (fx= (ft/fpt-err-code (ft/FptBadPrefix)) 1) (fx= (ft/fpt-err-code (ft/FptBadArg)) 2)
+                   (fx> (len (ft/fpt-err-msg (ft/FptBadPrefix))) 5)
+                   (check-all-ones-mask 0)
+                   (match (ft/prefix-child p8z 1)
+                     ((res/Ok c9) (and (fx= (rg/mixedkey-hi31 (ft/prefix-key c9)) 0)
+                                       (fx= (rg/mixedkey-lo30 (ft/prefix-key c9)) 33554432)))
+                     ((res/Err _) nil))
+                   (match (ft/prefix-child p15z 1)
+                     ((res/Ok c16) (fx= (rg/mixedkey-lo30 (ft/prefix-key c16)) 1))
+                     ((res/Err _) nil))))
+         (chk "bounds validation on prefix-canonicalize, prefix-valid-p (depth 8/16), prefix-child, & contains"
+              (and (not (ft/prefix-valid-p bad-unaligned))
+                   (not (ft/prefix-valid-p (ft/make-prefix -1 (rg/make-mixedkey 0 0))))
+                   (not (ft/prefix-valid-p (ft/make-prefix 17 (rg/make-mixedkey 0 0))))
+                   (not (ft/prefix-valid-p (ft/make-prefix 16 bad-hi-neg)))
+                   (not (ft/prefix-valid-p (ft/make-prefix 8 bad-hi-big)))
+                   (not (ft/prefix-valid-p (ft/make-prefix 16 bad-lo-neg)))
+                   (not (ft/prefix-valid-p (ft/make-prefix 16 bad-lo-big)))
+                   (not (ft/prefix-contains-p (ft/make-prefix -1 (rg/make-mixedkey 0 0)) mk))
+                   (not (ft/prefix-contains-p rt bad-hi-neg))
+                   (fx= (err-code (ft/prefix-canonicalize -1 mk)) 1)
+                   (fx= (err-code (ft/prefix-canonicalize 17 mk)) 1)
+                   (fx= (err-code (ft/prefix-canonicalize 0 bad-hi-neg)) 1)
+                   (fx= (err-code (ft/prefix-canonicalize 0 bad-hi-big)) 1)
+                   (fx= (err-code (ft/prefix-canonicalize 0 bad-lo-neg)) 1)
+                   (fx= (err-code (ft/prefix-canonicalize 0 bad-lo-big)) 1)
+                   (fx= (err-code (ft/prefix-child bad-unaligned 0)) 1)
+                   (fx= (err-code (ft/prefix-child p16 0)) 1)
+                   (fx= (err-code (ft/prefix-child p15z -1)) 1)
+                   (fx= (err-code (ft/prefix-child p15z 2)) 1)
+                   (fx= (err-code (ft/prefix-child rt -1)) 1)
+                   (fx= (err-code (ft/prefix-child rt 16)) 1))))))
+
+;; Group 2: Split at 65, update, merge at <= 32, delete to empty, all-depth 0..16 oracle, & bad-arg checks on all APIs.
+(def- g-split-merge-oracle () -> bool
+  (let* ((s64 (insert-range 1 64 1 (ft/fpt-empty) (map)))
+         (t64 (stepres-tree s64)) (m64 (stepres-oracle s64))
+         (s65 (insert-range 65 65 1 t64 m64))
+         (t65 (stepres-tree s65)) (m65 (stepres-oracle s65))
+         (s200 (insert-range 66 200 1 t65 m65))
+         (t200 (stepres-tree s200)) (m200 (stepres-oracle s200))
+         (su (insert-range 1 50 2 t200 m200))
+         (tu (stepres-tree su)) (mu (stepres-oracle su))
+         (s32 (delete-range 33 200 tu mu))
+         (t32 (stepres-tree s32)) (m32 (stepres-oracle s32))
+         (s0 (delete-range 1 32 t32 m32))
+         (t0 (stepres-tree s0))
+         (tu-noop (ft/fpt-delete tu 99999))
+         (t32-noop (ft/fpt-delete t32 99999))
+         (bad-p (ft/make-prefix 1 (rg/make-mixedkey 1 1))))
+    (and (chk "64 -> 1 leaf, 65 -> split FpInner, 200 + updates pass ok flags, invariants & all-depth 0..16 oracle"
+              (and (stepres-ok s64) (stepres-ok s65) (stepres-ok s200) (stepres-ok su)
+                   (fx= (ft/fptree-node-count t64) 1)
+                   (match (ft/fptree-root t64) ((ft/FpLeaf _ c _ _) (fx= c 64)) (_ nil))
+                   (match (ft/fptree-root t65) ((ft/FpInner _ c _ _) (fx= c 65)) (_ nil))
+                   (ft/fpsummary-eq (ft/fpt-root-summary t65) (oracle-summary m65 (ft/prefix-root)))
+                   (ft/fpsummary-eq (ft/fpt-root-summary tu) (oracle-summary mu (ft/prefix-root)))
+                   (check-all-depths-loop 0 (rg/mix-pk 17) t64 m64)
+                   (check-all-depths-loop 0 (rg/mix-pk 42) tu mu)))
+         (chk "delete 200 -> 32 -> 0 passes ok flags; absent delete on FpInner preserves node-count; bad args fail"
+              (and (stepres-ok s32) (stepres-ok s0)
+                   (fx= (ft/fptree-node-count t32) 1)
+                   (match (ft/fptree-root t32) ((ft/FpLeaf _ c _ _) (fx= c 32)) (_ nil))
+                   (ft/fpsummary-eq (ft/fpt-root-summary t32) (oracle-summary m32 (ft/prefix-root)))
+                   (ft/fpsummary-eq (ft/fpt-root-summary t32-noop) (ft/fpt-root-summary t32))
+                   ;; Absent delete on multi-node FpInner tree exercises absent-delete short-circuit cleanly:
+                   (ft/fpt-check-invariants tu-noop)
+                   (fx= (ft/fptree-node-count tu-noop) (ft/fptree-node-count tu))
+                   (ft/fpsummary-eq (ft/fpt-root-summary tu-noop) (ft/fpt-root-summary tu))
+                   (fx= (ft/fptree-node-count t0) 0)
+                   (match (ft/fptree-root t0) ((ft/FpEmpty) t) (_ nil))
+                   (match (ft/fpt-keys t0 (ft/prefix-root))
+                     ((res/Ok pr) (and (not (car pr)) (null (cdr pr)))) ((res/Err _) nil))
+                   (fx= (err-code (ft/fpt-prefix-summary tu bad-p)) 1)
+                   (fx= (err-code (ft/fpt-children tu bad-p)) 1)
+                   (fx= (err-code (ft/fpt-keys tu bad-p)) 1)
+                   (fx= (err-code (ft/fpt-range-after tu bad-p nil (rg/make-mixedkey 0 0) 10)) 1)
+                   (fx= (err-code (ft/fpt-range-after tu (ft/prefix-root) nil (rg/make-mixedkey 0 0) 0)) 2)
+                   (fx= (err-code (ft/fpt-range-after tu (ft/prefix-root) t (rg/make-mixedkey -1 0) 10)) 2)
+                   (fx= (err-code (ft/fpt-range-after tu (ft/prefix-root) t (rg/make-mixedkey 0 1073741824) 10)) 2))))))
+
+;; Group 3: Nested multi-level FpInner split/collapse node-count propagation (explicit ok flags + exact counts),
+;; persistence, straddling depth 7/8 & depth 15 2-way leaves, and cursor pruning strictly below a compressed FpInner.
+(def- g-nested-and-cursors () -> bool
+  (let* (;; Nested-update family: mixed keys (hi=100, lo=0..63) + (hi=100, lo=2^20) + (hi=0, lo=5):
+         ;; Creates a compressed FpInner at hi=100 (strictly > cursor (0, 5)) under root FpInner!
+         ;; Then insert (hi=100, lo=64..99) -> nested split (dn > 1); delete (hi=100, lo=32..99) -> nested collapse!
+         (mks0 (mk-seq-lo 100 0 63 nil))
+         (mks-hi (list (rg/make-mixedkey 100 1048576) (rg/make-mixedkey 0 5)))
+         (mks-more (mk-seq-lo 100 64 99 nil))
+         (mks-del (mk-seq-lo 100 32 99 nil))
+         (s-init (insert-mks mks0 1 (ft/fpt-empty) (map)))
+         (s-base (insert-mks mks-hi 1 (stepres-tree s-init) (stepres-oracle s-init)))
+         (snap-mid (stepres-tree s-base)) (m-mid (stepres-oracle s-base))
+         (s-split (insert-mks mks-more 2 snap-mid m-mid))
+         (tr-split (stepres-tree s-split)) (m-split (stepres-oracle s-split))
+         (s-col (delete-mks mks-del tr-split m-split))
+         (tr-col (stepres-tree s-col)) (m-col (stepres-oracle s-col))
+         ;; Cluster straddling depth 7/8 (hi31=0..1, lo30=0..39 -> 80 keys spanning depth 7 straddle):
+         (s-st0 (insert-mks (mk-seq-lo 0 0 39 nil) 5 (ft/fpt-empty) (map)))
+         (s-st1 (insert-mks (mk-seq-lo 1 0 39 nil) 5 (stepres-tree s-st0) (stepres-oracle s-st0)))
+         (tr-str (stepres-tree s-st1)) (m-str (stepres-oracle s-st1))
+         ;; Cursors STRICTLY BELOW (0, 5), INSIDE (100, 50), and STRICTLY ABOVE (500, 0) the hi=100 compressed FpInner!
+         (c-below (rg/make-mixedkey 0 5))
+         (c-in (rg/make-mixedkey 100 50))
+         (c-above (rg/make-mixedkey 500 0))
+         (w-lo (walk-pages tr-split (ft/prefix-root) 11 t c-below 0 (rg/rowdigest-zero)))
+         (w-in (walk-pages tr-split (ft/prefix-root) 9 t c-in 0 (rg/rowdigest-zero)))
+         (w-ab (walk-pages tr-split (ft/prefix-root) 9 t c-above 0 (rg/rowdigest-zero))))
+    (and (chk "nested FpInner split (dn>1), collapse (dn<-1), exact counts (66/102/34/80), persistence & 0..16 oracle"
+              (and (stepres-ok s-init) (stepres-ok s-base) (stepres-ok s-split) (stepres-ok s-col)
+                   (stepres-ok s-st0) (stepres-ok s-st1)
+                   (fx= (ft/fpsummary-count (ft/fpt-root-summary snap-mid)) 66)
+                   (fx= (ft/fpsummary-count (ft/fpt-root-summary tr-split)) 102)
+                   (fx= (ft/fpsummary-count (ft/fpt-root-summary tr-col)) 34)
+                   (fx= (ft/fpsummary-count (ft/fpt-root-summary tr-str)) 80)
+                   (ft/fpt-check-invariants snap-mid)
+                   (ft/fpt-check-invariants tr-split)
+                   (ft/fpt-check-invariants tr-col)
+                   (ft/fpsummary-eq (ft/fpt-root-summary snap-mid) (oracle-summary m-mid (ft/prefix-root)))
+                   (ft/fpsummary-eq (ft/fpt-root-summary tr-split) (oracle-summary m-split (ft/prefix-root)))
+                   (ft/fpsummary-eq (ft/fpt-root-summary tr-col) (oracle-summary m-col (ft/prefix-root)))
+                   (check-all-depths-loop 0 (rg/make-mixedkey 100 1) tr-split m-split)
+                   (check-all-depths-loop 0 (rg/make-mixedkey 1 15) tr-str m-str)))
+         (chk "cursor fpt-range-after strictly below (0,5), inside (100,50), & above (500,0) compressed hi=100 subtree"
+              (and (car w-lo)
+                   (fx= (ft/fpsummary-count (cdr w-lo)) 101)
+                   (ft/fpsummary-eq (cdr w-lo) (oracle-after-loop (map-keys m-split) m-split (ft/prefix-root)
+                                                                  c-below 0 (rg/rowdigest-zero)))
+                   (car w-in)
+                   (ft/fpsummary-eq (cdr w-in) (oracle-after-loop (map-keys m-split) m-split (ft/prefix-root)
+                                                                  c-in 0 (rg/rowdigest-zero)))
+                   (car w-ab)
+                   (fx= (ft/fpsummary-count (cdr w-ab)) 0)
+                   (ft/fpsummary-eq (cdr w-ab) (oracle-after-loop (map-keys m-split) m-split (ft/prefix-root)
+                                                                  c-above 0 (rg/rowdigest-zero))))))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g-prefixes)) 1)
+    ((not (g-split-merge-oracle)) 2)
+    ((not (g-nested-and-cursors)) 3)
+    (t 0)))
