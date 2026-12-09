@@ -1781,8 +1781,8 @@
       (run-marker-check repo-dir "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_fp8_lt_ffi_test.aln") nil
         "M18_FP8_LT_FFI_OK")
-      (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps none)"
-        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil
+      (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps try)"
+        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil
         "M19_EVAL_RECSYS_OK")
       (run-marker-check repo-dir "recsys convex logit blending, shrunk group Platt, residual correlation & OOF CV (--caps none)"
         (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m20_ensemble_recsys_test.aln" "--run" "main") nil
@@ -1936,6 +1936,8 @@
         nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
         nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln"
+        nil "main" "M13_CR17_MMOE_PACKED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln"
         nil "main" "M13_CR16_SHARDED_UPGRADE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"
