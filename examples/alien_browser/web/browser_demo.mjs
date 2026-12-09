@@ -14,7 +14,7 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "12.0";
+const ASSET_VER = "13.0";
 const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1";
 const WAL_SALT = "ABRWAL11";
 const ZOOM_MIN = 0.75;
@@ -222,6 +222,13 @@ p.lead { color: ${c.muted}; font-size: 18px; margin: 0 0 24px; }
 h2 { font-size: 20px; margin: 28px 0 12px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
 .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.grid4 .cell:nth-child(odd) { border: 2px solid ${c.border}; }
+.v13-tag::before { content: "[V13] "; }
+.v13-stage { position: relative; padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 14px 0; }
+.v13-abs { position: absolute; top: 8px; right: 12px; z-index: 5; background: #1a7f37; color: #ffffff; padding: 3px 10px; border-radius: 8px; font-size: 12px; font-weight: bold; }
+.v13-ul { text-decoration: underline; }
+.v13-del { text-decoration: line-through; color: ${c.muted}; }
+textarea { width: 100%; padding: 8px 10px; border: 1px solid ${c.border}; border-radius: 8px; background: ${c.bg}; color: ${c.fg}; font-family: monospace; font-size: 14px; }
 .tile { display: block; padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; color: ${c.fg}; text-decoration: none; }
 .tile b { display: block; color: ${c.accent}; font-size: 16px; }
 .tile span { display: block; color: ${c.muted}; font-size: 14px; }
@@ -241,8 +248,8 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 </head>
 <body>
 <main>
-<h1>AlienBrowser V12</h1>
-<p class="lead">OS-integrated browser engine compiled to Lean Split WebAssembly (0 imports): HTML, CSS, JS, Reader Mode, ADML v1 WAL persistence, and lazy on-demand Zero-Cap PDF + Pure-Alien WAV/FLAC PCM.</p>
+<h1>AlienBrowser V13</h1>
+<p class="lead">OS-integrated browser engine compiled to 3-Tier Lazy WebAssembly (0 imports): cold boot loads only <code>alien_browser_web.wasm</code> (zero JS VM, zero media codecs), loading <code>alien_browser_js.wasm</code> and <code>alien_browser_media.wasm</code> strictly on demand.</p>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
 <input name="q" id="home-q" placeholder="Search the web (tap to type)">
 <select name="kl" id="home-preset">
@@ -253,18 +260,24 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 <button type="submit">Search</button>
 </form>
 <div class="badges">
-<span style="display:inline-block;background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px">0 Wasm Imports &middot; 444 Lean 4 Proofs &middot; 731 Security Checks</span>
+<span style="display:inline-block;background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px">0 Wasm Imports &middot; 490 Lean 4 Proofs &middot; 816 Security Checks &middot; ADMC v1 Sync</span>
 </div>
-<p class="badges">New in V12: Lean Split Wasm32 (-1.0 MiB Cold) &middot; BM25 Omnibox &middot; Live Find-in-Page &middot; CSS @media &middot; Interactive &lt;details&gt;/&lt;select&gt; &middot; 444 Lean 4 Proofs</p>
+<p class="badges">New in V13: 3-Tier Lazy Wasm32 &middot; CSS position:absolute + z-index &middot; :nth-child / ::before &middot; Multi-line &lt;textarea&gt; &middot; Lazy JS-DOM V13 (classList, dataset, querySelectorAll, setTimeout, fetch) &middot; ADMC v1 Merkle Sync</p>
 <details>
-<summary>AlienOS V12 Architecture (ANET-5 + AOSN1 + AOSD1 + 444 Lean 4 Proofs + 731 Security Assertions)</summary>
-<p>20 isolated microkernel domains, 47 capability objects, ANET-5 + AOSN1 network backend #3, AOSD1 tab SUB surface confinement, 731 security assertions, ADML v1 CRC32C-checksummed WAL, BM25 Omnibox search, and lazy on-demand image/SVG/PDF/WAV/FLAC/Zstd Wasm32 media codecs.</p>
+<summary>AlienOS V13 Architecture (ANET-5 + AOSN1 + AOSD1 + ADMC v1 + 490 Lean 4 Proofs + 816 Security Assertions)</summary>
+<p>20 isolated microkernel domains, 47 capability objects, ANET-5 + AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 816 security assertions, ADML v1 CRC32C-checksummed WAL + ADMC v1 Merkle sync, BM25 Omnibox search, and 3-tier zero-import lazy Wasm32 (web + js + media).</p>
 </details>
-<h2>V12 Media &amp; Built-in Demos</h2>
+<div class="v13-stage">
+<div class="v13-abs">z-index: 5</div>
+<p class="v13-tag"><b>Pure CSS V13 Layering &amp; Pseudo-Elements</b> (<span class="v13-ul">underlined</span>, <span class="v13-del">deprecated</span>)</p>
+<p>Press <code>Tab</code> to cycle focus onto the multi-line <code>&lt;textarea&gt;</code> below and type with zero JS loaded:</p>
+<textarea id="v13-notes" name="notes">AlienBrowser V13 script-free start page (0 KB JS Wasm loaded).</textarea>
+</div>
+<h2>V13 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
 <div class="grid">
-${link("about:pdf", "Zero-Cap PDF Viewer", "Open built-in PDF or drop any .pdf file")}
+${link("aml://html-js-demo", "V13 Lazy JS-DOM Demo", "classList, dataset, querySelectorAll, setTimeout, fetch()")}
+${link("about:pdf", "Zero-Cap PDF Viewer", "Lazy alien_browser_media.wasm PDF viewer")}
 ${link("about:audio", "Pure-Alien WAV Player", "440 Hz C-major WAV decoded in Wasm PCM")}
-${link("aml://html-js-demo", "HTML + CSS + JS", "Interactive sandboxed DOM script demo")}
 ${link("aml://aml-demo", "AML Tier-1 Demo", "Pure S-expression reactive page")}
 </div>
 <h2>Visit the web</h2>
@@ -278,13 +291,7 @@ ${link("https://text.npr.org/", "text.npr.org", "NPR text edition")}
 ${link("https://en.wikipedia.org/wiki/Cat", "Wikipedia: Cat", "Real photos decoded into Wasm")}
 ${link("https://lite.duckduckgo.com/lite/?q=webassembly", "DuckDuckGo Lite", "Live search form")}
 </div>
-<h2>Live JavaScript</h2>
-<div class="card">
-<p>This counter runs in the sandboxed JS engine inside the Wasm module.</p>
-<p class="count" id="count">0 clicks</p>
-<button id="inc" onclick="bump()">Click me</button>
-</div>
-<h2>CSS Grid</h2>
+<h2>CSS Grid (:nth-child)</h2>
 <div class="grid4">
 <div class="cell" style="background: #0b57d0">Parse</div>
 <div class="cell" style="background: #1a7f37">Style</div>
@@ -293,14 +300,6 @@ ${link("https://lite.duckduckgo.com/lite/?q=webassembly", "DuckDuckGo Lite", "Li
 </div>
 <footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit this page live.</footer>
 </main>
-<script>
-var clicks = 0;
-function bump() {
-  clicks = clicks + 1;
-  document.getElementById("count").textContent = clicks + (clicks === 1 ? " click" : " clicks");
-  console.log("counter = " + clicks);
-}
-</script>
 </body>
 </html>`;
 }
@@ -341,48 +340,53 @@ function htmlJsDemo() {
   return `<!doctype html>
 <html>
 <head>
-<title>HTML + JS demo</title>
+<title>V13 Lazy JS-DOM Demo</title>
 <style>
 body { margin: 0; padding: 32px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.5; }
 h1 { font-size: 32px; margin: 0 0 12px; }
 .row { display: flex; gap: 10px; margin: 16px 0; }
 button { background: ${c.btn}; color: #ffffff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 16px; }
 #out { padding: 16px; border: 1px solid ${c.border}; border-radius: 10px; background: ${c.card}; font-family: monospace; }
-ul { padding-left: 20px; }
+.chip { display: inline-block; padding: 4px 10px; margin: 4px; border-radius: 6px; border: 1px solid ${c.border}; }
+.active { background: #1a7f37; color: #ffffff; }
 </style>
 </head>
 <body>
-<h1>HTML + CSS + JS</h1>
-<p>Buttons below run inline handlers in the sandboxed script engine; every DOM change repaints instantly.</p>
+<h1>V13 Lazy JS-DOM Demo</h1>
+<p>This page triggers lazy <code>alien_browser_js.wasm</code> (0 imports) and showcases <code>classList</code>, <code>dataset</code>, <code>querySelectorAll</code>, <code>JSON.parse/stringify</code>, <code>setTimeout</code>, and CSP-gated <code>fetch()</code>.</p>
 <div class="row">
-<button id="a" onclick="add()">Add item</button>
-<button id="b" onclick="toggle()">Toggle theme text</button>
-<button id="c" onclick="reset()">Reset</button>
+<button id="a">Toggle classList + dataset</button>
+<button id="b">Count querySelectorAll(.chip)</button>
+<button id="c">Reset</button>
 </div>
-<div id="out">0 items</div>
-<ul id="list"></ul>
+<div id="out" data-clicks="0">Booting lazy JS-DOM V13...</div>
+<div><span class="chip">classList</span><span class="chip">dataset</span><span class="chip">setTimeout</span><span class="chip">fetch()</span></div>
 <p><a href="aml://home">Back to the start page</a></p>
 <script>
 var n = 0;
-var on = false;
-function add() {
+var out = document.getElementById("out");
+setTimeout(function() {
+  var cfg = JSON.parse('{"tier":"3-tier-lazy","admc":"v1"}');
+  out.textContent = "Ready: " + JSON.stringify(cfg);
+}, 0);
+document.getElementById("a").addEventListener("click", function() {
   n = n + 1;
-  document.getElementById("out").textContent = n + " items";
-  var li = document.createElement("li");
-  li.textContent = "Item " + n;
-  document.getElementById("list").appendChild(li);
-  console.log("added item " + n);
-}
-function toggle() {
-  on = !on;
-  document.getElementById("out").textContent = on ? "Theme text ON" : n + " items";
-}
-function reset() {
+  out.classList.toggle("active");
+  out.dataset.clicks = String(n);
+  out.textContent = "clicks=" + out.dataset.clicks + " active=" + out.classList.contains("active");
+  console.log("v13 toggle n=" + n);
+});
+document.getElementById("b").addEventListener("click", function() {
+  var chips = document.querySelectorAll(".chip");
+  out.textContent = "querySelectorAll(.chip) matched " + chips.length + " elements";
+});
+document.getElementById("c").addEventListener("click", function() {
   n = 0;
-  document.getElementById("list").innerHTML = "";
-  document.getElementById("out").textContent = "0 items";
-}
-console.log("html-js-demo ready");
+  out.classList.remove("active");
+  out.dataset.clicks = "0";
+  out.textContent = "Reset complete";
+});
+console.log("v13-html-js-demo ready");
 </script>
 </body>
 </html>`;
@@ -657,11 +661,132 @@ function wrapPlainIfNeeded(text, type) {
   return text;
 }
 
-async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapPlain = true) {
+const ANET5_BYOB_VIEW_MAX = 65536;
+const ANET5_BYOB_EMPTY_LIMIT = 32;
+
+function probeByobSupport() {
+  if (typeof ReadableStream === "undefined" || typeof ReadableStreamBYOBReader === "undefined") return false;
+  try {
+    const rs = new ReadableStream({ type: "bytes", start(c) { c.close(); } });
+    const rd = rs.getReader({ mode: "byob" });
+    rd.releaseLock();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const ANET5_BYOB_OK = probeByobSupport();
+
+// Hardened anet-5 CSP connect-src validator (matching examples/alien_os/web_net_bridge.mjs).
+export function anet5CspConnectAllowed(targetUrl, baseOrigin = "", cspConnect = "'self'") {
+  if (!targetUrl || typeof targetUrl !== "string" || targetUrl.length > 8192) return false;
+  for (let i = 0; i < targetUrl.length; i++) {
+    const cc = targetUrl.charCodeAt(i);
+    if (cc < 32 || cc === 127) return false;
+  }
+  let parsed;
+  try {
+    parsed = baseOrigin ? new URL(targetUrl, baseOrigin) : new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") ||
+      host.endsWith(".local") || host.endsWith(".internal") ||
+      /^127\./.test(host) || /^0\./.test(host) || /^10\./.test(host) ||
+      /^192\.168\./.test(host) || /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
+      host === "::" || host === "::1" ||
+      (host.includes(":") && (/^f[cd]/.test(host) || /^fe[89ab]/.test(host) || host.startsWith("::ffff:") || host.includes(":ffff:")))) {
+    return false;
+  }
+  let baseOrig = "";
+  try { baseOrig = baseOrigin ? new URL(baseOrigin).origin : ""; } catch { baseOrig = ""; }
+  const policyList = String(cspConnect || "'self'").split("\n").map((s) => s.trim()).filter(Boolean);
+  if (!policyList.length) return false;
+  for (const rawCsp of policyList) {
+    const segs = rawCsp.split(";").map((s) => s.trim()).filter(Boolean);
+    let connectToks = null;
+    let defaultToks = null;
+    let hasNamedDir = false;
+    for (const seg of segs) {
+      const parts = seg.split(/\s+/).filter(Boolean).map((t) => t.toLowerCase());
+      if (!parts.length) continue;
+      const head = parts[0];
+      if (head === "connect-src") {
+        hasNamedDir = true;
+        if (connectToks === null) connectToks = parts.slice(1);
+      } else if (head === "default-src") {
+        hasNamedDir = true;
+        if (defaultToks === null) defaultToks = parts.slice(1);
+      } else if (/^[a-z][a-z0-9-]*-src$/.test(head) || head === "base-uri" || head === "form-action" || head === "frame-ancestors" || head === "sandbox") {
+        hasNamedDir = true;
+      }
+    }
+    const tokens = connectToks !== null
+      ? connectToks
+      : defaultToks !== null
+        ? defaultToks
+        : !hasNamedDir && segs.length > 0
+          ? segs[0].split(/\s+/).filter(Boolean).map((t) => t.toLowerCase())
+          : [];
+    if (!tokens.length || tokens.includes("'none'")) return false;
+    let policyAllowed = false;
+    for (const tok of tokens) {
+      if (tok === "'self'" && baseOrig && parsed.origin === baseOrig) { policyAllowed = true; break; }
+      if (tok === "https:" && parsed.protocol === "https:") { policyAllowed = true; break; }
+      if (tok.startsWith("https://")) {
+        if (tok.includes("*") || tok.includes("?") || tok.includes("#") || tok.includes("@") || tok.includes("\\")) continue;
+        const slashIdx = tok.indexOf("/", 8);
+        if (slashIdx !== -1 && slashIdx !== tok.length - 1) continue;
+        try {
+          const tu = new URL(tok);
+          if (tu.protocol !== "https:" || tu.username || tu.password || tu.search || tu.hash) continue;
+          if (tu.pathname && tu.pathname !== "/") continue;
+          if (tu.origin === parsed.origin) { policyAllowed = true; break; }
+        } catch {}
+      }
+    }
+    if (!policyAllowed) return false;
+  }
+  return true;
+}
+
+// Extract Content-Security-Policy directives from `<meta http-equiv="Content-Security-Policy" content="...">`.
+function extractMetaCsp(html) {
+  if (!html || typeof html !== "string") return "";
+  const metas = html.match(/<meta\b[^>]*>/gi);
+  if (!metas) return "";
+  const policies = [];
+  for (const tag of metas) {
+    if (!/\bhttp-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy(?:\s|>|\/|$))/i.test(tag)) continue;
+    const cm = tag.match(/\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    if (cm) {
+      const val = (cm[1] ?? cm[2] ?? cm[3] ?? "").trim();
+      if (val) policies.push(val);
+    }
+  }
+  return policies.join("\n");
+}
+
+// Combine response header CSP and `<meta>` CSP as newline-delimited intersected policies (every policy with connect-src/default-src must allow).
+function combinePageCsp(headerCsp, html) {
+  const rawPols = [String(headerCsp || "").trim(), ...extractMetaCsp(html).split("\n")]
+    .flatMap((p) => p.split(","))
+    .map((s) => s.trim())
+    .filter((s) => /(?:^|;)\s*(?:connect-src|default-src)(?:\s|$)/i.test(s));
+  return rawPols.length ? rawPols.join("\n") : "'self'";
+}
+
+async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapPlain = true, metaOut = null) {
   const c = childSignal(signal, ms);
   try {
-    const resp = await fetch(url, { ...opts, signal: c.signal, redirect: "follow", credentials: "omit" });
+    const resp = await fetch(url, { redirect: "follow", ...opts, signal: c.signal, credentials: "omit" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    if (metaOut) metaOut.csp = resp.headers.get("content-security-policy") || "";
     const type = resp.headers.get("content-type") || "";
     const total = parseInt(resp.headers.get("content-length") || "0", 10) || 0;
     const fmt = (t) => (wrapPlain ? wrapPlainIfNeeded(t, type) : t);
@@ -670,17 +795,48 @@ async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapP
       if (!text.trim()) throw new Error("empty response");
       return fmt(text);
     }
-    const reader = resp.body.getReader();
+    let useByob = ANET5_BYOB_OK;
+    let reader;
+    try {
+      reader = useByob ? resp.body.getReader({ mode: "byob" }) : resp.body.getReader();
+    } catch {
+      useByob = false;
+      reader = resp.body.getReader();
+    }
+    let byobBuf = useByob ? new ArrayBuffer(ANET5_BYOB_VIEW_MAX) : null;
     const dec = new TextDecoder("utf-8", { fatal: false });
     let acc = "";
     let received = 0;
     let lastEmit = 0;
     let emitCount = 0;
     let hasNonWs = false;
+    let emptyReads = 0;
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        let done, value;
+        if (useByob) {
+          if (!byobBuf || byobBuf.byteLength === 0) byobBuf = new ArrayBuffer(ANET5_BYOB_VIEW_MAX);
+          const remain = Math.max(1, MAX_DOC_BYTES - received);
+          const viewLen = Math.min(ANET5_BYOB_VIEW_MAX, remain, byobBuf.byteLength);
+          const r = await reader.read(new Uint8Array(byobBuf, 0, viewLen));
+          done = r.done;
+          value = r.value;
+          if (value && value.buffer) byobBuf = value.buffer;
+        } else {
+          const r = await reader.read();
+          done = r.done;
+          value = r.value;
+        }
         if (done) break;
+        if (!value || value.byteLength === 0) {
+          if (++emptyReads >= ANET5_BYOB_EMPTY_LIMIT) {
+            try { await reader.cancel(); } catch {}
+            break;
+          }
+          await new Promise((res) => setTimeout(res, 0));
+          continue;
+        }
+        emptyReads = 0;
         if (value && value.byteLength) {
           received += value.byteLength;
           const piece = dec.decode(value, { stream: true });
@@ -915,12 +1071,13 @@ async function runAttempt(a, u, signal, onPartial) {
       }
     : null;
   const wrapPlain = a.kind !== "jina" && !/\.aml(?:\?|#|$)/i.test(a.pageUrl || u.href);
-  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || {}, onChunk, wrapPlain);
+  const fetchMeta = { csp: "" };
+  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || {}, onChunk, wrapPlain, fetchMeta);
   if (a.kind === "jina") {
     if (isJinaErrorEnvelope(raw)) throw new Error("upstream TLS/connection error");
-    return { html: jinaReaderToHtml(raw, a.pageUrl || u.href), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null };
+    return { html: jinaReaderToHtml(raw, a.pageUrl || u.href), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null, csp: fetchMeta.csp };
   }
-  return { html: raw, via: a.via, themed: false, effectiveUrl: null };
+  return { html: raw, via: a.via, themed: false, effectiveUrl: null, csp: fetchMeta.csp };
 }
 
 // Fetch raw PDF bytes (direct CORS first, then raw relay) up to MAX_PDF_BYTES.
@@ -1323,10 +1480,12 @@ async function boot() {
   let fontsLoaded = 0;
   let mediaWasm = null;
   let mediaPromise = null;
+  let jsWasm = null;
+  let jsPromise = null;
 
-  // Lazily fetch and instantiate alien_browser_media.wasm (0 imports) only on first PDF or audio decode.
+  // Lazily fetch and instantiate alien_browser_media.wasm (0 imports) only on first image/SVG/PDF/audio decode.
   // When running on the unified full alien_browser.wasm, returns null so inline exports are called directly.
-  async function ensureMediaWasm() {
+  async function loadMediaWasm() {
     if (wasmProfile === "full") return null;
     if (mediaWasm) return mediaWasm;
     if (!mediaPromise) {
@@ -1335,6 +1494,7 @@ async function boot() {
         const buf = await getBuf(`./alien_browser_media.wasm?v=${ASSET_VER}`);
         if (!buf) throw new Error("Could not load ./alien_browser_media.wasm");
         const mod = await WebAssembly.compile(buf);
+        if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("media wasm must have 0 imports");
         const inst = await WebAssembly.instantiate(mod, {});
         mediaWasm = new AlienWasm(inst.exports);
         return mediaWasm;
@@ -1344,6 +1504,100 @@ async function boot() {
       });
     }
     return mediaPromise;
+  }
+  const ensureMediaWasm = loadMediaWasm;
+
+  // Lazily fetch and instantiate alien_browser_js.wasm (0 imports) ONLY when browser_web_has_scripts(html) === 1
+  // or when the user evaluates a DevTools JS console expression.
+  async function loadJsWasm() {
+    if (jsWasm) return jsWasm;
+    if (!jsPromise) {
+      jsPromise = (async () => {
+        showSubPill("Loading alien_browser_js.wasm...", 2000);
+        const buf = await getBuf(`./alien_browser_js.wasm?v=${ASSET_VER}`);
+        if (!buf) throw new Error("Could not load ./alien_browser_js.wasm");
+        const mod = await WebAssembly.compile(buf);
+        if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("js wasm must have 0 imports");
+        const inst = await WebAssembly.instantiate(mod, {});
+        jsWasm = new AlienWasm(inst.exports);
+        return jsWasm;
+      })().catch((err) => {
+        jsPromise = null;
+        throw err;
+      });
+    }
+    return jsPromise;
+  }
+
+  // Fulfill pending JS fetch() URLs under anet-5 CSP connect-src + BYOB safe fetch.
+  async function fulfillJsPendingFetches(baseOrigin, urls, cspConnect = "'self'") {
+    const out = {};
+    const list = Array.isArray(urls) ? urls.slice(0, 8) : [];
+    for (const rawUrl of list) {
+      if (!anet5CspConnectAllowed(rawUrl, baseOrigin, cspConnect)) continue;
+      let resolvedUrl;
+      try {
+        resolvedUrl = baseOrigin ? new URL(rawUrl, baseOrigin).href : new URL(rawUrl).href;
+      } catch {
+        continue;
+      }
+      try {
+        const txt = await fetchTextStream(resolvedUrl, null, DIRECT_TIMEOUT_MS, { redirect: "error" }, null, false);
+        const body = txt.slice(0, 65536);
+        out[rawUrl] = body;
+        out[resolvedUrl] = body;
+      } catch {}
+    }
+    return out;
+  }
+
+  // Execute page scripts or DOM events inside lazy alien_browser_js.wasm and apply resulting state overlay onto W.
+  async function runLazyJsForDoc(d, clickKey = "", evSpec = "") {
+    if (!d || d.kind !== "html" || !W.e.browser_web_apply_js_state_json) return null;
+    const gen = d.loadGen || 0;
+    if (S.doc !== d || (d.loadGen || 0) !== gen) return null;
+    try {
+      const JW = await loadJsWasm();
+      if (S.doc !== d || (d.loadGen || 0) !== gen) return null;
+      if (!JW || !JW.e.browser_js_exec_page_json) return null;
+      const base = d.base || d.url || "";
+      const htmlBytes = capBytes(TE.encode(d.src || ""), MAX_DOC_BYTES);
+      const stateJson = JSON.stringify(d.jsState || {});
+      const fcacheJson = JSON.stringify(d.jsFetchCache || {});
+      const csp = d.cspConnect || "'self'";
+      let res = JW.withStrings([htmlBytes, base, stateJson, clickKey, evSpec, fcacheJson, csp],
+        (h, u, st, ck, ev, fc, cs) => JW.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...ck, ...ev, ...fc, ...cs]));
+      if (res && res.ok && Array.isArray(res.pending_fetches) && res.pending_fetches.length > 0) {
+        const fetched = await fulfillJsPendingFetches(base, res.pending_fetches, csp);
+        if (S.doc !== d || (d.loadGen || 0) !== gen) return null;
+        if (Object.keys(fetched).length > 0) {
+          d.jsFetchCache = { ...(d.jsFetchCache || {}), ...fetched };
+          const replayCk = clickKey || "";
+          const replayEv = evSpec || "";
+          if (replayCk || replayEv || !d.jsBooted) {
+            res = JW.withStrings([htmlBytes, base, stateJson, replayCk, replayEv, JSON.stringify(d.jsFetchCache), csp],
+              (h, u, st, ck, ev, fc, cs) => JW.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...ck, ...ev, ...fc, ...cs]));
+          }
+        }
+      }
+      if (!res || !res.ok || S.doc !== d || (d.loadGen || 0) !== gen) return null;
+      const payload = JSON.stringify(res);
+      const applied = W.withStrings([payload], (p) => W.callJson("browser_web_apply_js_state_json", [...p]));
+      if (applied && applied.ok) {
+        d.jsState = res.state || {};
+        if (Array.isArray(res.click_keys)) d.jsClickKeys = res.click_keys.slice();
+        d.jsLastApplyJson = payload;
+        d.jsBooted = true;
+        S.contentH = Math.max(S.cssH, applied.content_h | 0);
+        syncScrollHeight();
+        repaint();
+        if (!drawerDev.hidden) updateDevtools();
+        return { ok: true, default_prevented: !!res.default_prevented };
+      }
+    } catch (err) {
+      console.warn("lazy JS execution skipped:", err);
+    }
+    return null;
   }
 
   // Instantiate the module and load the TrueType fonts (glyphs are rasterized lazily on first paint).
@@ -1626,6 +1880,23 @@ async function boot() {
         d.title = meta.title || d.title;
         d.meta = meta;
       }
+      if (wasmProfile === "lean-web" && d.jsBooted && d.jsLastApplyJson && W.e.browser_web_apply_js_state_json) {
+        const applied = W.withStrings([d.jsLastApplyJson], (p) => W.callJson("browser_web_apply_js_state_json", [...p]));
+        if (applied && applied.ok) {
+          S.contentH = Math.max(S.cssH, applied.content_h | 0);
+          r = W.call("browser_web_scroll_rgba", [S.scrollY, ...renderArgsHtml()], W.frame, need, false);
+        }
+      } else if (wasmProfile === "lean-web" && !d.jsBooted && !d.streaming && W.e.browser_web_has_scripts) {
+        const hasScripts = W.withStrings([html], (h) => Number(W.e.browser_web_has_scripts(...h)));
+        if (hasScripts === 1) {
+          if (!d.jsBooting) {
+            d.jsBooting = true;
+            runLazyJsForDoc(d, "", "").finally(() => { d.jsBooting = false; });
+          }
+        } else {
+          d.jsBooted = true;
+        }
+      }
     } else {
       r = paintAml(need);
     }
@@ -1770,6 +2041,8 @@ async function boot() {
     clearSelection(false);
     S.focusIdx = -1; focusedNonTextCtl = null;
     if (btnReader) btnReader.setAttribute("aria-pressed", String(!!doc.readerOn));
+    doc.loadGen = (doc.loadGen || 0) + 1;
+    if (doc.kind === "html" && !doc.cspConnect) doc.cspConnect = combinePageCsp("", doc.src);
     S.doc = doc;
     S.formVals = doc.formVals ? { ...doc.formVals } : {};
     S.scrollY = scrollY;
@@ -1896,7 +2169,7 @@ async function boot() {
           renderDoc();
         }
       };
-      const { html, via, themed, effectiveUrl } = await fetchUrlHtml(canonical, ctl.signal, onPartial);
+      const { html, via, themed, effectiveUrl, csp } = await fetchUrlHtml(canonical, ctl.signal, onPartial);
       if (ctl.signal.aborted || seq !== S.navSeq) return;
       const finalUrl = effectiveUrl || canonical;
       if (html.startsWith("%PDF-")) {
@@ -1912,7 +2185,7 @@ async function boot() {
         return;
       }
       const remoteAml = /\.aml(?:\?|#|$)/i.test(finalUrl) && isAmlSource(html);
-      const finalDoc = { kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, fetchMs: performance.now() - t0 };
+      const finalDoc = { kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, cspConnect: combinePageCsp(csp, html), fetchMs: performance.now() - t0 };
       if (pushed) {
         const keepY = S.scrollY;
         resetFieldForNewHtml(S, finalDoc.kind === "html" ? finalDoc.src : null, closeField);
@@ -2007,13 +2280,21 @@ async function boot() {
     if (repaintNow) redrawOverlay();
   }
 
-  function click(x, y, inNewTab = false) {
+  async function click(x, y, inNewTab = false) {
     const d = S.doc;
     if (!d) return;
     if (d.kind === "html" || d.kind === "pdf") {
       const r = W.callJson("browser_web_click_json", [x, y, S.scrollY], false);
       if (!r || !r.ok) return;
-      if (followLink(r.nav_url, inNewTab)) return;
+      if (r.needs_js && r.hit_id && wasmProfile === "lean-web") {
+        const gen = d.loadGen || 0;
+        const applied = await runLazyJsForDoc(d, r.hit_id, "click");
+        if (S.doc !== d || (d.loadGen || 0) !== gen) return;
+        if (applied && applied.default_prevented) return;
+        if (r.nav_url && followLink(r.nav_url, inNewTab)) return;
+      } else {
+        if (followLink(r.nav_url, inNewTab)) return;
+      }
       if (handleControlClick(r)) return;
       if (r.changed) {
         if (r.title) d.title = r.title;
@@ -2251,8 +2532,27 @@ async function boot() {
       return;
     }
     if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      if (W.e.browser_web_key_json && S.doc && S.doc.kind === "html") {
+        const kr = W.withStrings(["Tab"], (k) => W.callJson("browser_web_key_json", [...k, ev.shiftKey ? 1n : 0n]));
+        if (kr && kr.ok && kr.changed) {
+          ev.preventDefault();
+          S.v13FocusedId = kr.focused_id || "";
+          repaint();
+          return;
+        }
+      }
       if (focusNextControl(ev.shiftKey ? -1 : 1)) {
         ev.preventDefault();
+        return;
+      }
+    }
+    if (S.v13FocusedId && W.e.browser_web_key_json && S.doc && S.doc.kind === "html" &&
+        !ev.ctrlKey && !ev.metaKey && !ev.altKey &&
+        (ev.key === "Enter" || ev.key === "Backspace" || ev.key.length === 1)) {
+      const kr = W.withStrings([ev.key], (k) => W.callJson("browser_web_key_json", [...k, ev.shiftKey ? 1n : 0n]));
+      if (kr && kr.ok && kr.changed) {
+        ev.preventDefault();
+        repaint();
         return;
       }
     }
@@ -2345,10 +2645,10 @@ async function boot() {
       if (u) pushDoc("tab", u, tt, 5);
     }
     const builtins = [
-      ["aml://home", "AlienBrowser V12 Home"],
+      ["aml://home", "AlienBrowser V13 Home"],
       ["about:pdf", "Pure Alien Zero-Cap PDF Viewer Demo"],
       ["about:audio", "Pure Alien WAV/FLAC PCM Audio Demo"],
-      ["aml://html-js-demo", "Sandboxed HTML5 + CSS4 + JS-DOM Demo"],
+      ["aml://html-js-demo", "V13 Lazy JS-DOM Demo (classList, dataset, setTimeout, fetch)"],
       ["aml://aml-demo", "Native AML v1 Binary (.amlb) Demo"],
       ["https://example.com/", "Example Domain"],
       ["https://en.wikipedia.org/wiki/WebAssembly", "WebAssembly - Wikipedia"],
@@ -2524,6 +2824,13 @@ async function boot() {
       d.readerOn = false;
       d.readerOrig = null;
       if (btnReader) btnReader.setAttribute("aria-pressed", "false");
+      d.loadGen = (d.loadGen || 0) + 1;
+      d.jsState = {};
+      d.jsFetchCache = {};
+      d.jsLastApplyJson = null;
+      d.jsClickKeys = [];
+      d.jsBooted = false;
+      d.jsBooting = false;
       d.src = orig.src;
       d.title = orig.title;
       d.themed = orig.themed;
@@ -2547,6 +2854,13 @@ async function boot() {
     d.readerOrig = { src: d.src, title: d.title, themed: d.themed, url: d.url, base: d.base, scrollY: S.scrollY };
     d.readerOn = true;
     if (btnReader) btnReader.setAttribute("aria-pressed", "true");
+    d.loadGen = (d.loadGen || 0) + 1;
+    d.jsState = {};
+    d.jsFetchCache = {};
+    d.jsLastApplyJson = null;
+    d.jsClickKeys = [];
+    d.jsBooted = false;
+    d.jsBooting = false;
     d.src = r.html;
     d.title = r.title ? `${r.title} (Reader)` : d.title;
     d.themed = true;
@@ -3701,7 +4015,7 @@ async function boot() {
       S.osStatus = W.callJson("browser_os_status_json", []);
     }
     return S.osStatus || {
-      ok: true, version: "12.0", lean4_theorems: 444, security_assertions: 731, anet5: true, bm25_omnibox: true,
+      ok: true, version: "13.0", lean4_theorems: 490, security_assertions: 816, anet5: true, bm25_omnibox: true,
       wal_format: "ADML-v1", wasm_profile: wasmProfile,
       aosn1_backend: 3, aosd1_confined: true,
       codecs: ["jpeg", "png", "gif", "webp-lossless", "bmp", "svg", "wav-pcm", "flac-pcm", "pdf", "zstd", "brotli", "gzip"],
@@ -3711,14 +4025,14 @@ async function boot() {
   function renderShieldBanner(os) {
     if (!dtShield) return;
     const chips = [
-      `AlienBrowser v${os.version ?? "12.0"}`,
+      `AlienBrowser v${os.version ?? "13.0"}`,
       os.anet5 !== false ? "ANET-5 + AOSN1 #3" : `AOSN1 Backend #${os.aosn1_backend ?? 3}`,
       os.aosd1_confined !== false ? "AOSD1 Tab SUB Confined" : "AOSD1 Unconfined",
-      `${os.lean4_theorems ?? 444} Lean 4 Proofs`,
-      `${os.security_assertions ?? 731} Security Assertions`,
+      `${os.lean4_theorems ?? 490} Lean 4 Proofs`,
+      `${os.security_assertions ?? 816} Security Assertions`,
       os.bm25_omnibox !== false ? "BM25 Omnibox" : "Omnibox",
-      `${os.wal_format ?? "ADML-v1"} WAL`,
-      os.wasm_profile === "lean-web" ? "Lean Split Wasm32" : "Full Wasm32",
+      `${os.wal_format ?? "ADML-v1"} WAL + ADMC v1`,
+      os.wasm_tier === "3-tier-lazy" ? `3-Tier Lazy Wasm32 (JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})` : "Full Wasm32",
     ];
     dtShield.textContent = "";
     for (const c of chips) {
@@ -3727,6 +4041,49 @@ async function boot() {
       sp.textContent = c;
       dtShield.appendChild(sp);
     }
+  }
+
+  const dtReplForm = $("dt-repl-form");
+  const dtReplInput = $("dt-repl-input");
+  if (dtReplForm && dtReplInput) {
+    dtReplForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const expr = dtReplInput.value.trim();
+      const d = S.doc;
+      if (!expr || !d || d.kind !== "html" || d.streaming) return;
+      const gen = d.loadGen || 0;
+      if (S.doc !== d || (d.loadGen || 0) !== gen) return;
+      try {
+        const JW = await loadJsWasm();
+        if (S.doc !== d || (d.loadGen || 0) !== gen) return;
+        if (!JW || !JW.e.browser_js_eval_repl_json) return;
+        const htmlBytes = capBytes(TE.encode(d.src || ""), MAX_DOC_BYTES);
+        const r = JW.withStrings([htmlBytes, d.base || d.url || "", JSON.stringify(d.jsState || {}), expr],
+          (h, u, st, ex) => JW.callJson("browser_js_eval_repl_json", [...h, ...u, ...st, ...ex]));
+        if (S.doc !== d || (d.loadGen || 0) !== gen) return;
+        if (r) {
+          const nextState = r.state || d.jsState || {};
+          const line = `${expr} => ${r.value ?? ""}`;
+          const pre = $("dt-console");
+          if (pre) pre.textContent = pre.textContent === "(no console output)" ? line : `${pre.textContent}\n${line}`;
+          if (r.ok && W.e.browser_web_apply_js_state_json) {
+            const payload = JSON.stringify({ state: nextState, logs: r.logs || [], scripts_ran: 1, click_keys: d.jsClickKeys || [], default_prevented: false });
+            const applied = W.withStrings([payload], (p) => W.callJson("browser_web_apply_js_state_json", [...p]));
+            if (applied && applied.ok) {
+              d.jsState = nextState;
+              d.jsLastApplyJson = payload;
+              repaint();
+            }
+          } else if (r.ok) {
+            d.jsState = nextState;
+          }
+          dtReplInput.value = "";
+          updateDevtools();
+        }
+      } catch (err) {
+        showSubPill(`JS REPL error: ${err.message || err}`, 2000);
+      }
+    });
   }
 
   function updateDevtools() {

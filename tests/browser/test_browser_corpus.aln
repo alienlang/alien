@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 66-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 74-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -250,7 +250,10 @@
          (p (run-v11-corpus-56-58 p lims))
          (p (run-v12-corpus-59-61 p lims))
          (p (run-v12-corpus-62-64 p orig lims))
-         (p (run-v12-corpus-65-66 p lims)))
+         (p (run-v12-corpus-65-66 p lims))
+         (p (run-v13-corpus-67-69 p lims))
+         (p (run-v13-corpus-70-72 p lims))
+         (p (run-v13-corpus-73-74 p orig lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -1538,4 +1541,219 @@
                     (boxes-have-text? bs66 0 (len bs66) "CJK UAX #14")
                     (>= (boxes-link-count bs66 0 (len bs66) 0) 1)))
          (p (check ok66 "66-multilingual-rtl-cjk-table-grid-form-stress" p)))
+    p))
+
+;; V13 real-world corpus pages 67..69 (modal+badge z-index overlay, striped pseudo-selector table, docs callouts with ::before/::after & pre/text-decoration).
+(def- run-v13-corpus-67-69 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 67. Dashboard modal & badge overlay (position: relative + position: absolute + z-index layering)
+         (h67 (cat "<!doctype html><html><head><title>V13 Modal & Badge Overlay</title><style>"
+                   "body{background:#0d1117;color:#e6edf3;font-family:sans-serif;padding:16px}"
+                   ".panel{position:relative;background:#161b22;border:1px solid #30363d;padding:18px;border-radius:8px}"
+                   ".badge{position:absolute;top:8px;right:12px;z-index:10;background:#238636;color:#fff;padding:2px 8px}"
+                   ".modal{position:absolute;top:40px;left:48px;z-index:100;background:#21262d;border:1px solid #58a6ff;padding:12px}"
+                   "</style></head><body><h1>Deployments Dashboard</h1>"
+                   "<div class=\"panel\"><span class=\"badge\">LIVE</span>"
+                   "<p>Cluster eu-west-1 healthy (99.99% uptime).</p>"
+                   "<div class=\"modal\"><strong>Confirm Rollout</strong><p>Promote build v13.0 to 100% traffic.</p></div>"
+                   "</div></body></html>"))
+         (r67 (v8-corpus-run "https://dash.alien.dev/v13/modal" h67 t lims))
+         (pg67 (car r67))
+         (bs67 (we/webpage-boxes pg67))
+         ((sb67 !u8-vec) (r/buf-make 400 225))
+         (sb67p (we/web-paint-page! sb67 400 225 0 0 pg67 nil nil nil nil nil nil))
+         (ok67 (and (cdr r67)
+                    (equal (we/webpage-title pg67) "V13 Modal & Badge Overlay")
+                    (boxes-have-text? bs67 0 (len bs67) "Deployments Dashboard")
+                    (boxes-have-text? bs67 0 (len bs67) "Confirm Rollout")
+                    (buf-nonblank? sb67p 4 (* 400 225 4) (u8-vec-ref sb67p 0) (u8-vec-ref sb67p 1) (u8-vec-ref sb67p 2))
+                    (= (vs/sec-zindex-stack-ok 100 12 2) 1)
+                    (= (vs/sec-zindex-stack-ok 100001 12 2) 0)
+                    (= (vs/sec-zindex-stack-ok 10 12 33) 0)))
+         (p (check ok67 "67-dashboard-modal-badge-overlay-position-absolute-zindex" p0))
+
+         ;; 68. Striped data table with :nth-child(odd/even), :first-child, :last-child, [data-status=ok]
+         (h68 (cat "<!doctype html><html><head><title>V13 Striped Status Table</title><style>"
+                   "body{background:#fff;color:#111827;font-family:sans-serif;padding:16px}"
+                   "table{width:100%;border-collapse:collapse}th,td{border:1px solid #d1d5db;padding:6px}"
+                   "tr:nth-child(odd){background:#f9fafb}tr:nth-child(even){background:#ffffff}"
+                   "tr:first-child{font-weight:bold}tr:last-child{border-bottom:2px solid #111827}"
+                   "td[data-status=\"ok\"]{color:#15803d;font-weight:bold}</style></head><body>"
+                   "<h1>Service Health Matrix</h1>"
+                   "<table><tr><th>Service</th><th>Latency</th><th>Status</th></tr>"
+                   "<tr><td>edge-proxy</td><td>1.2 ms</td><td data-status=\"ok\">OK</td></tr>"
+                   "<tr><td>merkle-sync</td><td>2.4 ms</td><td data-status=\"ok\">OK</td></tr>"
+                   "<tr><td>wasm-sandbox</td><td>0.4 ms</td><td data-status=\"ok\">OK</td></tr>"
+                   "</table></body></html>"))
+         (r68 (v8-corpus-run "https://status.alien.dev/v13/table" h68 nil lims))
+         (bs68 (we/webpage-boxes (car r68)))
+         (ok68 (and (cdr r68)
+                    (equal (we/webpage-title (car r68)) "V13 Striped Status Table")
+                    (boxes-have-text? bs68 0 (len bs68) "Service Health Matrix")
+                    (boxes-have-text? bs68 0 (len bs68) "merkle-sync")
+                    (= (vs/sec-css-sel-pseudo-ok 24 6 0 0) 1)
+                    (= (vs/sec-css-sel-pseudo-ok 129 6 0 0) 0)))
+         (p (check ok68 "68-striped-table-nth-child-first-last-attr-selector" p))
+
+         ;; 69. Docs article with ::before/::after callout badges, white-space: pre, text-decoration
+         (h69 (cat "<!doctype html><html><head><title>V13 Docs Callouts & Preformatted Code</title><style>"
+                   "body{background:#fff;color:#0f172a;font-family:sans-serif;padding:16px}"
+                   ".callout{background:#eff6ff;border-left:4px solid #2563eb;padding:10px}"
+                   ".callout::before{content:\"NOTE: \";font-weight:bold;color:#1d4ed8}"
+                   ".callout::after{content:\" [verified]\";color:#475569}"
+                   ".code{white-space:pre;font-family:monospace;background:#f1f5f9;padding:8px}"
+                   ".u{text-decoration:underline}.strike{text-decoration:line-through}</style></head><body>"
+                   "<h1>Formal Kernel Notes</h1>"
+                   "<div class=\"callout\">All 490+ Lean 4 theorems pass with zero sorry.</div>"
+                   "<p><span class=\"u\">Active invariant</span> replaces <span class=\"strike\">legacy heuristic</span>.</p>"
+                   "<pre class=\"code\">let ok = sec_css_sel_pseudo_ok(16, 4, 12, 1);\nassert(ok == 1);</pre>"
+                   "</body></html>"))
+         (r69 (v8-corpus-run "https://docs.alien.dev/v13/callouts" h69 nil lims))
+         (bs69 (we/webpage-boxes (car r69)))
+         (ok69 (and (cdr r69)
+                    (equal (we/webpage-title (car r69)) "V13 Docs Callouts & Preformatted Code")
+                    (boxes-have-text? bs69 0 (len bs69) "Formal Kernel Notes")
+                    (boxes-have-text? bs69 0 (len bs69) "Active invariant")
+                    (= (vs/sec-css-sel-pseudo-ok 16 4 12 1) 1)
+                    (= (vs/sec-css-sel-pseudo-ok 16 4 12 2) 0)))
+         (p (check ok69 "69-docs-article-before-after-pre-text-decoration" p)))
+    p))
+
+;; V13 real-world corpus pages 70..72 (issue composer with textarea & submit/reset buttons, interactive filter app, async JSON/timer notification card).
+(def- run-v13-corpus-70-72 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 70. Issue composer with multi-line <textarea>, <button type="submit"> & <button type="reset">, focus controls
+         (h70 (cat "<!doctype html><html><head><title>V13 Issue Composer</title><style>"
+                   "body{background:#f8fafc;color:#0f172a;font-family:sans-serif;padding:16px}"
+                   "form{background:#fff;border:1px solid #cbd5e1;padding:14px;border-radius:8px}"
+                   "textarea{width:100%;height:96px;padding:8px;border:1px solid #94a3b8}"
+                   ".actions{display:flex;gap:8px;margin-top:10px}</style></head><body>"
+                   "<h1>New Issue Composer</h1>"
+                   "<form action=\"https://issues.alien.dev/create\" method=\"post\">"
+                   "<label for=\"title\">Title</label><input id=\"title\" name=\"title\" type=\"text\" value=\"Fix z-index stacking\">"
+                   "<label for=\"body\">Description</label>"
+                   "<textarea id=\"body\" name=\"body\" rows=\"4\" cols=\"48\">Steps to reproduce:\n1. Open modal\n2. Verify z-index clamp</textarea>"
+                   "<div class=\"actions\"><button type=\"submit\">Create Issue</button>"
+                   "<button type=\"reset\">Reset Form</button></div></form></body></html>"))
+         (r70 (v8-corpus-run "https://issues.alien.dev/new" h70 nil lims))
+         (bs70 (we/webpage-boxes (car r70)))
+         (ok70 (and (cdr r70)
+                    (equal (we/webpage-title (car r70)) "V13 Issue Composer")
+                    (boxes-have-text? bs70 0 (len bs70) "New Issue Composer")
+                    (boxes-have-text? bs70 0 (len bs70) "Create Issue")
+                    (boxes-have-text? bs70 0 (len bs70) "Reset Form")))
+         (p (check ok70 "70-issue-composer-textarea-submit-reset-focus" p0))
+
+         ;; 71. Interactive filter app using classList.toggle, dataset, document.querySelectorAll
+         (h71 (cat "<!doctype html><html><head><title>V13 Interactive Filter App</title><style>"
+                   "body{background:#fff;color:#111827;font-family:sans-serif;padding:16px}"
+                   ".chip{display:inline-block;padding:4px 10px;border:1px solid #cbd5e1;margin-right:6px}"
+                   ".active{background:#2563eb;color:#fff}</style></head><body>"
+                   "<h1>Package Filter</h1>"
+                   "<div id=\"chips\"><span id=\"chip0\" class=\"chip\" data-tag=\"core\">core</span>"
+                   "<span id=\"chip1\" class=\"chip\" data-tag=\"wasm\">wasm</span></div>"
+                   "<p id=\"filter-summary\">Waiting for filter...</p>"
+                   "<script>"
+                   "var cs = document.querySelectorAll('.chip');"
+                   "var el = document.getElementById('chip0');"
+                   "el.classList.toggle('active');"
+                   "var active = el.classList.contains('active');"
+                   "el.dataset.pkgTag = 'core';"
+                   "var tag = el.dataset.pkgTag;"
+                   "var out = document.getElementById('filter-summary');"
+                   "out.textContent = 'Filtered ' + cs.length + ' packages (active: ' + tag + ', toggled: ' + active + ')';"
+                   "</script></body></html>"))
+         (r71 (v8-corpus-run "https://pkg.alien.dev/v13/filter" h71 nil lims))
+         (bs71 (we/webpage-boxes (car r71)))
+         (ok71 (and (cdr r71)
+                    (equal (we/webpage-title (car r71)) "V13 Interactive Filter App")
+                    (boxes-have-text? bs71 0 (len bs71) "Package Filter")
+                    (boxes-have-text? bs71 0 (len bs71) "Filtered 2 packages (active: core, toggled: true)")))
+         (p (check ok71 "71-interactive-filter-classlist-dataset-queryselectorall" p))
+
+         ;; 72. Async notification card using JSON.parse/JSON.stringify, setTimeout, queueMicrotask
+         (h72 (cat "<!doctype html><html><head><title>V13 Async Notification Card</title><style>"
+                   "body{background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:16px}"
+                   ".card{background:#1e293b;border:1px solid #334155;padding:14px;border-radius:8px}</style></head><body>"
+                   "<h1>Async Sync Notifications</h1>"
+                   "<div class=\"card\"><p id=\"notif\">Pending...</p></div>"
+                   "<script>"
+                   "var d = JSON.parse('{\"rows\":12,\"status\":\"synced\"}');"
+                   "var s = JSON.stringify(d);"
+                   "var q = '';"
+                   "queueMicrotask(function(){ q = q + 'M'; });"
+                   "setTimeout(function(){"
+                   "  q = q + 'T';"
+                   "  var n = document.getElementById('notif');"
+                   "  n.textContent = 'Notification: ' + d.rows + ' ADMC rows ' + d.status + ' [' + q + '] ' + s;"
+                   "}, 0);"
+                   "</script></body></html>"))
+         (r72 (v8-corpus-run "https://notify.alien.dev/v13/async" h72 t lims))
+         (bs72 (we/webpage-boxes (car r72)))
+         (ok72 (and (cdr r72)
+                    (equal (we/webpage-title (car r72)) "V13 Async Notification Card")
+                    (boxes-have-text? bs72 0 (len bs72) "Notification: 12 ADMC rows synced [MT]")
+                    (boxes-have-text? bs72 0 (len bs72) "\"rows\":12")
+                    (boxes-have-text? bs72 0 (len bs72) "\"status\":\"synced\"")
+                    (= (vs/sec-js-async-fetch-ok 1 1 0 1) 1)
+                    (= (vs/sec-js-async-fetch-ok 33 1 0 1) 0)
+                    (= (vs/sec-js-async-fetch-ok 1 1 0 0) 0)
+                    (= (vs/sec-admc-wire-ok 128 12 12 1) 1)
+                    (= (vs/sec-admc-wire-ok 63 12 12 1) 0)
+                    (= (vs/sec-admc-wire-ok 128 12 12 0) 0)))
+         (p (check ok72 "72-async-notification-json-settimeout-queuemicrotask" p)))
+    p))
+
+;; V13 real-world corpus pages 73..74 (responsive SPA with @media/details/select/tooltip/localStorage, adversarial V13 stress page).
+(def- run-v13-corpus-73-74 ((p0 (pair i64 i64)) (orig u/Origin) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 73. Responsive SPA combining @media (max-width: 600px), <details>/<select>, position:absolute tooltip, and localStorage
+         (h73 (cat "<!doctype html><html><head><title>V13 Responsive SPA</title><style>"
+                   "body{background:#fff;color:#0f172a;font-family:sans-serif;padding:14px}"
+                   ".hdr{position:relative;padding:10px;background:#e2e8f0}"
+                   ".tip{position:absolute;top:6px;right:10px;z-index:20;background:#0f172a;color:#fff;padding:2px 6px}"
+                   "@media (max-width:600px){body{padding:6px}.tip{right:4px}}</style></head><body>"
+                   "<div class=\"hdr\"><h1>Responsive Settings SPA</h1><span class=\"tip\">Synced</span></div>"
+                   "<details open><summary>Sync Preferences</summary>"
+                   "<select name=\"mode\"><option value=\"auto\">Auto</option><option value=\"manual\">Manual</option></select>"
+                   "</details><p id=\"spa-out\">Idle</p>"
+                   "<script>try{localStorage.setItem('spa_v13','ready');}catch(e){}"
+                   "var el = document.getElementById('spa-out'); if (el) { el.textContent = 'SPA ready (mobile+desktop)'; }"
+                   "</script></body></html>"))
+         (r73 (v8-corpus-run "https://spa.alien.dev/v13" h73 nil lims))
+         (pg73-mob (we/web-load-page "https://spa.alien.dev/v13" h73 375 667 nil nil nil nil nil nil nil lims))
+         (bs73 (we/webpage-boxes (car r73)))
+         (st73-ok (match (bstor/storage-kv-set (bstor/storage-new) orig orig (lim/CAP-STORAGE) 262144 "spa_v13" "ready")
+                    ((res/Err _) nil)
+                    ((res/Ok s1)
+                     (match (bstor/storage-kv-get s1 orig orig (lim/CAP-STORAGE) "spa_v13")
+                       ((res/Ok v) (equal v "ready")) ((res/Err _) nil)))))
+         (ok73 (and (cdr r73) st73-ok
+                    (equal (we/webpage-title (car r73)) "V13 Responsive SPA")
+                    (boxes-have-text? bs73 0 (len bs73) "SPA ready (mobile+desktop)")
+                    (> (len (we/webpage-boxes pg73-mob)) 0)
+                    (= (vs/sec-zindex-stack-ok 20 8 1) 1)
+                    (= (vs/sec-webstorage-quota-ok 1 12 7 5 0) 1)))
+         (p (check ok73 "73-responsive-spa-media-details-select-tooltip-localstorage" p0))
+
+         ;; 74. Adversarial real-world stress page (deep nested z-index, hostile ::before url(...), bogus :nth-child, oversized textarea, malformed <template>)
+         (big-ta-chunk "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (big-ta (cat big-ta-chunk big-ta-chunk big-ta-chunk big-ta-chunk big-ta-chunk big-ta-chunk big-ta-chunk big-ta-chunk))
+         (h74 (cat "<!doctype html><html><head><title>V13 Adversarial Stress</title><style>"
+                   ".z1{position:absolute;z-index:999999999}.z2{position:absolute;z-index:-999999999}"
+                   ".evil::before::before{content:url(javascript:alert(1))}"
+                   "li:nth-child(0n+999999999){color:red}</style></head><body>"
+                   "<h1>Adversarial Stress Page</h1>"
+                   "<div class=\"z1\"><div class=\"z2\"><div class=\"z1\"><p class=\"evil\">Bounded render ok</p></div></div></div>"
+                   "<ul><li>Item 1</li><li>Item 2</li></ul>"
+                   "<textarea>" big-ta big-ta "</textarea>"
+                   "<template><div><span>unclosed template payload</template>"
+                   "</body></html>"))
+         (r74 (v8-corpus-run "https://hostile.alien.dev/v13/stress" h74 nil lims))
+         (bs74 (we/webpage-boxes (car r74)))
+         (ok74 (and (cdr r74)
+                    (equal (we/webpage-title (car r74)) "V13 Adversarial Stress")
+                    (boxes-have-text? bs74 0 (len bs74) "Adversarial Stress Page")
+                    (= (vs/sec-zindex-stack-ok 99999999 4097 33) 0)
+                    (= (vs/sec-admc-wire-ok 300000 5000 5000 0) 0)
+                    (= (vs/sec-js-async-fetch-ok 64 128 16 0) 0)
+                    (= (vs/sec-css-sel-pseudo-ok 200 100 512 2) 0)))
+         (p (check ok74 "74-adversarial-stress-zindex-pseudo-nth-textarea-template" p)))
     p))

@@ -1,30 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 302" width="390" height="302" role="img" aria-label="AlienBrowser: Tab Isolation Recycle">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 340" width="390" height="340" role="img" aria-label="AlienBrowser: Tab Isolation Recycle">
   <title>AlienBrowser: Tab Isolation Recycle</title>
-  <desc>20-domain AlienOS DRAIN_SLOT recycle vs Bun/Node VM contexts and C/Rust OS processes.</desc>
+  <desc>20-domain AlienOS DRAIN_SLOT idle (0q) and drained (2q) recycle alongside Bun/Node VM contexts and C/Rust OS process baselines.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
-  <rect x="2.0" y="2.0" width="382.0" height="298.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="2.0" y="2.0" width="382.0" height="336.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">AlienBrowser: Tab Isolation Recycle</text>
-  <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Linear scale · Lower is better · Crash/respawn</text>
-  <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#f0f6fc">AlienOS (20-domain)</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">86 us</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Linear scale · Lower is better · os_ref vs OS/VM</text>
+  <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#f0f6fc">AlienOS idle (0q)</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">7 us</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="79.0" width="59.8" height="11.0" rx="4" fill="#2dd4bf"/>
-  <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#94a3b8">Bun (vm ctx)</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">124 us</text>
+  <rect x="16.0" y="79.0" width="4.9" height="11.0" rx="4" fill="#2dd4bf"/>
+  <text x="16.0" y="110.0" font-size="14.5" font-weight="700" fill="#f0f6fc">AlienOS drained (2q)</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">165 us</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="117.0" width="86.2" height="11.0" rx="4" fill="#38bdf8"/>
-  <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#94a3b8">C11 (fork/wait)</text>
-  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">125 us</text>
+  <rect x="16.0" y="117.0" width="114.8" height="11.0" rx="4" fill="#5eead4"/>
+  <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#94a3b8">Bun (VM ctx baseline)</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">124 us</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="155.0" width="86.9" height="11.0" rx="4" fill="#94a3b8"/>
-  <text x="16.0" y="186.0" font-size="14.5" font-weight="600" fill="#94a3b8">Node.js (vm ctx)</text>
-  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">509 us</text>
+  <rect x="16.0" y="155.0" width="86.2" height="11.0" rx="4" fill="#38bdf8"/>
+  <text x="16.0" y="186.0" font-size="14.5" font-weight="600" fill="#94a3b8">C11 (OS fork baseline)</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">125 us</text>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#818cf8"/>
-  <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust (process)</text>
+  <rect x="16.0" y="193.0" width="86.9" height="11.0" rx="4" fill="#94a3b8"/>
+  <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust (OS proc baseline)</text>
   <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">378 us</text>
   <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="231.0" width="262.9" height="11.0" rx="4" fill="#f59e0b"/>
-  <rect x="16.0" y="256.0" width="354.0" height="30.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">#1: 1.4x Bun · 4.4x Rust</text>
+  <text x="16.0" y="262.0" font-size="14.5" font-weight="600" fill="#94a3b8">Node.js (VM ctx baseline)</text>
+  <text x="370.0" y="262.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">509 us</text>
+  <rect x="16.0" y="269.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="269.0" width="354.0" height="11.0" rx="4" fill="#818cf8"/>
+  <rect x="16.0" y="294.0" width="354.0" height="30.0" rx="6" fill="#21262d" stroke="#30363d" stroke-width="0.9"/>
+  <text x="193.0" y="313.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#94a3b8">os_ref 20-domain DRAIN_SLOT · idle vs loaded</text>
 </svg>
