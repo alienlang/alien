@@ -357,7 +357,12 @@
     (check "GET non-slash with space matches 505" (fx= (funcall parse "GET x y HTTP/1.1\r\nHost: x\r\n\r\n") -505))
     (check "GET HTTP/1.0 no host ok" (fx= (funcall parse "GET / HTTP/1.0\r\n\r\n") 2))
     (check "POST / HTTP/1.1 ok" (fx= (funcall parse "POST / HTTP/1.1\r\nHost: x\r\n\r\n") 1))
-    (check "GET trailing space after ver rejected" (fx= (funcall parse "GET /a HTTP/1.1 \r\nHost: x\r\n\r\n") -505))))
+    (check "GET trailing space after ver rejected" (fx= (funcall parse "GET /a HTTP/1.1 \r\nHost: x\r\n\r\n") -505))
+    (check "GET 14B triple space rejected 400" (fx= (funcall parse "GET   HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+    (check "GET bare CR in target rejected 400" (fx= (funcall parse "GET /a\r HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+    (check "GET bare LF in target rejected 400" (fx= (funcall parse "GET /a\n/b HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+    (check "GET bad pct plus space matches 505" (fx= (funcall parse "GET /a%ZZ b HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+    (check "GET bare CR plus space matches 505" (fx= (funcall parse "GET /a\r b HTTP/1.1\r\nHost: x\r\n\r\n") -505))))
 
 ;; Route outcome as a comparable string: hit id and params, 404, or 405 with Allow.
 (def- route-str ((o wr/RouteOutcome)) -> str
