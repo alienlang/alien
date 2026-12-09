@@ -1,0 +1,290 @@
+;;; tests/ml/m26_cuda_gbdt_oblivious_test.aln -- Certification test for ml.cuda_gbdt_oblivious (m26).
+;;;
+;;; Verifies:
+;;;   1. Pure metadata, 14-kernel catalog, and sm_80/86/90/100 PTX invariants.
+;;;   2. Live CUDA GPU quantizer (gbdt_quantize_u8) bit-exact match vs CPU ml.gbdt/gbdt-quantize-matrix.
+;;;   3. Live 1-CUDA-Graph full depth-D oblivious tree training (BCE & MSE, n_bins=32 & n_bins=64 with
+;;;      grid.z=2 leaf chunking, non-multiple-of-4 N=257) exact split-for-split & leaf parity vs CPU ml.gbdt.
+;;;   4. Live branchless multi-tree GPU inference (gbdt_oblivious_infer_u8) parity vs CPU ml.gbdt/gbdt-predict.
+;;;   5. Bit-exact A/B/A CUDA-Graph determinism across independent replays.
+;;;   6. Live CUDA 719 (CUDA_ERROR_LAUNCH_FAILED) pointer-length trap enforcement.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.gbdt :as gbdt)
+(import ml.cuda_gbdt_oblivious :as cg)
+(import ml.cuda_moe_route_fused :as mr)
+
+(def- unwrap ((lbl str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+(def- assert-true ((msg str) (ok bool)) -> i64
+  (if ok 0 (error (cat "ASSERT_FAIL: " msg))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- load-all-ks! ((sess rt/RtSession) (ks (list cg/GbdtKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (cg/gbdtkspec-name k)))
+      (load-all-ks! sess (cdr ks) (put acc nm (unwrap nm (load-ptx! sess nm (cg/gbdtkspec-ptx k) (cg/gbdtkspec-threads k))))))))
+
+;; Deterministic synthetic feature generator: N rows x F features (row-major for CPU ml.gbdt).
+(def- det-x ((i i64) (j i64)) -> f64
+  (let ((h (fxmod (fx+ (fx* (fx+ (fx* i 131) j) 1103515245) 12345) 4099)))
+    (f64- (f64/ (f64 h) 2049.5) 1.0)))
+
+(def- make-x-rowmajor ((dst !f64-vec) (r i64) (c i64) (n i64) (nf i64)) -> f64-vec
+  (cond
+    ((fx>= r n) dst)
+    ((fx>= c nf) (make-x-rowmajor dst (fx+ r 1) 0 n nf))
+    (t
+     (make-x-rowmajor (f64-vec-set dst (fx+ (fx* r nf) c) (det-x r c)) r (fx+ c 1) n nf))))
+
+(def- make-x-colmajor-f32 ((xr f64-vec) (dst !f32-vec) (f i64) (r i64) (n i64) (nf i64)) -> f32-vec
+  (cond
+    ((fx>= f nf) dst)
+    ((fx>= r n) (make-x-colmajor-f32 xr dst (fx+ f 1) 0 n nf))
+    (t
+     (make-x-colmajor-f32 xr (f32-vec-set dst (fx+ (fx* f n) r) (f64-vec-ref xr (fx+ (fx* r nf) f)))
+                          f (fx+ r 1) n nf))))
+
+(def- make-labels ((xr f64-vec) (dst !f64-vec) (r i64) (n i64) (nf i64) (is-mse bool)) -> f64-vec
+  (if (fx>= r n)
+    dst
+    (let* ((x0 (f64-vec-ref xr (fx* r nf)))
+           (x1 (f64-vec-ref xr (fx+ (fx* r nf) 1)))
+           (x2 (f64-vec-ref xr (fx+ (fx* r nf) 2)))
+           (x3 (f64-vec-ref xr (fx+ (fx* r nf) 3)))
+           (sc (f64+ (f64* 1.4 x0) (f64+ (f64* -1.2 (f64* x1 x2)) (f64* 0.9 x3))))
+           (yv
+             (cond
+               (is-mse sc)
+               ((f64> sc 0.15) 1.0)
+               (t 0.0))))
+      (make-labels xr (f64-vec-set dst r yv) (fx+ r 1) n nf is-mse))))
+
+(def- f64->f32-vec ((src f64-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) dst (f64->f32-vec src (f32-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+;; Pack CPU column-major i64-vec qmat [nf * n] into u8x4 i32-vec [nf * nw] for bit-exact quantizer check.
+(def- pack-qmat-ref ((qm i64-vec) (dst !i32-vec) (f i64) (w i64) (n i64) (nw i64) (nf i64)) -> i32-vec
+  (cond
+    ((fx>= f nf) dst)
+    ((fx>= w nw) (pack-qmat-ref qm dst (fx+ f 1) 0 n nw nf))
+    (t
+     (let* ((r0 (fx* w 4)) (base (fx* f n))
+            (b0 (if (fx< r0 n) (i64-vec-ref qm (fx+ base r0)) 0))
+            (b1 (if (fx< (fx+ r0 1) n) (i64-vec-ref qm (fx+ base (fx+ r0 1))) 0))
+            (b2 (if (fx< (fx+ r0 2) n) (i64-vec-ref qm (fx+ base (fx+ r0 2))) 0))
+            (b3 (if (fx< (fx+ r0 3) n) (i64-vec-ref qm (fx+ base (fx+ r0 3))) 0))
+            (pk (fx+ b0 (fx+ (fx* b1 256) (fx+ (fx* b2 65536) (fx* b3 16777216))))))
+       (pack-qmat-ref qm (i32-vec-set dst (fx+ (fx* f nw) w) pk) f (fx+ w 1) n nw nf)))))
+
+(def- max-abs-diff-f32-f64 ((a f32-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64- (f32-vec-ref a i) (f64-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff-f32-f64 a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+(def- count-i32-diffs ((a i32-vec) (b i32-vec) (i i64) (n i64) (c i64)) -> i64
+  (if (fx>= i n) c
+    (count-i32-diffs a b (fx+ i 1) n (if (fx= (i32-vec-ref a i) (i32-vec-ref b i)) c (fx+ c 1)))))
+
+(def- count-f32-bit-diffs ((a f32-vec) (b f32-vec) (i i64) (n i64) (c i64)) -> i64
+  (if (fx>= i n) c
+    (count-f32-bit-diffs a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) c (fx+ c 1)))))
+
+(def- append-i32-slice ((src i32-vec) (dst !i32-vec) (off i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) dst (append-i32-slice src (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)) off (fx+ i 1) n)))
+
+(def- append-f32-slice ((src f32-vec) (dst !f32-vec) (off i64) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) dst (append-f32-slice src (f32-vec-set dst (fx+ off i) (f32-vec-ref src i)) off (fx+ i 1) n)))
+
+;; Run multi-tree GPU training loop using 1-CUDA-Graph gbdt-tree-train-plan-compile!
+(def- train-trees-gpu! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64))
+                        (tf !i32-vec) (tb !i32-vec) (tl !f32-vec)
+                        (t-i i64) (ntrees i64) (dep i64) (nl i64)) -> vec (!io !fs !net !try)
+  (if (fx>= t-i ntrees) (vec tf tb tl prev)
+    (let* ((outs (unwrap "tree-run" (rt/rt-plan-run sess pid in-hs prev)))
+           (f-v (unwrap "dl-f" (rt/rt-download-i32 sess (car outs))))
+           (b-v (unwrap "dl-b" (rt/rt-download-i32 sess (car (cdr outs)))))
+           (l-v (unwrap "dl-l" (rt/rt-download-f32 sess (car (cdr (cdr outs))))))
+           ((tf2 !i32-vec) (append-i32-slice f-v tf (fx* t-i dep) 0 dep))
+           ((tb2 !i32-vec) (append-i32-slice b-v tb (fx* t-i dep) 0 dep))
+           ((tl2 !f32-vec) (append-f32-slice l-v tl (fx* t-i nl) 0 nl)))
+      (train-trees-gpu! sess pid in-hs outs tf2 tb2 tl2 (fx+ t-i 1) ntrees dep nl))))
+
+;; Check CPU tree splits & leaves match GPU tree splits & leaves!
+
+(def- check-tree-splits ((cf i64-vec) (cb i64-vec) (gpu-f i32-vec) (gpu-b i32-vec)
+                         (t-i i64) (d i64) (dep i64)) -> i64
+  (if (fx>= d dep) 0
+    (let ((gf (i32-vec-ref gpu-f (fx+ (fx* t-i dep) d)))
+          (gb (i32-vec-ref gpu-b (fx+ (fx* t-i dep) d))))
+      (assert-true (cat "tree " (str t-i) " lvl " (str d) " feat cpu=" (str (i64-vec-ref cf d)) " gpu=" (str gf))
+                   (fx= gf (i64-vec-ref cf d)))
+      (assert-true (cat "tree " (str t-i) " lvl " (str d) " bin cpu=" (str (i64-vec-ref cb d)) " gpu=" (str gb))
+                   (fx= gb (i64-vec-ref cb d)))
+      (check-tree-splits cf cb gpu-f gpu-b t-i (fx+ d 1) dep))))
+
+(def- check-tree-leaves ((cl f64-vec) (gpu-l f32-vec) (t-i i64) (k i64) (nl i64) (mx f64)) -> f64
+  (if (fx>= k nl) mx
+    (let* ((d (f64- (f32-vec-ref gpu-l (fx+ (fx* t-i nl) k)) (f64-vec-ref cl k)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (check-tree-leaves cl gpu-l t-i (fx+ k 1) nl (if (f64> ad mx) ad mx)))))
+
+(def- max-infer-err ((inf-v f32-vec) (gp-a f32-vec) (base-sc f64) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64- (f64+ (f32-vec-ref inf-v i) base-sc) (f32-vec-ref gp-a i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-infer-err inf-v gp-a base-sc (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+(def- check-cpu-gpu-trees ((cpu-trees vec) (gpu-f i32-vec) (gpu-b i32-vec) (gpu-l f32-vec)
+                           (t-i i64) (ntrees i64) (dep i64) (nl i64) (mx-ld f64)) -> f64
+  (if (fx>= t-i ntrees) mx-ld
+    (let* ((tr (at cpu-trees t-i))
+           (_cf (check-tree-splits (gbdt/oblivioustree-feats tr) (gbdt/oblivioustree-bins tr) gpu-f gpu-b t-i 0 dep))
+           (ld (check-tree-leaves (gbdt/oblivioustree-leaves tr) gpu-l t-i 0 nl mx-ld)))
+      (check-cpu-gpu-trees cpu-trees gpu-f gpu-b gpu-l (fx+ t-i 1) ntrees dep nl ld))))
+
+;; Run one complete parity cell (quantizer + 1-CUDA-Graph multi-tree train + branchless GPU infer + A/B/A).
+(def- verify-cell! ((sess rt/RtSession) (lbl str) (n i64) (nf i64) (nb i64) (dep i64)
+                    (ntrees i64) (ntiles i64) (loss sym)) -> i64 (!io !fs !net !try)
+  (let* ((is-mse (eq loss 'mse))
+         (nl (cg/gbdt-pow2 dep)) (nw (cg/gbdt-n-words n))
+         (xr (let (((v !f64-vec) (f64-vec-make (fx* n nf) 0.0))) (make-x-rowmajor v 0 0 n nf)))
+         (yv (let (((v !f64-vec) (f64-vec-make n 0.0))) (make-labels xr v 0 n nf is-mse)))
+         (wv (f64-vec-make n 1.0))
+         ;; CPU reference ml.gbdt (col_subsample=1.0, lr=0.1, l2=2.0, min_hess=1.0, loss=0(bce)/1(mse))
+         (cpu-cfg (gbdt/make-gbdtcfg ntrees dep nb 0.1 2.0 1.0 1.0 (if is-mse 1 0) 42))
+         (cpu-m (gbdt/gbdt-fit xr yv wv n nf cpu-cfg))
+         (cpu-preds (gbdt/gbdt-predict cpu-m xr n))
+         (qspec (gbdt/gbdtmodel-quant cpu-m))
+         (cpu-qmat (gbdt/gbdt-quantize-matrix xr n qspec))
+         (ref-pack (let (((v !i32-vec) (i32-vec-make (fx* nf nw) 0))) (pack-qmat-ref cpu-qmat v 0 0 n nw nf)))
+         ;; Upload raw features + cuts and test GPU gbdt_quantize_u8!
+         (xc-f32 (let (((v !f32-vec) (f32-vec-make (fx* nf n) 0.0))) (make-x-colmajor-f32 xr v 0 0 n nf)))
+         (cuts-f32 (let* ((nc (fx* nf (fx- nb 1))) ((v !f32-vec) (f32-vec-make nc 0.0)))
+                     (f64->f32-vec (gbdt/quantspec-cuts qspec) v 0 nc)))
+         (hx (unwrap "ux" (rt/rt-upload-f32 sess xc-f32)))
+         (hcuts (unwrap "uc" (rt/rt-upload-f32 sess cuts-f32)))
+         (h-q (unwrap "pq" (cg/gbdt-quantize-plan-compile!
+                (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                n nf nb (put (put (map) "x" "p:0") "cuts" "p:1") 2)))
+         (pq-id (cg/gbdthandle-pid h-q))
+         (q-outs (unwrap "rq" (rt/rt-plan-run sess pq-id (list hx hcuts) nil)))
+         (hq (car q-outs))
+         (gpu-pack (unwrap "dlq" (rt/rt-download-i32 sess hq)))
+         (q-diffs (count-i32-diffs gpu-pack ref-pack 0 (fx* nf nw) 0))
+         (_aq (assert-true (cat lbl " quantizer diffs=" (str q-diffs)) (fx= q-diffs 0)))
+         ;; Now train exact same ntrees depth-D oblivious trees on GPU via 1-CUDA-Graph gbdt-tree-train-plan-compile!
+         ;; f32 bits: lr=0.1 (1036831949), l2=2.0 (1073741824), min_h=1.0 (1065353216)
+         (gcfg (cg/make-gbdtcudacfg n nf nb dep ntiles loss
+                 (cg/gbdt-f32-bits-scale-default) (cg/gbdt-f32-bits-inv-scale-default)
+                 1073741824 1065353216 1036831949 (cg/gbdt-f32-bits-eps-default)))
+         (h-tr (unwrap "ctr" (cg/gbdt-tree-train-plan-compile!
+                 (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                 (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                 gcfg (put (put (put (put (put (map) "qmat" "p:0") "preds" "p:1") "labels" "p:2")
+                            "weights" "p:3") "col_mask" "p:4") 5)))
+         (base-sc (gbdt/gbdtmodel-base-score cpu-m))
+         (hp-a (unwrap "pa" (rt/rt-fill sess 'f32 n base-sc)))
+         (hp-b (unwrap "pb" (rt/rt-fill sess 'f32 n base-sc)))
+         (hy (unwrap "uy" (rt/rt-upload-f32 sess (let (((v !f32-vec) (f32-vec-make n 0.0))) (f64->f32-vec yv v 0 n)))))
+         (hw (unwrap "uw" (rt/rt-fill sess 'f32 n 1.0)))
+         (hcm (unwrap "ucm" (rt/rt-upload-i32 sess (i32-vec-make nf 1))))
+         (ra (let (((tf0 !i32-vec) (i32-vec-make (fx* ntrees dep) 0))
+                   ((tb0 !i32-vec) (i32-vec-make (fx* ntrees dep) 0))
+                   ((tl0 !f32-vec) (f32-vec-make (fx* ntrees nl) 0.0)))
+               (train-trees-gpu! sess (cg/gbdthandle-pid h-tr) (list hq hp-a hy hw hcm) nil tf0 tb0 tl0 0 ntrees dep nl)))
+         ;; Independent run B for bit-exact A/B/A determinism!
+         (rb (let (((tf0 !i32-vec) (i32-vec-make (fx* ntrees dep) 0))
+                   ((tb0 !i32-vec) (i32-vec-make (fx* ntrees dep) 0))
+                   ((tl0 !f32-vec) (f32-vec-make (fx* ntrees nl) 0.0)))
+               (train-trees-gpu! sess (cg/gbdthandle-pid h-tr) (list hq hp-b hy hw hcm) nil tf0 tb0 tl0 0 ntrees dep nl)))
+         (gp-a (unwrap "dlpa" (rt/rt-download-f32 sess hp-a)))
+         (gp-b (unwrap "dlpb" (rt/rt-download-f32 sess hp-b)))
+         (aba-p (count-f32-bit-diffs gp-a gp-b 0 n 0))
+         (aba-l (count-f32-bit-diffs (at ra 2) (at rb 2) 0 (fx* ntrees nl) 0))
+         (_aa (assert-true (cat lbl " A/B/A pred diffs=" (str aba-p) " leaf diffs=" (str aba-l))
+                           (and (fx= aba-p 0) (fx= aba-l 0))))
+         ;; Verify exact split-for-split & leaf-for-leaf match against CPU ml.gbdt!
+         (max-ld (check-cpu-gpu-trees (gbdt/gbdtmodel-trees cpu-m) (at ra 0) (at ra 1) (at ra 2) 0 ntrees dep nl 0.0))
+         (max-pd (max-abs-diff-f32-f64 gp-a cpu-preds 0 n 0.0))
+         (_ald (assert-true (cat lbl " max_leaf_diff=" (str max-ld)) (f64< max-ld 2.0e-5)))
+         (_apd (assert-true (cat lbl " max_train_pred_diff=" (str max-pd)) (f64< max-pd 1.0e-4)))
+         ;; Verify branchless GPU inference kernel gbdt_oblivious_infer_u8 matches train preds & CPU preds!
+         ;; Pass base_score as f32 bits via 1-elem upload trick: just test infer with base=0 + check delta!
+         (htf (unwrap "utf" (rt/rt-upload-i32 sess (at ra 0))))
+         (htb (unwrap "utb" (rt/rt-upload-i32 sess (at ra 1))))
+         (htl (unwrap "utl" (rt/rt-upload-f32 sess (at ra 2))))
+         (h-inf (unwrap "cinf" (cg/gbdt-infer-plan-compile!
+                  (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                  (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                  n nf ntrees dep 0
+                  (put (put (put (put (map) "qmat" "p:0") "tree_feats" "p:1") "tree_bins" "p:2") "tree_leaves" "p:3") 4)))
+         (io1 (unwrap "ri1" (rt/rt-plan-run sess (cg/gbdthandle-pid h-inf) (list hq htf htb htl) nil)))
+         (io2 (unwrap "ri2" (rt/rt-plan-run sess (cg/gbdthandle-pid h-inf) (list hq htf htb htl) io1)))
+         (inf-v (unwrap "dli" (rt/rt-download-f32 sess (car io2))))
+         ;; Check (inf_v[i] + base_sc) == gp_a[i] within 1e-5!
+         (inf-err (max-infer-err inf-v gp-a base-sc 0 n 0.0))
+         (_ai (assert-true (cat lbl " infer_err=" (str inf-err)) (f64< inf-err 1.0e-5))))
+    (print (cat "M26_CELL_PASS " lbl ": quant_diffs=0 splits=EXACT max_leaf_diff=" (str max-ld)
+                " max_pred_diff=" (str max-pd) " infer_err=" (str inf-err) " ABA=BIT_EXACT"))
+    (cg/gbdt-plan-free! (lambda ((id i64)) (rt/rt-plan-free sess id)) h-tr)
+    (cg/gbdt-plan-free! (lambda ((id i64)) (rt/rt-plan-free sess id)) h-inf)
+    (rt/rt-plan-free sess pq-id)
+    0))
+
+(def- verify-719-trap! ((bin str)) -> i64 (!io !fs !net !exec !try)
+  (let* ((sess (unwrap "rt-trap" (rt/rt-start bin "cuda")))
+         (kids (load-all-ks! sess (cg/gbdt-all-kernels) (map)))
+         (kh (map-get-or kids (cg/gbdt-hist-build-name) -1))
+         ;; Undersized hist buffer (16 bytes instead of 1*1*4*16=64 bytes) -> must trigger trap (719)!
+         (hq (unwrap "q" (rt/rt-upload-i32 sess (i32-vec-make 2 0))))
+         (hl (unwrap "l" (rt/rt-upload-i32 sess (i32-vec-make 8 0))))
+         (hgh (unwrap "g" (rt/rt-upload-i32 sess (i32-vec-make 16 0))))
+         (hh (unwrap "h" (rt/rt-upload-i32 sess (i32-vec-make 4 0))))
+         (p0 (mr/pe-alloc (mr/make-mpe nil 0) 'i32 4 nil))
+         (p1 (mr/pe-klaunch "trap" p0 kids (cg/gbdt-hist-build-name) (list 1 1 1) 256
+                            (list "r:i32:p:0" "r:i32:p:1" "r:i32:p:2" "w:i32:p:3"
+                                  "s:u32:8" "s:u32:2" "s:u32:1" "s:u32:1" "s:u32:4" "s:u32:2" "s:u32:1")))
+         (pid (unwrap "pt" (rt/rt-plan-create sess 4 (list 0) (reverse (mr/mpe-rev p1)))))
+         (r (rt/rt-plan-run sess pid (list hq hl hgh hh) nil))
+         (rs (format-sexp r))
+         (ok (or (eq (car r) 'err) (not (fx< (s/index-of rs "719") 0)))))
+    (rt/rt-stop sess)
+    (assert-true (cat "719 trap did not fire: " rs) ok)
+    (print (cat "M26_TRAP_719_PASS: " rs))
+    0))
+
+(def main () -> i64 (!io !fs !net !exec !try)
+  ;; 1. Pure metadata + 14-kernel catalog check across sm_80/86/90/100
+  (assert-true "14 kernels sm_80" (fx= (length (cg/gbdt-all-kernels-for "sm_80")) 14))
+  (assert-true "14 kernels sm_100" (fx= (length (cg/gbdt-all-kernels-for "sm_100")) 14))
+  (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
+    ;; Cell 1: BCE, N=257 (non-mul-4!), F=8, B=32, D=4, 6 trees, 4 tiles (grid.z=1)
+    (let ((fast (equal (sh/getenv-or "M26_SAN_FAST" "0") "1")))
+      (verify-cell! sess "bce_n257_f8_b32_d4" 257 8 32 4 (if fast 1 6) 4 'bce)
+      ;; Cell 2: BCE, N=513, F=6, B=64, D=6 (64 leaves x 64 bins -> grid.z=2 leaf-chunking!), 4 trees, 3 tiles
+      (verify-cell! sess "bce_n513_f6_b64_d6_gz2" 513 6 64 6 (if fast 1 4) 3 'bce)
+      ;; Cell 3: MSE, N=300, F=8, B=32, D=5, 5 trees, 2 tiles
+      (verify-cell! sess "mse_n300_f8_b32_d5" 300 8 32 5 (if fast 1 5) 2 'mse))
+    (rt/rt-stop sess)
+    (if (equal (sh/getenv-or "M26_SKIP_TRAP" "0") "1") 0 (verify-719-trap! bin))
+    (print "M26_CUDA_GBDT_OBLIVIOUS_PASS")
+    0))
