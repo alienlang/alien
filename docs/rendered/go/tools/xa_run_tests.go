@@ -3050,6 +3050,14 @@ func xrtMtMlJobs(cfg any) any {
 			wd,
 			180,
 		),
+		xrtCmdJob(
+			"gc-los-nonmoving",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
 	}
 }
 
