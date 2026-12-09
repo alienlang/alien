@@ -257,6 +257,9 @@ int capstone_display_quarantined(void);
 int capstone_inp_try_pop(void *out32);
 int capstone_inp_arm_wait(unsigned d, void *out32);
 void capstone_inp_clear_waiter(unsigned d);
+#ifdef CAPSTONE_W1_TESTS
+void capstone_inp_test_inject_overflow(void);
+#endif
 
 /* ---- kcapstone.c ---- */
 _Noreturn void capstone_boot_stage1(void);
