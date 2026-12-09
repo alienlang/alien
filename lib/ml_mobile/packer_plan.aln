@@ -401,6 +401,14 @@
   (def- all-256-seen-p ((m (list i64))) -> bool
     (cond ((null m) t) ((not (fx= (car m) 4294967295)) nil) (t (all-256-seen-p (cdr m)))))
 
+  ;; True when newline (0x0A) and all printable ASCII (0x20..0x7E) single-byte ordinary tokens are seen
+  ;; (required for Family 3 SmolLM2, whose official checkpoint omits 21 rare/non-UTF-8 single bytes).
+  (def- smollm2-ascii-seen-p ((m (list i64))) -> bool
+    (and (fx= (fxand (car m) 1024) 1024)
+         (fx= (car (cdr m)) 4294967295)
+         (fx= (car (cdr (cdr m))) 4294967295)
+         (fx= (fxand (car (cdr (cdr (cdr m)))) 2147483647) 2147483647)))
+
   ;; Find index of ASCII space (32) in string s starting at i, or -1 if absent.
   (def- find-ascii-sp ((s str) (i i64) (n i64)) -> i64
     (cond ((fx>= i n) -1) ((fx= (byte s i) 32) i) (t (find-ascii-sp s (fx+ i 1) n))))
@@ -491,8 +499,10 @@
     -> (pair bool (pair i64 (pair i64 str)))
     (if (null toks)
       (cond
-        ((not (all-256-seen-p bmask))
+        ((and (fx<= fam 2) (not (all-256-seen-p bmask)))
          (cons nil (cons 0 (cons 0 "tokenizer missing one or more single-byte ordinary tokens (0..255)"))))
+        ((and (fx= fam 3) (not (smollm2-ascii-seen-p bmask)))
+         (cons nil (cons 0 (cons 0 "SmolLM2 tokenizer missing printable ASCII or newline single-byte ordinary token"))))
         ((fx> sp-cnt 1024)
          (cons nil (cons 0 (cons 0 "tokenizer exceeds 1024 special tokens"))))
         ((fx> sp-bytes 262144)
