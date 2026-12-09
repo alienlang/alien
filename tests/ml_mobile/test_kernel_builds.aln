@@ -37,6 +37,8 @@
         (cons "ext/ml_mobile/ampk_pool.c" "")
         (cons "ext/ml_mobile/ampk_open.c" "")
         (cons "ext/ml_mobile/ampk_ffi.c" "")
+        (cons "ext/ml_mobile/ampk_wasm.c" "")
+        (cons "ext/ml_mobile/ampk_wasi.c" "")
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
 ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
@@ -1805,7 +1807,7 @@
   (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
         (hot (mk-flags "" "MLM_UNITS"))
         (mk (read-file "Makefile"))
-        (want (list "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run" "ampk_sample" "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi"))
+        (want (list "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run" "ampk_sample" "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi" "ampk_wasm" "ampk_wasi"))
         (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c")
         (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c")
         (i8-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c"))
