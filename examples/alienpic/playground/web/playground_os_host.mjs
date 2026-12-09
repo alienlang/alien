@@ -252,6 +252,7 @@ export async function createAlienOsHost({
       let rc = Number(exp.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
       if (rc <= -17) {
         free(outPtr, cap);
+        outPtr = 0;
         cap = -rc - 1;
         outPtr = alloc(cap);
         if (!outPtr) throw new Error("ERR_OOM: AlienOS Wasm boot resize alloc failed");
@@ -274,6 +275,7 @@ export async function createAlienOsHost({
       let rc = Number(exp.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
       if (rc <= -17) {
         free(outPtr, cap);
+        outPtr = 0;
         cap = -rc - 1;
         outPtr = alloc(cap);
         if (!outPtr) throw new Error("ERR_OOM: AlienOS Wasm read resize alloc failed");
@@ -660,23 +662,32 @@ export async function createAlienOsHost({
         throw new Error(resv.error || "ERR_RESERVE");
       }
       const xferId = resv.output;
+      const xferBootId = bootId;
 
       // Step 2: Detach & stage transfer to target Worker; throw before commit calls ipc_abort_move cleanly!
       try {
         await onDetachPost(xferId, srcHandle);
       } catch (postErr) {
-        const ab = execAs(src, "ipc_abort_move", [xferId]);
-        if (ab.ok && typeof ab.output === "string") {
-          execAs(src, "mem_unmap", [ab.output]);
+        if (bootId === xferBootId) {
+          const ab = execAs(src, "ipc_abort_move", [xferId]);
+          if (ab.ok && typeof ab.output === "string") {
+            execAs(src, "mem_unmap", [ab.output]);
+          }
+          refreshSnapshot();
         }
-        refreshSnapshot();
+        try { await onDiscard?.(xferId); } catch {}
         throw postErr;
+      }
+
+      if (bootId !== xferBootId) {
+        try { await onDiscard?.(xferId); } catch {}
+        throw new Error("ERR_REBOOTED: kernel rebooted during IPC staging");
       }
 
       // Step 3: Commit detach inside Wasm kernel!
       const commit = execAs(src, "ipc_commit_detach", [xferId]);
       if (!commit.ok || commit.output?.outcome !== "committed") {
-        await onDiscard?.(xferId);
+        try { await onDiscard?.(xferId); } catch {}
         refreshSnapshot();
         throw new Error(commit.output?.error || commit.error || "ERR_QUARANTINED");
       }
@@ -691,7 +702,7 @@ export async function createAlienOsHost({
       const dstHandle = recvd.ok && typeof recvd.output === "string" ? recvd.output : null;
       if (!dstHandle || dstHandle.split("@")[0] !== expectedFid) {
         if (dstHandle) execAs(dst, "ipc_release_frame", [dstHandle]);
-        await onDiscard?.(xferId);
+        try { await onDiscard?.(xferId); } catch {}
         refreshSnapshot();
         throw new Error(recvd.error || `ERR_RECV: failed to receive frame ${expectedFid}`);
       }
@@ -699,8 +710,10 @@ export async function createAlienOsHost({
         const releaseResult = await onRelease(xferId, dstHandle);
         return { ok: true, seq, srcHandle, dstHandle, result: releaseResult };
       } finally {
-        execAs(dst, "ipc_release_frame", [dstHandle]);
-        refreshSnapshot();
+        if (bootId === xferBootId) {
+          execAs(dst, "ipc_release_frame", [dstHandle]);
+          refreshSnapshot();
+        }
       }
     });
     ipcLocks.set(dst, run.catch(() => {}));
@@ -715,6 +728,7 @@ export async function createAlienOsHost({
     }
     const prev = crashLocks.get(dom) || Promise.resolve();
     const run = prev.then(async () => {
+      const crashBootId = bootId;
       const begin = execAs("init", "domain_begin_crash", [dom]);
       if (!begin.ok) {
         refreshSnapshot();
@@ -728,7 +742,20 @@ export async function createAlienOsHost({
       }
 
       if (hostRespawnFn) {
-        await hostRespawnFn({ phase: "crash", dom, newGen });
+        try {
+          await hostRespawnFn({ phase: "crash", dom, newGen });
+        } catch (e) {
+          if (bootId !== crashBootId) {
+            return { ok: false, error: "ERR_REBOOTED: kernel rebooted during crash callback" };
+          }
+          execAs("init", "domain_fail", [dom]);
+          refreshSnapshot();
+          return { ok: false, outcome: "FAILED", error: String(e?.message || e) };
+        }
+      }
+
+      if (bootId !== crashBootId) {
+        return { ok: false, error: "ERR_REBOOTED: kernel rebooted before recovery" };
       }
 
       const rec = execAs("init", "domain_begin_recovery", [dom]);
@@ -745,9 +772,16 @@ export async function createAlienOsHost({
           await hostRespawnFn({ phase: "recover", dom, newGen });
         }
       } catch (e) {
+        if (bootId !== crashBootId) {
+          return { ok: false, error: "ERR_REBOOTED: kernel rebooted during recovery callback" };
+        }
         execAs("init", "domain_fail", [dom]);
         refreshSnapshot();
         return { ok: false, outcome: "FAILED", error: String(e?.message || e) };
+      }
+
+      if (bootId !== crashBootId) {
+        return { ok: false, error: "ERR_REBOOTED: kernel rebooted before finish_respawn" };
       }
 
       const fin = execAs("init", "domain_finish_respawn", [dom]);

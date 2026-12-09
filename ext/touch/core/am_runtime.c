@@ -1324,13 +1324,13 @@ int am_app_commit(AmApp *app, uint64_t token) {
         am_app_leave(app);
         return AM_ERR_INVALID;
     }
+    app->committed_measure_env_gen = t->measure_env_gen;
+    app->committed_vp = t->vp;
     if (t->tree_changed) {
         app->tree_active ^= 1U;
         app->has_tree = true;
         app->committed_view_epoch = t->staged_view_epoch;
         app->committed_frame_seq = t->staged_frame_seq;
-        app->committed_measure_env_gen = t->measure_env_gen;
-        app->committed_vp = t->vp;
         if (t->is_full_reset) app->force_full_reset = false;
     }
     if (t->state_changed) {

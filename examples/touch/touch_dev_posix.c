@@ -472,6 +472,7 @@ static int bridge(unsigned port, const char *source) {
     while ((command = getchar()) != EOF) {
         if (command == 'r') {
             managed = true;
+            if (peer >= 0) { close(peer); peer = -1; }
             peer = accept_peer(listener, 2000);
             first_challenge = peer >= 0 && transfer(peer, nonces, AM_RELOAD_NONCE_BYTES, false, 500);
             puts(first_challenge ? "ready" : "unavailable");
@@ -1417,12 +1418,14 @@ static void http_send_all(int fd, const char *status, const char *ctype,
     size_t off = 0;
     while (off < (size_t)n) {
         ssize_t w = send(fd, hdr + off, (size_t)n - off, 0);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return;
         off += (size_t)w;
     }
     off = 0;
     while (off < body_len) {
         ssize_t w = send(fd, body + off, body_len - off, 0);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return;
         off += (size_t)w;
     }
@@ -1433,9 +1436,22 @@ static void handle_devtools_client(int cfd, const char *html_path, const char *j
     tv.tv_sec = 2;
     tv.tv_usec = 0;
     (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     char req[1024];
-    ssize_t got = recv(cfd, req, sizeof(req) - 1U, 0);
-    if (got <= 0) return;
+    size_t got = 0;
+    bool got_line = false;
+    while (got < sizeof(req) - 1U) {
+        ssize_t r = recv(cfd, req + got, sizeof(req) - 1U - got, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+        req[got] = '\0';
+        if (strstr(req, "\r\n") != NULL) {
+            got_line = true;
+            break;
+        }
+    }
+    if (!got_line) return;
     req[got] = '\0';
     if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /index.html ", 16) == 0) {
         size_t len = 0;
@@ -1460,8 +1476,11 @@ static void handle_devtools_client(int cfd, const char *html_path, const char *j
     } else if (strncmp(req, "POST /api/scrub?turn=", 21) == 0) {
         const char *p = req + 21;
         char *ep = NULL;
-        unsigned long turn = strtoul(p, &ep, 10);
-        if (ep == p || (*ep != ' ' && *ep != '&' && *ep != '\r' && *ep != '\n') || turn >= 64UL) {
+        errno = 0;
+        bool has_digit = (*p >= '0' && *p <= '9');
+        unsigned long turn = has_digit ? strtoul(p, &ep, 10) : 64UL;
+        if (!has_digit || errno == ERANGE || ep == p ||
+            (*ep != ' ' && *ep != '&' && *ep != '\r' && *ep != '\n') || turn >= 64UL) {
             const char *e = "{\"error\":\"invalid turn\"}\n";
             http_send_all(cfd, "400 Bad Request", "application/json", (const uint8_t *)e, strlen(e));
         } else {
