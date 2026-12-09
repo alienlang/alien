@@ -1,21 +1,24 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v7
+;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v8
 ;;; All 4 Companion Mobile Pillars Wired Live End-to-End (0 B Core Bloat):
 ;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
 ;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a vision AMPK v1 container
-;;;                   (PLAN + MEMPLAN + Q8_0 weights), PLUS Wave 2 Track 2+3 multi-arch
-;;;                   Llama 3.2 (llama-bpe merges + Region-1 special tokens) AND Qwen3
-;;;                   (qwen2 pre-tokenizer + Q/K HEAD_RMSNORM + NeoX RoPE + user-defined
-;;;                   special tokens) GGUF->AMPK packages for live byte-level BPE
-;;;                   ampk_ffi_tokenize_utf8 + ampk_ffi_decode_bits execution.
+;;;                   (PLAN + MEMPLAN + Q8_0 weights), PLUS 3 live GGUF->AMPK text families:
+;;;                   Llama 3.2 (llama-bpe merges + Region-1 specials), Qwen3 (qwen2 BPE +
+;;;                   Q/K HEAD_RMSNORM + NeoX RoPE + USER_DEFINED specials), AND Family 3
+;;;                   SmolLM2 sparse single-byte BPE (dropping absent rare bytes 0x04/0xF1
+;;;                   before BPE while keeping printable ASCII + newline).
 ;;;   3. db_mobile    (touch.bridge.db.v1): ADML v1 WAL crash recovery (log.aln), SimFs reboot open
 ;;;                   (store.aln), Wave 1 AQL query/group (query.aln), reactive live-query SHA-256
-;;;                   dedup (live.aln), 120-bit Merkle sync tree (sync_tree.aln), PLUS 2-device
-;;;                   requester/responder Merkle sync over binary ADMC v1 wire packets (sync_codec.aln)!
+;;;                   dedup (live.aln), 120-bit Merkle sync tree (sync_tree.aln), 2-device
+;;;                   requester/responder Merkle sync over binary ADMC v1 wire packets (sync_codec.aln),
+;;;                   PLUS Module #20 immutable ADMF/ADMD search segments (search_seg.aln) and
+;;;                   Wave 5 opt-in local HNSW ADMV vector sidecar + hybrid RRF ranking (vector.aln)!
 ;;;   4. audio_rt     (touch.bridge.audio.v1): emits freestanding C11 48 kHz stereo shutter DSP
 ;;;                   (gain_kernel.aln), certified stereo lookahead comp+limiter adsp_w6_comp_lim
 ;;;                   (kernels_w2), certified 8-section stereo biquad with 64-frame dual-instance
-;;;                   bank crossfade adsp_w1_biquad8 (kernels_w1), AND Wave 2 Slice 4b graph-level
-;;;                   delayed feedback cycle adsp_studio_delay_fb (graph/lower/emit_c11) plus
+;;;                   bank crossfade adsp_w1_biquad8 (kernels_w1), Wave 2 Slice 4b graph-level
+;;;                   delayed feedback cycle adsp_studio_delay_fb (C11 + Wave 2 Slice 5 LICM
+;;;                   opt_licm.aln + zero-import audited Wasm32 SIMD128 emit_wasm.aln), plus
 ;;;                   Web AudioWorklet glue check (ext/audio_rt/web/).
 ;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photo_0.jpg via
 ;;;                   pure-Alien lib/jpeg.aln, resizes to 64x64 RGBA via lib/image.aln, and verifies
@@ -45,12 +48,19 @@
 (import db_mobile.sync_tree :as fpt)
 (import db_mobile.sync :as sy)
 (import db_mobile.sync_codec :as syc)
+(import db_mobile.search :as dbsrch)
+(import db_mobile.search_seg :as dbsseg)
+(import db_mobile.vector :as dbvec)
 (import audio_rt.gain_kernel :as agk)
 (import audio_rt.graph :as agr)
 (import audio_rt.lower :as alw)
+(import audio_rt.ir :as air)
+(import audio_rt.sched :as asch)
+(import audio_rt.opt_licm :as alicm)
 (import audio_rt.kernels_w1 :as ak1)
 (import audio_rt.kernels_w2 :as ak2)
 (import audio_rt.emit_c11 :as ac11)
+(import audio_rt.emit_wasm :as awasm)
 (import jpeg :as jpeg)
 (import image :as img)
 (import webp_lossless :as webp)
@@ -241,6 +251,72 @@
            (packed (if (null hdr) (cons nil "nil hdr") (pp/pack-gguf-llama hdr fetch nil 1 8 2 64))))
       (need (car packed) (cat "pack-gguf-llama qwen3 failed: " (cdr packed)))
       (print (cat "[OK] studio ml_mobile Wave 2 Track 3 GGUF->AMPK Qwen3 (Q/K HEAD_RMSNORM + qwen2 BPE) packed: "
+                  (str (len (cdr packed))) " B"))
+      (cdr packed))))
+
+;; Sparse Family-3 SmolLM2 vocabulary: omits rare single bytes 4 and 241 (replaced with multi-byte
+;; placeholders) while keeping newline (10) & printable ASCII (32..126), plus merges "!!", "Ma",
+;; "rs", "Mars" and specials "<|im_start|>" (260), "<|im_end|>" (261).
+(def- studio-smollm2-tokens ((i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 256)
+    (append (reverse acc)
+      (list "!!" "Ma" "rs" "Mars" "<|im_start|>" "<|im_end|>"))
+    (let ((tok (if (or (fx= i 4) (fx= i 241))
+                 (cat "unused_" (str i))
+                 (pp/gpt2-byte-to-utf8 i))))
+      (studio-smollm2-tokens (fx+ i 1) (cons tok acc)))))
+
+(def- studio-smollm2-tok-types ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 260) (append (reverse acc) (list 4 4))
+    (studio-smollm2-tok-types (fx+ i 1) (cons 1 acc))))
+
+;; Pillar 1d (ml_mobile c959d478f): pack a real 1-layer Family-3 SmolLM2 sparse-byte BPE captioner.
+(def- build-studio-smollm2-ampk () -> str !io
+  (let* ((emb 64) (ffn 64) (heads 2) (kvh 1) (hd 32) (vocab 262)
+         (kv-u32 (lambda ((k str) (v i64)) (gs/make-ggufkv k 4 0 v t "" 0 nil nil)))
+         (kv-f32 (lambda ((k str) (b i64)) (gs/make-ggufkv k 6 0 0 nil "" b nil nil)))
+         (kv-str (lambda ((k str) (v str)) (gs/make-ggufkv k 8 0 0 nil v 0 nil nil)))
+         (kv-sarr (lambda ((k str) (xs (list str))) (gs/make-ggufkv k 9 8 (len xs) t "" 0 xs nil)))
+         (kv-iarr (lambda ((k str) (xs (list i64))) (gs/make-ggufkv k 9 5 (len xs) t "" 0 nil xs)))
+         (kvs (list (kv-str "general.architecture" "llama")
+                    (kv-str "tokenizer.ggml.pre" "smollm")
+                    (kv-u32 "llama.block_count" 1)
+                    (kv-u32 "llama.embedding_length" emb)
+                    (kv-u32 "llama.feed_forward_length" ffn)
+                    (kv-u32 "llama.attention.head_count" heads)
+                    (kv-u32 "llama.attention.head_count_kv" kvh)
+                    (kv-u32 "llama.context_length" 64)
+                    (kv-u32 "llama.attention.key_length" hd)
+                    (kv-u32 "llama.rope.dimension_count" hd)
+                    (kv-f32 "llama.attention.layer_norm_rms_epsilon" (rn/f32-bits (rn/r32 1.0e-5)))
+                    (kv-f32 "llama.rope.freq_base" (rn/f32-bits (rn/r32 100000.0)))
+                    (kv-str "tokenizer.ggml.model" "gpt2")
+                    (kv-sarr "tokenizer.ggml.tokens" (studio-smollm2-tokens 0 nil))
+                    (kv-iarr "tokenizer.ggml.token_type" (studio-smollm2-tok-types 0 nil))
+                    (kv-sarr "tokenizer.ggml.merges" (list "! !" "M a" "r s" "Ma rs"))
+                    (kv-u32 "tokenizer.ggml.bos_token_id" 260)
+                    (kv-u32 "tokenizer.ggml.eos_token_id" 261)))
+         (q8-mat (lambda ((rows i64) (cols i64) (sd i64)) (studio-q8-blocks (fx* rows (fx/ cols 32)) sd nil)))
+         (ts (list
+               (gs/make-ggufwritetensor "token_embd.weight" (list emb vocab) 8 (q8-mat vocab emb 71))
+               (gs/make-ggufwritetensor "output_norm.weight" (list emb) 30 (studio-bf16-norms emb nil))
+               (gs/make-ggufwritetensor "blk.0.attn_norm.weight" (list emb) 30 (studio-bf16-norms emb nil))
+               (gs/make-ggufwritetensor "blk.0.attn_q.weight" (list emb emb) 8 (q8-mat emb emb 72))
+               (gs/make-ggufwritetensor "blk.0.attn_k.weight" (list emb hd) 8 (q8-mat hd emb 73))
+               (gs/make-ggufwritetensor "blk.0.attn_v.weight" (list emb hd) 8 (q8-mat hd emb 74))
+               (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list emb emb) 8 (q8-mat emb emb 75))
+               (gs/make-ggufwritetensor "blk.0.ffn_norm.weight" (list emb) 30 (studio-bf16-norms emb nil))
+               (gs/make-ggufwritetensor "blk.0.ffn_gate.weight" (list emb ffn) 8 (q8-mat ffn emb 76))
+               (gs/make-ggufwritetensor "blk.0.ffn_up.weight" (list emb ffn) 8 (q8-mat ffn emb 77))
+               (gs/make-ggufwritetensor "blk.0.ffn_down.weight" (list ffn emb) 8 (q8-mat emb ffn 78))))
+         (gguf (gs/gguf-write-v3 kvs ts))
+         (hr (gs/gguf-parse-header gguf))
+         (hdr (cdr (cdr hr))))
+    (need (and (car hr) (not (null hdr))) (cat "smollm2 gguf parse failed: " (car (cdr hr))))
+    (let* ((fetch (lambda ((off i64) (n i64)) (sub gguf off (fx+ off n))))
+           (packed (if (null hdr) (cons nil "nil hdr") (pp/pack-gguf-llama hdr fetch nil 1 8 2 64))))
+      (need (car packed) (cat "pack-gguf-llama smollm2 failed: " (cdr packed)))
+      (print (cat "[OK] studio ml_mobile Family-3 SmolLM2 (sparse single-byte BPE, 2 absent bytes) packed: "
                   (str (len (cdr packed))) " B"))
       (cdr packed))))
 
@@ -541,6 +617,124 @@
                                   " pkts, " (str wbytes) " B, CRC32C tamper reject, 4 rows, LWW PK2=950) PASS"))
                       0)))))))))))))
 
+;; Helper: construct a 4-D embedding vector for db_mobile.vector.
+(def- mk-vec4 ((a f64) (b f64) (c f64) (d f64)) -> (vec f64)
+  (vec-set (vec-set (vec-set (vec-set (vec-make 4 0.0) 0 a) 1 b) 2 c) 3 d))
+
+;; Helper: extract PK list from SearchHit list.
+(def- search-hit-pks ((hs (list dbsrch/SearchHit)) (acc (list i64))) -> (list i64)
+  (if (null hs) (reverse acc)
+    (search-hit-pks (cdr hs) (cons (dbsrch/searchhit-pk (car hs)) acc))))
+
+;; Helper: extract PK list from VecHit list.
+(def- vec-hit-pks ((hs (list dbvec/VecHit)) (acc (list i64))) -> (list i64)
+  (if (null hs) (reverse acc)
+    (vec-hit-pks (cdr hs) (cons (dbvec/vechit-pk (car hs)) acc))))
+
+;; Helper: build one 3-col photo DbVal row (col0=title, col1=caption, col2=likes).
+(def- mk-search-photo-row ((title str) (cap str) (likes i64)) -> (vec dbt/DbVal)
+  (vec-set (vec-set (vec-set (vec-make 3 (dbt/DbNull)) 0 (dbt/DbText title))
+                    1 (dbt/DbText cap))
+           2 (dbt/DbInt likes)))
+
+;; Pillar 2d (db_mobile module #20 search_seg ADMF/ADMD + Wave 5 vector HNSW/ADMV/RRF):
+;; Persists photo BM25 index to immutable ADMF v1 + ADMD v1 delete segments, persists cosine photo
+;; embeddings to HNSW shard + ADMV v1 segment, and verifies hybrid BM25 + Vector RRF fusion!
+(def- verify-studio-db-mobile-hybrid-search () -> i64 !io
+  (let* ((f0 (dbsrch/make-fieldspec 0 2.0))
+         (f1 (dbsrch/make-fieldspec 1 1.0))
+         (flds (vec-set (vec-set (vec-make 2 f0) 0 f0) 1 f1))
+         (sd (dbsrch/make-searchdef 1 1 flds (dbsrch/make-staticrankspec t 2 t)))
+         (idx0 (match (dbsrch/search-index-new sd)
+                 ((res/Ok x) x) ((res/Err e) (error (dbsrch/search-err-msg e)))))
+         (put-doc (lambda ((ix dbsrch/SearchIndex) (pk i64) (t0 str) (c0 str) (lk i64))
+                    (match (dbsrch/search-put ix pk (mk-search-photo-row t0 c0 lk) nil)
+                      ((res/Ok y) y) ((res/Err e) (error (dbsrch/search-err-msg e))))))
+         (idx1 (put-doc (put-doc (put-doc (put-doc (put-doc idx0
+                  10 "Mars Red Canyon" "crimson volcanic canyon twilight" 920)
+                  20 "Mars Polar Ice" "frozen ridge dust storm" 780)
+                  30 "Europa Ice Ocean" "glacial crystal ice horizon" 850)
+                  40 "Titan Methane Lake" "amber haze volcanic shore" 610)
+                  50 "Ganymede Dust Basin" "rocky dusty crater plateau" 500))
+         ;; Prove PK 40 is searchable BEFORE deletion ("methane" -> [40]).
+         (pre-del-pks (search-hit-pks
+                        (dbsrch/searchqueryresult-hits
+                          (match (dbsrch/search-query idx1 "methane" (dbsrch/make-searchopts 5 nil 1) nil)
+                            ((res/Ok qr) qr) ((res/Err e) (error (dbsrch/search-err-msg e)))))
+                        nil))
+         ;; Flush delta -> immutable ADMF segment, delete PK 40 (generating ADMD delete segment), encode & reopen!
+         (idx2 (dbsrch/search-delete (dbsrch/search-flush-delta idx1) 40))
+         (p-segs (match (dbsseg/search-index-encode-segs idx2)
+                   ((res/Ok ps) ps) ((res/Err e) (error (dbsseg/search-seg-err-msg e)))))
+         (ps0 (car p-segs))
+         (admf-raw (dbsseg/persistedsearchseg-seg-bytes ps0))
+         (admd-raw (dbsseg/persistedsearchseg-del-bytes ps0))
+         (view0 (match (dbsseg/search-seg-open admf-raw)
+                  ((res/Ok v) v) ((res/Err e) (error (dbsseg/search-seg-err-msg e)))))
+         (del0 (match (if (null admd-raw) (res/Err (dbsseg/SsegBadDel)) (dbsseg/search-del-decode admd-raw))
+                 ((res/Ok d) d) ((res/Err e) (error (dbsseg/search-seg-err-msg e)))))
+         (att0 (match (dbsseg/search-seg-attach-del view0 del0)
+                 ((res/Ok a) a) ((res/Err e) (error (dbsseg/search-seg-err-msg e)))))
+         (reopened (match (dbsseg/search-index-reopen sd t (dbsrch/search-index-gen idx2)
+                            (dbsrch/search-index-next-seg-id idx2) p-segs)
+                     ((res/Ok rx) rx) ((res/Err e) (error (dbsseg/search-seg-err-msg e)))))
+         ;; Prove PK 40 is absent AFTER ADMF+ADMD reopen ("methane" -> []).
+         (post-del-pks (search-hit-pks
+                         (dbsrch/searchqueryresult-hits
+                           (match (dbsrch/search-query reopened "methane" (dbsrch/make-searchopts 5 nil 2) nil)
+                             ((res/Ok qr) qr) ((res/Err e) (error (dbsrch/search-err-msg e)))))
+                         nil))
+         ;; BM25 query "ice": PK 30 ("Europa Ice Ocean" + "ice", likes 850) ranks #1, PK 20 ("Mars Polar Ice") ranks #2!
+         (bm25-res (match (dbsrch/search-query reopened "ice" (dbsrch/make-searchopts 5 nil 2) nil)
+                     ((res/Ok qr) qr) ((res/Err e) (error (dbsrch/search-err-msg e)))))
+         (bm25-pks (search-hit-pks (dbsrch/searchqueryresult-hits bm25-res) nil))
+         ;; Opt-in Wave 5 local HNSW vector sidecar (MetricCosine, dim=4), ADMV v1 round-trip & hybrid RRF!
+         (vs0 (match (dbvec/vec-sidecar-new (dbvec/MetricCosine) 4 1048576)
+                ((res/Ok v) v) ((res/Err e) (error (dbvec/vec-err-msg e)))))
+         (vput (lambda ((vs dbvec/VecSidecar) (pk i64) (emb (vec f64)))
+                 (match (dbvec/vec-put vs pk emb (dbvec/make-vectoken pk 1))
+                   ((res/Ok v2) v2) ((res/Err e) (error (dbvec/vec-err-msg e))))))
+         (vs1 (vput (vput (vput (vput vs0
+                10 (mk-vec4 0.95 0.25 0.10 0.05))
+                20 (mk-vec4 0.70 0.65 0.10 0.05))
+                50 (mk-vec4 0.50 0.55 0.55 0.05))
+                30 (mk-vec4 0.10 0.20 0.95 0.15)))
+         (vs-shard (dbvec/vec-promote-delta vs1))
+         (admv-raw (dbvec/vec-seg-encode vs-shard))
+         (admv-dec (match (dbvec/vec-seg-decode admv-raw)
+                     ((res/Ok d) d) ((res/Err e) (error (dbvec/vec-err-msg e)))))
+         (vs-reopen (match (dbvec/vec-sidecar-from-entries (car admv-dec) (car (cdr admv-dec))
+                             1048576 (cdr (cdr admv-dec)))
+                      ((res/Ok v2) v2) ((res/Err e) (error (dbvec/vec-err-msg e)))))
+         ;; Zero vector must fail closed with exact VecDegenerate under MetricCosine.
+         (deg-is-degenerate (match (dbvec/vec-validate-and-canon (dbvec/MetricCosine) 4 (mk-vec4 0.0 0.0 0.0 0.0))
+                              ((res/Err (dbvec/VecDegenerate)) t) (_ nil)))
+         ;; Vector query near Mars Red Canyon ranks PK 10 #1, PK 20 #2, PK 50 #3, PK 30 #4.
+         ;; Neither BM25 (#1=PK 30) nor Vector (#1=PK 10) ranks PK 20 first, yet RRF (rank 2 + rank 2:
+         ;; 2/62 = 0.032258 > 1/61 + 1/64 = 0.032018) MUST promote PK 20 to #1!
+         (vec-hits (match (dbvec/vec-search vs-reopen (mk-vec4 0.92 0.28 0.12 0.05) 4 16 nil nil)
+                     ((res/Ok hs) hs) ((res/Err e) (error (dbvec/vec-err-msg e)))))
+         (vec-pks (vec-hit-pks vec-hits nil))
+         (rrf-hits (match (dbvec/vec-hybrid-rrf bm25-pks vec-pks 4 60.0)
+                     ((res/Ok hs) hs) ((res/Err e) (error (dbvec/vec-err-msg e))))))
+    (need (and (not (null pre-del-pks)) (fx= (car pre-del-pks) 40)) "PK 40 found before deletion")
+    (need (null post-del-pks) "PK 40 absent after ADMF+ADMD delete & reopen")
+    (need (fx= (dbsseg/search-seg-view-doc-count view0) 5) "ADMF v1 segment stored all 5 photos")
+    (need (fx= (dbsseg/searchdelrec-deleted-count del0) 1) "ADMD v1 delete segment recorded PK 40 deletion")
+    (need (fx= (dbsrch/search-index-live-n reopened) 4) "reopened ADMF+ADMD index has exact live N=4")
+    (need (not (null att0)) "ADMF+ADMD attached view non-null")
+    (need (and (not (null bm25-pks)) (fx= (car bm25-pks) 30)) "reopened ADMF BM25 ranked PK 30 #1 on 'ice'")
+    (need (fx= (dbvec/vec-sidecar-shard-count vs-shard) 1) "vec-promote-delta built immutable HNSW shard")
+    (need (fx= (dbvec/vec-sidecar-live-count vs-reopen) 4) "reopened ADMV v1 sidecar restored 4 embeddings")
+    (need deg-is-degenerate "MetricCosine rejects degenerate zero vector with exact VecDegenerate")
+    (need (and (not (null vec-pks)) (fx= (car vec-pks) 10)) "HNSW cosine search ranked PK 10 #1")
+    (need (and (not (null rrf-hits)) (fx= (dbvec/vechit-pk (car rrf-hits)) 20))
+          "hybrid RRF promoted consensus PK 20 to #1 (BM25 #1=30, Vector #1=10)")
+    (print (cat "[OK] studio db_mobile ADMF (" (str (len admf-raw)) " B) + ADMD ("
+                (str (if (null admd-raw) 0 (len admd-raw))) " B, PK 40 deleted) + ADMV HNSW ("
+                (str (len admv-raw)) " B, VecDegenerate) + hybrid RRF (BM25#1=30, Vec#1=10 -> RRF#1=20) PASS"))
+    0))
+
 ;; Pillar 3 (audio_rt): compile checked 48 kHz stereo shutter-chime DSP kernel to freestanding C11.
 (def- build-studio-audio-c11 () -> str !io
   (let ((prog (agk/gain-mix-program "adsp_studio_shutter" nil)))
@@ -574,27 +768,54 @@
                    (str (len src)) " B"))
        src))))
 
-;; Pillar 3e (audio_rt Wave 2 Slice 4b): compile certified graph-level delayed feedback cycle
-;; (`adsp_studio_delay_fb`: NDelayInt delay=4, fb=0.25 with in-loop crossfaded biquad L=8, H_w=8).
-(def- build-studio-delay-fb-c11 () -> str !io
+;; Build certified Wave 2 Slice 4b graph-level delayed feedback Program (`adsp_studio_delay_fb`).
+;; C11 uses fused=t; Wasm32 uses the section 5.7 unfused floating-point profile (fused=nil).
+(def- build-studio-delay-fb-prog ((fused bool)) -> asch/Program !io
   (let* ((ps (list (agr/make-gparam 0 "d" 1.0 16.0 4.0 0.0)
                    (agr/make-gparam 1 "fb" -0.9 0.9 0.25 1.0)))
          (bk (agr/make-gbank 0 "fbq" 1 t 100.0 0.001 (list 0.5 0.0 0.0 0.0 0.0) 8 8))
-         (g (agr/make-graph "adsp_studio_delay_fb" 64 1 1 (list 48000) 6 32 8 t 131072 ps (list bk)
+         (g (agr/make-graph "adsp_studio_delay_fb" 64 1 1 (list 48000) 6 32 8 fused 131072 ps (list bk)
                             (list (agr/make-gnode 0 "dl" (agr/NDelayInt 1 16 0 1) (list (agr/GNodePort 2 0)))
                                   (agr/make-gnode 1 "bq" (agr/NBiquad 1 1 0) (list (agr/GNodePort 0 0)))
                                   (agr/make-gnode 2 "mx" (agr/NMix 2 1) (list (agr/GIn 0) (agr/GNodePort 1 0))))
                             (list (agr/GNodePort 2 0)))))
     (match (alw/lower-graph g)
-      ((res/Err m) (need nil (cat "audio_rt delay-fb lower-graph failed: " m)) "")
-      ((res/Ok prog)
-       (match (ac11/emit-c11 prog)
-         ((res/Err e) (need nil (cat "audio_rt delay-fb emit-c11 failed: " e)) "")
-         ((res/Ok src)
-          (need (> (len src) 4096) "emitted adsp_studio_delay_fb C11 source non-empty")
-          (print (cat "[OK] studio audio_rt Wave 2 Slice 4b adsp_studio_delay_fb (graph-level delayed feedback cycle) emitted: "
-                      (str (len src)) " B"))
-          src))))))
+      ((res/Err m) (error (cat "audio_rt delay-fb lower-graph failed: " m)))
+      ((res/Ok prog) prog))))
+
+;; Sum (hoisted-count . body-count) across all steps of kernel k via audio_rt.opt_licm.
+(def- count-licm-steps ((k air/Kernel) (ss (list air/Step)) (h i64) (b i64)) -> (pair i64 i64)
+  (if (null ss) (cons h b)
+    (let ((sp (alicm/step-split-licm k (car ss))))
+      (count-licm-steps k (cdr ss) (fx+ h (len (car sp))) (fx+ b (len (cdr sp)))))))
+
+;; Pillar 3e+3f (audio_rt Wave 2 Slice 4b + Slice 5): emit BOTH freestanding C11 AND
+;; LICM-optimized zero-import audited Wasm32 SIMD128 binary from the same certified Program!
+(def- build-studio-delay-fb-c11 ((prog asch/Program)) -> str !io
+  (let* ((k (asch/program-kernel prog))
+         (counts (count-licm-steps k (air/kernel-steps k) 0 0))
+         (hoisted (car counts))
+         (in-loop (cdr counts)))
+    (need (and (fx> hoisted 0) (fx> in-loop 0))
+          "audio_rt.opt_licm must hoist >= 1 invariant stmt and keep feedback body stmts in loop")
+    (match (ac11/emit-c11 prog)
+      ((res/Err e) (need nil (cat "audio_rt delay-fb emit-c11 failed: " e)) "")
+      ((res/Ok src)
+       (need (> (len src) 4096) "emitted adsp_studio_delay_fb C11 source non-empty")
+       (print (cat "[OK] studio audio_rt Wave 2 Slice 4b/5 adsp_studio_delay_fb (C11 + LICM hoisted="
+                   (str hoisted) " body=" (str in-loop) ") emitted: " (str (len src)) " B"))
+       src))))
+
+(def- build-studio-delay-fb-wasm ((prog asch/Program)) -> str !io
+  (match (awasm/emit-wasm prog nil)
+    ((res/Err e) (need nil (cat "audio_rt delay-fb emit-wasm failed: " e)) "")
+    ((res/Ok wb)
+     (need (and (> (len wb) 256) (fx= (byte wb 0) 0) (fx= (byte wb 1) 97)
+                (fx= (byte wb 2) 115) (fx= (byte wb 3) 109))
+           "emitted audited audio_rt Wasm32 binary starts with \\0asm")
+     (print (cat "[OK] studio audio_rt Wave 2 Slice 5 audited zero-import Wasm32 DSP emitted: "
+                 (str (len wb)) " B"))
+     wb)))
 
 ;; Return t iff needle appears anywhere inside hay (pure builtin, --strict-types clean without lib/str.aln).
 (def- has-substr ((hay str) (needle str)) -> bool
@@ -653,10 +874,12 @@
          (ampk-out (parse-opt args "--emit-ampk"))
          (cap-out (parse-opt args "--emit-captioner-ampk"))
          (qwen3-out (parse-opt args "--emit-qwen3-ampk"))
+         (smol-out (parse-opt args "--emit-smollm2-ampk"))
          (audio-out (parse-opt args "--emit-audio-c"))
          (limiter-out (parse-opt args "--emit-limiter-c"))
          (biquad-out (parse-opt args "--emit-biquad-c"))
          (delay-fb-out (parse-opt args "--emit-delay-fb-c"))
+         (delay-fb-wasm-out (parse-opt args "--emit-delay-fb-wasm"))
          (photo-arg (parse-opt args "--photo"))
          (photo-path (if (equal photo-arg "") "examples/alienpic/assets/photo_0.jpg" photo-arg))
          (ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
@@ -667,13 +890,18 @@
     (check-bridge "audio_dsp" aud-res (br/BRIDGE-KIND-AUDIO))
     (check-bridge "mobile_media" med-res (br/BRIDGE-KIND-MEDIA))
     (check-bridge "db_mobile" db-res (br/BRIDGE-KIND-DB))
-    (let ((ampk-bytes (build-studio-ampk))
-          (cap-bytes (build-studio-captioner-ampk))
-          (qwen3-bytes (build-studio-qwen3-ampk))
-          (audio-c11 (build-studio-audio-c11))
-          (limiter-c11 (build-studio-limiter-c11))
-          (biquad-c11 (build-studio-biquad-c11))
-          (delay-fb-c11 (build-studio-delay-fb-c11)))
+    (let* ((ampk-bytes (build-studio-ampk))
+           (cap-bytes (build-studio-captioner-ampk))
+           (qwen3-bytes (build-studio-qwen3-ampk))
+           (smol-bytes (build-studio-smollm2-ampk))
+           (audio-c11 (build-studio-audio-c11))
+           (limiter-c11 (build-studio-limiter-c11))
+           (biquad-c11 (build-studio-biquad-c11))
+           ;; Use the exact same unfused IEEE binary32 profile (fused=nil) for both C11 and Wasm32
+           ;; so C11 and Wasm32 share identical bit-exact f32 arithmetic across all 64 frames!
+           (delay-fb-prog (build-studio-delay-fb-prog nil))
+           (delay-fb-c11 (build-studio-delay-fb-c11 delay-fb-prog))
+           (delay-fb-wasm (build-studio-delay-fb-wasm delay-fb-prog)))
       (if (not (equal ampk-out ""))
         (need (sh/write-atomic ampk-out ampk-bytes 420) "write studio_tagger.ampk")
         0)
@@ -682,6 +910,9 @@
         0)
       (if (not (equal qwen3-out ""))
         (need (sh/write-atomic qwen3-out qwen3-bytes 420) "write studio_qwen3.ampk")
+        0)
+      (if (not (equal smol-out ""))
+        (need (sh/write-atomic smol-out smol-bytes 420) "write studio_smollm2.ampk")
         0)
       (if (not (equal audio-out ""))
         (need (sh/write-atomic audio-out audio-c11 420) "write studio_shutter_dsp.c")
@@ -695,10 +926,14 @@
       (if (not (equal delay-fb-out ""))
         (need (sh/write-atomic delay-fb-out delay-fb-c11 420) "write studio_delay_fb_dsp.c")
         0)
+      (if (not (equal delay-fb-wasm-out ""))
+        (need (sh/write-atomic delay-fb-wasm-out delay-fb-wasm 420) "write studio_delay_fb.wasm")
+        0)
       (verify-studio-db-mobile)
       (verify-studio-db-mobile-wave1)
       (verify-studio-db-mobile-sync)
+      (verify-studio-db-mobile-hybrid-search)
       (verify-studio-audio-web)
       (verify-studio-mobile-media photo-path)
-      (print "[PASS] AlienPic Studio v7: all 4 companion pillars (ml_mobile Llama3+Qwen3 BPE + db_mobile ADMC v1 sync + audio_rt comp-lim/biquad8-xfade/delay-fb/WebWorklet + mobile_media) verified")
+      (print "[PASS] AlienPic Studio v8: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile ADMC/ADMF/ADMD/ADMV HNSW+RRF + audio_rt LICM+Wasm32+delay-fb + mobile_media) verified")
       0)))
