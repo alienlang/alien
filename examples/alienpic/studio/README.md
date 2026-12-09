@@ -1,21 +1,20 @@
-# AlienPic Studio v3 (Opt-In 4-Pillar Companion Mobile Showcase)
+# AlienPic Studio v5 (Opt-In All-Pillar Showcase)
 
-`examples/alienpic/studio/` demonstrates how an **AlienTouch** app opts into all four companion mobile pillars through the zero-bloat `touch.bridges` native-effect boundary (`AM_EFF_NATIVE` -> `AM_EV_EFFECT_RESULT`), while keeping `lib/touch/` and `ext/touch/core/` completely free (`0 B`) of ML, audio DSP, media codec, or mobile database code.
+Optional, zero-core-bloat companion showcase wiring AlienTouch (`lib/touch/bridges.aln`, `AM_EFF_NATIVE`) to all four mobile companion pillars read-only:
 
-## Live Wired Pillars
+- **ml_mobile (`touch.bridge.ml.v1`):** Packs and validates a vision AMPK v1 package (`lib/ml_mobile/ampk_format.aln`, `ampk_plan_check.aln`), verifies streaming XXH64 package integrity & 1-bit tamper rejection via the Track 5 `ext/ml_mobile/ampk.h` `ampk_verify_hash` API, and executes real `Q8_0`/`A8_32` kernels (`ext/ml_mobile/ampk_kernels.h`) end-to-end inside `studio_ml_host.c`.
+- **db_mobile (`touch.bridge.db.v1`):** Exercises `ADML v1` WAL crash recovery (`log.aln`), crash-safe `SimFs` reboot open (`store.aln`), Wave 1 budgeted AQL query & grouped world analytics (`query.aln`), reactive live-query SHA-256 deduplication (`live.aln`), 120-bit XOR Merkle fingerprint trees (`sync_tree.aln`), and 2-device requester/responder Merkle sync convergence + HLC LWW resolution (`sync.aln`).
+- **audio_rt (`touch.bridge.audio.v1`):** Emits and executes freestanding 48 kHz stereo C11 DSP kernels for both the shutter chime (`gain_kernel.aln`) and the Wave 2 certified 32-frame lookahead dB compressor + brickwall peak limiter (`audio_rt.kernels_w2` `adsp_w6_comp_lim`).
+- **mobile_media (`touch.bridge.media.v1`):** Pure-Alien JPEG decode (`lib/jpeg.aln`) -> 64x64 RGBA area resize (`lib/image.aln`) -> pixel-exact lossless WebP round-trip (`lib/webp_lossless.aln`).
 
-- **On-Device ML (`touch.bridge.ml.v1` -> `lib/ml_mobile/` + `ext/ml_mobile/`):** Packs and validates a vision (`IMAGE_ENCODE`) AMPK v1 container (`PLAN` + `MEMPLAN` + `Q8_0` weights) via unmodified `ampk_format.aln` and `ampk_plan_check.aln`, then verifies `ampk_validate_prefix`/`ampk_validate_tensors`/`ampk_validate_plan` (including tampered-`PLAN` fail-closed rejection) and runs `quant_a8_32` + `dot_q8_0` vs `dot_f32` in C11.
-- **Mobile Storage & WAL (`touch.bridge.db.v1` -> `lib/db_mobile/`):** Commits AI classification tags through unmodified `db_mobile.log` (`ADML v1` salted CRC32C WAL) with torn-tail crash recovery and tamper rejection, and verifies `db_mobile.store` `ADMK` creation records plus `SimFs` crash-safe edition reboot and reopen.
-- **Real-Time Audio DSP (`touch.bridge.audio.v1` -> `lib/audio_rt/` + `ext/audio_rt/`):** Compiles a checked stereo two-bus 48 kHz shutter-chime kernel (`audio_rt.gain_kernel` + `audio_rt.emit_c11`) to freestanding C11 (`ext/audio_rt/adsp_abi.h`), allocates a zero-malloc aligned slab, automates gains (`0.75` / `0.25`), and verifies exact 128-frame stereo mixing inside `studio_ml_host.c`.
-- **Mobile Media Pipeline (`touch.bridge.media.v1` -> `lib/jpeg.aln` + `lib/image.aln` + `lib/webp_lossless.aln`):** Decodes a real AlienPic photo (`examples/alienpic/assets/photo_0.jpg`) in pure `--caps none --strict-types` Alien, resizes to a `64x64` RGBA preview thumbnail, and verifies a pixel-exact lossless WebP encode/decode round-trip.
+Zero companion imports or `#include`s exist in `lib/touch/` or `ext/touch/core/` (enforced automatically by `tests/touch/test_touch_size_budgets.aln`).
 
-## Run Locally
+## Run
 
 ```bash
 ./build/alien-run --no-cache --strict-types --lib-dir lib \
   examples/alienpic/studio/studio_bridges.aln \
   --emit-ampk /tmp/studio_tagger.ampk \
-  --emit-audio-c /tmp/studio_shutter_dsp.c
+  --emit-audio-c /tmp/studio_shutter_dsp.c \
+  --emit-limiter-c /tmp/studio_limiter_dsp.c
 ```
-
-The full 4-pillar pure-Alien + C11 E2E suite is wired into `tests/touch/run_touch_tests.aln` (`studio-bridge-suite`).
