@@ -791,6 +791,11 @@ func xaAirRtNogcExtP(fnm any) any {
 		alEqual(fnm, "rt_fe25519_ed_dbl_hw") ||
 		alEqual(fnm, "rt_fe25519_ed_add_hw") ||
 		alEqual(fnm, "rt_ecc_lookup_hw") ||
+		alEqual(fnm, "rt_modexp_hw_probe") ||
+		alEqual(fnm, "rt_mont_mul_hw") ||
+		alEqual(fnm, "rt_mont_sqr_hw") ||
+		alEqual(fnm, "rt_mont_gather_hw") ||
+		alEqual(fnm, "rt_mont_rmodn_hw") ||
 		alEqual(fnm, "rt_ffi_bmi2_probe") ||
 		alEqual(fnm, "rt_ffi_leb128_dec_bmi2") ||
 		alEqual(fnm, "rt_ffi_leb128_enc_bmi2"))
@@ -836,15 +841,20 @@ func xaAirRtDefaultSigs() any {
 	m_36 := xaSbPut("rt_fe25519_ed_dbl_hw", []any{"i64"}, m_35)
 	m_37 := xaSbPut("rt_fe25519_ed_add_hw", []any{"i64"}, m_36)
 	m_38 := xaSbPut("rt_ecc_lookup_hw", []any{"i64"}, m_37)
-	m_39 := xaSbPut("rt_ffi_bmi2_probe", []any{"i64"}, m_38)
-	m_40 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"val"}, m_39)
-	m_41 := xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"val"}, m_40)
-	m_42 := xaSbPut("rt_b_xa_try", []any{"val"}, m_41)
-	m_43 := xaSbPut("rt_unwind_return", nil, m_42)
-	m_44 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_43)
-	m_45 := xaSbPut("rt_restore_heap_regs", nil, m_44)
-	m_46 := xaSbPut("xa_init_program", nil, m_45)
-	return m_46
+	m_39 := xaSbPut("rt_modexp_hw_probe", []any{"i64"}, m_38)
+	m_40 := xaSbPut("rt_mont_mul_hw", []any{"i64"}, m_39)
+	m_41 := xaSbPut("rt_mont_sqr_hw", []any{"i64"}, m_40)
+	m_42 := xaSbPut("rt_mont_gather_hw", []any{"i64"}, m_41)
+	m_43 := xaSbPut("rt_mont_rmodn_hw", []any{"i64"}, m_42)
+	m_44 := xaSbPut("rt_ffi_bmi2_probe", []any{"i64"}, m_43)
+	m_45 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"val"}, m_44)
+	m_46 := xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"val"}, m_45)
+	m_47 := xaSbPut("rt_b_xa_try", []any{"val"}, m_46)
+	m_48 := xaSbPut("rt_unwind_return", nil, m_47)
+	m_49 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_48)
+	m_50 := xaSbPut("rt_restore_heap_regs", nil, m_49)
+	m_51 := xaSbPut("xa_init_program", nil, m_50)
+	return m_51
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

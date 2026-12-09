@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 68 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 69 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity4_p/1, xa_word_abi_arity_ok_p/2, xa_word_abi_selftest/0, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/3, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5]).
+-export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_modexp_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity4_p/1, xa_word_abi_arity_ok_p/2, xa_word_abi_selftest/0, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/3, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5]).
 
 %% Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 %% entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
@@ -87,37 +87,40 @@ xa_word_builtin_info(Name) ->
                                                                                                                                                                     true -> [3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"];
                                                                                                                                                                     false -> case (Name =:= "bytes-blake2b-param") of
                                                                                                                                                                         true -> [5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"];
-                                                                                                                                                                        false -> case (Name =:= "bytes-keccak-absorb") of
-                                                                                                                                                                            true -> [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"];
-                                                                                                                                                                            false -> case (Name =:= "bytes-keccak-sponge") of
-                                                                                                                                                                                true -> [4, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"];
-                                                                                                                                                                                false -> case (Name =:= "bytes-keccak-f1600-4x") of
-                                                                                                                                                                                    true -> [1, "rt_b_bytes_keccak_f1600_4x", "rt_clo_bytes_keccak_f1600_4x"];
-                                                                                                                                                                                    false -> case (Name =:= "bytes-keccak-xof4x") of
-                                                                                                                                                                                        true -> [4, "rt_b_bytes_keccak_xof4x", "rt_clo_bytes_keccak_xof4x"];
-                                                                                                                                                                                        false -> case (Name =:= "f64->bits") of
-                                                                                                                                                                                            true -> [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
-                                                                                                                                                                                            false -> case (Name =:= "bits->f64") of
-                                                                                                                                                                                                true -> [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
-                                                                                                                                                                                                false -> case (Name =:= "f16-bits->f32") of
-                                                                                                                                                                                                    true -> [1, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"];
-                                                                                                                                                                                                    false -> case (Name =:= "f32->f16-bits") of
-                                                                                                                                                                                                        true -> [1, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"];
-                                                                                                                                                                                                        false -> case (Name =:= "i64-popcnt") of
-                                                                                                                                                                                                            true -> [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
-                                                                                                                                                                                                            false -> case (Name =:= "i64-ctz") of
-                                                                                                                                                                                                                true -> [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
-                                                                                                                                                                                                                false -> case (Name =:= "i64-clz") of
-                                                                                                                                                                                                                    true -> [1, "rt_b_i64_clz", "rt_clo_i64_clz"];
-                                                                                                                                                                                                                    false -> case (Name =:= "crc32-ieee-str") of
-                                                                                                                                                                                                                        true -> [4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"];
-                                                                                                                                                                                                                        false -> case (Name =:= "crc32-ieee-u8-vec") of
-                                                                                                                                                                                                                            true -> [4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"];
-                                                                                                                                                                                                                            false -> case (Name =:= "adler32-update") of
-                                                                                                                                                                                                                                true -> [4, "rt_b_adler32_update", "rt_clo_adler32_update"];
-                                                                                                                                                                                                                                false -> case (Name =:= "adler32-combine") of
-                                                                                                                                                                                                                                    true -> [3, "rt_b_adler32_combine", "rt_clo_adler32_combine"];
-                                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                        false -> case (Name =:= "bytes-modexp-ct") of
+                                                                                                                                                                            true -> [3, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"];
+                                                                                                                                                                            false -> case (Name =:= "bytes-keccak-absorb") of
+                                                                                                                                                                                true -> [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"];
+                                                                                                                                                                                false -> case (Name =:= "bytes-keccak-sponge") of
+                                                                                                                                                                                    true -> [4, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"];
+                                                                                                                                                                                    false -> case (Name =:= "bytes-keccak-f1600-4x") of
+                                                                                                                                                                                        true -> [1, "rt_b_bytes_keccak_f1600_4x", "rt_clo_bytes_keccak_f1600_4x"];
+                                                                                                                                                                                        false -> case (Name =:= "bytes-keccak-xof4x") of
+                                                                                                                                                                                            true -> [4, "rt_b_bytes_keccak_xof4x", "rt_clo_bytes_keccak_xof4x"];
+                                                                                                                                                                                            false -> case (Name =:= "f64->bits") of
+                                                                                                                                                                                                true -> [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
+                                                                                                                                                                                                false -> case (Name =:= "bits->f64") of
+                                                                                                                                                                                                    true -> [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
+                                                                                                                                                                                                    false -> case (Name =:= "f16-bits->f32") of
+                                                                                                                                                                                                        true -> [1, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"];
+                                                                                                                                                                                                        false -> case (Name =:= "f32->f16-bits") of
+                                                                                                                                                                                                            true -> [1, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"];
+                                                                                                                                                                                                            false -> case (Name =:= "i64-popcnt") of
+                                                                                                                                                                                                                true -> [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
+                                                                                                                                                                                                                false -> case (Name =:= "i64-ctz") of
+                                                                                                                                                                                                                    true -> [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
+                                                                                                                                                                                                                    false -> case (Name =:= "i64-clz") of
+                                                                                                                                                                                                                        true -> [1, "rt_b_i64_clz", "rt_clo_i64_clz"];
+                                                                                                                                                                                                                        false -> case (Name =:= "crc32-ieee-str") of
+                                                                                                                                                                                                                            true -> [4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"];
+                                                                                                                                                                                                                            false -> case (Name =:= "crc32-ieee-u8-vec") of
+                                                                                                                                                                                                                                true -> [4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"];
+                                                                                                                                                                                                                                false -> case (Name =:= "adler32-update") of
+                                                                                                                                                                                                                                    true -> [4, "rt_b_adler32_update", "rt_clo_adler32_update"];
+                                                                                                                                                                                                                                    false -> case (Name =:= "adler32-combine") of
+                                                                                                                                                                                                                                        true -> [3, "rt_b_adler32_combine", "rt_clo_adler32_combine"];
+                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                    end
                                                                                                                                                                                                                                 end
                                                                                                                                                                                                                             end
                                                                                                                                                                                                                         end
@@ -280,6 +283,10 @@ xa_word_hmac_keyed_p(Hn, Argc) ->
         end
     end.
 
+%% The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
+xa_word_modexp_p(Hn, Argc) ->
+    ((Hn =:= "bytes-modexp-ct") andalso (Argc =:= 3)).
+
 %% Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 %% f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 %% XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -328,13 +335,16 @@ xa_word_ret_type(Hn, Argc) ->
                                                                 true -> "str";
                                                                 false -> case al_truthy(xa_word_hmac_keyed_p(Hn, Argc)) of
                                                                     true -> "str";
-                                                                    false -> case ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) of
-                                                                        true -> "i64-vec";
-                                                                        false -> case (((Argc =:= 4) andalso
-                                                                                al_truthy(xa_str_in(Hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update"))) orelse
-                                                                            ((Argc =:= 3) andalso (Hn =:= "adler32-combine"))) of
-                                                                            true -> 1;
-                                                                            false -> 0
+                                                                    false -> case al_truthy(xa_word_modexp_p(Hn, Argc)) of
+                                                                        true -> "str";
+                                                                        false -> case ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) of
+                                                                            true -> "i64-vec";
+                                                                            false -> case (((Argc =:= 4) andalso
+                                                                                    al_truthy(xa_str_in(Hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update"))) orelse
+                                                                                ((Argc =:= 3) andalso (Hn =:= "adler32-combine"))) of
+                                                                                true -> 1;
+                                                                                false -> 0
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -401,42 +411,45 @@ xa_word_arg_type(Hn, Argc, Idx) ->
                                                 true -> "str";
                                                 false -> case al_truthy(xa_word_hmac_keyed_p(Hn, Argc)) of
                                                     true -> "str";
-                                                    false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ntt")) of
-                                                        true -> case (Idx =:= 0) of
-                                                            true -> "i64-vec";
-                                                            false -> 1
-                                                        end;
-                                                        false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-pqmul")) of
-                                                            true -> case (Idx < 3) of
+                                                    false -> case al_truthy(xa_word_modexp_p(Hn, Argc)) of
+                                                        true -> "str";
+                                                        false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ntt")) of
+                                                            true -> case (Idx =:= 0) of
                                                                 true -> "i64-vec";
                                                                 false -> 1
                                                             end;
-                                                            false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ecc")) of
-                                                                true -> case (Idx =:= 0) of
+                                                            false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-pqmul")) of
+                                                                true -> case (Idx < 3) of
                                                                     true -> "i64-vec";
-                                                                    false -> case (Idx =:= 1) of
-                                                                        true -> "str";
-                                                                        false -> 1
-                                                                    end
+                                                                    false -> 1
                                                                 end;
-                                                                false -> case ((Argc =:= 4) andalso (Hn =:= "crc32-ieee-str")) of
-                                                                    true -> case (Idx =:= 1) of
-                                                                        true -> "str";
-                                                                        false -> 1
+                                                                false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ecc")) of
+                                                                    true -> case (Idx =:= 0) of
+                                                                        true -> "i64-vec";
+                                                                        false -> case (Idx =:= 1) of
+                                                                            true -> "str";
+                                                                            false -> 1
+                                                                        end
                                                                     end;
-                                                                    false -> case ((Argc =:= 4) andalso (Hn =:= "crc32-ieee-u8-vec")) of
+                                                                    false -> case ((Argc =:= 4) andalso (Hn =:= "crc32-ieee-str")) of
                                                                         true -> case (Idx =:= 1) of
-                                                                            true -> "u8-vec";
+                                                                            true -> "str";
                                                                             false -> 1
                                                                         end;
-                                                                        false -> case ((Argc =:= 4) andalso (Hn =:= "adler32-update")) of
+                                                                        false -> case ((Argc =:= 4) andalso (Hn =:= "crc32-ieee-u8-vec")) of
                                                                             true -> case (Idx =:= 1) of
-                                                                                true -> 0;
+                                                                                true -> "u8-vec";
                                                                                 false -> 1
                                                                             end;
-                                                                            false -> case ((Argc =:= 3) andalso (Hn =:= "adler32-combine")) of
-                                                                                true -> 1;
-                                                                                false -> 0
+                                                                            false -> case ((Argc =:= 4) andalso (Hn =:= "adler32-update")) of
+                                                                                true -> case (Idx =:= 1) of
+                                                                                    true -> 0;
+                                                                                    false -> 1
+                                                                                end;
+                                                                                false -> case ((Argc =:= 3) andalso (Hn =:= "adler32-combine")) of
+                                                                                    true -> 1;
+                                                                                    false -> 0
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -515,6 +528,7 @@ xa_word_rt_kind(Rtn) ->
                     "rt_b_bytes_hmac_sha256_mac",
                     "rt_b_bytes_blake2b",
                     "rt_b_bytes_blake2b_param",
+                    "rt_b_bytes_modexp_ct",
                     "rt_b_bytes_keccak_f1600_4x",
                     "rt_b_bytes_keccak_xof4x"
                 )) of
@@ -704,13 +718,14 @@ xa_word_ntt_rt_p(Rtn) ->
         "rt_fbip_i64_vec_ecc"
     ).
 
-%% Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+%% Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
 %% Adler-32 combine, and the IEEE CRC-32 HW leaf.
 xa_word_rt_arity3_p(Rtn) ->
     xa_str_in(
         Rtn,
         "rt_b_bytes_keccak_absorb",
         "rt_b_bytes_blake2b",
+        "rt_b_bytes_modexp_ct",
         "rt_b_adler32_combine",
         "rt_crc32_ieee_hw"
     ).
@@ -777,6 +792,7 @@ xa_word_abi_selftest() ->
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", 2)) andalso
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_init", 1)) andalso
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", 2)) andalso
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_modexp_ct", 3)) andalso
         al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", 4)) andalso
         al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", 4)) andalso
         al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_update", 4)) andalso
