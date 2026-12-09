@@ -510,7 +510,7 @@
     (apply vec xs))
 
   ;; Merge two ascending lists under comparator le (<=) in O(|a| + |b|) tail-recursively.
-  (def- (merge-runs a) ((xs (list a)) (ys (list a)) (le (fn (a a) bool)) (acc (list a))) -> (list a)
+  (def- (merge-runs a !e) ((xs (list a)) (ys (list a)) (le (fn (a a) bool !e)) (acc (list a))) -> (list a) !e
     (cond
       ((null xs) (rev-append acc ys))
       ((null ys) (rev-append acc xs))
@@ -523,7 +523,8 @@
     (if (null acc) tail (rev-append (cdr acc) (cons (car acc) tail))))
 
   ;; Split xs into maximal ascending runs (so already-sorted inputs yield 1 run in O(N)).
-  (def- (split-runs a) ((xs (list a)) (le (fn (a a) bool)) (cur (list a)) (runs (list (list a)))) -> (list (list a))
+  (def- (split-runs a !e) ((xs (list a)) (le (fn (a a) bool !e)) (cur (list a)) (runs (list (list a))))
+      -> (list (list a)) !e
     (cond
       ((null xs) (if (null cur) runs (cons (reverse cur) runs)))
       ((null cur) (split-runs (cdr xs) le (list (car xs)) runs))
@@ -532,19 +533,19 @@
       (t (split-runs (cdr xs) le (list (car xs)) (cons (reverse cur) runs)))))
 
   ;; Pairwise merge one pass over a list of sorted runs.
-  (def- (merge-pass a) ((runs (list (list a))) (le (fn (a a) bool)) (acc (list (list a)))) -> (list (list a))
+  (def- (merge-pass a !e) ((runs (list (list a))) (le (fn (a a) bool !e)) (acc (list (list a)))) -> (list (list a)) !e
     (cond
       ((null runs) acc)
       ((null (cdr runs)) (cons (car runs) acc))
       (t (merge-pass (cdr (cdr runs)) le (cons (merge-runs (car runs) (car (cdr runs)) le nil) acc)))))
 
   ;; Repeatedly merge passes until a single sorted list remains, preserving left-to-right stability.
-  (def- (merge-all a) ((runs (list (list a))) (le (fn (a a) bool))) -> (list a)
+  (def- (merge-all a !e) ((runs (list (list a))) (le (fn (a a) bool !e))) -> (list a) !e
     (cond
       ((null runs) nil)
       ((null (cdr runs)) (car runs))
       (t (merge-all (reverse (merge-pass runs le nil)) le))))
 
   ;; Stable O(N log N) (O(N) on sorted input) natural-run bottom-up merge sort on lists.
-  (def (sort-list a) ((xs (list a)) (le (fn (a a) bool))) -> (list a)
+  (def (sort-list a !e) ((xs (list a)) (le (fn (a a) bool !e))) -> (list a) !e
     (merge-all (reverse (split-runs xs le nil nil)) le)))
