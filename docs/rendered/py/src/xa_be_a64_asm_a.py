@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 111 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1698,12 +1698,121 @@ def xa_be_a64_peep_has_pair_p(xs, fp_only):
         else None
     )
 
+# True when `xs` holds any register-offset 128-bit NEON load or store (`ldr-rq` / `str-rq`).
+# local
+def xa_be_a64_peep_has_rq_p(xs):
+    return (
+        (
+            True
+            if al_eq(head(head(xs)), sym("ldr-rq"))
+            else (True if al_eq(head(head(xs)), sym("str-rq")) else xa_be_a64_peep_has_rq_p(tail(xs)))
+        )
+        if pairp(xs)
+        else None
+    )
+
+# Remove all entries of `add16-m` whose key or value equals overwritten GPR `r`.
+# local
+def xa_be_a64_peep_a16_kill(ks, r, m):
+    if (ks is None):
+        return m
+    elif (al_equal(head(ks), r) or al_equal(m.get(head(ks)), r)):
+        return xa_be_a64_peep_a16_kill(tail(ks), r, map_del(m, head(ks)))
+    else:
+        return xa_be_a64_peep_a16_kill(tail(ks), r, m)
+
+# Advance the per-block `rd -> rn` (`rd == rn + 16`) map across one instruction `ins`.
+# local
+def xa_be_a64_peep_a16_step(ins, m):
+    op = head(ins)
+    if (al_eq(op, sym("add-i")) and al_equal(nth(3, ins), 16)):
+        rd = nth(1, ins)
+        rn = nth(2, ins)
+        m1 = xa_be_a64_peep_a16_kill(map_keys(m), rd, m)
+        if ((rd < 28) and
+            (rn < 28) and
+            (not al_num_eq(rd, rn)) and
+            (not al_num_eq(rd, 16)) and
+            (not al_num_eq(rn, 16)) and
+            (not al_num_eq(rd, 17)) and
+            (not al_num_eq(rn, 17))):
+            return map_put(m1, rd, rn)
+        else:
+            return m1
+    elif al_truthy(xa_be_a64_peep_single_gpr_def_p(op)):
+        return xa_be_a64_peep_a16_kill(map_keys(m), nth(1, ins), m)
+    elif (al_eq(op, sym("ldp-off")) or al_eq(op, sym("ldp-post"))):
+        m1 = xa_be_a64_peep_a16_kill(map_keys(m), nth(1, ins), m)
+        return xa_be_a64_peep_a16_kill(map_keys(m1), nth(2, ins), m1)
+    elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("ldr-d")) or al_equal(__xar_k, sym("ldur-d")) or al_equal(__xar_k, sym("ldr-s")) or al_equal(__xar_k, sym("ldur-s")) or al_equal(__xar_k, sym("ldr-q")) or al_equal(__xar_k, sym("ldur-q")) or al_equal(__xar_k, sym("ldr-rd")) or al_equal(__xar_k, sym("ldr-rs")) or al_equal(__xar_k, sym("ldr-rq")) or al_equal(__xar_k, sym("ldp-d-off")) or al_equal(__xar_k, sym("ldp-q-off")) or al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-w")) or al_equal(__xar_k, sym("stur-w")) or al_equal(__xar_k, sym("str-h")) or al_equal(__xar_k, sym("stur-h")) or al_equal(__xar_k, sym("str-b")) or al_equal(__xar_k, sym("stur-b")) or al_equal(__xar_k, sym("str-d")) or al_equal(__xar_k, sym("stur-d")) or al_equal(__xar_k, sym("str-s")) or al_equal(__xar_k, sym("stur-s")) or al_equal(__xar_k, sym("str-q")) or al_equal(__xar_k, sym("stur-q")) or al_equal(__xar_k, sym("str-rx")) or al_equal(__xar_k, sym("str-rw")) or al_equal(__xar_k, sym("str-rh")) or al_equal(__xar_k, sym("str-rb")) or al_equal(__xar_k, sym("str-rd")) or al_equal(__xar_k, sym("str-rs")) or al_equal(__xar_k, sym("str-rq")) or al_equal(__xar_k, sym("stp-off")) or al_equal(__xar_k, sym("stp-pre")) or al_equal(__xar_k, sym("stp-d-off")) or al_equal(__xar_k, sym("stp-q-off")) or al_equal(__xar_k, sym("v-add")) or al_equal(__xar_k, sym("v-sub")) or al_equal(__xar_k, sym("v-mul")) or al_equal(__xar_k, sym("v-mla")) or al_equal(__xar_k, sym("v-smin")) or al_equal(__xar_k, sym("v-smax")) or al_equal(__xar_k, sym("v-cmeq")) or al_equal(__xar_k, sym("v-cmgt")) or al_equal(__xar_k, sym("v-fadd")) or al_equal(__xar_k, sym("v-fsub")) or al_equal(__xar_k, sym("v-fmul")) or al_equal(__xar_k, sym("v-fdiv")) or al_equal(__xar_k, sym("v-fsqrt")) or al_equal(__xar_k, sym("v-fmla")) or al_equal(__xar_k, sym("v-fmls")) or al_equal(__xar_k, sym("v-fcmeq")) or al_equal(__xar_k, sym("v-fcmgt")) or al_equal(__xar_k, sym("v-orr")) or al_equal(__xar_k, sym("v-and")) or al_equal(__xar_k, sym("v-eor")) or al_equal(__xar_k, sym("v-bsl")) or al_equal(__xar_k, sym("v-mov")) or al_equal(__xar_k, sym("v-movi0")) or al_equal(__xar_k, sym("v-dup-elt")) or al_equal(__xar_k, sym("v-dup-gpr")) or al_equal(__xar_k, sym("v-dup-s")) or al_equal(__xar_k, sym("v-dup-d")) or al_equal(__xar_k, sym("v-fcvtl")) or al_equal(__xar_k, sym("v-fcvtl2")) or al_equal(__xar_k, sym("v-sxtl")) or al_equal(__xar_k, sym("v-ushr")) or al_equal(__xar_k, sym("v-usra")) or al_equal(__xar_k, sym("v-addv")) or al_equal(__xar_k, sym("v-sminv")) or al_equal(__xar_k, sym("v-smaxv")) or al_equal(__xar_k, sym("v-addp-d")) or al_equal(__xar_k, sym("v-faddp-d")) or al_equal(__xar_k, sym("fadd-d")) or al_equal(__xar_k, sym("fsub-d")) or al_equal(__xar_k, sym("fmul-d")) or al_equal(__xar_k, sym("fdiv-d")) or al_equal(__xar_k, sym("fsqrt-d")) or al_equal(__xar_k, sym("fadd-s")) or al_equal(__xar_k, sym("fsub-s")) or al_equal(__xar_k, sym("fmul-s")) or al_equal(__xar_k, sym("fdiv-s")) or al_equal(__xar_k, sym("fsqrt-s")) or al_equal(__xar_k, sym("fmov-dd")) or al_equal(__xar_k, sym("fmov-ss")) or al_equal(__xar_k, sym("fcvt-ds")) or al_equal(__xar_k, sym("fcvt-sd")) or al_equal(__xar_k, sym("cmp-r")) or al_equal(__xar_k, sym("cmp-i")) or al_equal(__xar_k, sym("cmn-i")) or al_equal(__xar_k, sym("cmp-i12")) or al_equal(__xar_k, sym("cmn-i12")) or al_equal(__xar_k, sym("tst-r")) or al_equal(__xar_k, sym("tst-bm")) or al_equal(__xar_k, sym("fcmp-d")) or al_equal(__xar_k, sym("fcmp-s")) else None))(op)):
+        return m
+    else:
+        return {}
+
+# Pair adjacent `ldr-rq`/`str-rq` at `[rn, rm0]` and `[rn, rm0 + 16]` into `add-r x16, rn, rm0` + `ldp-q-off`/`stp-q-off`.
+# local
+def xa_be_a64_peep_try_pair_rq(i0, i1, a16):
+    op0 = head(i0)
+    op1 = head(i1)
+    if (not (al_eq(op0, op1) and
+        (al_eq(op0, sym("ldr-rq")) or al_eq(op0, sym("str-rq"))) and
+        al_num_eq(nth(4, i0), 0) and
+        al_num_eq(nth(4, i1), 0))):
+        return None
+    else:
+        ld_p = al_eq(op0, sym("ldr-rq"))
+        rt0 = nth(1, i0)
+        rn0 = nth(2, i0)
+        rm0 = nth(3, i0)
+        rt1 = nth(1, i1)
+        rn1 = nth(2, i1)
+        rm1 = nth(3, i1)
+        fwd = (al_bool((rm1 in a16)) and al_equal(a16.get(rm1), rm0))
+        rev = (al_bool((not al_truthy(fwd))) and (al_bool((rm0 in a16)) and al_equal(a16.get(rm0), rm1)))
+        boff = (rm0 if al_truthy(fwd) else rm1)
+        rlo = (rt0 if al_truthy(fwd) else rt1)
+        rhi = (rt1 if al_truthy(fwd) else rt0)
+        if ((al_truthy(fwd) or al_truthy(rev)) and
+            al_num_eq(rn0, rn1) and
+            (rn0 < 28) and
+            (not al_num_eq(rn0, 16)) and
+            (not al_num_eq(rn0, 17)) and
+            (boff < 28) and
+            (not al_num_eq(boff, 16)) and
+            (not al_num_eq(boff, 17)) and
+            ((not al_truthy(ld_p)) or (not al_num_eq(rt0, rt1)))):
+            return [
+                [sym("add-r"), 16, rn0, boff],
+                [(sym("ldp-q-off") if al_truthy(ld_p) else sym("stp-q-off")), rlo, rhi, 16, 0]
+            ]
+        else:
+            return None
+
+# Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
+# local
+def xa_be_a64_peep_pair_rq_loop(xs, a16, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        i0 = head(xs)
+        r1 = tail(xs)
+        pr = (xa_be_a64_peep_try_pair_rq(i0, head(r1), a16) if pairp(r1) else None)
+        if (not (pr is None)):
+            return xa_be_a64_peep_pair_rq_loop(tail(r1), a16, xa_rev_prepend(pr, acc))
+        else:
+            return xa_be_a64_peep_pair_rq_loop(r1, xa_be_a64_peep_a16_step(i0, a16), cons(i0, acc))
+
 # Linear post-peephole X/D/Q pairing across up to two pure register ops (restricted to `x29` when `fp-only` is true).
 def xa_be_a64_peep_pair_ldst_ex(xs, acc, fp_only):
-    if ((acc is None) and (not al_truthy(xa_be_a64_peep_has_pair_p(xs, fp_only)))):
-        return xs
+    xs1 = (
+        xs
+        if ((acc is None) and (not al_truthy(xa_be_a64_peep_has_pair_p(xs, fp_only))))
+        else xa_be_a64_peep_pair_ldst_loop(xs, acc, fp_only)
+    )
+    if ((not al_truthy(fp_only)) and al_truthy(xa_be_a64_peep_has_rq_p(xs1))):
+        return xa_be_a64_peep_pair_rq_loop(xs1, {}, None)
     else:
-        return xa_be_a64_peep_pair_ldst_loop(xs, acc, fp_only)
+        return xs1
 
 # Linear post-peephole X/D/Q pairing across up to two pure register ops.
 def xa_be_a64_peep_pair_ldst(xs, acc):
