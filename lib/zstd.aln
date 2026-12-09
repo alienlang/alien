@@ -1,7 +1,8 @@
 ;;; Pure RFC 8878 Zstandard decompression; no syscall or foreign library dependencies.
 (module zstd
   (export decompress decompress-limits decompress-dict decompress-budgets xxh64
-    decompress-frame-budget ZstdErr ZstdOutputLimit ZstdWorkBudget ZstdUnsupported ZstdCorrupt ZstdTrailing)
+    decompress-frame-budget decompress-stream-budget
+    ZstdErr ZstdOutputLimit ZstdWorkBudget ZstdUnsupported ZstdCorrupt ZstdTrailing)
   (import result :as res)
   (import compress_bytes :as b)
   (import compress_output :as out)
@@ -54,7 +55,7 @@
 
   ;; A completed raw/RLE block and the last-literals step have the same next position semantics.
   (def- after-block ((last bool) (end i64) (entropy seq/Entropy) (budget i64)) -> seq/Cursor
-    (if last (seq/Finish end) (seq/AtBlock end entropy budget)))
+    (if last (seq/Finish end budget) (seq/AtBlock end entropy budget)))
 
   ;; Validates both encoded and regenerated block sizes before allowing any writes.
   (def- block-step ((s str) (p i64) (o i64) (hd Header) (entropy seq/Entropy) (budget i64)) -> (out/Step seq/Cursor)
@@ -171,6 +172,79 @@
                     ((out/OutputLimit) (res/Err (ZstdOutputLimit)))
                     ((out/WorkLimit) (res/Err (ZstdWorkBudget)))
                     ((out/Unsupported reason) (res/Err (ZstdUnsupported reason))))))))))
+
+  ;; Checks the frame trailer while carrying remaining sequence and empty-block budgets.
+  (def- trailer-stream ((s str) (p i64) (hd Header) (data str) (sleft i64) (eleft i64)) -> seq/StreamEmit
+    (cond ((and (fx>= (header-content-size hd) 0) (not (fx= (len data) (header-content-size hd))))
+           (seq/SInvalid "zstd: content size mismatch"))
+          ((not (header-checksum hd)) (seq/SDecoded data p sleft eleft))
+          ((fx> (fx+ p 4) (len s)) (seq/SInvalid "zstd: truncated content checksum"))
+          ((not (fx= (xx/xxh64-low data) (bytes-u32-at s p))) (seq/SInvalid "zstd: content checksum mismatch"))
+          (t (seq/SDecoded data (fx+ p 4) sleft eleft))))
+
+  ;; Decodes one dictionary-free budgeted frame and returns remaining sequence and empty-block budgets.
+  (def- frame-stream ((s str) (p i64) (cap i64) (window-cap i64) (msg str) (budget i64) (empty i64) (lead bool)) -> seq/StreamEmit
+    (if (fx>= p (len s)) (seq/SInvalid "zstd: missing frame descriptor")
+      (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
+             (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
+             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
+             (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
+        (cond ((fx> (fxand flags 8) 0) (seq/SInvalid "zstd: reserved frame descriptor bit"))
+              ((fx> end (len s)) (seq/SInvalid "zstd: truncated frame header"))
+              (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
+                                  ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
+                        (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids)))
+                   (cond ((not (fx= id 0)) (seq/SStopped (out/Unsupported "zstd: dictionary frame")))
+                         ((fx> win window-cap) (seq/SStopped (out/Unsupported "zstd: window exceeds limit")))
+                         ((fx> n cap) (seq/SStopped (out/OutputLimit)))
+                         (t (let* ((hd (make-header win n (if (fx< n 0) cap n)
+                                                    (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
+                                                    (fx> (fxand flags 4) 0) empty cap))
+                                   (open (lambda ((q0 i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
+                                           (block-step s q0 o hd e left)))
+                                   (hint (if (fx< n 0) (if lead (b/min-size 2097152 (b/min-size cap (fx* 4 (fx- (len s) p)))) 64) (b/min-size n (b/min-size cap (fx* 4 (len s)))))))
+                              (match (seq/expand-stream-budget s win open end (seq/empty-entropy) hint budget -1 empty)
+                                ((seq/SDecoded data next sleft eleft) (trailer-stream s next hd data sleft eleft))
+                                (failure failure)))))))))))
+
+  ;; Joins dictionary-free frames under shared aggregate output, sequence, empty-block, and frame-count budgets.
+  (def- stream-frames ((s str) (p i64) (cap i64) (win i64) (msg str) (seqs i64) (empty i64) (fleft i64)
+                       (first str) (k i64) (acc !strbuf)) -> (res/Result str ZstdErr)
+    (cond ((fx= p (len s)) (res/Ok (if (fx= k 1) first (strbuf-to-str acc))))
+          ((fx<= fleft 0) (res/Err (ZstdWorkBudget)))
+          ((fx> (fx+ p 4) (len s)) (res/Err (ZstdCorrupt "zstd: truncated frame magic")))
+          (t (let ((magic (bytes-u32-at s p)))
+               (cond ((fx= magic 4247762216)
+                      (match (frame-stream s (fx+ p 4) cap win msg seqs empty (fx= k 0))
+                        ((seq/SInvalid err) (res/Err (ZstdCorrupt err)))
+                        ((seq/SStopped fault) (match fault
+                           ((out/OutputLimit) (res/Err (ZstdOutputLimit)))
+                           ((out/WorkLimit) (res/Err (ZstdWorkBudget)))
+                           ((out/Unsupported reason) (res/Err (ZstdUnsupported reason)))))
+                        ((seq/SDecoded data q sleft eleft)
+                         (let ((left (fx- cap (len data))))
+                           (cond ((fx= (len data) 0) (stream-frames s q cap win msg sleft eleft (fx- fleft 1) first k acc))
+                                 ((fx= k 0) (stream-frames s q left win msg sleft eleft (fx- fleft 1) data 1 acc))
+                                 ((fx= k 1) (stream-frames s q left win msg sleft eleft (fx- fleft 1) "" 2
+                                                           (strbuf-push-str! (strbuf-push-str! acc first) data)))
+                                 (t (stream-frames s q left win msg sleft eleft (fx- fleft 1) "" k (strbuf-push-str! acc data))))))))
+                     ((fx= (fxand magic 4294967280) 407710288)
+                      (let ((q (b/skip-frame s p)))
+                        (if (fx< q 0) (res/Err (ZstdCorrupt "zstd: truncated skippable frame"))
+                          (stream-frames s q cap win msg seqs empty (fx- fleft 1) first k acc))))
+                     (t (res/Err (ZstdCorrupt "zstd: invalid frame magic"))))))))
+
+  ;; Decode one or more dictionary-free frames under shared aggregate output, window, sequence, empty-block, and frame budgets.
+  (def decompress-stream-budget ((s str) (cap i64) (window i64) (sequences i64) (empty-blocks i64) (max-frames i64))
+    -> (res/Result str ZstdErr)
+    (if (fx= (len s) 0)
+      (res/Err (ZstdCorrupt "zstd: missing frame"))
+      (let ((limit (b/clamp-output cap))
+            (win (if (fx< window 0) 0 (b/min-size window 134217728)))
+            (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621)))
+            (emp (if (fx< empty-blocks 0) 0 empty-blocks))
+            (mf (if (fx< max-frames 1) 1 max-frames)))
+        (stream-frames s 0 limit win (b/limit-message limit) seqs emp mf "" 0 (strbuf-new 0)))))
 
   ;; Decodes standard and skippable frames with one optional raw or formatted dictionary.
   (def decompress-dict ((s str) (dictionary str) (output-limit i64) (window-limit i64)) -> (res/Result str str)
