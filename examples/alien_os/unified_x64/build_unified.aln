@@ -42,7 +42,7 @@
         "cap_init.elf" "cap_blk.elf" "cap_files.elf" "cap_probe.elf" "cap_display.elf" "cap_alienpic.elf"
         "cap_nic.elf" "cap_alienai.elf"
         "k_kernel.o" "k_kdomain.o" "k_kdev.o" "k_kdev_test.o" "k_kshell.o" "k_kcapstone.o" "k_kcapstone_test.o"
-        "k_knetbroker.o"
+        "k_knetbroker.o" "k_knetbroker_test.o"
         "entry.o" "user_images.o" "unified.elf" "unified_test.elf" "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat sees dangling links), attempting
@@ -433,7 +433,7 @@
 ;; Kernel C units, assembly entry, embedded bench image and verified Alien-S leaf blobs, linked by kernel.ld.
 ;; Produces clean release unified.elf (zero Wave-1 test hooks) AND unified_test.elf (-DCAPSTONE_W1_TESTS).
 (def- build-kernel ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
-  (let ((base-units (list "kernel" "kdomain" "kshell" "knetbroker"))
+  (let ((base-units (list "kernel" "kdomain" "kshell"))
         (rel-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone" "knetbroker")))
     (and (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
                        "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
@@ -446,6 +446,10 @@
          (run-ok (append (list cc) (kernel-flags)
                          (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kcapstone.c")
                                "-o" (cat work "/k_kcapstone_test.o")))
+                 120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "knetbroker.c")
+                               "-o" (cat work "/k_knetbroker_test.o")))
                  120)
          (run-ok (list cc "-m64" "-c" (src "entry.S") "-o" (cat work "/entry.o")) 120)
          (run-ok (list as "--64" "-I" work "-o" (cat work "/user_images.o") (src "user_images.S")) 120)
@@ -462,6 +466,7 @@
                                (src "kernel.ld") "-o" (cat work "/unified_test.elf") (cat work "/entry.o"))
                          (unit-objs work base-units)
                          (list (cat work "/k_kdev_test.o") (cat work "/k_kcapstone_test.o")
+                               (cat work "/k_knetbroker_test.o")
                                (cat work "/user_images.o") (cat work "/unified-leaves.o")
                                (cat work "/unified-isa.o") (cat work "/capstone-leaves.o")))
                  120))))

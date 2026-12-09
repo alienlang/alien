@@ -829,8 +829,12 @@ int capstone_reaper_step(void) {
     for (unsigned s = 0; s < 32; ++s) {
         if (g_consent_bind[s].active && g_consent_bind[s].dst_dom_id == dying_id &&
             g_consent_bind[s].dst_dom_gen == dying_gen) {
+            u32 prev_id = g_consent_bind[s].dst_dom_id;
+            u64 prev_gen = g_consent_bind[s].dst_dom_gen;
             (void)cap32_revoke_slot(g_cap32_tbl, CAP32_LEN, (i64)s);
             memset(&g_consent_bind[s], 0, sizeof g_consent_bind[s]);
+            g_consent_bind[s].dst_dom_id = prev_id;
+            g_consent_bind[s].dst_dom_gen = prev_gen;
         }
     }
     for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
@@ -2219,6 +2223,7 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
 #ifdef CAPSTONE_W1_TESTS
 #include "kcapstone_w1_tests.inc"
 #include "kcapstone_w2_tests.inc"
+#include "kcapstone_w3_tests.inc"
 #endif
 
 /* ---- Boot Stage 1: full verified boot from AOSC -> AOSSLOT1 -> Ed25519 -> AOSU1 -> AOSB1 -> vdev_reset -> init ---- */
@@ -2481,11 +2486,14 @@ _Noreturn void capstone_boot_stage1(void) {
     print("\n");
 
 #ifdef CAPSTONE_W1_TESTS
+    if (bi->test_mode == 154 || bi->test_mode == 161 || bi->test_mode == 162 ||
+        (bi->test_mode >= 177 && bi->test_mode <= 179) || bi->test_mode == 184 || bi->test_mode == 191)
+        capstone_run_w3_test(bi->test_mode);
     if (bi->test_mode == 134 || (bi->test_mode >= 141 && bi->test_mode <= 153))
         capstone_run_w2_test(bi->test_mode);
     if (bi->test_mode >= 132 && bi->test_mode <= 183) capstone_run_w1_test(bi->test_mode);
 #else
-    if (bi->test_mode >= 132 && bi->test_mode <= 183) boot_err("ERR_NOSYS", "test_mode_disabled");
+    if (bi->test_mode >= 132 && bi->test_mode <= 199) boot_err("ERR_NOSYS", "test_mode_disabled");
 #endif
 
     /* 9. Spawn init (dom_id = 2) from verified non-DMA snapshot and run SMP scheduler + Cut-2 reaper! */
@@ -2502,9 +2510,11 @@ _Noreturn void capstone_boot_stage1(void) {
     __atomic_store_n(&percpu[0].timer_on, 1, __ATOMIC_RELEASE);
 
     u64 t0 = rdtsc(), max_run = 30000ull * tsc_khz;
+    __asm__ volatile("cli" ::: "memory");
     while (!__atomic_load_n(&g_init_done, __ATOMIC_ACQUIRE)) {
         while (capstone_reaper_step() || (g_wave3_mode && netbroker_step())) {
         }
+        if (__atomic_load_n(&g_init_done, __ATOMIC_ACQUIRE)) break;
         if (rdtsc() - t0 > max_run) {
             print("CAPSTONE_TIMEOUT\n");
             g_init_exit_code = 1;
