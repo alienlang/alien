@@ -1324,7 +1324,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return ((!(al_is_null(xa_sb_has_p("rt_w1d_sha256_block", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_w1d_sha_update", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_sha256_raw", rt_names)))) ||
-    (!(al_is_null(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)))));
+    (!(al_is_null(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)))));
 }
 
 /// Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
