@@ -117,8 +117,8 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
   - **Capability:** Pure builtin
   - **Constant-time status / CT-taint:** VAES + VPCLMULQDQ or AES-NI + PCLMULQDQ (x86-64), 4-block AESE/AESMC + Karatsuba PMULL/PMULL2 with stitched seal rounds (AArch64 Linux, `AT_HWCAP`-gated); arithmetic S-box + masked GHASH fallback (`ALIEN_NO_HW_AEAD=1`). Hand-emitted GCM leaves audited by `--ct-leaf` (1 declared verdict branch per open); the portable runtime fallback is not CT-taint audited
   - **Lean 4:** `ChaChaGhashAesProofs` (model, GHASH and GCM algebra), `ChaChaGhashExtractedProof` (extracted software GHASH multiplication and reduction)
-  - **Tests:** Runtime AEAD OpenSSL diff (2,217 cases x 6 modes), HW AEAD v2 sweep, NIST SP 800-38D cases 1-4 / 13-16, QEMU op-log evidence, Wycheproof corpus (runtime and pure paths: tag / AAD / ciphertext mutations, inc32 wrap)
-  - **Known boundaries:** Only 96-bit IVs (other Wycheproof-valid IV sizes fail closed); feature-detection and dispatch are in scope
+  - **Tests:** Runtime AEAD OpenSSL diff (2,217 cases x 6 modes), arbitrary-IV OpenSSL diff (`diff_aes_gcm_any_iv_openssl.py`: 1,152 cells x 8 modes + `inc_32` wraparound), HW AEAD v2 sweep, NIST SP 800-38D cases 1-6 / 13-18, QEMU op-log evidence, Wycheproof corpus (runtime and pure paths: tag / AAD / ciphertext mutations, inc32 wrap)
+  - **Known boundaries:** Default `bytes-aes*-gcm-{seal,open}` and high-level `crypto` APIs accept only 96-bit IVs (non-96-bit IVs fail closed); explicit `bytes-aes*-gcm-{seal,open}-iv` builtins support SP 800-38D Section 7.1 arbitrary-length IVs (`1..2^28` B); feature-detection and dispatch are in scope
 - **AES-256-GCM-SIV, nonce-unique AEAD streams, typed keys:**
   - **Standard:** RFC 8452, RFC 8439, SP 800-38D, RFC 5869
   - **Code (lines):** [`lib/crypto_safe.aln`](../lib/crypto_safe.aln) (529)
@@ -222,11 +222,11 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
   - **Known boundaries:** Algorithm-confusion policy is in scope
 - **Noise, age, Argon2, Bech32:**
   - **Standard:** Noise XX/IK/NK, age v1, RFC 9106, BIP-173/350
-  - **Code (lines):** [`noise.aln`](../lib/noise.aln) (568), [`age.aln`](../lib/age.aln) (548), [`argon2.aln`](../lib/argon2.aln) (1,102), [`bech32.aln`](../lib/bech32.aln) (396)
+  - **Code (lines):** [`noise.aln`](../lib/noise.aln) (568), [`age.aln`](../lib/age.aln) (548), [`argon2.aln`](../lib/argon2.aln) (935), [`bech32.aln`](../lib/bech32.aln) (396)
   - **Capability:** `--caps none`
   - **Constant-time status / CT-taint:** Argon2d data-dependent by spec; Bech32 uniform scanning. Not audited
   - **Lean 4:** None
-  - **Tests:** 244 checks + 8,000 hostile inputs
+  - **Tests:** 246 checks + 8,000 hostile inputs
   - **Known boundaries:** Lower priority
 - **OS CSPRNG, `SecretBuf`, zeroization:**
   - **Standard:** `getrandom(2)`, `arc4random_buf`, `BCryptGenRandom`
@@ -242,7 +242,7 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
   - **Capability:** Tool
   - **Constant-time status / CT-taint:** A false PASS here undermines every CT-taint and `--ct-leaf` row above
   - **Lean 4:** None
-  - **Tests:** 741 CT-taint + 49 user-ergonomics + 53 `crypto_safe` static checks; 129 leaf-audit checks on both targets and 71/71 decoder/taint unit regressions
+  - **Tests:** 835 CT-taint + 49 user-ergonomics + 53 `crypto_safe` static checks; 141 leaf-audit checks on both targets and decoder/taint unit regressions
   - **Known boundaries:** Soundness review requested
 
 ## 4. Lean 4 Proof Inventory: Extraction vs Reference Model
@@ -415,7 +415,7 @@ make
 
 # The full 8-step cryptography gate; strict mode turns every [SKIP] into a failure
 VERIFY_CRYPTO_STRICT=1 make verify-crypto
-# expected: 73 passed, 0 failed, proofs: 26 file(s) / 2136 theorem(s), 0 distinct skip(s), and VERIFY_CRYPTO_OK
+# expected: 74 passed, 0 failed, proofs: 27 file(s) / 1328 theorem(s), 0 distinct skip(s), and VERIFY_CRYPTO_OK
 
 # Lean 4 proofs (run in parallel via sh/run-parallel; VERIFY_JOBS controls concurrency) and drift checks only
 make verify-crypto-lean
@@ -434,11 +434,11 @@ build/alien --file prog.aln --bin prog -g && build/alien-ir-verify --ct-leaf pro
 mkdir -p /tmp/crypto-bench && ./bench/crypto/run.aln /tmp/crypto-bench 7 5
 ```
 
-Gate steps (implemented in [`tests/crypto/run_verify_crypto.aln`](../tests/crypto/run_verify_crypto.aln)): (1) `bench/verify/AlienPrelude.lean` + all 26 required crypto Lean files verified in parallel via `sh/run-parallel` (a missing one fails the gate) + 5 hand-edit rejections + 6 extraction drift checks; (2) `tests/run_pkg_test.aln crypto` (14 zero-capability module compiles, functional suites including `crypto_safe`, the Wycheproof corpus, ACVP PQC KATs, the P-256 fast path and SHA-256 / SHA-512 HW parity at `-O1`/`-O2`/GC64K/AArch64); (3) hostile-input CVE red-team suite (`adversarial_cve_suite.aln`), bitsliced AES, CSPRNG / `SecretBuf`, HW AEAD v2 (hardware, `ALIEN_NO_HW_AEAD=1`, `qemu-aarch64`), AArch64 SIMD parity (`a64_simd_crypto_test.aln`), ML-DSA X.509, WebAssembly crypto parity (`wasm32_crypto_test.aln`), user CT ergonomics (`user_ct_ergonomics_test.aln`), and the `crypto_safe` compile-time misuse rejection + GCM-SIV CT audit; (4) `dudect` positive control; (5) 6 required OpenSSL / reference-oracle differential drivers including the HPKE / X-Wing and AES-256-GCM-SIV oracles; (6) CT-taint suite (`741` checks) and machine-code leaf audit (`129` checks + `71/71` unit tests); (7) post-quantum ACR TLS / QUIC suites on x86-64 and AArch64; (8) repository-wide static crypto footgun audit, 26 pure `--caps none` module checks, and Web Live import-size budget.
+Gate steps (implemented in [`tests/crypto/run_verify_crypto.aln`](../tests/crypto/run_verify_crypto.aln)): (1) `bench/verify/AlienPrelude.lean` + all 26 required crypto Lean files verified in parallel via `sh/run-parallel` (a missing one fails the gate) + 5 hand-edit rejections + 6 extraction drift checks; (2) `tests/run_pkg_test.aln crypto` (14 zero-capability module compiles, functional suites including `crypto_safe`, the Wycheproof corpus, ACVP PQC KATs, the P-256 fast path, SHA-256 / SHA-512 HW parity, BLAKE2b, and SHA-1/HMAC-SHA1 at `-O1`/`-O2`/GC64K/AArch64); (3) hostile-input CVE red-team suite (`adversarial_cve_suite.aln`), bitsliced AES, CSPRNG / `SecretBuf`, HW AEAD v2 (hardware, `ALIEN_NO_HW_AEAD=1`, `qemu-aarch64`), AArch64 SIMD parity (`a64_simd_crypto_test.aln`), ML-DSA X.509, WebAssembly crypto parity (`wasm32_crypto_test.aln`), user CT ergonomics (`user_ct_ergonomics_test.aln`), and the `crypto_safe` compile-time misuse rejection + GCM-SIV CT audit; (4) `dudect` positive control; (5) 7 required OpenSSL / reference-oracle differential drivers including the arbitrary-IV AES-GCM, HPKE / X-Wing, and AES-256-GCM-SIV oracles; (6) CT-taint suite (`835` checks) and machine-code leaf audit (`141` checks + unit tests); (7) post-quantum ACR TLS / QUIC suites on x86-64 and AArch64; (8) repository-wide static crypto footgun audit, 26 pure `--caps none` module checks, and Web Live import-size budget.
 
 ### WebAssembly functional parity
 
-Run `build/alien-run tests/crypto/wasm32_crypto_test.aln` from the repository root. The standalone suite compiles the same deterministic driver with `--caps none --strict-types --shake` for x86-64 Linux, `wasm32-web` and `wasm32-wasi`. It checks all 256 bits of 13 SHA-256 vectors and 17 SHA-256 fingerprints of cryptographic output transcripts, with separate assertions for successful verification, opening and rejection. It also checks binary size and the absence of selected PQC, X.509 and TLS symbols in two minimal imports. Node and Bun are optional hosts; a missing engine is reported as `[SKIP]`, not a pass. See the [test README](../tests/crypto/README.md#webassembly-crypto-parity) for the coverage and limits.
+Run `build/alien-run tests/crypto/wasm32_crypto_test.aln` from the repository root. The standalone suite compiles the same deterministic driver with `--caps none --strict-types --shake` for x86-64 Linux, `wasm32-web` and `wasm32-wasi`. It checks all 256 bits of 13 SHA-256 vectors and 20 SHA-256 fingerprints of cryptographic output transcripts, with separate assertions for successful verification, opening and rejection. It also checks binary size and the absence of selected PQC, X.509 and TLS symbols in two minimal imports. Node and Bun are optional hosts; a missing engine is reported as `[SKIP]`, not a pass. See the [test README](../tests/crypto/README.md#webassembly-crypto-parity) for the coverage and limits.
 
 ## 7. Threat Model
 
@@ -461,9 +461,9 @@ Run `build/alien-run tests/crypto/wasm32_crypto_test.aln` from the repository ro
 - **Extraction semantics**: `alien-lean` models the source language (61-bit fixnum wrapping, Alien value model), not the compiled code; the extractor and the compiler are both trusted.
 - **`wasm32`** has sampled functional parity coverage under Node and Bun only. No browser, standalone WASI runtime, constant-time analysis, or JIT timing test is included.
 - **Garbage-collected `str` values** holding secrets cannot be deterministically wiped and may be copied by the collector; only `SecretBuf` pages are wiped (and only `secret-new-locked` / `secret-lock!` buffers are `mlock`ed, best effort).
-- **Adversarial vectors** are generated locally in the Wycheproof and ACVP test-group taxonomy and pinned against OpenSSL 3.5.9; they are not an import of the upstream Wycheproof JSON corpus and not an ACVP certificate. Wycheproof-valid AES-GCM IV sizes other than 96 bits are rejected by policy.
+- **Adversarial vectors** are generated locally in the Wycheproof and ACVP test-group taxonomy and pinned against OpenSSL 3.5.9; they are not an import of the upstream Wycheproof JSON corpus and not an ACVP certificate. Strict high-level `crypto` and 12-byte AES-GCM entrypoints reject non-96-bit IVs by policy; explicit `bytes-aes{128,256}-gcm-{seal,open}-iv` builtins support NIST SP 800-38D Section 7.1 arbitrary-length IVs (`1..2^28` B) when needed for protocol interoperability (`diff_aes_gcm_any_iv_openssl.py`).
 - **Protocol scope**: TLS 1.3 only (no TLS 1.2, no 0-RTT); composite certificates are not negotiated; QUIC is a subset implementation (and `quic-client-config ""` with an empty pin performs certificate-key proof-of-possession without X.509 CA/hostname verification; callers requiring server authentication must supply a non-empty SPKI pin). TLS and QUIC connections keep their live traffic secrets as GC strings (dropped on key update and close, not wiped); only the opt-in `SecretBuf` vaults are guaranteed zeroed.
-- **Performance** (see [`bench/crypto/README.md`](../bench/crypto/README.md) and [`bench/crypto/results.json`](../bench/crypto/results.json)) is not an audit target, though constant-time choices explain remaining gaps (`p256_sign` at 0.65x OpenSSL / 0.75x Go, `p256_verify` at 0.60x OpenSSL, while `x25519` leads both at 1.11x OpenSSL / 1.47x Go, `ed25519_sign` / `ed25519_verify` beat OpenSSL at 1.13x / 1.37x, and all 5 PQC workloads lead both at 1.77x-3.32x OpenSSL and 1.33x-4.55x Go).
+- **Performance** (see [`bench/crypto/README.md`](../bench/crypto/README.md) and [`bench/crypto/results.json`](../bench/crypto/results.json)) is not an audit target, though constant-time choices explain remaining gaps (`p256_sign` at 0.68x OpenSSL / 0.77x Go, `p256_verify` at 0.61x OpenSSL, while `x25519` leads both at 1.07x OpenSSL / 1.43x Go, `ed25519_sign` / `ed25519_verify` beat OpenSSL at 1.21x / 1.33x, and all 5 PQC workloads lead both at 1.78x-3.07x OpenSSL and 1.32x-4.60x Go).
 
 ## 9. Priority Audit Focus Checklist
 
