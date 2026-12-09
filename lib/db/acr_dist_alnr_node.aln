@@ -409,17 +409,19 @@
   ;; certification) and write locks; a repeated PREPARE of a staged txid is idempotent only when its write-set
   ;; digest matches. A write with expected version -1 is a commutative delta (add val, keep the row non-negative).
   (def- plan-prepare ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((txid (dan-rd-i61 b 0)) (prim (dan-rd-i61 b 8)) (n (rd-u32 b 16)))
-      (if (or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid 36028797018963967) (not (fx= (len b) (fx+ 20 (fx* n 24)))))
-        (PlanReply 2 "")
-        (let ((dig (tx-digest b)) (rows (txn-intents snap txid)))
-          (cond ((not (null rows)) (PlanReply (if (fx= (int-at (car rows) 6) dig) 0 2) ""))
-                ((fx>= (decision snap txid) 0) (PlanReply 3 ""))
-                (t (let ((ws (dec-writes b 20 n nil)))
-                     (if (not (writes-unique-ok-p ws nil))
-                       (PlanReply 2 "")
-                       (let ((sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
-                         (if (fx> sc 0) (PlanReply sc "") (PlanTxn (intent-muts txid prim dig ws 0 nil) nil "" nil)))))))))))
+    (if (fx< (len b) 20)
+      (PlanReply 2 "")
+      (let* ((txid (dan-rd-i61 b 0)) (prim (dan-rd-i61 b 8)) (n (rd-u32 b 16)))
+        (if (or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid 36028797018963967) (not (fx= (len b) (fx+ 20 (fx* n 24)))))
+          (PlanReply 2 "")
+          (let ((dig (tx-digest b)) (rows (txn-intents snap txid)))
+            (cond ((not (null rows)) (PlanReply (if (fx= (int-at (car rows) 6) dig) 0 2) ""))
+                  ((fx>= (decision snap txid) 0) (PlanReply 3 ""))
+                  (t (let ((ws (dec-writes b 20 n nil)))
+                       (if (not (writes-unique-ok-p ws nil))
+                         (PlanReply 2 "")
+                         (let ((sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
+                           (if (fx> sc 0) (PlanReply sc "") (PlanTxn (intent-muts txid prim dig ws 0 nil) nil "" nil))))))))))))
 
   ;; Committed KV puts of certified writes (each version bumped).
   (def- la-muts ((snap st/DbSnap) (ws (list KvW)) (acc (list Mut))) -> (list Mut)
@@ -429,19 +431,21 @@
   ;; durable transaction, applies them and records the commit decision; every other participant must already be
   ;; prepared. A repeat answers 0 only when the committed payload digest matches (else 2); an abort tombstone answers 1.
   (def- plan-commit-la ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((txid (dan-rd-i61 b 0)) (n (rd-u32 b 16)) (d (decision snap txid)))
-      (if (or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid 36028797018963967) (not (fx= (len b) (fx+ 20 (fx* n 24)))))
-        (PlanReply 2 "")
-        (let ((dig (tx-digest b)))
-          (cond ((fx= d 1) (PlanReply (if (fx= (decision-digest snap txid) dig) 0 2) ""))
-                ((fx= d 0) (PlanReply 1 ""))
-                ((not (null (txn-intents snap txid))) (PlanReply 2 ""))
-                (t (let ((ws (dec-writes b 20 n nil)))
-                     (if (not (writes-unique-ok-p ws nil))
-                       (PlanReply 2 "")
-                       (let ((sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
-                         (if (fx> sc 0) (PlanReply sc "")
-                           (PlanTxn (cons (MPut 4 (decision-row txid 1 dig)) (la-muts snap ws nil)) nil "" nil)))))))))))
+    (if (fx< (len b) 20)
+      (PlanReply 2 "")
+      (let* ((txid (dan-rd-i61 b 0)) (n (rd-u32 b 16)) (d (decision snap txid)))
+        (if (or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid 36028797018963967) (not (fx= (len b) (fx+ 20 (fx* n 24)))))
+          (PlanReply 2 "")
+          (let ((dig (tx-digest b)))
+            (cond ((fx= d 1) (PlanReply (if (fx= (decision-digest snap txid) dig) 0 2) ""))
+                  ((fx= d 0) (PlanReply 1 ""))
+                  ((not (null (txn-intents snap txid))) (PlanReply 2 ""))
+                  (t (let ((ws (dec-writes b 20 n nil)))
+                       (if (not (writes-unique-ok-p ws nil))
+                         (PlanReply 2 "")
+                         (let ((sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
+                           (if (fx> sc 0) (PlanReply sc "")
+                             (PlanTxn (cons (MPut 4 (decision-row txid 1 dig)) (la-muts snap ws nil)) nil "" nil))))))))))))
 
   ;; Intents applied as committed KV versions plus intent deletes.
   (def- commit-muts ((snap st/DbSnap) (rows (list dbt/DbRow)) (acc (list Mut))) -> (list Mut)
@@ -676,16 +680,25 @@
              (PlanReply 2 ""))
             (t (PlanTxn (list (MPut 6 (member-row (make-member (fx+ now 1) (len want) want)))) nil (dan-i61 (fx+ now 1)) nil)))))
 
-  ;; INSTALL (follower only): phase 0 wipes to seq 0, phase 1 stores snapshot rows, phase 2 adopts the primary's
-  ;; ownership row, seq and monotonic epoch. Seq 0 until phase 2 keeps a half-installed replica from winning promotion.
+  ;; INSTALL (follower-local only): phase 0 requires 9-byte (phase + epoch) and wipes to seq 0, phase 1 stores
+  ;; snapshot rows, phase 2 adopts ownership row, seq and epoch; stale epochs (< own-epoch) fail with status 4.
   (def- plan-install ((snap st/DbSnap) (b str)) -> Plan
-    (let ((ph (byte b 0)) (m (own-of snap)))
-      (cond ((fx= ph 0) (PlanTxn (wipe-muts snap (snap-tids) nil) (make-own 1 0 1 0 0 (own-epoch m)) "" t))
-            ((fx= ph 1) (PlanTxn (dec-page snap b 5 (rd-u32 b 1) nil nil nil) (make-own (own-lo m) (own-hi m) (own-flo m) (own-fhi m) 0 (own-epoch m)) "" t))
-            ((fx= ph 2)
-             (let* ((inc (dan-rd-i61 b 41)) (ep (if (fx> (own-epoch m) inc) (own-epoch m) inc)))
-               (PlanTxn nil (make-own (dan-rd-i61 b 1) (dan-rd-i61 b 9) (dan-rd-i61 b 17) (dan-rd-i61 b 25) (dan-rd-i61 b 33) ep) "" t)))
-            (t (PlanReply 2 "")))))
+    (if (fx< (len b) 1)
+      (PlanReply 2 "")
+      (let ((ph (byte b 0)) (m (own-of snap)))
+        (cond ((fx= ph 0)
+               (cond ((not (fx= (len b) 9)) (PlanReply 2 ""))
+                     ((fx< (dan-rd-i61 b 1) (own-epoch m)) (PlanReply 4 ""))
+                     (t (PlanTxn (wipe-muts snap (snap-tids) nil) (make-own 1 0 1 0 0 (own-epoch m)) "" t))))
+              ((fx= ph 1)
+               (if (fx< (len b) 5) (PlanReply 2 "")
+                 (PlanTxn (dec-page snap b 5 (rd-u32 b 1) nil nil nil) (make-own (own-lo m) (own-hi m) (own-flo m) (own-fhi m) 0 (own-epoch m)) "" t)))
+              ((fx= ph 2)
+               (if (not (fx= (len b) 49)) (PlanReply 2 "")
+                 (let ((inc (dan-rd-i61 b 41)))
+                   (if (fx< inc (own-epoch m)) (PlanReply 4 "")
+                     (PlanTxn nil (make-own (dan-rd-i61 b 1) (dan-rd-i61 b 9) (dan-rd-i61 b 17) (dan-rd-i61 b 25) (dan-rd-i61 b 33) inc) "" t)))))
+              (t (PlanReply 2 ""))))))
 
   ;; Dispatch a mutating opcode to its planner.
   (def- plan-write ((snap st/DbSnap) (gid i64) (hash bool) (op i64) (b str)) -> Plan
@@ -1420,6 +1433,7 @@
   (def- serve-one ((s NodeSt) (op i64) (b str)) -> (pair NodeSt str) (!fs !try !io)
     (cond
       ((fx= op 1) (cons s (reply 0 "")))
+      ((fx= op -61) (cons s (reply 4 "")))
       ((write-op-p op) (cons s (reply 8 "")))
       ((fx= op 58) (guarded s (lambda () -> (pair NodeSt str) (do-role s b))))
       ((fx= op 51) (guarded s (lambda () -> (pair NodeSt str) (do-page s b))))
@@ -1805,9 +1819,11 @@
              (if (or (null b) (fx= (len b) 0)) nil
                (next-frames fd (cat buf b) (if idle (fx+ (net/acr-monotonic-ns) 30000000000) end))))))))
 
-  ;; (op . body) requests of frames.
+  ;; (op . body) requests of network frames; follower-local INSTALL (61) is refused over TCP (mapped to -61 -> status 4).
   (def- frame-reqs ((fs (list (tuple i64 i64 str))) (acc (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (null fs) (reverse acc) (frame-reqs (cdr fs) (cons (cons (at (car fs) 0) (at (car fs) 2)) acc))))
+    (if (null fs) (reverse acc)
+      (let ((op (at (car fs) 0)))
+        (frame-reqs (cdr fs) (cons (cons (if (fx= op 61) -61 op) (at (car fs) 2)) acc)))))
 
   ;; Reply frames echoing each request's opcode and id (oversized replies become status 5).
   (def- reply-frames ((fs (list (tuple i64 i64 str))) (rs (list str)) (acc (list str))) -> (list str)
@@ -1900,7 +1916,7 @@
     (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" pport 2000)))
       (if (null fd) nil
         (let* ((r0 (rpc/alnr-client-call fd 59 1 (cat (bytes-byte 0) (bytes-u32 port))))
-               (ok (and (not (null r0)) (fx= (len r0) 57) (fx= (byte r0 0) 0) (install owner (bytes-byte 0))
+               (ok (and (not (null r0)) (fx= (len r0) 57) (fx= (byte r0 0) 0) (install owner (cat (bytes-byte 0) (sub r0 49 57)))
                         (snap-chunks fd owner (dan-rd-i61 r0 1) 1 (dbt/DB-I61-MIN) 0) (install owner (cat (bytes-byte 2) (sub r0 9 57)))
                         (let ((r2 (rpc/alnr-client-call fd 59 1 (cat (bytes-byte 2) (sub r0 1 9) (bytes-u32 port)))))
                           (and (not (null r2)) (fx= (len r2) 5) (fx= (byte r2 0) 0)))))
