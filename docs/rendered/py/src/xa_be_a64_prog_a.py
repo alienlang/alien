@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2585,8 +2585,8 @@ def xa_be_a64_tramp_try_ir_c():
         [sym("br"), 16]
     ]
 
-# Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
-def xa_be_a64_tramp_sb_ir_opts(shani_p, crc32c_p):
+# Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect.
+def xa_be_a64_tramp_sb_ir_opts_cpu(shani_p, crc32c_p, cpu_det_p):
     return xa_append_fast(
         xa_be_a64_tramp_sb_ir_p1(),
         xa_append_fast(
@@ -2599,13 +2599,17 @@ def xa_be_a64_tramp_sb_ir_opts(shani_p, crc32c_p):
                         (xa_be_a64_tramp_sha256_hw_ir() if al_truthy(shani_p) else None),
                         xa_append_fast(
                             (xa_be_a64_tramp_crc32c_hw_ir() if al_truthy(crc32c_p) else None),
-                            xa_be_a64_tramp_cpu_detect_ir()
+                            (xa_be_a64_tramp_cpu_detect_ir() if al_truthy(cpu_det_p) else None)
                         )
                     )
                 )
             )
         )
     )
+
+# Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
+def xa_be_a64_tramp_sb_ir_opts(shani_p, crc32c_p):
+    return xa_be_a64_tramp_sb_ir_opts_cpu(shani_p, crc32c_p, True)
 
 # Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
 # `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.

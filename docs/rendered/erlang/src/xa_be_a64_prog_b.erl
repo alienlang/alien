@@ -1018,14 +1018,15 @@ xa_be_a64_rt_data_shaken(BcloRefs, JitSyms, LiveLbls) ->
         false -> xa_be_a64_shake_rt_data_loop(Base, LiveLbls, nil, nil, nil, nil)
     end.
 
-%% Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+%% Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
 % local
 xa_be_a64_standalone_jit_stubs(Alts, Fns, Acc) ->
     case (Alts =:= nil orelse Alts =:= []) of
         true -> Acc;
         false ->
             Edge = al_car(Alts),
-            Next = case al_truthy(xa_air_rt_find_fn(Fns, al_cdr(Edge))) of
+            Next = case (al_truthy(xa_air_rt_find_fn(Fns, al_cdr(Edge))) andalso
+                (not al_truthy(xa_air_rt_find_fn(Fns, al_car(Edge))))) of
                 true -> [[lbl, al_car(Edge)] | al_cons([b, al_cdr(Edge)], Acc)];
                 false -> Acc
             end,

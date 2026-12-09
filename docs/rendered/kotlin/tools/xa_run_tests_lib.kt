@@ -429,6 +429,7 @@ object XaRunTestsLib {
             "tests/multi_target/p12_wasm32_opt_w2_test.aln",
             "tests/multi_target/wasm32_rt_diet_test.aln",
             "tests/multi_target/wasm32_simd_2x128_test.aln",
+            "tests/multi_target/native_elf_diet_test.aln",
             "tests/multi_target/wasm32_serial_par_r6_test.aln",
             "tests/multi_target/r2_r3_crc32_adler32_test.aln",
             "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln",
