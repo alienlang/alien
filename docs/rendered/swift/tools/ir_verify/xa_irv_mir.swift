@@ -581,8 +581,8 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
     } else {
         let op = ins.0
         let alen = xavListLen(ins)
-        if (!numberp(op) || op < 0 || op > 238 || op == 146 || op == 147 || op == 149 || op == 182) {
-            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..238: " + String(op)
+        if (!numberp(op) || op < 0 || op > 242 || op == 146 || op == 147 || op == 149 || op == 182) {
+            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..242: " + String(op)
         } else {
             switch op {
             case 0, 5, 6, 7, 8, 9, 15, 16, 17, 47, 180:
@@ -760,13 +760,13 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
                 } else {
                     return fnName + "@" + String(idx) + ": invalid movdqu-mx operand in op 151"
                 }
-            case 152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209:
+            case 152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 240, 241, 242:
                 if (alen == 3 && xavRegOkP(xavI1(ins)) != nil && xavRegOkP(xavI2(ins)) != nil) {
                     return nil
                 } else {
                     return fnName + "@" + String(idx) + ": invalid SSE/SHA-NI reg-reg operand in op " + String(op)
                 }
-            case 155, 157:
+            case 155, 157, 239:
                 if (alen == 4 &&
                     xavRegOkP(xavI1(ins)) != nil &&
                     xavRegOkP(xavI2(ins)) != nil &&
@@ -1695,7 +1695,7 @@ private func xavAmirNhrScanInsts(_ insts: [Any], _ idx: Int64, _ blkStart: Int64
         let ins = insts.0
         let op = ins.0
         let nextBs = ((numberp(op) && (op == 0 || op == 5 || op == 6 || op == 7 || op == 8 || op == 21 || op == 60)) ? idx + 1 : blkStart)
-        if (!numberp(op) || op < 0 || op > 238 || op == 146 || op == 147 || op == 149 || op == 182) {
+        if (!numberp(op) || op < 0 || op > 242 || op == 146 || op == 147 || op == 149 || op == 182) {
             return (nil, 0)
         } else {
             let (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)

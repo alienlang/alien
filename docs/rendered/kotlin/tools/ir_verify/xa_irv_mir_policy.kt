@@ -448,7 +448,7 @@ fun xavAmirJtblBoundsErr(ins: List<Any?>, st: XaiAmirSt, tlbl: String, span: Lon
 // Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 // Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 // raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 private fun xavAmirRtCoreAllowP(lbl: String): Boolean {
     if (lbl.length < 6L) {
         return null
@@ -1199,7 +1199,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_to_f32_vec" ||
                     nm == "rt_b_bytes_crc32c" ||
                     nm == "rt_b_bytes_keccak_absorb" ||
-                    nm == "rt_b_bytes_blake2b") -> {
+                    nm == "rt_b_bytes_blake2b" ||
+                    nm == "rt_b_bytes_modexp_ct") -> {
                     return 3L
                 }
                 (nm == "rt_b_bytes_find_byte_in" ||
@@ -2240,7 +2241,8 @@ private fun xavAmirRtArity(tgt: String): Long {
             tgt == "rt_str_range_to_str" ||
             tgt == "rt_str_range_to_sym" ||
             tgt == "rt_crc32c_hw" ||
-            tgt == "rt_sha256_blocks_shani") -> {
+            tgt == "rt_sha256_blocks_shani" ||
+            tgt == "rt_sha1_blocks_shani") -> {
             return 3L
         }
         (tgt == "rt_map_get_str_range" || tgt == "rt_str_range_eq" || tgt == "rt_clone_thread") -> {

@@ -3554,6 +3554,10 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("crc32ch"):
       case sym("crc32cw"):
       case sym("crc32cx"):
+      case sym("v-sha1c"):
+      case sym("v-sha1p"):
+      case sym("v-sha1m"):
+      case sym("v-sha1su0"):
       case sym("v-sha256h"):
       case sym("v-sha256h2"):
       case sym("v-sha256su1"):
@@ -4108,6 +4112,8 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
     case sym("v-rev32"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256su0"):
     case sym("v-saddlp-s4"):
     {

@@ -4015,8 +4015,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 238) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-			return alCons(alCat("opcode out of range 0..238 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 242) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+			return alCons(alCat("opcode out of range 0..242 at #", alStr(idx)), errs)
 		} else if (op == 191) {
 			if ((alTail(ins) == nil) ||
 				((alTail(alTail(ins)) == nil) &&
@@ -4208,6 +4208,9 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		(op == 158) ||
 		(op == 159) ||
 		(op == 160) ||
+		(op == 240) ||
+		(op == 241) ||
+		(op == 242) ||
 		(op == 164) ||
 		(op == 165) ||
 		(op == 166) ||
@@ -4277,7 +4280,7 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		} else {
 			return alCons(alCat("invalid FMA/dot/FP16 operand at #", alStr(idx)), errs)
 		}
-	} else if ((op == 155) || (op == 157)) {
+	} else if ((op == 155) || (op == 157) || (op == 239)) {
 		if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
 			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
 			numberp(nth(3, ins)) &&

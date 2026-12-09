@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 68 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -115,6 +115,8 @@ def xa_word_builtin_info(name):
         return [3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
     elif al_equal(name, "bytes-blake2b-param"):
         return [5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"]
+    elif al_equal(name, "bytes-modexp-ct"):
+        return [3, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"]
     elif al_equal(name, "bytes-keccak-absorb"):
         return [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     elif al_equal(name, "bytes-keccak-sponge"):
@@ -246,6 +248,10 @@ def xa_word_hmac_keyed_p(hn, argc):
     else:
         return None
 
+# The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
+def xa_word_modexp_p(hn, argc):
+    return (al_equal(hn, "bytes-modexp-ct") and al_equal(argc, 3))
+
 # Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 # f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 # XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -293,6 +299,8 @@ def xa_word_ret_type(hn, argc):
     elif al_truthy(xa_word_sha1_p(hn, argc)):
         return "str"
     elif al_truthy(xa_word_hmac_keyed_p(hn, argc)):
+        return "str"
+    elif al_truthy(xa_word_modexp_p(hn, argc)):
         return "str"
     elif (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))):
         return "i64-vec"
@@ -348,6 +356,8 @@ def xa_word_arg_type(hn, argc, idx):
     elif al_truthy(xa_word_sha1_p(hn, argc)):
         return "str"
     elif al_truthy(xa_word_hmac_keyed_p(hn, argc)):
+        return "str"
+    elif al_truthy(xa_word_modexp_p(hn, argc)):
         return "str"
     elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt")):
         if al_equal(idx, 0):
@@ -442,6 +452,7 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_hmac_sha256_mac",
         "rt_b_bytes_blake2b",
         "rt_b_bytes_blake2b_param",
+        "rt_b_bytes_modexp_ct",
         "rt_b_bytes_keccak_f1600_4x",
         "rt_b_bytes_keccak_xof4x"
     )):
@@ -613,13 +624,14 @@ def xa_word_ntt_rt_p(rtn):
         "rt_fbip_i64_vec_ecc"
     )
 
-# Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+# Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
 # Adler-32 combine, and the IEEE CRC-32 HW leaf.
 def xa_word_rt_arity3_p(rtn):
     return xa_str_in(
         rtn,
         "rt_b_bytes_keccak_absorb",
         "rt_b_bytes_blake2b",
+        "rt_b_bytes_modexp_ct",
         "rt_b_adler32_combine",
         "rt_crc32_ieee_hw"
     )
@@ -689,6 +701,7 @@ def xa_word_abi_selftest():
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", 2)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_init", 1)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", 2)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_modexp_ct", 3)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", 4)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", 4)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_update", 4)) and
