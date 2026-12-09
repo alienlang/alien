@@ -161,7 +161,7 @@
 (def- check-tier2-loop ((clang str) (work str) (files (list str))) -> i64 (!fs-ro !fs !io !exec)
   (if (null files)
     (progn
-      (print "PASS Tier-2 freestanding AArch64 compile (6/6 compile-verified EM_AARCH64 .o objects; live Tier-2 boot [SKIP] without qemu-system-aarch64)")
+      (print "PASS Tier-2 freestanding AArch64 compile (6/6 EM_AARCH64 .o objects verified)")
       0)
     (let* ((f (car files))
            (src (cat "examples/alien_os/unified_a64/" f))

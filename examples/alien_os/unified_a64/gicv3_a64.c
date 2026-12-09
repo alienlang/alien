@@ -2,7 +2,7 @@
  * SGI 0 TLB-sync kick, INTID 48/49/50 per-domain ownership table, and spurious IRQ 1023 filtering. */
 #include "unified_a64.h"
 
-static int32_t g_intid_owner_slot[64];
+static int32_t g_intid_owner_slot[96];
 
 static inline uint32_t mmio_r32(uint64_t addr) {
   return *(volatile uint32_t *)addr;
@@ -12,14 +12,24 @@ static inline void mmio_w32(uint64_t addr, uint32_t val) {
   *(volatile uint32_t *)addr = val;
 }
 
+/* Dynamically binds a discovered VirtIO-MMIO SPI INTID (32..95) to owner_slot and enables it in GICD. */
+void a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot) {
+  if (intid < 32U || intid >= 96U) {
+    return;
+  }
+  g_intid_owner_slot[intid] = owner_slot;
+  uint32_t reg_idx = intid / 32U;
+  uint32_t bit = 1U << (intid % 32U);
+  uint64_t igroupr = A64_GICD_BASE + 0x0080ULL + ((uint64_t)reg_idx * 4ULL);
+  uint64_t isenabler = A64_GICD_BASE + 0x0100ULL + ((uint64_t)reg_idx * 4ULL);
+  mmio_w32(igroupr, mmio_r32(igroupr) | bit);
+  mmio_w32(isenabler, bit);
+}
+
 void a64_gicv3_init(void) {
-  for (uint32_t i = 0; i < 64U; i++) {
+  for (uint32_t i = 0; i < 96U; i++) {
     g_intid_owner_slot[i] = A64_OWNER_NONE;
   }
-  /* Pinned QEMU virt-8.2 INTIDs: 48 = blk_drv (slot 4), 49 = nic_drv (slot 5), 50 = kernel floor_blk (-1) */
-  g_intid_owner_slot[A64_INTID_BLK] = 4;
-  g_intid_owner_slot[A64_INTID_NET] = 5;
-  g_intid_owner_slot[A64_INTID_FLOOR] = A64_OWNER_KERNEL;
 
   /* Wake Redistributor: clear GICR_WAKER.ProcessorSleep (bit 1) and poll ChildrenAsleep (bit 2) == 0 */
   uint32_t waker = mmio_r32(A64_GICR_BASE + 0x0014ULL);
@@ -29,13 +39,6 @@ void a64_gicv3_init(void) {
       break;
     }
   }
-
-  /* Configure INTIDs 48/49/50 (bits 16..18 of GICD_IGROUPR1 / GICD_ISENABLER1) as Group 1NS and enabled */
-  uint32_t spi_mask = (1U << (A64_INTID_BLK - 32U)) |
-                      (1U << (A64_INTID_NET - 32U)) |
-                      (1U << (A64_INTID_FLOOR - 32U));
-  mmio_w32(A64_GICD_BASE + 0x0084ULL, mmio_r32(A64_GICD_BASE + 0x0084ULL) | spi_mask);
-  mmio_w32(A64_GICD_BASE + 0x0104ULL, spi_mask);
 
   /* Enable GICD Group 1 NS with affinity routing (ARE_NS | EnableGrp1NS) */
   mmio_w32(A64_GICD_BASE + 0x0000ULL, (1U << 4) | (1U << 1));
@@ -73,7 +76,7 @@ void a64_gicv3_eoi(uint32_t intid) {
 }
 
 int a64_gicv3_intid_allowed(uint32_t caller_slot, uint32_t intid) {
-  if (intid >= 64U) {
+  if (intid >= 96U) {
     return 0;
   }
   int32_t owner = g_intid_owner_slot[intid];
