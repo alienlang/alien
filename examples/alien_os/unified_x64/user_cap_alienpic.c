@@ -171,27 +171,39 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     (void)sys2(SYS_MEM_UNMAP, pva, 1);
     if (!rcpt_ok) return 10;
 
-    /* 5. Wave-3: Persist completion record "export.log" in Space 3 (alienpic_logs) via files -> blk_drv!
-     *    If export.log already exists on a subsequent cold boot, write export2.log cleanly so repeated boots succeed! */
-    static const char log_name[] = "export.log";
-    static const char log_name2[] = "export2.log";
+    /* 5. Wave-3: Persist completion record in Space 3 (alienpic_logs) via files -> blk_drv!
+     *    First export writes "export.log"; subsequent exports on the same disk pick the next unused
+     *    monotonic suffix ("export2.log", "export3.log", ...) so repeated boots never wedge on EXIST. */
     static const char log_body[] = "capstone-w3-export-ok\n";
-    u8 creq_fs[20 + 11 + 22];
+    u8 creq_fs[20 + 16 + 22];
     u_p64(creq_fs, 0, 3ull); /* space_id = 3 */
     u_p32(creq_fs, 8, 1u);   /* conf_cls = 1 */
     u_p32(creq_fs, 12, 23u); /* allowed_sinks = 23 */
-    u_p16(creq_fs, 16, 10u); /* path_len */
     u_p16(creq_fs, 18, 22u); /* data_len */
-    u_memcpy(creq_fs + 20, log_name, 10);
-    u_memcpy(creq_fs + 30, log_body, 22);
-    rep = cap_rpc(CAP_EP_FILES, DOM_FILES, OP_FS_CREATE, 0ull, creq_fs, 52u, 205ull, &pva, &src_dom);
-    if (rep >= 0 && ((rep >> 16) & 0xffffu) == CAP_ERR_EXIST) {
-        if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
-        pva = 0;
-        u_p16(creq_fs, 16, 11u);
-        u_memcpy(creq_fs + 20, log_name2, 11);
-        u_memcpy(creq_fs + 31, log_body, 22);
-        rep = cap_rpc(CAP_EP_FILES, DOM_FILES, OP_FS_CREATE, 0ull, creq_fs, 53u, 205ull, &pva, &src_dom);
+    rep = -1;
+    pva = 0;
+    for (u32 seq = 1u; seq <= 16u; ++seq) {
+        char name[16];
+        u32 nlen = 0;
+        u_memcpy(name, "export", 6);
+        nlen = 6;
+        if (seq >= 2u) {
+            if (seq >= 10u) name[nlen++] = (char)('0' + (seq / 10u));
+            name[nlen++] = (char)('0' + (seq % 10u));
+        }
+        u_memcpy(name + nlen, ".log", 4);
+        nlen += 4;
+        u_p16(creq_fs, 16, (u16)nlen);
+        u_memcpy(creq_fs + 20, name, nlen);
+        u_memcpy(creq_fs + 20 + nlen, log_body, 22);
+        rep = cap_rpc(CAP_EP_FILES, DOM_FILES, OP_FS_CREATE, 0ull, creq_fs, (u16)(20u + nlen + 22u), 205ull, &pva,
+                      &src_dom);
+        if (rep >= 0 && ((rep >> 16) & 0xffffu) == CAP_ERR_EXIST) {
+            if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            pva = 0;
+            continue;
+        }
+        break;
     }
     if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0) {
         if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
