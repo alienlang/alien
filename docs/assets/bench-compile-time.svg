@@ -18,45 +18,45 @@
   <text x="708.0" y="380.0" text-anchor="middle" font-size="10.5" fill="#57606a">3,000 ms</text>
   <text x="152.0" y="81.5" text-anchor="end" font-size="11.5" font-weight="700" fill="#1f2328">Alien -O1</text>
   <text x="152.0" y="92.5" text-anchor="end" font-size="9.2" fill="#6e7781">static, 0 libc</text>
-  <rect x="164.0" y="72.0" width="8.4" height="20.0" rx="3" fill="#0f766e"/>
-  <text x="179.4" y="85.8" font-size="10.5" font-weight="700" fill="#0f766e">46.5 ms</text>
-  <rect x="234.9" y="73.5" width="221.2" height="17.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="345.5" y="85.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f766e">94% faster vs C -O2 · 98% vs Rust -O</text>
+  <rect x="164.0" y="72.0" width="8.3" height="20.0" rx="3" fill="#0f766e"/>
+  <text x="179.3" y="85.8" font-size="10.5" font-weight="700" fill="#0f766e">45.8 ms</text>
+  <rect x="234.8" y="73.5" width="221.2" height="17.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="345.4" y="85.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f766e">94% faster vs C -O2 · 98% vs Rust -O</text>
   <text x="152.0" y="111.5" text-anchor="end" font-size="11.5" font-weight="700" fill="#1f2328">Alien -O2</text>
   <text x="152.0" y="122.5" text-anchor="end" font-size="9.2" fill="#6e7781">static, 0 libc</text>
   <rect x="164.0" y="102.0" width="17.1" height="20.0" rx="3" fill="#14b8a6"/>
-  <text x="188.1" y="115.8" font-size="10.5" font-weight="700" fill="#0f766e">94.2 ms</text>
+  <text x="188.1" y="115.8" font-size="10.5" font-weight="700" fill="#0f766e">94.1 ms</text>
   <rect x="243.6" y="103.5" width="221.2" height="17.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
   <text x="354.2" y="115.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f766e">88% faster vs C -O2 · 96% vs Rust -O</text>
   <text x="152.0" y="141.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Go</text>
   <text x="152.0" y="152.5" text-anchor="end" font-size="9.2" fill="#6e7781">go1.27.3</text>
-  <rect x="164.0" y="132.0" width="15.2" height="20.0" rx="3" fill="#0284c7"/>
-  <text x="186.2" y="145.8" font-size="10.5" font-weight="500" fill="#57606a">84.1 ms</text>
+  <rect x="164.0" y="132.0" width="14.7" height="20.0" rx="3" fill="#0284c7"/>
+  <text x="185.7" y="145.8" font-size="10.5" font-weight="500" fill="#57606a">80.8 ms</text>
   <text x="152.0" y="171.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">C -O0</text>
   <text x="152.0" y="182.5" text-anchor="end" font-size="9.2" fill="#6e7781">gcc -O0</text>
-  <rect x="164.0" y="162.0" width="28.2" height="20.0" rx="3" fill="#94a3b8"/>
-  <text x="199.2" y="175.8" font-size="10.5" font-weight="500" fill="#57606a">155.6 ms</text>
+  <rect x="164.0" y="162.0" width="28.3" height="20.0" rx="3" fill="#94a3b8"/>
+  <text x="199.3" y="175.8" font-size="10.5" font-weight="500" fill="#57606a">156.3 ms</text>
   <text x="152.0" y="201.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Rust -O0</text>
   <text x="152.0" y="212.5" text-anchor="end" font-size="9.2" fill="#6e7781">rustc -O0</text>
-  <rect x="164.0" y="192.0" width="103.5" height="20.0" rx="3" fill="#d97706"/>
-  <text x="274.5" y="205.8" font-size="10.5" font-weight="500" fill="#57606a">570.5 ms</text>
+  <rect x="164.0" y="192.0" width="99.5" height="20.0" rx="3" fill="#d97706"/>
+  <text x="270.5" y="205.8" font-size="10.5" font-weight="500" fill="#57606a">548.8 ms</text>
   <text x="152.0" y="231.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">C -O2</text>
   <text x="152.0" y="242.5" text-anchor="end" font-size="9.2" fill="#6e7781">gcc -O2</text>
-  <rect x="164.0" y="222.0" width="143.4" height="20.0" rx="3" fill="#475569"/>
-  <text x="314.4" y="235.8" font-size="10.5" font-weight="500" fill="#57606a">790.7 ms</text>
+  <rect x="164.0" y="222.0" width="142.1" height="20.0" rx="3" fill="#475569"/>
+  <text x="313.1" y="235.8" font-size="10.5" font-weight="500" fill="#57606a">783.4 ms</text>
   <text x="152.0" y="261.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Erlang (erlc)</text>
   <text x="152.0" y="272.5" text-anchor="end" font-size="9.2" fill="#6e7781">BEAM OTP 26</text>
-  <rect x="164.0" y="252.0" width="159.2" height="20.0" rx="3" fill="#be185d"/>
-  <text x="330.2" y="265.8" font-size="10.5" font-weight="500" fill="#57606a">878.0 ms</text>
+  <rect x="164.0" y="252.0" width="147.9" height="20.0" rx="3" fill="#be185d"/>
+  <text x="318.9" y="265.8" font-size="10.5" font-weight="500" fill="#57606a">815.5 ms</text>
   <text x="152.0" y="291.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Rust -O</text>
   <text x="152.0" y="302.5" text-anchor="end" font-size="9.2" fill="#6e7781">rustc -O</text>
-  <rect x="164.0" y="282.0" width="463.4" height="20.0" rx="3" fill="#b45309"/>
-  <text x="634.4" y="295.8" font-size="10.5" font-weight="500" fill="#57606a">2,555.3 ms</text>
+  <rect x="164.0" y="282.0" width="422.7" height="20.0" rx="3" fill="#b45309"/>
+  <text x="593.7" y="295.8" font-size="10.5" font-weight="500" fill="#57606a">2,331.2 ms</text>
   <text x="152.0" y="321.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Node.js (v24)</text>
   <text x="152.0" y="332.5" text-anchor="end" font-size="9.2" fill="#6e7781">V8 v24.19.0</text>
   <text x="170.0" y="325.8" font-size="10" font-style="italic" fill="#6e7781">interpreted (no compile step)</text>
   <text x="152.0" y="351.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Python</text>
-  <text x="152.0" y="362.5" text-anchor="end" font-size="9.2" fill="#6e7781">CPython 3.12</text>
+  <text x="152.0" y="362.5" text-anchor="end" font-size="9.2" fill="#6e7781">CPython 3.14</text>
   <text x="170.0" y="355.8" font-size="10" font-style="italic" fill="#6e7781">interpreted (no compile step)</text>
-  <text x="22" y="400.0" font-size="10" fill="#6e7781">Source: bench/results.json · Node.js (v24.19.0) &amp; Python (CPython 3.12.16) are interpreted (no AOT compile step)</text>
+  <text x="22" y="400.0" font-size="10" fill="#6e7781">Source: bench/results.json · Node.js (v24.19.0) &amp; Python (CPython 3.14.10) are interpreted (no AOT compile step)</text>
 </svg>
