@@ -744,11 +744,19 @@
       (if (and (fx= (byte (cdr c) 0) 3) (fx> tries 0)) (freeze-retry (pause (car c) 2) r body (fx- tries 1)) c)))
 
   ;; New source and destination intervals when [lo, hi] (an edge of the source) moves to dst.
+  ;; Rejects empty/inverted/out-of-bounds [lo, hi] outside [slo, shi] and 61-bit wraparound adjacency.
   (def- move-ranges ((src DanRoute) (dst DanRoute) (lo i64) (hi i64)) -> (? (tuple i64 i64 i64 i64))
     (let* ((slo (danroute-lo src)) (shi (danroute-hi src)) (dlo (danroute-lo dst)) (dhi (danroute-hi dst))
-           (ns (cond ((and (fx= lo slo) (fx= hi shi)) (cons 1 0)) ((fx= lo slo) (cons (fx+ hi 1) shi)) ((fx= hi shi) (cons slo (fx- lo 1))) (t nil)))
-           (nd (cond ((fx> dlo dhi) (cons lo hi)) ((fx= (fx+ dhi 1) lo) (cons dlo hi)) ((fx= (fx+ hi 1) dlo) (cons lo dhi)) (t nil))))
-      (if (or (null ns) (null nd) (fx> lo hi)) nil (vec (car ns) (cdr ns) (car nd) (cdr nd)))))
+           (ns (cond ((or (fx> lo hi) (fx< lo slo) (fx> hi shi)) nil)
+                     ((and (fx= lo slo) (fx= hi shi)) (cons 1 0))
+                     ((fx= lo slo) (cons (fx+ hi 1) shi))
+                     ((fx= hi shi) (cons slo (fx- lo 1)))
+                     (t nil)))
+           (nd (cond ((fx> dlo dhi) (cons lo hi))
+                     ((and (fx< dhi lo) (fx= (fx+ dhi 1) lo)) (cons dlo hi))
+                     ((and (fx< hi dlo) (fx= (fx+ hi 1) dlo)) (cons lo dhi))
+                     (t nil))))
+      (if (or (null ns) (null nd)) nil (vec (car ns) (cdr ns) (car nd) (cdr nd)))))
 
   ;; Stream copy (or, once frozen, delta) pages of [lo, hi] from src into dst until the last page; returns the running
   ;; (pages . bytes) totals. Every page is one durable, replicated IMPORT_PAGE transaction at the destination.
