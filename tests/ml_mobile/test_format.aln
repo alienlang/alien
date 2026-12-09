@@ -561,7 +561,7 @@
       (tc/skip "format mutation self-check: no gcc or clang")
       (let* ((hosted (inputs-of "format-hosted"))
              (bad (fx+ (fx/run-c-mutations "format" cc "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" hosted (mutations) fix expected dir)
-                       (fx/run-hdr-mutations "format" cc "ext/ml_mobile/ampk_internal.h" hosted (internal-mutations) fix expected dir))))
+                       (fx/run-hdr-mutations "format" cc "ext/ml_mobile/ampk_internal.h" "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" hosted (internal-mutations) fix expected dir))))
         (if (fx= bad 0)
           (print (cat "[PASS] format mutation self-check: every one of " (cat (str (fx+ (len (mutations)) (len (internal-mutations))))
                       " container validator mutations changes a verdict")))

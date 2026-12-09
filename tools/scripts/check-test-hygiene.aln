@@ -632,10 +632,13 @@
          (bar-imp-raw "'|(import ml_mobile.orphan)| '|\"| \"(import ml_mobile.decoy)\" (import ml_mobile.real)")
          (bar-imp-ok (equal (mlm-imports (mlm-strip bar-imp-raw 0 (len bar-imp-raw) nil nil 0) 0 nil)
                             (list "lib/ml_mobile/real.aln")))
+         (sib-imp-raw "(let ((s \"(import mlm_orphan)\")) (import   mlm_helper :as h))")
+         (sib-imp-ok (equal (mlm-import-names-scan (mlm-strip sib-imp-raw 0 (len sib-imp-raw) nil nil 0) 0 (len sib-imp-raw) nil)
+                            (list "mlm_helper")))
          (inc-src "const char *s = \"#include \\\"fake.h\\\"\";\n#  include   \"real.h\"\n")
          (inc-ok (equal (mlm-includes-lines (s/split-lines (mlm-strip-c inc-src 0 (len inc-src) 0 nil 0)) nil)
                         (list "tests/ml_mobile/real.h"))))
-    (if (and q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok inc-ok)
+    (if (and q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
       0
       (mlm-fail "internal ml_mobile scanner self-check failed"))))
 

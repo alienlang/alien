@@ -134,13 +134,13 @@
       ((fx= dt 14) (cons 256 210))
       (t nil)))
 
-  ;; Elements per block of a supported data type (1 for the plain types).
+  ;; Elements per block of a supported data type (1 for the plain types; 256 fallback matches legacy behavior).
   (def block-elems ((dt i64)) -> i64
-    (let ((g (block-geometry dt))) (if (null g) 1 (car g))))
+    (let ((g (block-geometry dt))) (if (null g) 256 (car g))))
 
-  ;; Bytes per layout-0 block of a supported data type.
+  ;; Bytes per layout-0 block of a supported data type (210 fallback matches legacy behavior).
   (def block-bytes ((dt i64)) -> i64
-    (let ((g (block-geometry dt))) (if (null g) 1 (cdr g))))
+    (let ((g (block-geometry dt))) (if (null g) 210 (cdr g))))
 
   ;; Whether a layout is allowed for a supported data type (Appendix A.4).
   (def layout-ok ((dt i64) (layout i64)) -> bool

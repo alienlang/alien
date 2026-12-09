@@ -7,7 +7,26 @@
 
 (module ml_mobile.ampk_check
   (import ml_mobile.ampk_defs :as ad)
-  (export check-prefix check-tensors check-parts check-package)
+  (export Verdict make-verdict verdict-status verdict-check verdict-where u64-at
+          check-prefix check-tensors check-parts check-package)
+
+  ;; Structural check verdict (alias of ml_mobile.ampk_defs/Verdict kept here for caller compatibility).
+  (type Verdict ad/Verdict)
+
+  ;; Construct a Verdict (status, rule id, location).
+  (def make-verdict ((status i64) (check i64) (where i64)) -> Verdict (ad/make-verdict status check where))
+
+  ;; Status code of a Verdict (0 accepted, 1 AMPK_ERR_ARG, 2 AMPK_ERR_FORMAT).
+  (def verdict-status ((v Verdict)) -> i64 (ad/verdict-status v))
+
+  ;; Rule id of a Verdict.
+  (def verdict-check ((v Verdict)) -> i64 (ad/verdict-check v))
+
+  ;; Diagnostic offset or index of a Verdict.
+  (def verdict-where ((v Verdict)) -> i64 (ad/verdict-where v))
+
+  ;; Little-endian u64 at byte i, mapped above 2^59 as in ml_mobile.ampk_defs/u64-at.
+  (def u64-at ((b str) (i i64)) -> i64 (ad/u64-at b i))
 
   ;; Header (A.1); file-size checks against observed.
   (def- check-header ((p str) (observed int) (wasm32 bool)) -> ad/Verdict
