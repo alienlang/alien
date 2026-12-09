@@ -787,7 +787,11 @@
 
 ;; Runs the Wave 4A production-extracted rev15 (65,535 pairs) and builder-request hint assertions on lib/deflate.aln.
 (def- w4-prod-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
-  (let* ((r (sh/exec-cmd (list (timeout-path) "120" "bench/media/w4_deflate_bench.aln" "--check-prod" (sh/path-join tmp "w4prod") alien) ""))
+  (let* ((arun (cat alien "-run"))
+         (cmd (if (sh/file-p arun)
+                (list (timeout-path) "120" arun "bench/media/w4_deflate_bench.aln" "--check-prod" (sh/path-join tmp "w4prod") alien)
+                (list (timeout-path) "120" "bench/media/w4_deflate_bench.aln" "--check-prod" (sh/path-join tmp "w4prod") alien)))
+         (r (sh/exec-cmd cmd ""))
          (rec (terminal-record (at r 1))))
     (if (and (= (at r 0) 0) (equal rec "W4_DEFLATE_PROD_OK rev15=65535 hints=7"))
       (progn (print (cat "[PASS] " rec)) (list 0 0))
