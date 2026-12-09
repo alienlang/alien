@@ -402,6 +402,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
         return 4
     elif al_truthy(xa_word_rt_arity3_p(rt_name)):
         return 3
+    elif al_truthy(xa_word_rt_arity5_p(rt_name)):
+        return 5
     else:
         __xar_case_k = al_len(rt_name)
         if al_equal(__xar_case_k, 6):
@@ -3483,8 +3485,9 @@ def xa_be_a64_mir_dump_ev_data(afn, ir_list, xcmdata):
         ro = (xa_be_a64_t2_fmt_rodata(ir_list, xcmdata) if (xa_be_a64_tier2_out_bytes(afn) > 0) else "")
         return (" (ev 1 " + (t2 + (ro + ")")))
 
-# Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
-# ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+# Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: the evidence element
+# ` (ev 1 (air-fn ...) (tier2-v1 ...))` of xa-be-a64-mir-dump-ev-data, carried under today's `-v1` root too (W13-A adds
+# `csp-v1` with the `-v2` root).
 def xa_be_a64_mir_dump_ev(afn, ir_list):
     return xa_be_a64_mir_dump_ev_data(afn, ir_list, None)
 

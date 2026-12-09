@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 65 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 66 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -356,8 +356,20 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							r1 := func() any { if alTruthy(xacPosUintStr(workersS)) { return xacPushOptKv(r0, "--workers", workersS) }; return r0 }()
 							r2 := func() any { if alTruthy(xacA64TargetP(opts)) { return xacPushOptKv(r1, "--target", "aarch64-linux") }; return r1 }()
 							r3 := xacPushOptFlag(r2, "--verify-ir", alGet(opts, "verify-ir"))
+							r4 := xacPushOptFlag(r3, "--strict-types", alGet(opts, "strict-types"))
+							r5 := xacPushOptFlag(r4, "--no-typecheck", alGet(opts, "no-typecheck"))
+							r6 := xacPushOptFlag(r5, "-O2", alGet(opts, "o2"))
+							r7 := func() any {
+								if alTruthy(alGet(opts, "acr-coop")) {
+									return alCons("--acr-coop", r6)
+								} else if alTruthy(alGet(opts, "acr")) {
+									return alCons("--acr", r6)
+								} else {
+									return r6
+								}
+							}()
 							fpc := alGet(opts, "fp-contract")
-							cmd := reverse(func() any { if (fpc == nil) { return r3 }; return alCons(alCat("--fp-contract=", fpc), r3) }())
+							cmd := reverse(func() any { if (fpc == nil) { return r7 }; return alCons(alCat("--fp-contract=", fpc), r7) }())
 							ex := sysExec(cmd, "")
 							rc := nth(0, ex)
 							out := nth(1, ex)
@@ -366,7 +378,11 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							if ((!(rc == 0)) &&
 								alTruthy(alGet(opts, "xao-nan-fallback")) &&
 								(manOpt == nil) &&
-								(stringFind(alCat(out, err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) {
+								alTruthy(func() any {
+									comb := alCat(out, err)
+									return ((stringFind(comb, "Cannot serialize f64 NaN as Alien source", 0) >= 0) ||
+										(stringFind(comb, "defined in a separately compiled unit", 0) >= 0))
+								}())) {
 								return -2
 							} else if (!(rc == 0)) {
 								return xacEmitBuildFail(opts, out, err, rc, "xao linker failed", t0)
@@ -2028,11 +2044,11 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 					}
 				}()
 				res := func() any {
-					if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
+					if alTruthy(alGet(opts, "xao-cache")) {
+						return alCons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao")
+					} else if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
 						bname := func() any { if alTruthy(xacA64TargetP(opts)) { return "acr-a64" }; return "acr" }()
 						return alCons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname)
-					} else if alTruthy(alGet(opts, "xao-cache")) {
-						return alCons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao")
 					} else if alTruthy(xacA64TargetP(opts)) {
 						return alCons(xacBuildElfAs(opts, compiler, staged, "aarch64", t0, emitOk), "aarch64")
 					} else if (alTruthy(xacFastEligibleP(opts)) && alTruthy(xacTryBuildFast(opts, compiler, fastStaged))) {
@@ -2045,7 +2061,8 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 				usedBackend := alTail(res)
 				if (brc == -2) {
 					xfiles := alGet(opts, "xao-files")
-					fbFile := func() any { if pairp(xfiles) { return alHead(xfiles) }; return alGet(opts, "file") }()
+					multiX := (pairp(xfiles) && pairp(alTail(xfiles)))
+					fbFile := func() any { if (pairp(xfiles) && (!alTruthy(multiX))) { return alHead(xfiles) }; return alGet(opts, "file") }()
 					fbOpts := alPut(alDel(alDel(alDel(alDel(opts, "xao-cache"), "auto-xao"), "xao-files"), "xao-nan-fallback"), "file", fbFile)
 					if (!(tmpDir == nil)) {
 						xacRmTempDir(tmpDir)
@@ -2059,7 +2076,11 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 					} else {
 						_ = nil
 					}
-					return xacDoCompileWith(fbOpts, compiler, selfDir, t0)
+					if alTruthy(multiX) {
+						return xacDoCompileFile(fbOpts, fbFile, compiler, selfDir, t0)
+					} else {
+						return xacDoCompileWith(fbOpts, compiler, selfDir, t0)
+					}
 				} else {
 					runPath := alOr(
 						destination,
@@ -2603,29 +2624,52 @@ func xacAcrSourceActorFreeP(path string) bool {
 	}
 }
 
+// Extract canonical manifest-safe file paths from resolved `(path . src)` pairs, returning nil if any path has CR/LF.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacXaoPairPathsLoop(pairs []XacStrpair, acc XacStrlist) any {
+	if (pairs == nil) {
+		return reverse(acc)
+	} else {
+		raw := alHead(alHead(pairs))
+		p := alOr(xacRealpath(raw), func() any { return raw })
+		if ((stringFind(p, "\n", 0) >= 0) || (stringFind(p, "\r", 0) >= 0)) {
+			return nil
+		} else {
+			return xacXaoPairPathsLoop(alTail(pairs), alCons(p, acc))
+		}
+	}
+}
+
 // Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 // local
 // !caps: (!io !fs !net !exec !try)
 func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir string, t0 int64, libOk bool) int64 {
+	wantXao := ((!(alGet(opts, "xao-cache") == nil)) || (!(alGet(opts, "auto-xao") == nil)))
 	acrFp := alAnd(
 		alGet(opts, "acr"),
 		func() any {
 			return alAnd(
-				(alGet(opts, "acr-coop") == nil),
+				(!alTruthy(wantXao)),
 				func() any {
 					return alAnd(
-						(alGet(opts, "acr-rt-qos") == nil),
+						(alGet(opts, "acr-coop") == nil),
 						func() any {
 							return alAnd(
-								(alGet(opts, "acr-workers") == nil),
+								(alGet(opts, "acr-rt-qos") == nil),
 								func() any {
 									return alAnd(
-										(alGet(opts, "no-actor-fastpath") == nil),
+										(alGet(opts, "acr-workers") == nil),
 										func() any {
 											return alAnd(
-												(!alTruthy(xacA64TargetP(opts))),
+												(alGet(opts, "no-actor-fastpath") == nil),
 												func() any {
-													return alAnd((!alTruthy(xacAppleTargetP(opts))), func() any { return xacAcrSourceActorFreeP(fileP) })
+													return alAnd(
+														(!alTruthy(xacA64TargetP(opts))),
+														func() any {
+															return alAnd((!alTruthy(xacAppleTargetP(opts))), func() any { return xacAcrSourceActorFreeP(fileP) })
+														},
+													)
 												},
 											)
 										},
@@ -2654,24 +2698,35 @@ func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir str
 			if alEq(alHead(dres), alSym("err")) {
 				return xacErrOpts(effOpts, "compile", alTail(dres), 1, t0)
 			} else if alEq(alHead(dres), alSym("direct")) {
+				absF := alOr(xacRealpath(fileP), func() any { return fileP })
 				return xacDoCompileWith(
-					alPut(alPut(effOpts, "xao-files", []any{fileP}), "xao-nan-fallback", true),
+					alPut(alPut(effOpts, "xao-files", []any{absF}), "xao-nan-fallback", true),
 					compiler,
 					selfDir,
 					t0,
 				)
 			} else {
-				bsrc := xacConcatPairContentsLoop(alTail(dres), nil)
-				return xacLetOkWith(
-					e(xacErrOpts(effOpts, "compile", e, 1, t0)),
-					(cached(xacEnsureBundleCached(xaoDir, bsrc)))(),
-					xacDoCompileWith(
-						alPut(alPut(alPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "xao-files", []any{cached}), "xao-nan-fallback", true),
+				xpaths := xacXaoPairPathsLoop(alTail(dres), nil)
+				if (!(xpaths == nil)) {
+					return xacDoCompileWith(
+						alPut(alPut(alPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "xao-files", xpaths), "xao-nan-fallback", true),
 						compiler,
 						selfDir,
 						t0,
-					),
-				)
+					)
+				} else {
+					bsrc := xacConcatPairContentsLoop(alTail(dres), nil)
+					return xacLetOkWith(
+						e(xacErrOpts(effOpts, "compile", e, 1, t0)),
+						(cached(xacEnsureBundleCached(xaoDir, bsrc)))(),
+						xacDoCompileWith(
+							alPut(alPut(alPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "xao-files", []any{cached}), "xao-nan-fallback", true),
+							compiler,
+							selfDir,
+							t0,
+						),
+					)
+				}
 			}
 		}
 	} else {

@@ -1389,7 +1389,17 @@ pub mod acr_grpc {
                     gs_push(st2, h2::acr_h2_frame_rst_stream(sid, 0))
                 }, sid)
             } else {
-                gs_drain(gs_put(st1, sid, gsstream_with_finished(gsstream_with_trailers(s1, gc::status_pairs(status1, message1, md)), true)))
+                let in1 = gsstream_in(s1);
+                let nbuf = gs::grpc_buf_sub(gsconn_buf_bytes(st1), gsstream_recv_bytes(s1));
+                let s2 = gsstream_with_recv_bytes(
+                    gsstream_with_in(
+                        gsstream_with_finished(gsstream_with_trailers(s1, gc::status_pairs(status1, message1, md)), true),
+                        make_gsinstate(gsinstate_active(in1), gs::grpc_input_empty(), gs::mq_empty(), None, None)
+                    ),
+                    0
+                );
+                gs_ack_pull(gsinstate_waiter(in1), gs::grpcrecverr(1, "stream closed"));
+                gs_drain(gs_put(gsconn_with_buf_bytes(st1, nbuf), sid, s2))
             }
         }
     }
@@ -2153,6 +2163,8 @@ pub mod acr_grpc {
                     )
                 ) == "")) {
                     gs_reset(st1, sid, 1)
+                } else if al_truthy(&(gsstream_finished(s))) {
+                    gs_put(st1, sid, gsstream_with_remote_closed(s, true))
                 } else if al_truthy(&(gsinstate_active(gsstream_in(s)))) {
                     gs_on_data_stream(st1, sid, s, "", 0, true, at_ns)
                 } else {
@@ -2343,18 +2355,21 @@ pub mod acr_grpc {
         } else {
             let st0 = gs_credit_conn(gsconn_with_conn_recv_win(st, cwin), n);
             let ss = gsconn_streams(st0);
-            if ((!ss.contains_key(sid)) && al_truthy(&(gs_idle_sid_p(st0, sid)))) {
+            let s0 = al_map_get_or(ss, sid, None);
+            if (s0.is_none() && al_truthy(&(gs_idle_sid_p(st0, sid)))) {
                 gs_fatal(st0, 1, "DATA on idle stream")
-            } else if (!ss.contains_key(sid)) {
+            } else if s0.is_none() {
                 st0
-            } else if al_truthy(&(gsstream_remote_closed(ss.get(sid)))) {
+            } else if al_truthy(&(gsstream_remote_closed(s0))) {
                 gs_reset(st0, sid, 5)
-            } else if (al_wrap((gsstream_recv_win(ss.get(sid)) - n)) < 0) {
+            } else if (al_wrap((gsstream_recv_win(s0) - n)) < 0) {
                 gs_reset(st0, sid, 3)
-            } else if al_truthy(&(gsinstate_active(gsstream_in(ss.get(sid))))) {
-                gs_on_data_stream(st0, sid, ss.get(sid), gc::strip_data(flags, payload), n, es, at_ns)
+            } else if al_truthy(&(gsstream_finished(s0))) {
+                gs_put(st0, sid, gsstream_with_remote_closed(gsstream_with_recv_win(s0, al_wrap((gsstream_recv_win(s0) - n))), es))
+            } else if al_truthy(&(gsinstate_active(gsstream_in(s0)))) {
+                gs_on_data_stream(st0, sid, s0, gc::strip_data(flags, payload), n, es, at_ns)
             } else {
-                let s = ss.get(sid);
+                let s = s0;
                 let data = gc::strip_data(flags, payload);
                 let dlen = data.len();
                 let total = al_wrap((gsstream_recv_bytes(s) + dlen));
@@ -2665,7 +2680,11 @@ pub mod acr_grpc {
         } else {
             let sid = head(keys);
             let s = gsconn_streams(st).get(sid);
-            gs_expire_due((if al_truthy(&(gs_expired_p(s, now))) { gs_expire(st, sid, s) } else { (if al_truthy(&(gs_stalled_p(s, now, gs_idle_ns(st)))) { gs_reject(st, sid, None, 1, "request idle timeout") } else { st }) }), tail(keys), now)
+            gs_expire_due((if al_truthy(&(gs_expired_p(s, now))) { gs_expire(st, sid, s) } else { (if al_truthy(&(gs_stalled_p(s, now, gs_idle_ns(st)))) { if al_truthy(&(gsstream_resp_started(s))) {
+                gs_reset(st, sid, 8)
+            } else {
+                gs_reject(st, sid, None, 1, "request idle timeout")
+            } } else { st }) }), tail(keys), now)
         }
     }
 

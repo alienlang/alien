@@ -1160,9 +1160,9 @@ struct GcPass;
   return int64_t{16777216};
 }
 
-/// Total unread request bytes held in a streaming input buffer and its decoded message queue.
+/// Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
 [[nodiscard]] int64_t grpc_in_buffered(GrpcInput buf, MsgQueue mq) {
-  return al_fx_add(al_fx_add(al_len(buf.prefix), buf.buffered), mq.bytes);
+  return al_fx_add(al_fx_add(al_len(buf.prefix), buf.buffered), al_fx_add(mq.bytes, al_fx_mul(mq.count, int64_t{64})));
 }
 
 /// Subtract released bytes from a connection buffer counter, clamping at zero.

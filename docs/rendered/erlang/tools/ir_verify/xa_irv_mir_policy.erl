@@ -1072,6 +1072,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_keccak_f1600") orelse
             (Nm =:= "rt_b_bytes_sha512") orelse
             (Nm =:= "rt_b_bytes_sha384") orelse
+            (Nm =:= "rt_b_bytes_sha1") orelse
             (Nm =:= "rt_b_bytes_keccak_f1600_4x")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
@@ -1088,7 +1089,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 (Nm =:= "rt_b_bytes_find_non_ascii") orelse
                 (Nm =:= "rt_b_bytes_scan_atom") orelse
                 (Nm =:= "rt_b_bytes_find_html_special") orelse
-                (Nm =:= "rt_b_bytes_aes128_ecb_block")) of
+                (Nm =:= "rt_b_bytes_aes128_ecb_block") orelse
+                (Nm =:= "rt_b_bytes_hmac_sha1")) of
                 true -> 2;
                 false -> case ((Nm =:= "rt_b_bytes_patch_u32") orelse
                     (Nm =:= "rt_b_bytes_write_file") orelse
@@ -1101,7 +1103,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_bytes_to_i32_vec") orelse
                     (Nm =:= "rt_b_bytes_to_f32_vec") orelse
                     (Nm =:= "rt_b_bytes_crc32c") orelse
-                    (Nm =:= "rt_b_bytes_keccak_absorb")) of
+                    (Nm =:= "rt_b_bytes_keccak_absorb") orelse
+                    (Nm =:= "rt_b_bytes_blake2b")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
                         (Nm =:= "rt_b_bytes_xxh32") orelse
@@ -1111,12 +1114,19 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_aes128_gcm_open") orelse
                         (Nm =:= "rt_b_bytes_aes256_gcm_seal") orelse
                         (Nm =:= "rt_b_bytes_aes256_gcm_open") orelse
+                        (Nm =:= "rt_b_bytes_aes128_gcm_seal_iv") orelse
+                        (Nm =:= "rt_b_bytes_aes128_gcm_open_iv") orelse
+                        (Nm =:= "rt_b_bytes_aes256_gcm_seal_iv") orelse
+                        (Nm =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_open") orelse
                         (Nm =:= "rt_b_bytes_keccak_sponge") orelse
                         (Nm =:= "rt_b_bytes_keccak_xof4x")) of
                         true -> 4;
-                        false -> -1
+                        false -> case (Nm =:= "rt_b_bytes_blake2b_param") of
+                            true -> 5;
+                            false -> -1
+                        end
                     end
                 end
             end

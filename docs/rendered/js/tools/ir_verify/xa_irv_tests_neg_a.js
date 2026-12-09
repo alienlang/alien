@@ -8406,6 +8406,26 @@ function xavAirNegGroup51() {
       [1n, 4n, 5n],
       [19n, 5n],
       [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-div32-raw-root",
+      "xfn_div32_1",
+      1n,
+      true,
+      [0n, "xfn_div32_1"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [12n, 4n, 8n],
+      [142n, 5n, -16n, 7n],
+      [4n, 0n, 8n],
+      [163n, 2n, 2n],
+      [238n, 11n],
+      [3n, 5n, -16n, 0n],
+      [9n, "rt_b_cons"],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
     )
   ];
 }

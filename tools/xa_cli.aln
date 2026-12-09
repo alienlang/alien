@@ -46,7 +46,7 @@
     "xa_air_rt_w1_data_pvec.aln"
     "xa_air_rt_w1_data_bytes.aln"
     "xa_air_rt_w1_data_poly.aln"
-    "xa_air_rt_w1_data_aead.aln"
+    "xa_air_rt_w1_data_aead.aln" "xa_air_rt_w1_data_blake2b.aln" "xa_air_rt_w1_data_sha1.aln"
     "xa_air_rt_w1_sys.aln" "xa_air_rt_w1_sys_gc.aln" "xa_air_rt_w1_sys_gc_b.aln" "xa_air_rt_w1_sys_io.aln"
     "xa_air_rt_w1_fd.aln"
     "xa_air_rt_w1_uring.aln"
@@ -568,8 +568,10 @@
      (cons "cli" "--acr cannot be combined with --sandbox or --safe-jit"))
     ((get opts "fast")
      (cons "compile" "--acr cannot be combined with --fast"))
-    ((or (get opts "xao-cache") (get opts "auto-xao"))
-     (cons "compile" "--acr cannot be combined with --xao-cache or --auto-xao"))
+    ((and (or (get opts "xao-cache") (get opts "auto-xao")) (xac-a64-target-p opts))
+     (cons "compile" "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only"))
+    ((and (or (get opts "xao-cache") (get opts "auto-xao")) (get opts "acr-rt-qos"))
+     (cons "compile" "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao"))
     ((not (null (get opts "eval-fast")))
      (cons "cli" "--acr cannot be combined with --eval-fast"))
     ((or (get opts "compile-daemon") (get opts "daemon-start")

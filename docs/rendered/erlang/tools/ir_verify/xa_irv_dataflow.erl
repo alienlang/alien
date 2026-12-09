@@ -984,7 +984,7 @@ xav_inst_rw_masks(Ins) ->
         AlCase_16 when AlCase_16 =:= 57; AlCase_16 =:= 58; AlCase_16 =:= 67 -> {values, (xav_bitm(xav_i1(Ins)) bor 2), xav_bitm(xav_i1(Ins)), 0, 0};
         AlCase_17 when AlCase_17 =:= 59; AlCase_17 =:= 60 -> {values, xav_bitm(xav_i1(Ins)), 0, 0, 0};
         AlCase_18 when AlCase_18 =:= 63; AlCase_18 =:= 64 -> {values, (1 bor xav_bitm(xav_i1(Ins))), 5, 0, 0};
-        AlCase_19 when AlCase_19 =:= 65; AlCase_19 =:= 66 -> {values, (5 bor xav_bitm(xav_i1(Ins))), 5, 0, 0};
+        AlCase_19 when AlCase_19 =:= 65; AlCase_19 =:= 66; AlCase_19 =:= 238 -> {values, (5 bor xav_bitm(xav_i1(Ins))), 5, 0, 0};
         68 -> {values, 0, 5, 0, 0};
         AlCase_20 when AlCase_20 =:= 72; AlCase_20 =:= 73 -> {values, (xav_bitm(xav_i1(Ins)) bor xav_bitm(xav_i3(Ins))), xav_bitm(xav_i3(Ins)), 0, 0};
         74 -> {values, (1 bor (xav_bitm(xav_i1(Ins)) bor xav_bitm(xav_i3(Ins)))), 1, 0, 0};
@@ -1377,7 +1377,7 @@ xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots,
         end,
         {values, xav_vk_set(Vk, Dst_1, K), Rslots, Nnfx};
         52 -> {values, xav_vk_set(Vk, 2, 2), Rslots, xav_nfx_clr(Nfx, 2)};
-        AlCase_5 when AlCase_5 =:= 65; AlCase_5 =:= 66; AlCase_5 =:= 68; AlCase_5 =:= 233 -> {values, xav_vk_set(xav_vk_set(Vk, 0, 2), 2, 2), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
+        AlCase_5 when AlCase_5 =:= 65; AlCase_5 =:= 66; AlCase_5 =:= 68; AlCase_5 =:= 233; AlCase_5 =:= 238 -> {values, xav_vk_set(xav_vk_set(Vk, 0, 2), 2, 2), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
         77 -> Dst_2 = xav_i1(Ins),
         Src = xav_i2(Ins),
         Imm = xav_i3(Ins),

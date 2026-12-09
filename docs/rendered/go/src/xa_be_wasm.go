@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 265 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 266 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -315,6 +315,11 @@ func xaBeWasmTcFfiTop() any {
 // Absolute address of the c-str scratch arena top offset (TC[70080]).
 func xaBeWasmTcCstrTop() any {
 	return alWrap((xaBeWasmTcBase() + 70080))
+}
+
+// Absolute address of the saved with-arena snapshot stack head (TC[70088], wasm32 fresh-arena tasks).
+func xaBeWasmTcArenaSave() any {
+	return alWrap((xaBeWasmTcBase() + 70088))
 }
 
 // Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
@@ -3331,10 +3336,27 @@ func xaBeWasmFatalStubBody(lbl any, n any, mc any) any {
 	return xaObjWasmUnreachable(__th_8)
 }
 
-// Unwind the with-arena depth to the i64 pushed by the reversed fragment tgt, calling rt_arena_unwind_to_depth only
-// when it differs from TC[65496].
+// Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt.
 func xaBeWasmUnwindArenaTo(tgt any, mc any, acc any) any {
-	__th_1 := acc
+	uw := xaBeWasmFnInfo("rt_w2p_wasm_arena_unwind", mc)
+	a0 := func() any {
+		if (uw == nil) {
+			return acc
+		} else {
+			return xaBeWasmAsm(
+				acc,
+				i32(xaBeWasmTcArenaSave()),
+				mem(41, 3, 0),
+				i64(0),
+				op(82),
+				if_(64),
+				gget(xaBeWasmGSsp()),
+				call(nth(0, uw)),
+				end(),
+			)
+		}
+	}()
+	__th_1 := a0
 	__th_2 := xaObjWasmI32Const(xaBeWasmTcArenaDepth(), __th_1)
 	__th_3 := xaObjWasmMem(41, 3, 0, __th_2)
 	__th_4 := xaBeWasmAccAppend(tgt, __th_3)
@@ -5575,7 +5597,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	impR := xaBeWasmImportTypes(imports, mc5, nil)
 	mc6 := alTail(impR)
 	imagePages := alDiv(mmapBase, 65536)
-	mplan := xaBeWasmMemPlan(imagePages, wasi, mc6)
+	mplan := xaBeWasmMemPlan(imagePages, wasi, imports, mc6)
 	initPages := nth(0, mplan)
 	maxPages := nth(1, mplan)
 	impMem := nth(2, mplan)

@@ -1075,12 +1075,12 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 237n) ||
+      (op > 238n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..237: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..238: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1491,11 +1491,12 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
           }
         }
         case 207n:
+        case 238n:
         {
           if (((alen === 2n) && al_truthy(xavRegOkP(xavI1(ins))))) {
             return null;
           } else {
-            return (fnName + "@" + al_str(idx) + ": invalid bswap64 operand");
+            return (fnName + "@" + al_str(idx) + ": invalid unary reg operand in op " + al_str(op));
           }
         }
         default:
@@ -2672,7 +2673,7 @@ function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, all
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 237n) ||
+      (op > 238n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||

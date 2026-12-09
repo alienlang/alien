@@ -667,6 +667,7 @@ static i64 dispatch_plain(unsigned d, u64 *f, u64 nr) {
 }
 /* SYSCALL entry from entry.S. Returns 1 for the SYSRETQ fast path (same domain, validated return state). */
 int syscall_dispatch(u64 *f) {
+    check_entry_flags();
     unsigned c = cpu_id();
     i64 d = (i64)g64(st, ST_CPU(c) + P_CUR);
     if (d < 0) panic("SYSCALL without a current domain");

@@ -1076,7 +1076,7 @@
                  (san (c11-sanitize dir "Touch layout_v2 C11" "lv2" nil srcs)))
             (+ c-ok (+ a-ok (+ par san)))))))))
 
-(def- layout-v2-e2e-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+(def- layout-v2-e2e-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro !try)
   (let ((cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
       (progn (print "[SKIP] Wave 13B Layout v2 E2E + AMBS host gate: clang/cc not found") 0)
@@ -1140,12 +1140,14 @@
 
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((ampk (cat dir "/studio_tagger.ampk"))
-         (a-ok (run "AlienPic Studio v2 bridges + AMPK v1 PLAN + ADML v1 WAL"
+         (aud-c (cat dir "/studio_shutter_dsp.c"))
+         (a-ok (run "AlienPic Studio v3: all 4 companion pillars (ml_mobile + db_mobile + audio_rt + mobile_media)"
                  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
-                       "examples/alienpic/studio/studio_bridges.aln" "--emit-ampk" ampk)))
+                       "examples/alienpic/studio/studio_bridges.aln"
+                       "--emit-ampk" ampk "--emit-audio-c" aud-c)))
          (cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
-      (progn (print "[SKIP] AlienPic Studio ml_mobile E2E host: clang/cc not found") a-ok)
+      (progn (print "[SKIP] AlienPic Studio ml_mobile+audio_rt E2E host: clang/cc not found") a-ok)
       (let* ((bc (cat dir "/studio_app.ambc"))
              (bin (cat dir "/studio-ml-host"))
              (emit (run "Emit AlienPic Studio app AMBC"
@@ -1157,13 +1159,14 @@
                                  "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
                                  "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
                                  "ext/ml_mobile/ampk_cpu.c"
+                                 aud-c
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                        "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile"))
-             (cmp (run "Compile AlienPic Studio v2 + ext/ml_mobile PLAN/kernel host"
+                        "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
+             (cmp (run "Compile AlienPic Studio v3 + ext/ml_mobile + audio_rt C11 host"
                     (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
              (r (if (= (+ a-ok (+ emit cmp)) 0)
-                  (run "AlienPic Studio v2 + ext/ml_mobile PLAN & kernel E2E" (list bin bc ampk))
+                  (run "AlienPic Studio v3 + ext/ml_mobile + audio_rt C11 E2E" (list bin bc ampk))
                   1)))
         (+ a-ok (+ emit (+ cmp r)))))))
 
@@ -1221,10 +1224,14 @@
              (a11y (run "Wave 14C touch_cli a11y-lint on counter.aln"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
-                           "examples/touch/counter.aln"))))
-        (+ cmp (+ r a11y))))))
+                           "examples/touch/counter.aln")))
+             (a11y-ap (run "Wave 15B touch_cli a11y-lint --strict on AlienPic 2.1"
+                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                              "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
+                              "examples/alienpic/alienpic.aln"))))
+        (+ cmp (+ r (+ a11y a11y-ap)))))))
 
-(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave1 (cat root "/wave1"))
          (phase0-dir (cat root "/phase0"))
          (wave2a (cat root "/wave2a"))
@@ -1362,7 +1369,7 @@
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate (the --inner child runs the gates and
 ;; exits nonzero on any failure; the parent counts its skips).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (= (len args) 2) (equal (car args) "--inner"))

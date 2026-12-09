@@ -98,6 +98,8 @@ function xacCompilerModules() {
     "xa_air_rt_w1_data_bytes.aln",
     "xa_air_rt_w1_data_poly.aln",
     "xa_air_rt_w1_data_aead.aln",
+    "xa_air_rt_w1_data_blake2b.aln",
+    "xa_air_rt_w1_data_sha1.aln",
     "xa_air_rt_w1_sys.aln",
     "xa_air_rt_w1_sys_gc.aln",
     "xa_air_rt_w1_sys_gc_b.aln",
@@ -1015,8 +1017,12 @@ function xacAcrConflictErr(opts) {
     return cons("cli", "--acr cannot be combined with --sandbox or --safe-jit");
   } else if (al_truthy((opts.get("fast") ?? null))) {
     return cons("compile", "--acr cannot be combined with --fast");
-  } else if ((al_truthy((opts.get("xao-cache") ?? null)) || al_truthy((opts.get("auto-xao") ?? null)))) {
-    return cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao");
+  } else if (((al_truthy((opts.get("xao-cache") ?? null)) || al_truthy((opts.get("auto-xao") ?? null))) &&
+    al_truthy(xacA64TargetP(opts)))) {
+    return cons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only");
+  } else if (((al_truthy((opts.get("xao-cache") ?? null)) || al_truthy((opts.get("auto-xao") ?? null))) &&
+    al_truthy((opts.get("acr-rt-qos") ?? null)))) {
+    return cons("compile", "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao");
   } else if ((!((opts.get("eval-fast") ?? null) === null))) {
     return cons("cli", "--acr cannot be combined with --eval-fast");
   } else if ((al_truthy((opts.get("compile-daemon") ?? null)) ||

@@ -3670,8 +3670,8 @@ pub fn xa_be_a64_lower_isa(ins: Val, dsts: Val, args: Val, loc_map: Val, vmap: V
         let __th_1 = st;
         let __th_2 = xa_be_a64_emit(vec![sym("mrs-sysreg"), 16, enc], __th_1);
         let __th_3 = xa_be_a64_emit(vec![sym("cset"), 17, "ne"], __th_2);
-        let __th_4 = xa_be_a64_store_gpr(d0, 16, __th_3);
-        xa_be_a64_store_gpr(d1, 17, __th_4)
+        let __th_4 = xa_be_a64_store_gpr(d1, 17, __th_3);
+        xa_be_a64_store_gpr(d0, 16, __th_4)
     } else if (kind == "a64-hvc0") {
         xa_be_a64_lower_isa_smccc(sym("hvc"), dsts, args, loc_map, vmap, fr, data_map, st)
     } else if (kind == "a64-smc0") {

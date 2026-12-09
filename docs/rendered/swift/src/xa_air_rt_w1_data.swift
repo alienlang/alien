@@ -795,7 +795,13 @@ func xaAirRtW1dData() -> Any? {
         ["data", "rt_d_fmt_esc_cr", "string", "\\r"],
         ["data", "rt_d_w1d_io", "string", "File I/O error\n"]
     ]
-    return (emptyMapRaw, (byteStrs, (shaH0, (shaK, (shaK64, (lutWs, (lutDelim, (simdWs, (simdHmask, (simdDelim, (simdAtomK, (bit32, (hmacConsts, (crc32cS8, (mask8Idx, xaAppendFast(strs, xaAppendFast(xaAirRtW1dHtmlData(), xaAirRtW1dAeadData())))))))))))))))))
+    return (emptyMapRaw, (byteStrs, (shaH0, (shaK, (shaK64, (lutWs, (lutDelim, (simdWs, (simdHmask, (simdDelim, (simdAtomK, (bit32, (hmacConsts, (crc32cS8, (mask8Idx, xaAppendFast(
+        strs,
+        xaAppendFast(
+            xaAirRtW1dHtmlData(),
+            xaAppendFast(xaAirRtW1dAeadData(), xaAppendFast(xaAirRtW1dBlake2bData(), xaAirRtW1dSha1Data()))
+        )
+    ))))))))))))))))
 }
 
 /// Part 1 of the Group A helper routine bundle assembled by xa-air-rt-w1d-helper-routines:
@@ -7120,6 +7126,8 @@ func xaAirRtW1dRoutines() -> Any? {
     let __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11)
     let __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12)
     let __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13)
-    return xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14)
+    let __th_15 = xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14)
+    let __th_16 = xaAppendFast(xaAirRtW1dBlake2bRoutines(), __th_15)
+    return xaAppendFast(xaAirRtW1dSha1Routines(), __th_16)
 }
 

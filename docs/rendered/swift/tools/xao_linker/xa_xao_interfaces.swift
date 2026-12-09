@@ -375,6 +375,8 @@ func xalXao6EntryName(_ fn: String) -> Any? {
         return "xa-compile-rt-xao7-a64"
     } else if fn == "xa-compile-rt-xao-air-x64" {
         return "xa-compile-rt-xao7-air-x64"
+    } else if fn == "xa-compile-rt-acr-xao-air-x64" {
+        return "xa-compile-rt-acr-xao7-air-x64"
     } else {
         return nil
     }
@@ -737,12 +739,9 @@ private func xalBuildTcMode(_ mode: String) -> String {
     }
 }
 
-/// Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+/// Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
 private func xalBuildDdFlags(_ mode: String) -> XalStrlist {
-    return append(
-        (xalVerifyIrModeP(mode) ? ["--verify-ir"] : nil),
-        (stringFind(mode, "+fp-contract=fast", 0) >= 0 ? ["--fp-contract=fast"] : nil)
-    )
+    return xalBuildDdFlagsExt(mode)
 }
 
 /// Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
@@ -755,16 +754,17 @@ func xalExecCompileJobXaoNt(_ job: [Any], _ ts: String) -> Any? {
         let callFn = job[2]
         let label = job[3]
         let cdir = job[4]
-        return xalCompileOneXaoMode(
-            [comp, "--call", callFn],
-            outXao2,
-            label,
-            cdir,
-            label,
-            job[7],
-            ts,
-            (vecGetOr(job, 8, nil) != nil ? ["--verify-ir"] : nil)
-        )
+        let bmode = vecGetOr(job, 8, nil)
+        let dd = ({
+            if stringp(bmode) {
+                return xalBuildDdFlagsExt(bmode)
+            } else if bmode != nil {
+                return ["--verify-ir"]
+            } else {
+                return nil
+            }
+        }())
+        return xalCompileOneXaoMode([comp, "--call", callFn], outXao2, label, cdir, label, job[7], ts, dd)
     } else {
         let srcPath = job[2]
         let objId = job[3]
@@ -881,6 +881,8 @@ func xalCleanupJobTmps(_ job: [Any], _ ts: String) -> Any? {
         sysUnlink(xalPathJoin(cdir, ".tmp_mpre_" + suffix))
         sysUnlink(xalPathJoin(cdir, ".tmp_xme_" + suffix))
         return xalCleanupAtomicTmps(out, "xme" + String(idx), ts)
+    } else if kind == "upre" {
+        return xalCleanupUpreTmps(job, ts)
     } else if kind == "base" {
         let label = job[3]
         let cdir = job[4]
@@ -901,13 +903,15 @@ func xalCleanupJobTmps(_ job: [Any], _ ts: String) -> Any? {
     }
 }
 
-/// Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+/// Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 // !caps: (!io !fs !exec)
 func xalExecCompileJobNt(_ job: [Any], _ ts: String) -> Any? {
     if job[0] == "iface" {
         return xalExecIfaceJobNt(job, ts)
     } else if job[0] == "mexp" {
         return xalExecMexpJobNt(job, ts)
+    } else if job[0] == "upre" {
+        return xalExecUpreJobNt(job, ts)
     } else {
         return xalExecCompileJobXaoNt(job, ts)
     }

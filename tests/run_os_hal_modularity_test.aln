@@ -202,11 +202,10 @@
 
 
 ;; Implementation status, separate from profile and board selection: every module row or artifact that is not on
-;; disk yet, with its owning track (os_hal_leaf waits for the Typed Alien-S intrinsics of D4a). A missing file
-;; that is not listed here fails, and so does a listed one that exists: the owning track removes its line in the
-;; commit that lands the file.
+;; disk yet, with its owning track. A missing file that is not listed here fails, and so does a listed one that
+;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
-  '(("os_hal_leaf" "ahal-2a") ("os_hal_stage1" "ahal-8") ("os_hal_uart" "ahal-3") ("os_hal_gpio" "ahal-3")
+  '(("os_hal_stage1" "ahal-8") ("os_hal_uart" "ahal-3") ("os_hal_gpio" "ahal-3")
     ("os_hal_spi" "ahal-3") ("os_hal_i2c" "ahal-3") ("os_hal_dma" "ahal-3") ("os_hal_flash" "ahal-2b")
     ("os_hal_flash_ro" "ahal-2b") ("os_hal_spinor" "ahal-3") ("os_hal_spinand" "ahal-3") ("os_time" "ahal-4a")
     ("os_time_auth" "ahal-4b") ("os_rng" "ahal-4b") ("os_power" "ahal-4a") ("os_power_xn" "ahal-4b")
@@ -726,7 +725,7 @@
                         "")))
     (vec (at r 0) (at r 1))))
 
-;; Artifact audit fixture (codex M4): forbidden code inside an allowed module fails the build driver on native and
+;; Artifact audit fixture (review A M4): forbidden code inside an allowed module fails the build driver on native and
 ;; wasm32-web artifacts, a profile that builds natively but not for wasm32-web fails while the empty wasm probe
 ;; builds, and the same tree with a read-only module passes.
 (def- test-sym-audit ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
@@ -800,7 +799,7 @@
        (git-in git dir (list "mv" "lib/crypto_fixture.aln" "lib/hal_fixture.aln"))
        (or staged (git-in git dir (list "commit" "-q" "-m" "move")))))
 
-;; Rename fixtures (codex M5, neon L1): a committed and a staged move out of a crypto path both count as hits.
+;; Rename fixtures (review A M5, C L1): a committed and a staged move out of a crypto path both count as hits.
 (def- test-crypto-renames ((git str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
   (let ((d1 (sh/mktemp-dir "alien-hal-git")) (d2 (sh/mktemp-dir "alien-hal-git")))
     (if (or (null d1) (null d2)) (list (ck "scratch dirs" nil))

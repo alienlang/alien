@@ -8,11 +8,9 @@ Machine-checked **Init-only Lean 4.36.0** proofs that close two gaps left by the
 
 ## Files
 
-| File | Role |
-|---|---|
-| [`ExtractedS1.lean`](../bench/verify/os/extract/ExtractedS1.lean) | Generated: Typed Alien-S semantics prelude + all 22 leaves (kernel module + hardening probes) |
-| [`S1RefinementProofs.lean`](../bench/verify/os/extract/S1RefinementProofs.lean) | Bit-level refinement of the extracted leaves + `AlienOSModel` correspondence |
-| [`ConcurrentSmpProofs.lean`](../bench/verify/os/extract/ConcurrentSmpProofs.lean) | x86-64 TSO and ARMv8 release/acquire models, SPSC ring and TLB shootdown proofs |
+- **[`ExtractedS1.lean`](../bench/verify/os/extract/ExtractedS1.lean):** Generated: Typed Alien-S semantics prelude + all 22 leaves (kernel module + hardening probes)
+- **[`S1RefinementProofs.lean`](../bench/verify/os/extract/S1RefinementProofs.lean):** Bit-level refinement of the extracted leaves + `AlienOSModel` correspondence
+- **[`ConcurrentSmpProofs.lean`](../bench/verify/os/extract/ConcurrentSmpProofs.lean):** x86-64 TSO and ARMv8 release/acquire models, SPSC ring and TLB shootdown proofs
 
 ## The Extractor (`tools/os_lean_extract.aln`)
 

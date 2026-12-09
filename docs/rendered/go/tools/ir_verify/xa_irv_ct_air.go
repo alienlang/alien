@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 227 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1562,12 +1562,15 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_keccak_sponge") ||
 		alEqual(name, "rt_b_bytes_sha512") ||
 		alEqual(name, "rt_b_bytes_sha384") ||
+		alEqual(name, "rt_b_bytes_sha1") ||
 		alEqual(name, "rt_b_sha256") ||
 		alEqual(name, "rt_b_bytes_keccak_f1600_4x") ||
 		alEqual(name, "rt_b_bytes_keccak_xof4x")) {
 		return "keccak"
-	} else if alEqual(name, "rt_b_hmac_sha256") {
+	} else if (alEqual(name, "rt_b_hmac_sha256") || alEqual(name, "rt_b_bytes_hmac_sha1")) {
 		return "hmac"
+	} else if (alEqual(name, "rt_b_bytes_blake2b") || alEqual(name, "rt_b_bytes_blake2b_param")) {
+		return "blake2b"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
 	} else if alEqual(name, "rt_alloc") {
@@ -1675,6 +1678,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return xctRtKeccak(c, name, args, site, where)
 	} else if alEqual(kind, "hmac") {
 		return xctRtHmac(c, name, args, site, where)
+	} else if alEqual(kind, "blake2b") {
+		return xctRtBlake2b(c, name, args, site, where)
 	} else if alEqual(kind, "strcopy") {
 		return xctRtStrcopy(c, name, args, site, where)
 	} else if alEqual(kind, "vmake") {
@@ -1962,6 +1967,7 @@ func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string
 			alEqual(name, "rt_b_bytes_sha512") ||
 			alEqual(name, "rt_b_sha256") ||
 			alEqual(name, "rt_b_bytes_sha384") ||
+			alEqual(name, "rt_b_bytes_sha1") ||
 			alEqual(name, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
 		} else if alEqual(name, "rt_b_bytes_keccak_absorb") {
@@ -1996,9 +2002,9 @@ func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string
 	), xctWithLn(xctPtrAv(site, "str"), xctHashLn(name, xctArg(args, 3)))
 }
 
-// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-// key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-// `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+// pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+// hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
 func xctRtHmac(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
 	k := xctBaseIds(xctArg(args, 0))
 	m := xctBaseIds(xctArg(args, 1))
@@ -2014,12 +2020,73 @@ func xctRtHmac(c XaiCfgMap, name string, args []any, site string, where string) 
 	mc, _ := xctRgReadLoop(c1, m, 16, nil, true)
 	c2 := func() any { if alTruthy(ks) { return xctViol(c1, alCat(where, ": secret key length passed to ", name)) }; return c1 }()
 	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret message length passed to ", name)) }; return c2 }()
-	return xctRgPut(c3, site, nil, alOr(kc, func() any { return mc }), nil, "str"), xctWithLn(xctPtrAv(site, "str"), alPut(map[any]any{}, 32, true))
+	dlen := func() any { if alEqual(name, "rt_b_bytes_hmac_sha1") { return 20 }; return 32 }()
+	return xctRgPut(c3, site, nil, alOr(kc, func() any { return mc }), nil, "str"), xctWithLn(xctPtrAv(site, "str"), alPut(map[any]any{}, dlen, true))
 }
 
-// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+// (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+// of data, key (and salt/personal for `-param`) join into the fresh digest string.
+func xctRtBlake2b(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	a1 := xctArg(args, 1)
+	a2 := xctArg(args, 2)
+	p5 := alEqual(name, "rt_b_bytes_blake2b_param")
+	a3 := func() any { if alTruthy(p5) { return xctArg(args, 3) }; return nil }()
+	a4 := func() any { if alTruthy(p5) { return xctArg(args, 4) }; return nil }()
+	c1 := xctNeedPub(
+		xctNeedPub(
+			xctNeedPub(c, a0, alCat("data pointer passed to ", name), where),
+			a1,
+			alCat("output length passed to ", name),
+			where,
+		),
+		a2,
+		alCat("key pointer passed to ", name),
+		where,
+	)
+	c2 := func() any {
+		if (!alTruthy(p5)) {
+			return c1
+		} else {
+			return xctNeedPub(
+				xctNeedPub(c1, a3, alCat("salt pointer passed to ", name), where),
+				a4,
+				alCat("personal pointer passed to ", name),
+				where,
+			)
+		}
+	}()
+	ids0 := xctBaseIds(a0)
+	ids2 := xctBaseIds(a2)
+	ids := func() any { if alTruthy(p5) { return append(ids0, append(ids2, append(xctBaseIds(a3), xctBaseIds(a4)))) }; return append(ids0, ids2) }()
+	ln := func() any {
+		if (alTruthy(xctKnownP(a1)) &&
+			((xctKo(a1) & 7) == 0) &&
+			(alShr(xctKo(a1), 3) >= 1) &&
+			(alShr(xctKo(a1), 3) <= 64)) {
+			return alPut(map[any]any{}, alShr(xctKo(a1), 3), true)
+		} else {
+			return nil
+		}
+	}()
+	ms, _ := xctRgReadMeta(c2, ids)
+	cs, _ := xctRgReadLoop(c2, ids, 16, nil, true)
+	return xctRgPut(
+		func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret string length passed to ", name)) }; return c2 }(),
+		site,
+		nil,
+		cs,
+		nil,
+		"str",
+	), xctWithLn(xctPtrAv(site, "str"), ln)
+}
+
+// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 func xctHashLn(name string, a3 any) any {
-	if alEqual(name, "rt_b_sha256") {
+	if alEqual(name, "rt_b_bytes_sha1") {
+		return alPut(map[any]any{}, 20, true)
+	} else if alEqual(name, "rt_b_sha256") {
 		return alPut(map[any]any{}, 32, true)
 	} else if alEqual(name, "rt_b_bytes_sha512") {
 		return alPut(map[any]any{}, 64, true)

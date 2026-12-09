@@ -546,6 +546,7 @@
       (pkg-job "lib-binfmt-test" (list "binfmt"))
       (pkg-job "lib-bpe-test" (list "bpe"))
       (pkg-job "lib-audio-test" (list "audio"))
+      (pkg-job "lib-audio-rt-test" (list "audio_rt"))
       (pkg-job "lib-ot-test" (list "ot"))
       (pkg-job "lib-tsdb-test" (list "tsdb"))
       (pkg-job "lib-cp-test" (list "cp"))

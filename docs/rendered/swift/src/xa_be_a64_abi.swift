@@ -222,6 +222,8 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
         return 4
     } else if xaWordRtArity3P(rtName) != nil {
         return 3
+    } else if xaWordRtArity5P(rtName) != nil {
+        return 5
     } else {
         switch Int64(rtName.count) {
         case 6:
@@ -3541,8 +3543,9 @@ func xaBeA64MirDumpEvData(_ afn: Any?, _ irList: Any?, _ xcmdata: Any?) -> Any? 
     }
 }
 
-/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
-/// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: the evidence element
+/// ` (ev 1 (air-fn ...) (tier2-v1 ...))` of xa-be-a64-mir-dump-ev-data, carried under today's `-v1` root too (W13-A adds
+/// `csp-v1` with the `-v2` root).
 func xaBeA64MirDumpEv(_ afn: Any?, _ irList: Any?) -> Any? {
     return xaBeA64MirDumpEvData(afn, irList, nil)
 }

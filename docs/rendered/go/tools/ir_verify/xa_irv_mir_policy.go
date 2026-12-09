@@ -1212,6 +1212,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_keccak_f1600") ||
 			alEqual(nm, "rt_b_bytes_sha512") ||
 			alEqual(nm, "rt_b_bytes_sha384") ||
+			alEqual(nm, "rt_b_bytes_sha1") ||
 			alEqual(nm, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_bytes_u32_at") ||
@@ -1228,7 +1229,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_find_non_ascii") ||
 			alEqual(nm, "rt_b_bytes_scan_atom") ||
 			alEqual(nm, "rt_b_bytes_find_html_special") ||
-			alEqual(nm, "rt_b_bytes_aes128_ecb_block")) {
+			alEqual(nm, "rt_b_bytes_aes128_ecb_block") ||
+			alEqual(nm, "rt_b_bytes_hmac_sha1")) {
 			return 2
 		} else if (alEqual(nm, "rt_b_bytes_patch_u32") ||
 			alEqual(nm, "rt_b_bytes_write_file") ||
@@ -1241,7 +1243,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_to_i32_vec") ||
 			alEqual(nm, "rt_b_bytes_to_f32_vec") ||
 			alEqual(nm, "rt_b_bytes_crc32c") ||
-			alEqual(nm, "rt_b_bytes_keccak_absorb")) {
+			alEqual(nm, "rt_b_bytes_keccak_absorb") ||
+			alEqual(nm, "rt_b_bytes_blake2b")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_bytes_find_byte_in") ||
 			alEqual(nm, "rt_b_bytes_xxh32") ||
@@ -1251,11 +1254,17 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_aes128_gcm_open") ||
 			alEqual(nm, "rt_b_bytes_aes256_gcm_seal") ||
 			alEqual(nm, "rt_b_bytes_aes256_gcm_open") ||
+			alEqual(nm, "rt_b_bytes_aes128_gcm_seal_iv") ||
+			alEqual(nm, "rt_b_bytes_aes128_gcm_open_iv") ||
+			alEqual(nm, "rt_b_bytes_aes256_gcm_seal_iv") ||
+			alEqual(nm, "rt_b_bytes_aes256_gcm_open_iv") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open") ||
 			alEqual(nm, "rt_b_bytes_keccak_sponge") ||
 			alEqual(nm, "rt_b_bytes_keccak_xof4x")) {
 			return 4
+		} else if alEqual(nm, "rt_b_bytes_blake2b_param") {
+			return 5
 		} else {
 			return -1
 		}

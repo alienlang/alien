@@ -2649,7 +2649,7 @@
          (imp-r (xa-be-wasm-import-types imports mc5 nil))
          (mc6 (cdr imp-r))
          (image-pages (/ mmap-base 65536))
-         (mplan (xa-be-wasm-mem-plan image-pages wasi mc6))
+         (mplan (xa-be-wasm-mem-plan image-pages wasi imports mc6))
          (init-pages (nth 0 mplan)) (max-pages (nth 1 mplan)) (imp-mem (nth 2 mplan))
          (nthunk (get mc6 "nthunk"))
          (gen-names (xa-be-wasm-rec-names (xa-append-fast gens helpers) nil))

@@ -1098,6 +1098,7 @@ pub fn xa_be_x64_rcs_can_strip_frame_p(xs: Val, seen_pro: Val) -> Val {
                 (op == 64) ||
                 (op == 65) ||
                 (op == 66) ||
+                (op == 238) ||
                 (op == 67) ||
                 (op == 80) ||
                 (op == 84) ||

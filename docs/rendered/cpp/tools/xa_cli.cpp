@@ -491,6 +491,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "xa_air_rt_w1_data_bytes.aln",
     "xa_air_rt_w1_data_poly.aln",
     "xa_air_rt_w1_data_aead.aln",
+    "xa_air_rt_w1_data_blake2b.aln",
+    "xa_air_rt_w1_data_sha1.aln",
     "xa_air_rt_w1_sys.aln",
     "xa_air_rt_w1_sys_gc.aln",
     "xa_air_rt_w1_sys_gc_b.aln",
@@ -1269,8 +1271,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_cons("cli", "--acr cannot be combined with --sandbox or --safe-jit");
   } else if (al_truthy(al_get(opts, "fast"))) {
     return al_cons("compile", "--acr cannot be combined with --fast");
-  } else if (al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) {
-    return al_cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao");
+  } else if ((al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) &&
+    al_truthy(xac_a64_target_p(opts))) {
+    return al_cons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only");
+  } else if ((al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) &&
+    al_truthy(al_get(opts, "acr-rt-qos"))) {
+    return al_cons("compile", "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao");
   } else if (!(al_is_null(al_get(opts, "eval-fast")))) {
     return al_cons("cli", "--acr cannot be combined with --eval-fast");
   } else if (al_truthy(al_get(opts, "compile-daemon")) ||

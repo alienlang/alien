@@ -73,8 +73,8 @@
       "node_v24_alienpic_aot_us": 65.5,
       "bun_1_3_alienpic_speedup_vs_wasm_vm": 1.45,
       "bun_1_3_w1_speedup_vs_wasm_vm": 1.51,
-      "live_pwa_url": "https://yariv.github.io/alien/alienpic/",
-      "live_touch_demo_url": "https://yariv.github.io/alien/touch/",
+      "live_pwa_url": "https://alienlang.github.io/alien/alienpic/",
+      "live_touch_demo_url": "https://alienlang.github.io/alien/touch/",
       "alienpic_tap_core_imports": "60 (down from 349, 5.8x reduction)",
       "adversarial_vm_aot_cases": 26,
       "node_v24_flex500_speedup_vs_wasm_vm": 1.69,
@@ -677,9 +677,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 157,
+    "theorems_verified": 202,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "157/157 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "202/202 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
@@ -817,7 +817,7 @@
         "fast_1fn_amdp_ms": 27.96,
         "fast_amdp_bytes": 176,
         "wasm_apply_delta_exact": true,
-        "gh_pages_url": "https://yariv.github.io/alien/playground/"
+        "gh_pages_url": "https://alienlang.github.io/alien/playground/"
       },
       "consumer_ui_primitives_and_a11y": {
         "module": "lib/touch/primitives.aln + ext/touch/core/am_primitives.{h,c}",
@@ -950,6 +950,91 @@
       "live_devtools_and_aot_cli": "devtools-http loopback HUD (--live) + touch_cli build --release --aot-only + O(log N) touch_cli symbolicate",
       "companion_pillar_studio": "examples/alienpic/studio/ (touch.bridges + live ext/ml_mobile AMPK A8_32/Q8_0 kernels, 0 B core bloat)",
       "lean4_theorems_verified": 157
+    }
+  },
+  "wave14_db_varlist_and_live_verification": {
+    "wave14_db_alienpic_2_0": {
+      "engine": "Embedded AlienDB (db.store MVCC) + AlienDB Mobile ADML v1 WAL (lib/db_mobile/log.aln) via touch.bridge.db.v1",
+      "db_wasm_gz9_bytes": 145592,
+      "cold_ui_shell_gz9_bytes": 77388,
+      "glue_gz9_bytes": 6141,
+      "core_plus_app_aot_gz9_bytes": 47477,
+      "e2e_flows_passed": 20,
+      "wasm_ip_hits": 0,
+      "core_bloat_bytes": 0,
+      "layout_v2_live": "header LTR/RTL toggle + wrapping world filter chips via dynamic pack-layout-flags"
+    },
+    "wave14e_direct_arm64_m1_layout_v2": {
+      "workload": "2,000 live LTR<->RTL flex-wrap toggles (dynamic pack-layout-flags + 18-arg make-style)",
+      "direct_arm64_p50_us": 0.542,
+      "clang_o2_p50_us": 0.583,
+      "ratio_vs_clang_o2": 1.076,
+      "fe_aln_loc": 1686
+    },
+    "wave14b_studio_v2": {
+      "ml_mobile": "vision IMAGE_ENCODE AMPK v1 PLAN/MEMPLAN/TENSORS validated via ext/ml_mobile/ampk_validate.c + ampk_plan.c",
+      "db_mobile": "AI-tag commits persisted & torn-tail crash-recovered via lib/db_mobile/log.aln (ADML v1)",
+      "core_bloat_bytes": 0
+    },
+    "wave14c_varlist_primitives_and_lean4": {
+      "design_doc": "docs/TOUCH-VARLIST-PRIM-DESIGN.md (v3 unanimous 3-way review approved)",
+      "wasm32_release_gz_bytes": 48449,
+      "wasm32_release_stack_bytes": 12704,
+      "slab_growth_bytes": 0,
+      "cli_a11y_lint": "examples/touch/touch_cli.aln a11y-lint [--strict] (0 B release impact)",
+      "lean4_theorems_verified": 177
+    },
+    "wave14d_android15_ndk_r27b_live_check": {
+      "device": "Android 15 Emulator (SDK 35, NDK r27b Wave 14C runtime)",
+      "gesture_frames": 169,
+      "gesture_p50_us": 291.0,
+      "gesture_max_us": 1900.0,
+      "scroll_frames": 105,
+      "scroll_p50_us": 489.0,
+      "amdp_delta_bytes": 104,
+      "state_preserved": true
+    }
+  },
+  "wave15_perf_alienpic21_studio3_and_lean202": {
+    "wave15a_core_perf_and_wasm32_oz": {
+      "apple_silicon_zero_vm_aot_pinch_p50_us": 14.04,
+      "apple_silicon_zero_vm_aot_pinch_p99_us": 18.38,
+      "speedup_vs_rn_v8_json_bridge_p50": 1.6,
+      "speedup_vs_rn_v8_json_bridge_p99": 7.18,
+      "x86_64_instructions_reduction_pct": -15.9,
+      "x86_64_branch_miss_reduction_pct": -32.7,
+      "w1_to_w5_p50_reduction_pct_range": "-8.0% to -42.8%",
+      "am_runtime_c_loc": 1500,
+      "wasm32_release_raw_bytes": 104726,
+      "wasm32_release_gz6_bytes": 45386,
+      "wasm32_gz6_reclaimed_bytes": 3063,
+      "wasm32_release_stack_witness_bytes": 12704,
+      "wasm32_ip_hits": 0
+    },
+    "wave15b_alienpic_2_1": {
+      "live_url": "https://alienlang.github.io/alien/alienpic/",
+      "a11y_lint_strict_findings": 0,
+      "e2e_flows_passed": 23,
+      "cold_ui_shell_gz9_bytes": 78871,
+      "glue_gz9_bytes": 6140,
+      "features": "AM_EV_SWIPE right Like / left Bookmark to AlienDB, AM_PRES_SHEET Bottom-Sheet Comment Drawer, sticky world header, >=44pt touch targets"
+    },
+    "wave15c_studio_v3_all_4_pillars": {
+      "ml_mobile": "131072 B vision AMPK v1 PLAN+MEMPLAN + ext/ml_mobile A8_32/Q8_0 dot (5.764 vs f32 5.765)",
+      "db_mobile": "134 B ADML v1 WAL torn-tail crash recovery + ADMS/ADMN/ADMK SimFs reboot reopen",
+      "audio_rt": "40394 B freestanding C11 48kHz stereo shutter DSP kernel on aligned slab (L=0.70/R=0.50)",
+      "mobile_media": "pure-Alien JPEG 640x480 decode -> 64x64 RGBA -> lossless WebP 12286 B pixel-exact round-trip",
+      "core_bloat_bytes": 0
+    },
+    "wave15d_lean202_and_multitarget_cli": {
+      "lean4_public_theorems_verified": 202,
+      "lean4_total_theorems_verified": 210,
+      "cli_target_all_alienpic_artifacts": {
+        "ios_arm64_o_bytes": 75244,
+        "android_arm64_o_bytes": 87536,
+        "app_aot_wasm_bytes": 60148,
+        "vm_reload_tape_symbols": 0
+      }
     }
   }
 }

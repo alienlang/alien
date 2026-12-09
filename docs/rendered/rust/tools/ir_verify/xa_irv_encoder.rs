@@ -468,6 +468,7 @@ fn xav_gen_fpx_ops(acc: Vec<Val>) -> Vec<Val> {
     let __th_13 = xav_gen_cross(226, vec![r, r, vec![0]], __th_12);
     let __th_14 = xav_gen_cross(235, vec![vec![0, 3, 7, 8, 11, 15]], __th_13);
     let __th_15 = xav_gen_cross(236, vec![vec![0, 3, 7, 8, 11, 15]], __th_14);
+    let __th_16 = xav_gen_cross(238, vec![vec![0, 3, 6, 7, 8, 11, 15]], __th_15);
     append(
         vec![
             vec![227],
@@ -480,7 +481,7 @@ fn xav_gen_fpx_ops(acc: Vec<Val>) -> Vec<Val> {
             vec![234],
             vec![237]
         ],
-        __th_15
+        __th_16
     )
 }
 
@@ -557,7 +558,9 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
         65(6),
         65(11),
         66(7),
-        66(15)
+        66(15),
+        238(6),
+        238(11)
     );
     let a_35 = xav_push_insts(a_34, 68(), 75());
     let a_36 = xav_gen_rr_ops(vec![69, 78, 139, 189], rr_pairs, a_35);

@@ -86,7 +86,7 @@
 ;; Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
 (def xa-be-a64-rt-fixed-arity-1 (rt-name)
   (cond ((xa-word-rt-arity2-p rt-name) 2) ((xa-word-rt-arity1-p rt-name) 1) ((xa-word-rt-arity4-p rt-name) 4)
-        ((xa-word-rt-arity3-p rt-name) 3)
+        ((xa-word-rt-arity3-p rt-name) 3) ((xa-word-rt-arity5-p rt-name) 5)
         (t (case (len rt-name)
     (6
      (cond
@@ -2312,8 +2312,9 @@
       (let ((ro (if (fx> (xa-be-a64-tier2-out-bytes afn) 0) (xa-be-a64-t2-fmt-rodata ir-list xcmdata) "")))
         (cat " (ev 1 " (cat t2 (cat ro ")")))))))
 
-;; Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
-;; ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+;; Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: the evidence element
+;; ` (ev 1 (air-fn ...) (tier2-v1 ...))` of xa-be-a64-mir-dump-ev-data, carried under today's `-v1` root too (W13-A adds
+;; `csp-v1` with the `-v2` root).
 (def xa-be-a64-mir-dump-ev (afn ir-list)
   (xa-be-a64-mir-dump-ev-data afn ir-list nil))
 

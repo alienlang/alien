@@ -12,7 +12,7 @@ Runnable examples demonstrating **AlienBrowser**: the live zero-import Retina Hi
 
 ## 2. Live Interactive WebAssembly Browser Playground (`web/` + `browser_wasm.aln`)
 
-Try it live at **[https://yariv.github.io/alien/browser/](https://yariv.github.io/alien/browser/)**!
+Try it live at **[https://alienlang.github.io/alien/browser/](https://alienlang.github.io/alien/browser/)**!
 Compiled to `wasm32-web` with **0 Wasm imports** and **35 C-ABI exports** (16 core/audit/render + 8 HiDPI real-web + 6 V9 media/forms/find + 5 V10 PDF/WAV/hover/select):
 - **Real URL loading & forgiving HTML5/CSS4/JS-DOM engine (`browser.web_engine`):** Enter real `https://` URLs (`example.com`, `info.cern.ch`, `lite.cnn.com`, `text.npr.org`, `en.wikipedia.org/wiki/...`) or `aml://home`, with `sec_url` SSRF auditing, sleek top loading progress indicator, clickable links with hover preview, smooth wheel/touch scroll, and graceful ignore of unknown tags/CSS/ES2024 syntax.
 - **Crisp Retina HiDPI TrueType typography:** Pure-Alien `lib/ttf.aln` + `browser.glyph_atlas` rendering SIL OFL 1.1 subsetted `sans.ttf`, `bold.ttf`, and `mono.ttf` (`51 KiB` gz total) at exact `devicePixelRatio` physical pixels (`8.3 ms` 1600x1000 scroll repaint).
@@ -28,7 +28,7 @@ python3 -m http.server 8088 --directory examples/alien_browser/web
 ```
 
 Two additional stripped zero-import Wasm32 profiles are also provided:
-- **Slim AML+Paint (`browser_wasm_slim.aln`):** `1.04 MiB` raw (`420 KiB` gz), 3 exports.
+- **Slim AML+Paint (`browser_wasm_slim.aln`):** `1.04 MiB` raw (`418 KiB` gz), 3 exports.
 - **Ultra-Slim Binary AML & Security Core (`browser_wasm_core.aln`):** `534 KiB` raw (`220 KiB` gz), 4 exports.
 
 ## 1. Native CLI (`browser_cli.aln`)

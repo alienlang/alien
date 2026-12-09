@@ -490,6 +490,26 @@
             (and (= (at r 0) 0) (s/contains (at r 1) "checked Alien counter")
                  (s/contains (at r 1) "cases byte-for-byte identical")))))
 
+;; Wave 15D: Verify --target wasm --release --aot-only --a11y-strict and fail-closed a11y rejection.
+(def- release-wasm-a11y-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wout (cat out "/wasm-rel"))
+         (bad-aln (cat out "/bad_a11y.aln"))
+         (bad-out (cat out "/bad-rel"))
+         (r1 (sh/exec-cmd (list cli "build" app "--target" "wasm" "--release" "--aot-only" "--a11y-strict" "--out" wout) ""))
+         (f1 (result "CLI build --target wasm --release --aot-only --a11y-strict" r1
+                     (and (= (at r1 0) 0) (sh/file-p (cat wout "/app.aot.wasm"))
+                          (sh/file-p (cat wout "/app.linemap.tsv")))))
+         (_ (write-file bad-aln
+              (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event)) (cons s nil))\n"
+                   "(def view ((s State))\n"
+                   "  (v-node 5 1 (vec (make-prop 100 \"Tiny\")) (vec (make-bind 2 1)) nil\n"
+                   "    (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255) nil))\n")))
+         (r2 (sh/exec-cmd (list cli "build" bad-aln "--target" "wasm" "--release" "--aot-only" "--a11y-strict" "--out" bad-out) ""))
+         (f2 (result "CLI --a11y-strict rejects <44pt tap target before emitting artifact" r2
+                     (and (not (= (at r2 0) 0)) (not (sh/file-p (cat bad-out "/app.aot.wasm")))))))
+    (+ f1 f2)))
+
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
@@ -498,7 +518,8 @@
          (built (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--file"
                                   "examples/touch/touch_cli.aln" "--bin" cli) "")))
     (if (not (= (at built 0) 0)) (result "script compilation" built nil)
-      (let* ((b (bytecode cli app product)) (c (native-builds cli app product)) (k (apk cli app product))
+      (let* ((b (bytecode cli app product)) (c (native-builds cli app product))
+             (wa (release-wasm-a11y-check cli app product)) (k (apk cli app product))
              (j (if (null cc) (android-push-client-check out nil timeout) 0))
              (w (web-diag-hud-check))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
@@ -506,7 +527,7 @@
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c k j w d) 0) 0 1)))))
+        (if (= (+ b c wa k j w d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

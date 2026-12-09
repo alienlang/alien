@@ -34,15 +34,13 @@ build/alien --file prog.aln --bin prog-a64 -g --target aarch64-linux
 The loaded image is left exactly as an ordinary build produces it. Only four ELF header fields change (`e_shoff`,
 `e_shentsize`, `e_shnum`, `e_shstrndx`), and non-allocated sections are appended after the last loaded byte:
 
-| Section | Contents |
-|---|---|
-| `.text`, `.data`, `.bss` | Headers over the existing code, data and zero-fill regions (no bytes added; on AArch64 `.data` sits at the data segment's 64 KiB-congruent address). |
-| `.debug_info`, `.debug_abbrev` | DWARF 4, two compile units: the program (named after its main source) and `<alien-runtime>`. Each holds one `DW_TAG_subprogram` per function (name, `low_pc`/`high_pc`, and `decl_file`/`decl_line` when known) and covers exactly its functions through `DW_AT_ranges`. On x86-64 a program function's parameters are `DW_TAG_formal_parameter` children of type `aln_value` ([section 5](#5-formal-parameters)). |
-| `.debug_line` | One DWARF 4 line program per compile unit: a row at every function entry (its definition line) and, on x86-64, a row wherever the code moves to another source line inside a function ([section 2](#2-statement-level-lines)); one sequence per contiguous run of functions. |
-| `.debug_loc` | Location lists of the parameters (x86-64). |
-| `.debug_ranges`, `.debug_aranges` | Address ranges of each compile unit. |
-| `.debug_frame` | One CIE and one FDE per function with instruction-exact CFA rules, including the callee-saved registers on x86-64 ([section 4](#4-cfi-model-for-alien-frames)). |
-| `.symtab`, `.strtab` | A local `STT_FUNC` symbol with its size for every code label (user functions, lifted lambdas, runtime routines and trampolines). |
+- **`.text`, `.data`, `.bss`:** Headers over the existing code, data and zero-fill regions (no bytes added; on AArch64 `.data` sits at the data segment's 64 KiB-congruent address).
+- **`.debug_info`, `.debug_abbrev`:** DWARF 4, two compile units: the program (named after its main source) and `<alien-runtime>`. Each holds one `DW_TAG_subprogram` per function (name, `low_pc`/`high_pc`, and `decl_file`/`decl_line` when known) and covers exactly its functions through `DW_AT_ranges`. On x86-64 a program function's parameters are `DW_TAG_formal_parameter` children of type `aln_value` ([section 5](#5-formal-parameters)).
+- **`.debug_line`:** One DWARF 4 line program per compile unit: a row at every function entry (its definition line) and, on x86-64, a row wherever the code moves to another source line inside a function ([section 2](#2-statement-level-lines)); one sequence per contiguous run of functions.
+- **`.debug_loc`:** Location lists of the parameters (x86-64).
+- **`.debug_ranges`, `.debug_aranges`:** Address ranges of each compile unit.
+- **`.debug_frame`:** One CIE and one FDE per function with instruction-exact CFA rules, including the callee-saved registers on x86-64 ([section 4](#4-cfi-model-for-alien-frames)).
+- **`.symtab`, `.strtab`:** A local `STT_FUNC` symbol with its size for every code label (user functions, lifted lambdas, runtime routines and trampolines).
 
 Names follow the source: `main`, `geo/area` for a function of `(module geo ...)`, `make-point` / `point-x` for
 `struct` functions, `circle` / `circle-p` / `circle-r` / `shape-p` for `(data shape (circle (r i64)))`, the compiler's
@@ -138,19 +136,17 @@ bytes that actually run (peephole rewrites, shrink-wrapped prologues, tail calls
 Alien x86-64 code (user functions and the runtime alike: both come out of AIR-L, the shared register allocator and
 the x86-64 kit) uses `rbp` frames, but not uniformly at instruction granularity:
 
-| Pattern | CFA rule |
-|---|---|
-| Entry (before any push) | `rsp+8`, return address at `cfa-8`. |
-| Stack-limit check `mov %gs:0x1f8,%r11; cmp %r11,%rsp; jbe rt_sb_stack_err`, then `push %rbp; mov %rsp,%rbp` | `rsp+16` after the push (`rbp` saved at `cfa-16`), then `rbp+16`. |
-| GC slot pushes (`push $n`, callee-saved pushes, `sub $k,%rsp`) | Unchanged while the CFA is `rbp`-based. |
-| Epilogue `mov %rbp,%rsp; pop %rbp` or `leave`, then `ret` or a tail `jmp` | Back to `rsp+8`, `rbp` restored; code after a `ret` or `jmp` resumes with the state of the edges that reach it. |
-| Frameless leaves and shrink-wrapped fast paths that compute before building a frame | `rsp+8` throughout the frameless part. |
-| Cold trap blocks at a function end that build a frame and call a non-returning error routine, then `pause; jmp back` | The jump back is unreachable; its state never overrides the real one. |
-| `rt_tail_guard_ret`, `rt_try_catch` (trampoline continuations entered inside an established frame) | `rbp+16` from the first byte. |
-| `export-c` / `ffi-callback` wrappers (`alien_*`, `__alien_cb_*`) and `rt_lib_run_init_on_tc`: C callee-saved pushes, `sub $k,%rsp`, `call rt_lib_enter`, then `mov %rsp,%r10; push $0; mov %rsp,%rbp` with `r10` saved in the frame | `rsp`-based through the prologue, then `rbp+N` (for example `rbp+216`, caller `rbp` at `cfa-24`). Catch handlers entered only through the unwinder take that frame state. |
-| Their epilogues `mov -X(%rbp),%r10; mov %r10,%rsp; add $k,%rsp; pop` ... `ret` | The restored depth is recovered from the stack arithmetic on the way to the `ret` (where it must be 8), so the rule stays exact across every `pop`. |
-| `_start` | Return address undefined: the outermost frame. |
-| Stack switches: `rt_unwind_return` (`and $-16,%rsp`), `rt_clone_thread` (child stack), `rt_sb_longjmp`, `rt_sb_catch` | CFA undefined from the switch on: these frames cannot be unwound through, by design. |
+- **Entry (before any push):** `rsp+8`, return address at `cfa-8`.
+- **Stack-limit check `mov %gs:0x1f8,%r11; cmp %r11,%rsp; jbe rt_sb_stack_err`, then `push %rbp; mov %rsp,%rbp`:** `rsp+16` after the push (`rbp` saved at `cfa-16`), then `rbp+16`.
+- **GC slot pushes (`push $n`, callee-saved pushes, `sub $k,%rsp`):** Unchanged while the CFA is `rbp`-based.
+- **Epilogue `mov %rbp,%rsp; pop %rbp` or `leave`, then `ret` or a tail `jmp`:** Back to `rsp+8`, `rbp` restored; code after a `ret` or `jmp` resumes with the state of the edges that reach it.
+- **Frameless leaves and shrink-wrapped fast paths that compute before building a frame:** `rsp+8` throughout the frameless part.
+- **Cold trap blocks at a function end that build a frame and call a non-returning error routine, then `pause; jmp back`:** The jump back is unreachable; its state never overrides the real one.
+- **`rt_tail_guard_ret`, `rt_try_catch` (trampoline continuations entered inside an established frame):** `rbp+16` from the first byte.
+- **`export-c` / `ffi-callback` wrappers (`alien_*`, `__alien_cb_*`) and `rt_lib_run_init_on_tc`: C callee-saved pushes, `sub $k,%rsp`, `call rt_lib_enter`, then `mov %rsp,%r10; push $0; mov %rsp,%rbp` with `r10` saved in the frame:** `rsp`-based through the prologue, then `rbp+N` (for example `rbp+216`, caller `rbp` at `cfa-24`). Catch handlers entered only through the unwinder take that frame state.
+- **Their epilogues `mov -X(%rbp),%r10; mov %r10,%rsp; add $k,%rsp; pop` ... `ret`:** The restored depth is recovered from the stack arithmetic on the way to the `ret` (where it must be 8), so the rule stays exact across every `pop`.
+- **`_start`:** Return address undefined: the outermost frame.
+- **Stack switches: `rt_unwind_return` (`and $-16,%rsp`), `rt_clone_thread` (child stack), `rt_sb_longjmp`, `rt_sb_catch`:** CFA undefined from the switch on: these frames cannot be unwound through, by design.
 
 [`src/xa_dwarf_cfi.aln`](../src/xa_dwarf_cfi.aln) derives these rules from the code itself: a table-driven x86-64
 length decoder classifies each instruction (push, pop, `rsp`/`rbp` arithmetic and moves, `leave`, `ret`, jumps, calls,
@@ -269,13 +265,11 @@ function-level lines and no parameters: statement rows and location lists are st
 
 Sources are read through their real paths, and the names written into the debug info are:
 
-| Item | Written as |
-|---|---|
-| Program compile unit: `DW_AT_comp_dir` | The compiler's working directory. |
-| Program compile unit: `DW_AT_name` and line-table files | The absolute path of the entry file (not its bundled or macro-expanded temporary copy), its imports, or the manifest's files. |
-| Runtime compile unit: files | `src/xa_air_rt*.aln`, `src/xa_comp_mod*.aln` and `src/xa_stdlib_embed.aln`, relative to the checkout. |
-| Runtime compile unit: `DW_AT_comp_dir` | `.`, or the mapped checkout root when a `--debug-prefix-map` covers it. |
-| Object `STT_FILE` symbol | The program's entry file. |
+- **Program compile unit: `DW_AT_comp_dir`:** The compiler's working directory.
+- **Program compile unit: `DW_AT_name` and line-table files:** The absolute path of the entry file (not its bundled or macro-expanded temporary copy), its imports, or the manifest's files.
+- **Runtime compile unit: files:** `src/xa_air_rt*.aln`, `src/xa_comp_mod*.aln` and `src/xa_stdlib_embed.aln`, relative to the checkout.
+- **Runtime compile unit: `DW_AT_comp_dir`:** `.`, or the mapped checkout root when a `--debug-prefix-map` covers it.
+- **Object `STT_FILE` symbol:** The program's entry file.
 
 `--debug-prefix-map OLD=NEW` (repeatable, like `-fdebug-prefix-map`) rewrites every written path that is `OLD` or
 starts with `OLD/`; the first matching map wins. Because the debug info holds absolute paths, a relative `OLD`

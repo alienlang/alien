@@ -988,6 +988,7 @@ object XaRunTestsLib {
             pkgJob("lib-binfmt-test", listOf("binfmt")),
             pkgJob("lib-bpe-test", listOf("bpe")),
             pkgJob("lib-audio-test", listOf("audio")),
+            pkgJob("lib-audio-rt-test", listOf("audio_rt")),
             pkgJob("lib-ot-test", listOf("ot")),
             pkgJob("lib-tsdb-test", listOf("tsdb")),
             pkgJob("lib-cp-test", listOf("cp")),

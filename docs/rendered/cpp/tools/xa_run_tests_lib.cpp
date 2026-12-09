@@ -1155,6 +1155,7 @@ using XrtLibJobSpec = std::tuple<std::string, std::string, std::vector<std::stri
     pkg_job("lib-binfmt-test", std::vector<std::string>{"binfmt"}),
     pkg_job("lib-bpe-test", std::vector<std::string>{"bpe"}),
     pkg_job("lib-audio-test", std::vector<std::string>{"audio"}),
+    pkg_job("lib-audio-rt-test", std::vector<std::string>{"audio_rt"}),
     pkg_job("lib-ot-test", std::vector<std::string>{"ot"}),
     pkg_job("lib-tsdb-test", std::vector<std::string>{"tsdb"}),
     pkg_job("lib-cp-test", std::vector<std::string>{"cp"}),

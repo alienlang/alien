@@ -995,6 +995,7 @@ export namespace xa_run_tests_lib {
       pkgJob("lib-binfmt-test", ["binfmt"]),
       pkgJob("lib-bpe-test", ["bpe"]),
       pkgJob("lib-audio-test", ["audio"]),
+      pkgJob("lib-audio-rt-test", ["audio_rt"]),
       pkgJob("lib-ot-test", ["ot"]),
       pkgJob("lib-tsdb-test", ["tsdb"]),
       pkgJob("lib-cp-test", ["cp"]),

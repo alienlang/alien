@@ -2890,16 +2890,16 @@ def xa_w13_st_be_checks(bad):
             pairp(xa_be_x64_chk_one_inst([223, 0, 1, 3, 4], 0, None)) and
             pairp(xa_be_x64_chk_one_inst(cons(225, cons(0, 1)), 0, None)) and
             pairp(xa_be_x64_chk_one_inst([226, 0, 1, 1], 0, None)) and
-            pairp(xa_be_x64_chk_one_inst([227, 0, 1], 0, None)))
+            pairp(xa_be_x64_chk_one_inst([999, 0, 1], 0, None)))
         else cons(sym("mir-shapes"), b2)
     )
     b4 = (
         b3
-        if (al_truthy(xa_w13_st_raises_p((lambda : xa_inst_size([227, 0, 1], 0)), "Unknown x86-64 MIR opcode: 227")) and
-            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([227, 0, 1, 0], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
+        if (al_truthy(xa_w13_st_raises_p((lambda : xa_inst_size([999, 0, 1], 0)), "Unknown x86-64 MIR opcode: 999")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([999, 0, 1, 0], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
             al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([146, 0, 1], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
             al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([-1, 0], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
-            al_truthy(xa_w13_st_raises_p((lambda : xa_gas_inst([227, 0, 1, 2])), "Unknown x86-64 MIR opcode")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_gas_inst([999, 0, 1, 2])), "Unknown x86-64 MIR opcode")) and
             al_num_eq(xa_inst_size([66, 1], 0), 3) and
             al_num_eq(xa_enc_chunks_len(xa_enc_inst_raw([66, 1], 0, {}, None), 0), 3) and
             al_equal(xa_gas_inst([37, 1, 2]), "  imul rcx, rdx\n"))

@@ -1406,7 +1406,9 @@ func xaBeA64HcCountInsts(insts []any, i int64, n int64, valtbl any, cntM any, ks
 			(alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") ||
 				(alEqual(alStr(xaAirVDstType(alHead(dsts))), "b1") &&
 					pairp(args) &&
-					alEqual(alStr(xaAirVOpType(nth(0, args), valtbl)), "i64"))))
+					pairp(alTail(args)) &&
+					alEqual(alStr(xaAirVOpType(nth(0, args), valtbl)), "i64") &&
+					alEqual(alStr(xaAirVOpType(nth(1, args), valtbl)), "i64"))))
 		if ((!alTruthy(i64Ok)) ||
 			(!pairp(args)) ||
 			(!pairp(alTail(args))) ||
@@ -1508,7 +1510,9 @@ func xaBeA64HcRwInsts(insts []any, i int64, n int64, valtbl any, km any, acc any
 			(alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") ||
 				(alEqual(alStr(xaAirVDstType(alHead(dsts))), "b1") &&
 					pairp(args) &&
-					alEqual(alStr(xaAirVOpType(nth(0, args), valtbl)), "i64"))))
+					pairp(alTail(args)) &&
+					alEqual(alStr(xaAirVOpType(nth(0, args), valtbl)), "i64") &&
+					alEqual(alStr(xaAirVOpType(nth(1, args), valtbl)), "i64"))))
 		if ((!alTruthy(i64Ok)) ||
 			(!pairp(args)) ||
 			(!pairp(alTail(args))) ||

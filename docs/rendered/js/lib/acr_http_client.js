@@ -783,7 +783,16 @@ function acr_http_client__respExBody(s, rest, method, dl, maxBody, ver, status, 
   const te = (stringp(te0) ? te0 : "");
   const cl0 = (al_truthy(hasCl) ? (hm.get("content-length") ?? null) : "");
   const cl = (stringp(cl0) ? httpParseNonnegInt(cl0) : -1n);
-  const noBody = (al_equal(method, "HEAD") || (al_bool((status === 204n)) || al_bool((status === 304n))));
+  const noBody = (
+    al_equal(method, "HEAD") ||
+    (
+      al_bool((status === 204n)) ||
+      (
+        al_bool((status === 304n)) ||
+        (al_equal(method, "CONNECT") && (al_bool((status >= 200n)) && al_bool((status < 300n))))
+      )
+    )
+  );
   const br = (al_truthy(noBody) ? makeDlres(sym("ok"), "", rest, s) : ((al_truthy(hasTe) && al_truthy(hasCl)) ? makeDlres(sym("bad"), "transfer-encoding with content-length", "", s) : (al_truthy(hasTe) ? (
     al_equal(httpAsciiLower(httpTrimOws(te)), "chunked")
       ? readChunkedLoopDl(s, rest, maxBody, dl, 0n, null)
@@ -804,20 +813,24 @@ function acr_http_client__respExBody(s, rest, method, dl, maxBody, ver, status, 
         (
           (!al_truthy(noBody))
             ? (
-              al_truthy((al_truthy(hasTe) ? hasTe : hasCl))
+              (!(al_equal(method, "CONNECT")))
                 ? (
-                  (al_len(dlresRest(br)) === 0n)
+                  al_truthy((al_truthy(hasTe) ? hasTe : hasCl))
                     ? (
-                      (!(al_truthy(hasTe) && al_equal(ver, "HTTP/1.0")))
+                      (al_len(dlresRest(br)) === 0n)
                         ? (
-                          al_truthy((() => {
-                            const __xar_m = dlresSrc(br);
-                            if (false) {
-                              return al_bool((al_len(tls.acrTlsReadAhead(c)) === 0n));
-                            }
-                            return true;
-                          })())
-                            ? httpShouldKeepAliveP(ver, hm)
+                          (!(al_truthy(hasTe) && al_equal(ver, "HTTP/1.0")))
+                            ? (
+                              al_truthy((() => {
+                                const __xar_m = dlresSrc(br);
+                                if (false) {
+                                  return al_bool((al_len(tls.acrTlsReadAhead(c)) === 0n));
+                                }
+                                return true;
+                              })())
+                                ? httpShouldKeepAliveP(ver, hm)
+                                : null
+                            )
                             : null
                         )
                         : null
