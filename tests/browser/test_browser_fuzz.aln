@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 6,500,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 7,000,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -28,6 +28,10 @@
 ;;;   - 500,000 V11 trials: CSS var() self/mutual cycles & nested calc() bombs, degenerate CSS Grid repeat(999999,1fr) &
 ;;;     table huge colspan/rowspan bombs, hostile/corrupt JPEG & FLAC magic payloads, malformed/truncated ADML v1 WAL frames,
 ;;;     plus differential verification of sec-wal-budget-ok, sec-css-var-depth-ok, sec-timer-queue-ok, and sec-fetch-cap-ok!
+;;;   - 500,000 V12 trials: hostile @media queries (nested parens, negative/overflow px, unmatched braces), hostile
+;;;     Find-in-Page queries (UTF-8 boundaries, null bytes, >256 B, empty), hostile localStorage/URLSearchParams &
+;;;     broker-header smuggling (Proxy-Authorization, HoSt, Transfer-Encoding), plus differential verification of
+;;;     sec-media-scroll-ok, sec-find-budget-ok, sec-webstorage-quota-ok, and sec-sync-replica-ok!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -1486,6 +1490,159 @@
         (fuzz-v11-loop (fx+ i 1) n r2 seed-wal lims)
         (cons (fx+ 6000000 (fx+ i 1)) r2)))))
 
+;; Arm 0 of Phase 17: sec-media-scroll-ok differential + hostile @media query parser/layout fuzzing.
+(def- fuzz-v12-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((vw (fx- (fxmod r1 9000) 200))
+         (vh (fx- (fxmod (fxshr r1 4) 9000) 200))
+         (mx (fx- (fxmod r2 70000) 500))
+         (my (fx- (fxmod (fxshr r2 3) 70000) 500))
+         (sx (fx- (fxmod (fxshr r1 2) 70000) 500))
+         (sy (fx- (fxmod (fxshr r2 5) 70000) 500))
+         (res (vs/sec-media-scroll-ok vw vh sx sy mx my))
+         (exp (if (and (fx>= vw 1) (fx<= vw 8192) (fx>= vh 1) (fx<= vh 8192)
+                       (fx>= mx 0) (fx<= mx 65536) (fx>= my 0) (fx<= my 65536)
+                       (fx>= sx 0) (fx<= sx mx) (fx>= sy 0) (fx<= sy my))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-media-scroll-ok 1 1 0 0 0 0) 1)
+                       (fx= (vs/sec-media-scroll-ok 8192 8192 65536 65536 65536 65536) 1)
+                       (fx= (vs/sec-media-scroll-ok 0 360 0 0 100 100) 0)
+                       (fx= (vs/sec-media-scroll-ok 8193 360 0 0 100 100) 0)
+                       (fx= (vs/sec-media-scroll-ok 640 360 -1 0 100 100) 0)
+                       (fx= (vs/sec-media-scroll-ok 640 360 101 0 100 100) 0)
+                       (fx= (vs/sec-media-scroll-ok 640 360 0 0 65537 100) 0)))
+         (media-ok (if (fx= (fxmod i 2000) 0)
+                     (let* ((raw (cond
+                                   ((fx= (fxand r1 3) 0) "@media (((((max-width: 600px))))) { .x { width: 100%; overflow: scroll; } }")
+                                   ((fx= (fxand r1 3) 1) "@media (min-width: -99999px) and (max-width: 999999999999999px) { body { color: #fff }")
+                                   ((fx= (fxand r1 3) 2) "@media not all and (prefers-color-scheme: dark) and (min-width: 0px) { .c { padding: 4px } }")
+                                   (t "@media screen and (max-width: 375px) { .card { display: flex; flex-wrap: wrap } }")))
+                            (mcss (mutate-str raw r2))
+                            (s1 (css/css-parse-stylesheet-forgiving mcss 375 nil lims))
+                            (s2 (css/css-parse-stylesheet-forgiving mcss 1280 t lims))
+                            (pg (we/web-load-page "https://v12-media.alien.dev/"
+                                  (cat "<!doctype html><html><head><style>" mcss "</style></head><body><div class=\"x\"><p>media</p></div></body></html>")
+                                  375 667 nil nil nil nil nil nil nil lims)))
+                       (and (fx>= (len s1) 0) (fx>= (len s2) 0) (fx>= (len (we/webpage-boxes pg)) 0)))
+                     t)))
+    (and (fx= res exp) edge-ok media-ok)))
+
+;; Arm 1 of Phase 17: sec-find-budget-ok differential + hostile Find-in-Page UTF-8/null/oversize/empty fuzzing.
+(def- fuzz-v12-arm1 ((i i64) (r1 i64) (r2 i64) (seed-lbox lay/LayoutBox)) -> bool
+  (let* ((qlen (fx- (fxmod r1 300) 10))
+         (mcnt (fx- (fxmod (fxshr r1 4) 300) 10))
+         (scan (fx- (fxmod r2 9000) 200))
+         (res (vs/sec-find-budget-ok qlen mcnt scan))
+         (exp (if (and (fx>= qlen 1) (fx<= qlen 256) (fx>= mcnt 0) (fx<= mcnt 256)
+                       (fx>= scan 0) (fx<= scan 8192))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-find-budget-ok 1 0 0) 1)
+                       (fx= (vs/sec-find-budget-ok 256 256 8192) 1)
+                       (fx= (vs/sec-find-budget-ok 0 0 0) 0)
+                       (fx= (vs/sec-find-budget-ok 257 0 0) 0)
+                       (fx= (vs/sec-find-budget-ok 1 257 0) 0)
+                       (fx= (vs/sec-find-budget-ok 1 0 8193) 0)))
+         (find-ok (if (fx= (fxmod i 2000) 1)
+                    (let* ((q-empty (rdr/find-in-page seed-lbox "" nil nil 256))
+                           (q20 "01234567890123456789")
+                           (q100 (cat q20 q20 q20 q20 q20))
+                           (q-big (rdr/find-in-page seed-lbox (cat q100 q100 q100) nil nil 256))
+                           (raw-q (cond
+                                    ((fx= (fxand r1 3) 0) (cat "Hi" (bytes-byte 0) "Fuzz"))
+                                    ((fx= (fxand r1 3) 1) (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)))
+                                    ((fx= (fxand r1 3) 2) (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "Hi"))
+                                    (t "Hi")))
+                           (q-mut (rdr/find-in-page seed-lbox (mutate-str raw-q r2) (fx= (fxand r2 1) 1) (fx= (fxand r2 2) 2) 256)))
+                      (and (fx= (len (rdr/findresult-matches q-empty)) 0)
+                           (fx= (len (rdr/findresult-matches q-big)) 0)
+                           (fx<= (len (rdr/findresult-matches q-mut)) 256)))
+                    t)))
+    (and (fx= res exp) edge-ok find-ok)))
+
+;; Arm 2 of Phase 17: sec-webstorage-quota-ok differential + hostile localStorage/URLSearchParams/broker-header smuggling.
+(def- fuzz-v12-arm2 ((i i64) (r1 i64) (r2 i64) (oa u/Origin) (ob u/Origin) (su-a u/SafeUrl) (pol u/UrlPolicy)) -> bool
+  (let* ((keys (fx- (fxmod r1 150) 5))
+         (bytes (fx- (fxmod (fxshr r1 3) 280000) 1000))
+         (klen (fx- (fxmod r2 300) 10))
+         (vlen (fx- (fxmod (fxshr r2 4) 18000) 200))
+         (priv (fxand (fxshr r2 2) 1))
+         (res (vs/sec-webstorage-quota-ok keys bytes klen vlen priv))
+         (exp (if (and (fx= priv 0) (fx>= keys 0) (fx<= keys 128) (fx>= bytes 0) (fx<= bytes 262144)
+                       (fx>= klen 0) (fx<= klen 256) (fx>= vlen 0) (fx<= vlen 16384)
+                       (fx<= (fx+ bytes (fx+ klen vlen)) 262144))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-webstorage-quota-ok 0 0 0 0 0) 1)
+                       (fx= (vs/sec-webstorage-quota-ok 128 262144 0 0 0) 1)
+                       (fx= (vs/sec-webstorage-quota-ok 1 0 256 16384 0) 1)
+                       (fx= (vs/sec-webstorage-quota-ok 129 0 1 1 0) 0)
+                       (fx= (vs/sec-webstorage-quota-ok 1 262144 1 0 0) 0)
+                       (fx= (vs/sec-webstorage-quota-ok 1 0 257 1 0) 0)
+                       (fx= (vs/sec-webstorage-quota-ok 1 0 1 16385 0) 0)
+                       (fx= (vs/sec-webstorage-quota-ok 0 0 0 0 1) 0)))
+         (smug-ok (if (fx= (fxmod i 2000) 2)
+                    (let* ((k (mutate-str "v12_key" r1))
+                           (v (mutate-str "val%20%ZZ%00=1" r2))
+                           (st-ok (match (bstor/storage-kv-set (bstor/storage-new) oa oa (lim/CAP-STORAGE) 4096 k v)
+                                    ((res/Err _) t)
+                                    ((res/Ok s1)
+                                     (and (match (bstor/storage-kv-get s1 oa oa (lim/CAP-STORAGE) k) ((res/Ok gv) (equal gv v)) ((res/Err _) nil))
+                                          (match (bstor/storage-kv-get s1 ob oa (lim/CAP-STORAGE) k) ((res/Ok gv) (null gv)) ((res/Err _) nil))))))
+                           (qs (mutate-str "https://alien.dev/search?q=%ZZ%00%FF&a=%20%2B&x=1&&=2%" r1))
+                           (url-ok (match (u/sec-url-parse qs pol) ((res/Ok _) t) ((res/Err _) t)))
+                           (hdr (cond
+                                  ((fx= (fxand r2 3) 0) "s=1\r\nProxy-Authorization: Basic Zm9v")
+                                  ((fx= (fxand r2 3) 1) "s=1\r\nHoSt: evil.test")
+                                  ((fx= (fxand r2 3) 2) "s=1\r\nTransfer-Encoding: chunked")
+                                  (t "s=1\nProxy-Authorization: Bearer x")))
+                           (hdr-ok (match (nc/cookie-jar-set-header (nc/cookie-jar-new) oa su-a hdr)
+                                     ((res/Err _) t) ((res/Ok _) nil))))
+                      (and st-ok url-ok hdr-ok))
+                    t)))
+    (and (fx= res exp) edge-ok smug-ok)))
+
+;; Arm 3 of Phase 17: sec-sync-replica-ok differential + hostile overflow:scroll & WebStorage HTML/JS fuzzing.
+(def- fuzz-v12-arm3 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((peers (fx- (fxmod r1 8) 1))
+         (rows (fx- (fxmod (fxshr r1 3) 5000) 100))
+         (mbytes (fx- (fxmod r2 280000) 1000))
+         (conf (fxand (fxshr r2 2) 1))
+         (res (vs/sec-sync-replica-ok peers rows mbytes conf))
+         (exp (if (and (fx= conf 1) (fx>= peers 0) (fx<= peers 4)
+                       (fx>= rows 0) (fx<= rows 4096) (fx>= mbytes 0) (fx<= mbytes 262144))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-sync-replica-ok 4 4096 262144 1) 1)
+                       (fx= (vs/sec-sync-replica-ok 0 0 0 1) 1)
+                       (fx= (vs/sec-sync-replica-ok 5 0 0 1) 0)
+                       (fx= (vs/sec-sync-replica-ok 4 4097 0 1) 0)
+                       (fx= (vs/sec-sync-replica-ok 4 0 262145 1) 0)
+                       (fx= (vs/sec-sync-replica-ok 1 1 1 0) 0)))
+         (page-ok (if (fx= (fxmod i 2000) 3)
+                    (let* ((h (cat "<!doctype html><html><head><style>.sc{height:120px;overflow:scroll}"
+                                   "@media (max-width:600px){.sc{height:80px}}</style></head><body>"
+                                   "<div class=\"sc\"><p id=\"o\">log</p></div>"
+                                   "<script>try{localStorage.setItem('k','v');}catch(e){}</script></body></html>"))
+                           (pg (we/web-load-page "https://v12-sync.alien.dev/" (mutate-str h r1) 640 360 nil nil nil nil nil nil nil lims)))
+                      (fx>= (len (we/webpage-boxes pg)) 0))
+                    t)))
+    (and (fx= res exp) edge-ok page-ok)))
+
+;; Phase 17: 500,000 V12 hostile & differential trials covering @media, Find-in-Page, WebStorage/URLSearchParams, broker headers, and sync replica budgets.
+(def fuzz-v12-loop ((i i64) (n i64) (rng i64) (seed-lbox lay/LayoutBox) (oa u/Origin) (ob u/Origin)
+                    (su-a u/SafeUrl) (pol u/UrlPolicy) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v12-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v12-arm1 i r1 r2 seed-lbox))
+               ((fx= arm 2) (fuzz-v12-arm2 i r1 r2 oa ob su-a pol))
+               (t (fuzz-v12-arm3 i r1 r2 lims)))))
+      (if ok
+        (fuzz-v12-loop (fx+ i 1) n r2 seed-lbox oa ob su-a pol lims)
+        (cons (fx+ 6500000 (fx+ i 1)) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -1550,11 +1707,12 @@
          (p13 (if (= (car p12) 0) (fuzz-v81-w3-loop 0 500000 (cdr p12) lims) p12))
          (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13))
          (p15 (if (= (car p14) 0) (fuzz-v10-loop 0 500000 (cdr p14) pol lims) p14))
-         (p16 (if (= (car p15) 0) (fuzz-v11-loop 0 500000 (cdr p15) seed-wal lims) p15)))
-    (if (= (car p16) 0)
+         (p16 (if (= (car p15) 0) (fuzz-v11-loop 0 500000 (cdr p15) seed-wal lims) p15))
+         (p17 (if (= (car p16) 0) (fuzz-v12-loop 0 500000 (cdr p16) seed-lbox orig orig-b su-a pol lims) p16)))
+    (if (= (car p17) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 6500000/6500000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11, seed="
+        (print (cat "[PASS] test_browser_fuzz: 7000000/7000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p16)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p17)) " (seed=" (str seed) ")")))))
