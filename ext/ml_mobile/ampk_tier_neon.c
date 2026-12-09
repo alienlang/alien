@@ -7,7 +7,13 @@
 #include "ampk_neon_impl.h"
 
 const ampk_tier ampk_tier_neon = {
-    "neon", ampk_quant_a8_32_neon, ampk_dot_q8_0_a8_32_neon, ampk_dot_q4_0_a8_32_neon, ampk_dot_f32_neon,
+    "neon",
+    ampk_quant_a8_32_neon,
+    ampk_dot_q8_0_a8_32_neon,
+    ampk_dot_q4_0_a8_32_neon,
+    ampk_dot_q8_0_l1_a8_32_neon,
+    ampk_dot_q4_0_l1_a8_32_neon,
+    ampk_dot_f32_neon,
 };
 #else
 /* Other targets compile this unit to nothing. */

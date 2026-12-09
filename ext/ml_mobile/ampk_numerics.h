@@ -51,6 +51,8 @@
 #endif
 
 /* Error codes shared by the executor units; the public API (ampk.h) uses the same values. */
+#ifndef AMPK_ERR_CODES_DEFINED
+#define AMPK_ERR_CODES_DEFINED 1
 enum {
     AMPK_OK = 0,
     AMPK_ERR_ARG = 1,
@@ -63,6 +65,7 @@ enum {
     AMPK_ERR_BACKEND = 8,
     AMPK_ERR_MASKED = 9
 };
+#endif
 
 /* Bytes of one A8_32 activation block: f16 d, i16 s (the exact quant sum), i8 q[32]. */
 #define AMPK_A8_32_BYTES 36u
