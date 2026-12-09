@@ -289,23 +289,36 @@
           (if (not (equal then-br else-br)) t (cond-distinct-for? rest pred-callee bound-var)))
         (cond-distinct-for? rest pred-callee bound-var)))))
 
+;; Walks or/and operands stopping at a constant short-circuiting operand (dead-sym).
+(def- pred-branch-short-circuit? ((xs (list any)) (dead-sym sym) (pred-callee str) (bound-var str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((eq (const-truth (car xs)) dead-sym) nil)
+    ((pred-controls-distinct-branch? (car xs) pred-callee bound-var) t)
+    (t (pred-branch-short-circuit? (cdr xs) dead-sym pred-callee bound-var))))
+
 ;; Checks Rule 1 (predicate controls conditional with distinct accept/reject branches):
-;; either (if <live pred/var> A B) with A != B, or (cond (<live pred/var> A) (_ B)) with A != B.
+;; either (if <live pred/var> A B) with A != B, or (cond (<live pred/var> A) (_ B)) with A != B,
+;; never descending into unreachable constant-short-circuited operands or dead if-branches.
 (def- pred-controls-distinct-branch? ((e any) (pred-callee str) (bound-var str)) -> bool
   (if (not (pairp e))
     nil
     (let ((hd (car e))
           (tl (cdr e)))
       (cond
+        ((and (stringp hd) (equal hd "or")) (pred-branch-short-circuit? tl 'true pred-callee bound-var))
+        ((and (stringp hd) (equal hd "and")) (pred-branch-short-circuit? tl 'false pred-callee bound-var))
         ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
          (let ((test (nth 0 tl))
                (br1 (nth 1 tl))
-               (br2 (nth 2 tl)))
-           (or (and (or (and (fx> (len pred-callee) 0) (live-call-in-expr? test pred-callee))
+               (br2 (nth 2 tl))
+               (ct (const-truth (nth 0 tl))))
+           (or (and (eq ct 'unknown)
+                    (or (and (fx> (len pred-callee) 0) (live-call-in-expr? test pred-callee))
                         (and (fx> (len bound-var) 0) (live-var-in-expr? test bound-var)))
                     (not (equal br1 br2)))
-               (pred-controls-distinct-branch? br1 pred-callee bound-var)
-               (pred-controls-distinct-branch? br2 pred-callee bound-var))))
+               (and (not (eq ct 'false)) (pred-controls-distinct-branch? br1 pred-callee bound-var))
+               (and (not (eq ct 'true)) (pred-controls-distinct-branch? br2 pred-callee bound-var)))))
         ((and (stringp hd) (equal hd "cond"))
          (or (cond-distinct-for? tl pred-callee bound-var)
              (list-any-pred-branch? tl pred-callee bound-var)))
