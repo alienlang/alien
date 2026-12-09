@@ -19,6 +19,18 @@
 
 ADSP_DECLARE_KERNEL(adsp_studio_shutter);
 ADSP_DECLARE_KERNEL(adsp_w6_comp_lim);
+ADSP_DECLARE_KERNEL(adsp_w1_biquad8);
+
+/* Track 6 handle-table FFI entrypoints (exact signatures from ext/ml_mobile/ampk_ffi.c). */
+extern int32_t ampk_ffi_open(const char *path, uint32_t weights_mode, uint32_t max_ctx,
+                             uint32_t threads, uint64_t memory_ceiling, uint32_t disable_avail);
+extern int32_t ampk_ffi_close(int32_t handle);
+extern int32_t ampk_ffi_last_err(void);
+extern int32_t ampk_ffi_vocab(int32_t handle);
+extern int32_t ampk_ffi_append(int32_t handle, int32_t token);
+extern int32_t ampk_ffi_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k,
+                                    uint32_t top_p_b, uint32_t min_p_b, uint32_t rp_b,
+                                    uint32_t seed_lo, uint32_t seed_hi);
 
 typedef struct {
     const uint8_t *data;
@@ -175,7 +187,7 @@ static void verify_ampk_package_plan(const char *ampk_path) {
 }
 
 int main(int argc, char **argv) {
-    need(argc == 3, "usage: studio_ml_host STUDIO_APP_AMBC STUDIO_TAGGER_AMPK");
+    need(argc == 4, "usage: studio_ml_host STUDIO_APP_AMBC STUDIO_TAGGER_AMPK STUDIO_CAPTIONER_AMPK");
 
     /* 0. Validate real AMPK v1 PLAN + MEMPLAN + TENSORS before executing any ML kernel! */
     verify_ampk_package_plan(argv[2]);
@@ -325,6 +337,102 @@ int main(int argc, char **argv) {
         abuf[(size_t)alen - 1U] ^= 0x01U; /* flip 1 bit at tail */
         need(ampk_verify_hash(&rd, &aerr) != AMPK_OK, "Track 5 ampk_verify_hash rejects 1-bit tamper");
         free(abuf);
+
+        /* 4e. Track 6 ext/ml_mobile/ampk_ffi.c handle-table FFI, live decode & ABA generation isolation. */
+        need(ampk_ffi_close(0) == -AMPK_ERR_ARG && ampk_ffi_last_err() == AMPK_ERR_ARG,
+             "Track 6 FFI rejects invalid handle 0");
+        need(ampk_ffi_close(-1) == -AMPK_ERR_ARG, "Track 6 FFI rejects negative handle");
+        int32_t h1 = ampk_ffi_open(argv[3], 0u, 64u, 1u, 64ULL << 20, 0u);
+        need(h1 > 0 && ampk_ffi_last_err() == 0, "Track 6 FFI opens studio_captioner.ampk into handle table");
+        need(ampk_ffi_append(h1, 256) == 0, "Track 6 FFI append BOS token");
+        need(ampk_ffi_vocab(h1) == 258 && ampk_ffi_last_err() == 0, "Track 6 FFI vocab == 258 after prefill");
+        int32_t tok = ampk_ffi_decode_bits(h1, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 42u, 0u);
+        need(tok >= 0 && tok < 258, "Track 6 FFI greedy decode produced valid token in [0, 258)");
+        /* Check vocab on unallocated handle after clean decode cleared last_err. */
+        need(ampk_ffi_vocab(999) == 0 && ampk_ffi_last_err() == AMPK_ERR_ARG,
+             "Track 6 FFI vocab rejects unallocated handle and sets last_err");
+        need(ampk_ffi_close(h1) == 0 && ampk_ffi_last_err() == 0, "Track 6 FFI close h1");
+        int32_t h2 = ampk_ffi_open(argv[3], 0u, 64u, 1u, 64ULL << 20, 0u);
+        need(h2 > 0 && h2 != h1 && (h2 & 0x7F) == (h1 & 0x7F),
+             "Track 6 FFI reuses slot with incremented generation handle h2");
+        /* True ABA check: stale h1 must remain rejected while h2 is actively live in the same slot! */
+        need(ampk_ffi_close(h1) == -AMPK_ERR_ARG && ampk_ffi_last_err() == AMPK_ERR_ARG,
+             "Track 6 FFI rejects stale ABA handle h1 while h2 is live");
+        need(ampk_ffi_append(h2, 256) == 0, "Track 6 FFI append BOS on h2");
+        int32_t tok2 = ampk_ffi_decode_bits(h2, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 42u, 0u);
+        need(tok2 == tok, "Track 6 FFI greedy decode deterministic across handle generations");
+        need(ampk_ffi_close(h2) == 0, "Track 6 FFI close h2");
+    }
+
+    /* 4f. audio_rt adsp_w1_biquad8: 8-section stereo TDF-II biquad + unstable-pole reject + 64-frame dual-instance bank crossfade. */
+    {
+        need(adsp_w1_biquad8_abi_version() == ADSP_ABI_VERSION_V1, "w1_biquad8 ABI v1");
+        uint32_t bb = adsp_w1_biquad8_slab_bytes();
+        uint32_t ba = adsp_w1_biquad8_slab_align();
+        need(bb > 0U && bb <= 524288U && ba >= 8U && (ba & (ba - 1U)) == 0U, "w1_biquad8 slab bounds");
+        uint8_t *raw_b = (uint8_t *)calloc(1, (size_t)bb + (size_t)ba);
+        need(raw_b != NULL, "alloc w1_biquad8 slab");
+        uintptr_t bmask = (uintptr_t)(ba - 1U);
+        void *bslab = (void *)(((uintptr_t)raw_b + bmask) & ~bmask);
+        need(adsp_w1_biquad8_init(bslab, 48000U) == ADSP_OK, "w1_biquad8 init 48kHz");
+        need(adsp_w1_biquad8_prefault(bslab) == ADSP_OK, "w1_biquad8 prefault");
+        float bin_l[128], bin_r[128], bout_pre_l[128], bout_pre_r[128];
+        float bout_xf_l[128], bout_xf_r[128], bout_post_l[128], bout_post_r[128];
+        for (uint32_t i = 0; i < 128U; ++i) {
+            bin_l[i] = 0.5f;
+            bin_r[i] = -0.5f;
+        }
+        const float *bins[2] = { bin_l, bin_r };
+        float *bouts_pre[2] = { bout_pre_l, bout_pre_r };
+        /* Warm up 4 blocks (512 frames) so the 8-section unity-DC lowpass settles at ~0.50. */
+        for (int w = 0; w < 4; ++w) {
+            need(adsp_w1_biquad8_process(bslab, bins, bouts_pre, 128U) == ADSP_OK, "w1_biquad8 warmup");
+        }
+        need(fabsf(bout_pre_l[127] - 0.50f) < 0.02f, "w1_biquad8 default bank steady-state == 0.50");
+        /* Reject unstable poles (|a2| >= 1.0) fail-closed with ADSP_ERR_UNSTABLE (-5), leaving bank intact. */
+        double bad_bank[40];
+        for (uint32_t i = 0; i < 40U; ++i) bad_bank[i] = 0.0;
+        bad_bank[0] = 1.0; bad_bank[4] = 1.5;
+        need(adsp_w1_biquad8_bank_set(bslab, 0U, bad_bank, 40U) == ADSP_ERR_UNSTABLE,
+             "w1_biquad8 rejects unstable biquad poles");
+        need(adsp_w1_biquad8_process(bslab, bins, bouts_pre, 128U) == ADSP_OK, "w1_biquad8 post-reject block");
+        need(fabsf(bout_pre_l[127] - 0.50f) < 0.02f, "w1_biquad8 rejected bank left steady-state unchanged");
+        /* Trigger live 64-frame dual-instance bank crossfade at cur_pos + 8 to 0.5x DC gain section 0 ({0.125,0.25,0.125,0,0}). */
+        uint32_t cur_pos = 0U;
+        need(adsp_w1_biquad8_position(bslab, &cur_pos) == ADSP_OK, "w1_biquad8 query position");
+        uint32_t xfade_when = cur_pos + 8U;
+        struct adsp_event bq_ev[6];
+        bq_ev[0].kind = ADSP_EV_BANK; bq_ev[0].flags = ADSP_EV_FLAG_GROUP_HEAD;
+        bq_ev[0].target = 0U; bq_ev[0].when = xfade_when; bq_ev[0].group = 6U; bq_ev[0].value = 0.0;
+        const double bqv[5] = { 0.125, 0.25, 0.125, 0.0, 0.0 };
+        for (uint32_t i = 0; i < 5U; ++i) {
+            bq_ev[1U + i].kind = ADSP_EV_BANK_COEF;
+            bq_ev[1U + i].flags = ADSP_EV_FLAG_GROUP_MEMBER;
+            bq_ev[1U + i].target = i;
+            bq_ev[1U + i].when = xfade_when;
+            bq_ev[1U + i].group = 0U;
+            bq_ev[1U + i].value = bqv[i];
+        }
+        need(adsp_w1_biquad8_ring_push_n(bslab, bq_ev, 6U) == ADSP_OK, "w1_biquad8 push bank xfade event");
+        float *bouts_xf[2] = { bout_xf_l, bout_xf_r };
+        float *bouts_post[2] = { bout_post_l, bout_post_r };
+        need(adsp_w1_biquad8_process(bslab, bins, bouts_xf, 128U) == ADSP_OK, "w1_biquad8 xfade block 1");
+        need(adsp_w1_biquad8_process(bslab, bins, bouts_post, 128U) == ADSP_OK, "w1_biquad8 xfade block 2");
+        need(adsp_w1_biquad8_process(bslab, bins, bouts_post, 128U) == ADSP_OK, "w1_biquad8 xfade block 3");
+        for (uint32_t i = 0; i < 128U; ++i) {
+            need(isfinite(bout_xf_l[i]) && isfinite(bout_xf_r[i]) &&
+                 isfinite(bout_post_l[i]) && isfinite(bout_post_r[i]), "w1_biquad8 finite xfade output");
+        }
+        /* Pre-crossfade frames 0..7 stay at ~0.50; mid-ramp smoothly transitions; post-crossfade settles at ~0.25! */
+        need(fabsf(bout_xf_l[7] - 0.50f) < 0.02f, "w1_biquad8 pre-xfade frame 7 == 0.50");
+        need(bout_xf_l[40] < bout_xf_l[7] - 0.02f && bout_xf_l[40] > 0.25f,
+             "w1_biquad8 mid-xfade frame 40 smoothly between 0.50 and 0.25");
+        for (uint32_t i = 8U; i < 72U; ++i) {
+            need(fabsf(bout_xf_l[i] - bout_xf_l[i - 1U]) < 0.05f, "w1_biquad8 click-free per-sample step during xfade");
+        }
+        need(fabsf(bout_post_l[127] - 0.25f) < 0.02f && fabsf(bout_post_r[127] + 0.25f) < 0.02f,
+             "w1_biquad8 post-xfade steady-state converged cleanly to +-0.25");
+        free(raw_b);
     }
 
     /* 5. Deliver classification result back into AlienTouch State via AM_EV_EFFECT_RESULT! */
@@ -338,7 +446,7 @@ int main(int argc, char **argv) {
          "AlienTouch UI updated atomically to Mars");
 
     am_ios_host_destroy(h);
-    printf("[PASS] AlienPic Studio v5 E2E (ml_mobile tier=%s + Track5 ampk_verify_hash + audio_rt shutter + W2 adsp_w6_comp_lim): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
+    printf("[PASS] AlienPic Studio v6 E2E (ml_mobile tier=%s + Track5/6 hash & FFI + audio_rt shutter/comp-lim/biquad8-xfade): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
            tier->name, best_q8, best_f32);
     return 0;
 }
