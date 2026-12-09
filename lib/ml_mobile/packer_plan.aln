@@ -124,15 +124,24 @@
   (def- split-reqs ((xs (list BufReq)) (a (list BufReq)) (b (list BufReq))) -> (pair (list BufReq) (list BufReq))
     (if (null xs) (cons a b) (split-reqs (cdr xs) b (cons (car xs) a))))
 
-  ;; Merge BufReq descending by size.
-  (def- merge-reqs-desc ((a (list BufReq)) (b (list BufReq))) -> (list BufReq)
+  ;; Prepend reversed BufReq accumulator onto tail (tail-recursive).
+  (def- rev-app-reqs ((rev (list BufReq)) (tail (list BufReq))) -> (list BufReq)
+    (if (null rev) tail (rev-app-reqs (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of two BufReq lists descending by size, ties by ascending id.
+  (def- merge-reqs-desc-acc ((a (list BufReq)) (b (list BufReq)) (acc (list BufReq))) -> (list BufReq)
     (cond
-      ((null a) b) ((null b) a)
+      ((null a) (rev-app-reqs acc b))
+      ((null b) (rev-app-reqs acc a))
       ((or (fx> (bufreq-size (car a)) (bufreq-size (car b)))
            (and (fx= (bufreq-size (car a)) (bufreq-size (car b)))
                 (fx< (bufreq-id (car a)) (bufreq-id (car b)))))
-       (cons (car a) (merge-reqs-desc (cdr a) b)))
-      (t (cons (car b) (merge-reqs-desc a (cdr b))))))
+       (merge-reqs-desc-acc (cdr a) b (cons (car a) acc)))
+      (t (merge-reqs-desc-acc a (cdr b) (cons (car b) acc)))))
+
+  ;; Merge BufReq descending by size in O(1) stack space.
+  (def- merge-reqs-desc ((a (list BufReq)) (b (list BufReq))) -> (list BufReq)
+    (merge-reqs-desc-acc a b nil))
 
   ;; Sort PlacedBuf ascending by id.
   (def- sort-placed-id ((xs (list PlacedBuf))) -> (list PlacedBuf)
@@ -146,12 +155,21 @@
     -> (pair (list PlacedBuf) (list PlacedBuf))
     (if (null xs) (cons a b) (split-pb (cdr xs) b (cons (car xs) a))))
 
-  ;; Merge PlacedBuf ascending by id.
-  (def- merge-pb-id ((a (list PlacedBuf)) (b (list PlacedBuf))) -> (list PlacedBuf)
+  ;; Prepend reversed PlacedBuf accumulator onto tail (tail-recursive).
+  (def- rev-app-pb ((rev (list PlacedBuf)) (tail (list PlacedBuf))) -> (list PlacedBuf)
+    (if (null rev) tail (rev-app-pb (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of PlacedBuf lists ascending by id.
+  (def- merge-pb-id-acc ((a (list PlacedBuf)) (b (list PlacedBuf)) (acc (list PlacedBuf))) -> (list PlacedBuf)
     (cond
-      ((null a) b) ((null b) a)
-      ((fx<= (placedbuf-id (car a)) (placedbuf-id (car b))) (cons (car a) (merge-pb-id (cdr a) b)))
-      (t (cons (car b) (merge-pb-id a (cdr b))))))
+      ((null a) (rev-app-pb acc b))
+      ((null b) (rev-app-pb acc a))
+      ((fx<= (placedbuf-id (car a)) (placedbuf-id (car b))) (merge-pb-id-acc (cdr a) b (cons (car a) acc)))
+      (t (merge-pb-id-acc a (cdr b) (cons (car b) acc)))))
+
+  ;; Merge PlacedBuf ascending by id in O(1) stack space.
+  (def- merge-pb-id ((a (list PlacedBuf)) (b (list PlacedBuf))) -> (list PlacedBuf)
+    (merge-pb-id-acc a b nil))
 
   ;; Partition persistent vs non-persistent requests.
   (def- part-reqs ((xs (list BufReq)) (pers (list BufReq)) (nonp (list BufReq))) -> (pair (list BufReq) (list BufReq))
@@ -337,12 +355,22 @@
     -> (pair (list (pair i64 str)) (list (pair i64 str)))
     (if (null xs) (cons a b) (split-sp (cdr xs) b (cons (car xs) a))))
 
-  ;; Merge special-token lists by byte string.
-  (def- merge-sp ((a (list (pair i64 str))) (b (list (pair i64 str)))) -> (list (pair i64 str))
+  ;; Prepend reversed special-token accumulator onto tail (tail-recursive).
+  (def- rev-app-sp ((rev (list (pair i64 str))) (tail (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null rev) tail (rev-app-sp (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of special-token lists by byte string.
+  (def- merge-sp-acc ((a (list (pair i64 str))) (b (list (pair i64 str)))
+                      (acc (list (pair i64 str)))) -> (list (pair i64 str))
     (cond
-      ((null a) b) ((null b) a)
-      ((bytes-lt-p (cdr (car b)) (cdr (car a))) (cons (car b) (merge-sp a (cdr b))))
-      (t (cons (car a) (merge-sp (cdr a) b)))))
+      ((null a) (rev-app-sp acc b))
+      ((null b) (rev-app-sp acc a))
+      ((bytes-lt-p (cdr (car b)) (cdr (car a))) (merge-sp-acc a (cdr b) (cons (car b) acc)))
+      (t (merge-sp-acc (cdr a) b (cons (car a) acc)))))
+
+  ;; Merge special-token lists by byte string in O(1) stack space.
+  (def- merge-sp ((a (list (pair i64 str))) (b (list (pair i64 str)))) -> (list (pair i64 str))
+    (merge-sp-acc a b nil))
 
   ;; Check strictly increasing special-token strings (no duplicates).
   (def- specials-strict-p ((xs (list (pair i64 str)))) -> bool
@@ -474,9 +502,9 @@
   (def- act-rep-for-dt ((dt i64)) -> i64
     (cond ((or (fx= dt 0) (fx= dt 1)) 0) ((or (fx= dt 2) (fx= dt 8)) 1) (t 2)))
 
-  ;; Row bytes for activation representation `rep` (0=F32, 1=A8_32, 2=A8_256) of width `k`.
+  ;; Row bytes for activation representation `rep` (0=F32, 1=A8_32: 36 B/32, 2=A8_256: 276 B/256) of width `k`.
   (def- act-row-bytes ((k i64) (rep i64)) -> i64
-    (cond ((fx= rep 0) (fx* 4 k)) ((fx= rep 1) (fx* (fx/ k 32) 36)) (t (fx* (fx/ k 256) 268))))
+    (cond ((fx= rep 0) (fx* 4 k)) ((fx= rep 1) (fx* (fx/ k 32) 36)) (t (fx* (fx/ k 256) 276))))
 
   ;; Check tensor exists, has supported dtype, exact expected dims (length & values), and valid nbytes.
   (def- check-req-tensor ((ts (list gs/GgufTensor)) (name str) (want-dims (list i64)) (norm-only bool))
@@ -678,12 +706,13 @@
                (cat (gs/gguf-dtype-name (gs/gguftensor-dtype t0))
                     (cat " on tensor '" (cat (gs/gguftensor-name t0) "'"))))))))
 
-  ;; True when any layer in `[l .. end-1]` needs a quantized attention-output activation buffer (`ro != 0`).
-  (def- group-needs-oa-p ((all-ts (list FetchTask)) (tbase i64) (l i64) (end i64)) -> bool
-    (cond
-      ((fx>= l end) nil)
-      ((not (fx= (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (fx+ (fx+ tbase (fx* l 8)) 4)))) 0)) t)
-      (t (group-needs-oa-p all-ts tbase (fx+ l 1) end))))
+  ;; Allocate or reuse a representation-typed buffer ID for `(slot, rep)` key inside a layer group.
+  ;; Guarantees every view targeting a shared buffer uses the exact same representation (predicate 5).
+  (def- alloc-rep-buf ((rmap (map i64 i64)) (key i64) (nbid i64)) -> (pair i64 (pair i64 (map i64 i64)))
+    (let ((old (get rmap key)))
+      (if (null old)
+        (cons nbid (cons (fx+ nbid 1) (put rmap key nbid)))
+        (cons old (cons nbid rmap)))))
 
   ;; Update pure `(map i64 i64)` with `max(existing, val)`.
   (def- map-put-max ((m (map i64 i64)) (k i64) (v i64)) -> (map i64 i64)
@@ -747,7 +776,7 @@
            (first-lay-vid (fx+ (fx+ bv0 1) x-groups))
            (sc-bits (f64-to-f32-rne-bits (mp/rsqrt (f64 hd))))
            (qdim (fx* heads hd)) (kvdim (fx* kvh hd))
-           (st (emit-all-layers all-ts first-lay-tid 0 nl grp-stride base-t base-t first-lay-vid
+           (st (emit-all-layers all-ts first-lay-tid 0 nl grp-stride base-t base-t (map) first-lay-vid
                                 bv0 emb ffn heads kvh hd qdim kvdim eps-bits sc-bits nil nil (map))))
       (if (not (car st))
         (cons nil (cons (car (cdr st)) (cons nil (cons nil (cons 0 nil)))))
@@ -791,9 +820,11 @@
       (make-x-views (fx+ i 1) n rb (cons (af/make-ampkview (fx+ 5 i) 1 0 rb rb 0) acc))))
 
   ;; Emit per-layer views, ops, and dense buffer max-row-byte map for layers `l .. nl-1`.
+  ;; Groups F32 buffers and representation-keyed quantized buffers per `gstride` layers so mixed-dtype
+  ;; >96-layer models never alias different representations on one buffer ID and stay well under 1024 buffers.
   ;; Returns (ok . (err . (nbufs . (bvs . (ops . szm))))).
   (def- emit-all-layers ((all-ts (list FetchTask)) (tbase i64) (l i64) (nl i64) (gstride i64)
-                         (grp-bid i64) (next-bid i64) (next-vid i64)
+                         (grp-bid i64) (next-bid i64) (grp-rmap (map i64 i64)) (next-vid i64)
                          (bv0 i64) (emb i64) (ffn i64) (heads i64) (kvh i64) (hd i64) (qdim i64) (kvdim i64)
                          (eps-bits i64) (sc-bits i64)
                          (bv-acc (list af/AmpkView)) (op-acc (list af/AmpkOp)) (szm (map i64 i64)))
@@ -814,33 +845,39 @@
                  (xg-next (if (and (fx< (fx+ l 1) nl) (fx= (fxmod (fx+ l 1) 32) 0)) (fx+ xg 1) xg))
                  (vx (fx+ (fx+ bv0 1) xg)) (vx-out (fx+ (fx+ bv0 1) xg-next))
                  (new-grp (fx= (fxmod l gstride) 0))
-                 (g-end (let ((ge (fx+ l gstride))) (if (fx> ge nl) nl ge)))
-                 (g-oa (if new-grp (group-needs-oa-p all-ts tbase l g-end) (not (fx= ro 0))))
-                 (b0 (if new-grp next-bid grp-bid))
-                 (nbid2 (if new-grp (fx+ b0 (if g-oa 10 9)) next-bid))
-                 ;; Dense buffer IDs in this group:
-                 ;;   +0: xa_att, +1: q, +2: k, +3: v, +4: tmp_a, +5: xa_ffn, +6: gu, +7: sw, +8: tmp_f, [+9: oa iff g-oa]
+                 ;; Six always-F32 group buffers: +0: q, +1: k, +2: v, +3: tmp_a, +4: gu, +5: tmp_f.
+                 (bf (if new-grp next-bid grp-bid))
+                 (nb0 (if new-grp (fx+ bf 6) next-bid))
+                 (rm0 (if new-grp (map) grp-rmap))
+                 (ax (alloc-rep-buf rm0 rq nb0))
+                 (b-xa (car ax)) (nb1 (car (cdr ax))) (rm1 (cdr (cdr ax)))
+                 (afn (alloc-rep-buf rm1 (fx+ 4 rgu) nb1))
+                 (b-xf (car afn)) (nb2 (car (cdr afn))) (rm2 (cdr (cdr afn)))
+                 (asw (alloc-rep-buf rm2 (fx+ 8 rdn) nb2))
+                 (b-sw (car asw)) (nb3 (car (cdr asw))) (rm3 (cdr (cdr asw)))
+                 (need-oa (not (fx= ro 0)))
+                 (aoa (if need-oa (alloc-rep-buf rm3 (fx+ 12 ro) nb3) (cons 0 (cons nb3 rm3))))
+                 (b-oa (car aoa)) (nbid2 (car (cdr aoa))) (rm4 (cdr (cdr aoa)))
                  (rb-qkv (act-row-bytes emb rq)) (rb-q (fx* 4 qdim)) (rb-kv (fx* 4 kvdim))
                  (rb-oa (act-row-bytes qdim ro)) (rb-emb (fx* 4 emb))
                  (rb-fna (act-row-bytes emb rgu)) (rb-gu (fx* 8 ffn)) (rb-sw (act-row-bytes ffn rdn))
-                 (sz1 (map-put-max (map-put-max (map-put-max (map-put-max szm b0 rb-qkv) (fx+ b0 1) rb-q)
-                                                (fx+ b0 2) rb-kv) (fx+ b0 3) rb-kv))
-                 (sz2 (map-put-max (map-put-max (map-put-max (map-put-max (map-put-max sz1 (fx+ b0 4) rb-emb)
-                                                                          (fx+ b0 5) rb-fna)
-                                                             (fx+ b0 6) rb-gu)
-                                                (fx+ b0 7) rb-sw) (fx+ b0 8) rb-emb))
-                 (sz3 (if (not (fx= ro 0)) (map-put-max sz2 (fx+ b0 9) rb-oa) sz2))
-                 (need-oa (not (fx= ro 0)))
-                 (base-bvs (list (af/make-ampkview b0 1 0 rb-qkv rb-qkv 0)
-                                 (af/make-ampkview (fx+ b0 1) 1 0 rb-q rb-q 0)
-                                 (af/make-ampkview (fx+ b0 2) 1 0 rb-kv rb-kv 0)
-                                 (af/make-ampkview (fx+ b0 3) 1 0 rb-kv rb-kv 0)
-                                 (af/make-ampkview (fx+ b0 4) 1 0 rb-emb rb-emb 0)
-                                 (af/make-ampkview (fx+ b0 5) 1 0 rb-fna rb-fna 0)
-                                 (af/make-ampkview (fx+ b0 6) 1 0 rb-gu rb-gu 0)
-                                 (af/make-ampkview (fx+ b0 7) 1 0 rb-sw rb-sw 0)
-                                 (af/make-ampkview (fx+ b0 8) 1 0 rb-emb rb-emb 0)))
-                 (nbvs (if need-oa (append base-bvs (list (af/make-ampkview (fx+ b0 9) 1 0 rb-oa rb-oa 0))) base-bvs))
+                 (sz1 (map-put-max (map-put-max (map-put-max (map-put-max szm b-xa rb-qkv) bf rb-q)
+                                                (fx+ bf 1) rb-kv) (fx+ bf 2) rb-kv))
+                 (sz2 (map-put-max (map-put-max (map-put-max (map-put-max (map-put-max sz1 (fx+ bf 3) rb-emb)
+                                                                          b-xf rb-fna)
+                                                             (fx+ bf 4) rb-gu)
+                                                b-sw rb-sw) (fx+ bf 5) rb-emb))
+                 (sz3 (if need-oa (map-put-max sz2 b-oa rb-oa) sz2))
+                 (base-bvs (list (af/make-ampkview b-xa 1 0 rb-qkv rb-qkv 0)
+                                 (af/make-ampkview bf 1 0 rb-q rb-q 0)
+                                 (af/make-ampkview (fx+ bf 1) 1 0 rb-kv rb-kv 0)
+                                 (af/make-ampkview (fx+ bf 2) 1 0 rb-kv rb-kv 0)
+                                 (af/make-ampkview (fx+ bf 3) 1 0 rb-emb rb-emb 0)
+                                 (af/make-ampkview b-xf 1 0 rb-fna rb-fna 0)
+                                 (af/make-ampkview (fx+ bf 4) 1 0 rb-gu rb-gu 0)
+                                 (af/make-ampkview b-sw 1 0 rb-sw rb-sw 0)
+                                 (af/make-ampkview (fx+ bf 5) 1 0 rb-emb rb-emb 0)))
+                 (nbvs (if need-oa (append base-bvs (list (af/make-ampkview b-oa 1 0 rb-oa rb-oa 0))) base-bvs))
                  (vxa next-vid) (vq (fx+ next-vid 1)) (vk (fx+ next-vid 2)) (vv (fx+ next-vid 3))
                  (vta (fx+ next-vid 4)) (vxf (fx+ next-vid 5)) (vgu (fx+ next-vid 6))
                  (vsw (fx+ next-vid 7)) (vtf (fx+ next-vid 8)) (voa (fx+ next-vid 9))
@@ -863,7 +900,7 @@
                                               (af/make-ampkop 10 rdn (list vgu vsw) (list ffn) 0 0)
                                               (af/make-ampkop 6 0 (list (fx+ t0 7) vsw vtf) nil 0 0)
                                               (af/make-ampkop 7 0 (list vx vtf vx-out) (list emb) 0 0))))))
-            (emit-all-layers all-ts tbase (fx+ l 1) nl gstride b0 nbid2 nvid2
+            (emit-all-layers all-ts tbase (fx+ l 1) nl gstride bf nbid2 rm4 nvid2
                              bv0 emb ffn heads kvh hd qdim kvdim eps-bits sc-bits
                              (rev-push-views nbvs bv-acc) (rev-push-ops l-ops op-acc) sz3))))))
 
