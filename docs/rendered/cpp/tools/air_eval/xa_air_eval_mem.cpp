@@ -3820,6 +3820,14 @@ template <typename A = AlVal>
     return al_cons(int64_t{1}, i64_ctz);
   } else if (al_equal(xar_case_k, "rt_b_i64_clz")) {
     return al_cons(int64_t{1}, i64_clz);
+  } else if (al_equal(xar_case_k, "rt_b_crc32_ieee_str")) {
+    return al_cons(int64_t{4}, crc32_ieee_str);
+  } else if (al_equal(xar_case_k, "rt_b_crc32_ieee_u8_vec")) {
+    return al_cons(int64_t{4}, crc32_ieee_u8_vec);
+  } else if (al_equal(xar_case_k, "rt_b_adler32_update")) {
+    return al_cons(int64_t{4}, adler32_update);
+  } else if (al_equal(xar_case_k, "rt_b_adler32_combine")) {
+    return al_cons(int64_t{3}, adler32_combine);
   } else {
     return nullptr;
   }

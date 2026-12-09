@@ -3286,6 +3286,22 @@ export function xairePackedRtSpec(rname: string): unknown {
     {
       return cons(1n, i64Clz);
     }
+    case "rt_b_crc32_ieee_str":
+    {
+      return cons(4n, crc32IeeeStr);
+    }
+    case "rt_b_crc32_ieee_u8_vec":
+    {
+      return cons(4n, crc32IeeeU8Vec);
+    }
+    case "rt_b_adler32_update":
+    {
+      return cons(4n, adler32Update);
+    }
+    case "rt_b_adler32_combine":
+    {
+      return cons(3n, adler32Combine);
+    }
     default:
     {
       return null;
