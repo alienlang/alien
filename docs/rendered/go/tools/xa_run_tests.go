@@ -3476,6 +3476,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"p2-rt-shake",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p2rtshake",
+				xrtAlnScript(repo, "tests/compiler/p2_rt_shake_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"w13b-layout-sites",
 			"",
 			[]any{

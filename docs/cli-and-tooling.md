@@ -539,7 +539,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod_mir.aln#L903)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod_mir.aln#L912)) accept the following runtime flags directly:
 
 - **`--call <fn>`:**
   - **Value / Range:** Exported function name
@@ -576,7 +576,7 @@ Standalone ELF64 executables produced by Alien (for programs that do not define 
 
 **Standalone ELF size budget:**
 - The CLI regression suite caps a stock `hello, world` `main` at **200,000 bytes** (`x86-64 -O1`), **208,000 bytes** (`x86-64 -O2`), and **171,000 bytes** (AArch64 `-O1`/`-O2`), including the generic dispatcher, `--call`, and runtime telemetry.
-- Exported `xa-cli-main` programs own argv and omit the generic dispatcher; programs referencing `xa-jit-call` without an embedded compiler retain only argument checks and the missing-compiler diagnostic (`x86-64 -O2` and ACR keep their existing layouts to avoid I-cache regressions).
+- Exported `xa-cli-main` programs own argv and omit the generic dispatcher; programs referencing `xa-jit-call` without an embedded compiler retain only argument checks and the missing-compiler diagnostic across `x86-64 -O1/-O2` and AArch64 (ACR keeps its dedicated runtime layout).
 
 ### `read-file` Input Limits
 

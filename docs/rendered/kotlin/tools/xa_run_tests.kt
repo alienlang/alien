@@ -3326,6 +3326,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "p2-rt-shake",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p2rtshake",
+                xrtAlnScript(repo, "tests/compiler/p2_rt_shake_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "w13b-layout-sites",
             "",
             listOf(

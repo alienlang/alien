@@ -4078,7 +4078,6 @@ func xaStreamResolveLoop(revacc any, tbl any, out any) any {
 
 // Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
 // initialized records, or members of a range traversed through start/end labels.
-// local
 func xaRtBssBufferP(lbl any) any {
 	return (alEqual(lbl, "rt_actor_buckets") ||
 		alEqual(lbl, "rt_pool_l0_inline_job") ||

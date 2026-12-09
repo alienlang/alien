@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 62 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -611,14 +611,13 @@ fn xa_air_m4b_tmpl_have_jit_alts_p(alts: Val, recs: Val) -> Val {
     }
 }
 
-/// Return (routine-names aliases records), optionally binding the compact static alternatives.
-pub fn xa_air_m4b_tmpl_standalone_link_info(index: Val, compact_p: Val) -> Val {
+/// Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+pub fn xa_air_m4b_tmpl_standalone_link_info_alts(index: Val, alts: Val) -> Val {
     let li = xa_air_m4b_tmpl_link_info(index, 0, None, HashMap::new());
     let recs = al_at(index, 3);
-    let alts = xa_air_rt_standalone_jit_alts();
     if li.is_none() {
         None
-    } else if (!al_truthy(&(compact_p))) {
+    } else if alts.is_none() {
         vec![head(li), tail(li), recs]
     } else if al_truthy(&(xa_air_m4b_tmpl_have_jit_alts_p(alts, recs))) {
         let link = xa_air_rt_standalone_jit_aliases(alts, recs, tail(li));
@@ -626,6 +625,11 @@ pub fn xa_air_m4b_tmpl_standalone_link_info(index: Val, compact_p: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Return (routine-names aliases records), optionally binding the compact static alternatives.
+pub fn xa_air_m4b_tmpl_standalone_link_info(index: Val, compact_p: Val) -> Val {
+    xa_air_m4b_tmpl_standalone_link_info_alts(index, (if al_truthy(&(compact_p)) { xa_air_rt_standalone_jit_alts() } else { None }))
 }
 
 /// Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.

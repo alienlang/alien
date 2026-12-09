@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 62 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1158,14 +1158,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Return (routine-names aliases records), optionally binding the compact static alternatives.
-[[nodiscard]] AlVal xa_air_m4b_tmpl_standalone_link_info(auto index, auto compact_p) {
+/// Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+[[nodiscard]] AlVal xa_air_m4b_tmpl_standalone_link_info_alts(auto index, auto alts) {
   const auto li = xa_air_m4b_tmpl_link_info(index, int64_t{0}, nullptr, AlMap{});
   const auto recs = al_at_c<3>(index);
-  const auto alts = xa_air_rt_standalone_jit_alts();
   if (al_is_null(li)) {
     return nullptr;
-  } else if (!al_truthy(compact_p)) {
+  } else if (al_is_null(alts)) {
     return al_list(al_head(li), al_tail(li), recs);
   } else if (al_truthy(xa_air_m4b_tmpl_have_jit_alts_p(alts, recs))) {
     const auto link = xa_air_rt_standalone_jit_aliases(alts, recs, al_tail(li));
@@ -1173,6 +1172,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else {
     return nullptr;
   }
+}
+
+/// Return (routine-names aliases records), optionally binding the compact static alternatives.
+[[nodiscard]] AlVal xa_air_m4b_tmpl_standalone_link_info(auto index, auto compact_p) {
+  return xa_air_m4b_tmpl_standalone_link_info_alts(
+    index,
+    al_if(al_truthy(compact_p), [&]() { return xa_air_rt_standalone_jit_alts(); }, [&]() { return nullptr; })
+  );
 }
 
 /// Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
