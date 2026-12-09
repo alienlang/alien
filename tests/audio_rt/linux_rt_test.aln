@@ -60,13 +60,43 @@
                      (cat kname " cert manifest entry mismatch"))
         0))))
 
-;; Verify negative CLI arguments and symlink output directories fail closed without creating files.
+;; Emit one audited wasm32 bundle via examples/audio_rt/emit_kernel.aln and verify all 4 files and SHA-256 digests.
+(def- test-emit-wasm ((root str) (out-dir str) (kname str) (stem str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-in-dir root nil
+                            (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                  (sh/path-join root "examples/audio_rt/emit_kernel.aln") kname out-dir "wasm")
+                            ""))
+         (u-p (sh/path-join out-dir (cat stem ".unshared.wasm")))
+         (s-p (sh/path-join out-dir (cat stem ".shared.wasm")))
+         (c-p (sh/path-join out-dir (cat stem ".cert.lean")))
+         (m-p (sh/path-join out-dir (cat stem ".wasm.manifest.json"))))
+    (progn
+      (assert-true (fx= (at r 0) 0) (cat "emit_kernel wasm " kname " failed:\n" (at r 1) (at r 2)))
+      (assert-true (and (sh/file-p u-p) (sh/file-p s-p) (sh/file-p c-p) (sh/file-p m-p))
+                   (cat "emit_kernel wasm " kname " missing output file"))
+      (let* ((bu (read-file u-p))
+             (bs (read-file s-p))
+             (cr (read-file c-p))
+             (mt (read-file m-p))
+             (h1 (man/sha256-hex bu))
+             (h2 (man/sha256-hex bs))
+             (h3 (man/sha256-hex cr)))
+        (assert-true (s/contains mt (cat "\"wasm_unshared\": { \"file\": \"" stem ".unshared.wasm\", \"sha256\": \"" h1 "\" }"))
+                     (cat kname " wasm_unshared manifest entry mismatch"))
+        (assert-true (s/contains mt (cat "\"wasm_shared\": { \"file\": \"" stem ".shared.wasm\", \"sha256\": \"" h2 "\" }"))
+                     (cat kname " wasm_shared manifest entry mismatch"))
+        (assert-true (s/contains mt (cat "\"certificate\": { \"file\": \"" stem ".cert.lean\", \"sha256\": \"" h3 "\" }"))
+                     (cat kname " wasm cert manifest entry mismatch"))
+        0))))
+
+;; Verify negative CLI arguments and symlink output directories (including trailing-slash & wasm) fail closed.
 (def- test-emit-neg ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((neg-dir (sh/path-join tdir "neg_out"))
          (real-dir (sh/path-join tdir "real_dir"))
          (sym-dir (sh/path-join tdir "sym_out"))
-         (_ (sh/mkdir-p real-dir))
-         (_ (sh/exec-cmd (list "ln" "-s" real-dir sym-dir) ""))
+         (_ (assert-true (sh/mkdir-p real-dir) "mkdir real_dir failed"))
+         (r-ln (sh/exec-cmd (list "ln" "-s" real-dir sym-dir) ""))
+         (_ (assert-true (and (fx= (at r-ln 0) 0) (sh/symlink-p sym-dir)) "ln -s fixture creation failed"))
          (r1 (sh/exec-in-dir root nil
                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                    (sh/path-join root "examples/audio_rt/emit_kernel.aln") "no_such" neg-dir "c11")
@@ -78,11 +108,34 @@
          (r3 (sh/exec-in-dir root nil
                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                    (sh/path-join root "examples/audio_rt/emit_kernel.aln") "gain_mix" sym-dir "c11")
+                             ""))
+         (r3s (sh/exec-in-dir root nil
+                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                    (sh/path-join root "examples/audio_rt/emit_kernel.aln") "gain_mix_unfused"
+                                    (cat sym-dir "/") "wasm")
+                              ""))
+         (r3a (sh/exec-in-dir root nil
+                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                    (sh/path-join root "examples/audio_rt/emit_kernel.aln") "gain_mix_unfused"
+                                    (sh/path-join sym-dir "sub") "wasm")
+                              ""))
+         (r4 (sh/exec-in-dir root nil
+                             (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                   (sh/path-join root "examples/audio_rt/emit_kernel.aln") "biquad8" neg-dir "wasm")
                              "")))
     (progn
-      (assert-true (not (fx= (at r1 0) 0)) "unknown kernel must exit nonzero")
-      (assert-true (not (fx= (at r2 0) 0)) "unsupported target must exit nonzero")
-      (assert-true (not (fx= (at r3 0) 0)) "symlink output dir must exit nonzero")
+      (assert-true (and (fx= (at r1 0) 2) (s/contains (at r1 2) "unknown kernel"))
+                   "unknown kernel must exit 2 with diagnostic")
+      (assert-true (and (fx= (at r2 0) 2) (s/contains (at r2 2) "unsupported target"))
+                   "unsupported target must exit 2 with diagnostic")
+      (assert-true (and (fx= (at r3 0) 1) (s/contains (at r3 2) "non-symlink"))
+                   "symlink output dir must exit 1 with diagnostic")
+      (assert-true (and (fx= (at r3s 0) 1) (s/contains (at r3s 2) "non-symlink"))
+                   "trailing-slash symlink output dir for wasm must exit 1 with diagnostic")
+      (assert-true (and (fx= (at r3a 0) 1) (s/contains (at r3a 2) "non-symlink"))
+                   "ancestor symlink output dir for wasm must exit 1 with diagnostic")
+      (assert-true (and (fx= (at r4 0) 1) (s/contains (at r4 2) "unfused"))
+                   "fused kernel for wasm target must exit 1 naming unfused")
       (assert-true (null (sys-readdir real-dir)) "rejected symlink output dir must remain empty")
       (assert-true (not (sh/dir-p neg-dir)) "failed emit_kernel must not create output directory")
       0)))
@@ -164,11 +217,13 @@
       (test-emit-one root emit-dir "biquad8" "adsp_w1_biquad8")
       (test-emit-one root emit-dir "svf16" "adsp_w2_svf16")
       (test-emit-one root emit-dir "delay" "adsp_w1_delay")
+      (test-emit-wasm root emit-dir "biquad8_unfused" "adsp_w1_biquad8_unfused")
       (test-emit-neg root tdir)
-      (print "[OK] linux_rt_test: emit_kernel.aln emitted and verified 5 kernel bundles + 3 negative CLI/symlink cases")
+      (print "[OK] linux_rt_test: emit_kernel.aln emitted and verified 5 C11 + 1 audited wasm32 bundle + 6 negative CLI/symlink cases")
 
-      ;; 2. Verify a standalone emitted .cert.lean directly through Lean 4 (when lean is available).
+      ;; 2. Verify emitted standalone .cert.lean files (C11 and wasm bundles) directly through Lean 4.
       (verify-emitted-cert root (sh/path-join emit-dir "adsp_w1_gain_mix_unfused.cert.lean"))
+      (verify-emitted-cert root (sh/path-join emit-dir "adsp_w1_biquad8_unfused.cert.lean"))
 
       ;; 3. Build the LD_PRELOAD interposer with strict warnings.
       (let ((r-so (sh/exec-cmd (list clang "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror"

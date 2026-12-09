@@ -126,6 +126,13 @@
         ;; Lazily reserved 64 KiB TCP receive scratch regions, one per worker (src/xa_acr_reactor_tcp.aln).
         (label "acr_tcp_rbufs")
         (quad-data 0)
+        ;; Per-worker 64B-stride TCP handle hazard-pin array (4096 B) when Linux PRIVATE_EXPEDITED membarrier is active.
+        ;; acr_tcp_fd_pins gates new fast-path entries (cleared on fail-closed membarrier error); acr_tcp_fd_pins_raw stays
+        ;; immutable until library teardown so in-flight workers always unpin and munmap cleanly.
+        (label "acr_tcp_fd_pins")
+        (quad-data 0)
+        (label "acr_tcp_fd_pins_raw")
+        (quad-data 0)
         ;; Lock-free 4-slot cache of 64 KiB recvmmsg slabs (src/xa_acr_reactor_net.aln).
         (label "acr_udp_batch_cache")
         (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
@@ -153,7 +160,7 @@
     "acr_tcp_fd_lock" "acr_tcp_fd_locks" "acr_tcp_fd_tbl" "acr_node_listen_claimed"
     "acr_ctrl_inited" "acr_ctrl_init_lock" "acr_ctrl_q_lock"
     "acr_ctrl_q_head" "acr_ctrl_q_tail" "acr_ctrl_q_futex" "acr_ctrl_q_len"
-    "acr_ctrl_fl_lock" "acr_ctrl_fl_head" "acr_tcp_rbufs" "acr_udp_batch_cache"
+    "acr_ctrl_fl_lock" "acr_ctrl_fl_head" "acr_tcp_rbufs" "acr_tcp_fd_pins" "acr_tcp_fd_pins_raw" "acr_udp_batch_cache"
     "acr_shutdown_pending" "acr_shutdown_armed" "acr_shutdown_lock"
     "rt_acr_clo_unix_listen" "rt_acr_clo_unix_connect" "rt_acr_clo_unix_accept"
     "rt_acr_clo_unix_read_line" "rt_acr_clo_unix_read_line_bounded"
@@ -285,6 +292,10 @@
       (mov-rr 10 1)
       (mov-ri 0 307)
       (syscall)
+      (ret)
+      (label "rt_acr_sys_membarrier")
+      (mov-ri 0 324)
+      (syscall)
       (ret))))
 
 ;; Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
@@ -356,13 +367,18 @@
     (list 'lbl "rt_acr_sys_sendmmsg")
     (list 'movz 8 269 0)
     (list 'svc 0)
+    (list 'ret)
+    (list 'lbl "rt_acr_sys_membarrier")
+    (list 'movz 8 283 0)
+    (list 'svc 0)
     (list 'ret)))
 
 ;; True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
-;; release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+;; release, epoll_pwait2 before Android 15, membarrier on older policies); Android objects return -ENOSYS instead.
 (def xa-acr-android-blocked-stub-p (lbl)
   (or (equal lbl "rt_acr_sys_io_uring_setup") (equal lbl "rt_acr_sys_io_uring_enter")
-      (equal lbl "rt_acr_sys_io_uring_register") (equal lbl "rt_acr_sys_epoll_pwait2")))
+      (equal lbl "rt_acr_sys_io_uring_register") (equal lbl "rt_acr_sys_epoll_pwait2")
+      (equal lbl "rt_acr_sys_membarrier")))
 
 ;; Drop normalized x86-64 IR up to and including the next ret (op 21).
 (def- xa-acr-x64-drop-to-ret (ir)
@@ -423,7 +439,8 @@
       (list "rt_acr_sys_io_uring_register" (list "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_sys_epoll_pwait2" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_sys_recvmmsg" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_sendmmsg" (list "i64" "i64" "i64" "i64") (list "i64")))))
+      (list "rt_acr_sys_sendmmsg" (list "i64" "i64" "i64" "i64") (list "i64"))
+      (list "rt_acr_sys_membarrier" (list "i64" "i64") (list "i64")))))
 
 ;;; ============================================================================
 ;;; 4. Trusted Alien-S v2 Reactor Core Routines
@@ -746,6 +763,11 @@
     (routine "rt_acr_sys_recvmsg" ((fd i64) (mh i64) (fl i64)) -> (i64)
       (attrs noguard)
       (ret -38))
+
+    ;; membarrier: -ENOSYS on Apple (TCP handle borrows stay on the CAS refcount path).
+    (routine "rt_acr_sys_membarrier" ((cmd i64) (fl i64)) -> (i64)
+      (attrs noguard)
+      (ret -38))
     ))
 
 ;; Return Alien-S v2 routines that replace the Linux epoll/eventfd/socket ASM stubs on Apple targets.
@@ -776,7 +798,8 @@
     (list "rt_acr_sys_io_uring_enter" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_sys_io_uring_register" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_sys_recvmmsg" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_sys_sendmmsg" (list "i64" "i64" "i64" "i64") (list "i64"))))
+    (list "rt_acr_sys_sendmmsg" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_membarrier" (list "i64" "i64") (list "i64"))))
 
 ;; Return the Apple-only reactor forms (kqueue shims) for target descriptor td, or nil for non-Apple targets.
 (def xa-acr-reactor-apple-forms-for (td)
@@ -862,6 +885,7 @@
     (list "rt_acr_uring_sqe" (list "i64" "i64" "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_uring_find_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_uring_token_locked" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_reactor_arm_rel_locked" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_reactor_expire_locked" (list "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_reactor_dispatch_locked" (list "i64" "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_uring_stage_locked" (list "i64" "i64" "i64" "i64" "i64") (list "i64" "i64" "i64"))
@@ -943,8 +967,10 @@
     (list "rt_acr_tcp_fd_publish" (list "i64") (list "val"))
     (list "rt_acr_tcp_fd_slot_locked" (list "i64") (list "i64"))
     (list "rt_acr_tcp_fd_live_p" (list "i64") (list "i64"))
+    (list "rt_acr_tcp_fd_unpin_cur" nil nil)
     (list "rt_acr_tcp_fd_get" (list "i64") (list "i64"))
     (list "rt_acr_tcp_fd_take" (list "i64") (list "i64"))
+    (list "rt_acr_tcp_fd_put_close" (list "i64") nil)
     (list "rt_acr_tcp_fd_put" (list "i64") nil)
     (list "rt_acr_net_wait_dl" (list "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_connect_wait" (list "i64" "i64" "i64") (list "i64"))
@@ -958,10 +984,12 @@
     (list "rt_acr_tcp_connect" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_read" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_read_stk" (list "val" "val" "val") (list "val"))
+    (list "rt_acr_tcp_read_pinned" (list "i64" "i64" "i64" "i64") (list "val"))
     (list "rt_acr_tcp_read_core" (list "val" "val" "val" "i64") (list "val"))
     (list "rt_acr_tcp_rbuf" nil (list "i64"))
     (list "rt_acr_tcp_peer_format" (list "val" "i64" "i64" "i64") (list "val"))
     (list "rt_acr_tcp_peer_addr" (list "val") (list "val"))
+    (list "rt_acr_tcp_write_slow" (list "i64" "val" "i64" "i64") (list "val"))
     (list "rt_acr_tcp_write" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_owner_cas" (list "val" "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_sendfile" (list "val" "val" "val") (list "val"))
