@@ -9,27 +9,11 @@
 
   ;; -- 1. Typed Alien-S S2 64 KiB FDT Validator/Walker Leaf --
 
-  ;; Return Typed Alien-S source for 8-byte SWAR NUL-byte scanner over blob[pos..end).
-  (def- fdt-s2-scan-src () -> str
-    (cat
-      "((def fdt_scan_nul ((blob (slice u8)) (pos i64) (end i64)) -> i64\n"
-      "   (if (or (< pos 0) (< end pos) (> end (len blob))) (return -1))\n"
-      "   (let ((p i64 pos) (end8 i64 (- end 8)))\n"
-      "     (while (<= p end8)\n"
-      "       (let* ((w i64 (load-u64 blob p))\n"
-      "              (m i64 (bit-and (bit-and (- w 72340172838076673) (bit-not w)) -9187201950435737472)))\n"
-      "         (if (!= m 0) (return (+ p (shr (ctz m) 3))))\n"
-      "         (set! p (+ p 8))))\n"
-      "     (while (< p end)\n"
-      "       (if (= (at blob p) 0) (return p))\n"
-      "       (set! p (+ p 1)))\n"
-      "     (return -1)))\n"))
-
   ;; Return Typed Alien-S source for single-pass FDT struct-block validator/walker hot loop.
   ;; Expects off_strings in out[0], send in out[8], initial rsvmap chk in out[16]; writes (nodes, props, chk).
   (def- fdt-s2-struct-src () -> str
     (cat
-      " (def fdt_walk_struct_s2 ((blob (slice u8)) (out (slice u8 mut)) (off_struct i64) (end i64)) -> i64\n"
+      "((def fdt_walk_struct_s2 ((blob (slice u8)) (out (slice u8 mut)) (off_struct i64) (end i64)) -> i64\n"
       "   (if (or (< (len blob) 40) (< (len out) 24) (< off_struct 0) (< end 4) (> end (len blob))) (return -1))\n"
       "   (let ((off_strings i64 (load-u64 out 0))\n"
       "         (send i64 (load-u64 out 8))\n"
@@ -165,7 +149,7 @@
 
   ;; Return the complete Typed Alien-S S2 module S-expression source for FDT validation and walking.
   (def fdt-s2-forms () -> str
-    (cat (fdt-s2-scan-src) (fdt-s2-struct-src) (fdt-s2-walk-src)))
+    (cat (fdt-s2-struct-src) (fdt-s2-walk-src)))
 
   ;; -- 2. Typed Alien-S S2 NVMe 4 KiB QD1 In-Place Ring Leaf --
 
@@ -373,32 +357,38 @@
   (def- acpi-s2-core-src () -> str
     (cat
       "((def acpi_cksum_ok_s2 ((buf (slice u8)) (off i64) (n i64)) -> i64\n"
-      "   (if (or (< off 0) (< n 0) (> (+ off n) (len buf))) (return 0))\n"
-      "   (let ((p i64 off) (end i64 (+ off n)) (slo i64 0) (shi i64 0) (tail i64 0))\n"
-      "     (if (<= n 2048)\n"
-      "       (progn\n"
-      "         (while (<= (+ p 8) end)\n"
-      "           (let ((w i64 (load-u64 buf p)))\n"
-      "             (set! slo (+ slo (bit-and w 71777214294589695)))\n"
-      "             (set! shi (+ shi (bit-and (shr w 8) 71777214294589695)))\n"
-      "             (set! p (+ p 8))))\n"
-      "         (let* ((s0 i64 (+ slo shi))\n"
-      "                (s1 i64 (+ s0 (shr s0 32)))\n"
-      "                (s2 i64 (+ s1 (shr s1 16))))\n"
-      "           (set! tail s2))))\n"
-      "     (while (< p end)\n"
-      "       (set! tail (+ tail (at buf p)))\n"
-      "       (set! p (+ p 1)))\n"
-      "     (return (if (= (bit-and tail 255) 0) 1 0))))\n"
+      "   (let ((blen i64 (len buf)))\n"
+      "     (if (or (< off 0) (< n 0) (> off blen) (> n (- blen off))) (return 0))\n"
+      "     (let ((p i64 off) (end i64 (+ off n)) (sum i64 0))\n"
+      "       (while (<= (+ p 8) end)\n"
+      "         (let* ((rem i64 (- end p))\n"
+      "                (cend i64 (if (> rem 2048) (+ p 2048) end))\n"
+      "                (slo i64 0)\n"
+      "                (shi i64 0))\n"
+      "           (while (<= (+ p 8) cend)\n"
+      "             (let ((w i64 (load-u64 buf p)))\n"
+      "               (set! slo (+ slo (bit-and w 71777214294589695)))\n"
+      "               (set! shi (+ shi (bit-and (shr w 8) 71777214294589695)))\n"
+      "               (set! p (+ p 8))))\n"
+      "           (set! sum (+ sum\n"
+      "             (+ (+ (+ (bit-and slo 65535) (bit-and (shr slo 16) 65535))\n"
+      "                   (+ (bit-and (shr slo 32) 65535) (bit-and (shr slo 48) 65535)))\n"
+      "                (+ (+ (bit-and shi 65535) (bit-and (shr shi 16) 65535))\n"
+      "                   (+ (bit-and (shr shi 32) 65535) (bit-and (shr shi 48) 65535))))))))\n"
+      "       (while (< p end)\n"
+      "         (set! sum (+ sum (at buf p)))\n"
+      "         (set! p (+ p 1)))\n"
+      "       (return (if (= (bit-and sum 255) 0) 1 0)))))\n"
       " (def acpi_sdt_hdr_ok_s2 ((buf (slice u8)) (off i64) (blen i64) (sig i64) (min_len i64)) -> i64\n"
-      "   (if (or (< off 0) (< blen 36) (> (+ off blen) (len buf))) (return -1))\n"
-      "   (if (!= (load-u32 buf off) sig) (return -1))\n"
-      "   (let ((tlen i64 (load-u32 buf (+ off 4))))\n"
-      "     (if (or (< tlen min_len) (> tlen blen)) (return -1))\n"
-      "     (if (= (call-leaf acpi_cksum_ok_s2 buf off tlen) 0) (return -1))\n"
-      "     (return tlen)))\n"
+      "   (let ((buflen i64 (len buf)))\n"
+      "     (if (or (< off 0) (< blen 36) (> off buflen) (> blen (- buflen off))) (return -1))\n"
+      "     (if (!= (load-u32 buf off) sig) (return -1))\n"
+      "     (let ((tlen i64 (load-u32 buf (+ off 4))))\n"
+      "       (if (or (< tlen min_len) (> tlen blen)) (return -1))\n"
+      "       (if (= (call-leaf acpi_cksum_ok_s2 buf off tlen) 0) (return -1))\n"
+      "       (return tlen))))\n"
       " (def acpi_val_gas_s2 ((buf (slice u8)) (off i64) (purpose i64) (dig i64)) -> i64\n"
-      "   (if (or (< off 0) (> (+ off 12) (len buf))) (return -1))\n"
+      "   (if (or (< off 0) (> off (len buf)) (> 12 (- (len buf) off))) (return -1))\n"
       "   (let* ((sp i64 (at buf off))\n"
       "          (bw i64 (at buf (+ off 1)))\n"
       "          (bo i64 (at buf (+ off 2)))\n"
@@ -540,7 +530,7 @@
       "         (set! p (+ p slen)) (set! cnt (+ cnt 1))))\n"
       "     (return (if (= p end) cnt -1))))\n"
       " (def acpi_walk_dmar_s2 ((buf (slice u8)) (out (slice u8 mut)) (dig i64)) -> i64\n"
-      "   (if (or (< (len buf) 128) (< (len out) 1024)) (return -1))\n"
+      "   (if (or (< (len buf) 128) (< (len out) 1056)) (return -1))\n"
       "   (let* ((off i64 (load-u64 buf 64)) (blen i64 (load-u64 buf 72))\n"
       "          (dlen i64 (call-leaf acpi_sdt_hdr_ok_s2 buf off blen 1380011332 48)))\n"
       "     (if (< dlen 0) (return -1))\n"
@@ -680,9 +670,9 @@
       "         (put-u64! out 0 (+ (load-u64 out 0) 3))\n"
       "         (return d)))))\n"
       " (def acpi_walk_s2 ((buf (slice u8)) (out (slice u8 mut))) -> i64\n"
-      "   (if (or (< (len buf) 128) (< (len out) 1024)) (return -1))\n"
+      "   (if (or (< (len buf) 128) (< (len out) 1056)) (return -1))\n"
       "   (let* ((roff i64 (load-u64 buf 0)) (rblen i64 (load-u64 buf 8)))\n"
-      "     (if (or (< roff 0) (< rblen 36) (> (+ roff rblen) (len buf))) (return -1))\n"
+      "     (if (or (< roff 0) (< rblen 36) (> roff (len buf)) (> rblen (- (len buf) roff))) (return -1))\n"
       "     (if (!= (load-u64 buf roff) 2329016660419433298) (return -1))\n"
       "     (if (= (call-leaf acpi_cksum_ok_s2 buf roff 20) 0) (return -1))\n"
       "     (let ((rrev i64 (at buf (+ roff 15))) (rlen i64 (load-u32 buf (+ roff 20)))\n"
