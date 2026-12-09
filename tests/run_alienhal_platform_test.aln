@@ -1926,7 +1926,7 @@
          (w-oob-st (gic/gicr-find-wake-step (gic/gicr-find-wake-begin-at 2031616 wl 0 0 4 4) (ht/EvStart)))
          (t-small (put (put (map) 8 (cons 0 99)) 131080 (cons 0 98)))
          (w-small (run-gicr-wake-model-ex (gic/gicr-find-wake-begin 262144 lit-aff2 0 8 4) t-small (list 0) 0))
-         ;; Sol M5: WAKER returning 0x2 (PS=1, CA=0) in phase 4 (post-write) or phase 3 (obs) MUST fail, NEVER DevOk!
+         ;; R M5: WAKER returning 0x2 (PS=1, CA=0) in phase 4 (post-write) or phase 3 (obs) MUST fail, NEVER DevOk!
          (w-s0 (ht/drvstep-state (gic/gicr-find-wake-step (gic/gicr-find-wake-begin wl 0 0 4 4) (ht/EvStart))))
          (w-s1 (ht/drvstep-state (gic/gicr-find-wake-step w-s0 (ht/EvRead 20 16 0))))
          (w-ph4 (ht/drvstep-state (gic/gicr-find-wake-step w-s1 (ht/EvRead 21 6 0))))
@@ -1973,7 +1973,7 @@
          ;; Seed byte 3 of IPRIORITYR(27) with 0x88 (stale low nibble) to catch 8-bit priority drop on 0x80
          (seed-p8 (put seed-p (reg-key 1 197656) (cons 2282820881 0)))
          (p-st (gic/gicr-sgi-ppi-cfg-step (gic/gicr-sgi-ppi-cfg-begin 131072 wl 27 128 2 1 8) (ht/EvStart)))
-         ;; Sol M2: 128 KiB aperture: frame 0 accepted, frame 65536 and 131072 refused with ZERO MMIO ops!
+         ;; R M2: 128 KiB aperture: frame 0 accepted, frame 65536 and 131072 refused with ZERO MMIO ops!
          (p-ap-ok (gic/gicr-sgi-ppi-cfg-step (gic/gicr-sgi-ppi-cfg-begin 0 131072 27 128 2 1 8) (ht/EvStart)))
          (p-ap-oob1 (gic/gicr-sgi-ppi-cfg-step (gic/gicr-sgi-ppi-cfg-begin 65536 131072 27 128 2 1 8) (ht/EvStart)))
          (p-ap-oob2 (gic/gicr-sgi-ppi-cfg-step (gic/gicr-sgi-ppi-cfg-begin 131072 131072 27 128 2 1 8) (ht/EvStart)))
@@ -2147,7 +2147,7 @@
          (c-aon-u (run-psci-cpu-on-ex 1 5 1073741824 42 0 8 5 -4 0 5 5 t))
          (c-aon-k (run-psci-cpu-on-ex 1 6 1073741824 42 1 8 6 -4 0 6 6 t))
          (c-att0 (psci/psci-step (psci/psci-cpu-on-begin 1 4 4096 0 0 8 50000 0) (ht/EvStart)))
-         ;; Sol M1: unrecognized CPU_ON replies (+1, -6) MUST return tag 3; clean refusals (-1,-2,-3) return tag 1!
+         ;; R M1: unrecognized CPU_ON replies (+1, -6) MUST return tag 3; clean refusals (-1,-2,-3) return tag 1!
          (c1-st (ht/drvstep-state (psci/psci-step (psci/psci-cpu-on-begin 1 4 4096 0 0 8 50000 7) (ht/EvStart))))
          (c1-bad-rd (psci/psci-step c1-st (ht/EvRead 4 0 0)))
          (c1-re-st (psci/psci-step c1-st (ht/EvStart)))
@@ -2203,10 +2203,10 @@
                   "psci: issued OFF/RESET tag 3, literal FIDs & invoked PlatformOps callbacks")))
     (test-psci-admission-guards s3)))
 
-;; Verify Sol H1 (stale attempt replay & stale EvComplete), Opus M3 (FAILED->ALREADY_ON) & Opus L3 (each guard).
+;; Verify R H1 (stale attempt replay & stale EvComplete), R M3 (FAILED->ALREADY_ON) & R L3 (each guard).
 (def- test-psci-admission-guards ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((v02 (run-psci-single-ex (psci/psci-version-begin 2) 2))
-         ;; Sol H1: bring-up A (attempt 10) completes for CPU 4; bring-up B (attempt 11) times out -> FAILED;
+         ;; R H1: bring-up A (attempt 10) completes for CPU 4; bring-up B (attempt 11) times out -> FAILED;
          ;; replaying A's terminal step for B MUST fail; delivering A's EvComplete(4, 10) to B MUST fail tag 3!
          (c4-a (run-psci-cpu-on-ex 1 4 1073741824 41 0 8 10 0 0 4 10 t))
          (c4-b-to (run-psci-cpu-on-ex 1 4 1073741824 42 0 8 11 0 0 4 11 nil))
@@ -2216,7 +2216,7 @@
          (m2 (psci/psci-cpu-record-outcome m1 4 11 (cdr (car c4-a))))
          (m-swap (psci/psci-cpu-record-outcome m0 5 10 (cdr (car c4-a))))
          (m-ver (psci/psci-cpu-record-outcome m0 2 10 (cdr (car v02))))
-         ;; Opus M3: FAILED CPU 6 retried with known-on=1 getting ALREADY_ON (-4) stays FAILED;
+         ;; R M3: FAILED CPU 6 retried with known-on=1 getting ALREADY_ON (-4) stays FAILED;
          ;; OFF CPU 7 getting ALREADY_ON stays FAILED; already-ONLINE CPU 8 stays ONLINE!
          (c6-to (run-psci-cpu-on-ex 1 6 4096 0 0 8 20 0 0 6 20 nil))
          (c6-aon (run-psci-cpu-on-ex 1 6 4096 0 1 8 21 -4 0 6 21 t))
@@ -2237,8 +2237,8 @@
                           (not (psci/psci-cpu-schedulable-p m6-b 6))
                           (not (psci/psci-cpu-schedulable-p m7 7))
                           (psci/psci-cpu-schedulable-p m8-b 8))
-                  "psci-admit: Sol H1 stale attempt/EvComplete & Opus M3 FAILED/OFF->ALREADY_ON refused"))
-         ;; Opus L3: pin EVERY guard in psci-cpu-record-outcome independently with 10-word forged steps!
+                  "psci-admit: R H1 stale attempt/EvComplete & R M3 FAILED/OFF->ALREADY_ON refused"))
+         ;; R L3: pin EVERY guard in psci-cpu-record-outcome independently with 10-word forged steps!
          (ok-out (hc/hal-ok (ht/DvInt 4) 0))
          (w-ok (vec 3 1 4 4096 0 0 8 50000 0 30))
          (fg-nodone (ht/make-drvstep (ht/make-drvstate 4 w-ok "") nil nil ok-out))
@@ -2253,7 +2253,7 @@
                           (not (psci/psci-cpu-schedulable-p (psci/psci-cpu-record-outcome (map) 4 30 fg-notgt) 4))
                           (not (psci/psci-cpu-schedulable-p (psci/psci-cpu-record-outcome (map) 4 30 fg-noack) 4))
                           (not (psci/psci-cpu-schedulable-p (psci/psci-cpu-record-outcome (map) 4 30 fg-noatt) 4)))
-                  "psci-admit: Opus L3 independent guards (done, op, phase, target, ack-id, attempt-id)")))
+                  "psci-admit: R L3 independent guards (done, op, phase, target, ack-id, attempt-id)")))
     s2))
 
 ;; Check that EvTimeout, EvFault and unexpected EvIrq on (step-fn st) all finish with exact expected-tag (1 or 3).
@@ -2266,7 +2266,7 @@
          (ht/drvstep-done r-fl) (fx= (ht/dev-outcome-tag (ht/drvstep-out r-fl)) exp-tag)
          (ht/drvstep-done r-iq) (fx= (ht/dev-outcome-tag (ht/drvstep-out r-iq)) exp-tag))))
 
-;; Verify Opus M2: DevErrClean (tag 1) vs DevErrIndeterminate (tag 3) across ALL 5 GIC & PSCI transducers.
+;; Verify R M2: DevErrClean (tag 1) vs DevErrIndeterminate (tag 3) across ALL 5 GIC & PSCI transducers.
 (def- test-arm64-indeterminate-tags ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((di0 (gic/gicd-init-begin 4))
          (di1 (ht/drvstep-state (gic/gicd-init-step di0 (ht/EvStart))))
@@ -2323,7 +2323,7 @@
                  (fx= (ht/dev-outcome-tag (ht/drvstep-out pc2-bad)) 3)
                  (equal (ht/dev-outcome-token (ht/drvstep-out pc2-bad)) "ERR_DEV_FAULT")
                  (fx= (ht/dev-outcome-diag (ht/drvstep-out pc2-bad)) 7))
-         "arm64-indet: Opus M2 tag 1 (pre-write/RO) vs tag 3 (post-write) across all 5 GIC + PSCI ops")))
+         "arm64-indet: R M2 tag 1 (pre-write/RO) vs tag 3 (post-write) across all 5 GIC + PSCI ops")))
 
 ;; Verify totality of EVERY GICv3 and PSCI transducer against idle and truncated DrvStates (zero indexing errors).
 (def- test-arm64-totality ((st (pair i64 i64))) -> (pair i64 i64) !io
