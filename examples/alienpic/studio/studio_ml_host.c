@@ -357,8 +357,11 @@ int main(int argc, char **argv) {
         const char *l_prompt = "<|begin_of_text|>Mars Mars<|eot_id|>";
         int32_t l_ntok = ampk_ffi_tokenize_utf8(h1, l_prompt, (int32_t)strlen(l_prompt), AMPK_TOK_PARSE_SPECIAL);
         need(l_ntok == 4 && ampk_ffi_last_err() == 0, "Llama 3.2 BPE tokenized prompt into exact 4 merged/special tokens");
-        need(ampk_ffi_tok_out(h1, 0) == 265 && ampk_ffi_tok_out(h1, 1) == 258 &&
-             ampk_ffi_tok_out(h1, 2) == 264 && ampk_ffi_tok_out(h1, 3) == 266,
+        int32_t l_toks[4] = {
+            ampk_ffi_tok_out(h1, 0), ampk_ffi_tok_out(h1, 1),
+            ampk_ffi_tok_out(h1, 2), ampk_ffi_tok_out(h1, 3)
+        };
+        need(l_toks[0] == 265 && l_toks[1] == 258 && l_toks[2] == 264 && l_toks[3] == 266,
              "Llama 3.2 BPE produced exact [BOS=265, 'Mars'=258, ' Mars'=264, EOS=266]");
         /* Verify byte-exact detokenization of merged token 258 ("Mars"). */
         need(ampk_ffi_token_len(h1, 258) == 4 &&
@@ -366,11 +369,15 @@ int main(int argc, char **argv) {
              ampk_ffi_token_byte(h1, 258, 2) == 'r' && ampk_ffi_token_byte(h1, 258, 3) == 's',
              "Llama 3.2 detokenize token 258 == 'Mars'");
         for (int32_t ti = 0; ti < 3; ++ti) {
-            need(ampk_ffi_append(h1, ampk_ffi_tok_out(h1, ti)) == 0, "Llama 3.2 append BPE prompt token");
+            need(ampk_ffi_append(h1, l_toks[ti]) == 0, "Llama 3.2 append BPE prompt token");
         }
         need(ampk_ffi_vocab(h1) == 267 && ampk_ffi_last_err() == 0, "Llama 3.2 captioner vocab == 267 after prefill");
         int32_t tok = ampk_ffi_decode_bits(h1, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 42u, 0u);
-        need(tok >= 0 && tok < 267, "Llama 3.2 greedy decode produced valid token in [0, 267)");
+        int64_t l_logit1 = ampk_ffi_logit_bits(h1, tok);
+        need(tok >= 0 && tok < 267 && ampk_ffi_last_err() == 0, "Llama 3.2 step-1 greedy decode valid");
+        int32_t l_tok2 = ampk_ffi_decode_bits(h1, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 42u, 0u);
+        int64_t l_logit2 = ampk_ffi_logit_bits(h1, l_tok2);
+        need(l_tok2 >= 0 && l_tok2 < 267 && ampk_ffi_last_err() == 0, "Llama 3.2 step-2 KV-cached greedy decode valid");
         need(ampk_ffi_vocab(999) == 0 && ampk_ffi_last_err() == AMPK_ERR_ARG,
              "Track 6 FFI vocab rejects unallocated handle and sets last_err");
         need(ampk_ffi_close(h1) == 0 && ampk_ffi_last_err() == 0, "Track 6 FFI close h1");
@@ -385,6 +392,10 @@ int main(int argc, char **argv) {
         need(tok2 == tok, "Track 6 FFI greedy decode deterministic across handle generations");
         need(ampk_ffi_close(h2) == 0, "Track 6 FFI close h2");
 
+        int32_t qtok1_save = -1, qtok2_save = -1, st1_save = -1, st2_save = -1;
+        int64_t ql1_save = 0, ql2_save = 0, sl1_save = 0, sl2_save = 0;
+        int32_t q_toks[3] = {0, 0, 0}, s_toks[4] = {0, 0, 0, 0}, s_f1_toks[5] = {0, 0, 0, 0, 0};
+
         /* Multi-arch Qwen3 (Wave 2 Track 3): Q/K HEAD_RMSNORM + NeoX RoPE + qwen2 BPE + USER_DEFINED specials. */
         {
             verify_ampk_package_plan(argv[4]);
@@ -393,15 +404,19 @@ int main(int argc, char **argv) {
             const char *q_prompt = "<|im_start|>Europa<|im_end|>";
             int32_t q_ntok = ampk_ffi_tokenize_utf8(hq, q_prompt, (int32_t)strlen(q_prompt), AMPK_TOK_PARSE_SPECIAL);
             need(q_ntok == 3 && ampk_ffi_last_err() == 0, "Qwen3 BPE tokenized prompt into exact 3 tokens");
-            need(ampk_ffi_tok_out(hq, 0) == 265 && ampk_ffi_tok_out(hq, 1) == 263 && ampk_ffi_tok_out(hq, 2) == 266,
+            for (int32_t qi = 0; qi < 3; ++qi) q_toks[qi] = ampk_ffi_tok_out(hq, qi);
+            need(q_toks[0] == 265 && q_toks[1] == 263 && q_toks[2] == 266,
                  "Qwen3 BPE produced exact [<|im_start|>=265, 'Europa'=263, <|im_end|>=266]");
             need(ampk_ffi_append(hq, 265) == 0 && ampk_ffi_append(hq, 263) == 0, "Qwen3 append tokenized prompt");
             need(ampk_ffi_vocab(hq) == 267 && ampk_ffi_last_err() == 0, "Qwen3 captioner vocab == 267 after prefill");
             int32_t qtok1 = ampk_ffi_decode_bits(hq, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 7u, 0u);
-            need(qtok1 >= 0 && qtok1 < 267, "Qwen3 pos=2 decode produced valid token in [0, 267)");
+            int64_t ql1 = ampk_ffi_logit_bits(hq, qtok1);
+            need(qtok1 >= 0 && qtok1 < 267 && ampk_ffi_last_err() == 0, "Qwen3 pos=2 decode produced valid token in [0, 267)");
             /* Second decode step at nonzero pos=3 exercises NeoX RoPE rotation + Q/K HEAD_RMSNORM KV cache. */
             int32_t qtok2 = ampk_ffi_decode_bits(hq, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 7u, 0u);
-            need(qtok2 >= 0 && qtok2 < 267, "Qwen3 pos=3 KV-cached decode produced valid token in [0, 267)");
+            int64_t ql2 = ampk_ffi_logit_bits(hq, qtok2);
+            need(qtok2 >= 0 && qtok2 < 267 && ampk_ffi_last_err() == 0, "Qwen3 pos=3 KV-cached decode produced valid token in [0, 267)");
+            qtok1_save = qtok1; qtok2_save = qtok2; ql1_save = ql1; ql2_save = ql2;
             need(ampk_ffi_close(hq) == 0, "Qwen3 close handle");
             /* Verify bit-exact determinism across a fresh Qwen3 handle generation. */
             int32_t hq2 = ampk_ffi_open(argv[4], 0u, 64u, 1u, 64ULL << 20, 0u);
@@ -423,17 +438,18 @@ int main(int argc, char **argv) {
             int32_t s_ntok = ampk_ffi_tokenize_utf8(hs, s_prompt, (int32_t)(sizeof(s_prompt) - 1U),
                                                     AMPK_TOK_PARSE_SPECIAL);
             need(s_ntok == 4 && ampk_ffi_last_err() == 0, "SmolLM2 sparse-byte 0x04 BPE produced exact 4 tokens");
-            need(ampk_ffi_tok_out(hs, 0) == 260 && ampk_ffi_tok_out(hs, 1) == 256 &&
-                 ampk_ffi_tok_out(hs, 2) == 259 && ampk_ffi_tok_out(hs, 3) == 261,
+            for (int32_t si = 0; si < 4; ++si) s_toks[si] = ampk_ffi_tok_out(hs, si);
+            need(s_toks[0] == 260 && s_toks[1] == 256 && s_toks[2] == 259 && s_toks[3] == 261,
                  "SmolLM2 dropped absent 0x04 before BPE: [<|im_start|>=260, '!!'=256, 'Mars'=259, <|im_end|>=261]");
             /* Second sparse-byte case: U+40000 (UTF-8 0xF1 0x80 0x80 0x80) drops absent 0xF1 while keeping 0x80x3. */
             const char s_f1[] = "<|im_start|>\xF1\x80\x80\x80<|im_end|>";
             int32_t f1_ntok = ampk_ffi_tokenize_utf8(hs, s_f1, (int32_t)(sizeof(s_f1) - 1U),
                                                      AMPK_TOK_PARSE_SPECIAL);
             need(f1_ntok == 5 && ampk_ffi_last_err() == 0, "SmolLM2 sparse-byte 0xF1 dropped leading byte (5 tokens)");
-            need(ampk_ffi_tok_out(hs, 0) == 260 && ampk_ffi_tok_out(hs, 1) == 0x80 &&
-                 ampk_ffi_tok_out(hs, 2) == 0x80 && ampk_ffi_tok_out(hs, 3) == 0x80 &&
-                 ampk_ffi_tok_out(hs, 4) == 261,
+            for (int32_t fi = 0; fi < 5; ++fi) s_f1_toks[fi] = ampk_ffi_tok_out(hs, fi);
+            need(s_f1_toks[0] == 260 && s_f1_toks[1] == 0x80 &&
+                 s_f1_toks[2] == 0x80 && s_f1_toks[3] == 0x80 &&
+                 s_f1_toks[4] == 261,
                  "SmolLM2 dropped absent 0xF1 while retaining 0x80 bytes");
             need(ampk_ffi_token_len(hs, 256) == 2 &&
                  ampk_ffi_token_byte(hs, 256, 0) == '!' && ampk_ffi_token_byte(hs, 256, 1) == '!',
@@ -470,6 +486,23 @@ int main(int argc, char **argv) {
                  ampk_ffi_decode_bits(hs2, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 19u, 0u) == st2,
                  "SmolLM2 2-step decode deterministic across handle generations");
             need(ampk_ffi_close(hs2) == 0, "SmolLM2 close hs2");
+            st1_save = st1; st2_save = st2; sl1_save = l1; sl2_save = l2;
+        }
+        /* Optional golden export for Wave 3 Wasm32 SIMD128 browser-loader bit-exact parity. */
+        const char *ml_out = getenv("STUDIO_ML_GOLDEN_OUT");
+        if (ml_out != NULL && ml_out[0] != '\0') {
+            FILE *mf = fopen(ml_out, "wb");
+            need(mf != NULL, "open STUDIO_ML_GOLDEN_OUT");
+            fprintf(mf,
+                    "{\"llama\":{\"toks\":[%d,%d,%d,%d],\"t1\":%d,\"l1\":\"%08x\",\"t2\":%d,\"l2\":\"%08x\"},"
+                    "\"qwen3\":{\"toks\":[%d,%d,%d],\"t1\":%d,\"l1\":\"%08x\",\"t2\":%d,\"l2\":\"%08x\"},"
+                    "\"smollm2\":{\"toks\":[%d,%d,%d,%d],\"f1_toks\":[%d,%d,%d,%d,%d],\"t1\":%d,\"l1\":\"%08x\",\"t2\":%d,\"l2\":\"%08x\"}}\n",
+                    l_toks[0], l_toks[1], l_toks[2], l_toks[3], tok, (uint32_t)l_logit1, l_tok2, (uint32_t)l_logit2,
+                    q_toks[0], q_toks[1], q_toks[2], qtok1_save, (uint32_t)ql1_save, qtok2_save, (uint32_t)ql2_save,
+                    s_toks[0], s_toks[1], s_toks[2], s_toks[3],
+                    s_f1_toks[0], s_f1_toks[1], s_f1_toks[2], s_f1_toks[3], s_f1_toks[4],
+                    st1_save, (uint32_t)sl1_save, st2_save, (uint32_t)sl2_save);
+            need(fclose(mf) == 0, "close STUDIO_ML_GOLDEN_OUT");
         }
     }
 
@@ -635,7 +668,7 @@ int main(int argc, char **argv) {
          "AlienTouch UI updated atomically to Mars");
 
     am_ios_host_destroy(h);
-    printf("[PASS] AlienPic Studio v8 E2E (ml_mobile tier=%s + Llama3/Qwen3/SmolLM2 sparse BPE + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
+    printf("[PASS] AlienPic Studio v9 E2E (ml_mobile tier=%s + Llama3/Qwen3/SmolLM2 sparse BPE + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
            tier->name, best_q8, best_f32);
     return 0;
 }
