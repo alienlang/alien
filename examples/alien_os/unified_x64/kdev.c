@@ -37,6 +37,8 @@ static int blk_up, net_up, gpu_up, inp_up;
 static u64 rx_user_pa, rx_user_len;
 static volatile u64 blk_closed_gen, blk_owner_gen;
 static volatile int dma_quarantined;
+static int blk_saw_needs_reset;
+static int blk_saw_cfg_irq;
 
 static void pin_mask(unsigned which, int masked) {
     u64 rf = spin_lock_irqsave(&io_lock);
@@ -95,6 +97,8 @@ void dev_irq(unsigned which) {
     }
     if (which == 0 && capstone_mode) {
         u32 st_reg = *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + VM_STATUS);
+        if (isr & 2) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
+        if (st_reg & VD_S_NEEDS_RESET) __atomic_store_n(&blk_saw_needs_reset, 1, __ATOMIC_RELEASE);
         if ((isr & 2) || (st_reg & VD_S_NEEDS_RESET)) {
             u64 rf = spin_lock_irqsave(&frame_lock);
             dma_quarantined = 1;
@@ -521,6 +525,8 @@ i64 capstone_blk_reset_sync(u64 timeout_ms) {
             return 0;
         }
         if ((st & VD_S_NEEDS_RESET) || rdtsc() - t0 > lim) {
+            if (st & VD_S_NEEDS_RESET) __atomic_store_n(&blk_saw_needs_reset, 1, __ATOMIC_RELEASE);
+            if (vblk_rd32(VM_INT_STATUS) & 2u) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
             u64 rf = spin_lock_irqsave(&frame_lock);
             capstone_blk_quarantine_latch_locked();
             spin_unlock_irqrestore(&frame_lock, rf);
@@ -704,6 +710,14 @@ void capstone_blk_quarantine_latch_locked(void) {
 
 int capstone_dma_quarantined(void) {
     return __atomic_load_n(&dma_quarantined, __ATOMIC_ACQUIRE);
+}
+
+int capstone_blk_saw_needs_reset(void) {
+    return __atomic_load_n(&blk_saw_needs_reset, __ATOMIC_ACQUIRE);
+}
+
+int capstone_blk_saw_cfg_irq(void) {
+    return __atomic_load_n(&blk_saw_cfg_irq, __ATOMIC_ACQUIRE);
 }
 
 void capstone_blk_clear_owner(unsigned d) {
