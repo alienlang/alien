@@ -17,8 +17,10 @@
     uartcfg-baud uartcfg-poll-us uartcfg-max-polls
     UartRegSpec make-uartregspec uartregspec-p uartregspec-off uartregspec-width
     uartregspec-rw uartregspec-readback
+    UartPort make-uartport uartport-p uartport-cfg uartport-rx-err-latch uartport-rx-quarantined
     uart-cfg-ok-p uart-reg-table uart-init-begin uart-tx-begin uart-rx-begin
-    uart-rx-begin-with-err uart-step)
+    uart-rx-begin-with-err uart-state-rx-err uart-port-open uart-port-init-begin
+    uart-port-tx-begin uart-port-rx-begin uart-port-update uart-step)
 
   (import result :as res)
   (import os_hal_core :as core)
@@ -92,6 +94,9 @@
 
   ;; Frozen register table entry: byte offset, exact width, rw mask (1 RO, 2 WO, 3 RW) and readback flag.
   (struct UartRegSpec (off i64) (width i64) (rw i64) (readback bool))
+
+  ;; Attachment-scoped UART port state maintaining 16550 RX error latch and RX quarantine across outcomes.
+  (struct UartPort (cfg UartCfg) (rx-err-latch i64) (rx-quarantined bool))
 
   ;; True iff cfg fields satisfy controller, window, width, baud and bounded-poll invariants.
   (def uart-cfg-ok-p ((cfg UartCfg)) -> bool
@@ -172,6 +177,55 @@
                              count 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg)
                              (fxand latched-err (U16550-LSR-ERR-MASK)))
                         "")))
+
+  ;; Extract latched 16550 LSR[4:1] RX error bits preserved in a UART DrvState.
+  (def uart-state-rx-err ((st ht/DrvState)) -> i64
+    (let ((ws (ht/drvstate-words st)))
+      (if (fx>= (len ws) 9) (fxand (at ws 8) (U16550-LSR-ERR-MASK)) 0)))
+
+  ;; Open an attachment-scoped UART port handle for cfg with clean RX latch and quarantine state.
+  (def uart-port-open ((cfg UartCfg)) -> UartPort
+    (make-uartport cfg 0 nil))
+
+  ;; Begin polled UART init on port (clears RX error latch and quarantine on DevOk).
+  (def uart-port-init-begin ((p UartPort)) -> ht/DrvState
+    (uart-init-begin (uartport-cfg p)))
+
+  ;; Begin polled UART TX on port, preserving any previously latched 16550 RX error bits in state.
+  (def uart-port-tx-begin ((p UartPort) (data str)) -> ht/DrvState
+    (let ((cfg (uartport-cfg p)))
+      (if (or (not (uart-cfg-ok-p cfg)) (fx<= (len data) 0) (fx> (len data) (UART-MAX-XFER)))
+        (bad-state 1)
+        (ht/make-drvstate 0
+                          (vec 2 (uartcfg-kind cfg) (uartcfg-win cfg) (uartcfg-reg-width cfg)
+                               0 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg)
+                               (fxand (uartport-rx-err-latch p) (U16550-LSR-ERR-MASK)))
+                          data))))
+
+  ;; Begin polled UART RX on port; refuses with ERR_STATE if RX is quarantined after an ambiguous discard.
+  (def uart-port-rx-begin ((p UartPort) (count i64)) -> ht/DrvState
+    (if (uartport-rx-quarantined p)
+      (bad-state 3)
+      (uart-rx-begin-with-err (uartport-cfg p) count (uartport-rx-err-latch p))))
+
+  ;; Update attachment-scoped UartPort after any completed UART transducer step (Ok, fault, or timeout).
+  (def uart-port-update ((p UartPort) (st ht/DrvState) (out ht/DevOutcome)) -> UartPort
+    (let* ((cfg (uartport-cfg p)) (ws (ht/drvstate-words st)) (ph (ht/drvstate-phase st))
+           (op (if (fx>= (len ws) 1) (at ws 0) 0))
+           (prev (uartport-rx-err-latch p)) (q (uartport-rx-quarantined p))
+           (st-err (uart-state-rx-err st)) (tg (ht/dev-outcome-tag out)))
+      (cond
+        ((and (fx= op 1) (fx= tg 0)) (make-uartport cfg 0 nil))
+        ((fx= op 2) (make-uartport cfg (fxor prev st-err) q))
+        ((fx= op 3)
+         (cond
+           ((or (fx= ph 98) (fx= tg 0)) (make-uartport cfg 0 q))
+           ((fx= ph 22) (make-uartport cfg (fxor prev st-err) t))
+           ((and (fx= ph 20) (not (fx= (fxand (ht/dev-outcome-diag out) 2) 0))
+                 (fx= (fxand (ht/dev-outcome-diag out) 28) 0))
+            (make-uartport cfg 0 q))
+           (t (make-uartport cfg (fxor prev st-err) q))))
+        (t p))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Internal register helpers
@@ -313,7 +367,7 @@
         ((ht/EvStart)
          (if (not (fx= ph 0))
            (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
-           (ht/drv-continue (next-st-full 10 ws 0 0 0 bs)
+           (ht/drv-continue (next-st-full 10 ws 0 0 lerr0 bs)
                             (list (ht/MmioRd w (status-off k rw) rw 10)))))
         ((ht/EvRead tg lo _)
           (let ((lerr (if (fx= k (UART-KIND-16550))
@@ -334,7 +388,8 @@
                                              (ht/Fence (ht/FENCE-WRITE))
                                              (ht/MmioRd w (status-off k rw) rw 10))))))
                  ((fx>= polls mp)
-                  (ht/drv-finish st (core/hal-err (if (fx= idx 0) 1 3) "ERR_DEV_TIMEOUT" idx)))
+                  (ht/drv-finish (next-st-full 10 ws idx polls lerr bs)
+                                 (core/hal-err (if (fx= idx 0) 1 3) "ERR_DEV_TIMEOUT" idx)))
                  (t
                   (ht/drv-continue (next-st-full 10 ws idx (fx+ polls 1) lerr bs)
                                    (list (ht/WaitEvent (ht/WAIT-POLL) pu)
@@ -344,7 +399,7 @@
                  ((tx-idle-p k lo)
                   (ht/drv-finish (next-st-full 99 ws idx polls lerr "") (core/hal-ok (ht/DvInt (len bs)) lerr)))
                  ((fx>= polls mp)
-                  (ht/drv-finish st (core/hal-err 3 "ERR_DEV_TIMEOUT" idx)))
+                  (ht/drv-finish (next-st-full 11 ws idx polls lerr bs) (core/hal-err 3 "ERR_DEV_TIMEOUT" idx)))
                  (t
                   (ht/drv-continue (next-st-full 11 ws idx (fx+ polls 1) lerr bs)
                                    (list (ht/WaitEvent (ht/WAIT-POLL) pu)
@@ -381,7 +436,7 @@
                  ((not (fx= em 0))
                   (if (and (not (fx= (fxand em 28) 0)) (rx-ready-p k lo))
                     (ht/drv-continue (next-st-aux 22 ws em) (list (ht/MmioRd w (data-off k rw) rw 22)))
-                    (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" em))))
+                    (ht/drv-finish (next-st-aux 20 ws em) (core/hal-err 1 "ERR_DEV_FAULT" em))))
                  ((rx-ready-p k lo)
                   (ht/drv-continue (next-st 21 ws cnt polls bs)
                                    (list (ht/MmioRd w (data-off k rw) rw 21))))
@@ -392,7 +447,7 @@
                                    (list (ht/WaitEvent (ht/WAIT-POLL) pu)
                                          (ht/MmioRd w (status-off k rw) rw 20)))))))
             ((and (fx= ph 22) (fx= tg 22))
-             (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" (at ws 8))))
+             (ht/drv-finish (next-st-aux 98 ws 0) (core/hal-err 1 "ERR_DEV_FAULT" (at ws 8))))
             ((and (fx= ph 21) (fx= tg 21))
              (if (and (fx= k (UART-KIND-PL011)) (not (fx= (fxand lo (PL011-DR-ERR-MASK)) 0)))
                (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" (fxand lo (PL011-DR-ERR-MASK))))
@@ -401,10 +456,10 @@
                    (ht/drv-finish (next-st 99 ws cnt 0 nbs) (core/hal-ok (ht/DvBytes nbs) 0))
                    (ht/drv-continue (next-st 20 ws cnt 0 nbs)
                                     (list (ht/MmioRd w (status-off k rw) rw 20)))))))
-            (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" tg)))))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" (len bs))))
-        ((ht/EvFault c) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" c)))
-        (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))))
+            (t (ht/drv-finish st (core/hal-err (if (fx= ph 22) 3 1) "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 22) 3 1) "ERR_DEV_TIMEOUT" (len bs))))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 22) 3 1) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err (if (fx= ph 22) 3 1) "ERR_STATE" ph))))))
 
   ;; Total UART control-plane transducer (DrvState, DevEvent) -> DrvStep.
   (def uart-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
@@ -413,7 +468,8 @@
         (ht/drv-finish st (core/hal-err 3 "ERR_STATE" 0))
         (let ((op (at ws 0)))
           (cond
-            ((fx= op 0) (ht/drv-finish st (core/hal-err 1 "ERR_ARG" (at ws 4))))
+            ((fx= op 0)
+             (ht/drv-finish st (core/hal-err 1 (if (fx= (at ws 4) 3) "ERR_STATE" "ERR_ARG") (at ws 4))))
             ((fx= op 1) (step-init st ws ev))
             ((fx= op 2) (step-tx st ws ev))
             ((fx= op 3) (step-rx st ws ev))
