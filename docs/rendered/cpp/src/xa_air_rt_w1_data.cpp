@@ -1736,6 +1736,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(al_sym("attrs"), al_sym("noreturn")),
       sexp(al_sym("call-void"), "rt_restore_heap_regs"),
       sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("not"),
+          sexp(
+            al_sym("or"),
+            sexp(al_sym("=="), al_sym("mx"), int64_t{33554432}),
+            sexp(al_sym("=="), al_sym("mx"), int64_t{134217724}),
+            sexp(al_sym("=="), al_sym("mx"), int64_t{268435456})
+          )
+        ),
+        sexp(al_sym("tailcall"), "rt_prim_oob")
+      ),
+      sexp(
         al_sym("let*"),
         sexp(
           sexp(

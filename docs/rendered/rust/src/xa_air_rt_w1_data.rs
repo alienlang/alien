@@ -1127,6 +1127,19 @@ fn xa_air_rt_w1d_helper_part_01() -> Val {
             vec![sym("attrs"), sym("noreturn")],
             vec![sym("call-void"), "rt_restore_heap_regs"],
             vec![
+                sym("if"),
+                vec![
+                    sym("not"),
+                    vec![
+                        sym("or"),
+                        vec![sym("=="), sym("mx"), 33554432],
+                        vec![sym("=="), sym("mx"), 134217724],
+                        vec![sym("=="), sym("mx"), 268435456]
+                    ]
+                ],
+                vec![sym("tailcall"), "rt_prim_oob"]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![
