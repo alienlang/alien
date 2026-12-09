@@ -38,6 +38,12 @@ static void i8mm_commit_block(float acc_f[8][8][2], const int32x4_t acc_i[4][4],
 
 void ampk_dot_q8_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                  size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t t = 0; t < m; t++) {
+            for (size_t l = 0; l < 8u; l++) out[t * 8u + l] = 0.0f;
+        }
+        return;
+    }
     for (size_t t0 = 0; t0 < m; t0 += 8u) {
         size_t mt = (m - t0 < 8u) ? (m - t0) : 8u;
         if (mt == 1u) {
@@ -86,6 +92,12 @@ void ampk_dot_q8_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uin
 
 void ampk_dot_q4_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                  size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t t = 0; t < m; t++) {
+            for (size_t l = 0; l < 8u; l++) out[t * 8u + l] = 0.0f;
+        }
+        return;
+    }
     const uint8x16_t hi_mask = vdupq_n_u8(0xF0u);
     for (size_t t0 = 0; t0 < m; t0 += 8u) {
         size_t mt = (m - t0 < 8u) ? (m - t0) : 8u;
