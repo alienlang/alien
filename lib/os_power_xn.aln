@@ -422,7 +422,9 @@
              (gr2 (hc/hal-group reg2 grp)))
         (cond ((hc/halres-ok hr)
                (make-powerxnres xn pb reg2 pm (hc/hal-ok (ht/DvInt worker) 0) t (hc/halres-acts hr)))
-              ((fx= (hc/halgroup-state gr2) (hc/GS-QUARANTINING))
+              ((and (idp worker) (equal (hc/halres-code hr) "ERR_STATE")
+                    (fx= (hc/halgroup-state gr2) (hc/GS-QUARANTINING))
+                    (not (fx= (fxand (hc/halgroup-causes gr2) (fxshl 1 (hc/CAUSE-PLANNED))) 0)))
                ;; Fault detector already owns the fence; CAUSE-PLANNED was recorded without stealing ownership.
                (make-powerxnres xn pb reg2 pm (hc/hal-ok (ht/DvInt (hc/halgroup-owner gr2)) 0) t nil))
               (t (make-powerxnres xn pb reg2 pm (hc/hal-err 1 (hc/halres-code hr) 0) t nil))))))
