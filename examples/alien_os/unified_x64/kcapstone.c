@@ -56,8 +56,12 @@ static int g_multi_caller;
 static int g_init_slot = -1;
 static volatile int g_init_done;
 static volatile int g_init_exit_code;
+#ifdef CAPSTONE_W1_TESTS
 static int g_test_svc_ready_kill_slot = -1;
+static int g_test_svc_ready_post_store_kill_slot = -1;
 static int g_test_revoke_before_step3 = -1;
+static int g_test_spawn_parked = 0;
+#endif
 
 static struct cap_snapshot g_snaps[CAP_MAX_SNAPS];
 static struct reply_ticket g_tickets[REPLY_TICKET_CAP];
@@ -515,7 +519,11 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     p32(e, D_AFF, all);
     p64(e, D_CR3, m->cr3);
     dom_ctx_reset((unsigned)slot);
+#ifdef CAPSTONE_W1_TESTS
+    p32(e, D_STATE, g_test_spawn_parked ? DS_BLOCKED : DS_RUNNABLE);
+#else
     p32(e, D_STATE, DS_RUNNABLE);
+#endif
     spin_unlock_irqrestore(&sched_lock, rf);
     for (unsigned c = 1; c < ncpu; ++c) kick_cpu(c);
     return (i64)(((u64)slot << 52) | (new_gen & ((1ull << 52) - 1)));
@@ -916,7 +924,8 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
         return AOS_ESTALE;
     }
 
-    /* Wave-1 test hook (NEG-3c): inject Cut-1 death right between pre-check and Dekker store-then-recheck. */
+#ifdef CAPSTONE_W1_TESTS
+    /* Wave-1 test hook (NEG-3c, interleaving A): inject Cut-1 death BEFORE svc_ready = 1 store. */
     if (g_test_svc_ready_kill_slot >= 0) {
         unsigned ks = (unsigned)g_test_svc_ready_kill_slot;
         g_test_svc_ready_kill_slot = -1;
@@ -926,9 +935,23 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
         spin_unlock_irqrestore(&sched_lock, srf);
         prf = spin_lock_irqsave(&permit_lock);
     }
+#endif
 
     /* Dekker-style seq_cst store-then-recheck against concurrent Cut-1 death. */
     __atomic_store_n(&doms[d].svc_ready, 1, __ATOMIC_SEQ_CST);
+
+#ifdef CAPSTONE_W1_TESTS
+    /* Wave-1 test hook (NEG-3c, interleaving B): inject Cut-1 death AFTER svc_ready = 1 store and BEFORE recheck. */
+    if (g_test_svc_ready_post_store_kill_slot >= 0) {
+        unsigned ks = (unsigned)g_test_svc_ready_post_store_kill_slot;
+        g_test_svc_ready_post_store_kill_slot = -1;
+        spin_unlock_irqrestore(&permit_lock, prf);
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        cut1_end_locked(ks, END_FAULT, -1);
+        spin_unlock_irqrestore(&sched_lock, srf);
+        prf = spin_lock_irqsave(&permit_lock);
+    }
+#endif
     int post_ok = dom_is_live_slot(d) && __atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) == 1 &&
                   __atomic_load_n(&g_svc_inval_epoch, __ATOMIC_SEQ_CST) == ep0;
     for (u32 i = 0; post_ok && i < sd->dep_count && i < 4; ++i) {
@@ -1123,6 +1146,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         moved_pa = (u64)pa;
     }
 
+#ifdef CAPSTONE_W1_TESTS
     /* Wave-1 test hook (NEG-7D): revoke endpoint between Step-1 reservation and Step-3 commit. */
     if (g_test_revoke_before_step3 >= 0) {
         i64 rev_oid = g_test_revoke_before_step3;
@@ -1131,6 +1155,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         obj_revoke_all(objs, OBJS_LEN, rev_oid);
         spin_unlock_irqrestore(&permit_lock, rprf);
     }
+#endif
 
     /* Step 3: Post-tombstone cap_egress_allowed + live cap/ticket revalidation + atomic commit. */
     spin_lock(&prov_lock);
@@ -1288,6 +1313,15 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
     f[F_RDX] = is_reply ? 0 : out_tok;
 }
 
+/* Coupled FrameLock -> SchedLock wait transition with DS_DYING recheck (caller holds frame_lock + sched_lock). */
+static int ipc_wait_transition_sched_locked(unsigned d) {
+    u32 stv = g32(st, ST_DOM(d) + D_STATE);
+    if (stv != DS_RUNNING && stv != DS_RUNNABLE) return 0;
+    doms[d].ipc_wait = 1;
+    sched_set(st, ST_LEN, d, DS_BLOCKED);
+    return 1;
+}
+
 static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
     if (cap_obj_permit(d, f[F_RDI], AOS_R_RECV) != OBJ_DOM(d)) {
         f[F_RAX] = (u64)AOS_EPERM;
@@ -1379,17 +1413,7 @@ static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
 
     /* 3. Coupled FrameLock -> SchedLock wait handoff with DS_DYING recheck. */
     u64 srf = spin_lock_irqsave(&sched_lock);
-    u32 stv = g32(st, ST_DOM(d) + D_STATE);
-    if (stv != DS_RUNNING && stv != DS_RUNNABLE) {
-        resched_locked(f, c);
-        spin_unlock_irqrestore(&sched_lock, srf);
-        spin_unlock_irqrestore(&frame_lock, rf);
-        stop_if_idle_now(c);
-        return 1;
-    }
-    doms[d].ipc_wait = 1;
-    sched_set(st, ST_LEN, d, DS_BLOCKED);
-    f[F_RIP] -= 2;
+    if (ipc_wait_transition_sched_locked(d)) f[F_RIP] -= 2;
     resched_locked(f, c);
     spin_unlock_irqrestore(&sched_lock, srf);
     spin_unlock_irqrestore(&frame_lock, rf);
@@ -1606,7 +1630,9 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     return 1;
 }
 
+#ifdef CAPSTONE_W1_TESTS
 #include "kcapstone_w1_tests.inc"
+#endif
 
 /* ---- Boot Stage 1: full verified boot from AOSC -> AOSSLOT1 -> Ed25519 -> AOSU1 -> AOSB1 -> vdev_reset -> init ---- */
 _Noreturn void capstone_boot_stage1(void) {
@@ -1826,7 +1852,11 @@ _Noreturn void capstone_boot_stage1(void) {
     kv("multi", (u64)g_multi_caller);
     print("\n");
 
+#ifdef CAPSTONE_W1_TESTS
     if (bi->test_mode >= 132 && bi->test_mode <= 183) capstone_run_w1_test(bi->test_mode);
+#else
+    if (bi->test_mode >= 132 && bi->test_mode <= 183) boot_err("ERR_NOSYS", "test_mode_disabled");
+#endif
 
     /* 9. Spawn init (dom_id = 2) from verified non-DMA snapshot and run SMP scheduler + Cut-2 reaper! */
     i64 init_h = spawn_from_snapshot(DOM_INIT, -1);

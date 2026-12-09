@@ -24,8 +24,30 @@ static i64 fs_rpc(u64 page_va, uint16_t op, u16 plen, u64 op_id, u64 *out_page, 
     i64 sr = cap_sys_send(CAP_EP_FILES, cap_msg_req_env(op, plen, (uint16_t)(op_id & 0x3fffu)), page_va, 0, &tok);
     (void)sys2(SYS_MEM_UNMAP, page_va, 1);
     if (sr != 0) return sr;
-    u64 sgen = 0;
-    return cap_sys_recv(1, out_rdx, out_page, &sgen, out_rtok);
+    for (;;) {
+        u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
+        i64 rep = cap_sys_recv(1, &rdx, &pva, &sgen, &rtok);
+        if (rep < 0) continue;
+        u32 src_dom = (u32)(rdx >> 32);
+        if (rtok == tok && src_dom == DOM_KERNEL) {
+            if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            return -1;
+        }
+        if (rtok != tok || src_dom != DOM_FILES) {
+            if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            continue;
+        }
+        if (!pva) return -1;
+        const struct cap_ipc_env *renv = (const struct cap_ipc_env *)(uintptr_t)pva;
+        if (renv->magic != CAP_IPC_MAGIC_LE || renv->version != 1 || renv->opcode != op) {
+            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            return -1;
+        }
+        *out_page = pva;
+        *out_rdx = rdx;
+        *out_rtok = rtok;
+        return rep;
+    }
 }
 
 i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
@@ -83,12 +105,12 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
         if (fl != (i64)aosu1_svn || outcome != OUTCOME_CLEAN_NONE) return 16;
     }
 
-    /* 4. Check Space 3 "boot.log": create on fresh boot, read back directly on cold reboot. */
+    /* 4. Check Space 3 "boot.log": create on fresh boot, MUST already exist on cold reboot (hard fail if ENOENT). */
     u64 req_va = U_HEAP + 4096ull;
     static const char path_s[] = "boot.log";
     static const char data_s[] = "capstone-w1-boot-ok\n";
     u64 rep_va = 0, rdx = 0, rtok = 0;
-    u64 created_oid = 0, stat_sz = 0;
+    u64 created_oid = 0, stat_sz = 0, space3_objs = 0;
 
     if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 7;
     u8 *pl = (u8 *)(uintptr_t)(req_va + 72);
@@ -100,12 +122,15 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
     if (rep < 0 || !rep_va) return 7;
     u32 stat_err = (u32)((rep >> 16) & 0xffffu);
     if (stat_err == 0) {
+        const struct cap_ipc_env *senv = (const struct cap_ipc_env *)(uintptr_t)rep_va;
+        space3_objs = senv->arg1;
         created_oid = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 0);
         stat_sz = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 8);
         (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
-        if (stat_sz != 20ull) return 11;
+        if (created_oid != 1ull || stat_sz != 20ull) return 11;
     } else if (stat_err == CAP_ERR_ENOENT) {
         (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+        if (is_reboot) return 18; /* HARD FAILURE on cold reboot: boot.log MUST persist across reboot! */
         if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 7;
         pl = (u8 *)(uintptr_t)(req_va + 72);
         u_p64(pl, 0, 3ull); /* space_id = 3 */
@@ -120,7 +145,7 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
         created_oid = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 0);
         (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
 
-        /* 5. Verify OP_FS_STAT on newly created Space 3 "boot.log". */
+        /* 5. Verify OP_FS_STAT on newly created Space 3 "boot.log" and read real space3_objs count. */
         if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 9;
         pl = (u8 *)(uintptr_t)(req_va + 72);
         u_p64(pl, 0, 3ull);
@@ -129,6 +154,8 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
         u_memcpy(pl + 12, path_s, 8);
         rep = fs_rpc(req_va, OP_FS_STAT, 20u, 102ull, &rep_va, &rdx, &rtok);
         if (rep < 0 || ((rep >> 16) & 0xffffu) != 0 || !rep_va) return 10;
+        const struct cap_ipc_env *senv = (const struct cap_ipc_env *)(uintptr_t)rep_va;
+        space3_objs = senv->arg1;
         u64 stat_oid = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 0);
         stat_sz = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 8);
         (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
@@ -160,7 +187,7 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
     struct line ln = {.n = 0};
     l_str(&ln, "CAPSTONE_W1_OK");
     l_kv(&ln, "floor", fl);
-    l_kv(&ln, "space3_objs", 1);
+    l_kv(&ln, "space3_objs", (i64)space3_objs);
     l_kv(&ln, "oid", (i64)created_oid);
     l_kv(&ln, "bytes", (i64)stat_sz);
     l_kv(&ln, "reboot", is_reboot);
