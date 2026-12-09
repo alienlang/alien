@@ -483,6 +483,9 @@
                    (not (sg/log-filename-valid-p 1 "log-1152921504606846976.adml"))
                    (not (sg/log-filename-valid-p 1 "log-9999999999999999999.adml"))
                    (not (sg/log-filename-valid-p 1 "../log-1.adml"))
+                   (not (sg/log-filename-valid-p 1 "/../1.adml")) (not (sg/log-filename-valid-p 1 "LOG-1.adml"))
+                   (not (sg/log-filename-valid-p 7 "seg-7.adml")) (not (sg/log-filename-valid-p 1 "log-1.adms"))
+                   (not (sg/log-filename-valid-p 1 "log-1/../x"))
                    (not (sg/log-filename-valid-p 1 (cat "log-1" (bytes-byte 0) ".adml")))))
          (chk "valid log/cut boundary manifests round trip"
               (and (fx= (err-code (sg/admn-decode (ok-str (sg/admn-encode m-cutp1)))) 0)
@@ -500,7 +503,9 @@
                    (fx= (err-code (sg/admn-decode (reseal (put-u64 s-two 192 50)))) 11)
                    (fx= (err-code (sg/admn-decode (reseal (put-u64 s-two 192 150)))) 11)
                    (fx= (err-code (sg/admn-decode (reseal (set-byte s-base 60 0)))) 5)
-                   (fx= (err-code (sg/admn-decode (reseal (put-u64 s-base 64 5)))) 5)))
+                   (fx= (err-code (sg/admn-decode (reseal (put-u64 s-base 64 5)))) 5)
+                   (fx= (err-code (sg/admn-decode (reseal (set-byte (set-byte s-base 60 0) 60000 1)))) 5)
+                   (fx= (err-code (sg/admn-decode (reseal (set-byte (put-u64 s-base 64 5) 60000 1)))) 5)))
          (chk "admn-select generation boundaries (2^31, 2^32, 2^53, u60-max) and equal-gen bad-body fail-closed"
               (and (select-boundary-ok 2147483648)
                    (select-boundary-ok 4294967296)
