@@ -452,13 +452,11 @@
   ;; Generic fallback for bpp = 6, 8 (16-bit RGB/RGBA) and rare row-0 Average
   ;; ---------------------------------------------------------------------------
 
-  ;; Packs u8-vec row into strbuf using inline strbuf-push-u32! (zero temp strings).
+  ;; Packs u8-vec row into strbuf using u8-vec-u32-at + inline strbuf-push-u32! (zero temp strings).
   (def- u8-to-str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
     (cond
       ((fx<= (fx+ i 4) n)
-       (let ((w (fxor (fxor (u8-vec-ref v i) (fxshl (u8-vec-ref v (fx+ i 1)) 8))
-                      (fxor (fxshl (u8-vec-ref v (fx+ i 2)) 16) (fxshl (u8-vec-ref v (fx+ i 3)) 24)))))
-         (u8-to-str-loop v (fx+ i 4) n (strbuf-push-u32! sb w))))
+       (u8-to-str-loop v (fx+ i 4) n (strbuf-push-u32! sb (u8-vec-u32-at v i))))
       ((fx< i n) (u8-to-str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i))))
       (t (strbuf-to-str sb))))
 
