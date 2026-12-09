@@ -786,7 +786,7 @@
         (progn (print "[FAIL] tests/media/routing_scale_test.aln") (show (at r 1) (at r 2)) (list 1 0))))))
 
 ;; Runs the Wave 4A production-extracted rev15 (65,535 pairs) and builder-request hint assertions on lib/deflate.aln.
-;; Compiles w4_deflate_bench.aln directly with alien so custom ALIEN_BIN names and PATH-free environments both work.
+;; Compiles w4_deflate_bench.aln directly with alien so custom ALIEN_BIN names work without build/ on PATH.
 (def- w4-prod-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((wdir (sh/path-join tmp "w4prod"))
          (_ (sh/mkdir-p wdir))
