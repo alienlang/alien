@@ -637,7 +637,7 @@ export function xalXmeLoadFstats(entries: readonly unknown[], secret: string, id
 
 /** Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear. */
 export function xalUprePath(cacheDir: string, compKey: string, idx: bigint, srcSha: string, mayMac: boolean): string {
-  const parts = (al_truthy(mayMac) ? [compKey, "xpu2", al_str(idx), srcSha] : [compKey, "xpu2", srcSha]);
+  const parts = (al_truthy(mayMac) ? [compKey, "xpu3", al_str(idx), srcSha] : [compKey, "xpu3", srcSha]);
   return xalPathJoin(cacheDir, ("xpu_" + xalSha256MultiHex(parts) + ".xpu"));
 }
 
@@ -921,7 +921,7 @@ export function xalFormatSexpLines(xs: unknown, acc: unknown): string {
 export function xalUpreLoadMerge(entries: unknown, secret: unknown, tmap: unknown, mseen: unknown, modsRev: unknown, macseen: unknown, itemsRev: unknown, pubSet: unknown, extSet: unknown, hasExp: unknown, needFull: unknown): unknown {
   if ((entries === null)) {
     const typesList = ((al_len(tmap) === 0n) ? null : xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, null));
-    const hitPub = (al_truthy(hasExp) ? xalUpreRefsHitPubP(mapKeys(extSet), pubSet) : null);
+    const hitPub = xalUpreRefsHitPubP(mapKeys(extSet), pubSet);
     if ((al_truthy(needFull) || al_truthy(hitPub))) {
       return [sym("full"), "", null];
     } else if ((!al_truthy(hasExp))) {

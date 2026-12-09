@@ -793,7 +793,7 @@ func xalXmeLoadFstats(entries []any, secret string, idx int64, pathsRev XalStrli
 
 // Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 func xalUprePath(cacheDir string, compKey string, idx int64, srcSha string, mayMac bool) string {
-	parts := func() any { if alTruthy(mayMac) { return []any{compKey, "xpu2", alStr(idx), srcSha} }; return []any{compKey, "xpu2", srcSha} }()
+	parts := func() any { if alTruthy(mayMac) { return []any{compKey, "xpu3", alStr(idx), srcSha} }; return []any{compKey, "xpu3", srcSha} }()
 	return xalPathJoin(cacheDir, alCat("xpu_", xalSha256MultiHex(parts), ".xpu"))
 }
 
@@ -1111,7 +1111,7 @@ func xalFormatSexpLines(xs any, acc any) string {
 func xalUpreLoadMerge(entries any, secret any, tmap any, mseen any, modsRev any, macseen any, itemsRev any, pubSet any, extSet any, hasExp any, needFull any) (any, any, any) {
 	if (entries == nil) {
 		typesList := func() any { if (alLen(tmap) == 0) { return nil }; return xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, nil) }()
-		hitPub := alAnd(hasExp, func() any { return xalUpreRefsHitPubP(mapKeys(extSet), pubSet) })
+		hitPub := xalUpreRefsHitPubP(mapKeys(extSet), pubSet)
 		if (alTruthy(needFull) || alTruthy(hitPub)) {
 			return alSym("full"), "", nil
 		} else if (!alTruthy(hasExp)) {
