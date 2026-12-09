@@ -819,8 +819,9 @@
     (or (fx>= i (len b)) (and (fx= (byte b i) v) (all-byte-p b (fx+ i 1) v))))
 
   ;; Scan one slot of block blk on backend be. Writable erase-qualified backends require the physical is-range-blank
-  ;; certificate; read-only or non-erase-qualified backends (T0/T1, Section 6.6) read the full slot stride and apply
-  ;; the erased-looking observation across all stride bytes without calling is-range-blank (and never publish).
+  ;; certificate and read the full slot stride so ECC faults anywhere in [0..stride) classify UNKNOWN (matching AlienFS
+  ;; os_fs_log); read-only or non-erase-qualified backends (T0/T1, Section 6.6) read the full slot stride and apply the
+  ;; erased-looking observation across all stride bytes without calling is-range-blank (and never publish).
   (def- scan-one-slot ((be BootBackend) (st any) (blk i64) (idx i64)) -> SlotRead
     (let* ((g (bootbackend-geom be)) (stride (bootgeom-stride g)) (off (bpk-slot-off g blk idx)))
       (if (and (bootbackend-writable be) (bootbackend-erase-evidence-ok be))
@@ -828,8 +829,10 @@
             (cond
               ((res/err-p br) (make-slotread 2 ""))
               ((res/ok-val br) (make-slotread 0 ""))
-              (t (let ((rd ((bootbackend-read-slice be) st off 128)))
-                   (if (and (res/ok-p rd) (fx= (len (res/ok-val rd)) 128)) (make-slotread 1 (res/ok-val rd)) (make-slotread 2 ""))))))
+              (t (let ((rd ((bootbackend-read-slice be) st off stride)))
+                   (if (and (res/ok-p rd) (fx= (len (res/ok-val rd)) stride))
+                       (make-slotread 1 (sub (res/ok-val rd) 0 128))
+                     (make-slotread 2 ""))))))
         (let ((rd ((bootbackend-read-slice be) st off stride)))
           (cond
             ((or (res/err-p rd) (not (fx= (len (res/ok-val rd)) stride))) (make-slotread 2 ""))
@@ -877,8 +880,10 @@
         ((fx= k (BPK-OP-READBACK))
          (if (not (fx= (len (bootop-bytes o)) 128))
              (cons st (cons 0 (sys/os-err "ERR_ARG" "AOSC readback bytes must be 128 B")))
-           (let ((r ((bootbackend-read-slice be) st off 128)))
-             (if (and (res/ok-p r) (equal (res/ok-val r) (bootop-bytes o))) (cons st (cons 1 ""))
+           (let* ((stride (bootgeom-stride g)) (r ((bootbackend-read-slice be) st off stride)))
+             (if (and (res/ok-p r) (fx= (len (res/ok-val r)) stride)
+                      (equal (sub (res/ok-val r) 0 128) (bootop-bytes o)))
+                 (cons st (cons 1 ""))
                (cons st (cons 0 (if (res/err-p r) (res/err-err r) "readback byte mismatch")))))))
         ((fx= k (BPK-OP-BLANK))
          (let ((r ((bootbackend-is-range-blank be) st off (bootgeom-block-size g))))
@@ -912,8 +917,9 @@
       (cond
         ((fx= res 2) (make-execresult st1 (BPK-EXEC-DUAL) done nil rec ""))
         ((fx= res 1)
-         (let* ((post (bpk-exec-scan be st1))
-                (fr (or is-reset saw-unk (fx= (selection-row (scansnap-sel post)) 1))))
+         (let* ((post (bpk-exec-scan be st1)) (psel (scansnap-sel post))
+                (fr (or is-reset saw-unk (fx= (selection-row psel) 1) (not (bpk-predecessor-ok-p psel rec))
+                        (selection-reset psel))))
            (make-execresult st1 (if fr (BPK-EXEC-SINGLE-FROZEN) (BPK-EXEC-SINGLE)) done fr rec err)))
         (t (make-execresult st1 (BPK-EXEC-NONE) done t (bpk-no-record) err)))))
 
@@ -934,6 +940,9 @@
            ((not (bpk-predecessor-ok-p sel prev))
             (make-execresult st (BPK-EXEC-NONE) 0 (or frozen (scansnap-frozen snap)) (bpk-no-record)
                              (sys/os-err "ERR_STATE" "AOSC predecessor is no longer selected")))
+           ((selection-reset sel)
+            (make-execresult st (BPK-EXEC-NONE) 0 (or frozen (scansnap-frozen snap)) (bpk-no-record)
+                             (sys/os-err "ERR_STATE" "AOSC selection runs BCB-RESET first")))
            (t (make-execresult st (BPK-EXEC-NOOP) 0 (or frozen (scansnap-frozen snap)) prev "")))))
       ((or frozen (not (bootbackend-writable be)) (not (bootbackend-erase-evidence-ok be)))
        (make-execresult st (BPK-EXEC-NONE) 0 t (bpk-no-record) (sys/os-err "ERR_STATE" "AOSC writes are frozen or unavailable")))
@@ -1137,11 +1146,16 @@
         ((and (fx= act 1) okb (fx= (bootcontrol-state-b r) (BPK-ST-GOOD))) rot-b)
         (t ""))))
 
+  ;; True when d is a valid non-zero 32-byte anchor digest.
+  (def- digest-ok-p ((d str)) -> bool
+    (and (fx= (len d) 32) (not (all-zero-p d))))
+
   ;; Classify one anchor copy digest against hw-epoch, hw-aost1 and res-aost1.
   (def- copy-state ((hw-epoch i64) (hw-aost1 str) (copy str) (res-aost1 str)) -> i64
     (cond
-      ((and (fx>= hw-epoch 2) (fx= (len hw-aost1) 32) (equal copy hw-aost1)) (BPK-ANC-MATCH))
-      ((and (fx= (len res-aost1) 32) (not (all-zero-p res-aost1)) (equal copy res-aost1)) (BPK-ANC-RESERVED))
+      ((and (fx>= hw-epoch 2) (fx<= hw-epoch (ba/BA-MAX-U32)) (digest-ok-p hw-aost1) (equal copy hw-aost1))
+       (BPK-ANC-MATCH))
+      ((and (digest-ok-p res-aost1) (equal copy res-aost1)) (BPK-ANC-RESERVED))
       (t (BPK-ANC-FREE))))
 
   ;; Compute per-copy anchor states (st-a . st-b) from Section 7.4: at epoch 1 no copy is matching; if both copies
@@ -1154,15 +1168,20 @@
 
   ;; Evaluate the Section 7.4 anchor-copy planner table for R0 (epoch >= 2 repair of committed set) and W0 (writing a
   ;; prepared rotation set prep-aost1, or "" when no rotation is being prepared). Fails closed (empty R0, W0 refused)
-  ;; for hw-epoch < 1 or a malformed hw-aost1 at epoch >= 2. Callers re-evaluate after every committed R0 or W0 unit;
-  ;; W0 returns BPK-ANC-WAIT-R0 whenever an R0 repair is still pending ahead of an actionable W0 write (Section 7.4).
-  ;; At epoch 1, once a reservation ends, stateless re-evaluation reaches (free, free) and selects copy A (safe because
-  ;; both copies are free and no copy matches at epoch 1).
+  ;; for hw-epoch outside 1..BA-MAX-U32, a malformed/all-zero hw-aost1 at epoch >= 2, malformed non-empty res-aost1 or
+  ;; prep-aost1, or prep-aost1 duplicating hw-aost1 at epoch >= 2. Callers re-evaluate after every committed R0 or W0
+  ;; unit; W0 returns BPK-ANC-WAIT-R0 whenever an R0 repair is still pending ahead of an actionable W0 write (Section
+  ;; 7.4). At epoch 1, once a reservation ends, stateless re-evaluation reaches (free, free) and selects copy A (safe
+  ;; because both copies are free and no copy matches at epoch 1).
   (def bpk-anchor-plan ((hw-epoch i64) (hw-aost1 str) (copy-a str) (copy-b str) (res-aost1 str) (prep-aost1 str)) -> AnchorPlan
-    (if (or (fx< hw-epoch 1) (and (fx>= hw-epoch 2) (not (fx= (len hw-aost1) 32))))
+    (if (or (fx< hw-epoch 1) (fx> hw-epoch (ba/BA-MAX-U32))
+            (and (fx>= hw-epoch 2) (not (digest-ok-p hw-aost1)))
+            (and (not (equal res-aost1 "")) (not (digest-ok-p res-aost1)))
+            (and (not (equal prep-aost1 ""))
+                 (or (not (digest-ok-p prep-aost1)) (and (fx>= hw-epoch 2) (equal prep-aost1 hw-aost1)))))
         (make-anchorplan (BPK-ANC-FREE) (BPK-ANC-FREE) nil (BPK-ANC-REFUSED))
       (let* ((sts (bpk-anchor-states hw-epoch hw-aost1 copy-a copy-b res-aost1))
-             (sa (car sts)) (sb (cdr sts)) (want-w0 (and (fx= (len prep-aost1) 32) (not (all-zero-p prep-aost1))))
+             (sa (car sts)) (sb (cdr sts)) (want-w0 (not (equal prep-aost1 "")))
              (m (BPK-ANC-MATCH)) (f (BPK-ANC-FREE)) (rv (BPK-ANC-RESERVED))
              (r0 (cond
                    ((fx< hw-epoch 2) nil)
