@@ -1056,11 +1056,14 @@
       (match pr
         ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c (s/DW-I61-MIN) hi))
         ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c (s/DW-I61-MIN) hi))
-        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c (s/DW-I61-MIN) (fx- hi 1)))
-        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c (s/DW-I61-MIN) (fx- hi 1)))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI32 hi)))
+         (if (fx<= hi (s/DW-I61-MIN)) nil (vec c (s/DW-I61-MIN) (fx- hi 1))))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI64 hi)))
+         (if (fx<= hi (s/DW-I61-MIN)) nil (vec c (s/DW-I61-MIN) (fx- hi 1))))
         ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c lo (s/DW-I61-MAX)))
         ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI64 lo))) (vec c lo (s/DW-I61-MAX)))
-        ((p/PredCmp p/CmpGt (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c (fx+ lo 1) (s/DW-I61-MAX)))
+        ((p/PredCmp p/CmpGt (p/ExprCol c) (p/ExprLit (s/DwValI32 lo)))
+         (if (fx>= lo (s/DW-I61-MAX)) nil (vec c (fx+ lo 1) (s/DW-I61-MAX))))
         ((p/PredCmp p/CmpEq (p/ExprCol c) (p/ExprLit (s/DwValI32 v))) (vec c v v))
         ((p/PredBetween (p/ExprCol c) (p/ExprLit (s/DwValI32 lo)) (p/ExprLit (s/DwValI32 hi))) (vec c lo hi))
         ((p/PredBetween (p/ExprCol c) (p/ExprLit (s/DwValI64 lo)) (p/ExprLit (s/DwValI64 hi))) (vec c lo hi))
@@ -1072,10 +1075,10 @@
          (if (fx= c1 c2) (vec c1 lo hi) nil))
         ((p/PredAnd (p/PredCmp p/CmpGe (p/ExprCol c1) (p/ExprLit (s/DwValI32 lo)))
                     (p/PredCmp p/CmpLt (p/ExprCol c2) (p/ExprLit (s/DwValI32 hi))))
-         (if (fx= c1 c2) (vec c1 lo (fx- hi 1)) nil))
+         (if (and (fx= c1 c2) (fx> hi (s/DW-I61-MIN))) (vec c1 lo (fx- hi 1)) nil))
         ((p/PredAnd (p/PredCmp p/CmpGe (p/ExprCol c1) (p/ExprLit (s/DwValI64 lo)))
                     (p/PredCmp p/CmpLt (p/ExprCol c2) (p/ExprLit (s/DwValI64 hi))))
-         (if (fx= c1 c2) (vec c1 lo (fx- hi 1)) nil))
+         (if (and (fx= c1 c2) (fx> hi (s/DW-I61-MIN))) (vec c1 lo (fx- hi 1)) nil))
         (_ nil))))
 
   ;; Match (1.0 - col) expression -> col index, or nil.
@@ -1177,7 +1180,7 @@
                 (if (or (null b0) (null b1)) nil
                   (let* ((lo0 (car b0)) (sp0 (fx+ (fx- (cdr b0) lo0) 1))
                          (lo1 (car b1)) (sp1 (fx+ (fx- (cdr b1) lo1) 1)))
-                    (if (or (fx<= sp0 0) (fx<= sp1 0) (fx> sp0 65536) (fx> sp1 65536) (fx> (fx* sp0 sp1) 65536))
+                    (if (or (fx<= sp0 0) (fx<= sp1 0) (fx> sp0 4096) (fx> sp1 4096) (fx> (fx* sp0 sp1) 4096))
                       nil
                       (let ((am (match-dq1-aggs sc aggs 0 (pvec-len aggs) -1 -1 -1 -1 (i64-vec-make (pvec-len aggs) 0))))
                         (if (null am) nil
@@ -1280,8 +1283,10 @@
   ;; Run one RG ri directly on inflated i32-vec/f64-vec for DirectQ1Plan; returns nil on non-PLAIN or lying-footer hit.
   (def- dq1-one-rg ((sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64) (wt WkTask) (ri i64)) -> (? DirectQ1Acc)
     (let* ((rows (i64-vec-ref (wktask-rg-rows wt) ri))
-           (lo0 (directq1plan-min0 dq)) (sp0 (directq1plan-span0 dq))
-           (lo1 (directq1plan-min1 dq)) (sp1 (directq1plan-span1 dq))
+           (lo0 (directq1plan-min0 dq))
+           (sp0 (directq1plan-span0 dq))
+           (lo1 (directq1plan-min1 dq))
+           (sp1 (directq1plan-span1 dq))
            (sp (fx* sp0 sp1))
            (vg0 (inflate-wk-i32 sc wt pos-map n-cols ri (directq1plan-g0 dq)))
            (vg1 (if (null vg0) nil (inflate-wk-i32 sc wt pos-map n-cols ri (directq1plan-g1 dq)))))
@@ -1293,11 +1298,13 @@
                (ve (if (null vq) nil (inflate-wk-f64 sc wt pos-map n-cols ri (directq1plan-c-ep dq))))
                (vd (if (null ve) nil (inflate-wk-f64 sc wt pos-map n-cols ri (directq1plan-c-disc dq))))
                (vt (if (null vd) nil (inflate-wk-f64 sc wt pos-map n-cols ri (directq1plan-c-tax dq)))))
-          (if (or (null vq) (null ve) (null vd) (null vt)) nil
+          (if (or (null vq) (null ve) (null vd) (null vt))
+            nil
             (let* ((fc (directq1plan-fcol dq))
                    (need-f (and (fx>= fc 0) (not (wk-col-elided-p wt pos-map n-cols ri fc))))
                    (vf (if need-f (inflate-wk-i32 sc wt pos-map n-cols ri fc) nil)))
-              (if (and need-f (null vf)) nil
+              (if (and need-f (null vf))
+                nil
                 (let (((cs !i64-vec) (i64-vec-make (fxshl sp 1) 0))
                       ((prices !f64-vec) (f64-vec-make (fxshl sp 2) 0.0)))
                   (cond
@@ -1308,13 +1315,16 @@
                     (t
                      (dq1-all-gen-lp vg0 vg1 vq ve vd vt lo0 lo1 sp1 0 rows cs prices)))))))))))
 
-  ;; Worker loop for DirectQ1Plan across assigned RGs [ri..nr).
+  ;; Worker loop for DirectQ1Plan folding each RG into one running DirectQ1Acc (O(1) RAM <= 384 KiB/worker!).
   (def- wk-direct-q1-lp ((sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64)
-                         (wt WkTask) (ri i64) (nr i64) (accs (list DirectQ1Acc))) -> (? DirectQ1Acc)
-    (if (fx>= ri nr)
-      (dq1-merge-accs (fx* (directq1plan-span0 dq) (directq1plan-span1 dq)) (reverse accs))
-      (let ((a1 (dq1-one-rg sc dq pos-map n-cols wt ri)))
-        (if (null a1) nil (wk-direct-q1-lp sc dq pos-map n-cols wt (fx+ ri 1) nr (cons a1 accs))))))
+                         (wt WkTask) (ri i64) (nr i64) (acc (? DirectQ1Acc))) -> (? DirectQ1Acc)
+    (let ((sp (fx* (directq1plan-span0 dq) (directq1plan-span1 dq))))
+      (if (fx>= ri nr)
+        (if (null acc) (make-directq1acc (i64-vec-make (fxshl sp 1) 0) (f64-vec-make (fxshl sp 2) 0.0)) acc)
+        (let ((a1 (dq1-one-rg sc dq pos-map n-cols wt ri)))
+          (if (null a1) nil
+            (let ((next-acc (if (null acc) a1 (dq1-merge-accs sp (list acc a1)))))
+              (wk-direct-q1-lp sc dq pos-map n-cols wt (fx+ ri 1) nr next-acc)))))))
 
   ;; Box aggregate values of one non-empty DirectQ1Acc slot sl.
   (def- dq1-box-aggs ((ks i64-vec) (i i64) (na i64) (sl i64) (c0 i64) (acc DirectQ1Acc) (row (pvec s/DwVal))) -> (pvec s/DwVal)
@@ -1351,13 +1361,15 @@
   ;; Execute DirectQ1Plan across workers; returns nil if any worker declined so caller falls back to D2Q1Plan.
   (def- run-direct-q1-rows ((w i64) (sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64)
                             (tasks (list WkTask))) -> (? (list (pvec s/DwVal))) !actors
-    (let* ((wres (if (fx<= w 1)
+    (let* ((sp (fx* (directq1plan-span0 dq) (directq1plan-span1 dq)))
+           (wres (if (fx<= w 1)
                    (list (wk-direct-q1-lp sc dq pos-map n-cols (car tasks) 0 (pvec-len (wktask-rgs (car tasks))) nil))
-                   (pmap (lambda ((wt WkTask)) (wk-direct-q1-lp sc dq pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) nil)) tasks)))
+                   (pmap (lambda ((wt WkTask))
+                           (wk-direct-q1-lp sc dq pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) nil))
+                         tasks)))
            (accs (collect-dq1-accs wres nil)))
       (if (null accs) nil
-        (let ((sp (fx* (directq1plan-span0 dq) (directq1plan-span1 dq))))
-          (dq1-finalize dq (dq1-merge-accs sp accs) 0 sp nil)))))
+        (dq1-finalize dq (dq1-merge-accs sp accs) 0 sp nil))))
 
   ;; Direct-on-page plan for Q6 (kind=0) and Range+Count+M1M (kind=1) global scalar aggs.
   (struct DirectGlobPlan
@@ -1413,13 +1425,15 @@
         ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit v))
          (if (and (dw-i32-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) c)))
                   (match v ((s/DwValI32 _) t) ((s/DwValI64 _) t) (_ nil)))
-           (let ((x (fx- (match v ((s/DwValI32 z) z) ((s/DwValI64 z) z) (_ 0)) 1)))
-             (cond
-               ((fx= fc0 c)
-                (match-q6-preds sc (cdr ps) ce cd fc0 lo0 (if (fx< x hi0) x hi0) dlo dhi has-dlo has-dhi fc2 qhi))
-               ((or (fx< fc2 0) (fx= fc2 c))
-                (match-q6-preds sc (cdr ps) ce cd fc0 lo0 hi0 dlo dhi has-dlo has-dhi c (if (fx< x qhi) x qhi)))
-               (t nil)))
+           (let ((raw-x (match v ((s/DwValI32 z) z) ((s/DwValI64 z) z) (_ 0))))
+             (if (fx<= raw-x (s/DW-I61-MIN)) nil
+               (let ((x (fx- raw-x 1)))
+                 (cond
+                   ((fx= fc0 c)
+                    (match-q6-preds sc (cdr ps) ce cd fc0 lo0 (if (fx< x hi0) x hi0) dlo dhi has-dlo has-dhi fc2 qhi))
+                   ((or (fx< fc2 0) (fx= fc2 c))
+                    (match-q6-preds sc (cdr ps) ce cd fc0 lo0 hi0 dlo dhi has-dlo has-dhi c (if (fx< x qhi) x qhi)))
+                   (t nil)))))
            nil))
         (_ nil))))
 
