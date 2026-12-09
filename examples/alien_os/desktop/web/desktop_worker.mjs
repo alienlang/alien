@@ -6,6 +6,8 @@
 
 const ALLOWED_FN_IMPORTS = new Set(['port_exec', 'port_read', 'port_wait']);
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
+const MAX_WORKER_PAGES_CEIL = 4096;
 
 function readLebU32(bytes, offset, end) {
   let v = 0;
@@ -26,17 +28,24 @@ function readLebU32(bytes, offset, end) {
 function readStr(bytes, offset, end) {
   const [n, p0] = readLebU32(bytes, offset, end);
   if (p0 + n > end) throw new Error('ERR_CORRUPT: truncated wasm string');
-  const s = new TextDecoder().decode(bytes.subarray(p0, p0 + n));
+  const s = UTF8_STRICT.decode(bytes.subarray(p0, p0 + n));
   return [s, p0 + n];
 }
 
 // Strict Section 10.1 binary certificate check on a Worker Wasm module before instantiation.
-// Refuses: bad magic/version, defined memory (section 5), shared/unbounded/memory64/custom-flag
-// memory (requires flags === 0x01 exactly), >1 memory import, duplicate port imports, out-of-range
-// page limits, section overruns, and any import outside env.{port_exec, port_read, port_wait, memory}.
+// Refuses: non-buffer inputs, bad magic/version, invalid/duplicate sections, defined memory
+// (section 5), shared/unbounded/memory64/custom-flag memory (requires flags === 0x01 exactly),
+// >1 memory import, duplicate port imports, out-of-range page limits, section overruns, invalid
+// UTF-8 names, and any import outside env.{port_exec, port_read, port_wait, memory}.
 export function validateWorkerWasmSchema(rawBytes, opts = {}) {
+  if (!(rawBytes instanceof Uint8Array) && !(rawBytes instanceof ArrayBuffer)) {
+    return { ok: false, code: 'ERR_CORRUPT', detail: 'wasm module must be Uint8Array or ArrayBuffer' };
+  }
   const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-  const maxAllowedPages = Number.isInteger(opts.maxPages) ? opts.maxPages : 4096;
+  const maxAllowedPages = opts.maxPages === undefined ? MAX_WORKER_PAGES_CEIL : opts.maxPages;
+  if (!Number.isInteger(maxAllowedPages) || maxAllowedPages < 1 || maxAllowedPages > MAX_WORKER_PAGES_CEIL) {
+    return { ok: false, code: 'ERR_RIGHTS', detail: `invalid maxPages ceiling ${maxAllowedPages} (must be 1..${MAX_WORKER_PAGES_CEIL})` };
+  }
   const requireAllPorts = opts.requireAllPorts !== false;
   if (
     bytes.length < 8 ||
@@ -51,18 +60,27 @@ export function validateWorkerWasmSchema(rawBytes, opts = {}) {
   let memMax = 0;
   let definedMemories = 0;
   const fnImports = new Set();
+  const seenSections = new Set();
 
   try {
     while (pos < bytes.length) {
       const id = bytes[pos++];
+      if (id > 13) {
+        return { ok: false, code: 'ERR_CORRUPT', detail: `invalid wasm section id ${id}` };
+      }
+      if (id !== 0) {
+        if (seenSections.has(id)) {
+          return { ok: false, code: 'ERR_CORRUPT', detail: `duplicate wasm section id ${id}` };
+        }
+        seenSections.add(id);
+      }
       const [sz, bodyStart] = readLebU32(bytes, pos, bytes.length);
       const bodyEnd = bodyStart + sz;
       if (bodyEnd > bytes.length) {
         return { ok: false, code: 'ERR_CORRUPT', detail: 'truncated wasm section' };
       }
       if (id === 5) {
-        const [cnt] = readLebU32(bytes, bodyStart, bodyEnd);
-        definedMemories += cnt;
+        return { ok: false, code: 'ERR_RIGHTS', detail: 'Worker module defines its own memory (Section 5 forbidden)' };
       } else if (id === 2) {
         const [count, p1] = readLebU32(bytes, bodyStart, bodyEnd);
         let p = p1;
@@ -164,35 +182,45 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
       }
       bootStarted = true;
       try {
-        const bytes = new Uint8Array(msg.wasmBytes);
+        if (!(msg.wasmBytes instanceof ArrayBuffer) && !(msg.wasmBytes instanceof Uint8Array)) {
+          self.postMessage({ type: 'boot_err', code: 'ERR_CORRUPT', detail: 'wasmBytes must be ArrayBuffer or Uint8Array' });
+          return;
+        }
+        const bytes = msg.wasmBytes instanceof Uint8Array ? msg.wasmBytes : new Uint8Array(msg.wasmBytes);
         const actualCid = await sha256Hex(bytes);
         if (!verifyExpectedCid(msg.expectedCid, actualCid)) {
           self.postMessage({ type: 'boot_err', code: 'ERR_CORRUPT', detail: 'missing, malformed or mismatched module CID' });
           return;
         }
+        const reqMaxPages = msg.maxPages === undefined ? 512 : msg.maxPages;
         const check = validateWorkerWasmSchema(bytes, {
-          maxPages: Number.isInteger(msg.maxPages) ? msg.maxPages : 512,
+          maxPages: reqMaxPages,
           requireAllPorts: true,
         });
         if (!check.ok) {
           self.postMessage({ type: 'boot_err', code: check.code, detail: check.detail });
           return;
         }
-        memory = new WebAssembly.Memory({ initial: check.memMin, maximum: check.memMax });
+        const mem = new WebAssembly.Memory({ initial: check.memMin, maximum: check.memMax });
         const env = {
-          memory,
+          memory: mem,
           port_exec: (op, arg) => BigInt(op) * 10n + BigInt(arg),
           port_read: (slot) => BigInt(slot) + 1n,
           port_wait: (ms) => BigInt(ms),
         };
         const res = await WebAssembly.instantiate(bytes, { env });
-        instance = res.instance;
-        boundPrincipal = { dom: msg.dom, gen: msg.gen, ep: msg.ep };
-        if (typeof instance.exports.alien_lib_init === 'function') {
-          instance.exports.alien_lib_init();
+        const inst = res.instance;
+        if (typeof inst.exports.alien_lib_init === 'function') {
+          inst.exports.alien_lib_init();
         }
+        memory = mem;
+        instance = inst;
+        boundPrincipal = { dom: msg.dom, gen: msg.gen, ep: msg.ep };
         self.postMessage({ type: 'boot_ok', cid: actualCid, memMin: check.memMin, memMax: check.memMax });
       } catch (err) {
+        instance = null;
+        memory = null;
+        boundPrincipal = null;
         self.postMessage({ type: 'boot_err', code: 'ERR_STATE', detail: String(err && err.message ? err.message : err) });
       }
       return;
@@ -201,8 +229,12 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
     if (msg.type === 'step' && instance) {
       const w = Number.isSafeInteger(msg.w) ? BigInt(msg.w) : 390n;
       const h = Number.isSafeInteger(msg.h) ? BigInt(msg.h) : 844n;
-      const out = typeof instance.exports.worker_step === 'function' ? Number(instance.exports.worker_step(w, h)) : 0;
-      self.postMessage({ type: 'step_ok', result: out, principal: boundPrincipal });
+      try {
+        const out = typeof instance.exports.worker_step === 'function' ? Number(instance.exports.worker_step(w, h)) : 0;
+        self.postMessage({ type: 'step_ok', result: out, principal: boundPrincipal });
+      } catch (err) {
+        self.postMessage({ type: 'step_err', code: 'ERR_TRAP', detail: String(err && err.message ? err.message : err), principal: boundPrincipal });
+      }
       return;
     }
 
@@ -234,13 +266,20 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
         self.postMessage({ type: 'move_ack', kind: 'scrub_and_drop', return_move_id: moveId, bytes: 0, principal: boundPrincipal });
         return;
       }
-      const ptr = alloc(byteLen);
-      if (ptr <= 0 || ptr + byteLen > memory.buffer.byteLength) {
+      let ptr = 0;
+      try {
+        ptr = alloc(byteLen);
+        if (ptr <= 0 || ptr + byteLen > memory.buffer.byteLength) {
+          scrubNow();
+          self.postMessage({ type: 'move_ack', kind: 'scrub_and_drop', return_move_id: moveId, bytes: 0, principal: boundPrincipal });
+          return;
+        }
+        new Uint8Array(memory.buffer, ptr, byteLen).set(src);
+      } catch (_) {
         scrubNow();
         self.postMessage({ type: 'move_ack', kind: 'scrub_and_drop', return_move_id: moveId, bytes: 0, principal: boundPrincipal });
         return;
       }
-      new Uint8Array(memory.buffer, ptr, byteLen).set(src);
       scrubNow();
       self.postMessage({ type: 'move_ack', kind: 'copy_and_drop', return_move_id: moveId, bytes: byteLen, dest_ptr: ptr, principal: boundPrincipal });
     }

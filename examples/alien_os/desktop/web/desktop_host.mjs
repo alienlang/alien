@@ -20,6 +20,7 @@ const TE = new TextEncoder();
 const TD = new TextDecoder();
 const MAX_EVENT_RING = 256;
 const MOUSE_BIT_TO_DOM_BUTTON = [0, 2, 1, 3, 4];
+const VALID_FRAME_CLASSES = new Set(['ordinary', 'lock', 'neutral', 'emergency', 'teardown']);
 
 export function isSafeInt(v) {
   return typeof v === 'number' && Number.isSafeInteger(v);
@@ -47,6 +48,9 @@ export class WasmDesktopKernel {
   }
 
   static async fromBytes(wasmBytes) {
+    if (!(wasmBytes instanceof Uint8Array) && !(wasmBytes instanceof ArrayBuffer)) {
+      throw new Error('ERR_CORRUPT: desktop kernel wasm must be Uint8Array or ArrayBuffer');
+    }
     const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
     const mod = await WebAssembly.compile(bytes);
     if (WebAssembly.Module.imports(mod).length !== 0) {
@@ -86,13 +90,14 @@ export class WasmDesktopKernel {
   }
 
   boot(bootId, opts = {}) {
-    const nonceBytes = new Uint8Array(32);
-    if (typeof globalThis.crypto?.getRandomValues === 'function') {
-      globalThis.crypto.getRandomValues(nonceBytes);
+    if (typeof globalThis.crypto?.getRandomValues !== 'function') {
+      throw new Error('ERR_STATE: crypto.getRandomValues is required for boot host_nonce');
     }
+    const nonceBytes = new Uint8Array(32);
+    globalThis.crypto.getRandomValues(nonceBytes);
     const hostNonce = [...nonceBytes].map((b) => b.toString(16).padStart(2, '0')).join('');
     const man = TE.encode(JSON.stringify({
-      w: isSafeInt(opts.w) ? opts.w : 390,
+      w: isSafeInt(opts.w) ? opts.w : 512,
       h: isSafeInt(opts.h) ? opts.h : 300,
       now_ms: isSafeInt(opts.now_ms) ? opts.now_ms : 1000,
       framed_ro: Boolean(opts.framed_ro),
@@ -122,7 +127,7 @@ export class WasmDesktopKernel {
     } finally {
       this.e.alien_wasm_free(rp);
     }
-    if (rid < 0n) return { ok: false, code: `ERR_WIRE_${Number(rid)}` };
+    if (rid <= 0n) return { ok: false, code: `ERR_WIRE_${Number(rid)}` };
     const out = this._readBytes((p, c) => this.e.os_k_read(rid, p, BigInt(c)));
     return JSON.parse(TD.decode(out));
   }
@@ -132,6 +137,9 @@ export class WasmDesktopKernel {
   }
 
   readFramebufferRgba(w, h) {
+    if (!isSafeInt(w) || !isSafeInt(h) || w <= 0 || h <= 0) {
+      throw new Error('ERR_ARG: invalid framebuffer dimensions');
+    }
     const total = w * h * 4;
     const out = new Uint8Array(total);
     const chunk = 65536;
@@ -145,8 +153,11 @@ export class WasmDesktopKernel {
       } finally {
         this.e.alien_wasm_free(rp);
       }
-      if (rid < 0n) throw new Error(`ERR_STATE: host_fb_slice failed (${Number(rid)})`);
+      if (rid <= 0n) throw new Error(`ERR_STATE: host_fb_slice failed (${Number(rid)})`);
       const slice = this._readBytes((p, c) => this.e.os_k_read(rid, p, BigInt(c)));
+      if (slice.length !== len) {
+        throw new Error(`ERR_STATE: truncated framebuffer slice (expected ${len}, got ${slice.length})`);
+      }
       out.set(slice, off);
     }
     return out;
@@ -172,16 +183,23 @@ export class PresentationGate {
 
   installAuthority(authGen, frameClass, requiredIndicators = []) {
     if (!isSafeInt(authGen) || authGen < this.authorityGen) return false;
-    const superseded = authGen > this.authorityGen || frameClass !== this.permittedClass;
+    if (!VALID_FRAME_CLASSES.has(frameClass) || !Array.isArray(requiredIndicators)) return false;
+    const nextReq = new Set(requiredIndicators);
+    const indEscalated = [...nextReq].some((ind) => !this.requiredIndicators.has(ind));
+    const superseded = authGen > this.authorityGen || frameClass !== this.permittedClass || indEscalated;
     this.authorityGen = authGen;
     this.permittedClass = frameClass;
-    this.requiredIndicators = new Set(requiredIndicators);
+    this.requiredIndicators = nextReq;
     if (superseded) {
       for (const rec of this.pendingDraws.values()) {
-        if (!rec.settled) rec.retiredByTakeover = true;
+        if (!rec.settled) {
+          if (authGen > rec.authGen || frameClass !== rec.frameClass || [...nextReq].some((ind) => !rec.indicators.includes(ind))) {
+            rec.retiredByTakeover = true;
+          }
+        }
       }
-      // Clear activeDrawId on authority takeover so takeover/teardown/unlock frames are NEVER dropped as SLOT_BUSY
-      // (Opus HIGH-1 / Neon #1); superseded draw records stay in pendingDraws to settle ONCE with qualified=false!
+      // Clear activeDrawId on authority takeover or indicator escalation so takeover/teardown/unlock/indicator frames
+      // are NEVER dropped as SLOT_BUSY; superseded draw records stay in pendingDraws to settle ONCE with qualified=false!
       this.activeDrawId = 0;
     }
     while (this.hwmSubByAuth.size > 8) {
@@ -197,11 +215,15 @@ export class PresentationGate {
   tryWriteCut(frame, viewSnap, putFn) {
     const drawId = this.nextDrawId++;
     const hwm = this.hwmSubByAuth.get(frame.authorityGen) || 0;
-    const missingInd = [...this.requiredIndicators].some((ind) => !(frame.indicators || []).includes(ind));
+    const indsOk = Array.isArray(frame.indicators);
+    const inds = indsOk ? frame.indicators.slice() : [];
+    const subOk = isSafeInt(frame.submissionId) && frame.submissionId > 0;
+    const missingInd = !indsOk || [...this.requiredIndicators].some((ind) => !inds.includes(ind));
     const slotBusy = this.activeDrawId !== 0 && this.pendingDraws.has(this.activeDrawId) && !this.pendingDraws.get(this.activeDrawId).settled;
     const allowed =
       frame.authorityGen === this.authorityGen &&
       frame.frameClass === this.permittedClass &&
+      subOk &&
       frame.submissionId > hwm &&
       frame.stripVerified === true &&
       !missingInd &&
@@ -211,13 +233,13 @@ export class PresentationGate {
       this.rejectedCount++;
       const reason = !frame.stripVerified ? 'STRIP_UNVERIFIED' : missingInd ? 'MISSING_INDICATOR' : slotBusy ? 'SLOT_BUSY' : 'RETIRED';
       // Record rejected draw under its own drawId WITHOUT overwriting activeDrawId!
-      this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, subId: frame.submissionId, written: false, settled: false, retiredByTakeover: false, viewSnap });
+      this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, frameClass: frame.frameClass, subId: frame.submissionId, indicators: inds, written: false, settled: false, retiredByTakeover: false, viewSnap });
       return { drawId, written: false, reason };
     }
     putFn(frame);
     this.hwmSubByAuth.set(frame.authorityGen, frame.submissionId);
     this.writtenFrames++;
-    this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, subId: frame.submissionId, written: true, settled: false, retiredByTakeover: false, viewSnap });
+    this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, frameClass: frame.frameClass, subId: frame.submissionId, indicators: inds, written: true, settled: false, retiredByTakeover: false, viewSnap });
     this.activeDrawId = drawId;
     return { drawId, written: true, reason: 'WRITTEN' };
   }
@@ -231,16 +253,26 @@ export class PresentationGate {
     rec.settled = true;
     if (this.activeDrawId === drawId) this.activeDrawId = 0;
     this.settledCount.set(drawId, (this.settledCount.get(drawId) || 0) + 1);
+    while (this.settledCount.size > 64) {
+      const oldestSettled = this.settledCount.keys().next().value;
+      if (oldestSettled === drawId) break;
+      this.settledCount.delete(oldestSettled);
+    }
     const qualifiedView =
-      Boolean(rec.viewSnap?.qualified !== false) &&
-      Boolean(currentViewSnap?.qualified !== false) &&
+      rec.viewSnap !== null && typeof rec.viewSnap === 'object' && rec.viewSnap.qualified === true &&
+      currentViewSnap !== null && typeof currentViewSnap === 'object' && currentViewSnap.qualified === true &&
       JSON.stringify(rec.viewSnap) === JSON.stringify(currentViewSnap);
     const qualified = kind === 'report' && rec.written && !rec.retiredByTakeover && qualifiedView;
-    // Keep bounded history (<= 32 settled records).
-    while (this.pendingDraws.size > 32) {
-      const oldest = this.pendingDraws.keys().next().value;
-      if (oldest === this.activeDrawId) break;
-      this.pendingDraws.delete(oldest);
+    // Evict only settled records so unsettled draws (e.g. superseded draws awaiting rAF) are never lost.
+    if (this.pendingDraws.size > 32) {
+      let excess = this.pendingDraws.size - 32;
+      for (const [k, v] of this.pendingDraws) {
+        if (excess <= 0) break;
+        if (v.settled && k !== this.activeDrawId) {
+          this.pendingDraws.delete(k);
+          excess--;
+        }
+      }
     }
     return { settledNow: true, qualified, written: rec.written };
   }
@@ -334,11 +366,13 @@ export class InputNormalizer {
     const t = typeof ev.timeStamp === 'number' ? ev.timeStamp : 0;
     const ptype = ev.pointerType || 'mouse';
 
+    const pid = isSafeInt(ev.pointerId) ? ev.pointerId : 1;
+
     // Handle pointercancel / lostpointercapture BEFORE mouse buttons diffing (Opus M5 / Neon #8).
     if (ev.type === 'pointercancel' || ev.type === 'lostpointercapture') {
-      this.activeContacts.delete(ev.pointerId || 1);
+      this.activeContacts.delete(pid);
       if (ptype === 'mouse') this.lastButtons = 0;
-      const rec = { kind: 'PTR-RETIRE', pointerType: ptype, pointerId: ev.pointerId || 1, viewEpoch: vm.viewEpoch, t };
+      const rec = { kind: 'PTR-RETIRE', pointerType: ptype, pointerId: pid, viewEpoch: vm.viewEpoch, t };
       this._pushEvent(rec);
       return [rec];
     }
@@ -353,7 +387,7 @@ export class InputNormalizer {
           out.push({
             kind: (cur & mask) !== 0 ? 'PTR-DOWN' : 'PTR-UP',
             pointerType: ptype,
-            pointerId: ev.pointerId || 1,
+            pointerId: pid,
             button: MOUSE_BIT_TO_DOM_BUTTON[bit],
             x: Math.floor(ev.clientX || 0),
             y: Math.floor(ev.clientY || 0),
@@ -367,7 +401,7 @@ export class InputNormalizer {
         out.push({
           kind: 'PTR-MOVE',
           pointerType: ptype,
-          pointerId: ev.pointerId || 1,
+          pointerId: pid,
           x: Math.floor(ev.clientX || 0),
           y: Math.floor(ev.clientY || 0),
           viewEpoch: vm.viewEpoch,
@@ -376,12 +410,12 @@ export class InputNormalizer {
       }
     } else {
       const kind = ev.type === 'pointerdown' ? 'PTR-DOWN' : ev.type === 'pointerup' ? 'PTR-UP' : 'PTR-MOVE';
-      if (kind === 'PTR-DOWN') this.activeContacts.add(ev.pointerId || 1);
-      if (kind === 'PTR-UP') this.activeContacts.delete(ev.pointerId || 1);
+      if (kind === 'PTR-DOWN') this.activeContacts.add(pid);
+      if (kind === 'PTR-UP') this.activeContacts.delete(pid);
       out.push({
         kind,
         pointerType: ptype,
-        pointerId: ev.pointerId || 1,
+        pointerId: pid,
         button: ev.button || 0,
         x: Math.floor(ev.clientX || 0),
         y: Math.floor(ev.clientY || 0),
@@ -400,7 +434,7 @@ export class InputNormalizer {
     }
     const vm = this.measureView(view);
     const ime = ev.isComposing || this.composing || ev.keyCode === 229 ? 'ime_owned' : 'ordinary';
-    const isSak = Boolean(ev.ctrlKey && ev.altKey && (ev.code === 'KeyL' || ev.key === 'Delete'));
+    const isSak = ev.type === 'keydown' && !ev.repeat && Boolean(ev.ctrlKey && ev.altKey && (ev.code === 'KeyL' || ev.key === 'Delete'));
     if (isSak && typeof ev.preventDefault === 'function') ev.preventDefault();
     if (ev.type === 'keydown') this.heldKeys.add(ev.code || ev.key);
     if (ev.type === 'keyup') this.heldKeys.delete(ev.code || ev.key);
@@ -444,7 +478,7 @@ export class DesktopHostShim {
     this.kernel = kernel;
     this.framedRo = Boolean(opts.framedRo);
     this.locked = true;
-    this.curW = 390;
+    this.curW = 512;
     this.curH = 300;
     this.gate = new PresentationGate();
     this.input = new InputNormalizer();
@@ -473,8 +507,19 @@ export class DesktopHostShim {
     }
   }
 
+  teardownMediaAndWorkers() {
+    this.worklet.beginRetire();
+    for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
+    this.activeTracks = [];
+    for (const s of this.activeAudioSources) { try { s.stop(); s.disconnect(); } catch (_) {} }
+    this.activeAudioSources = [];
+    for (const w of this.workers.values()) { try { w.terminate(); } catch (_) {} }
+    this.workers.clear();
+  }
+
   bootDesktop(w, h, nowMs = 1000) {
     return this._guardKernel(() => {
+      this.deferredRender = null;
       this.lastBoot = this.kernel.boot(7, { w, h, now_ms: nowMs, framed_ro: this.framedRo });
       this.framedRo = Boolean(this.lastBoot.framed_ro);
       this.locked = this.lastBoot.lock_state !== 3;
@@ -494,6 +539,7 @@ export class DesktopHostShim {
 
   renderCurrentFramebuffer(w, h, frameClass, submissionId, authorityGen, stripVerified, indicators = []) {
     if (this.halted) return { written: false, reason: 'HALTED' };
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return { written: false, reason: 'BAD_DIMS' };
     const cw = Math.max(512, Math.min(1920, Math.floor(w)));
     const ch = Math.max(200, Math.min(1200, Math.floor(h)));
     const rgba = this.kernel.readFramebufferRgba(cw, ch);
@@ -522,10 +568,12 @@ export class DesktopHostShim {
       requestAnimationFrame(() => {
         const snap1 = this.measureViewFn();
         this.gate.settleDraw(wr.drawId, wr.written ? 'report' : 'cancelled', snap1);
-        if (this.deferredRender && this.gate.activeDrawId === 0) {
+        if (!this.halted && this.deferredRender && this.gate.activeDrawId === 0) {
           const d = this.deferredRender;
           this.deferredRender = null;
-          this.renderCurrentFramebuffer(d.w, d.h, d.frameClass, d.submissionId, d.authorityGen, d.stripVerified, d.indicators);
+          if (d.authorityGen === this.gate.authorityGen && d.frameClass === this.gate.permittedClass) {
+            this._guardKernel(() => this.renderCurrentFramebuffer(d.w, d.h, d.frameClass, d.submissionId, d.authorityGen, d.stripVerified, d.indicators));
+          }
         }
       });
     } else {
@@ -540,6 +588,7 @@ export class DesktopHostShim {
     return this._guardKernel(() => {
       const r = this.kernel.execHostCtrl({ op: 'host_unlock', passphrase, now_ms: nowMs });
       if (r.ok) {
+        this.deferredRender = null;
         this.locked = false;
         this.curW = r.fb_w;
         this.curH = r.fb_h;
@@ -574,12 +623,8 @@ export class DesktopHostShim {
   latchLateFramedRo(camInd = false, micInd = false) {
     this.framedRo = true;
     this.locked = true;
-    for (const w of this.workers.values()) { try { w.terminate(); } catch (_) {} }
-    this.workers.clear();
-    for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
-    this.activeTracks = [];
-    for (const s of this.activeAudioSources) { try { s.stop(); s.disconnect(); } catch (_) {} }
-    this.activeAudioSources = [];
+    this.deferredRender = null;
+    this.teardownMediaAndWorkers();
     return this._guardKernel(() => {
       const r = this.kernel.execHostCtrl({ op: 'host_framed_latch', cam_ind: camInd, mic_ind: micInd });
       if (r.ok) {
@@ -595,16 +640,11 @@ export class DesktopHostShim {
   // Section 10.1 item 7: emergency trap halt (emergency authority first, stop tracks & audio, kill Workers, static canvas).
   haltTrap(reason = 'kernel trap') {
     this.halted = true;
+    this.deferredRender = null;
     this.gate.installAuthority(this.gate.authorityGen + 100, 'emergency', []);
-    this.worklet.beginRetire();
-    for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
-    this.activeTracks = [];
-    for (const s of this.activeAudioSources) { try { s.stop(); s.disconnect(); } catch (_) {} }
-    this.activeAudioSources = [];
-    for (const w of this.workers.values()) { try { w.terminate(); } catch (_) {} }
-    this.workers.clear();
+    this.teardownMediaAndWorkers();
     if (this.canvas && this.ctx) {
-      const cw = this.canvas.width || 390;
+      const cw = this.canvas.width || 512;
       const ch = this.canvas.height || 300;
       this.ctx.fillStyle = '#1c1010';
       this.ctx.fillRect(0, 0, cw, ch);
@@ -702,7 +742,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         imeProxy.addEventListener('compositionstart', () => { shim.input.composing = true; });
         imeProxy.addEventListener('compositionend', () => { shim.input.composing = false; });
       }
-      window.addEventListener('blur', () => shim.input.onBlur(measureLiveView()));
+      window.addEventListener('blur', () => {
+        if (imeProxy) {
+          imeProxy.value = '';
+          try { imeProxy.blur(); } catch (_) {}
+        }
+        shim.input.onBlur(measureLiveView());
+      });
       window.addEventListener('focus', () => shim.input.onFocusRegain(measureLiveView(), 0));
       window.addEventListener('resize', () => {
         const v = measureLiveView();
@@ -716,8 +762,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
         shim.input.measureView(measureLiveView());
       });
-      window.addEventListener('pagehide', () => shim.worklet.beginRetire());
-      window.addEventListener('beforeunload', () => shim.worklet.beginRetire());
+      window.addEventListener('pagehide', () => shim.teardownMediaAndWorkers());
+      window.addEventListener('beforeunload', () => shim.teardownMediaAndWorkers());
     } catch (err) {
       const ctx = canvas.getContext('2d');
       if (ctx) {
