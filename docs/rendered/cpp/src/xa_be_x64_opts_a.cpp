@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 158 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4399,8 +4399,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
 /// stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
+/// seeding `mv-ret-p` so `raw-mv` and multi-return `no-tc` functions keep `rdx`/`rcx`/`r8` live at `ret`,
 /// and using pre-summarized O(1) block fixpoint sweeps for multi-block functions.
-[[nodiscard]] AlVal xa_be_x64_liveness_opt_r2(auto ir_list, auto ref_m, auto cold_first, auto call_arity_m, auto safe_slot_min) {
+[[nodiscard]] AlVal xa_be_x64_liveness_opt_r3(auto ir_list, auto ref_m, auto cold_first, auto call_arity_m, auto safe_slot_min, auto mv_ret_p) {
   if (al_is_null(ir_list)) {
     return ir_list;
   } else {
@@ -4412,7 +4413,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       nullptr,
       nullptr,
       nullptr,
-      nullptr,
+      mv_ret_p,
       nullptr,
       {}
     );
@@ -4484,6 +4485,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   }
+}
+
+/// Backwards-compatible 5-argument liveness pass entry point (`mv-ret-p` inferred from TC ops only).
+[[nodiscard]] AlVal xa_be_x64_liveness_opt_r2(auto ir_list, auto ref_m, auto cold_first, auto call_arity_m, auto safe_slot_min) {
+  return xa_be_x64_liveness_opt_r3(
+    ir_list,
+    ref_m,
+    cold_first,
+    call_arity_m,
+    safe_slot_min,
+    nullptr
+  );
 }
 
 /// Backwards-compatible 4-argument liveness pass entry point (spill-cache promotion disabled).

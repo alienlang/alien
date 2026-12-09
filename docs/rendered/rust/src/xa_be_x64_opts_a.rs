@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2300,12 +2300,13 @@ fn xa_be_x64_lv_emit_blks(blks: Val, i: Val, nb: Val, lbl_to_bid: Val, live_in_m
 
 /// Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
 /// stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
+/// seeding `mv-ret-p` so `raw-mv` and multi-return `no-tc` functions keep `rdx`/`rcx`/`r8` live at `ret`,
 /// and using pre-summarized O(1) block fixpoint sweeps for multi-block functions.
-pub fn xa_be_x64_liveness_opt_r2(ir_list: Val, ref_m: Val, cold_first: Val, call_arity_m: Val, safe_slot_min: Val) -> Val {
+pub fn xa_be_x64_liveness_opt_r3(ir_list: Val, ref_m: Val, cold_first: Val, call_arity_m: Val, safe_slot_min: Val, mv_ret_p: Val) -> Val {
     if ir_list.is_none() {
         ir_list
     } else {
-        let sp = xa_be_x64_lv_split(ir_list, ref_m, cold_first, 0, None, None, None, None, None, HashMap::new());
+        let sp = xa_be_x64_lv_split(ir_list, ref_m, cold_first, 0, None, None, None, mv_ret_p, None, HashMap::new());
         let blks_raw = nth(0, sp);
         let lbl_to_bid = nth(1, sp);
         let ret_mask = (if al_truthy(&(nth(2, sp))) { 61759 } else { 61497 });
@@ -2340,6 +2341,11 @@ pub fn xa_be_x64_liveness_opt_r2(ir_list: Val, ref_m: Val, cold_first: Val, call
             }
         }
     }
+}
+
+/// Backwards-compatible 5-argument liveness pass entry point (`mv-ret-p` inferred from TC ops only).
+pub fn xa_be_x64_liveness_opt_r2(ir_list: Val, ref_m: Val, cold_first: Val, call_arity_m: Val, safe_slot_min: Val) -> Val {
+    xa_be_x64_liveness_opt_r3(ir_list, ref_m, cold_first, call_arity_m, safe_slot_min, None)
 }
 
 /// Backwards-compatible 4-argument liveness pass entry point (spill-cache promotion disabled).

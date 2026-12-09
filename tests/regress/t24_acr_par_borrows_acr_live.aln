@@ -77,12 +77,13 @@
       (t24-rej dir "b2s" b2s nil m2s) (t24-rej dir "cap" cap nil mc) (t24-rej dir "cap_o2" cap (list "-O2") mc)
       (t24-rej dir "stq" stq nil "setq is not supported"))))
 
-;; Program for the soft-OOM sweep: a 200 MiB live heap makes the large-capture copy space (twice the used heap)
-;; unmappable under the address-space limits below, so both spawned branches must fall back to lazy evaluation.
+;; Program for the soft-OOM sweep: a 200 MiB live old-gen heap (pointer-bearing vecs stay in old-gen rather than
+;; promoting to pointer-free LOS) makes the large-capture copy space (twice the used heap) unmappable under the
+;; address-space limits below, so both spawned branches must fall back to lazy evaluation.
 (def- t24-oom-src () -> str
   (cat "(def- iota ((v !i64-vec) (i i64)) -> !i64-vec (if (fx>= i (i64-vec-len v)) v (iota (i64-vec-set v i i) (fx+ i 1))))\n"
-       "(def- live ((n i64) (acc (list i64-vec))) -> (list i64-vec) (if (fx<= n 0) acc (live (fx- n 1) (cons (i64-vec-make 131072 n) acc))))\n"
-       "(def- tot ((xs (list i64-vec)) (acc i64)) -> i64 (if (null xs) acc (tot (cdr xs) (fx+ acc (i64-vec-ref (car xs) 0)))))\n"
+       "(def- live ((n i64) (acc (list (vec i64)))) -> (list (vec i64)) (if (fx<= n 0) acc (live (fx- n 1) (cons (vec-make 131072 n) acc))))\n"
+       "(def- tot ((xs (list (vec i64))) (acc i64)) -> i64 (if (null xs) acc (tot (cdr xs) (fx+ acc (vec-ref (car xs) 0)))))\n"
        "(def main () -> i64 (let* ((big (live 200 nil)) ((v !i64-vec) (iota (i64-vec-make 4096 0) 0))\n"
        "  (s (par-let ((a (i64-vec-sum v)) (b (i64-vec-sum v)) (c (i64-vec-ref v 7))) (fx+ a (fx+ b c))))) (fx+ s (tot big 0))))\n"))
 

@@ -1,0 +1,698 @@
+;;; Pure ADMQ/ADMR Mv <-> domain converters and stable response status codes for AlienDB Mobile
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.4, 5.5, 6.1, 6.2, 6.8, 15.2).
+;;; Pure (--caps none --strict-types); zero generic (str x); zero float parsing or printing; 100% tail-recursive.
+(module db_mobile.step_codec
+  (export
+    STATUS-OK STATUS-BAD-REQUEST STATUS-NOT-OPEN STATUS-ALREADY-OPEN STATUS-UNSUPPORTED-PROFILE
+    STATUS-DURABILITY-UNAVAILABLE STATUS-SCHEMA-TOO-NEW STATUS-SCHEMA-OLDER STATUS-INDEX-UNAVAILABLE
+    STATUS-HANDLE-POISONED STATUS-UNKNOWN-OP STATUS-DUPLICATE-KEY STATUS-NOT-FOUND
+    PROFILE-CORE PROFILE-SEARCH PROFILE-FULL
+    status-from-proto status-from-eng status-from-qry status-from-live status-from-rec status-from-sync
+    status-from-admc status-from-search status-from-search-seg status-from-vec
+    mv-at mv-as-int mv-as-bool-tag mv-as-str mv-as-bytes mv-as-real mv-as-list
+    mv-list-0 mv-list-1 mv-list-2 mv-list-3 mv-list-4 mv-list-5 mv-list-6 mv-list-7 mv-list-8
+    mv-ok-resp mv-err-resp
+    i64-list-to-mv str-list-to-mv mv-to-str-list mv-to-i64-list
+    dbval-to-mv mv-to-dbval dbrow-to-mv mv-to-dbrow dbrows-to-mv
+    mv-to-mobile-table mv-to-mobile-tables
+    mv-to-access-path mv-to-pred mv-to-sort-keys mv-to-page-spec mv-to-agg-ops mv-to-qry-budget
+    struct-entry-to-mv seg-entry-to-mv log-entry-to-mv
+    structs-to-mv segs-to-mv logs-to-mv mv-to-struct-entries mv-to-seg-entries mv-to-log-entries)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
+  (import db_mobile.query :as qr)
+  (import db_mobile.live :as lv)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as syc)
+
+  ;; Profile identifiers enforced by the section 15.2 open-time profile gate.
+  (def PROFILE-CORE () -> i64 1)
+  ;; Profile level for core plus instant search.
+  (def PROFILE-SEARCH () -> i64 2)
+  ;; Profile level for core plus instant search plus local vector sidecars.
+  (def PROFILE-FULL () -> i64 3)
+
+  ;; Success ADMR status code.
+  (def STATUS-OK () -> i64 0)
+  ;; Malformed ADMQ operation record or missing required field.
+  (def STATUS-BAD-REQUEST () -> i64 901)
+  ;; Operation requires an open database handle.
+  (def STATUS-NOT-OPEN () -> i64 902)
+  ;; Create or open called on an already-initialized handle.
+  (def STATUS-ALREADY-OPEN () -> i64 903)
+  ;; Database or migration uses a structure kind unsupported by this build profile (section 15.2).
+  (def STATUS-UNSUPPORTED-PROFILE () -> i64 904)
+  ;; Required writable open cannot meet the database's recorded durability class or quarantine gate.
+  (def STATUS-DURABILITY-UNAVAILABLE () -> i64 905)
+  ;; Stored schema version exceeds the application's expected schema version (section 6.9).
+  (def STATUS-SCHEMA-TOO-NEW () -> i64 906)
+  ;; Stored schema version is older than expected and migrations did not complete (section 6.9).
+  (def STATUS-SCHEMA-OLDER () -> i64 907)
+  ;; Search or vector index is unavailable on this handle (read-only open or re-index pending).
+  (def STATUS-INDEX-UNAVAILABLE () -> i64 908)
+  ;; Handle has been poisoned by an earlier persistence failure.
+  (def STATUS-HANDLE-POISONED () -> i64 909)
+  ;; Unrecognized ADMQ operation code.
+  (def STATUS-UNKNOWN-OP () -> i64 910)
+  ;; Insert targeted an existing local or retained synced primary key (section 6.1).
+  (def STATUS-DUPLICATE-KEY () -> i64 911)
+  ;; Update or delete targeted a primary key that is not currently visible (section 6.1).
+  (def STATUS-NOT-FOUND () -> i64 912)
+
+  ;; Map ProtoErr to ADMR status range 1..16.
+  (def status-from-proto ((e pr/ProtoErr)) -> i64 (pr/proto-err-code e))
+  ;; Map EngErr to ADMR status range 101..114.
+  (def status-from-eng ((e en/EngErr)) -> i64 (fx+ 100 (en/eng-err-code e)))
+  ;; Map QryErr to ADMR status range 201..210.
+  (def status-from-qry ((e qr/QryErr)) -> i64 (fx+ 200 (qr/qry-err-code e)))
+  ;; Map LiveErr to ADMR status range 301..307.
+  (def status-from-live ((e lv/LiveErr)) -> i64 (fx+ 300 (lv/live-err-code e)))
+  ;; Map RecErr to ADMR status range 401..412.
+  (def status-from-rec ((e rc/RecErr)) -> i64 (fx+ 400 (rc/rec-err-code e)))
+  ;; Map SyncErr to ADMR status range 501..515.
+  (def status-from-sync ((e sy/SyncErr)) -> i64 (fx+ 500 (sy/sync-err-code e)))
+  ;; Map AdmcErr to ADMR status range 551..566.
+  (def status-from-admc ((e syc/AdmcErr)) -> i64 (fx+ 550 (syc/admc-err-code e)))
+  ;; Map SearchErr integer code to ADMR status range 601..610 without importing search.
+  (def status-from-search ((code i64)) -> i64 (fx+ 600 code))
+  ;; Map SearchSegErr integer code to ADMR status range 651..662 without importing search_seg.
+  (def status-from-search-seg ((code i64)) -> i64 (fx+ 650 code))
+  ;; Map VecErr integer code to ADMR status range 701..710 without importing vector.
+  (def status-from-vec ((code i64)) -> i64 (fx+ 700 code))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Mv Accessors & Response Encoders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract element i of an MvList vector, or nil if out of range.
+  (def mv-at ((xs (vec pr/Mv)) (i i64)) -> (? pr/Mv)
+    (if (or (fx< i 0) (fx>= i (vec-len xs))) nil (vec-ref xs i)))
+
+  ;; Extract an i64 from MvInt, or nil on tag mismatch.
+  (def mv-as-int ((v pr/Mv)) -> (? i64)
+    (match v ((pr/MvInt n) n) (_ nil)))
+
+  ;; Extract a bool tag from MvBool (0=false, 1=true), or -1 on tag mismatch (avoids nil/false aliasing).
+  (def mv-as-bool-tag ((v pr/Mv)) -> i64
+    (match v ((pr/MvBool b) (if b 1 0)) (_ -1)))
+
+  ;; Extract a str from MvStr, or nil on tag mismatch.
+  (def mv-as-str ((v pr/Mv)) -> (? str)
+    (match v ((pr/MvStr s) s) (_ nil)))
+
+  ;; Extract bytes from MvBytes, or nil on tag mismatch.
+  (def mv-as-bytes ((v pr/Mv)) -> (? str)
+    (match v ((pr/MvBytes b) b) (_ nil)))
+
+  ;; Extract an f64 from MvReal, or nil on tag mismatch.
+  (def mv-as-real ((v pr/Mv)) -> (? f64)
+    (match v ((pr/MvReal r) r) (_ nil)))
+
+  ;; Extract a vector of items from MvList, or nil on tag mismatch.
+  (def mv-as-list ((v pr/Mv)) -> (? (vec pr/Mv))
+    (match v ((pr/MvList xs) xs) (_ nil)))
+
+  ;; Construct an empty MvList.
+  (def mv-list-0 () -> pr/Mv (pr/MvList (vec)))
+  ;; Construct a 1-element MvList.
+  (def mv-list-1 ((a pr/Mv)) -> pr/Mv (pr/MvList (vec a)))
+  ;; Construct a 2-element MvList.
+  (def mv-list-2 ((a pr/Mv) (b pr/Mv)) -> pr/Mv (pr/MvList (vec a b)))
+  ;; Construct a 3-element MvList.
+  (def mv-list-3 ((a pr/Mv) (b pr/Mv) (c pr/Mv)) -> pr/Mv (pr/MvList (vec a b c)))
+  ;; Construct a 4-element MvList.
+  (def mv-list-4 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv)) -> pr/Mv (pr/MvList (vec a b c d)))
+  ;; Construct a 5-element MvList.
+  (def mv-list-5 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv) (e pr/Mv)) -> pr/Mv (pr/MvList (vec a b c d e)))
+  ;; Construct a 6-element MvList.
+  (def mv-list-6 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv) (e pr/Mv) (f pr/Mv)) -> pr/Mv
+    (pr/MvList (vec a b c d e f)))
+  ;; Construct a 7-element MvList.
+  (def mv-list-7 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv) (e pr/Mv) (f pr/Mv) (g pr/Mv)) -> pr/Mv
+    (pr/MvList (vec a b c d e f g)))
+  ;; Construct an 8-element MvList.
+  (def mv-list-8 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv) (e pr/Mv) (f pr/Mv) (g pr/Mv) (h pr/Mv)) -> pr/Mv
+    (pr/MvList (vec a b c d e f g h)))
+
+  ;; Encode an error ADMR response with constant error text; falls back to an empty-body envelope if oversized.
+  (def mv-err-resp ((status i64) (msg str)) -> str
+    (let ((st (if (pr/admr-status-valid-p status) status (STATUS-BAD-REQUEST))))
+      (match (pr/admr-encode st (pr/MvStr msg))
+        ((res/Ok b) b)
+        ((res/Err _)
+         (match (pr/admr-encode st (pr/MvNull))
+           ((res/Ok b2) b2)
+           ((res/Err _) ""))))))
+
+  ;; Encode a success ADMR response; converts response-size overflow into a typed ProtoTooLarge error envelope.
+  (def mv-ok-resp ((body pr/Mv)) -> str
+    (match (pr/admr-encode (STATUS-OK) body)
+      ((res/Ok b) b)
+      ((res/Err e) (mv-err-resp (status-from-proto e) (pr/proto-err-msg e)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; List & Scalar Converters (100% Tail-Recursive)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fill an Mv vector from a list of i64 values.
+  (def- i64-list-mv-loop ((xs (list i64)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null xs) out (i64-list-mv-loop (cdr xs) (fx+ i 1) (vec-set out i (pr/MvInt (car xs))))))
+
+  ;; Encode a list of i64 values as an MvList of MvInt.
+  (def i64-list-to-mv ((xs (list i64))) -> pr/Mv
+    (let ((n (len xs)))
+      (if (fx= n 0) (mv-list-0) (pr/MvList (i64-list-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+
+  ;; Fill an Mv vector from a list of UTF-8 strings.
+  (def- str-list-mv-loop ((xs (list str)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null xs) out (str-list-mv-loop (cdr xs) (fx+ i 1) (vec-set out i (pr/MvStr (car xs))))))
+
+  ;; Encode a list of strings as an MvList of MvStr.
+  (def str-list-to-mv ((xs (list str))) -> pr/Mv
+    (let ((n (len xs)))
+      (if (fx= n 0) (mv-list-0) (pr/MvList (str-list-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+
+  ;; Decode an MvList of MvStr into a list of strings (preserving order).
+  (def- mv-to-str-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list str))) -> (res/Result (list str) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (vec-ref xs i)
+        ((pr/MvStr s) (mv-to-str-loop xs (fx+ i 1) n (cons s acc)))
+        (_ (res/Err (STATUS-BAD-REQUEST))))))
+
+  ;; Decode an MvList of MvStr values.
+  (def mv-to-str-list ((v pr/Mv)) -> (res/Result (list str) i64)
+    (match v
+      ((pr/MvList xs) (mv-to-str-loop xs 0 (vec-len xs) nil))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode an MvList of MvInt into a list of i64 values (preserving order).
+  (def- mv-to-i64-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list i64))) -> (res/Result (list i64) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (vec-ref xs i)
+        ((pr/MvInt k) (mv-to-i64-loop xs (fx+ i 1) n (cons k acc)))
+        (_ (res/Err (STATUS-BAD-REQUEST))))))
+
+  ;; Decode an MvList of MvInt values.
+  (def mv-to-i64-list ((v pr/Mv)) -> (res/Result (list i64) i64)
+    (match v
+      ((pr/MvList xs) (mv-to-i64-loop xs 0 (vec-len xs) nil))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DbVal & DbRow Converters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert a DbVal into an ADMR Mv value (canonicalizing -0.0 to +0.0).
+  (def dbval-to-mv ((v dbt/DbVal)) -> pr/Mv
+    (match v
+      ((dbt/DbNull) (pr/MvNull))
+      ((dbt/DbInt n) (pr/MvInt n))
+      ((dbt/DbReal r) (pr/MvReal (val/canonicalize-f64 r)))
+      ((dbt/DbBool b) (pr/MvBool b))
+      ((dbt/DbText s) (pr/MvStr s))
+      ((dbt/DbBytes bs) (pr/MvBytes bs))))
+
+  ;; Convert an ADMQ Mv value into a DbVal (rejects nested MvList).
+  (def mv-to-dbval ((v pr/Mv)) -> (res/Result dbt/DbVal i64)
+    (match v
+      ((pr/MvNull) (res/Ok (dbt/DbNull)))
+      ((pr/MvInt n) (res/Ok (dbt/DbInt n)))
+      ((pr/MvReal r) (res/Ok (dbt/DbReal (val/canonicalize-f64 r))))
+      ((pr/MvBool b) (res/Ok (dbt/DbBool b)))
+      ((pr/MvStr s) (res/Ok (dbt/DbText s)))
+      ((pr/MvBytes bs) (res/Ok (dbt/DbBytes bs)))
+      ((pr/MvList _) (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Convert a vector of DbVal to a vector of Mv.
+  (def- dbvals-mv-loop ((vs (vec dbt/DbVal)) (i i64) (n i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx>= i n) out (dbvals-mv-loop vs (fx+ i 1) n (vec-set out i (dbval-to-mv (vec-ref vs i))))))
+
+  ;; Encode a DbRow as [pk, [v0, v1, ...]].
+  (def dbrow-to-mv ((r dbt/DbRow)) -> pr/Mv
+    (let* ((vs (dbt/dbrow-vals r))
+           (n (vec-len vs))
+           (mvs (if (fx= n 0) (mv-list-0) (pr/MvList (dbvals-mv-loop vs 0 n (vec-make n (pr/MvNull)))))))
+      (mv-list-2 (pr/MvInt (dbt/dbrow-pk r)) mvs)))
+
+  ;; Convert a vector of Mv into a vector of DbVal.
+  (def- mv-dbvals-loop ((xs (vec pr/Mv)) (i i64) (n i64) (out (!vec dbt/DbVal))) -> (res/Result (vec dbt/DbVal) i64)
+    (if (fx>= i n)
+      (res/Ok out)
+      (match (mv-to-dbval (vec-ref xs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok dv) (mv-dbvals-loop xs (fx+ i 1) n (vec-set out i dv))))))
+
+  ;; Decode a DbRow from [pk, [v0, v1, ...]].
+  (def mv-to-dbrow ((v pr/Mv)) -> (res/Result dbt/DbRow i64)
+    (match v
+      ((pr/MvList xs)
+       (if (not (fx= (vec-len xs) 2))
+         (res/Err (STATUS-BAD-REQUEST))
+         (match (vec-ref xs 0)
+           ((pr/MvInt pk)
+            (match (vec-ref xs 1)
+              ((pr/MvList vs)
+               (let ((n (vec-len vs)))
+                 (if (or (fx< n 1) (fx> n (val/MAX-COLS)))
+                   (res/Err (STATUS-BAD-REQUEST))
+                   (match (mv-dbvals-loop vs 0 n (vec-make n (dbt/DbNull)))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok dvs) (res/Ok (dbt/make-dbrow pk dvs)))))))
+              (_ (res/Err (STATUS-BAD-REQUEST)))))
+           (_ (res/Err (STATUS-BAD-REQUEST))))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Convert a list of DbRows into an MvList of encoded rows.
+  (def- dbrows-mv-loop ((rs (list dbt/DbRow)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null rs) out (dbrows-mv-loop (cdr rs) (fx+ i 1) (vec-set out i (dbrow-to-mv (car rs))))))
+
+  ;; Encode a list of DbRows as an MvList.
+  (def dbrows-to-mv ((rs (list dbt/DbRow))) -> pr/Mv
+    (let ((n (len rs)))
+      (if (fx= n 0) (mv-list-0) (pr/MvList (dbrows-mv-loop rs 0 (vec-make n (pr/MvNull)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Schema / MobileTable Decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map integer column type tag (0=i64, 1=f64, 2=bool, 3=str, 4=bytes) to ColDef symbol.
+  (def- col-tag-sym ((tag i64)) -> (? sym)
+    (cond
+      ((fx= tag 0) 'i64) ((fx= tag 1) 'f64) ((fx= tag 2) 'bool)
+      ((fx= tag 3) 'str) ((fx= tag 4) 'bytes) (t nil)))
+
+  ;; Decode one column descriptor [col-id, name, type-tag, nullable, has-max-bytes, max-bytes, has-range, min, max].
+  (def- dec-col-item ((v pr/Mv)) -> (res/Result (pair (pair i64 dbt/ColDef) val/ColLimit) i64)
+    (match v
+      ((pr/MvList xs)
+       (if (not (fx= (vec-len xs) 9))
+         (res/Err (STATUS-BAD-REQUEST))
+         (let ((cid (mv-as-int (vec-ref xs 0)))
+               (nm (mv-as-str (vec-ref xs 1)))
+               (tt (mv-as-int (vec-ref xs 2)))
+               (nul (mv-as-bool-tag (vec-ref xs 3)))
+               (hmb (mv-as-bool-tag (vec-ref xs 4)))
+               (mb (mv-as-int (vec-ref xs 5)))
+               (hr (mv-as-bool-tag (vec-ref xs 6)))
+               (mn (mv-as-int (vec-ref xs 7)))
+               (mx (mv-as-int (vec-ref xs 8))))
+           (if (or (null cid) (null nm) (null tt) (fx< nul 0) (fx< hmb 0) (null mb) (fx< hr 0) (null mn) (null mx))
+             (res/Err (STATUS-BAD-REQUEST))
+             (let ((sym0 (col-tag-sym tt)))
+               (if (null sym0)
+                 (res/Err (STATUS-BAD-REQUEST))
+                 (res/Ok (cons (cons cid (dbt/make-coldef nm sym0 (fx= nul 1) ""))
+                               (val/make-collimit (fx= hmb 1) mb (fx= hr 1) mn mx)))))))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode all column descriptors into (cols, col-ids-vec, limits-vec).
+  (def- dec-cols-loop ((xs (vec pr/Mv)) (i i64) (n i64) (cols (list dbt/ColDef))
+                       (cids (!vec i64)) (lims (!vec val/ColLimit)))
+      -> (res/Result (pair (list dbt/ColDef) (pair (vec i64) (vec val/ColLimit))) i64)
+    (if (fx>= i n)
+      (res/Ok (cons (reverse cols) (cons cids lims)))
+      (match (dec-col-item (vec-ref xs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr0)
+         (dec-cols-loop xs (fx+ i 1) n (cons (cdr (car pr0)) cols)
+                        (vec-set cids i (car (car pr0))) (vec-set lims i (cdr pr0)))))))
+
+  ;; Decode a MobileTable from [tid, name, version, pk-col, sync-gran-tag, extra-local-structs, cols-list].
+  ;; sync-gran-tag: 0=local, 1=cell, 2=row.
+  (def mv-to-mobile-table ((v pr/Mv)) -> (res/Result val/MobileTable i64)
+    (match v
+      ((pr/MvList xs)
+       (if (not (fx= (vec-len xs) 7))
+         (res/Err (STATUS-BAD-REQUEST))
+         (let ((tid (mv-as-int (vec-ref xs 0)))
+               (nm (mv-as-str (vec-ref xs 1)))
+               (ver (mv-as-int (vec-ref xs 2)))
+               (pkc (mv-as-str (vec-ref xs 3)))
+               (gt (mv-as-int (vec-ref xs 4)))
+               (ext (mv-as-int (vec-ref xs 5)))
+               (cls (mv-as-list (vec-ref xs 6))))
+           (if (or (null tid) (null nm) (null ver) (null pkc) (null gt) (null ext) (null cls)
+                   (fx< gt 0) (fx> gt 2) (fx< (vec-len cls) 1) (fx> (vec-len cls) (val/MAX-COLS)))
+             (res/Err (STATUS-BAD-REQUEST))
+             (let ((n (vec-len cls))
+                   (gran (cond ((fx= gt 0) (val/SyncLocal)) ((fx= gt 1) (val/SyncCell)) (t (val/SyncRow))))
+                   (smode (cond ((fx= gt 0) 'local) ((fx= gt 1) 'cell) (t 'row))))
+               (match (dec-cols-loop cls 0 n nil (vec-make n 0) (vec-make n (val/col-limit-none)))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok cp)
+                  (let ((ts (dbt/make-tableschema tid nm ver pkc (car cp) nil smode)))
+                    (res/Ok (val/make-mobiletable ts (car (cdr cp)) (cdr (cdr cp)) gran nil ext))))))))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode a list of MobileTable descriptors from an MvList.
+  (def- dec-tables-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list val/MobileTable)))
+      -> (res/Result (list val/MobileTable) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (mv-to-mobile-table (vec-ref xs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok mt) (dec-tables-loop xs (fx+ i 1) n (cons mt acc))))))
+
+  ;; Decode a list of MobileTable values from an MvList (0..256 tables).
+  (def mv-to-mobile-tables ((v pr/Mv)) -> (res/Result (list val/MobileTable) i64)
+    (match v
+      ((pr/MvList xs)
+       (if (fx> (vec-len xs) (val/MAX-TABLES))
+         (res/Err (STATUS-BAD-REQUEST))
+         (dec-tables-loop xs 0 (vec-len xs) nil)))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Query Plan Decoders (AccessPath, QPred, SortKey, PageSpec, AggOp, QryBudget)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode AccessPath: [0, pk] = AccPk; [1, lo, hi] = AccPkRange; [2] = AccScan.
+  (def mv-to-access-path ((v pr/Mv)) -> (res/Result qr/AccessPath i64)
+    (match v
+      ((pr/MvList xs)
+       (let ((k (if (fx>= (vec-len xs) 1) (mv-as-int (vec-ref xs 0)) nil)))
+         (cond
+           ((null k) (res/Err (STATUS-BAD-REQUEST)))
+           ((and (fx= k 0) (fx= (vec-len xs) 2))
+            (let ((pk (mv-as-int (vec-ref xs 1))))
+              (if (null pk) (res/Err (STATUS-BAD-REQUEST)) (res/Ok (qr/AccPk pk)))))
+           ((and (fx= k 1) (fx= (vec-len xs) 3))
+            (let ((lo (mv-as-int (vec-ref xs 1))) (hi (mv-as-int (vec-ref xs 2))))
+              (if (or (null lo) (null hi)) (res/Err (STATUS-BAD-REQUEST)) (res/Ok (qr/AccPkRange lo hi)))))
+           ((and (fx= k 2) (fx= (vec-len xs) 1)) (res/Ok (qr/AccScan)))
+           (t (res/Err (STATUS-BAD-REQUEST))))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode an MvList of DbVal literals for QPredIn.
+  (def- dec-in-vals ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (res/Result (list dbt/DbVal) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (mv-to-dbval (vec-ref xs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok dv) (dec-in-vals xs (fx+ i 1) n (cons dv acc))))))
+
+  ;; Decode a comparison predicate node [kind, col, dbval] for kinds 1..6.
+  (def- dec-cmp-pred ((k i64) (xs (vec pr/Mv))) -> (res/Result qr/QPred i64)
+    (if (not (fx= (vec-len xs) 3))
+      (res/Err (STATUS-BAD-REQUEST))
+      (let ((col (mv-as-int (vec-ref xs 1))))
+        (if (null col)
+          (res/Err (STATUS-BAD-REQUEST))
+          (match (mv-to-dbval (vec-ref xs 2))
+            ((res/Err e) (res/Err e))
+            ((res/Ok dv)
+             (cond
+               ((fx= k 1) (res/Ok (qr/QPredEq col dv)))
+               ((fx= k 2) (res/Ok (qr/QPredNe col dv)))
+               ((fx= k 3) (res/Ok (qr/QPredLt col dv)))
+               ((fx= k 4) (res/Ok (qr/QPredLe col dv)))
+               ((fx= k 5) (res/Ok (qr/QPredGt col dv)))
+               (t (res/Ok (qr/QPredGe col dv))))))))))
+
+  ;; Decode a bounded QPred tree (depth <= QRY-MAX-PRED-DEPTH):
+  ;; [0]=True, [1..6, col, val]=Eq/Ne/Lt/Le/Gt/Ge, [7, col]=IsNull, [8, col]=IsNotNull,
+  ;; [9, col, [vals...]]=In, [10, a, b]=And, [11, a, b]=Or, [12, a]=Not.
+  (def- dec-pred-rec ((v pr/Mv) (depth i64)) -> (res/Result qr/QPred i64)
+    (if (fx> depth (qr/QRY-MAX-PRED-DEPTH))
+      (res/Err (STATUS-BAD-REQUEST))
+      (match v
+        ((pr/MvNull) (res/Ok (qr/QPredTrue)))
+        ((pr/MvList xs)
+         (let ((k (if (fx>= (vec-len xs) 1) (mv-as-int (vec-ref xs 0)) nil)))
+           (cond
+             ((null k) (res/Err (STATUS-BAD-REQUEST)))
+             ((and (fx= k 0) (fx= (vec-len xs) 1)) (res/Ok (qr/QPredTrue)))
+             ((and (fx>= k 1) (fx<= k 6)) (dec-cmp-pred k xs))
+             ((and (or (fx= k 7) (fx= k 8)) (fx= (vec-len xs) 2))
+              (let ((col (mv-as-int (vec-ref xs 1))))
+                (if (null col)
+                  (res/Err (STATUS-BAD-REQUEST))
+                  (res/Ok (if (fx= k 7) (qr/QPredIsNull col) (qr/QPredIsNotNull col))))))
+             ((and (fx= k 9) (fx= (vec-len xs) 3))
+              (let ((col (mv-as-int (vec-ref xs 1))) (vs (mv-as-list (vec-ref xs 2))))
+                (if (or (null col) (null vs) (fx> (vec-len vs) (qr/QRY-MAX-IN-ITEMS)))
+                  (res/Err (STATUS-BAD-REQUEST))
+                  (match (dec-in-vals vs 0 (vec-len vs) nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok dvs) (res/Ok (qr/QPredIn col dvs)))))))
+             ((and (or (fx= k 10) (fx= k 11)) (fx= (vec-len xs) 3))
+              (match (dec-pred-rec (vec-ref xs 1) (fx+ depth 1))
+                ((res/Err e) (res/Err e))
+                ((res/Ok pa)
+                 (match (dec-pred-rec (vec-ref xs 2) (fx+ depth 1))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok pb) (res/Ok (if (fx= k 10) (qr/QPredAnd pa pb) (qr/QPredOr pa pb))))))))
+             ((and (fx= k 12) (fx= (vec-len xs) 2))
+              (match (dec-pred-rec (vec-ref xs 1) (fx+ depth 1))
+                ((res/Err e) (res/Err e))
+                ((res/Ok pa) (res/Ok (qr/QPredNot pa)))))
+             (t (res/Err (STATUS-BAD-REQUEST))))))
+        (_ (res/Err (STATUS-BAD-REQUEST))))))
+
+  ;; Decode a bounded QPred tree from an ADMQ Mv value.
+  (def mv-to-pred ((v pr/Mv)) -> (res/Result qr/QPred i64) (dec-pred-rec v 1))
+
+  ;; Decode a list of SortKey descriptors [[col, desc, nulls-last], ...].
+  (def- dec-sorts-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list qr/SortKey))) -> (res/Result (list qr/SortKey) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (vec-ref xs i)
+        ((pr/MvList sk)
+         (if (not (fx= (vec-len sk) 3))
+           (res/Err (STATUS-BAD-REQUEST))
+           (let ((c (mv-as-int (vec-ref sk 0)))
+                 (d (mv-as-bool-tag (vec-ref sk 1)))
+                 (nl (mv-as-bool-tag (vec-ref sk 2))))
+             (if (or (null c) (fx< d 0) (fx< nl 0))
+               (res/Err (STATUS-BAD-REQUEST))
+               (dec-sorts-loop xs (fx+ i 1) n (cons (qr/make-sortkey c (fx= d 1) (fx= nl 1)) acc))))))
+        (_ (res/Err (STATUS-BAD-REQUEST))))))
+
+  ;; Decode an MvList of SortKeys (at most QRY-MAX-SORT-KEYS).
+  (def mv-to-sort-keys ((v pr/Mv)) -> (res/Result (list qr/SortKey) i64)
+    (match v
+      ((pr/MvNull) (res/Ok nil))
+      ((pr/MvList xs)
+       (if (fx> (vec-len xs) (qr/QRY-MAX-SORT-KEYS))
+         (res/Err (STATUS-BAD-REQUEST))
+         (dec-sorts-loop xs 0 (vec-len xs) nil)))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode PageSpec: [0, limit]=PageAll; [1, has-after, after-pk, limit]=PagePkCursor;
+  ;; [2, snap-handle-id, snap-lsn, offset, limit]=PageOffset.
+  (def mv-to-page-spec ((v pr/Mv)) -> (res/Result qr/PageSpec i64)
+    (match v
+      ((pr/MvNull) (res/Ok (qr/PageAll 0)))
+      ((pr/MvList xs)
+       (let ((k (if (fx>= (vec-len xs) 1) (mv-as-int (vec-ref xs 0)) nil)))
+         (cond
+           ((null k) (res/Err (STATUS-BAD-REQUEST)))
+           ((and (fx= k 0) (fx= (vec-len xs) 2))
+            (let ((lim (mv-as-int (vec-ref xs 1))))
+              (if (null lim) (res/Err (STATUS-BAD-REQUEST)) (res/Ok (qr/PageAll lim)))))
+           ((and (fx= k 1) (fx= (vec-len xs) 4))
+            (let ((ha (mv-as-bool-tag (vec-ref xs 1)))
+                  (ap (mv-as-int (vec-ref xs 2)))
+                  (lim (mv-as-int (vec-ref xs 3))))
+              (if (or (fx< ha 0) (null ap) (null lim))
+                (res/Err (STATUS-BAD-REQUEST))
+                (res/Ok (qr/PagePkCursor (fx= ha 1) ap lim)))))
+           ((and (fx= k 2) (fx= (vec-len xs) 5))
+            (let ((hid (mv-as-int (vec-ref xs 1)))
+                  (lsn (mv-as-int (vec-ref xs 2)))
+                  (off (mv-as-int (vec-ref xs 3)))
+                  (lim (mv-as-int (vec-ref xs 4))))
+              (if (or (null hid) (null lsn) (null off) (null lim))
+                (res/Err (STATUS-BAD-REQUEST))
+                (res/Ok (qr/PageOffset (qr/make-snapid hid lsn) off lim)))))
+           (t (res/Err (STATUS-BAD-REQUEST))))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode one AggOp: [0]=Count*, [1,col]=CountCol, [2,col]=SumInt, [3,col]=SumReal, [4,col]=Avg, [5,col]=Min, [6,col]=Max.
+  (def- dec-agg-op ((v pr/Mv)) -> (res/Result qr/AggOp i64)
+    (match v
+      ((pr/MvList xs)
+        (let ((k (if (fx>= (vec-len xs) 1) (mv-as-int (vec-ref xs 0)) nil)))
+          (cond
+            ((null k) (res/Err (STATUS-BAD-REQUEST)))
+            ((and (fx= k 0) (fx= (vec-len xs) 1)) (res/Ok (qr/AggCountStar)))
+            ((and (fx>= k 1) (fx<= k 6) (fx= (vec-len xs) 2))
+             (let ((c (mv-as-int (vec-ref xs 1))))
+               (cond
+                 ((null c) (res/Err (STATUS-BAD-REQUEST)))
+                 ((fx= k 1) (res/Ok (qr/AggCountCol c)))
+                 ((fx= k 2) (res/Ok (qr/AggSumInt c)))
+                 ((fx= k 3) (res/Ok (qr/AggSumReal c)))
+                 ((fx= k 4) (res/Ok (qr/AggAvg c)))
+                 ((fx= k 5) (res/Ok (qr/AggMin c)))
+                 (t (res/Ok (qr/AggMax c))))))
+            (t (res/Err (STATUS-BAD-REQUEST))))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode a list of AggOps (up to QRY-MAX-AGG-OPS).
+  (def- dec-aggs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list qr/AggOp))) -> (res/Result (list qr/AggOp) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (dec-agg-op (vec-ref xs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok op) (dec-aggs-loop xs (fx+ i 1) n (cons op acc))))))
+
+  ;; Decode an MvList of AggOp items.
+  (def mv-to-agg-ops ((v pr/Mv)) -> (res/Result (list qr/AggOp) i64)
+    (match v
+      ((pr/MvList xs)
+       (if (fx> (vec-len xs) (qr/QRY-MAX-AGG-OPS))
+         (res/Err (STATUS-BAD-REQUEST))
+         (dec-aggs-loop xs 0 (vec-len xs) nil)))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode QryBudget from null (default) or [max-work, max-heap, max-rows].
+  (def mv-to-qry-budget ((v pr/Mv)) -> (res/Result qr/QryBudget i64)
+    (match v
+      ((pr/MvNull) (res/Ok (qr/qry-default-budget)))
+      ((pr/MvList xs)
+       (if (not (fx= (vec-len xs) 3))
+         (res/Err (STATUS-BAD-REQUEST))
+         (let ((mw (mv-as-int (vec-ref xs 0)))
+               (mh (mv-as-int (vec-ref xs 1)))
+               (mr (mv-as-int (vec-ref xs 2))))
+           (if (or (null mw) (null mh) (null mr))
+             (res/Err (STATUS-BAD-REQUEST))
+             (res/Ok (qr/make-qrybudget mw mh mr))))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Manifest Entry Converters (StructEntry, SegEntry, LogEntry)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode StructEntry as [id, def-version, kind, available].
+  (def struct-entry-to-mv ((e sg/StructEntry)) -> pr/Mv
+    (mv-list-4 (pr/MvInt (sg/structentry-id e)) (pr/MvInt (sg/structentry-def-version e))
+               (pr/MvInt (sg/structentry-kind e)) (pr/MvBool (sg/structentry-available e))))
+
+  ;; Encode SegEntry as [kind, name, length, crc32c, cut-lsn, owner-id, def-version].
+  (def seg-entry-to-mv ((e sg/SegEntry)) -> pr/Mv
+    (mv-list-7 (pr/MvInt (sg/segentry-kind e)) (pr/MvStr (sg/segentry-name e))
+               (pr/MvInt (sg/segentry-length e)) (pr/MvInt (sg/segentry-crc32c e))
+               (pr/MvInt (sg/segentry-cut-lsn e)) (pr/MvInt (sg/segentry-owner-id e))
+               (pr/MvInt (sg/segentry-def-version e))))
+
+  ;; Encode LogEntry as [seq, name, salt-bytes, first-lsn, replay-end-lsn].
+  (def log-entry-to-mv ((e sg/LogEntry)) -> pr/Mv
+    (mv-list-5 (pr/MvInt (sg/logentry-seq e)) (pr/MvStr (sg/logentry-name e))
+               (pr/MvBytes (sg/logentry-salt e)) (pr/MvInt (sg/logentry-first-lsn e))
+               (pr/MvInt (sg/logentry-replay-end-lsn e))))
+
+  ;; Fill an Mv vector from StructEntry list.
+  (def- structs-mv-loop ((xs (list sg/StructEntry)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null xs) out (structs-mv-loop (cdr xs) (fx+ i 1) (vec-set out i (struct-entry-to-mv (car xs))))))
+
+  ;; Encode a list of StructEntry items as MvList.
+  (def structs-to-mv ((xs (list sg/StructEntry))) -> pr/Mv
+    (let ((n (len xs)))
+      (if (fx= n 0) (mv-list-0) (pr/MvList (structs-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+
+  ;; Fill an Mv vector from SegEntry list.
+  (def- segs-mv-loop ((xs (list sg/SegEntry)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null xs) out (segs-mv-loop (cdr xs) (fx+ i 1) (vec-set out i (seg-entry-to-mv (car xs))))))
+
+  ;; Encode a list of SegEntry items as MvList.
+  (def segs-to-mv ((xs (list sg/SegEntry))) -> pr/Mv
+    (let ((n (len xs)))
+      (if (fx= n 0) (mv-list-0) (pr/MvList (segs-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+
+  ;; Fill an Mv vector from LogEntry list.
+  (def- logs-mv-loop ((xs (list sg/LogEntry)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null xs) out (logs-mv-loop (cdr xs) (fx+ i 1) (vec-set out i (log-entry-to-mv (car xs))))))
+
+  ;; Encode a list of LogEntry items as MvList.
+  (def logs-to-mv ((xs (list sg/LogEntry))) -> pr/Mv
+    (let ((n (len xs)))
+      (if (fx= n 0) (mv-list-0) (pr/MvList (logs-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+
+  ;; Decode a list of StructEntry values from an MvList.
+  (def- dec-structs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list sg/StructEntry)))
+      -> (res/Result (list sg/StructEntry) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (vec-ref xs i)
+        ((pr/MvList e)
+         (if (not (fx= (vec-len e) 4))
+           (res/Err (STATUS-BAD-REQUEST))
+           (let ((id (mv-as-int (vec-ref e 0))) (dv (mv-as-int (vec-ref e 1)))
+                 (k (mv-as-int (vec-ref e 2))) (av (mv-as-bool-tag (vec-ref e 3))))
+             (if (or (null id) (null dv) (null k) (fx< av 0))
+               (res/Err (STATUS-BAD-REQUEST))
+               (dec-structs-loop xs (fx+ i 1) n (cons (sg/make-structentry id dv k (fx= av 1)) acc))))))
+        (_ (res/Err (STATUS-BAD-REQUEST))))))
+
+  ;; Decode StructEntry list from MvList (max ADMN-MAX-STRUCTS).
+  (def mv-to-struct-entries ((v pr/Mv)) -> (res/Result (list sg/StructEntry) i64)
+    (match v
+      ((pr/MvNull) (res/Ok nil))
+      ((pr/MvList xs)
+       (if (fx> (vec-len xs) (sg/ADMN-MAX-STRUCTS))
+         (res/Err (STATUS-BAD-REQUEST))
+         (dec-structs-loop xs 0 (vec-len xs) nil)))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode a list of SegEntry values from an MvList.
+  (def- dec-segs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list sg/SegEntry)))
+      -> (res/Result (list sg/SegEntry) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (vec-ref xs i)
+        ((pr/MvList e)
+         (if (not (fx= (vec-len e) 7))
+           (res/Err (STATUS-BAD-REQUEST))
+           (let ((k (mv-as-int (vec-ref e 0))) (nm (mv-as-str (vec-ref e 1)))
+                 (ln (mv-as-int (vec-ref e 2))) (crc (mv-as-int (vec-ref e 3)))
+                 (cut (mv-as-int (vec-ref e 4))) (oid (mv-as-int (vec-ref e 5)))
+                 (dv (mv-as-int (vec-ref e 6))))
+             (if (or (null k) (null nm) (null ln) (null crc) (null cut) (null oid) (null dv))
+               (res/Err (STATUS-BAD-REQUEST))
+               (dec-segs-loop xs (fx+ i 1) n (cons (sg/make-segentry k nm ln crc cut oid dv) acc))))))
+        (_ (res/Err (STATUS-BAD-REQUEST))))))
+
+  ;; Decode SegEntry list from MvList (max ADMN-MAX-SEGS).
+  (def mv-to-seg-entries ((v pr/Mv)) -> (res/Result (list sg/SegEntry) i64)
+    (match v
+      ((pr/MvList xs)
+       (if (fx> (vec-len xs) (sg/ADMN-MAX-SEGS))
+         (res/Err (STATUS-BAD-REQUEST))
+         (dec-segs-loop xs 0 (vec-len xs) nil)))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
+
+  ;; Decode a list of LogEntry values from an MvList.
+  (def- dec-logs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list sg/LogEntry)))
+      -> (res/Result (list sg/LogEntry) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (vec-ref xs i)
+        ((pr/MvList e)
+         (if (not (fx= (vec-len e) 5))
+           (res/Err (STATUS-BAD-REQUEST))
+           (let ((sq (mv-as-int (vec-ref e 0))) (nm (mv-as-str (vec-ref e 1)))
+                 (sa (mv-as-bytes (vec-ref e 2))) (fl (mv-as-int (vec-ref e 3)))
+                 (re (mv-as-int (vec-ref e 4))))
+             (if (or (null sq) (null nm) (null sa) (null fl) (null re))
+               (res/Err (STATUS-BAD-REQUEST))
+               (dec-logs-loop xs (fx+ i 1) n (cons (sg/make-logentry sq nm sa fl re) acc))))))
+        (_ (res/Err (STATUS-BAD-REQUEST))))))
+
+  ;; Decode LogEntry list from MvList (max ADMN-MAX-LOGS).
+  (def mv-to-log-entries ((v pr/Mv)) -> (res/Result (list sg/LogEntry) i64)
+    (match v
+      ((pr/MvList xs)
+       (if (fx> (vec-len xs) (sg/ADMN-MAX-LOGS))
+         (res/Err (STATUS-BAD-REQUEST))
+         (dec-logs-loop xs 0 (vec-len xs) nil)))
+      (_ (res/Err (STATUS-BAD-REQUEST))))))

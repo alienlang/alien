@@ -788,11 +788,24 @@ private fun xaAirRtW2pXferPart03(): Any? {
                 listOf("ret", listOf("==", 0L, 1L))
             ),
             listOf(
-                "ret",
+                "let*",
                 listOf(
-                    "==",
-                    listOf("load", "i64", listOf("i64->ptr", "obj"), -16L),
-                    listOf("call", "rt_w2p_xf_map_bytes", listOf("+", listOf("shr", "hdr", 8L), 24L))
+                    listOf("got", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), -16L)),
+                    listOf("need", "i64", listOf("+", listOf("shr", "hdr", 8L), 24L)),
+                    listOf("mask", "i64", listOf("if", listOf("==", listOf("arch-id"), 1L), 16383L, 4095L)),
+                    listOf(
+                        "pg_bytes",
+                        "i64",
+                        listOf("and", listOf("+", "need", "mask"), listOf("xor", "mask", -1L))
+                    )
+                ),
+                listOf(
+                    "ret",
+                    listOf(
+                        "or",
+                        listOf("==", "got", "pg_bytes"),
+                        listOf("==", "got", listOf("call", "rt_w2p_xf_map_bytes", "need"))
+                    )
                 )
             )
         ),

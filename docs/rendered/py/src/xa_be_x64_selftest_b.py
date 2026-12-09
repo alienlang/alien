@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3103,4 +3103,102 @@ def xa_be_x64_avx2_dual_selftest():
         ),
         __th_7
     )
+
+# Verify x86-64 `raw-mv` / multi-return liveness and callee-saved remapping invariants: with `mv-ret-p = t` and zero
+# TC ops, `liveness-opt-r3` preserves `rdx`/`rcx`/`r8` defs before `ret` and `remap-callee-saved-ex` refuses to remap
+# `rbx` onto a live `r8` return value (while `mv-ret-p = nil` drops/remaps them, keeping the check non-vacuous).
+def xa_be_x64_raw_mv_peep_selftest():
+    lv_ir = [[0, "xfn_rmv_lv"], [4, 0, 8], [4, 2, 16], [4, 1, 24], [4, 8, 32], [21]]
+    lv_mv = xa_be_x64_liveness_opt_r3(lv_ir, None, None, None, None, True)
+    lv_sv = xa_be_x64_liveness_opt_r3(lv_ir, None, None, None, None, None)
+    fr_cs = [
+        sym("x64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        1,
+        None,
+        [cons("rbx", -16)],
+        {},
+        -32,
+        -48,
+        -64,
+        -80,
+        96,
+        96,
+        {},
+        None,
+        {},
+        None,
+        0,
+        0,
+        {},
+        0,
+        0,
+        {}
+    ]
+    rcs_ir = [
+        [0, "xfn_rmv_rcs"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [4, 8, 7],
+        [4, 10, 1],
+        [4, 9, 2],
+        [4, 0, 3],
+        [4, 1, 4],
+        [4, 2, 5],
+        [1, 3, 7],
+        [23, 0, 6],
+        [23, 0, 7],
+        [23, 0, 9],
+        [23, 0, 10],
+        [23, 1, 2],
+        [23, 0, 1],
+        [23, 0, 2],
+        [1, 2, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    rcs_mv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, None, None, None, True)
+    rcs_sv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, None, None, None, None)
+    ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                xa_be_x64_ir_has_exact_op_p(rcs_sv, [1, 8, 7])
+                                if (not al_truthy(xa_be_x64_ir_has_exact_op_p(rcs_sv, [3, 5, -16, 3])))
+                                else None
+                            )
+                            if (not al_truthy(xa_be_x64_ir_has_exact_op_p(rcs_mv, [1, 8, 7])))
+                            else None
+                        )
+                        if al_truthy(xa_be_x64_ir_has_exact_op_p(rcs_mv, [3, 5, -16, 3]))
+                        else None
+                    )
+                    if (not al_truthy(xa_be_x64_ir_has_exact_op_p(lv_sv, [4, 8, 32])))
+                    else None
+                )
+                if al_truthy(xa_be_x64_ir_has_exact_op_p(lv_mv, [4, 8, 32]))
+                else None
+            )
+            if al_truthy(xa_be_x64_ir_has_exact_op_p(lv_mv, [4, 1, 24]))
+            else None
+        )
+        if al_truthy(xa_be_x64_ir_has_exact_op_p(lv_mv, [4, 2, 16]))
+        else None
+    )
+    if al_truthy(ok):
+        return True
+    else:
+        raise RuntimeError("x64 raw-mv peephole/RCS selftest failed")
 
