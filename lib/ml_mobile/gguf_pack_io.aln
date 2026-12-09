@@ -346,6 +346,10 @@
   (def- same-inode-p ((a (? (list i64))) (b (? (list i64)))) -> bool
     (and (not (null a)) (not (null b)) (fx= (nth 0 a) (nth 0 b)) (fx= (nth 1 a) (nth 1 b))))
 
+  ;; True when `sys-stat` tuple represents a directory (S_IFDIR).
+  (def- dir-stat-p ((st (? (list i64)))) -> bool
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
+
   ;; Stream-pack an on-disk Llama GGUF file `in-path` to a validated AMPK v1 package at `out-path`
   ;; using `fd-pread`, bounded <= 16 MiB tiles, `fd-pwrite`, and atomic sibling temp-file rename.
   ;; Returns (t . "") on success or (nil . error-reason) on failure (leaving no partial output).
@@ -355,6 +359,8 @@
       (cond
         ((not (regular-stat-p in-st))
          (cons nil (cat "input GGUF is not a regular file: " in-path)))
+        ((dir-stat-p out-st)
+         (cons nil (cat "output AMPK path is a directory: " out-path)))
         ((or (equal in-path out-path) (same-inode-p in-st out-st))
          (cons nil "input and output paths refer to the same file"))
         (t (let ((in-fd (fd-open in-path 64 0)))

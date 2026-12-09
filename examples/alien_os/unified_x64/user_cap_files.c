@@ -592,6 +592,67 @@ static void encode_aosb_vals(u64 sb_seq, u64 durable_seq, u64 ring_tail, u8 out[
     u_p32(out, 96, fs_crc32c(out, 96));
 }
 
+static void obj_meta_cid(const struct fs_obj *o, u8 out[32]) {
+    u8 om_buf[256], om_hash_in[262];
+    size_t om_len = encode_obj_meta(o, om_buf);
+    om_hash_in[0] = 'A';
+    om_hash_in[1] = 'O';
+    om_hash_in[2] = 'S';
+    om_hash_in[3] = 'M';
+    om_hash_in[4] = '1';
+    om_hash_in[5] = 4u;
+    u_memcpy(om_hash_in + 6, om_buf, om_len);
+    fs_sha256(om_hash_in, 6 + om_len, out);
+}
+
+/* Compute exact AlienFS Radix-16 entries trie root CID over Space 3 (all live Space-3 objects + cand). */
+static void sp3_entries_root_with(const struct fs_obj *cand, u8 out[32]) {
+    const struct fs_obj *list[MAX_OBJS + 1];
+    u32 cnt = 0;
+    for (u32 i = 0; i < MAX_OBJS; ++i) {
+        if (g_objs[i].used && g_objs[i].space_id == 3ull && g_objs[i].obj_id != cand->obj_id)
+            list[cnt++] = &g_objs[i];
+    }
+    list[cnt++] = cand;
+    /* Insertion sort ascending by obj_id. */
+    for (u32 i = 1; i < cnt; ++i) {
+        const struct fs_obj *k = list[i];
+        u32 j = i;
+        while (j > 0 && list[j - 1]->obj_id > k->obj_id) {
+            list[j] = list[j - 1];
+            --j;
+        }
+        list[j] = k;
+    }
+    if (cnt == 1u) {
+        obj_meta_cid(list[0], out);
+        return;
+    }
+    /* Depth 15 branch over low nibble (obj_id in 1..15) + 15 single-child nibble-0 branches (depths 14..0). */
+    u8 buf[8 + 16 * 32];
+    buf[0] = 'A';
+    buf[1] = 'O';
+    buf[2] = 'S';
+    buf[3] = 'N';
+    buf[4] = '1';
+    buf[5] = 6u;
+    u16 bmap = 0;
+    for (u32 i = 0; i < cnt; ++i) {
+        u32 nib = (u32)(list[i]->obj_id & 0xfu);
+        bmap |= (u16)(1u << nib);
+        obj_meta_cid(list[i], buf + 8 + i * 32);
+    }
+    u_p16(buf, 6, bmap);
+    u8 cur[32];
+    fs_sha256(buf, 8 + (size_t)cnt * 32, cur);
+    for (int d = 14; d >= 0; --d) {
+        u_p16(buf, 6, 1u); /* nibble 0 */
+        u_memcpy(buf + 8, cur, 32);
+        fs_sha256(buf, 40, cur);
+    }
+    u_memcpy(out, cur, 32);
+}
+
 /* Returns CAP_ERR_OK on atomic commit, CAP_ERR_LIMIT if log ring is full, or CAP_ERR_DEV_FAULT (setting g_store_halted=1). */
 static u16 persist_sp3_create(struct fs_obj *dst_slot, const struct fs_obj *cand) {
     /* 1. Build 1:BLOB payload. */
@@ -601,20 +662,13 @@ static u16 persist_sp3_create(struct fs_obj *dst_slot, const struct fs_obj *cand
     u_p32(blob_pl, 33, cand->data_len);
     u_memcpy(blob_pl + 37, cand->data, cand->data_len);
 
-    /* 2. Build canon_ObjectMeta + AOSM1 hash + SpaceRoot CID + 2:COMMIT payload. */
-    static u8 om_buf[256], om_hash_in[262], om_cid[32], ec[32], cand_root[32], com_pl[512];
+    /* 2. Build canon_ObjectMeta + Radix-16 entries root + SpaceRoot CID + 2:COMMIT payload. */
+    static u8 om_buf[256], ents_cid[32], ec[32], cand_root[32], com_pl[512];
     size_t om_len = encode_obj_meta(cand, om_buf);
-    om_hash_in[0] = 'A';
-    om_hash_in[1] = 'O';
-    om_hash_in[2] = 'S';
-    om_hash_in[3] = 'M';
-    om_hash_in[4] = '1';
-    om_hash_in[5] = 4u;
-    u_memcpy(om_hash_in + 6, om_buf, om_len);
-    fs_sha256(om_hash_in, 6 + om_len, om_cid);
+    sp3_entries_root_with(cand, ents_cid);
     empty_trie_cid(ec);
     u64 cand_sgen = g_sp3_gen + 1ull;
-    space_root_cid(3ull, cand_sgen, g_sp3_root, om_cid, ec, cand_root);
+    space_root_cid(3ull, cand_sgen, g_sp3_root, ents_cid, ec, cand_root);
 
     size_t cp = 0;
     u_p64(com_pl, cp, cand_sgen);
@@ -761,6 +815,10 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     if (sys1(SYS_DOM_IDENT, U_HEAP) != 0) return 2;
 
     if (!mount_region3()) return 3;
+    for (u64 s = 1; s <= 3; ++s) {
+        i64 rr = sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_RECOVER, s, 0);
+        if (rr < 0 && rr != AOS_EINVAL) return 5;
+    }
 
     struct svc_ready_obs *obs = (struct svc_ready_obs *)(uintptr_t)(U_HEAP + 512);
     u_memset(obs, 0, sizeof *obs);
@@ -787,7 +845,14 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             continue;
         }
 
+        u32 src_dom = (u32)(rdx >> 32);
+
         if (op == OP_FS_CREATE) {
+            if (src_dom != DOM_INIT && src_dom != DOM_ALIEN_PIC) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             if (g_store_halted) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);
                 send_env_reply(rtok, op, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
@@ -801,6 +866,11 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             if (sid != 3ull || path_len == 0 || path_len > 63 || data_len > 1024 || 20u + path_len + data_len != plen) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);
                 send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (find_obj(sid, pl + 20, path_len) != 0) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_EXIST, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
             struct fs_obj *slot = 0;
@@ -844,8 +914,6 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_COMMITTED, op_id, 48u, rep);
             continue;
         }
-
-        u32 src_dom = (u32)(rdx >> 32);
 
         if (op == OP_FS_STAT) {
             if (plen < 12u) {
@@ -936,6 +1004,65 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             u_p32(lrep, 0, cnt);
             u_p32(lrep, 4, 0u);
             send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, (u16)lp, lrep);
+            continue;
+        }
+
+        if (op == OP_FS_BROKER_FETCH) {
+            if (src_dom != DOM_KERNEL) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (plen != 56u) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            u64 sid = u_g64(pl, 0);
+            u64 oid = u_g64(pl, 8);
+            u64 over = u_g64(pl, 16);
+            u8 want_cid[32];
+            u_memcpy(want_cid, pl + 24, 32);
+            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+
+            if (sid != 2ull) {
+                send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            i64 sep = sys3(SYS_CAP32_OP, CAP32_OP_SNAPSHOT_SPACE_EPOCH, 2ull, 0ull);
+            if (sep < 0) {
+                send_env_reply(rtok, op, CAP_ERR_STATE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            struct fs_obj *found = 0;
+            for (u32 i = 0; i < MAX_OBJS; ++i) {
+                if (g_objs[i].used && g_objs[i].space_id == 2ull && g_objs[i].obj_id == oid) {
+                    found = &g_objs[i];
+                    break;
+                }
+            }
+            if (!found) {
+                send_env_reply(rtok, op, CAP_ERR_ENOENT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (found->obj_ver != over || !u_memeq(found->cid, want_cid, 32)) {
+                send_env_reply(rtok, op, CAP_ERR_STALE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (found->data_len > 1384u) {
+                send_env_reply(rtok, op, CAP_ERR_SIZE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            static u8 brep[28 + 1384];
+            u_p32(brep, 0, found->conf_cls);
+            u_p32(brep, 4, 0u); /* origin_foreign = 0 */
+            u_p32(brep, 8, found->allowed_sinks);
+            u_p32(brep, 12, found->obj_meta_epoch);
+            u_p16(brep, 16, found->data_len);
+            u_p16(brep, 18, 0u);
+            u_p64(brep, 20, (u64)sep);
+            u_memcpy(brep + 28, found->data, found->data_len);
+            send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, (u16)(28u + found->data_len), brep);
             continue;
         }
 
