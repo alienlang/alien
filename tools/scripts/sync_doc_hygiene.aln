@@ -1046,7 +1046,7 @@
                lbl
                (sdh-line-sprint-label-loop line (fx+ i 1) n))))))))
 
-  ;; Returns t when doc-rel is one of the 22 timeless user guides governed by [GUIDE-TIMELESS].
+  ;; Returns t when doc-rel is one of the 23 timeless user guides governed by [GUIDE-TIMELESS].
   (def- sdh-timeless-guide-p ((doc-rel str)) -> bool
     (or (equal doc-rel "docs/ALIEN-APP-BUILDER-GUIDE.md")
         (equal doc-rel "docs/ALIEN-BROWSER-GUIDE.md")
@@ -1055,6 +1055,7 @@
         (equal doc-rel "docs/ALIEN-MVC-GUIDE.md")
         (equal doc-rel "docs/ALIEN-PRIVACY-GUIDE.md")
         (equal doc-rel "docs/ALIEN-WEB-GUIDE.md")
+        (equal doc-rel "docs/CRYPTOGRAPHY.md")
         (equal doc-rel "docs/ML-GUIDE.md")
         (equal doc-rel "docs/TOUCH.md")
         (equal doc-rel "docs/ACR.md")

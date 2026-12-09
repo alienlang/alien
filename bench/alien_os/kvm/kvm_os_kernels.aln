@@ -504,7 +504,7 @@
 ;; Reads exactly one verified dump form of the expected architecture.
 (def xa-os-kvm-read-entries (path tag) !fs-ro
   (let* ((forms (parse-lisp (read-file path))) (form (if (pairp forms) (car forms) nil)))
-    (if (and (pairp form) (null (cdr forms)) (= (xa-list-len form) 5) (eq (car form) tag)
+    (if (and (pairp form) (null (cdr forms)) (= (xa-list-len form) 5) (or (eq (car form) tag) (and (eq tag 'xa-air-a64-mir-dump) (eq (car form) 'xa-air-a64-mir-dump-v2)))
              (null (nth 2 form)) (null (nth 3 form)) (pairp (nth 4 form)))
       (nth 4 form)
       (error (cat "unexpected K1 MIR format: " path)))))

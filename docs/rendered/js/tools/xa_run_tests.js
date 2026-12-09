@@ -2847,7 +2847,8 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("p11-mt-gpu-fp16-wasm", "", xrtAlnScript(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", null), env, wd, 300n),
     xrtCmdJob("p12-wasm32-opt-w2", "", xrtAlnScript(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", null), env, wd, 120n),
     xrtCmdJob("wasm32-serial-par-r6", "", xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null), env, wd, 180n),
-    xrtCmdJob("r2-r3-crc32-adler32", "", xrtAlnScript(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", null), env, wd, 180n)
+    xrtCmdJob("r2-r3-crc32-adler32", "", xrtAlnScript(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", null), env, wd, 180n),
+    xrtCmdJob("w13a-csp-targets", "", xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", null), env, wd, 300n)
   ];
 }
 
@@ -2941,6 +2942,13 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "avx2-wide-map", "", [repo, needCd, "avx2wide", xrtAlnScript(repo, "tests/compiler/avx2_wide_map_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13a-a64-cold-call", "", [
+      repo,
+      needCd,
+      "w13acsp",
+      xrtAlnScript(repo, "tests/compiler/w13a_a64_cold_call_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "w13c-wproof-airl", "", [repo, needCd, "w13cwp", xrtAlnScript(repo, "tests/compiler/w13c_wproof_airl_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "w13c-abi-entry", "", [repo, needCd, "w13cae", xrtAlnScript(repo, "tests/compiler/w13c_abi_entry_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "w13d-sdot", "", [repo, needCd, "w13dsdot", xrtAlnScript(repo, "tests/compiler/w13d_sdot_test.aln", null), envS]),

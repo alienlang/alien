@@ -15,6 +15,7 @@
 #include "adsp_w2_svf16.h"
 #include "adsp_w1_delay.h"
 #include "adsp_core_chain.h"
+#include "adsp_xf_fb.h"
 #include "ops_offsets.h"
 
 static void sys_write(int fd, const void *buf, size_t n) {
@@ -272,6 +273,69 @@ static void run_w1_certified(void) {
   put_str("W1_BQ8");
   for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(bq_o0[i]), 8); put_str(" "); put_hex(f32_bits(bq_o1[i]), 8); }
   put_str("\n");
+
+  /* W1_BQ8_XF: 140-frame full crossfade + 2-group pending coalescing + BOTH retirements on AArch64! */
+  {
+    uint8_t *sxf = alloc_mmap((size_t)adsp_w1_biquad8_slab_bytes());
+    CHECK(sxf && adsp_w1_biquad8_init(sxf, 48000u) == ADSP_OK, 70);
+    struct adsp_event bg[6];
+    double v1[5]; v1[0] = 0.6; v1[1] = 0.1; v1[2] = 0.05; v1[3] = -0.25; v1[4] = 0.1;
+    bg[0].kind = ADSP_EV_BANK; bg[0].flags = ADSP_EV_FLAG_GROUP_HEAD; bg[0].target = 0u; bg[0].when = 4u; bg[0].group = 6u; bg[0].value = 0.0;
+    for (uint32_t i = 0; i < 5u; i++) { bg[1u+i].kind = ADSP_EV_BANK_COEF; bg[1u+i].flags = ADSP_EV_FLAG_GROUP_MEMBER; bg[1u+i].target = i; bg[1u+i].when = 4u; bg[1u+i].group = 0u; bg[1u+i].value = v1[i]; }
+    CHECK(adsp_w1_biquad8_ring_push_n(sxf, bg, 6u) == ADSP_OK, 71);
+    double v2[5]; v2[0] = 0.4; v2[1] = 0.0; v2[2] = 0.0; v2[3] = -0.3; v2[4] = 0.1;
+    bg[0].when = 12u;
+    for (uint32_t i = 0; i < 5u; i++) { bg[1u+i].target = 5u + i; bg[1u+i].when = 12u; bg[1u+i].value = v2[i]; }
+    CHECK(adsp_w1_biquad8_ring_push_n(sxf, bg, 6u) == ADSP_OK, 72);
+    float xa0[128], xa1[128], xb0[12], xb1[12], o0a[128], o1a[128], o0b[12], o1b[12];
+    for (uint32_t i = 0; i < 128u; i++) {
+      xa0[i] = (float)(((double)(i % 8u) - 3.5) * 0.2);
+      xa1[i] = (float)(((double)((i + 3u) % 8u) - 3.5) * 0.2);
+    }
+    for (uint32_t i = 0; i < 12u; i++) {
+      xb0[i] = (float)(((double)((i + 2u) % 8u) - 3.5) * 0.2);
+      xb1[i] = (float)(((double)((i + 5u) % 8u) - 3.5) * 0.2);
+    }
+    const float *ia1[2]; ia1[0] = xa0; ia1[1] = xa1;
+    const float *ia2[2]; ia2[0] = xa0 + 68; ia2[1] = xa1 + 68;
+    const float *ib[2]; ib[0] = xb0; ib[1] = xb1;
+    float *oa1[2]; oa1[0] = o0a; oa1[1] = o1a;
+    float *oa2[2]; oa2[0] = o0a + 68; oa2[1] = o1a + 68;
+    float *ob[2]; ob[0] = o0b; ob[1] = o1b;
+    /* Split right at exact retirement boundary 68 (68 + 60 + 12 = 140)! */
+    CHECK(adsp_w1_biquad8_process(sxf, ia1, oa1, 68u) == ADSP_OK &&
+          adsp_w1_biquad8_process(sxf, ia2, oa2, 60u) == ADSP_OK &&
+          adsp_w1_biquad8_process(sxf, ib, ob, 12u) == ADSP_OK, 74);
+    put_str("W1_BQ8_XF");
+    for (uint32_t i = 0; i < 128u; i++) { put_str(" "); put_hex(f32_bits(o0a[i]), 8); put_str(" "); put_hex(f32_bits(o1a[i]), 8); }
+    for (uint32_t i = 0; i < 12u; i++) { put_str(" "); put_hex(f32_bits(o0b[i]), 8); put_str(" "); put_hex(f32_bits(o1b[i]), 8); }
+    put_str("\n");
+  }
+
+  /* W2_XF_FB: crossfaded biquad inside feedback delay loop (`fb=0.25`) split `[12, 8, 12]` on AArch64! */
+  {
+    uint8_t *sfb = alloc_mmap((size_t)adsp_xf_fb_slab_bytes());
+    CHECK(sfb && adsp_xf_fb_init(sfb, 48000u) == ADSP_OK, 75);
+    struct adsp_event bg[6];
+    double v1[5]; v1[0] = 0.7; v1[1] = 0.05; v1[2] = 0.0; v1[3] = -0.2; v1[4] = 0.05;
+    bg[0].kind = ADSP_EV_BANK; bg[0].flags = ADSP_EV_FLAG_GROUP_HEAD; bg[0].target = 0u; bg[0].when = 4u; bg[0].group = 6u; bg[0].value = 0.0;
+    for (uint32_t i = 0; i < 5u; i++) { bg[1u+i].kind = ADSP_EV_BANK_COEF; bg[1u+i].flags = ADSP_EV_FLAG_GROUP_MEMBER; bg[1u+i].target = i; bg[1u+i].when = 4u; bg[1u+i].group = 0u; bg[1u+i].value = v1[i]; }
+    CHECK(adsp_xf_fb_ring_push_n(sfb, bg, 6u) == ADSP_OK, 76);
+    double v2[5]; v2[0] = 0.35; v2[1] = 0.0; v2[2] = 0.0; v2[3] = -0.1; v2[4] = 0.0;
+    bg[0].when = 7u;
+    for (uint32_t i = 0; i < 5u; i++) { bg[1u+i].target = i; bg[1u+i].when = 7u; bg[1u+i].value = v2[i]; }
+    CHECK(adsp_xf_fb_ring_push_n(sfb, bg, 6u) == ADSP_OK, 77);
+    float fbi[32], fbo[32];
+    for (uint32_t i = 0; i < 32u; i++) fbi[i] = (float)(((double)((i + 1u) % 8u) - 3.5) * 0.2);
+    const float *fi1[1]; fi1[0] = fbi; const float *fi2[1]; fi2[0] = fbi + 12; const float *fi3[1]; fi3[0] = fbi + 20;
+    float *fo1[1]; fo1[0] = fbo; float *fo2[1]; fo2[0] = fbo + 12; float *fo3[1]; fo3[0] = fbo + 20;
+    CHECK(adsp_xf_fb_process(sfb, fi1, fo1, 12u) == ADSP_OK &&
+          adsp_xf_fb_process(sfb, fi2, fo2, 8u) == ADSP_OK &&
+          adsp_xf_fb_process(sfb, fi3, fo3, 12u) == ADSP_OK, 78);
+    put_str("W2_XF_FB");
+    for (uint32_t i = 0; i < 32u; i++) { put_str(" "); put_hex(f32_bits(fbo[i]), 8); }
+    put_str("\n");
+  }
 
   uint8_t *ssv = alloc_mmap((size_t)adsp_w2_svf16_slab_bytes());
   CHECK(ssv && adsp_w2_svf16_init(ssv, 48000u) == ADSP_OK && adsp_w2_svf16_prefault(ssv) == ADSP_OK, 56);

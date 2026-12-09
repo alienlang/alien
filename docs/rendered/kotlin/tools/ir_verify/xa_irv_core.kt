@@ -2946,7 +2946,8 @@ fun xavX64LowerEdgeNonEdges(): List<Any?> {
         "rt_b_recv_stash_put", "rt_b_map_has_sym_raw", "rt_b_map_has_raw",
         "rt_b_map_has", "rt_b_map_get_sym_raw", "rt_b_map_get_raw", "rt_b_map_get",
         "rt_b_fx_sub", "rt_b_fx_mul", "rt_b_fx_mod", "rt_b_fx_div", "rt_b_fx_add",
-        "rt_b_equal", "rt_w1d_strbuf_writable", "rt_w2s_jit_init_freeze"
+        "rt_b_equal", "rt_w1d_strbuf_writable", "rt_w2s_jit_init_freeze",
+        "rt_sha1_blocks_shani"
     )
 }
 

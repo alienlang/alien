@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 275 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 276 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3231,15 +3231,26 @@ function xaAirRaXcMark(blocks, i, n, mk, acc) {
 }
 
 /**
- * `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
- * `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+ * True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+ * descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+ */
+function xaAirRaTgtColdCallsP(target) {
+  const nm = xaAirRaTgtName(target);
+  return al_or(
+    (al_equal(nm, "x86-64") ? xaAirRaTgtIsPinnedP(target, "r12") : null),
+    () => al_equal(nm, "aarch64")
+  );
+}
+
+/**
+ * `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+ * (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+ * handler, catch or arena region.
  */
 function xaAirRaXcMarkExitCalls(airFn, target) {
   const blocks = xaAirFnBlocks(airFn);
   const n = (vecp(blocks) ? al_len(blocks) : 0n);
-  if (((n < 2n) ||
-    (!(al_equal(xaAirRaTgtName(target), "x86-64"))) ||
-    (!(al_truthy(xaAirRaTgtIsPinnedP(target, "r12")))))) {
+  if (((n < 2n) || (!al_truthy(xaAirRaTgtColdCallsP(target))))) {
     return airFn;
   } else {
     const bi = xaAirRaXcBlocks(blocks, 0n, n, xaAirRaBridgeBlkMapLoop(blocks, 0n, n, new Map()), null, null, null);

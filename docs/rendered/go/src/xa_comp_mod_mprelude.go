@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 196 fns, 0 structs | 37 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3865,8 +3865,49 @@ func xaDumpAirA64FnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, target 
 	}
 }
 
+// Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
+// xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
+// `(entry-texts-reversed . compiled-fns)`, the compiled functions in order for the dump's AIR-L section.
+func xaDumpAirA64FnsEvLoop(funcs any, fnLblMap any, dataMap any, cmod any, target any, svM any, nhr any, acc any, fns any) any {
+	if (funcs == nil) {
+		return alCons(acc, reverse(fns))
+	} else {
+		afn := alHead(funcs)
+		oldData := xaCmodXcmdata(cmod)
+		res := xaBeA64CompileFnEv(afn, fnLblMap, dataMap, cmod, target, svM, nhr)
+		if alTruthy(xaAirErrP(res)) {
+			panic(alTail(res))
+		} else {
+			payload := alTail(res)
+			irList := nth(0, payload)
+			newCmod := nth(1, payload)
+			flbl := xaBeA64FnLbl(xaAirFnName(afn), fnLblMap)
+			jtbls := xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}, nil)
+			entry := xaCat5(
+				xaCat5("(", xaIrSexpEsc(flbl), " ", alStr(nth(1, nth(2, payload))), " "),
+				alStr(nth(2, nth(2, payload))),
+				func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard")) { return " t\n" }; return " nil\n" }(),
+				xaDumpAirA64Insts(irList),
+				xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), nth(3, payload), ")\n"),
+			)
+			return xaDumpAirA64FnsEvLoop(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				newCmod,
+				target,
+				svM,
+				nhr,
+				alCons(entry, acc),
+				alCons(nth(4, payload), fns),
+			)
+		}
+	}
+}
+
 // Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
-// `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+// `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
+// chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 // !caps: (!jit !io !try)
 func xaDumpAirA64MirSexpCore(forms any, o2 any) any {
 	cmod0 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2, nil, nil, true)
@@ -3882,8 +3923,7 @@ func xaDumpAirA64MirSexpCore(forms any, o2 any) any {
 	cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
 	svM := xaBeA64ComputeSvLbls(lfuncs, fnLblMap)
 	sh := xaAirPrintMod(hmod)
-	sl := xaAirPrintMod(lmod)
-	smir := xaDumpAirA64FnsLoop(
+	er := xaDumpAirA64FnsEvLoop(
 		lfuncs,
 		fnLblMap,
 		dataMap,
@@ -3891,32 +3931,42 @@ func xaDumpAirA64MirSexpCore(forms any, o2 any) any {
 		xaAirRaTargetA64(),
 		svM,
 		xaBeA64UserNhrFns(lfuncs, cmod0b),
-		alCons("(\n", nil),
+		nil,
+		nil,
 	)
+	sl := xaAirPrintMod(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), alTail(er), xaAirModAttrs(lmod)))
 	modeStr := func() any { if alTruthy(o2) { return "\"a64-o2\"" }; return "\"a64\"" }()
-	return xaCat5(
-		xaCat5("(", xaBeA64MirDumpRoot(), " ", modeStr, alCat("\n", sh)),
-		"\n",
-		sl,
-		"\n",
-		alCat(smir, ")\n"),
-	)
+	return alCons(xaCat5("(", xaBeA64MirDumpRoot(), " ", modeStr, "\n"), alCons(sh, alCons("\n", alCons(sl, alCons("\n(\n", reverse(alCons("))\n", alHead(er))))))))
+}
+
+// Write the dump text chunks `chunks` to `out-path` in order.
+// !caps: (!fs-rw !io !try)
+func xaDumpAirA64Write(outPath any, chunks any) any {
+	_w := writeFile(outPath, "")
+	return xaDumpAirA64Append(outPath, chunks)
+}
+
+// Append each chunk of `chunks` to `out-path`, returning "OK".
+// !caps: (!fs-rw !io !try)
+func xaDumpAirA64Append(outPath any, chunks any) any {
+	if (chunks == nil) {
+		return "OK"
+	} else {
+		_a := appendFile(outPath, alHead(chunks))
+		return xaDumpAirA64Append(outPath, alTail(chunks))
+	}
 }
 
 // Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 // !caps: (!fs-rw !jit !io !try)
 func xaDumpAirA64MirTo(forms any, outPath any) any {
-	src := xaDumpAirA64MirSexpCore(forms, nil)
-	_ = writeFile(outPath, src)
-	return "OK"
+	return xaDumpAirA64Write(outPath, xaDumpAirA64MirSexpCore(forms, nil))
 }
 
 // Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
 // !caps: (!fs-rw !jit !io !try)
 func xaDumpAirA64MirO2To(forms any, outPath any) any {
-	src := xaDumpAirA64MirSexpCore(forms, true)
-	_ = writeFile(outPath, src)
-	return "OK"
+	return xaDumpAirA64Write(outPath, xaDumpAirA64MirSexpCore(forms, true))
 }
 
 // Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.

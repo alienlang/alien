@@ -3026,6 +3026,14 @@ func xrtMtMlJobs(cfg any) any {
 			wd,
 			180,
 		),
+		xrtCmdJob(
+			"w13a-csp-targets",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", nil),
+			env,
+			wd,
+			300,
+		),
 	}
 }
 
@@ -3371,6 +3379,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				needCd,
 				"avx2wide",
 				xrtAlnScript(repo, "tests/compiler/avx2_wide_map_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"w13a-a64-cold-call",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"w13acsp",
+				xrtAlnScript(repo, "tests/compiler/w13a_a64_cold_call_test.aln", nil),
 				envS,
 			},
 		),
