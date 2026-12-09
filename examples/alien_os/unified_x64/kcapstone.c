@@ -506,12 +506,24 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     if (capmask & (1u << CAP_FLOOR)) {
         cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_FLOOR | ((u64)OBJ_FLOOR << 32)), AOS_R_USE | AOS_R_WRITE);
     }
-    if (dom_id == DOM_DISPLAY) {
+    if (capmask & (1u << CAP_GPU)) {
         cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_GPU | ((u64)OBJ_GPU << 32)), AOS_R_USE | AOS_R_WRITE);
+    }
+    if (capmask & (1u << CAP_INP)) {
         cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_INP | ((u64)OBJ_INP << 32)), AOS_R_USE);
     }
-    if (g_wave3_mode && (dom_id == DOM_ALIEN_PIC || dom_id == DOM_NIC_DRV || (g_neg_probe_mode && dom_id == DOM_ALIEN_AI))) {
-        cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_EP_NETBROKER | ((u64)OBJ_NETBROKER << 32)), AOS_R_SEND);
+    if (g_wave3_mode) {
+        int want_nb = 0;
+        for (u32 ci = 0; ci < CAP_POLICY_C5_SUMMARY_LEN; ++ci) {
+            if (CAP_POLICY_C5_SUMMARY[ci].dom_id == dom_id) {
+                want_nb = g_neg_probe_mode ? CAP_POLICY_C5_SUMMARY[ci].has_netbroker_neg
+                                           : CAP_POLICY_C5_SUMMARY[ci].has_netbroker_primary;
+                break;
+            }
+        }
+        if (want_nb) {
+            cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_EP_NETBROKER | ((u64)OBJ_NETBROKER << 32)), AOS_R_SEND);
+        }
     }
     if (dom_id == DOM_NIC_DRV) {
         u64 frf = spin_lock_irqsave(&frame_lock);
