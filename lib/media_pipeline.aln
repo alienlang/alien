@@ -132,8 +132,9 @@
           (cond
             ((fx< out-bytes 0) (res/Err "media: pipeline output exceeds frame limits"))
             ((fx> out-bytes 268435456) (res/Err "media: pipeline output exceeds 256 MiB single-vector limit"))
+            ((and par? (or (fx< bands 1) (fx> bands 126) (fx> bands dst-h)))
+             (res/Err "media: invalid parallel band count"))
             ((or (fx< bands 1) (fx> bands dst-h)) (res/Err "media: invalid pipeline band count"))
-            ((and par? (fx> bands 126)) (res/Err "media: invalid parallel band count"))
             (t
              (match (mfilt/filter-preflight (pipespec-stages spec) (mf/pipelinelimits-max-work plim))
                ((res/Err e) (res/Err e))
@@ -335,16 +336,30 @@
                  (grade-buf! lut-opt fplan d1 dst-off out-rb dst-w dst-h y0 out-rows ch)
                  d1))))))))
 
-  ;; Executes band b into its own fresh u8-vec (shared by serial banded and parallel media_par).
+  ;; Executes band b into its own fresh u8-vec (totality-guarded; shared by serial banded and parallel media_par).
   (def pipeline-exec-band ((plan PipePlan) (b i64)) -> u8-vec
-    (let* ((dst-w (pipeplan-dst-w plan))
-           (dst-h (pipeplan-dst-h plan))
-           (ch (pipeplan-pipe-ch plan))
-           (bands (pipeplan-bands plan))
-           (y0 (band-y0 b dst-h bands))
-           (y1 (band-y0 (fx+ b 1) dst-h bands))
-           (nbytes (fx* (fx- y1 y0) (fx* dst-w ch))))
-      (exec-band-into! plan b (u8-vec-make nbytes 0) 0)))
+    (let ((bands (pipeplan-bands plan)))
+      (if (or (fx< b 0) (fx>= b bands))
+        (u8-vec-make 0 0)
+        (let* ((dst-w (pipeplan-dst-w plan))
+               (dst-h (pipeplan-dst-h plan))
+               (ch (pipeplan-pipe-ch plan))
+               (y0 (band-y0 b dst-h bands))
+               (y1 (band-y0 (fx+ b 1) dst-h bands))
+               (nbytes (fx* (fx- y1 y0) (fx* dst-w ch))))
+          (exec-band-into! plan b (u8-vec-make nbytes 0) 0)))))
+
+  ;; Sums byte lengths of band outputs 0..bands-1 (returns -1 if any band size mismatches its expected span).
+  (def- check-band-lens ((bouts (vec u8-vec)) (b i64) (bands i64) (dst-w i64) (dst-h i64) (ch i64) (acc i64)) -> i64
+    (if (fx>= b bands)
+      acc
+      (let* ((y0 (band-y0 b dst-h bands))
+             (y1 (band-y0 (fx+ b 1) dst-h bands))
+             (want (fx* (fx- y1 y0) (fx* dst-w ch)))
+             (got (u8-vec-len (at bouts b))))
+        (if (not (fx= got want))
+          -1
+          (check-band-lens bouts (fx+ b 1) bands dst-w dst-h ch (fx+ acc got))))))
 
   ;; Copies band u8-vec outputs into one contiguous final u8-vec.
   (def- assemble-go! ((bouts (vec u8-vec)) (b i64) (bands i64) (off i64) (dst !u8-vec)) -> !u8-vec
@@ -355,15 +370,22 @@
              ((d1 !u8-vec) (mrow/copy-span! dst off bv 0 blen)))
         (assemble-go! bouts (fx+ b 1) bands (fx+ off blen) d1))))
 
-  ;; Assembles band outputs into a validated packed Frame (shared by serial banded and media_par).
+  ;; Assembles validated band outputs into a packed Frame (checks band count and lengths; skips copy when B=1).
   (def pipeline-assemble-bands ((plan PipePlan) (bouts (vec u8-vec))
                                 (flim mf/FrameLimits)) -> (res/Result mf/Frame str)
     (let* ((dst-w (pipeplan-dst-w plan))
            (dst-h (pipeplan-dst-h plan))
            (ch (pipeplan-pipe-ch plan))
-           (tot (fx* dst-h (fx* dst-w ch)))
-           ((out !u8-vec) (assemble-go! bouts 0 (pipeplan-bands plan) 0 (u8-vec-make tot 0))))
-      (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim)))
+           (bands (pipeplan-bands plan))
+           (tot (fx* dst-h (fx* dst-w ch))))
+      (cond
+        ((not (fx= (len bouts) bands)) (res/Err "media: band output count mismatch"))
+        ((not (fx= (check-band-lens bouts 0 bands dst-w dst-h ch 0) tot))
+         (res/Err "media: band output length mismatch"))
+        ((fx= bands 1) (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) (at bouts 0) flim))
+        (t
+         (let (((out !u8-vec) (assemble-go! bouts 0 bands 0 (u8-vec-make tot 0))))
+           (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim))))))
 
   ;; Runs serial banded execution for b = 0..bands-1 into a vector of band u8-vecs.
   (def- run-serial-bands-go ((plan PipePlan) (b i64) (bands i64) (acc (list u8-vec))) -> (list u8-vec)

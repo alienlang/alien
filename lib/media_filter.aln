@@ -276,11 +276,38 @@
              (nv (match st ((FilterVignette _ _ _) (cdr vtabs)) (_ vtabs))))
         (apply-stages-go! (cdr xs) nv b1 off stride w full-h y0 rows ch))))
 
-  ;; Applies all stages in plan in place across rows [y0, y0 + rows) of an rgb8 or rgba8 buffer.
+  ;; Fused brightness read-from-src into packed dst for stage 0 (avoids extra copy pass when Brightness is first).
+  (def- bright-src-row! ((src u8-vec) (sroff i64) (dst !u8-vec) (droff i64)
+                         (delta i64) (x i64) (w i64) (ch i64)) -> !u8-vec
+    (if (fx>= x w)
+      dst
+      (let* ((si (fx+ sroff (fx* x ch)))
+             (di (fx+ droff (fx* x ch)))
+             ((d0 !u8-vec) (u8-vec-set dst di (mg/clamp-u8 (fx+ (u8-vec-ref src si) delta))))
+             ((d1 !u8-vec) (u8-vec-set d0 (fx+ di 1) (mg/clamp-u8 (fx+ (u8-vec-ref src (fx+ si 1)) delta))))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 2) (mg/clamp-u8 (fx+ (u8-vec-ref src (fx+ si 2)) delta))))
+             ((d3 !u8-vec) (if (fx= ch 4) (u8-vec-set d2 (fx+ di 3) (u8-vec-ref src (fx+ si 3))) d2)))
+        (bright-src-row! src sroff d3 droff delta (fx+ x 1) w ch))))
+
+  ;; Applies fused brightness across rows r = 0..h-1 directly from strided src into packed dst.
+  (def- bright-src-rows! ((src u8-vec) (soff i64) (sstride i64) (dst !u8-vec) (rb i64)
+                          (delta i64) (r i64) (w i64) (h i64) (ch i64)) -> !u8-vec
+    (if (fx>= r h)
+      dst
+      (let* ((sr (mg/plane-row-offset soff sstride r))
+             (dr (fx* r rb))
+             ((d1 !u8-vec) (bright-src-row! src sr dst dr delta 0 w ch)))
+        (bright-src-rows! src soff sstride d1 rb delta (fx+ r 1) w h ch))))
+
+  ;; Applies all stages in plan in place across rows [y0, y0 + rows) of an rgb8 or rgba8 buffer (totality-guarded).
   (def filter-apply-band! ((plan FilterPlan) (buf !u8-vec) (off i64) (stride i64)
                            (w i64) (full-h i64) (y0 i64) (rows i64) (ch i64)) -> !u8-vec
-    (apply-stages-go! (filterplan-stages plan) (filterplan-vig-tabs plan)
-                      buf off stride w full-h y0 rows ch))
+    (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
+            (fx< w 1) (fx< rows 1) (fx< y0 0) (fx> (fx+ y0 rows) full-h)
+            (not (mg/plane-in-bounds? (u8-vec-len buf) off rows stride (fx* w ch) 8589934592)))
+      buf
+      (apply-stages-go! (filterplan-stages plan) (filterplan-vig-tabs plan)
+                        buf off stride w full-h y0 rows ch)))
 
   ;; Applies a list of FilterStages to a straight-alpha rgba8 or rgb8 Frame under limits.
   (def filter-frame ((src mf/Frame) (stages (list FilterStage))
@@ -320,9 +347,16 @@
                      (let* ((plan (filter-build-plan stages))
                             (p0 (mf/frame-plane src 0))
                             (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
-                            (rb (fx* w ch))
-                            ((copied !u8-vec) (mr/copy-strided-rows! (u8-vec-make nbytes 0) 0 rb
-                                                                     sbuf (mf/plane-offset p0) (mf/plane-row-stride p0)
-                                                                     rb 0 h))
-                            ((out !u8-vec) (filter-apply-band! plan copied 0 rb w h 0 h ch)))
-                       (mf/frame-make-packed w h fmt out flim))))))))))))))
+                            (soff (mf/plane-offset p0))
+                            (sstride (mf/plane-row-stride p0))
+                            (rb (fx* w ch)))
+                       (if (and (not (null stages))
+                                (match (car stages) ((FilterBrightness _) t) (_ nil)))
+                         (let* ((d0 (match (car stages) ((FilterBrightness d) d) (_ 0)))
+                                ((b1 !u8-vec) (bright-src-rows! sbuf soff sstride (u8-vec-make nbytes 0) rb d0 0 w h ch))
+                                ((out !u8-vec) (apply-stages-go! (cdr stages) (filterplan-vig-tabs plan)
+                                                                 b1 0 rb w h 0 h ch)))
+                           (mf/frame-make-packed w h fmt out flim))
+                         (let* (((copied !u8-vec) (mr/copy-strided-rows! (u8-vec-make nbytes 0) 0 rb sbuf soff sstride rb 0 h))
+                                ((out !u8-vec) (filter-apply-band! plan copied 0 rb w h 0 h ch)))
+                           (mf/frame-make-packed w h fmt out flim))))))))))))))))

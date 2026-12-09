@@ -29,9 +29,8 @@
        "  (let ((d (sha256 s))) (phex-go d 0 (len d) \"0123456789abcdef\" (strbuf-new 64))))\n"
        "(def- pu8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))\n"))
 
-;; All 16 promoted modules: (tag imports-src payload-expr pinned-64-hex).
-;; Pinned digests match live native x86-64 -O2 outputs verbatim (Addendum Section 7).
-(def- promoted-probes () -> (list (list str))
+;; Promoted codec probes (6 modules: png_geom, png_unfilter, png_zlib, png_filter, png, webp_lossless).
+(def- promoted-codec-probes () -> (list (list str))
   (list
     (list "png_geom"
           "(import png_geom :as m)\n"
@@ -77,7 +76,11 @@
                "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
                "(bytes-from-tvec (img/image-bytes dec) 0 16)))))))))) "
                "(cat e0 \"|\" rt))")
-          "4699d695e35cfa071b69aaa5aca9af62ba6b43dea51e56f7e885774f37318f48")
+          "4699d695e35cfa071b69aaa5aca9af62ba6b43dea51e56f7e885774f37318f48")))
+
+;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
+(def- promoted-media-probes () -> (list (list str))
+  (list
     (list "media_geom"
           "(import media_geom :as m)\n"
           (cat "(cat (str (m/check-dims-bytes 1920 1080 4 8 4096 4096 16777216 67108864)) \":\" "
@@ -158,16 +161,35 @@
                "((res/Ok f2) (bytes-from-tvec (mf/frame-buffer f2 0) 0 4))))))))")
           "c8af1ce82c7943a16a8a12755f9694e66ad00285ac4a019fd29499127f9370b4")
     (list "media_decode"
-          "(import result :as res)\n(import image :as img)\n(import png :as png)\n(import media_frame :as mf)\n(import media_decode :as m)\n"
+          "(import result :as res)\n(import image :as img)\n(import png :as png)\n(import bmp :as bmp)\n(import gif :as gif)\n(import webp_lossless :as webp)\n(import media_frame :as mf)\n(import media_decode :as m)\n"
           (cat "(let* ((ml (m/wasm32-default-limits)) "
                "(ej (match (m/decode-image (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255) \"x\") ml) ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(im2 (match (img/image-make 2 2 4 8 (u8-vec-make 16 150)) ((res/Ok x) x) ((res/Err _) (error \"im2\")))) "
+               "(rb (match (bmp/bmp-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (str (mf/frame-width f))) ((res/Err e) e))) ((res/Err e) e))) "
+               "(rg (match (gif/gif-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (str (mf/frame-width f))) ((res/Err e) e))) ((res/Err e) e))) "
+               "(rw (match (webp/webp-lossless-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (str (mf/frame-width f))) ((res/Err e) e))) ((res/Err e) e))) "
                "(rt (match (img/image-make 8 5 4 8 (u8-vec-make 160 180)) ((res/Err e) e) "
                "((res/Ok im) (match (png/png-encode im) ((res/Err e) e) "
                "((res/Ok enc) (match (m/thumbnail enc 4 4 ml) ((res/Err e) e) "
                "((res/Ok tf) (cat (str (mf/frame-width tf)) \"x\" (str (mf/frame-height tf)) \":\" "
                "(bytes-from-tvec (mf/frame-buffer tf 0) 0 48)))))))))) "
-               "(cat ej \"|\" rt))")
-          "6fc72f289cbdd563688f3a43563093c67c0585054d796c815ac1540b0b45a446")))
+               "(cat ej \"|\" rb \"|\" rg \"|\" rw \"|\" rt))")
+          "30a27966bbc7ae34f3f653334965ce14af4fbb476ddd0c68c8b179f3c91f313a")
+    (list "media_wasm_soak"
+          "(import result :as res)\n(import media_frame :as mf)\n(import media_yuv :as my)\n(import media_lut :as ml)\n(import media_resize :as mr)\n(import media_pipeline :as mp)\n"
+          (cat "(let* ((fl (mf/frame-limits 4096 4096 8388608 33554432)) (pl (mf/pipeline-limits 67108864 4294967296)) "
+               "(by (u8-vec-make 65536 160)) (bvu (u8-vec-make 32768 140)) "
+               "(f0 (mf/frame-make 256 256 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 256 1 256 256 1) (mf/plane-make 1 0 256 2 128 128 2)) fl)) "
+               "(st (match (mp/preset-stages \"warm-film\" 7) ((res/Ok s) s) ((res/Err _) nil))) "
+               "(sp (mp/pipe-spec (mp/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (mp/DoResize 160 120 (mr/ResizeArea))))) "
+               "(match f0 ((res/Err e) e) "
+               "((res/Ok f) (let* ((step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) e) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 128)))))))) "
+               "(step (step (step (step (step (step (step (step \"soak\"))))))))))))")
+          "f8919b691e15067110f105cdfb693e11bf4bd31f57ad4198a649029e9402593a")))
+
+;; All 17 promoted Wasm32 parity probes.
+(def- promoted-probes () -> (list (list str))
+  (append (promoted-codec-probes) (promoted-media-probes)))
 
 ;; Writes native / wasm32-wasi probe source that prints canonical MEDIA_WASM_PARITY <tag> <64-hex>\n.
 (def- wasi-probe-src ((tag str) (imps str) (expr str)) -> str
@@ -341,58 +363,66 @@
                 nil)))
       (+ (+ f-nat f-cells) (run-all-probes alien tmp js node-st bun-st (cdr ps))))))
 
+;; Checks an explicit engine binary path against its pinned version.
+(def- check-engine-bin ((name str) (bin str) (want-ver str)) -> bool (!exec)
+  (let* ((r (sh/exec-cmd (list bin "--version") ""))
+         (ver (s/trim (at r 1))))
+    (and (= (at r 0) 0) (version-exact? ver want-ver))))
+
 ;; Automated 4-case negative transport & version self-test (Addendum Section 9).
-(def- run-neg-selftest ((alien str) (tmp str) (js str) (node-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* (;; 1) Same-minor wrong-patch version rejection
-         (ok1 (and (not (version-exact? "v24.19.1" (pinned-node-ver)))
+;; Falls back from node to bun; prints [SKIP] (never [PASS]) if neither engine is present; checks exact diagnostics.
+(def- run-neg-selftest ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((stub (sh/path-join tmp "fake_node_badver.sh"))
+         (_ (write-file stub "#!/bin/sh\necho v24.19.1\n"))
+         (_ (sh/exec-cmd (list "chmod" "+x" stub) ""))
+         ;; 1) Live wrong-patch engine stub rejection through check-engine-bin
+         (ok1 (and (not (check-engine-bin "node" stub (pinned-node-ver)))
                    (not (version-exact? "1.3.12" (pinned-bun-ver)))))
-         (neg-wasi-src (sh/path-join tmp "neg_wasi.aln"))
-         (neg-wasi-wasm (sh/path-join tmp "neg_wasi.wasm"))
-         (_ (write-file neg-wasi-src "(def main () -> i64 !io (print \"MEDIA_WASM_PARITY bad 0000\") 0)\n"))
-         (bw (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--wasm-max-pages" "4096"
-                                "--strict-types" "--caps" "io" "--lib-dir" "lib"
-                                "--file" neg-wasi-src "--out-obj" neg-wasi-wasm) ""))
-         ;; 2) WASI exit 0 with mismatched fd_write digest -> must fail with exit 1
-         (ok2 (if (not (equal (car node-st) "ok"))
-                t
-                (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-wasi" neg-wasi-wasm "MEDIA_WASM_PARITY bad ffff") "")))
-                  (and (= (at bw 0) 0) (= (at r 0) 1)))))
-         ;; 3) wasm32-web return 0 with corrupted linear-memory digest -> must fail with exit 1
-         (neg-web1-src (sh/path-join tmp "neg_web1.aln"))
-         (neg-web1-wasm (sh/path-join tmp "neg_web1.wasm"))
-         (_ (write-file neg-web1-src
-              (cat "(def main () -> i64 0)\n"
-                   "(def get-ptr () -> i64 !ffi (let* ((s \"MEDIA_WASM_PARITY bad 0000\\n\") (p (ffi-alloc-buf (len s)))) (ffi-write-bytes p (len s) s) p))\n"
-                   "(def get-len () -> i64 27)\n"
-                   "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
-                   "(export-c \"transcript_len\" get-len () -> i32)\n")))
-         (b1 (sh/exec-cmd (list alien "--target" "wasm32-web" "--wasm-max-pages" "4096"
-                                "--strict-types" "--caps" "ffi" "--lib-dir" "lib"
-                                "--file" neg-web1-src "--out-obj" neg-web1-wasm) ""))
-         (ok3 (if (not (equal (car node-st) "ok"))
-                t
-                (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-web" neg-web1-wasm "MEDIA_WASM_PARITY bad ffff") "")))
-                  (and (= (at b1 0) 0) (= (at r 0) 1)))))
-         ;; 4) wasm32-web return 0 with negative transcript_ptr (-2 * len) -> must fail with exit 1
-         (neg-web2-src (sh/path-join tmp "neg_web2.aln"))
-         (neg-web2-wasm (sh/path-join tmp "neg_web2.wasm"))
-         (_ (write-file neg-web2-src
-              (cat "(def main () -> i64 0)\n"
-                   "(def get-ptr () -> i64 -54)\n"
-                   "(def get-len () -> i64 27)\n"
-                   "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
-                   "(export-c \"transcript_len\" get-len () -> i32)\n")))
-         (b2 (sh/exec-cmd (list alien "--target" "wasm32-web" "--wasm-max-pages" "4096"
-                                "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                                "--file" neg-web2-src "--out-obj" neg-web2-wasm) ""))
-         (ok4 (if (not (equal (car node-st) "ok"))
-                t
-                (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-web" neg-web2-wasm "MEDIA_WASM_PARITY bad 0000") "")))
-                  (and (= (at b2 0) 0) (= (at r 0) 1))))))
-    (if (and ok1 ok2 ok3 ok4)
-      (progn (print "[PASS] wasm32 negative transport/version self-tests: cases=4") 0)
-      (progn (print (cat "[FAIL] wasm32 negative self-tests: ok1=" (str ok1) " ok2=" (str ok2)
-                         " ok3=" (str ok3) " ok4=" (str ok4))) 1))))
+         (rt-bin (cond ((equal (car node-st) "ok") (cdr node-st))
+                       ((equal (car bun-st) "ok") (cdr bun-st))
+                       (t ""))))
+    (if (fx= (len rt-bin) 0)
+      (if ok1
+        (progn (print "[SKIP] wasm32 negative transport self-tests (cases 2-4): no node/bun runtime found") (list 0 1))
+        (progn (print "[FAIL] wasm32 negative self-test case 1 (wrong-patch version stub accepted)") (list 1 0)))
+      (let* ((neg-wasi-src (sh/path-join tmp "neg_wasi.aln"))
+             (neg-wasi-wasm (sh/path-join tmp "neg_wasi.wasm"))
+             (_ (write-file neg-wasi-src "(def main () -> i64 !io (print \"MEDIA_WASM_PARITY bad 0000\") 0)\n"))
+             (bw (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--wasm-max-pages" "4096"
+                                    "--strict-types" "--caps" "io" "--lib-dir" "lib"
+                                    "--file" neg-wasi-src "--out-obj" neg-wasi-wasm) ""))
+             (r2 (sh/exec-cmd (list rt-bin js "wasm32-wasi" neg-wasi-wasm "MEDIA_WASM_PARITY bad ffff") ""))
+             (ok2 (and (= (at bw 0) 0) (= (at r2 0) 1) (s/contains (at r2 2) "transcript mismatch")))
+             (neg-web1-src (sh/path-join tmp "neg_web1.aln"))
+             (neg-web1-wasm (sh/path-join tmp "neg_web1.wasm"))
+             (_ (write-file neg-web1-src
+                  (cat "(def main () -> i64 0)\n"
+                       "(def get-ptr () -> i64 !ffi (let* ((s \"MEDIA_WASM_PARITY bad 0000\\n\") (p (ffi-alloc-buf (len s)))) (ffi-write-bytes p (len s) s) p))\n"
+                       "(def get-len () -> i64 27)\n"
+                       "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
+                       "(export-c \"transcript_len\" get-len () -> i32)\n")))
+             (b1 (sh/exec-cmd (list alien "--target" "wasm32-web" "--wasm-max-pages" "4096"
+                                    "--strict-types" "--caps" "ffi" "--lib-dir" "lib"
+                                    "--file" neg-web1-src "--out-obj" neg-web1-wasm) ""))
+             (r3 (sh/exec-cmd (list rt-bin js "wasm32-web" neg-web1-wasm "MEDIA_WASM_PARITY bad ffff") ""))
+             (ok3 (and (= (at b1 0) 0) (= (at r3 0) 1) (s/contains (at r3 2) "transcript mismatch")))
+             (neg-web2-src (sh/path-join tmp "neg_web2.aln"))
+             (neg-web2-wasm (sh/path-join tmp "neg_web2.wasm"))
+             (_ (write-file neg-web2-src
+                  (cat "(def main () -> i64 0)\n"
+                       "(def get-ptr () -> i64 -54)\n"
+                       "(def get-len () -> i64 27)\n"
+                       "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
+                       "(export-c \"transcript_len\" get-len () -> i32)\n")))
+             (b2 (sh/exec-cmd (list alien "--target" "wasm32-web" "--wasm-max-pages" "4096"
+                                    "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                                    "--file" neg-web2-src "--out-obj" neg-web2-wasm) ""))
+             (r4 (sh/exec-cmd (list rt-bin js "wasm32-web" neg-web2-wasm "MEDIA_WASM_PARITY bad 0000") ""))
+             (ok4 (and (= (at b2 0) 0) (= (at r4 0) 1) (s/contains (at r4 2) "web invalid slice ptr=-54"))))
+        (if (and ok1 ok2 ok3 ok4)
+          (progn (print "[PASS] wasm32 negative transport/version self-tests: cases=4") (list 0 0))
+          (progn (print (cat "[FAIL] wasm32 negative self-tests: ok1=" (str ok1) " ok2=" (str ok2)
+                             " ok3=" (str ok3) " ok4=" (str ok4))) (list 1 0)))))))
 
 ;; Strips --require-wasm-rt flag from positional args.
 (def- pos-args ((args (list str)) (acc (list str))) -> (list str)
@@ -420,8 +450,8 @@
              (f-probes (if (= eng-fail 0)
                          (run-all-probes alien tmp js node-st bun-st (promoted-probes))
                          0))
-             (f-neg (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st) 0))
-             (tot (+ eng-fail (+ f-probes f-neg))))
+             (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
+             (tot (+ eng-fail (+ f-probes (nth 0 f-neg-l)))))
         (if (= tot 0)
-          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=16 cells=4 neg=4") 0)
+          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=17 cells=4 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))

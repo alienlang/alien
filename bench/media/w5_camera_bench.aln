@@ -75,6 +75,33 @@
          (ob (s/parse-uint (field last "bytes"))))
     (cons (arm-stats all rmeds (if (fixnump ob) ob 0) reps) last)))
 
+;; Queries engine --version, returning trimmed version string or "absent".
+(def- query-engine-ver ((name str)) -> str (!fs-ro !exec)
+  (let ((bin (sh/which name)))
+    (if (null bin)
+      "absent"
+      (let ((r (sh/exec-cmd (list bin "--version") "")))
+        (if (fx= (at r 0) 0) (s/trim (at r 1)) "error")))))
+
+;; True when taskset really confines a child to cpu-set.
+(def- affinity-ok? ((ts str) (cpu-set str)) -> bool (!exec)
+  (and (fx> (len ts) 0)
+       (let ((r (sh/exec-cmd (list ts "-c" cpu-set "sh" "-c" (cat ts " -cp $$")) "")))
+         (and (fx= (at r 0) 0) (s/ends-with (s/trim (at r 1)) (cat ": " cpu-set))))))
+
+;; Returns true iff s is a 64-character lowercase hexadecimal string.
+(def- hex64? ((s str)) -> bool
+  (and (fx= (len s) 64) (hex64-go s 0)))
+
+;; Hex64 loop.
+(def- hex64-go ((s str) (i i64)) -> bool
+  (if (fx>= i 64)
+    t
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+        (hex64-go s (fx+ i 1))
+        nil))))
+
 ;; Runs all W5 camera benchmarks and writes JSON summary to out-json.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
@@ -88,27 +115,30 @@
              (cpu (nth 5 args))
              (out-json (nth 6 args))
              (ts (or (sh/which "taskset") ""))
+             (pin1? (affinity-ok? ts cpu))
+             (pin4? (affinity-ok? ts "0-3"))
              (_ (sh/mkdir-p scratch))
              (nv21-p (sh/path-join scratch "photo_1080p.nv21"))
              (rgba-p (sh/path-join scratch "photo_1080p.rgba"))
              (dump (run-ok (list yuv "dump-nv21" rgb nv21-p rgba-p)))
              (nv21-sha (field dump "nv21_sha256"))
              (libyuv-c-sha (field dump "nv21_rgba_c_sha256"))
-             (nv-re (stage-arm-json ts cpu alien nv21-p 15 "nv21-rgba" "reused" rounds))
-             (nv-fr (stage-arm-json ts cpu alien nv21-p 15 "nv21-rgba" "fresh" rounds))
-             (bil (stage-arm-json ts cpu alien rgba-p 15 "bilinear-720p" "fresh" rounds))
-             (box (stage-arm-json ts cpu alien rgba-p 15 "box-480x270" "fresh" rounds))
-             (gry (stage-arm-json ts cpu alien rgba-p 15 "rgba-gray" "fresh" rounds))
-             (g5-1 (stage-arm-json ts cpu alien nv21-p 3 "w5-static-1080p-grade-to-720p" "1core" rounds))
-             (g5-4 (stage-arm-json ts "0-3" alien nv21-p 3 "w5-static-1080p-grade-to-720p" "4core" rounds))
+             (nv-re (stage-arm-json (if pin1? ts "") cpu alien nv21-p 15 "nv21-rgba" "reused" rounds))
+             (nv-fr (stage-arm-json (if pin1? ts "") cpu alien nv21-p 15 "nv21-rgba" "fresh" rounds))
+             (bil (stage-arm-json (if pin1? ts "") cpu alien rgba-p 15 "bilinear-720p" "fresh" rounds))
+             (box (stage-arm-json (if pin1? ts "") cpu alien rgba-p 15 "box-480x270" "fresh" rounds))
+             (gry (stage-arm-json (if pin1? ts "") cpu alien rgba-p 15 "rgba-gray" "fresh" rounds))
+             (g5-1 (stage-arm-json (if pin1? ts "") cpu alien nv21-p 3 "w5-static-1080p-grade-to-720p" "1core" rounds))
+             (g5-4 (stage-arm-json (if pin4? ts "") "0-3" alien nv21-p 3 "w5-static-1080p-grade-to-720p" "4core" rounds))
              (alien-nv-sha (field (cdr nv-re) "sha256"))
              (alien-nvf-sha (field (cdr nv-fr) "sha256"))
              (g5-lut-sha (field (cdr g5-1) "lut_sha256"))
              (g5-out1 (field (cdr g5-1) "out_sha256"))
              (g5-out4 (field (cdr g5-4) "out_sha256"))
-             (_ (if (and (equal alien-nv-sha libyuv-c-sha) (equal alien-nvf-sha libyuv-c-sha))
+             (_ (if (and (hex64? nv21-sha) (hex64? libyuv-c-sha) (hex64? g5-lut-sha) (hex64? g5-out1)
+                         (equal alien-nv-sha libyuv-c-sha) (equal alien-nvf-sha libyuv-c-sha))
                   nil
-                  (error (cat "W5 NV21->RGBA C-path parity mismatch: libyuv=" libyuv-c-sha " alien=" alien-nv-sha))))
+                  (error (cat "W5 NV21->RGBA C-path parity or digest invalid: libyuv=" libyuv-c-sha " alien=" alien-nv-sha))))
              (_ (if (equal g5-out1 g5-out4)
                   nil
                   (error (cat "W5 G5 1-core vs 4-core output mismatch: 1c=" g5-out1 " 4c=" g5-out4))))
@@ -117,13 +147,15 @@
                                     "bilinear-720p" (car bil))
                                "box-480x270" (car box))
                           "rgba-gray" (car gry)))
-             (g5 (put (put (put (put (put (put (map) "id" "camera/w5_static_1080p_grade_to_720p")
-                                         "nv21_sha256" nv21-sha)
-                                    "lut_sha256" g5-lut-sha)
-                               "out_sha256" g5-out1)
-                          "alien-1core" (car g5-1))
+             (g5 (put (put (put (put (put (put (put (put (map) "id" "camera/w5_static_1080p_grade_to_720p")
+                                                    "nv21_sha256" nv21-sha)
+                                               "lut_sha256" g5-lut-sha)
+                                          "out_sha256" g5-out1)
+                                     "pinned_1core" (if pin1? (j/json-true) (j/json-false)))
+                                "pinned_4core" (if pin4? (j/json-true) (j/json-false)))
+                           "alien-1core" (car g5-1))
                       "alien-4core" (car g5-4)))
-             (weng (put (put (map) "node" "v24.19.0") "bun" "1.3.11"))
+             (weng (put (put (map) "node" (query-engine-ver "node")) "bun" (query-engine-ver "bun")))
              (doc (put (put (put (put (put (map) "nv21_rgba_c_parity" "identical")
                                       "nv21_rgba_c_sha256" libyuv-c-sha)
                                  "stages" stages)
