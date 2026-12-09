@@ -343,6 +343,44 @@
 (def- fmt-tenths ((t10 i64)) -> str
   (cat (str (fx/ t10 10)) "." (str (fxmod t10 10))))
 
+;; Flattens a 2D list of nanosecond samples into one list.
+(def- flat-ns ((rds (list (list i64))) (acc (list i64))) -> (list i64)
+  (if (null rds) acc (flat-ns (cdr rds) (append (car rds) acc))))
+
+;; Integer sum of i64 list.
+(def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-i64 (cdr xs) (+ acc (car xs)))))
+
+;; Sum of squared deviations from mean mu (scaled down by scale to stay within fixnum range).
+(def- sum-sq-dev ((xs (list i64)) (mu i64) (sc i64) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let ((d (/ (- (car xs) mu) sc)))
+      (sum-sq-dev (cdr xs) mu sc (+ acc (* d d))))))
+
+;; Integer square root (Newton's method) for n >= 0.
+(def- isqrt-go ((n i64) (x i64)) -> i64
+  (let ((nx (/ (+ x (/ n x)) 2)))
+    (if (>= nx x) x (isqrt-go n nx))))
+
+;; Integer square root for n >= 0.
+(def- isqrt ((n i64)) -> i64
+  (if (<= n 1) n (isqrt-go n (if (> n 1000000) (/ n 1000) (/ n 2)))))
+
+;; Coefficient of variation (CV) in tenths of a percent over all flattened samples (sample stdev / mean * 1000).
+(def- cv-tenths ((rds (list (list i64)))) -> i64
+  (let* ((xs (flat-ns rds nil)) (n (len xs)))
+    (if (fx<= n 1)
+      0
+      (let* ((mu (/ (sum-i64 xs 0) n))
+             (sc (if (> mu 1000000) 1000 1)))
+        (if (<= mu 0)
+          0
+          (let* ((var (/ (sum-sq-dev xs mu sc 0) (fx- n 1)))
+                 (sd (isqrt var))
+                 (ms (/ mu sc)))
+            (if (<= ms 0) 0 (/ (+ (* sd 1000) (/ ms 2)) ms))))))))
+
 ;; Rotates arm order per round, verifying bit-exact bytes & full 64-hex SHA-256 parity across base & after.
 (def- run-ab-rounds ((cpu str) (r i64) (rounds i64) (base-bin str) (after-bin str) (c-arm str)
                      (name str) (mode str) (arg str) (reps str) (c-png str) (no-hw bool)
@@ -357,6 +395,8 @@
            (a-med (med-i64 a-meds))
            (b-spr (spread-tenths b-meds))
            (a-spr (spread-tenths a-meds))
+           (b-cv (cv-tenths b-fwd))
+           (a-cv (cv-tenths a-fwd))
            (c-med (if (null c-rds) 0 (med-i64 (map-med (reverse c-rds) nil))))
            (sp-milli (if (fx<= a-med 0) 0 (fx/ (fx* b-med 1000) a-med)))
            (_ (print (cat "  " name " base_ns=" (str b-med) " after_ns=" (str a-med)
@@ -364,6 +404,7 @@
                           (str (fxmod (fx/ sp-milli 10) 10)) (str (fxmod sp-milli 10)) "x"
                           (if (fx> c-med 0) (cat " libpng_ns=" (str c-med)) "")
                           " b_spr=" (fmt-tenths b-spr) "% a_spr=" (fmt-tenths a-spr) "%"
+                          " b_cv=" (fmt-tenths b-cv) "% a_cv=" (fmt-tenths a-cv) "%"
                           " note=" note " sha=" (sub sha-s 0 (if (fx< (len sha-s) 16) (len sha-s) 16))))))
       (cat "{\"name\":" (j/encode name) ",\"mode\":" (j/encode mode)
            ",\"bytes\":" bytes-s ",\"out_sha256\":" (j/encode sha-s)
@@ -371,6 +412,7 @@
            ",\"round_loads\":" (json-strs (reverse loads) nil)
            ",\"base_median_ns\":" (str b-med) ",\"after_median_ns\":" (str a-med)
            ",\"base_spread_pct\":" (fmt-tenths b-spr) ",\"after_spread_pct\":" (fmt-tenths a-spr)
+           ",\"base_cv_pct\":" (fmt-tenths b-cv) ",\"after_cv_pct\":" (fmt-tenths a-cv)
            (if (fx> c-med 0) (cat ",\"libpng_median_ns\":" (str c-med) ",\"libpng_rounds_ns\":" (json-mat (reverse c-rds) nil)) "")
            ",\"base_round_medians_ns\":" (json-i64s b-meds)
            ",\"after_round_medians_ns\":" (json-i64s a-meds)
@@ -494,8 +536,11 @@
                        "  (if (fx> k 15) t (and (chk-k k 0 (fxshl 1 k)) (chk-all (fx+ k 1)))))\n"
                        "(def- sum-gz-10k ((s str) (k i64) (acc i64)) -> i64\n"
                        "  (if (fx>= k 10000) acc\n"
-                       "    (let ((h (fx* k 20)))\n"
-                       "      (sum-gz-10k s (fx+ k 1) (fx+ acc (gz-member-hint s h (fx+ h 10) 16777216))))))\n"
+                       "    (let* ((h (fx* k 20))\n"
+                       "           (g (gz-member-hint s h (fx+ h 10) 16777216)))\n"
+                       "      (if (and (fx> k 0) (fx> g 4096))\n"
+                       "        -1\n"
+                       "        (sum-gz-10k s (fx+ k 1) (fx+ acc g))))))\n"
                        "(def main () -> str\n"
                        "  (let* ((rev-ok (chk-all 0))\n"
                        "         (s-bt3 (bytes-from-tvec (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 6291456 0) 0 120) 1 156) 2 7) 0 6291456))\n"
@@ -510,7 +555,7 @@
                        "         (cum10k (sum-gz-10k s-gz 0 0))\n"
                        "         (ok (and rev-ok (fx= h-bt3 4096) (fx= h-5m 16777216) (fx= h-lim 6221880)\n"
                        "                  (fx= h-gz0 16777216) (fx= h-gz1 4096) (fx= h-gz2 4096)\n"
-                       "                  (fx<= cum10k (fx+ 16777216 (fx* 9999 4096))))))\n"
+                       "                  (fx>= cum10k 0) (fx<= cum10k (fx+ 16777216 (fx* 9999 4096))))))\n"
                        "    (if ok \"W4_DEFLATE_PROD_OK rev15=65535 hints=7\" \"W4_DEFLATE_PROD_FAIL\")))\n"))
          (_ (sh/mkdir-p tmp))
          (src-p (sh/path-join tmp "w4_prod_chk.aln"))
