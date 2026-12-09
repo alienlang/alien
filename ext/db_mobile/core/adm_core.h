@@ -3,7 +3,11 @@
  *
  * Manages the dedicated DB serve-loop thread (lib/db_mobile/ffi_serve_native.aln),
  * section 8 memory/slot admission, section 9 trap drain, POSIX S1-S10 storage
- * lifecycle, and AlienTouch bridge hint validation (section 10).
+ * lifecycle, full bounded engine create/open recovery, and AlienTouch bridge
+ * hint validation (section 10).
+ *
+ * Shared ABI consumed directly by Android JNI (ext/db_mobile/android/adm_jni.c),
+ * iOS/macOS Swift (ext/db_mobile/ios/Sources/AlienDBMobile/), and native C11 tests.
  */
 #ifndef ADM_CORE_H
 #define ADM_CORE_H
@@ -15,29 +19,26 @@ extern "C" {
 #endif
 
 typedef struct AdmShell AdmShell;
-typedef struct AdmDb AdmDb;
+typedef struct AdmDbHandle AdmDbHandle;
+typedef AdmDbHandle AdmDb;
 
-/* Callback invoked during section 9 trap drain if flushing unconfirmed log frames fails. */
-typedef void (*AdmDurabilityLostFn)(void *user_ctx, const char *db_name, uint64_t log_seq,
-                                    uint64_t from_lsn, uint64_t to_lsn);
+/* Callback invoked when flushing unconfirmed log frames fails (normal/full mode). */
+typedef void (*AdmDurabilityLostFn)(void *user_ctx, uint64_t from_lsn, uint64_t to_lsn);
 
 /* Callback invoked by AlienTouch touch.bridge.db.v1 hint emission (section 10). */
 typedef void (*AdmLiveHintFn)(void *user_ctx, const char *store_id, const char *query_tag,
                               uint64_t generation);
 
-/* Shell configuration (zero-initialized fields take safe defaults). */
+/* Shell configuration (zero-initialized numeric fields take safe defaults). */
 typedef struct AdmConfig {
-    const char *root_path;
-    const char *container_path;
-    uint64_t process_mem_budget;       /* default: 64 MiB */
-    uint32_t max_open_slots;           /* default: 8 */
-    uint64_t runtime_overhead_bytes;   /* default: 2 MiB */
-    uint64_t bootstrap_allowance_bytes;/* default: 256 KiB */
-    uint64_t destroy_allowance_bytes;  /* default: 256 KiB */
-    uint64_t default_heap_budget;      /* default: 8 MiB */
+    const char *root_dir;
+    const char *container_dir;
+    uint64_t process_budget_bytes;     /* default: 64 MiB */
+    uint32_t max_open_slots;           /* default: 8 (clamped to <= 64) */
+    uint32_t reserved;                 /* must be 0 */
 } AdmConfig;
 
-/* Optional engine vtable (NULL uses the linked profile_core_native.o symbols). */
+/* Optional engine vtable (NULL uses the linked profile_*_native.o symbols). */
 typedef struct AdmEngineOps {
     int32_t (*lib_init)(void);
     int32_t (*thread_detach)(void);
@@ -48,33 +49,36 @@ typedef struct AdmEngineOps {
 } AdmEngineOps;
 
 /* Shell lifecycle and host queries. */
-AdmStatus adm_shell_create(const AdmConfig *cfg, AdmShell **out);
-AdmStatus adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out);
-void adm_shell_destroy(AdmShell *shell);
-uint8_t adm_shell_detect_class(AdmShell *shell);
-uint64_t adm_shell_free_space(AdmShell *shell);
-AdmStatus adm_shell_random_bytes(uint8_t *out, size_t len);
-bool adm_shell_boot_id(const AdmShell *shell, char *out, size_t out_cap);
+int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell);
+int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out_shell);
+int32_t adm_shell_destroy(AdmShell *shell);
+int32_t adm_shell_detect_class(const AdmShell *shell, int32_t *out_class);
+int32_t adm_shell_free_space(const AdmShell *shell, uint64_t *out_bytes);
+int32_t adm_shell_random_bytes(void *out_buf, size_t len);
+int32_t adm_shell_boot_id(const AdmShell *shell, char *out_buf, size_t cap, int32_t *out_known);
 AdmStore *adm_shell_store(AdmShell *shell);
 uint64_t adm_shell_reserved_bytes(const AdmShell *shell);
 uint32_t adm_shell_reserved_slots(const AdmShell *shell);
 
-/* Database lifecycle and raw ADMQ/ADMR execution. */
-AdmStatus adm_db_create(AdmShell *shell, const char *name, uint8_t dur_mode, uint8_t dur_class,
-                        uint64_t heap_budget, const AdmCreateFiles *files);
-AdmStatus adm_db_open(AdmShell *shell, const char *name, const AdmStoreOpenOpts *opts, AdmDb **out);
-AdmStatus adm_db_exec_raw(AdmDb *db, const uint8_t *req, size_t req_len, uint8_t *resp_out,
-                          size_t resp_cap, size_t *resp_len_out);
-void adm_db_set_durability_lost_cb(AdmDb *db, AdmDurabilityLostFn cb, void *user_ctx);
-AdmStatus adm_db_close(AdmDb *db);
-AdmStatus adm_db_destroy(AdmShell *shell, const char *name);
-int64_t adm_db_profile_level(const AdmShell *shell);
-AdmStoreHandle *adm_db_store_handle(AdmDb *db);
+/* Database lifecycle, bounded create/open recovery, and raw ADMQ/ADMR execution. */
+int32_t adm_db_create(AdmShell *shell, const char *db_name, int32_t dur_mode, uint64_t heap_budget,
+                      const uint8_t *create_req, size_t create_req_len, uint8_t *resp_buf,
+                      size_t resp_cap, size_t *out_resp_len);
+int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writable,
+                    AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
+int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
+                        size_t resp_cap, size_t *out_resp_len);
+int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
+int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx);
+int32_t adm_db_close(AdmDbHandle *h);
+int32_t adm_db_destroy(AdmShell *shell, const char *db_name);
+int32_t adm_db_profile_level(const AdmShell *shell);
+AdmStoreHandle *adm_db_store_handle(AdmDbHandle *h);
 
 /* AlienTouch touch.bridge.db.v1 helpers (sections 6.6 and 10). */
-AdmStatus adm_bridge_validate_store_id(const char *store_id);
-AdmStatus adm_bridge_emit_hint(AdmLiveHintFn cb, void *user_ctx, const char *store_id,
-                               const char *query_tag, uint64_t generation);
+int32_t adm_bridge_validate_store_id(const char *store_id);
+int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64_t gen,
+                             AdmLiveHintFn cb, void *user_ctx);
 
 /* Host serve-loop queue callbacks called by lib/db_mobile/ffi_serve_native.aln. */
 int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b);
