@@ -1761,6 +1761,17 @@
         (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m14_recsys_layers_test.aln"
               "--run" "main")
         nil "M14_RECSYS_LAYERS_OK")
+      (run-marker-check repo-dir "quant_ptq pure --caps none unit tests"
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m15_quant_ptq_test.aln"
+              "--run" "main")
+        nil "M15_QUANT_PTQ_OK")
+      (run-marker-check repo-dir "dmp_shard pure --caps none unit tests"
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m15_dmp_shard_test.aln"
+              "--run" "main")
+        nil "M15_DMP_SHARD_OK")
+      (run-marker-check repo-dir "quant_matmul + nccl_alltoall FFI (CPU and mock CUDA/NCCL)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_quant_dist_ffi_test.aln") nil
+        "M15_QUANT_DIST_FFI_OK")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
