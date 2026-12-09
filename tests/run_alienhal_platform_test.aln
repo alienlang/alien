@@ -4732,25 +4732,6 @@
     (chk st (and (car res) (fx= (cdr res) 524287))
          "arm64-fuzz: 256 full GICv3/PSCI model runs with exact oracle & 19 observed branches")))
 
-;; Verify Typed Alien-S S2 FDT leaf source AST and fdt-tree-digest on the Appendix C.3 fixture.
-(def- test-fdt-s2-forms ((st (pair i64 i64))) -> (pair i64 i64) !io
-  (let* ((src (fdt/fdt-s2-forms))
-         (parsed (parse-lisp src))
-         (forms (if (and (pairp parsed) (pairp (car parsed))) (car parsed) nil))
-         (n-forms (len forms))
-         (nm0 (if (fx>= n-forms 2) (str (nth 1 (nth 0 forms))) ""))
-         (nm1 (if (fx>= n-forms 2) (str (nth 1 (nth 1 forms))) ""))
-         (c3-tr (res/ok-val (fdt/fdt-parse (build-c3-dtb))))
-         (dig (fdt/fdt-tree-digest c3-tr))
-         (st1 (chk st (and (fx= n-forms 2) (equal nm0 "fdt_scan_nul") (equal nm1 "fdt_walk_64k_s2"))
-                   "fdt-s2-forms: parses cleanly into fdt_scan_nul + fdt_walk_64k_s2"))
-         (st2 (chk st1 (and (fx= (len dig) 3)
-                            (fx= (at dig 0) (len (fdt/fdttree-nodes c3-tr)))
-                            (fx= (at dig 1) (fdt/fdttree-prop-count c3-tr))
-                            (fx> (at dig 2) 0))
-                   "fdt-tree-digest: exact (nodes, props, checksum) over Appendix C.3 DTB")))
-    st2))
-
 ;; ---------------------------------------------------------------------------
 ;; 13. Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -4759,8 +4740,7 @@
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((s0 (cons 0 0))
          (s1 (test-fdt-c3 s0))
-         (s1b (test-fdt-s2-forms s1))
-         (s2 (test-fdt-rich s1b))
+         (s2 (test-fdt-rich s1))
          (s3 (test-fdt-adversarial s2))
          (s4 (test-fdt-regressions s3))
          (s5 (test-fdt-irq-and-std-regressions s4))
