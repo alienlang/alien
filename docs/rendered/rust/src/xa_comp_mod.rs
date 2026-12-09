@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 198 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 200 fns, 0 structs | 15 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1955,6 +1955,29 @@ pub fn xa_par_add_event_defs(evts: Val, tbl: Val, acc: Val) -> Val {
     }
 }
 
+/// Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+// local
+fn xa_par_pack_str_word(s: Val, lo: Val, hi: Val, shift: Val, acc: Val) -> Val {
+    if (lo >= hi) {
+        acc
+    } else {
+        xa_par_pack_str_word(s, al_wrap((lo + 1)), hi, al_wrap((shift + 8)), (acc | al_wrap((al_at(s, lo) << (shift & 63)))))
+    }
+}
+
+/// Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+// local
+fn xa_par_pack_str(s: Val, pos: Val, cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> Val {
+    if (pos <= 0) {
+        xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd)
+    } else {
+        let k = (if (pos >= 6) { 6 } else { pos });
+        let lo = al_wrap((pos - k));
+        let w = xa_par_pack_str_word(s, lo, pos, 0, al_wrap((k << 56)));
+        xa_par_pack_str(s, lo, cacc, al_wrap((rev_idx + 1)), cons(w, pk_fwd), rels_fwd)
+    }
+}
+
 /// Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 pub fn xa_par_pack_cacc(cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> Val {
     if cacc.is_none() {
@@ -1963,6 +1986,8 @@ pub fn xa_par_pack_cacc(cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> 
         let el = head(cacc);
         if pairp(el) {
             xa_par_pack_cacc(tail(cacc), al_wrap((rev_idx + 1)), cons(0, pk_fwd), cons(cons(rev_idx, el), rels_fwd))
+        } else if stringp(el) {
+            xa_par_pack_str(el, el.len(), tail(cacc), rev_idx, pk_fwd, rels_fwd)
         } else {
             xa_par_pack_cacc(tail(cacc), al_wrap((rev_idx + 1)), cons(el, pk_fwd), rels_fwd)
         }

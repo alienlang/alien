@@ -3496,6 +3496,18 @@ fun xairePackedRtSpec(rname: String): Any? {
         "rt_b_i64_clz" -> {
             return Pair(1L, i64Clz)
         }
+        "rt_b_crc32_ieee_str" -> {
+            return Pair(4L, crc32IeeeStr)
+        }
+        "rt_b_crc32_ieee_u8_vec" -> {
+            return Pair(4L, crc32IeeeU8Vec)
+        }
+        "rt_b_adler32_update" -> {
+            return Pair(4L, adler32Update)
+        }
+        "rt_b_adler32_combine" -> {
+            return Pair(3L, adler32Combine)
+        }
         else -> {
             return null
         }

@@ -3041,6 +3041,14 @@ func xaAirLRtBuiltinLo(_ hn: Any?) -> Any? {
         return [4, 4, "rt_b_crc32c_u8_vec", nil]
     } else if hn == "crc32c-str" {
         return [4, 4, "rt_b_crc32c_str", nil]
+    } else if hn == "crc32-ieee-u8-vec" {
+        return [4, 4, "rt_b_crc32_ieee_u8_vec", nil]
+    } else if hn == "crc32-ieee-str" {
+        return [4, 4, "rt_b_crc32_ieee_str", nil]
+    } else if hn == "adler32-update" {
+        return [4, 4, "rt_b_adler32_update", nil]
+    } else if hn == "adler32-combine" {
+        return [3, 3, "rt_b_adler32_combine", nil]
     } else if hn == "fd-fdatasync" {
         return [1, 1, "rt_b_fd_fdatasync", "fs-rw"]
     } else if hn == "fd-ftruncate" {
@@ -3217,6 +3225,8 @@ func xaAirLRtBuiltinHi(_ hn: Any?) -> Any? {
         return [0, 0, "rt_b_sys_wall_seconds", "io"]
     } else if hn == "sys-random-bytes" {
         return [1, 1, "rt_b_sys_random_bytes", "fs-ro"]
+    } else if hn == "secret-slot-random" {
+        return [1, 1, "rt_b_secret_slot_random", "fs-ro"]
     } else if hn == "sys-fd-read-ptr" {
         return [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
     } else if hn == "sys-fd-read-exact-ptr" {
