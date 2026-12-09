@@ -116,33 +116,18 @@ fn xa_acr_par_spawn_routines() -> Val {
                     vec![sym("ret"), 0]
                 ],
                 vec![
-                    sym("let*"),
+                    sym("let"),
                     vec![
                         vec![
                             sym("max_l"),
                             sym("i64"),
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_max_live"]], 0]
-                        ],
-                        vec![
-                            sym("prev_l"),
-                            sym("i64"),
-                            vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_live_actors"]], 0, 1]
                         ]
                     ],
                     vec![
                         sym("if"),
-                        vec![sym(">="), sym("prev_l"), sym("max_l")],
-                        vec![
-                            sym("progn"),
-                            vec![
-                                sym("xadd"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_live_actors"]],
-                                0,
-                                -1
-                            ],
-                            vec![sym("ret"), 0]
-                        ]
+                        vec![sym("<"), vec![sym("call"), "rt_acr_live_take", 0, sym("max_l")], 0],
+                        vec![sym("ret"), 0]
                     ],
                     vec![
                         sym("let"),
