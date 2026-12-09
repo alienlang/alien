@@ -222,7 +222,7 @@
            (let ((tid (sc/mv-as-int (vec-ref xs 1))))
              (if (null tid)
                (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search-drop tid")
-               (let* ((c1 (core/core-state-drop-struct c tid))
+               (let* ((c1 (core/core-state-drop-struct c (sg/STRUCT-KIND-SEARCH) tid))
                       (st1 (make-searchstate c1 (del (searchstate-indexes st) tid)
                                              (del (searchstate-caches st) tid))))
                  (ok-out st1 (sc/mv-list-1 (pr/MvBool t))))))))
@@ -328,9 +328,11 @@
         (let ((pr0 (apply-published-ops (searchstate-indexes st) (searchstate-caches st) pub-ops)))
           (make-searchstepout (make-searchstate c1 (car pr0) (cdr pr0)) resp pois)))))
 
-  ;; Execute one decoded ADMQ Msg under SearchState.
-  (def search-step-msg ((st SearchState) (msg pr/Msg)) -> SearchStepOut
-    (let* ((c (searchstate-core st)) (op (pr/msg-code msg)) (body (pr/msg-body msg)))
+  ;; Execute one decoded ADMQ Msg under SearchState (clears ephemeral publish metadata on every step!).
+  (def search-step-msg ((st0 SearchState) (msg pr/Msg)) -> SearchStepOut
+    (let* ((c (core/core-state-clear-step-meta (searchstate-core st0)))
+           (st (search-state-with-core st0 c))
+           (op (pr/msg-code msg)) (body (pr/msg-body msg)))
       (cond
         ((and (fx= (core/corestate-phase c) (core/PHASE-POISONED))
               (not (fx= op (pr/OP-STATS))) (not (fx= op (pr/OP-POLL))))
