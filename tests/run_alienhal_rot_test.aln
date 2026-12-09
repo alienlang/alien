@@ -604,9 +604,12 @@
                  (not (tpm/tpm-tis-benign-cmd-p p131)) (fx= (tpm/tpm-tis-benign-max-rsp p131) 0)
                  (not (tpm/tpm-tis-benign-cmd-p p215)) (fx= (tpm/tpm-tis-benign-max-rsp p215) 0))))
       (ck "tis-retire-unsupported-cap-and-excess-prop-count-rejected"
-          (and (not (tpm/tpm-tis-benign-cmd-p unsup-cap-cmd))
-               (not (tpm/tpm-tis-benign-rsp-ok-p cmd benign-rsp))
-               (tpm/tpm-tis-benign-rsp-ok-p repl-cmd benign-rsp)))
+          (let ((tail-cmd (mk-getcap-props-cmd 302 10)))
+            (and (not (tpm/tpm-tis-benign-cmd-p unsup-cap-cmd))
+                 (not (tpm/tpm-tis-benign-rsp-ok-p cmd benign-rsp))
+                 (tpm/tpm-tis-benign-rsp-ok-p repl-cmd benign-rsp)
+                 (not (tpm/tpm-tis-benign-rsp-ok-p tail-cmd (mk-getcap-props-rsp 4 0)))
+                 (tpm/tpm-tis-benign-rsp-ok-p tail-cmd (mk-getcap-props-rsp 3 0)))))
       (ck "tis-retire-malformed-0x42-body-rejected"
           (and (fx= (ht/dev-outcome-tag bad-body-out) 3) (match (s1/tpmretireop-receipt (at bad-body-r 1)) ((res/None) t) (_ nil))))
       (ck "tis-retire-non-benign-cmd-nosys" (and (fx= (ht/dev-outcome-tag bad-cmd-out) 1) (equal (ht/dev-outcome-token bad-cmd-out) "ERR_NOSYS")))
