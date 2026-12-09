@@ -37,16 +37,17 @@
     sensorkernelstate-pwr-state sensorkernelstate-permit-gen sensorkernelstate-producer-inc
     sensorkernelstate-channel-alive sensorkernelstate-led-class sensorkernelstate-led-readback
     sensorkernelstate-ui-indicator sensorkernelstate-flags sensorkernelstate-last-cmd-id
-    sensorkernelstate-pending-cmd-id sensorkernelstate-pending-cmd-on sensorkernelstate-cum-lane-ack
+    sensorkernelstate-pending-cmd-id sensorkernelstate-pending-cmd-on sensorkernelstate-pending-off-cause
+    sensorkernelstate-cum-lane-ack
     sensorkernelstate-resync-gen sensorkernelstate-permit-slot sensorkernelstate-permit
     sensorkernelstate-power-lost-log sensorkernelstate-led-lit
     sensorkernelstate-with-led-readback sensorkernelstate-with-ui-indicator sensorkernelstate-with-producer-inc
     sensorkernelstate-with-cum-lane-ack
     SensorStepRes make-sensorstepres sensorstepres-p sensorstepres-state sensorstepres-ok sensorstepres-code
     sensorstepres-needs-fresh-off sensor-kernel-init sensor-powered-p sensor-capture-cut-qualified-p
-    sensor-check-root27 sensor-update-permit sensor-revoke-permit sensor-bump-epochs sensor-issue-power-cmd
-    sensor-handle-power-ack sensor-handle-power-off-observed sensor-channel-died sensor-admit-capture
-    sensor-deliver-frame sensor-lane-retransmit sensor-check-power-state
+    sensor-check-root27 sensor-update-permit sensor-revoke-permit sensor-bump-epochs sensor-check-expiry
+    sensor-issue-power-cmd sensor-handle-power-ack sensor-handle-power-off-observed sensor-channel-died
+    sensor-admit-capture sensor-deliver-frame sensor-lane-retransmit sensor-check-power-state
     SpeakerState make-speakerstate speakerstate-p speakerstate-boot-id speakerstate-incarnation speakerstate-gen
     speakerstate-qualified speakerstate-output-confined speakerstate-inflight-older-gen speakerstate-period-credits
     speakerstate-flush-confirmed
@@ -246,7 +247,7 @@
     (sess-epoch i64) (display-epoch i64) (power-epoch i64) (pwr-state i64)
     (permit-gen i64) (producer-inc i64) (channel-alive bool) (led-class i64)
     (led-readback bool) (ui-indicator bool) (flags i64) (last-cmd-id i64)
-    (pending-cmd-id i64) (pending-cmd-on bool) (cum-lane-ack i64) (resync-gen i64)
+    (pending-cmd-id i64) (pending-cmd-on bool) (pending-off-cause i64) (cum-lane-ack i64) (resync-gen i64)
     (permit-slot PermitPageSlot) (permit SensorPermit) (power-lost-log (list PowerLostMsg)) (led-lit bool))
   ;; Result of one sensor kernel transition.
   (struct SensorStepRes (state SensorKernelState) (ok bool) (code str) (needs-fresh-off bool))
@@ -257,7 +258,7 @@
            (sl0 (match (sensor-permit-publish (sensor-permit-slot-init) p0)
                   ((res/Ok s) s) ((res/Err _) (sensor-permit-slot-init)))))
       (make-sensorkernelstate boot-id sensor-id att sess-id 1 1 1 (PWR-OFF) 1 1 t led-class nil nil flags
-                              0 0 nil 0 0 sl0 p0 nil nil)))
+                              0 0 nil 0 0 0 sl0 p0 nil nil)))
   ;; Evaluate Root 27 (os-sensor-on-ok) against live state st, decoded permit p and monotonic now-ms.
   (def sensor-check-root27 ((st SensorKernelState) (p SensorPermit) (now-ms i64)) -> bool
     (acc/os-sensor-on-ok
@@ -295,22 +296,25 @@
                  (if changed 0 (sensorpermit-expires-ms p))))
            (st0 (sensorkernelstate-with-display-epoch (sensorkernelstate-with-sess-epoch st new-sess-ep) new-disp-ep)))
       (publish-st-permit st0 p1 changed)))
-  ;; Issue sensor-power(on/off, cmd_id): requires monotonic cmd_id; power-on checks AOSCP1 + Root 27.
+  ;; Issue sensor-power(on/off, cmd_id): requires monotonic cmd_id; refuses power-on from PWR-UNKNOWN
+  ;; or PWR-STOPPING until a fresh off is confirmed; power-on checks AOSCP1 + Root 27.
   (def sensor-issue-power-cmd ((st SensorKernelState) (on bool) (cmd-id i64) (now-ms i64)) -> SensorStepRes
-    (cond ((not (and (idp cmd-id) (fx> cmd-id (sensorkernelstate-last-cmd-id st))))
-           (make-sensorstepres st nil "ERR_STALE" nil))
-          ((and on (match (sensor-permit-read-once (sensorkernelstate-permit-slot st) (sensorkernelstate-permit-slot st))
-                     ((res/Ok p) (not (sensor-check-root27 st p now-ms))) ((res/Err _) t)))
-           (make-sensorstepres st nil "ERR_RIGHTS" nil))
-          (t (make-sensorstepres
-               (sensorkernelstate-with-pwr-state
-                 (sensorkernelstate-with-led-lit
-                   (sensorkernelstate-with-pending-cmd-on
+    (let ((pwr (sensorkernelstate-pwr-state st)))
+      (cond ((not (and (idp cmd-id) (fx> cmd-id (sensorkernelstate-last-cmd-id st))))
+             (make-sensorstepres st nil "ERR_STALE" nil))
+            ((and on (or (fx= pwr (PWR-UNKNOWN)) (fx= pwr (PWR-STOPPING))))
+             (make-sensorstepres st nil "ERR_STATE" t))
+            ((and on (match (sensor-permit-read-once (sensorkernelstate-permit-slot st) (sensorkernelstate-permit-slot st))
+                       ((res/Ok p) (not (sensor-check-root27 st p now-ms))) ((res/Err _) t)))
+             (make-sensorstepres st nil "ERR_RIGHTS" nil))
+            (t (make-sensorstepres
+                 (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pwr-state
+                   (sensorkernelstate-with-led-lit (sensorkernelstate-with-pending-cmd-on
                      (sensorkernelstate-with-pending-cmd-id (sensorkernelstate-with-last-cmd-id st cmd-id) cmd-id) on)
-                   (if on t (sensorkernelstate-led-lit st)))
-                 (if on (sensorkernelstate-pwr-state st)
-                   (if (fx= (sensorkernelstate-pwr-state st) (PWR-OFF)) (PWR-OFF) (PWR-STOPPING)))) t "" nil))))
-  ;; Accept one power command acknowledgment exactly once for the currently outstanding cmd_id.
+                     (if on t (sensorkernelstate-led-lit st)))
+                   (if on pwr (if (fx= pwr (PWR-OFF)) (PWR-OFF) (PWR-STOPPING)))) 0) t "" nil)))))
+  ;; Accept one power command acknowledgment exactly once for the currently outstanding cmd_id;
+  ;; when confirming an autonomous off (cause > 0), emits ONE PowerLost with that cause.
   (def sensor-handle-power-ack ((st SensorKernelState) (boot-id i64) (att i64) (sess-id i64)
                                 (cmd-id i64) (prior-ep i64) (res-ep i64) (on-state bool)) -> SensorStepRes
     (let* ((want-on (sensorkernelstate-pending-cmd-on st)) (exp-ep (if want-on prior-ep (fx+ prior-ep 1))))
@@ -318,19 +322,23 @@
                (fx= boot-id (sensorkernelstate-boot-id st)) (fx= att (sensorkernelstate-attachment st))
                (fx= sess-id (sensorkernelstate-sess-id st)) (fx= prior-ep (sensorkernelstate-power-epoch st))
                (fx= res-ep exp-ep) (eq on-state want-on))
-        (let* ((p0 (sensorkernelstate-permit st))
+        (let* ((p0 (sensorkernelstate-permit st)) (cause (sensorkernelstate-pending-off-cause st))
                (p1 (sensorpermit-with-expires-ms (sensorpermit-with-power-epoch p0 res-ep)
                                                  (if want-on (sensorpermit-expires-ms p0) 0)))
                (sl1 (match (sensor-permit-publish (sensorkernelstate-permit-slot st) p1)
                       ((res/Ok s) s) ((res/Err _) (sensorkernelstate-permit-slot st))))
-               (g1 (if want-on (sensorkernelstate-permit-gen st) (fx+ (sensorkernelstate-permit-gen st) 1))))
+               (g1 (if want-on (sensorkernelstate-permit-gen st) (fx+ (sensorkernelstate-permit-gen st) 1)))
+               (log1 (if (and (not want-on) (fx> cause 0))
+                       (append (sensorkernelstate-power-lost-log st)
+                               (list (make-powerlostmsg boot-id att sess-id prior-ep res-ep cause 0)))
+                       (sensorkernelstate-power-lost-log st))))
           (make-sensorstepres
-            (sensorkernelstate-with-led-lit (sensorkernelstate-with-permit-gen
-              (sensorkernelstate-with-permit (sensorkernelstate-with-permit-slot
-                (sensorkernelstate-with-pending-cmd-on (sensorkernelstate-with-pending-cmd-id
-                  (sensorkernelstate-with-pwr-state (sensorkernelstate-with-power-epoch st res-ep)
-                                                    (if want-on (PWR-ON) (PWR-OFF))) 0) nil) sl1) p1) g1) want-on)
-            t "" nil))
+            (sensorkernelstate-with-led-lit (sensorkernelstate-with-power-lost-log
+              (sensorkernelstate-with-permit-gen (sensorkernelstate-with-permit (sensorkernelstate-with-permit-slot
+                (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pending-cmd-on
+                  (sensorkernelstate-with-pending-cmd-id (sensorkernelstate-with-pwr-state
+                    (sensorkernelstate-with-power-epoch st res-ep) (if want-on (PWR-ON) (PWR-OFF))) 0) nil) 0)
+                sl1) p1) g1) log1) want-on) t "" nil))
         (make-sensorstepres st nil "ERR_STALE" nil))))
   ;; Handle confirmed physical power-off-observed (causes 1..4): atomically advances power_epoch, bumps
   ;; permit_gen, clears led-lit, supersedes pending commands, revokes permit, and emits ONE PowerLost.
@@ -351,24 +359,34 @@
                (make-sensorstepres
                  (sensorkernelstate-with-led-lit (sensorkernelstate-with-power-lost-log
                    (sensorkernelstate-with-permit-gen (sensorkernelstate-with-permit (sensorkernelstate-with-permit-slot
-                     (sensorkernelstate-with-pending-cmd-on (sensorkernelstate-with-pending-cmd-id
-                       (sensorkernelstate-with-channel-alive
+                     (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pending-cmd-on
+                       (sensorkernelstate-with-pending-cmd-id (sensorkernelstate-with-channel-alive
                          (sensorkernelstate-with-pwr-state (sensorkernelstate-with-power-epoch st new-ep) (PWR-OFF))
                          (if (fx= cause (POWER-OFF-DEADMAN)) nil (sensorkernelstate-channel-alive st)))
-                       0) nil) sl1) p1) g1)
+                       0) nil) 0) sl1) p1) g1)
                    (append (sensorkernelstate-power-lost-log st) (list msg))) nil) t "" nil)))))
-  ;; Dead-man switch: immediately revokes delivery and issues a forced off command into PWR-STOPPING;
-  ;; keeps led-lit = t and defers PWR-OFF/power_epoch/PowerLost until physical off is confirmed.
+  ;; Helper: revoke permit (bumping permit_gen) and, if active, issue a forced off into PWR-STOPPING.
+  (def- force-autonomous-off ((st SensorKernelState) (cause i64)) -> SensorStepRes
+    (let* ((rev (sensor-revoke-permit st)) (st1 (sensorstepres-state rev)))
+      (cond ((and (fx= (sensorkernelstate-pwr-state st1) (PWR-OFF)) (fx= (sensorkernelstate-pending-cmd-id st1) 0))
+             (make-sensorstepres st1 (sensorstepres-ok rev) (sensorstepres-code rev) nil))
+            ((and (fx= (sensorkernelstate-pwr-state st1) (PWR-STOPPING))
+                  (fx> (sensorkernelstate-pending-cmd-id st1) 0) (not (sensorkernelstate-pending-cmd-on st1)))
+             (make-sensorstepres st1 t "" t))
+            (t (let ((off-id (fx+ (sensorkernelstate-last-cmd-id st1) 1)))
+                 (make-sensorstepres
+                   (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pwr-state
+                     (sensorkernelstate-with-pending-cmd-on (sensorkernelstate-with-pending-cmd-id
+                       (sensorkernelstate-with-last-cmd-id st1 off-id) off-id) nil) (PWR-STOPPING)) cause)
+                   t "" t))))))
+  ;; Dead-man switch: revokes delivery and issues forced off (cause 1) into PWR-STOPPING; keeps led-lit = t.
   (def sensor-channel-died ((st SensorKernelState) (now-us i64)) -> SensorStepRes
-    (let* ((st0 (sensorkernelstate-with-channel-alive st nil)) (rev (sensor-revoke-permit st0))
-           (st1 (sensorstepres-state rev)))
-      (if (and (fx= (sensorkernelstate-pwr-state st1) (PWR-OFF)) (fx= (sensorkernelstate-pending-cmd-id st1) 0))
-        (make-sensorstepres st1 (sensorstepres-ok rev) (sensorstepres-code rev) nil)
-        (let ((off-id (fx+ (sensorkernelstate-last-cmd-id st1) 1)))
-          (make-sensorstepres
-            (sensorkernelstate-with-pwr-state (sensorkernelstate-with-pending-cmd-on
-              (sensorkernelstate-with-pending-cmd-id (sensorkernelstate-with-last-cmd-id st1 off-id) off-id)
-              nil) (PWR-STOPPING)) t "" t)))))
+    (force-autonomous-off (sensorkernelstate-with-channel-alive st nil) (POWER-OFF-DEADMAN)))
+  ;; Expiry check: on now-ms >= expires_ms, revokes permit (fencing old tickets) and drives PWR-STOPPING (cause 2).
+  (def sensor-check-expiry ((st SensorKernelState) (now-ms i64)) -> SensorStepRes
+    (if (fx< now-ms (sensorpermit-expires-ms (sensorkernelstate-permit st)))
+      (make-sensorstepres st t "" nil)
+      (force-autonomous-off st (POWER-OFF-EXPIRED))))
   ;; Evaluate Root 27 at the capture-admission cut, returning a CaptureTicket bound to (power-epoch, permit-gen).
   (def sensor-admit-capture ((st SensorKernelState) (now-ms i64)) -> (res/Result CaptureTicket str)
     (if (not (sensor-powered-p st)) (res/Err "ERR_STATE")
