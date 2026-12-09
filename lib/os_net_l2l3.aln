@@ -293,15 +293,18 @@
   ;; 2. Byte, MAC, IPv4, Prefix & Checksum Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Append n zero bytes to an affine strbuf.
+  ;; Append n zero bytes to an affine strbuf using 8/4/2/1-byte word stores.
   (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0)
-      sb
-      (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+    (cond
+      ((fx>= n 8) (push-zeros (strbuf-push-u64! sb 0) (fx- n 8)))
+      ((fx>= n 4) (push-zeros (strbuf-push-u32! sb 0) (fx- n 4)))
+      ((fx>= n 2) (push-zeros (strbuf-push-u16! sb 0) (fx- n 2)))
+      ((fx= n 1) (strbuf-push-byte! sb 0))
+      (t sb)))
 
-  ;; Append a 16-bit big-endian integer to an affine strbuf.
+  ;; Append a 16-bit big-endian integer to an affine strbuf in one 16-bit store.
   (def- push-u16be ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+    (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
 
   ;; Build a 6-byte raw MAC address from six octets.
   (def l2l3-mac-bytes ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64)) -> str
@@ -416,13 +419,17 @@
            (not (equal ip ifc-ip))
            (fx>= (acc/os-net-zone-v4 (byte ip 0) (byte ip 1) (byte ip 2) (byte ip 3)) 2))))
 
-  ;; Accumulate 16-bit big-endian words from s[i..end) into RFC 1071 ones'-complement sum.
+  ;; Accumulate 16-bit big-endian words from s[i..end) into RFC 1071 ones'-complement sum
+  ;; using inline 32-bit/16-bit big-endian loads.
   (def- csum-add-loop ((s str) (i i64) (end i64) (sum i64)) -> i64
     (cond
-      ((fx>= i end) sum)
-      ((fx= (fx+ i 1) end) (fx+ sum (fxshl (byte s i) 8)))
-      (t (csum-add-loop s (fx+ i 2) end
-                        (fx+ sum (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))))))
+      ((fx<= (fx+ i 4) end)
+       (let ((w (bytes-u32be-at s i)))
+         (csum-add-loop s (fx+ i 4) end (fx+ (fx+ sum (fxshr w 16)) (fxand w 65535)))))
+      ((fx<= (fx+ i 2) end)
+       (csum-add-loop s (fx+ i 2) end (fx+ sum (bytes-u16be-at s i))))
+      ((fx< i end) (fx+ sum (fxshl (byte s i) 8)))
+      (t sum)))
 
   ;; Fold 32+ bit carries into a 16-bit ones'-complement sum.
   (def- csum-fold ((sum i64)) -> i64
@@ -549,19 +556,30 @@
                (res/Ok (make-ethframe dst src etype (sub frame 14 n) n)))
               (t (res/Err "eth_dst"))))))))
 
+  ;; Append a 6-byte MAC string into sb using inlined 4+2 byte stores (zero runtime call).
+  (def- push-mac6 ((sb !strbuf) (mac str)) -> !strbuf
+    (strbuf-push-u16! (strbuf-push-u32! sb (bytes-u32-at mac 0)) (bytes-u16-at mac 4)))
+
+  ;; Append a 4-byte IPv4 string into sb using a single inlined 32-bit store.
+  (def- push-ip4 ((sb !strbuf) (ip str)) -> !strbuf
+    (strbuf-push-u32! sb (bytes-u32-at ip 0)))
+
   ;; Build an unpadded logical Ethernet II frame (14..1514 B).
   (def l2l3-eth-build-unpadded ((dst-mac str) (src-mac str) (ethertype i64) (payload str))
     -> (res/Result str str)
-    (let ((total (fx+ (ETH-HDR-LEN) (len payload))))
+    (let ((total (fx+ 14 (len payload))))
       (cond
-        ((or (not (l2l3-mac-valid-p dst-mac)) (not (l2l3-mac-valid-p src-mac))) (res/Err "eth_mac"))
+        ((or (not (fx= (len dst-mac) 6)) (not (fx= (len src-mac) 6))) (res/Err "eth_mac"))
         ((or (fx< ethertype 0) (fx> ethertype 65535)) (res/Err "eth_type"))
-        ((fx> total (ETH-MAX-FRAME-LEN)) (res/Err "eth_len"))
+        ((fx> total 1514) (res/Err "eth_len"))
         (t
           (let* (((sb !strbuf) (strbuf-new total))
-                 ((sb !strbuf) (strbuf-push-str! sb dst-mac))
-                 ((sb !strbuf) (strbuf-push-str! sb src-mac))
-                 ((sb !strbuf) (push-u16be sb ethertype))
+                 ((sb !strbuf) (strbuf-push-u32! sb (bytes-u32-at dst-mac 0)))
+                 ((sb !strbuf) (strbuf-push-u16! sb (bytes-u16-at dst-mac 4)))
+                 ((sb !strbuf) (strbuf-push-u32! sb (bytes-u32-at src-mac 0)))
+                 ((sb !strbuf) (strbuf-push-u16! sb (bytes-u16-at src-mac 4)))
+                 ((sb !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr ethertype 8) 255)
+                                                          (fxshl (fxand ethertype 255) 8))))
                  ((sb !strbuf) (strbuf-push-str! sb payload)))
             (res/Ok (strbuf-to-str sb)))))))
 
@@ -569,20 +587,40 @@
   (def l2l3-eth-pad-frame ((logical-frame str)) -> (res/Result str str)
     (let ((n (len logical-frame)))
       (cond
-        ((or (fx< n (ETH-MIN-RX-LEN)) (fx> n (ETH-MAX-FRAME-LEN))) (res/Err "eth_len"))
-        ((fx>= n (ETH-MIN-TX-LEN)) (res/Ok logical-frame))
+        ((or (fx< n 14) (fx> n 1514)) (res/Err "eth_len"))
+        ((fx>= n 60) (res/Ok logical-frame))
         (t
-          (let* (((sb !strbuf) (strbuf-new (ETH-MIN-TX-LEN)))
+          (let* ((rem (fx- 60 n))
+                 ((sb !strbuf) (strbuf-new 60))
                  ((sb !strbuf) (strbuf-push-str! sb logical-frame))
-                 ((sb !strbuf) (push-zeros sb (fx- (ETH-MIN-TX-LEN) n))))
+                 ((sb !strbuf) (if (fx= rem 10)
+                                 (strbuf-push-u16! (strbuf-push-u64! sb 0) 0)
+                                 (push-zeros sb rem))))
             (res/Ok (strbuf-to-str sb)))))))
 
-  ;; Build an Ethernet II frame and zero-pad it to at least 60 B (Sections 6.6, 7.1).
+  ;; Build an Ethernet II frame and zero-pad it to at least 60 B in one allocation (Sections 6.6, 7.1).
   (def l2l3-eth-build-padded ((dst-mac str) (src-mac str) (ethertype i64) (payload str))
     -> (res/Result str str)
-    (match (l2l3-eth-build-unpadded dst-mac src-mac ethertype payload)
-      ((res/Err e) (res/Err e))
-      ((res/Ok f) (l2l3-eth-pad-frame f))))
+    (let ((total (fx+ 14 (len payload))))
+      (cond
+        ((or (not (fx= (len dst-mac) 6)) (not (fx= (len src-mac) 6))) (res/Err "eth_mac"))
+        ((or (fx< ethertype 0) (fx> ethertype 65535)) (res/Err "eth_type"))
+        ((fx> total 1514) (res/Err "eth_len"))
+        (t
+          (let* ((out-len (if (fx< total 60) 60 total))
+                 ((sb !strbuf) (strbuf-new out-len))
+                 ((sb !strbuf) (strbuf-push-u32! sb (bytes-u32-at dst-mac 0)))
+                 ((sb !strbuf) (strbuf-push-u16! sb (bytes-u16-at dst-mac 4)))
+                 ((sb !strbuf) (strbuf-push-u32! sb (bytes-u32-at src-mac 0)))
+                 ((sb !strbuf) (strbuf-push-u16! sb (bytes-u16-at src-mac 4)))
+                 ((sb !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr ethertype 8) 255)
+                                                          (fxshl (fxand ethertype 255) 8))))
+                 ((sb !strbuf) (strbuf-push-str! sb payload))
+                 ((sb !strbuf) (cond
+                                 ((fx>= total 60) sb)
+                                 ((fx= total 50) (strbuf-push-u16! (strbuf-push-u64! sb 0) 0))
+                                 (t (push-zeros sb (fx- 60 total))))))
+            (res/Ok (strbuf-to-str sb)))))))
 
   ;; Pure model of writing logical-frame into a reused TX buffer prev-buf of capacity >= max(60, len)
   ;; and zeroing [logical-len..60) (Section 7.1; in-place DMA buffer overwrite is verified in anet-4).
@@ -641,10 +679,10 @@
              ((sb !strbuf) (strbuf-push-byte! sb (ARP-HLEN-ETH)))
              ((sb !strbuf) (strbuf-push-byte! sb (ARP-PLEN-IPV4)))
              ((sb !strbuf) (push-u16be sb op))
-             ((sb !strbuf) (strbuf-push-str! sb sha))
-             ((sb !strbuf) (strbuf-push-str! sb spa))
-             ((sb !strbuf) (strbuf-push-str! sb tha))
-             ((sb !strbuf) (strbuf-push-str! sb tpa)))
+             ((sb !strbuf) (push-mac6 sb sha))
+             ((sb !strbuf) (push-ip4 sb spa))
+             ((sb !strbuf) (push-mac6 sb tha))
+             ((sb !strbuf) (push-ip4 sb tpa)))
         (res/Ok (strbuf-to-str sb)))))
 
   ;; Build a zero-padded 60 B Ethernet II ARP request for an on-link target IPv4 address.
@@ -907,7 +945,7 @@
                                        (sub eth-payload 20 tlen)))))))))
 
   ;; Build an IPv4 packet with IHL = 5, DF set, TTL = 64, computed header checksum, and MTU check.
-  ;; Rejects 127/8 on either endpoint (loopback never crosses a NIC, Section 6.6).
+  ;; Rejects 127/8 on either endpoint (loopback never crosses a NIC, Section 6.6). Single allocation.
   (def l2l3-ipv4-build ((src-ip str) (dst-ip str) (proto i64) (ip-id i64) (payload str) (mtu i64))
     -> (res/Result str str)
     (let ((tlen (fx+ (IPV4-HDR-LEN) (len payload))))
@@ -916,23 +954,22 @@
         ((or (fx= (byte src-ip 0) 127) (fx= (byte dst-ip 0) 127)) (res/Err "ipv4_loopback"))
         ((or (fx< mtu 68) (fx> mtu 1500) (fx> tlen mtu)) (res/Err "ipv4_mtu"))
         (t
-          (let* (((h0 !strbuf) (strbuf-new 20))
-                 ((h0 !strbuf) (strbuf-push-byte! h0 69))
-                 ((h0 !strbuf) (strbuf-push-byte! h0 0))
-                 ((h0 !strbuf) (push-u16be h0 tlen))
-                 ((h0 !strbuf) (push-u16be h0 (fxand ip-id 65535)))
-                 ((h0 !strbuf) (push-u16be h0 (IPV4-FLAG-DF)))
-                 ((h0 !strbuf) (strbuf-push-byte! h0 (IPV4-TX-TTL)))
-                 ((h0 !strbuf) (strbuf-push-byte! h0 (fxand proto 255)))
-                 ((h0 !strbuf) (push-u16be h0 0))
-                 ((h0 !strbuf) (strbuf-push-str! h0 src-ip))
-                 ((h0 !strbuf) (strbuf-push-str! h0 dst-ip))
-                 (hdr-zero (strbuf-to-str h0))
-                 (csum (l2l3-ipv4-header-checksum hdr-zero 0))
+          (let* ((id16 (fxand ip-id 65535))
+                 (pr8 (fxand proto 255))
+                 (s0 (fx+ (fx+ 17664 tlen) (fx+ id16 (IPV4-FLAG-DF))))
+                 (s1 (fx+ s0 (fxor (fxshl (IPV4-TX-TTL) 8) pr8)))
+                 (s2 (fx+ (fx+ s1 (bytes-u16be-at src-ip 0)) (bytes-u16be-at src-ip 2)))
+                 (s3 (fx+ (fx+ s2 (bytes-u16be-at dst-ip 0)) (bytes-u16be-at dst-ip 2)))
+                 (csum (fxxor (csum-fold s3) 65535))
                  ((out !strbuf) (strbuf-new tlen))
-                 ((out !strbuf) (strbuf-push-str! out (sub hdr-zero 0 10)))
+                 ((out !strbuf) (push-u16be out 17664))
+                 ((out !strbuf) (push-u16be out tlen))
+                 ((out !strbuf) (push-u16be out id16))
+                 ((out !strbuf) (push-u16be out (IPV4-FLAG-DF)))
+                 ((out !strbuf) (push-u16be out (fxor (fxshl (IPV4-TX-TTL) 8) pr8)))
                  ((out !strbuf) (push-u16be out csum))
-                 ((out !strbuf) (strbuf-push-str! out (sub hdr-zero 12 20)))
+                 ((out !strbuf) (push-ip4 out src-ip))
+                 ((out !strbuf) (push-ip4 out dst-ip))
                  ((out !strbuf) (strbuf-push-str! out payload)))
             (res/Ok (strbuf-to-str out)))))))
 
@@ -953,22 +990,20 @@
                                    (bytes-u16be-at payload 4) (bytes-u16be-at payload 6)
                                    (sub payload 8 n)))))))
 
-  ;; Build an ICMPv4 Echo Reply payload with RFC 1071 checksum.
+  ;; Build an ICMPv4 Echo Reply payload with RFC 1071 checksum in a single allocation.
   (def l2l3-icmp-build-echo-reply ((ident i64) (seq i64) (data str)) -> str
-    (let* ((n (fx+ (ICMP-HDR-LEN) (len data)))
-           ((b0 !strbuf) (strbuf-new n))
-           ((b0 !strbuf) (strbuf-push-byte! b0 (ICMP-TYPE-ECHO-REPLY)))
-           ((b0 !strbuf) (strbuf-push-byte! b0 0))
-           ((b0 !strbuf) (push-u16be b0 0))
-           ((b0 !strbuf) (push-u16be b0 (fxand ident 65535)))
-           ((b0 !strbuf) (push-u16be b0 (fxand seq 65535)))
-           ((b0 !strbuf) (strbuf-push-str! b0 data))
-           (zero-msg (strbuf-to-str b0))
-           (csum (l2l3-icmp-checksum zero-msg 0 n))
+    (let* ((dlen (len data))
+           (n (fx+ (ICMP-HDR-LEN) dlen))
+           (id16 (fxand ident 65535))
+           (sq16 (fxand seq 65535))
+           (s0 (csum-add-loop data 0 dlen (fx+ id16 sq16)))
+           (csum (fxxor (csum-fold s0) 65535))
            ((out !strbuf) (strbuf-new n))
-           ((out !strbuf) (strbuf-push-str! out (sub zero-msg 0 2)))
+           ((out !strbuf) (push-u16be out 0))
            ((out !strbuf) (push-u16be out csum))
-           ((out !strbuf) (strbuf-push-str! out (sub zero-msg 4 n))))
+           ((out !strbuf) (push-u16be out id16))
+           ((out !strbuf) (push-u16be out sq16))
+           ((out !strbuf) (strbuf-push-str! out data)))
       (strbuf-to-str out)))
 
   ;; Handle a received ICMPv4 packet under Section 6.6: echo requests only, from an on-link unicast
@@ -1030,7 +1065,8 @@
               (res/Ok (make-udpdatagram (ipv4packet-src-ip ip) (ipv4packet-dst-ip ip)
                                         sport dport ulen csum (sub buf 8 ulen)))))))))
 
-  ;; Build a UDP segment with 1 <= len(payload) <= MTU - 28; a computed 0 checksum is sent as 0xffff.
+  ;; Build a UDP segment with 1 <= len(payload) <= MTU - 28 in a single allocation;
+  ;; a computed 0 checksum is sent as 0xffff.
   (def l2l3-udp-build ((src-ip str) (dst-ip str) (src-port i64) (dst-port i64) (payload str)
                        (mtu i64)) -> (res/Result str str)
     (let ((plen (len payload))
@@ -1043,16 +1079,16 @@
         ((or (fx< max-pay 1) (fx> plen max-pay)) (res/Err "udp_mtu"))
         (t
           (let* ((ulen (fx+ (UDP-HDR-LEN) plen))
-                 ((u0 !strbuf) (strbuf-new ulen))
-                 ((u0 !strbuf) (push-u16be u0 src-port))
-                 ((u0 !strbuf) (push-u16be u0 dst-port))
-                 ((u0 !strbuf) (push-u16be u0 ulen))
-                 ((u0 !strbuf) (push-u16be u0 0))
-                 ((u0 !strbuf) (strbuf-push-str! u0 payload))
-                 (zero-seg (strbuf-to-str u0))
-                 (csum (l2l3-udp-checksum src-ip dst-ip zero-seg 0 ulen t))
+                 (s0 (fx+ (bytes-u16be-at src-ip 0) (bytes-u16be-at src-ip 2)))
+                 (s1 (fx+ (fx+ s0 (bytes-u16be-at dst-ip 0)) (bytes-u16be-at dst-ip 2)))
+                 (s2 (fx+ (fx+ s1 (IPV4-PROTO-UDP)) (fx+ ulen ulen)))
+                 (s3 (csum-add-loop payload 0 plen (fx+ (fx+ s2 src-port) dst-port)))
+                 (raw-c (fxxor (csum-fold s3) 65535))
+                 (csum (if (fx= raw-c 0) 65535 raw-c))
                  ((out !strbuf) (strbuf-new ulen))
-                 ((out !strbuf) (strbuf-push-str! out (sub zero-seg 0 6)))
+                 ((out !strbuf) (push-u16be out src-port))
+                 ((out !strbuf) (push-u16be out dst-port))
+                 ((out !strbuf) (push-u16be out ulen))
                  ((out !strbuf) (push-u16be out csum))
                  ((out !strbuf) (strbuf-push-str! out payload)))
             (res/Ok (strbuf-to-str out)))))))
@@ -1073,10 +1109,13 @@
   (def l2l3-udp-build-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str)
                                  (src-port i64) (dst-port i64) (ip-id i64) (payload str)
                                  (mtu i64)) -> (res/Result str str)
-    (match (l2l3-udp-build-eth-frame-unpadded dst-mac src-mac src-ip dst-ip src-port dst-port
-                                              ip-id payload mtu)
+    (match (l2l3-udp-build src-ip dst-ip src-port dst-port payload mtu)
       ((res/Err e) (res/Err e))
-      ((res/Ok logical) (l2l3-eth-pad-frame logical))))
+      ((res/Ok udp-seg)
+       (match (l2l3-ipv4-build src-ip dst-ip (IPV4-PROTO-UDP) ip-id udp-seg mtu)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ip-pkt)
+          (l2l3-eth-build-padded dst-mac src-mac (ETH-TYPE-IPV4) ip-pkt))))))
 
   ;; True iff a parsed UDP datagram matches a live connected endpoint's full 6-tuple (Section 4.8).
   (def l2l3-udp-matches-endpoint-p ((dgram UdpDatagram) (ifc-id i64) (ifc-epoch i64)
