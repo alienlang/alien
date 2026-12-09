@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 117 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2938,7 +2938,8 @@ function xaBeA64EmitFusedMulAddsub(m, ctx, st) {
  * (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
  */
 // local
-function xaBeA64LowerBlkInstsOp(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0) {
+function xaBeA64LowerBlkInstsOp(insts, i, n, bstart, airFn, ctx, st0, ins, op0, c0) {
+  const st = xaBeA64EvMark(ctx, i, st0);
   const rot = (
     ((c0 === 108n) && (al_len(op0) > 2n) && (al_at(op0, 2n) === 115n))
       ? xaBeA64TryRotate(insts, i, n, airFn, ctx, st)
@@ -3207,7 +3208,7 @@ function xaBeA64LowerBlksLoop(ord, airFn, ctx, st) {
     const ivinfo = xaAirRaResIvinfo(al_at(ctx, 5n));
     const bsh = (xaAirRaIvinfoBlkSpans(ivinfo).get(bid) ?? null);
     const bstart = ((bsh === null) ? 0n : head(bsh));
-    const st0 = xaBeA64Emit([sym("lbl"), blbl], st);
+    const st0 = xaBeA64Emit([sym("lbl"), blbl], xaBeA64EvMark(ctx, al_wrap((-1n - bid)), st));
     const jmap = ((al_len(ctx) > 11n) ? al_at(ctx, 11n) : null);
     const jlbl = ((jmap === null) ? null : (jmap.get(bid) ?? null));
     const st0a = ((jlbl === null) ? st0 : xaBeA64Emit([sym("lbl"), jlbl], st0));
@@ -3240,7 +3241,7 @@ function xaBeA64LowerBlksLoop(ord, airFn, ctx, st) {
         : null
     );
     const emitN = (pairp(bfus) ? al_wrap((ni - 2n)) : (al_eq(bfus, sym("fuse")) ? al_wrap((ni - 1n)) : ni));
-    const st2 = xaBeA64LowerBlkInsts(insts, 0n, emitN, bstart, airFn, ctx, st1);
+    const st2 = xaBeA64EvMark(ctx, ni, xaBeA64LowerBlkInsts(insts, 0n, emitN, bstart, airFn, ctx, st1));
     const st3 = (pairp(bfus) ? (() => {
       const fk = head(bfus);
       const fm = tail(bfus);
@@ -3253,6 +3254,20 @@ function xaBeA64LowerBlksLoop(ord, airFn, ctx, st) {
       }
     })() : (al_eq(bfus, sym("fuse")) ? xaBeA64LowerFusedBr(bid, xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : xaBeA64LowerTerm(bid, term, nextBid, airFn, ctx, st2)));
     return xaBeA64LowerBlksLoop(tail(ord), airFn, ctx, st3);
+  }
+}
+
+/**
+ * `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+ * dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+ * `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+ */
+function xaBeA64EvMark(ctx, k, st) {
+  if (((al_len(ctx) > 15n) && (!(al_at(ctx, 15n) === null)))) {
+    const m = [sym("air-mark"), k];
+    return cons(cons(m, head(st)), cons(cons(m, head(tail(st))), tail(tail(st))));
+  } else {
+    return st;
   }
 }
 

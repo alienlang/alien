@@ -2894,6 +2894,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "w13a-csp-targets",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/w13a_csp_targets_test.aln", nil),
+            Env,
+            Wd,
+            300
         )
     ].
 
@@ -3239,6 +3247,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 NeedCd,
                 "avx2wide",
                 xrt_aln_script(Repo, "tests/compiler/avx2_wide_map_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "w13a-a64-cold-call",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13acsp",
+                xrt_aln_script(Repo, "tests/compiler/w13a_a64_cold_call_test.aln", nil),
                 EnvS
             ])
         ),

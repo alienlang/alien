@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -19,7 +19,7 @@
 (def- suite-markers ((id str)) -> (list (list str))
   (cond
     ((equal id "manifest") (list (list "ml_mobile manifest")))
-    ((equal id "pure") (list (list "strict pure build")))
+    ((equal id "pure") (list (list "strict build")))
     ((equal id "fmt") (list (list "alien-fmt --check")))
     ((equal id "size") (list (list "size canaries") (list "size:")))
     ((equal id "kernels")
@@ -44,6 +44,11 @@
      (list (list "sampler oracle") (list "layout1 parity") (list "state machine") (list "admission")
            (list "hot-interval zero-alloc") (list "stack-and-memory evidence") (list "runtime e2e bit-exact parity")
            (list "runtime aarch64 e2e parity") (list "linux cgroup v2 constrained scope") (list "runtime:")))
+    ((equal id "packer")
+     (list (list "planner, bf16/f16") (list "models.json schema") (list "gguf negatives")
+           (list "real-layout llama 3.2 pack") (list "layout0 == layout1 parity" "packer native e2e")
+           (list "ffi handle-table" "packer native e2e") (list "ml_mobile.rt alien ffi e2e" "packer native e2e")
+           (list "size_report") (list "packer:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -83,6 +88,7 @@
     ((equal id "format") "tests/ml_mobile/test_format.aln")
     ((equal id "plan") "tests/ml_mobile/test_plan.aln")
     ((equal id "runtime") "tests/ml_mobile/test_runtime.aln")
+    ((equal id "packer") "tests/ml_mobile/test_packer_rt.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.
@@ -130,17 +136,22 @@
 (def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
   (pure-loop (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln") dir 0))
 
-;; Strictly compile each module as a library object; returns the failure count.
+;; Strictly compile each module as a library object (--caps none for pure modules; --caps fs,fs-ro for
+;; lib/ml_mobile/gguf_pack_io.aln per Section 4.3; --caps ffi for lib/ml_mobile/rt.aln per Section 7.10).
 (def- pure-loop ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec)
   (if (null mods)
     fails
     (let* ((m (car mods))
+           (caps (cond
+                   ((equal m "lib/ml_mobile/rt.aln") "ffi")
+                   ((equal m "lib/ml_mobile/gguf_pack_io.aln") "fs,fs-ro")
+                   (t "none")))
            (out (cat dir (cat "/" (cat (sh/basename m) ".o"))))
-           (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "--file" m "--lib"
+           (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps "--file" m "--lib"
                                  "--out-obj" out) "")))
       (if (fx= (at r 0) 0)
-        (progn (print (cat "[PASS] strict pure build " m)) (pure-loop (cdr mods) dir fails))
-        (progn (print-err (cat "[FAIL] strict pure build " (cat m (cat ": " (at r 2))))) (pure-loop (cdr mods) dir (fx+ fails 1)))))))
+        (progn (print (cat "[PASS] strict build (" (cat caps (cat ") " m)))) (pure-loop (cdr mods) dir fails))
+        (progn (print-err (cat "[FAIL] strict build " (cat m (cat ": " (at r 2))))) (pure-loop (cdr mods) dir (fx+ fails 1)))))))
 
 ;; The fmt suite: alien-fmt --check on every .aln this program owns. Returns the failure count.
 (def- run-fmt () -> i64 (!io !fs-ro !exec)

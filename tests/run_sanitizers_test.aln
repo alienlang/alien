@@ -111,7 +111,7 @@
         "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
         "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
-        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
         "tests/ml_mobile/runtime_harness.c"))
 
 ;; Write the container, plan and runtime fixtures and their expected outputs into wd/mlm-{format,plan,runtime};
@@ -160,7 +160,10 @@
                       "[PASS] runtime negatives")
           (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (admission)")
                            (list rt "admission" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
-                      "[PASS] admission"))))
+                      "[PASS] admission")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (ffi)")
+                           (list rt "ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
+                      "[PASS] ffi handle-table"))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
