@@ -1419,6 +1419,8 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --lib-dir lib --file lib/os_hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_nvme.aln --bin "$$tmp/os_hal_nvme.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_dev.aln --bin "$$tmp/os_hal_sim_dev.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_xhci.aln --bin "$$tmp/os_hal_xhci.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_hid.aln --bin "$$tmp/os_hal_hid.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
