@@ -652,6 +652,7 @@ static void vm_destroy(Vm *vm) {
     sigaddset(&stop_set, SIGALRM);
     sigaddset(&stop_set, SIGINT);
     sigaddset(&stop_set, SIGTERM);
+    sigaddset(&stop_set, SIGUSR1);
     int blocked = 0;
     if (__atomic_load_n(&g_stop_run, __ATOMIC_ACQUIRE) == vm->run) {
         alarm(0);
