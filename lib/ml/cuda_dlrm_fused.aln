@@ -322,14 +322,25 @@
     (if (null xs) nil (cons (ins (car xs)) (map-ins (cdr xs)))))
 
   ;; Fail-closed launch guard (the pk-guard contract of ml.cuda_split_row_vec8): traps unless blockDim.x is 256 (the
-  ;; strides every kernel hard-codes), every slice holds its needed elements, every count and partial product stays
-  ;; below 2^32 and each extra bound holds, so a launch bound to undersized buffers or inconsistent scalars never
-  ;; reads or writes out of bounds. The predicate depends only on parameters and %ntid.x, so the trap is CTA-uniform.
+  ;; strides every kernel hard-codes), gridDim.z is 1, every slice holds its needed elements, every count and partial
+  ;; product stays below 2^32 and each extra bound holds, so a launch bound to undersized buffers or inconsistent
+  ;; scalars never reads or writes out of bounds. The predicate depends only on parameters and %ntid/%nctaid, so the
+  ;; trap is CTA-uniform.
   (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
-    (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256"))
+    (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256")
+                  (ins "mov.u32 %r92, %nctaid.z") (ins "setp.ne.u32 %p29, %r92, 1")
+                  (ins "or.pred %p28, %p28, %p29"))
             (need-lines needs nil)
             (extra-lines extra)
             (list (ins "@%p28 trap"))))
+
+  ;; Extra guard checks trapping (719) when any slice pointer is not aligned to its element size (4B f32, 2B bf16/f16).
+  (def- elem-align-checks ((ptrs (list any))) -> (list (list str))
+    (if (null ptrs) nil
+      (let* ((p (car ptrs))
+             (m (if (eq (cdr p) 'f32) "3" "1")))
+        (cons (list (cat "and.b64 %rd26, " (car p) ", " m) "setp.ne.u64 %p29, %rd26, 0")
+              (elem-align-checks (cdr ptrs))))))
 
   ;; Byte mask of one 4-element vector access of dt (v4.f32 needs 16-byte, v2.u32 of 16-bit pairs 8-byte alignment).
   (def- vmask ((dt sym)) -> str
@@ -488,7 +499,8 @@
           (load-params ps 1 80)
           ;; %rd1 = y, %rd2 = bias (counts %rd20, %rd21), %r80 = M, %r81 = N
           (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r81"))
-                 (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 2147483647")))
+                 (append (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 2147483647"))
+                         (elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt)))))
           (list (ins "mov.u32 %r0, %ctaid.x")
                 (ins "mov.u32 %r1, %tid.x")
                 (ins "mov.u32 %r3, %ctaid.y")
@@ -620,7 +632,10 @@
           ;; %rd1 = x, %rd2 = w, %rd3 = bias (dtype out-dt), %rd4 = out (counts %rd20..%rd23)
           ;; %r80 = B, %r81 = K
           (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r81") (list "%rd22" "1") (list "%rd23" "%r80"))
-                 (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 2147483647")))
+                 (append (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 2147483647")
+                               (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1"))
+                         (elem-align-checks (list (cons "%rd1" in-dt) (cons "%rd2" in-dt)
+                                                  (cons "%rd3" out-dt) (cons "%rd4" out-dt)))))
           (list (ins "mov.u32 %r0, %ctaid.x")
                 (ins "mov.u32 %r1, %tid.x")
                 (ins "shr.u32 %r2, %r1, 5")
@@ -699,22 +714,23 @@
   (def dlrm-dot-interact-concat-grid ((b i64)) -> (list i64)
     (list (if (fx< b 1) 1 b) 1 1))
 
-  ;; Emits one 2x2 outer-product FMA step for 2-thread sub-warp (loads a0,a1,b0,b1 and advances by 8 bytes).
+  ;; Emits one 2x2 outer-product FMA step for 2- or 8-thread sub-warp (advances smem pointers by %r36 bytes).
   (def- emit-2x2-fma-step () -> (list str)
     (list
       (ins "ld.shared.f32 %f8, [%r30]") (ins "ld.shared.f32 %f9, [%r31]")
       (ins "ld.shared.f32 %f10, [%r34]") (ins "ld.shared.f32 %f11, [%r35]")
       (ins "fma.rn.f32 %f0, %f8, %f10, %f0") (ins "fma.rn.f32 %f1, %f8, %f11, %f1")
       (ins "fma.rn.f32 %f2, %f9, %f10, %f2") (ins "fma.rn.f32 %f3, %f9, %f11, %f3")
-      (ins "add.u32 %r30, %r30, 8") (ins "add.u32 %r31, %r31, 8")
-      (ins "add.u32 %r34, %r34, 8") (ins "add.u32 %r35, %r35, 8")))
+      (ins "add.u32 %r30, %r30, %r36") (ins "add.u32 %r31, %r31, %r36")
+      (ins "add.u32 %r34, %r34, %r36") (ins "add.u32 %r35, %r35, %r36")))
 
-  ;; Emits 2-lane butterfly reduction for %f0..%f3 using 2-bit pair mask %r29.
-  (def- emit-reduce4-pair () -> (list str)
-    (list (ins "shfl.sync.bfly.b32 %f12, %f0, 1, 31, %r29") (ins "add.rn.f32 %f0, %f0, %f12")
-          (ins "shfl.sync.bfly.b32 %f12, %f1, 1, 31, %r29") (ins "add.rn.f32 %f1, %f1, %f12")
-          (ins "shfl.sync.bfly.b32 %f12, %f2, 1, 31, %r29") (ins "add.rn.f32 %f2, %f2, %f12")
-          (ins "shfl.sync.bfly.b32 %f12, %f3, 1, 31, %r29") (ins "add.rn.f32 %f3, %f3, %f12")))
+  ;; Emits 1-step butterfly reduction at distance dist for %f0..%f3 using sub-warp mask %r29.
+  (def- emit-reduce4-step ((dist i64)) -> (list str)
+    (let ((ds (str dist)))
+      (list (ins (cat "shfl.sync.bfly.b32 %f12, %f0, " ds ", 31, %r29")) (ins "add.rn.f32 %f0, %f0, %f12")
+            (ins (cat "shfl.sync.bfly.b32 %f12, %f1, " ds ", 31, %r29")) (ins "add.rn.f32 %f1, %f1, %f12")
+            (ins (cat "shfl.sync.bfly.b32 %f12, %f2, " ds ", 31, %r29")) (ins "add.rn.f32 %f2, %f2, %f12")
+            (ins (cat "shfl.sync.bfly.b32 %f12, %f3, " ds ", 31, %r29")) (ins "add.rn.f32 %f3, %f3, %f12"))))
 
   ;; Emits conditional store for one column j (0..1) of row r = %r42, c = c0 + j, value reg vreg.
   (def- emit-tile-store-col ((o-dt sym) (j i64) (vreg str) (lbl str)) -> (list str)
@@ -728,69 +744,66 @@
       (st-elem o-dt "%rd3" "%r45" vreg)
       (list (cat lbl ":"))))
 
-  ;; Emits warp-per-row shared-memory staging (ZERO div/rem, 128-bit v4.f32 for sparse when s-dt==f32 & D%4==0).
+  ;; Emits warp-per-row shared-memory staging (ZERO div/rem, 4-wide vectorized for f32/bf16/f16 when D%4==0).
   (def- emit-smem-stage ((d-dt sym) (s-dt sym) (o-dt sym)) -> (list str)
-    (let ((v4-ok (eq s-dt 'f32)))
-      (cat-lines
-        (list
-          ;; %r11 = warp (0..7), %r12 = lane (0..31)
-          (list (ins "shr.u32 %r11, %r1, 5")
-                (ins "and.b32 %r12, %r1, 31"))
-          (if v4-ok
-            (cat-lines
-              (list
-                (list (ins "and.b32 %r10, %r82, 3")
-                      (ins "setp.ne.u32 %p2, %r10, 0"))
-                ;; Element-aligned dense or sparse stages through the scalar loop (same coverage, any D).
-                (misaligned-or "%p2" (list (cons "%rd1" (vmask d-dt)) (cons "%rd2" "15")))
-                (list (ins "@%p2 bra L_STAGE_SCALAR")
-                      ;; Warp-per-row v4 staging: row = warp, warp+8, ...; col4 = lane*4, lane*4+128, ...
-                      (ins "mov.u32 %r14, %r11")
-                      "L_V4_ROW:"
-                      (ins "setp.ge.u32 %p3, %r14, %r2")
-                      (ins "@%p3 bra L_STAGE_DONE")
-                      (ins "shl.b32 %r15, %r12, 2")
-                      "L_V4_COL:"
-                      (ins "setp.ge.u32 %p4, %r15, %r82")
-                      (ins "@%p4 bra L_V4_ROW_NEXT")
-                      (ins "mul.lo.u32 %r16, %r14, %r5")
-                      (ins "add.u32 %r16, %r16, %r15")
-                      (ins "mad.lo.u32 %r16, %r16, 4, %r39")
-                      (ins "setp.ne.u32 %p5, %r14, 0")
-                      (ins "@%p5 bra L_STAGE_V4_SP")
-                      ;; row == 0: load dense[b, col4..col4+3]
-                      (ins "add.u32 %r17, %r6, %r15"))
-                (ld-elem4 d-dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r17")
-                (list (ins "st.shared.f32 [%r16], %f0")
-                      (ins "st.shared.f32 [%r16+4], %f1")
-                      (ins "st.shared.f32 [%r16+8], %f2")
-                      (ins "st.shared.f32 [%r16+12], %f3")
-                      (ins "add.u32 %r18, %r8, %r15"))
-                (st-elem o-dt "%rd3" "%r18" "%f0")
-                (list (ins "add.u32 %r18, %r18, 1"))
-                (st-elem o-dt "%rd3" "%r18" "%f1")
-                (list (ins "add.u32 %r18, %r18, 1"))
-                (st-elem o-dt "%rd3" "%r18" "%f2")
-                (list (ins "add.u32 %r18, %r18, 1"))
-                (st-elem o-dt "%rd3" "%r18" "%f3")
-                (list (ins "bra L_V4_COL_NEXT")
-                      "L_STAGE_V4_SP:"
-                      (ins "sub.u32 %r19, %r14, 1")
-                      (ins "mad.lo.u32 %r17, %r19, %r82, %r7")
-                      (ins "add.u32 %r17, %r17, %r15"))
-                (ld-elem4 'f32 "%f0" "%f1" "%f2" "%f3" "%rd2" "%r17")
-                (list (ins "st.shared.f32 [%r16], %f0")
-                      (ins "st.shared.f32 [%r16+4], %f1")
-                      (ins "st.shared.f32 [%r16+8], %f2")
-                      (ins "st.shared.f32 [%r16+12], %f3")
-                      "L_V4_COL_NEXT:"
-                      (ins "add.u32 %r15, %r15, 128")
-                      (ins "bra L_V4_COL")
-                      "L_V4_ROW_NEXT:"
-                      (ins "add.u32 %r14, %r14, 8")
-                      (ins "bra L_V4_ROW"))))
-            nil)
-          ;; Warp-per-row scalar staging (zero div/rem, handles any D and any input dtypes)
+    (cat-lines
+      (list
+        ;; %r11 = warp (0..7), %r12 = lane (0..31)
+        (list (ins "shr.u32 %r11, %r1, 5")
+              (ins "and.b32 %r12, %r1, 31"))
+        (cat-lines
+          (list
+            (list (ins "and.b32 %r10, %r82, 3")
+                  (ins "setp.ne.u32 %p2, %r10, 0"))
+            ;; Element-aligned dense or sparse stages through the scalar loop (same coverage, any D).
+            (misaligned-or "%p2" (list (cons "%rd1" (vmask d-dt)) (cons "%rd2" (vmask s-dt))))
+            (list (ins "@%p2 bra L_STAGE_SCALAR")
+                  ;; Warp-per-row v4 staging: row = warp, warp+8, ...; col4 = lane*4, lane*4+128, ...
+                  (ins "mov.u32 %r14, %r11")
+                  "L_V4_ROW:"
+                  (ins "setp.ge.u32 %p3, %r14, %r2")
+                  (ins "@%p3 bra L_STAGE_DONE")
+                  (ins "shl.b32 %r15, %r12, 2")
+                  "L_V4_COL:"
+                  (ins "setp.ge.u32 %p4, %r15, %r82")
+                  (ins "@%p4 bra L_V4_ROW_NEXT")
+                  (ins "mul.lo.u32 %r16, %r14, %r5")
+                  (ins "add.u32 %r16, %r16, %r15")
+                  (ins "mad.lo.u32 %r16, %r16, 4, %r39")
+                  (ins "setp.ne.u32 %p5, %r14, 0")
+                  (ins "@%p5 bra L_STAGE_V4_SP")
+                  ;; row == 0: load dense[b, col4..col4+3]
+                  (ins "add.u32 %r17, %r6, %r15"))
+            (ld-elem4 d-dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r17")
+            (list (ins "st.shared.f32 [%r16], %f0")
+                  (ins "st.shared.f32 [%r16+4], %f1")
+                  (ins "st.shared.f32 [%r16+8], %f2")
+                  (ins "st.shared.f32 [%r16+12], %f3")
+                  (ins "add.u32 %r18, %r8, %r15"))
+            (st-elem o-dt "%rd3" "%r18" "%f0")
+            (list (ins "add.u32 %r18, %r18, 1"))
+            (st-elem o-dt "%rd3" "%r18" "%f1")
+            (list (ins "add.u32 %r18, %r18, 1"))
+            (st-elem o-dt "%rd3" "%r18" "%f2")
+            (list (ins "add.u32 %r18, %r18, 1"))
+            (st-elem o-dt "%rd3" "%r18" "%f3")
+            (list (ins "bra L_V4_COL_NEXT")
+                  "L_STAGE_V4_SP:"
+                  (ins "sub.u32 %r19, %r14, 1")
+                  (ins "mad.lo.u32 %r17, %r19, %r82, %r7")
+                  (ins "add.u32 %r17, %r17, %r15"))
+            (ld-elem4 s-dt "%f0" "%f1" "%f2" "%f3" "%rd2" "%r17")
+            (list (ins "st.shared.f32 [%r16], %f0")
+                  (ins "st.shared.f32 [%r16+4], %f1")
+                  (ins "st.shared.f32 [%r16+8], %f2")
+                  (ins "st.shared.f32 [%r16+12], %f3")
+                  "L_V4_COL_NEXT:"
+                  (ins "add.u32 %r15, %r15, 128")
+                  (ins "bra L_V4_COL")
+                  "L_V4_ROW_NEXT:"
+                  (ins "add.u32 %r14, %r14, 8")
+                  (ins "bra L_V4_ROW"))))
+        ;; Warp-per-row scalar staging (zero div/rem, handles any D and any input dtypes)
           (list "L_STAGE_SCALAR:"
                 (ins "mov.u32 %r14, %r11")
                 "L_SC_ROW:"
@@ -824,19 +837,13 @@
                 (ins "add.u32 %r14, %r14, 8")
                 (ins "bra L_SC_ROW")
                 "L_STAGE_DONE:"
-                (ins "bar.sync 0"))))))
+                (ins "bar.sync 0")))))
 
-  ;; Emits the 2x2 register-tiled upper-triangular outer product loop (128 2-thread sub-warps, <=32 regs).
+  ;; Emits the 2x2 register-tiled upper-triangular outer product loop (8-thread sub-warps when ntiles<=32, else 2-thread).
   (def- emit-smem-tiles ((o-dt sym)) -> (list str)
     (cat-lines
       (list
         (list
-          ;; %r20 = pair_id (0..127), %r21 = sl (0..1), %r29 = pair_mask = 3 << (tid & 30)
-          (ins "shr.u32 %r20, %r1, 1")
-          (ins "and.b32 %r21, %r1, 1")
-          (ins "and.b32 %r22, %r1, 30")
-          (ins "mov.u32 %r29, 3")
-          (ins "shl.b32 %r29, %r29, %r22")
           ;; nt = (M + 1) >> 1, ntiles = nt * (nt + 1) >> 1
           (ins "add.u32 %r23, %r2, 1")
           (ins "shr.u32 %r23, %r23, 1")
@@ -844,6 +851,28 @@
           (ins "mul.lo.u32 %r24, %r23, %r24")
           (ins "shr.u32 %r24, %r24, 1")
           (ins "sub.u32 %r38, %r2, 1")
+          ;; Use 8-thread sub-warps (32 tiles/wave, 4x faster K-loop) when ntiles <= 32, else 2-thread sub-warps.
+          (ins "setp.le.u32 %p14, %r24, 32")
+          (ins "@%p14 bra L_SW8")
+          (ins "shr.u32 %r20, %r1, 1")
+          (ins "and.b32 %r21, %r1, 1")
+          (ins "and.b32 %r22, %r1, 30")
+          (ins "mov.u32 %r29, 3")
+          (ins "shl.b32 %r29, %r29, %r22")
+          (ins "mov.u32 %r36, 8")
+          (ins "mov.u32 %r37, 2")
+          (ins "mov.u32 %r40, 128")
+          (ins "bra L_SW_DONE")
+          "L_SW8:"
+          (ins "shr.u32 %r20, %r1, 3")
+          (ins "and.b32 %r21, %r1, 7")
+          (ins "and.b32 %r22, %r1, 24")
+          (ins "mov.u32 %r29, 255")
+          (ins "shl.b32 %r29, %r29, %r22")
+          (ins "mov.u32 %r36, 32")
+          (ins "mov.u32 %r37, 8")
+          (ins "mov.u32 %r40, 32")
+          "L_SW_DONE:"
           (ins "mov.u32 %r25, %r20")
           "L_TILE_LOOP:"
           (ins "setp.ge.u32 %p5, %r25, %r24")
@@ -876,12 +905,18 @@
           (ins "setp.ge.u32 %p7, %r28, %r82")
           (ins "@%p7 bra L_K_DONE"))
         (emit-2x2-fma-step)
-        (list (ins "add.u32 %r28, %r28, 2")
+        (list (ins "add.u32 %r28, %r28, %r37")
               (ins "bra L_K_LOOP")
-              "L_K_DONE:")
-        (emit-reduce4-pair)
+              "L_K_DONE:"
+              (ins "@!%p14 bra L_RED1"))
+        (emit-reduce4-step 4)
+        (emit-reduce4-step 2)
+        (list "L_RED1:")
+        (emit-reduce4-step 1)
         ;; Lane sl = 0 writes row r0 (f0, f1); lane sl = 1 writes row r0 + 1 (f2, f3)
-        (list (ins "add.u32 %r42, %r26, %r21")
+        (list (ins "setp.ge.u32 %p9, %r21, 2")
+              (ins "@%p9 bra L_TILE_NEXT")
+              (ins "add.u32 %r42, %r26, %r21")
               (ins "setp.ge.u32 %p9, %r42, %r2")
               (ins "@%p9 bra L_TILE_NEXT")
               (ins "setp.eq.u32 %p13, %r21, 1")
@@ -900,7 +935,7 @@
         (emit-tile-store-col o-dt 0 "%f4" "L_ST0")
         (emit-tile-store-col o-dt 1 "%f5" "L_ST1")
         (list "L_TILE_NEXT:"
-              (ins "add.u32 %r25, %r25, 128")
+              (ins "add.u32 %r25, %r25, %r40")
               (ins "bra L_TILE_LOOP")))))
 
   ;; Emits the general global-memory fallback when (T+1)*(D+1) > 4096 floats.
@@ -986,11 +1021,14 @@
           ;; The guard also enforces T, D <= 4096 and out_stride in [D + T * (T + 1) / 2, 2^31): pairs never cross a
           ;; row and the padding loop cannot wrap.
           (guard (list (list "%rd20" "%r80" "%r82") (list "%rd21" "%r80" "%r81" "%r82") (list "%rd22" "%r80" "%r83"))
-                 (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 4096")
-                       (list "setp.gt.u32 %p29, %r82, 4096") (list "setp.gt.u32 %p29, %r83, 2147483647")
-                       (list "add.u32 %r93, %r81, 1" "mul.wide.u32 %rd27, %r81, %r93" "shr.u64 %rd27, %rd27, 1"
-                             "cvt.u64.u32 %rd25, %r82" "add.u64 %rd27, %rd27, %rd25" "cvt.u64.u32 %rd25, %r83"
-                             "setp.lt.u64 %p29, %rd25, %rd27")))
+                 (append (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 4096")
+                               (list "setp.gt.u32 %p29, %r82, 4096") (list "setp.gt.u32 %p29, %r83, 2147483647")
+                               (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                               (list "mov.u32 %r93, %nctaid.x" "setp.lt.u32 %p29, %r93, %r80")
+                               (list "add.u32 %r93, %r81, 1" "mul.wide.u32 %rd27, %r81, %r93" "shr.u64 %rd27, %rd27, 1"
+                                     "cvt.u64.u32 %rd25, %r82" "add.u64 %rd27, %rd27, %rd25" "cvt.u64.u32 %rd25, %r83"
+                                     "setp.lt.u64 %p29, %rd25, %rd27"))
+                         (elem-align-checks (list (cons "%rd1" d-dt) (cons "%rd2" s-dt) (cons "%rd3" o-dt)))))
           (list (ins "mov.u32 %r39, dlrm_smem")
                 (ins "mov.u32 %r0, %ctaid.x")
                 (ins "mov.u32 %r1, %tid.x")

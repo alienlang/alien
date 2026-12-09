@@ -1956,6 +1956,8 @@
         nil "main" "M13_CR15_TBE_I32_LT_NOSTALL_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_dlrm_train_fused_test" "tests/ml/m13_cr15_dlrm_train_fused_test.aln"
         nil "main" "M13_CR15_DLRM_TRAIN_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_dlrm_train_sweep_test" "tests/ml/m13_cr17_dlrm_train_sweep_test.aln"
+        nil "main" "M13_CR17_DLRM_TRAIN_SWEEP_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"
