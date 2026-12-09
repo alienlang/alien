@@ -546,7 +546,8 @@ static _Noreturn void w2_test_neg5_consent(void) {
     /* 12. Kill display mid-SYS_INP_RECV wait (with expired stale deadline), respawn display, trigger real
      * VMM input delivery via client GPU commit, and verify fresh blocking SYS_INP_RECV returns 0 (not EIO). */
     struct cap_inp_event dummy_ev;
-    (void)capstone_inp_arm_wait(disp_s, &dummy_ev);
+    u64 arm_srf = 0;
+    if (capstone_inp_arm_wait(disp_s, &dummy_ev, &arm_srf) == 0) spin_unlock_irqrestore(&sched_lock, arm_srf);
     doms[disp_s].inp_restarted = 1;
     __atomic_store_n(&doms[disp_s].inp_deadline_ns, clock_ns() - 1000ull, __ATOMIC_RELEASE);
     srf = spin_lock_irqsave(&sched_lock);
@@ -581,6 +582,73 @@ static _Noreturn void w2_test_neg5_consent(void) {
         if (sw == 0 && (i64)fake_f[F_RAX] == AOS_EIO) test_fail("neg5d_inp_stale_eio", AOS_EIO);
     }
     if (!inp_ok) test_fail("neg5d_inp_recv", 0);
+
+    /* 13. W23A Regression (e): Respawned display queries fresh g_ev_m_gen via SNAPSHOT_EGRESS & mints consent. */
+    if (sys_cap32_op(disp2_s, CAP32_OP_SNAPSHOT_EGRESS, d2_va, 0) != 0) test_fail("w23a_eg_snap", -1);
+    struct egress_snapshot eg_snap;
+    if (!dom_copy_from_user(disp2_s, &eg_snap, d2_va, sizeof eg_snap)) test_fail("w23a_eg_copy", -1);
+    if (eg_snap.ev_m_gen != g_ev_m_gen || eg_snap.ev_m_gen < 2u) test_fail("w23a_ev_m_gen", (i64)eg_snap.ev_m_gen);
+
+    /* 14. W23A Regression (b): dest_port==0 rejected + expired ConsentTicket & Cap32 handle pool reclamation. */
+    struct consent_ticket_req treq_b;
+    memset(&treq_b, 0, sizeof treq_b);
+    treq_b.req_dom_id = DOM_ALIEN_PIC;
+    treq_b.owner_dom_id = DOM_FILES;
+    treq_b.req_dom_gen = doms[ap_s].dom_gen;
+    treq_b.space_id = 2u;
+    treq_b.obj_id = 1u;
+    treq_b.obj_ver = 1u;
+    treq_b.obj_meta_epoch = 1u;
+    treq_b.expiry_ms = clock_ns() / 1000000ull + 2000ull;
+    treq_b.presented_egress_epoch = eg_snap.egress_epoch;
+    treq_b.picker_space_epoch = g_space_epoch[2];
+    treq_b.sink = 16u;
+    treq_b.dest_ip = eg_snap.dest_ip;
+    treq_b.dest_port = 0u; /* invalid */
+    treq_b.proto = 17u;
+    treq_b.ev_m_gen = eg_snap.ev_m_gen;
+    if (!dom_copy_to_user(disp2_s, d2_va, &treq_b, sizeof treq_b)) test_fail("w23a_treq0_cp", -1);
+    if (sys_cap32_op(disp2_s, CAP32_OP_TICKET_CREATE, d2_va, 0) != AOS_EINVAL) test_fail("w23a_dport0", -1);
+
+    /* Fill all CONSENT_TICKET_CAP slots with expired armed tickets -> sweep must reclaim one! */
+    u64 prf_b = spin_lock_irqsave(&permit_lock);
+    for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
+        g_consent_tickets[i].state = CTICKET_ARMED;
+        g_consent_tickets[i].expiry_ms = 1ull;
+    }
+    spin_unlock_irqrestore(&permit_lock, prf_b);
+    treq_b.dest_port = eg_snap.dest_port;
+    if (!dom_copy_to_user(disp2_s, d2_va, &treq_b, sizeof treq_b)) test_fail("w23a_treq1_cp", -1);
+    i64 tid_b = sys_cap32_op(disp2_s, CAP32_OP_TICKET_CREATE, d2_va, 0);
+    if (tid_b <= 0) test_fail("w23a_tk_sweep", tid_b);
+
+    /* Fill all 32 Cap32 slots with expired live handles -> MINT sweep must reclaim one! */
+    prf_b = spin_lock_irqsave(&permit_lock);
+    for (unsigned s = 0; s < 32; ++s) {
+        if ((rd_u16(g_cap32_tbl, (u64)s * 32ull + 26ull) & CAP32_FLAG_LIVE) == 0) {
+            (void)cap32_mint(g_cap32_tbl, CAP32_LEN, objs, OBJS_LEN,
+                             (i64)((u64)s | ((u64)OBJ_CONSENT << 32)),
+                             (i64)((u64)AOS_R_USE | ((u64)(CAP32_FLAG_LIVE | CAP32_FLAG_ONESHOT) << 32)));
+        }
+        g_consent_bind[s].active = 1;
+        g_consent_bind[s].expiry_ms = 1ull;
+    }
+    spin_unlock_irqrestore(&permit_lock, prf_b);
+    struct cap32_mint_req mreq_b;
+    memset(&mreq_b, 0, sizeof mreq_b);
+    mreq_b.ticket_id = (u64)tid_b;
+    mreq_b.dst_dom_id = DOM_ALIEN_PIC;
+    mreq_b.dst_dom_gen = doms[ap_s].dom_gen;
+    mreq_b.space_id = 2u;
+    mreq_b.obj_id = 1u;
+    mreq_b.obj_ver = 1u;
+    mreq_b.obj_meta_epoch = 1u;
+    mreq_b.expiry_ms = treq_b.expiry_ms;
+    mreq_b.sink = 16u;
+    mreq_b.dest_ip = eg_snap.dest_ip;
+    if (!dom_copy_to_user(files2_s, f2_va, &mreq_b, sizeof mreq_b)) test_fail("w23a_mreq_cp", -1);
+    i64 h_b = sys_cap32_op(files2_s, CAP32_OP_MINT, f2_va, 0);
+    if (h_b < 0) test_fail("w23a_cap32_sweep", h_b);
 
     print("CAPSTONE_NEG5_CONSENT_OK picker=1 rights=1 owner_mint=1 egress_stale=1 mut_stale=1 odd_block=1 crash_reconcile=1 mismatch=1 table_full=1 inp_respawn=1\n");
     poweroff(0);

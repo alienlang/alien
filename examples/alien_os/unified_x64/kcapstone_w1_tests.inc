@@ -530,6 +530,63 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
     }
     if (test_count_free_shared_tickets() != REPLY_TICKET_SHARED) test_fail("neg7d_dbe_free", (i64)test_count_free_shared_tickets());
 
+    /* 10. W23A Regression (a): Dying sender unread moved-page IPC request -> Cut-2 reclaims receiver move_slot_state & G_POOL (20x > 16 slots). */
+    u64 pool_w23a = test_count_free_pool();
+    for (unsigned iter = 0; iter < 20; ++iter) {
+        files_s = w1_spawn_parked(DOM_FILES, (int)init_s);
+        if (sys_mem_cap(files_s, SYS_MEM_ALLOC_PAGES, U_HEAP, 1) != 1) test_fail("w23a_mv_alloc", (i64)iter);
+        if (w1_call_send(files_s, CAP_EP_BLK_DRV, (u64)OP_BLK_PING, U_HEAP, 0, 0) != 0)
+            test_fail("w23a_mv_send", (i64)iter);
+        srf = spin_lock_irqsave(&sched_lock);
+        cut1_end_locked(files_s, END_KILLED, -1);
+        spin_unlock_irqrestore(&sched_lock, srf);
+        while (capstone_reaper_step()) {
+        }
+        w1_drain_ring(blk_s);
+    }
+    if (test_count_free_pool() != pool_w23a) test_fail("w23a_mv_leak", (i64)(pool_w23a - test_count_free_pool()));
+
+    /* 11. W23A Regression (c): Partial SYS_MEM_UNMAP on [MAPPED, PUBLISHED] returns AOS_EBUSY atomically with zero frame leak. */
+    files_s = w1_spawn_parked(DOM_FILES, (int)init_s);
+    if (sys_mem_cap(files_s, SYS_MEM_ALLOC_PAGES, U_HEAP, 2) != 2) test_fail("w23a_unmap_alloc", -1);
+    if (w1_call_send(files_s, CAP_EP_BLK_DRV, (u64)OP_BLK_PING, U_HEAP, 0, 0) != 0) test_fail("w23a_unmap_s0", -1);
+    u64 s0 = 0, p0 = 0, t0 = 0;
+    if (w1_call_recv(blk_s, &s0, &p0, &t0) < 0 || p0 != U_MOVE) test_fail("w23a_unmap_r0", (i64)p0);
+    if (w1_call_send(files_s, CAP_EP_BLK_DRV, (u64)OP_BLK_PING, U_HEAP + PG, 0, 0) != 0) test_fail("w23a_unmap_s1", -1);
+    u64 pool_unmap = test_count_free_pool();
+    if (sys_mem_cap(blk_s, SYS_MEM_UNMAP, U_MOVE, 2) != AOS_EBUSY) test_fail("w23a_unmap_ebusy", -1);
+    if (test_count_free_pool() != pool_unmap || upt_lookup(dom_pt(blk_s), PG, (i64)U_MOVE, 0) < 0)
+        test_fail("w23a_unmap_partial", -1);
+    if (w1_call_recv(blk_s, &s0, &p0, &t0) < 0 || p0 != U_MOVE + PG) test_fail("w23a_unmap_r1", (i64)p0);
+    if (sys_mem_cap(blk_s, SYS_MEM_UNMAP, U_MOVE, 2) != 2) test_fail("w23a_unmap_clean", -1);
+
+    /* 12. W23A Regression (d): Reused ReplyTicket has zeroed req_prov_pending (no provenance bleed). */
+    int pt_i = -1;
+    rf = spin_lock_irqsave(&frame_lock);
+    for (unsigned i = 0; i < REPLY_TICKET_SHARED; ++i) {
+        if (g_tickets[i].state == TICKET_FREE) {
+            pt_i = (int)i;
+            g_tickets[i].req_prov_pending = 0xffu;
+            g_tickets[i].pending_obj_cls = 3u;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (pt_i < 0) test_fail("w23a_rt_slot", -1);
+    if (w1_call_send(files_s, CAP_EP_BLK_DRV, (u64)OP_BLK_PING, 0, 0, 0) != 0) test_fail("w23a_rt_send", -1);
+    rf = spin_lock_irqsave(&frame_lock);
+    int rt_dirty = (g_tickets[pt_i].req_prov_pending != 0 || g_tickets[pt_i].pending_obj_cls != 0);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (rt_dirty) test_fail("w23a_rt_bleed", 1);
+    w1_drain_ring(blk_s);
+    srf = spin_lock_irqsave(&sched_lock);
+    cut1_end_locked(files_s, END_KILLED, -1);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    while (capstone_reaper_step()) {
+    }
+    if (test_count_free_shared_tickets() != REPLY_TICKET_SHARED)
+        test_fail("w23a_rt_free", (i64)test_count_free_shared_tickets());
+
     test_stop_smp_timer();
     print("CAPSTONE_NEG7D_IPC_OK ring32=1 timer=1 fullring=1 quota=1 cut2_survive=1 wake=1 revoke=1 eo=1 free56=56\n");
     poweroff(0);
