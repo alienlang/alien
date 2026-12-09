@@ -99,7 +99,7 @@ Each claim belongs to exactly one class:
   - a C host (`cc -O2 host.c gain.o -pthread`) initialized the library on the main thread;
   - a new thread then called `probe_gain` once, and then 10^6 times on 128 frames;
   - page faults came from `getrusage(RUSAGE_THREAD)` around each phase, and the trampoline was read with `objdump -d`;
-  - the figures below are preliminary observations: the C host and a build script for both variants land with wave 1 in `bench/audio_rt/probe/`, and the figures are re-measured with them. The thread-attach behavior above stands on the source alone.
+  - the figures below are the original design-time observations (revision `69b03b567`). The standalone C host and build script for both variants are now in [`bench/audio_rt/probe/`](../bench/audio_rt/probe/README.md), where re-measurements confirm the same behavior (34.1-76.3 us and 10-11 minor faults on first call, 1,024 steady-state nursery faults for the `f64` argument variant vs. 0 for constant gain, and `syscall` in both trampolines). The thread-attach behavior above stands on the source alone.
 
   ```lisp
   (def- gain-loop ((src int) (dst int) (i i64) (n i64) (g f64)) -> i64 !ffi

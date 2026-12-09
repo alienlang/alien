@@ -277,7 +277,7 @@ A deployment is one AlienFS profile plus one network profile.
 
 ### 2.3 Module Inventory
 
-`pure` modules are `--caps none` state machines or codecs (and also `--strict-types` wherever their closure allows, below); `effectful` modules perform I/O. Imports are exact; adding one requires amending this table. Alien imports are NOT transitive and cannot be re-exported, so every module imports, directly, each module whose names it uses (in particular every user of an ABI type imports `os_net_abi`). STRICTNESS is checked on the REAL recursive closures: `os_sys`'s `OsDriver` struct carries gradual `any` fields that `--strict-types` rejects, and AlienFS's `os_access` imports `os_sys` (AlienFS Section 2.1), so the pure modules whose closure includes `os_access` (`os_net_core`, `os_net_flow`, and `os_net_http1`) are `--caps none` but NOT strict, while every other pure module (`os_net_access`, `os_net_url`, `os_net_abi`, `os_net_profiles`, `os_net_dns`, `os_net_l2l3`, and `os_net_client`) is also `--strict-types`; if AlienFS later splits a strict, `os_sys`-free core out of `os_access` (coordinated with `afs-1`), those three become strict as well. Only the effectful adapters bind the `net-*` calls into the `os_sys` driver interface; applications never trap directly: `os_net_client` builds typed request values, and the Tier-1 scheduler's allowlist entries (Section 2.5) marshal them into `os-trap`. Effects are never stored in records: every effectful dependency of a pure transition is either a static call in the effectful loop or a typed command whose result the loop feeds back.
+`pure` modules are `--caps none` state machines or codecs (and also `--strict-types` wherever their closure allows, below); `effectful` modules perform I/O. Imports are exact; adding one requires amending this table. Alien imports are NOT transitive and cannot be re-exported, so every module imports, directly, each module whose names it uses (in particular every user of an ABI type imports `os_net_abi`). STRICTNESS is checked on the REAL recursive closures: because AlienFS's `os_access` on `main` is `os_sys`-free and `--strict-types` clean, EVERY pure AlienNet module (`os_net_access`, `os_net_url`, `os_net_abi`, `os_net_profiles`, `os_net_dns`, `os_net_l2l3`, `os_net_client`, `os_net_core_state`, `os_net_core`, `os_net_flow`, and `os_net_http1`) compiles with BOTH `--caps none` and `--strict-types`. Only the effectful adapters bind the `net-*` calls into the `os_sys` driver interface; applications never trap directly: `os_net_client` builds typed request values, and the Tier-1 scheduler's allowlist entries (Section 2.5) marshal them into `os-trap`. Effects are never stored in records: every effectful dependency of a pure transition is either a static call in the effectful loop or a typed command whose result the loop feeds back.
 
 - **`lib/os_net_access.aln`:**
   - **Kind:** pure
@@ -304,10 +304,15 @@ A deployment is one AlienFS profile plus one network profile.
   - **Role:** the strict shared ABI: `NetResult`, `NetOutcome`, `NetResponseHead`, the registered error-code strings used by AlienNet (each checked with `os_sys`'s exported `os-err-known-p` by `tests/run_aliennet_l2l3_test.aln`, owned by `anet-2` like this module), the `FsExportCmd` and `FsExportResult` data, the data-only `FlowSnapshot` and `FlowPreflight`, and the typed frame commands of the link layer
   - **Imports (exact):** none
   - **Track:** `anet-2`
+- **`lib/os_net_core_state.aln`:**
+  - **Kind:** pure
+  - **Role:** `NetBroker` data structures, constants, immutable record/map updaters, HTTP method/header/packed-head validators, and boot minting from a validated `AOSN1` policy (`--caps none --strict-types`; split from `os_net_core` to keep both files under the Wave R0 2,000-LOC cap without adding any transitive dependency)
+  - **Imports (exact):** `os_net_abi`, `os_net_access`, `os_net_url`, `os_net_profiles`, `result`
+  - **Track:** `anet-2`
 - **`lib/os_net_core.aln`:**
   - **Kind:** pure
-  - **Role:** `NetBroker` state machine: `NetCapTable`, ledgers, `ConnRecord`s, `ResolveRecord`s, reservations, claims, checked emissions, publication transactions, quarantine, service operations; it emits `FsOwnerLookup`, `FsPreflight`, and `FsChunkCheck` commands as data
-  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_url`, `os_net_profiles`, `result`
+  - **Role:** `NetBroker` state machine: `NetCapTable`, ledgers, `ConnRecord`s, `ResolveRecord`s, reservations, claims, checked emissions, publication transactions, quarantine, service operations (`--caps none --strict-types` since AlienFS `os_access` on `main` is now strict-clean); it emits `FsOwnerLookup`, `FsPreflight`, and `FsChunkCheck` commands as data
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_url`, `os_net_profiles`, `os_net_core_state`, `result`
   - **Track:** `anet-2`
 - **`lib/os_net_dns.aln`:**
   - **Kind:** pure
@@ -397,7 +402,7 @@ The gate `tests/run_os_net_modularity_test.aln` distinguishes three checks: (1) 
   - **Forbidden (`0 B` transitive):** every `os_net*`, `dns`, `http*`, `acr_*`, `web.*`, `browser.*`, `crypto*`
 - **`T1`:**
   - **Root file:** `examples/alien_os/embedded/embedded_net_udp.aln`
-  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_url`, `os_net_core`, `os_net_l2l3`, `os_net_virtio`, AlienFS's crypto-free `os_fs_core` (the only `T1` frame driver until HW-HAL lands and moves the `T1` service loop into a driver-neutral module with its own closure entry, Section 2.5)
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_l2l3`, `os_net_virtio`, AlienFS's crypto-free `os_fs_core` (the only `T1` frame driver until HW-HAL lands and moves the `T1` service loop into a driver-neutral module with its own closure entry, Section 2.5)
   - **Forbidden (`0 B` transitive):** `os_net_tcp`, `os_net_dns`, `dns`, `os_net_http1`, `http*`, `os_net_flow`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`, `browser.*`, every `crypto*` (AlienFS Section 2: plain `T1` keeps zero crypto)
 - **`T2` (`native`, `native-vmm`):**
   - **Root file:** `examples/alien_os/net/net_t2_native.aln`
@@ -405,15 +410,15 @@ The gate `tests/run_os_net_modularity_test.aln` distinguishes three checks: (1) 
   - **Forbidden (`0 B` transitive):** `os_net_http1`, `http*`, `os_net_flow`, `os_net_tls_host`, `os_net_host_loop`, `os_net_entropy_host`, `crypto_secret`, `acr_*`, `web.*`, `os_net_wasm`, `os_net_mock`, `browser.*`, UI, `touch*`, `raster*`
 - **`T2` (`host`):**
   - **Root file:** `examples/alien_os/net/net_t2_host.aln`
-  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`, `os_net_tls_host`, `os_net_host_loop`, `acr_tls`, `acr_tls_asn1`, `acr_net`, `pem`, `os_net_entropy_host`, `crypto_secret` plus AlienFS's `os_fs_core` (its core runtime, already in the image: `DomainState`, `DomainProvLock`, `DeliveryGate`, and the freeze flags, in BOTH roots); this is the PRE-AMENDMENT root, with no `os_net_flow_exec` and no call of an amended AlienFS entry point; the FLOW-capable root `examples/alien_os/net/net_t2_host_flow.aln` of track `anet-6` adds `os_net_flow_exec` with its own closure fixture; built with the ACR runtime enabled, because `acr_net` fails closed without it, and the modularity and integration gates build and run exactly that configuration
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`, `os_net_tls_host`, `os_net_host_loop`, `acr_tls`, `acr_tls_asn1`, `acr_net`, `pem`, `os_net_entropy_host`, `crypto_secret` plus AlienFS's `os_fs_core` (its core runtime, already in the image: `DomainState`, `DomainProvLock`, `DeliveryGate`, and the freeze flags, in BOTH roots); this is the PRE-AMENDMENT root, with no `os_net_flow_exec` and no call of an amended AlienFS entry point; the FLOW-capable root `examples/alien_os/net/net_t2_host_flow.aln` of track `anet-6` adds `os_net_flow_exec` with its own closure fixture; built with the ACR runtime enabled, because `acr_net` fails closed without it, and the modularity and integration gates build and run exactly that configuration
   - **Forbidden (`0 B` transitive):** `os_net_l2l3`, `os_net_tcp`, `os_net_virtio`, `os_net_native_loop`, `os_net_entropy_hal`, `os_net_wasm`, `os_net_mock`, `web.*`, `browser.*`, UI, `touch*`, `raster*`
 - **`T3-Wasm` (production):**
   - **Root file:** `examples/alien_os/net_wasm.aln`
-  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_wasm_port`, `os_net_wasm`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_wasm_port`, `os_net_wasm`
   - **Forbidden (`0 B` transitive):** `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http*`, `os_net_l2l3`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`
 - **`T3-Wasm` (demo and tests):**
   - **Root file:** `examples/alien_os/net_wasm_mock.aln`
-  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_wasm_port`, `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`: the two roots share the common core and certificate modules and the glue, and select DISJOINT transport adapters (`os_net_wasm` versus `os_net_mock`)
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_wasm_port`, `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`: the two roots share the common core and certificate modules and the glue, and select DISJOINT transport adapters (`os_net_wasm` versus `os_net_mock`)
   - **Forbidden (`0 B` transitive):** `os_net_wasm`, `os_net_l2l3`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`
 - **`T3-HW`:**
   - **Root file:** kernel: `T2` (`native`) root
@@ -1061,7 +1066,7 @@ All theorems are stated over the `_typed` companions in `OsNetAccessExtracted.le
 - **`N11_flow_pairing`:** `flow = true` implies `dial` with `req_op = 2`, `fs_cap_kind = 2`, `(fs_cap_flags &&& 3) = 3`, `fs_cid_pinned = 1`, `fs_req_sink = 16`, `zs req_zone = 16`, `req_scheme = 1`, `0 <= obj_size <= max_req_bytes <= MAX`, `flow_method in {1, 2}`, `path_match = 1`, `max_redirects = 0`.
 - **`N12_quota_no_overflow`:** `quota_admit cur delta limit = true` implies `0 <= cur`, `0 <= delta`, `cur + delta <= limit <= MAX` in exact `Int` arithmetic (the root computes `delta <= limit - cur`, so no fixnum sum is formed); likewise for `chunk_admit`.
 - **`N13_chain_alive_canonical`:** `chain_alive depth h0 .. h7 = true <-> 0 <= depth <= 8 and for each i in {0, ..., 7}: (i < depth -> h_i = 31) and (i >= depth -> h_i = 0)`.
-- **`N14_listen_accept`** (roots reserved for the deferred listener amendment): `listen = true` implies `dom_untrusted = 0`, `cap_kind = 1`, `cap_ops in {4, 12}`, `req_op = 4`, `cap_flags = 0`, `cap_tls = 0`, `req_scheme in {8, 16, 32}`, `bind_zone in {1, 2}`, `N3` for `bind_zone`, `listen_room >= 1`; `accept = true` implies `dom_untrusted = 0`, `cap_kind = 1`, `cap_ops = 12`, `cap_flags = 0`, `lsn_open = 1`, `peer_zone in {1, 2}`, `N3` for `peer_zone`, `conn_room >= 1`.
+- ****`N14_listen_accept`** (roots reserved for the deferred listener amendment):** `listen = true` implies `dom_untrusted = 0`, `cap_kind = 1`, `cap_ops in {4, 12}`, `req_op = 4`, `cap_flags = 0`, `cap_tls = 0`, `req_scheme in {8, 16, 32}`, `bind_zone in {1, 2}`, `N3` for `bind_zone`, `listen_room >= 1`; `accept = true` implies `dom_untrusted = 0`, `cap_kind = 1`, `cap_ops = 12`, `cap_flags = 0`, `lsn_open = 1`, `peer_zone in {1, 2}`, `N3` for `peer_zone`, `conn_room >= 1`.
 - **`N15_admin_supervisor_only`:** `admin = true` implies `caller_dom in {1, 2}`, `dom_untrusted = 0`, `cap_kind = 2`, `cap_ops = 16`, `req_op = 16`, `cap_flags = 0`, and `quarantined = 1 -> reset_op = 1`. The v1 wrapper always passes `reset_op = 0` (quarantine is terminal, Section 4.7), so no admin operation is admitted while quarantined; the clause is retained for a future reset amendment.
 - **`N16_deny_by_default_bounds`:** For every DECISION root and EVERY parameter, each value outside that parameter's (outer-bound) domain in the middle column of Appendix A.7 forces `false` (or `0` for `redirect_step`, `zone_v4`, and `zone_v6`), independently of the other arguments. This is an implication about results; it does not require an implementation to evaluate every guard on every call. Relational clauses (Appendix A.7, right column) are not part of `N16`; `N19` proves each of them for the boolean roots, and `N9` for the `Int` root `redirect_step`. Helper predicates (for example `v4_lan_p`) are total functions, not validators, and are outside `N16`.
 - **`N17_prov_rule_matches_os_access`:** In `OsNetAccessBridge.lean` (after `OsAccessExtracted.lean` lands), over `_typed` companions only (the two modules' `AVal` types are distinct and never mixed): for all `hwm, fhwm in 0..4`, `sinks in 0..63`, `s in {8, 16}`, `OsAccessExtracted.os_acc_egress_allowed_core_typed 1 1 1 1 1 1 1 1 1 1 1 1 63 hwm fhwm sinks s 1 0 = OsNetAccessExtracted.os_net_access_os_net_prov_ok_typed hwm fhwm sinks s` (3,200 cases). It is a provenance equivalence under fixed live inputs; it does not prove the `K14` projection.
@@ -2082,7 +2087,7 @@ Every new test file is wired into a new `make test-aliennet` target and passes `
   - **Shared hotspots (append-only, sequenced):** `lib/os_sys.aln` (3 codes), `docs/ALIEN-OS-API.md` Section 3.2 rows, `bench/verify/run_verify.aln` (module rows), `Makefile` (`verify-aliennet`, `test-aliennet`), `docs/cli-and-tooling.md` (one entry)
 - **`anet-2-core-naming-l2l3`:**
   - **Depends on:** `anet-1`, `afs-1` (`os_access` on `main`)
-  - **Owned files:** `lib/os_net_abi.aln`, `lib/os_net_core.aln`, `lib/os_net_dns.aln`, `lib/os_net_l2l3.aln`, `lib/os_net_client.aln`, `lib/os_net_flow.aln`, `bench/verify/os/OsNetAccessBridge.lean`, `tests/run_aliennet_l2l3_test.aln`, `tests/run_aliennet_dns_test.aln`, `tests/run_aliennet_test.aln`
+  - **Owned files:** `lib/os_net_abi.aln`, `lib/os_net_core_state.aln`, `lib/os_net_core.aln`, `lib/os_net_dns.aln`, `lib/os_net_l2l3.aln`, `lib/os_net_client.aln`, `lib/os_net_flow.aln`, `bench/verify/os/OsNetAccessBridge.lean`, `tests/run_aliennet_l2l3_test.aln`, `tests/run_aliennet_dns_test.aln`, `tests/run_aliennet_test.aln`
   - **Shared hotspots (append-only, sequenced):** `bench/verify/run_verify.aln` (`OsNetAccessBridge` row and N17 statement pin), `tests/run_os_net_access_test.aln` (N17 manifest and gate), `tests/run_os_formal_test.aln` (`OsNetAccessBridge`), `Makefile` (`test-aliennet`, `verify-aliennet`)
 - **`anet-3-tcp-http-host-tls`:**
   - **Depends on:** `anet-2`, AlienFS `afs-2` (its CORE runtime `os_fs_core`: `DomainState`, `DomainProvLock`, `DeliveryGate`, and the freeze flags, which every complete image needs; not the amendment, since the pre-amendment hosted root calls no amended entry point)
@@ -2717,6 +2722,7 @@ Root arguments are the octets (`v4`) or hextets (`v6`) passed to `os-net-zone-v4
 - **IPv4:**
   - **Prefix or address:** everything else
   - **Zone:** `PUBLIC`
+  - **Reason:** n/a
 - **IPv6:**
   - **Prefix or address:** any hextet outside `0..65535`
   - **Zone:** `DENY`
@@ -2909,6 +2915,7 @@ All `T1` network state lives in four 4 KiB pages allocated at init: three device
   - **Structure:** TX header scratch (Ethernet, IPv4, and UDP headers of the next send, 42 B used; the 12 B zero virtio header and the zero pad are written directly into the TX buffer by step 5)
   - **Size:** 64 B
 - **Total:**
+  - **Offset:** n/a
   - **Structure:** 3 DMA pages plus 1 private page
   - **Size:** **16,384 B**
 

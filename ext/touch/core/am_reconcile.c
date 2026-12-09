@@ -273,6 +273,17 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
         uint32_t np = 0;
         for (uint32_t i = 0; i < ncount; ++i) {
             uint32_t c = nfirst + i;
+            if (i < ocount) {
+                uint32_t oc = ofirst + i;
+                if (R->old_to_new[oc] == 0U && match_ident_eq(R->ob, &R->on[oc], R->nb, &R->nn[c])) {
+                    R->old_to_new[oc] = c + 1U;
+                    R->nn[c].match = oc + 1U;
+                    pairs[2U * np] = oc;
+                    pairs[2U * np + 1U] = c;
+                    np += 1U;
+                    continue;
+                }
+            }
             for (uint32_t j = 0; j < ocount; ++j) {
                 uint32_t oc = ofirst + j;
                 if (R->old_to_new[oc] != 0U) continue;
@@ -290,6 +301,28 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
             if (rc != AM_OK) return rc;
         }
         return AM_OK;
+    }
+    /* Positional O(N) fast path for large containers (> 6 children): avoids hash-table
+     * scratch allocation & memset when every child matches at the same index. */
+    if (ocount == ncount) {
+        bool all_pos = true;
+        for (uint32_t i = 0; i < ncount; ++i) {
+            if (!match_ident_eq(R->ob, &R->on[ofirst + i], R->nb, &R->nn[nfirst + i])) {
+                all_pos = false;
+                break;
+            }
+        }
+        if (all_pos) {
+            for (uint32_t i = 0; i < ncount; ++i) {
+                R->old_to_new[ofirst + i] = nfirst + i + 1U;
+                R->nn[nfirst + i].match = ofirst + i + 1U;
+            }
+            for (uint32_t i = 0; i < ncount; ++i) {
+                int rc = rec_match_children(R, ofirst + i, nfirst + i, depth + 1U);
+                if (rc != AM_OK) return rc;
+            }
+            return AM_OK;
+        }
     }
     AmArena *s = &R->app->scratch;
     size_t mark = s->used;
@@ -708,6 +741,7 @@ static int v_children(Rec *R, uint32_t idx, void *arg) {
             }
             s->used = mark;
         }
+        if (matched == cn) return AM_OK;
     }
     for (uint32_t i = 0; i < cn; ++i) {
         const AmTNode *c = &R->nn[P->first_child + i];
@@ -738,6 +772,14 @@ static void emit_props(Rec *R, AmPw *w, const AmTNode *n, const AmTNode *o) {
     uint32_t i = 0, j = 0;
     bool tf = n->kind == AM_VIEW_TEXT_FIELD;
     bool emit_text = (n->flags & AM_TN_EMIT_TEXT) != 0U;
+    if (o != NULL && nc == oc && !tf) {
+        for (; i < nc; ++i) {
+            if (np[i].prop_id != op[i].prop_id) { j = i; goto prop_merge; }
+            if (!tprop_eq(R->nb, &np[i], R->ob, &op[i])) emit_set(w, R->nb, n->node_id, &np[i]);
+        }
+        j = oc;
+    }
+prop_merge:
     while (i < nc || j < oc) {
         uint16_t ni = i < nc ? np[i].prop_id : 0xFFFFU;
         uint16_t oj = j < oc ? op[j].prop_id : 0xFFFFU;
@@ -762,6 +804,9 @@ static void emit_props(Rec *R, AmPw *w, const AmTNode *n, const AmTNode *o) {
     const AmTBind *nb = am_tree_binds(R->nb, n);
     const AmTBind *ob = o != NULL ? am_tree_binds(R->ob, o) : NULL;
     uint32_t nbc = n->bind_count, obc = o != NULL ? o->bind_count : 0U;
+    if (o != NULL && nbc == obc && (nbc == 0U || am_memcmp(nb, ob, (size_t)nbc * sizeof(AmTBind)) == 0)) {
+        return;
+    }
     i = 0;
     j = 0;
     while (i < nbc || j < obc) {
@@ -968,7 +1013,9 @@ static int rec_emit(Rec *R, AmPw *w, bool full) {
     for (uint32_t k = 0; k < N; ++k) {
         const AmTNode *n = &R->nn[R->order[k]];
         const AmTNode *o = (!full && n->match != 0U) ? &R->on[n->match - 1U] : NULL;
-        emit_props(R, w, n, o);
+        if (o == NULL || (n->prop_count | o->prop_count | n->bind_count | o->bind_count) != 0U) {
+            emit_props(R, w, n, o);
+        }
     }
     for (uint32_t k = 0; k < N; ++k) {
         const AmTNode *n = &R->nn[R->order[k]];

@@ -171,6 +171,29 @@ The formal suite proves security and memory-safety properties of the Layer-0 alg
 - **Reference IPC and Wasm projections (T35..T38)**: T35 and T37 start from a consistent frame and reservation projection after unrelated handle, authority, sequence, and effect gates; they do not verify the derived indexes, FIFO selection, payloads, or counter exhaustion. Quota overrides can reach the backing limit, not just half. T37 proves capacity isolation, not scheduling fairness or a global 64-entry reservation cap. The bridge's unified table has one row per frame with its pending destination and channel, so it shares those abstractions; its `sender` field is ghost data that the invariant proves equal to the unique tombstoned sender. T36 covers return text, not timing, and excludes the current owner branch from foreign non-disclosure. A retained free frame still names its owner, so its successor can take the owner branch. T38 bounds ring entries, not string formatting, and shows neither linear-memory zeroization nor rollback of committed state. It models the reset body's two branches and the export, not the host-return path, the export-c wrapper's own save and restore, or whether a suspended import's caller is still live.
 - **Bitwise vs linear arithmetic split**: exact 64-bit bitwise `&&&` capability attenuation is machine-checked in `CapProofs.lean`; `os_spec_extract.aln` uses linear-arithmetic numeric bounds (`os-rights-clamp-mask`) and ADT contracts supported directly by `alien --verify` and `--verify-native`.
 
+## Companion Verified AlienOS Suites
+
+Alongside the core Layer-0 microkernel suite in `bench/verify/os/*.lean` (`make verify-os`), six companion Init-only Lean 4.36.0 suites verify extracted S1/SMP primitives and the five v2 OS decision kernels (all `0 sorry`, standard axioms only, wired into `make verify`):
+
+- **Extracted S1 & SMP refinement** (`make verify-os-extract`):
+  - Guide: [`docs/ALIEN-OS-FORMAL-EXTRACT.md`](ALIEN-OS-FORMAL-EXTRACT.md)
+  - Modules: `bench/verify/os/extract/`
+- **AlienFS Proven Access (`AOSP1`)** (`make verify-alienfs`):
+  - Design: [`docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md`](ALIEN-FS-PROVEN-ACCESS-DESIGN.md)
+  - Modules: `bench/verify/os/OsAccess*.lean`, `bench/verify/os/AlienOsAccessCert.lean`
+- **HW-HAL Device Access (`AOSH1`)** (`make verify-alienhal`):
+  - Design: [`docs/ALIEN-OS-HW-HAL-DESIGN.md`](ALIEN-OS-HW-HAL-DESIGN.md)
+  - Modules: `bench/verify/os/OsDevAccess*.lean`, `bench/verify/os/AlienOsDevCert.lean`
+- **Boot, Packages & Keystore** (`make verify-alienboot`):
+  - Design: [`docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md`](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)
+  - Modules: `bench/verify/os/OsBootAccess*.lean`, `bench/verify/os/AlienOsBootCert.lean`
+- **Desktop Shell (`AOSD1`)** (`make verify-os-ui`):
+  - Design: [`docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md`](ALIEN-OS-DESKTOP-SHELL-DESIGN.md)
+  - Modules: `bench/verify/os/OsUiAccess*.lean`, `bench/verify/os/AlienOsDesktopCert.lean`
+- **AlienNet Proven Egress (`AOSN1`)** (`make verify-aliennet`):
+  - Design: [`docs/ALIEN-OS-NETWORKING-DESIGN.md`](ALIEN-OS-NETWORKING-DESIGN.md)
+  - Modules: `bench/verify/os/OsNetAccess*.lean`, `bench/verify/os/AlienOsNetCert.lean`
+
 ## Running the Gate
 
 The static scanner rejects `!`-prefixed interpolation, including when spaces, tabs, or comments separate `!` from the opening quote. It also blocks Init's `Macro.trace` interpolation form, which has no `!`. Negative self-tests run even without Lean. The direct runner skips the kernel checks when `lean` is absent; `--require-lean` exits `1` instead.

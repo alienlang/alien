@@ -15,7 +15,8 @@
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-check-asset-svgs-with
           sdh-parse-extra-tokens sdh-ci-contains sdh-has-local-home-leak-p
           sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets
-          sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs)
+          sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs
+          sdh-check-compiler-mod-counts)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
@@ -2675,4 +2676,329 @@
         (append dir-errs
           (append (sdh-check-one-rendered-doc root "docs/rendered/README.md" langs)
                   (sdh-check-one-rendered-doc root "docs/README.md" langs))))))
-)
+
+  ;; ===========================================================================
+  ;; Compiler Module Count Documentation Guard ([COMPILER-MOD-COUNT])
+  ;; ===========================================================================
+
+  ;; Returns t when byte c is an ASCII decimal digit ('0'..'9').
+  (def- sdh-cmc-digit-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Returns t when byte c is ASCII horizontal whitespace (space or tab).
+  (def- sdh-cmc-hws-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9)))
+
+  ;; Returns t when byte c is allowed in a bare compiler module filename ([A-Za-z0-9_.-]).
+  (def- sdh-cmc-mod-ch-p ((c i64)) -> bool
+    (or (sdh-cmc-digit-p c) (fx= c 95) (fx= c 46) (fx= c 45)
+        (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; Scans tok[i..n) verifying every character is a safe bare module filename byte.
+  (def- sdh-cmc-valid-mod-chars-p ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (sdh-cmc-mod-ch-p (byte tok i))) nil)
+      (t (sdh-cmc-valid-mod-chars-p tok (fx+ i 1) n))))
+
+  ;; Verifies tok is a safe bare .aln module basename (no slashes, '..', or Make '$' expansions).
+  (def- sdh-cmc-valid-mod-tok-p ((tok str)) -> bool
+    (let ((n (len tok)))
+      (and (fx> n 4) (s/ends-with tok ".aln") (not (s/contains tok ".."))
+           (sdh-cmc-valid-mod-chars-p tok 0 (fx- n 4)))))
+
+  ;; Strips trailing Makefile '#' comments from line so comments never pollute COMPILER_MODULES.
+  (def- sdh-cmc-strip-hash ((line str)) -> str
+    (let ((h (string-find line "#" 0)))
+      (if (fx< h 0) line (sub line 0 h))))
+
+  ;; Advances i past ASCII horizontal whitespace in s[i..n).
+  (def- sdh-cmc-skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sdh-cmc-hws-p (byte s i)))
+      (sdh-cmc-skip-hws s (fx+ i 1) n)
+      i))
+
+  ;; Classifies a non-recipe Make line for COMPILER_MODULES: 'none, (cons 'ok rhs), or 'bad (unsupported op/modifier).
+  (def- sdh-cmc-classify-line ((logical str)) -> any
+    (if (and (fx> (len logical) 0) (fx= (byte logical 0) 9))
+      'none
+      (let* ((clean (s/trim (sdh-cmc-strip-hash logical)))
+             (n (len clean)))
+        (cond
+          ((s/starts-with clean "COMPILER_MODULES")
+           (let ((i (sdh-cmc-skip-hws clean 16 n)))
+             (cond
+               ((and (fx< (fx+ i 1) n) (fx= (byte clean i) 58) (fx= (byte clean (fx+ i 1)) 61))
+                (cons 'ok (s/trim (sub clean (fx+ i 2) n))))
+               ((and (fx< i n) (fx= (byte clean i) 61))
+                (cons 'ok (s/trim (sub clean (fx+ i 1) n))))
+               ((and (fx< (fx+ i 1) n)
+                     (or (and (fx= (byte clean i) 58) (fx= (byte clean (fx+ i 1)) 58))
+                         (and (or (fx= (byte clean i) 63) (fx= (byte clean i) 43) (fx= (byte clean i) 33))
+                              (fx= (byte clean (fx+ i 1)) 61))))
+                'bad)
+               (t 'none))))
+          ((and (or (s/starts-with clean "override ") (s/starts-with clean "export "))
+                (fx>= (string-find clean "COMPILER_MODULES" 0) 0))
+           'bad)
+          (t 'none)))))
+
+  ;; Scans Makefile logical lines outside define/endef for a single canonical COMPILER_MODULES assignment.
+  (def- sdh-cmc-find-rhs-loop ((lines (list str)) (def-depth i64) (cond-depth i64) (state any)) -> any
+    (if (null lines)
+      state
+      (let* ((lr (sdh-read-make-logical-line (car lines) (cdr lines) nil))
+             (logical (car lr))
+             (rest (cdr lr))
+             (dd (sdh-make-define-delta logical))
+             (tr (s/trim (sdh-cmc-strip-hash logical)))
+             (cd (cond ((or (s/starts-with tr "ifeq ") (s/starts-with tr "ifneq ")
+                            (s/starts-with tr "ifdef ") (s/starts-with tr "ifndef ")) (fx+ cond-depth 1))
+                       ((equal tr "endif") (if (fx> cond-depth 0) (fx- cond-depth 1) 0))
+                       (t cond-depth))))
+        (cond
+          ((fx> dd 0) (sdh-cmc-find-rhs-loop rest (fx+ def-depth 1) cond-depth state))
+          ((and (fx< dd 0) (fx> def-depth 0)) (sdh-cmc-find-rhs-loop rest (fx- def-depth 1) cond-depth state))
+          ((fx> def-depth 0) (sdh-cmc-find-rhs-loop rest def-depth cond-depth state))
+          (t
+           (let ((cls (sdh-cmc-classify-line logical)))
+             (cond
+               ((eq cls 'none) (sdh-cmc-find-rhs-loop rest 0 cd state))
+               ((or (eq cls 'bad) (fx> cond-depth 0) (not (eq state 'none)))
+                (sdh-cmc-find-rhs-loop rest 0 cd 'bad))
+               (t (sdh-cmc-find-rhs-loop rest 0 cd cls)))))))))
+
+  ;; Validates and counts bare .aln tokens under prefix "src/xa_", deriving ACR membership from "src/xa_acr_".
+  (def- sdh-cmc-count-toks ((toks (list str)) (tot i64) (acr i64)) -> (vec i64)
+    (if (null toks)
+      (vec tot (fx- tot acr) acr)
+      (let ((tok (car toks)))
+        (if (not (sdh-cmc-valid-mod-tok-p tok))
+          (vec 0 0 0)
+          (let ((full (cat "src/xa_" tok)))
+            (sdh-cmc-count-toks (cdr toks) (fx+ tot 1)
+              (if (s/starts-with full "src/xa_acr_") (fx+ acr 1) acr)))))))
+
+  ;; Strictly parses a complete $(addprefix src/xa_,<bare.aln ...>) RHS with zero trailing tokens or nested expansions.
+  (def- sdh-cmc-parse-rhs ((rhs str)) -> (vec i64)
+    (let ((n (len rhs)))
+      (if (and (s/starts-with rhs "$(addprefix src/xa_,")
+               (fx> n 21)
+               (fx= (byte rhs (fx- n 1)) 41))
+        (let ((body (sub rhs 20 (fx- n 1))))
+          (if (or (s/contains body "$") (s/contains body "(") (s/contains body ")"))
+            (vec 0 0 0)
+            (sdh-cmc-count-toks (s/split-ws body) 0 0)))
+        (vec 0 0 0))))
+
+  ;; Strips '*' and '`' formatting bytes from line so bold/code markup does not mask compiler-module claims.
+  (def- sdh-cmc-norm-line-loop ((line str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte line i)))
+        (if (or (fx= c 42) (fx= c 96))
+          (sdh-cmc-norm-line-loop line (fx+ i 1) n acc)
+          (sdh-cmc-norm-line-loop line (fx+ i 1) n (cons (sub line i (fx+ i 1)) acc))))))
+
+  ;; Tail-recursively backs up over contiguous ASCII digits before pos in s.
+  (def- sdh-cmc-digits-before-loop ((s str) (pos i64)) -> i64
+    (if (and (fx> pos 0) (sdh-cmc-digit-p (byte s (fx- pos 1))))
+      (sdh-cmc-digits-before-loop s (fx- pos 1))
+      pos))
+
+  ;; Scans backward from end (exclusive) over ASCII digits, returning digit-run start or -1 if empty/identifier-attached.
+  (def- sdh-cmc-digits-before ((s str) (end i64)) -> i64
+    (let ((st (sdh-cmc-digits-before-loop s end)))
+      (if (or (fx>= st end)
+              (and (fx> st 0) (let ((p (byte s (fx- st 1))))
+                                (or (sdh-cmc-digit-p p) (fx= p 95)
+                                    (and (fx>= p 65) (fx<= p 90))
+                                    (and (fx>= p 97) (fx<= p 122))))))
+        -1
+        st)))
+
+  ;; Formats a [COMPILER-MOD-COUNT] mismatch diagnostic for doc-rel at 1-based line ln.
+  (def- sdh-cmc-err ((doc-rel str) (ln i64) (detail str) (tot i64) (core i64) (acr i64)) -> str
+    (cat "[COMPILER-MOD-COUNT] " doc-rel ":" (str ln) ": " detail
+         " (expected " (str tot) " total = " (str core) " core + " (str acr) " ACR from Makefile COMPILER_MODULES)"))
+
+  ;; Checks every occurrence of anchor in norm where an exact decimal integer immediately precedes anchor.
+  (def- sdh-cmc-check-before-loop ((doc-rel str) (ln i64) (norm str) (anchor str) (pos i64)
+                                   (want i64) (label str) (tot i64) (core i64) (acr i64)
+                                   (matched bool) (errs-rev (list str))) -> (pair bool (list str))
+    (let ((hit (string-find norm anchor pos)))
+      (if (fx< hit 0)
+        (cons matched errs-rev)
+        (let* ((st (sdh-cmc-digits-before norm hit))
+               (next (fx+ hit (len anchor))))
+          (if (fx< st 0)
+            (sdh-cmc-check-before-loop doc-rel ln norm anchor next want label tot core acr matched errs-rev)
+            (let* ((got-s (sub norm st hit))
+                   (got (s/parse-uint got-s))
+                   (e1 (if (and (not (null got)) (fx= got want))
+                         errs-rev
+                         (cons (sdh-cmc-err doc-rel ln (cat "stale " label " count '" got-s "'") tot core acr)
+                               errs-rev))))
+              (sdh-cmc-check-before-loop doc-rel ln norm anchor next want label tot core acr t e1)))))))
+
+  ;; Checks "<A> of <N> COMPILER_MODULES" checking A against acr independently of whether N equals tot.
+  (def- sdh-cmc-check-of-cm-loop ((doc-rel str) (ln i64) (norm str) (pos i64) (tot i64) (core i64) (acr i64)
+                                  (errs-rev (list str))) -> (list str)
+    (let ((hit (string-find norm " COMPILER_MODULES" pos)))
+      (if (fx< hit 0)
+        errs-rev
+        (let* ((nst (sdh-cmc-digits-before norm hit))
+               (next (fx+ hit 17)))
+          (if (and (fx>= nst 4) (equal (sub norm (fx- nst 4) nst) " of "))
+            (let ((ast (sdh-cmc-digits-before norm (fx- nst 4))))
+              (if (fx< ast 0)
+                (sdh-cmc-check-of-cm-loop doc-rel ln norm next tot core acr errs-rev)
+                (let* ((got-s (sub norm ast (fx- nst 4)))
+                       (got (s/parse-uint got-s))
+                       (e1 (if (and (not (null got)) (fx= got acr))
+                             errs-rev
+                             (cons (sdh-cmc-err doc-rel ln (cat "stale ACR compiler module count '" got-s "'") tot core acr)
+                                   errs-rev))))
+                  (sdh-cmc-check-of-cm-loop doc-rel ln norm next tot core acr e1))))
+            (sdh-cmc-check-of-cm-loop doc-rel ln norm next tot core acr errs-rev))))))
+
+  ;; Checks scoped core+ACR breakdown phrases on a line stating a compiler module count (ignoring unrelated ACR counts).
+  (def- sdh-cmc-check-breakdown ((doc-rel str) (ln i64) (norm str) (tot i64) (core i64) (acr i64)
+                                 (errs-rev (list str))) -> (list str)
+    (if (fx< (string-find norm "ACR" 0) 0)
+      errs-rev
+      (let* ((r1 (sdh-cmc-check-before-loop doc-rel ln norm " core +" 0 core "core compiler module" tot core acr nil errs-rev))
+             (r2 (sdh-cmc-check-before-loop doc-rel ln norm " core modules plus" 0 core "core compiler module" tot core acr nil (cdr r1)))
+             (r3 (sdh-cmc-check-before-loop doc-rel ln norm " core plus" 0 core "core compiler module" tot core acr nil (cdr r2)))
+             (r4 (sdh-cmc-check-before-loop doc-rel ln norm " ACR)" 0 acr "ACR compiler module" tot core acr nil (cdr r3)))
+             (r5 (sdh-cmc-check-before-loop doc-rel ln norm " opt-in ACR)" 0 acr "ACR compiler module" tot core acr nil (cdr r4)))
+             (r6 (sdh-cmc-check-before-loop doc-rel ln norm " ACR modules" 0 acr "ACR compiler module" tot core acr nil (cdr r5)))
+             (r7 (sdh-cmc-check-before-loop doc-rel ln norm " opt-in ACR modules" 0 acr "ACR compiler module" tot core acr nil (cdr r6)))
+             (r8 (sdh-cmc-check-before-loop doc-rel ln norm " ACR xa_acr_" 0 acr "ACR compiler module" tot core acr nil (cdr r7))))
+        (cdr r8))))
+
+  ;; Checks one visible prose line at line ln for stale compiler-module totals and scoped core+ACR splits.
+  (def- sdh-cmc-check-line ((doc-rel str) (ln i64) (vis str) (tot i64) (core i64) (acr i64)
+                            (errs-rev (list str))) -> (list str)
+    (let* ((norm (sdh-cmc-norm-line-loop vis 0 (len vis) nil))
+           (has-cm (fx>= (string-find norm "COMPILER_MODULES" 0) 0))
+           (r1 (sdh-cmc-check-before-loop doc-rel ln norm "-module compiler" 0 tot "compiler module" tot core acr nil errs-rev))
+           (r2 (sdh-cmc-check-before-loop doc-rel ln norm " Stage-0 compiler" 0 tot "compiler module" tot core acr (car r1) (cdr r1)))
+           (r3 (sdh-cmc-check-before-loop doc-rel ln norm " Stage-0 Alien modules" 0 tot "compiler module" tot core acr (car r2) (cdr r2)))
+           (r4 (sdh-cmc-check-before-loop doc-rel ln norm " modular .aln files" 0 tot "compiler module" tot core acr (car r3) (cdr r3)))
+           (r5 (if has-cm
+                 (sdh-cmc-check-before-loop doc-rel ln norm " modules in COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r4) (cdr r4))
+                 r4))
+           (r6 (if has-cm
+                 (sdh-cmc-check-before-loop doc-rel ln norm " modules; COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r5) (cdr r5))
+                 r5))
+           (r7 (if has-cm
+                 (sdh-cmc-check-before-loop doc-rel ln norm " COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r6) (cdr r6))
+                 r6))
+           (e8 (if has-cm (sdh-cmc-check-of-cm-loop doc-rel ln norm 0 tot core acr (cdr r7)) (cdr r7))))
+      (if (or (car r7) has-cm)
+        (sdh-cmc-check-breakdown doc-rel ln norm tot core acr e8)
+        e8)))
+
+  ;; Strips leading blockquote '>' markers and optional single spaces so fences inside blockquotes are tracked.
+  (def- sdh-cmc-strip-bq ((line str) (i i64) (n i64)) -> str
+    (let ((j (sdh-cmc-skip-hws line i n)))
+      (cond
+        ((and (fx< j n) (fx= (byte line j) 62))
+         (let ((k (if (and (fx< (fx+ j 1) n) (fx= (byte line (fx+ j 1)) 32)) (fx+ j 2) (fx+ j 1))))
+           (sdh-cmc-strip-bq line k n)))
+        ((fx= i 0) line)
+        (t (sub line i n)))))
+
+  ;; Returns t when raw line starts an indented code block (>= 4 leading spaces or a leading tab).
+  (def- sdh-cmc-indented-code-p ((line str)) -> bool
+    (let ((n (len line)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte line 0) 9) t)
+        ((and (fx>= n 4) (s/starts-with line "    ")) t)
+        (t nil))))
+
+  ;; Walks lines of one doc skipping fenced/indented code blocks and stripping HTML comments before checking counts.
+  (def- sdh-cmc-doc-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool)
+                                (prev-blank bool) (in-indent bool) (tot i64) (core i64) (acr i64)
+                                (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((raw-line (car lines))
+             (is-blank (s/blank-p raw-line))
+             (ind-now (and (null fence-state) (not in-comm) (or prev-blank in-indent)
+                           (sdh-cmc-indented-code-p raw-line)))
+             (line (if ind-now "" (sdh-cmc-strip-bq raw-line 0 (len raw-line))))
+             (fr (if (or in-comm ind-now) (vec nil fence-state nil) (sdh-step-fence line fence-state)))
+             (in-fence (at fr 0))
+             (next-fence (at fr 1))
+             (cr (if (or in-fence ind-now) (vec "" in-comm) (sdh-strip-html-comments line in-comm)))
+             (vis (at cr 0))
+             (next-comm (at cr 1))
+             (e1 (if (or in-fence ind-now (fx= (len vis) 0))
+                   errs-rev
+                   (sdh-cmc-check-line doc-rel ln vis tot core acr errs-rev))))
+        (sdh-cmc-doc-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm is-blank
+          (or ind-now (and in-indent is-blank)) tot core acr e1))))
+
+  ;; Checks one doc under root for stale COMPILER_MODULES counts, skipping absent docs and failing closed on symlinks.
+  (def- sdh-cmc-check-one-doc ((root str) (doc-rel str) (tot i64) (core i64) (acr i64)) -> (list str) (!fs-ro !try)
+    (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
+           (st (sdh-try-lstat raw-p)))
+      (cond
+        ((null st) nil)
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (list (cat "[SYMLINK] " doc-rel ": refusing symlinked doc file")))
+        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+         (list (cat "[ERROR] " doc-rel ": expected a regular doc file")))
+        (t
+         (let ((vr (sdh-verify-direct-file root doc-rel)))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] " doc-rel ": " (cdr vr)))
+             (let ((txt (sdh-read-file-fast raw-p)))
+               (if (null txt)
+                 (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
+                 (sdh-cmc-doc-lines-loop doc-rel (s/split-lines txt) 1 nil nil t nil tot core acr nil)))))))))
+
+  ;; Iterates over docs accumulating [COMPILER-MOD-COUNT] errors across all checked compiler docs.
+  (def- sdh-cmc-check-docs-loop ((root str) (docs (list str)) (tot i64) (core i64) (acr i64)
+                                 (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null docs)
+      acc
+      (sdh-cmc-check-docs-loop root (cdr docs) tot core acr
+        (append acc (sdh-cmc-check-one-doc root (car docs) tot core acr)))))
+
+  ;; Verifies explicit compiler module counts in core docs match Makefile COMPILER_MODULES (total, core, and ACR).
+  (def sdh-check-compiler-mod-counts ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((mk-p (path/normalize-lexical (sh/path-join root "Makefile")))
+           (st (sdh-try-lstat mk-p)))
+      (cond
+        ((null st) nil)
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (list "[SYMLINK] Makefile: refusing symlinked Makefile"))
+        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+         (list "[ERROR] Makefile: expected a regular file"))
+        (t
+         (let ((vr (sdh-verify-direct-file root "Makefile")))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] Makefile: " (cdr vr)))
+             (let ((raw (sdh-read-file-fast mk-p)))
+               (if (null raw)
+                 (list "[ERROR] Makefile: failed to read Makefile")
+                 (let ((found (sdh-cmc-find-rhs-loop (s/split-lines raw) 0 0 'none)))
+                   (cond
+                     ((eq found 'none) nil)
+                     ((eq found 'bad)
+                      (list "[COMPILER-MOD-COUNT] Makefile: unsupported or duplicate COMPILER_MODULES assignment"))
+                     (t
+                      (let* ((cnts (sdh-cmc-parse-rhs (cdr found)))
+                             (tot (at cnts 0))
+                             (core (at cnts 1))
+                             (acr (at cnts 2)))
+                        (if (fx<= tot 0)
+                          (list "[COMPILER-MOD-COUNT] Makefile: failed to parse COMPILER_MODULES")
+                          (sdh-cmc-check-docs-loop root
+                            (list "README.md" "docs/README.md" "docs/ACR.md"
+                                  "docs/cli-and-tooling.md" "docs/internals.md" "docs/language-intro.md")
+                            tot core acr nil)))))))))))))))

@@ -84,57 +84,57 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (2.69M-node corpus):** Alien `-O2` beats `rustc -O` by **1.9x–6.3x** (**24.8 ms** vs 156.8 ms on `parallel-batch`), `gcc -O2` by **1.3x–2.9x**, and Go by **1.2x–3.7x**.
-- **Managed & dynamic rivals:** Beats Node.js by **2.3x–9.8x**, Erlang/BEAM by **6.8x–16.8x**, and Python by **19.2x–48.4x** across steady-state workloads.
-- **Cold compile speed:** Compiles **9.7x–53.8x faster** than C `-O2` / Rust `-O`, **1.5x faster** than Go (`-O1`), and **10.8x–19.4x faster** than Erlang `erlc`.
+- **Compiled rivals (2.80M-node corpus):** Alien `-O2` beats `rustc -O` by **2.0x–6.2x** (**24.7 ms** vs 153.3 ms on `parallel-batch`) and `gcc -O2` by **1.2x–2.9x**; wins **2/3** workloads vs Go (up to **3.6x**).
+- **Managed & dynamic rivals:** Beats Node.js by **1.9x–10.4x**, Erlang/BEAM by **6.1x–17.2x**, and Python by **18.2x–50.9x** across steady-state workloads.
+- **Cold compile speed:** Compiles **8.4x–54.9x faster** than C `-O2` / Rust `-O`, **1.8x faster** than Go (`-O1`), and **9.3x–18.9x faster** than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <details>
 <summary>Full 7-language steady-state runtime table</summary>
 
 <!-- BENCH:STEADY_TABLE:START -->
-- **`parse-audit` (`2,690,305` nodes):**
-  - **Alien `-O2`:** **145.71 ms**
-  - **Alien `-O1`:** 236.86 ms
-  - **C `-O2`:** 188.92 ms
-  - **Go (`go1.27.3`):** 179.76 ms
-  - **Rust `-O`:** 370.77 ms
-  - **Node.js (v24):** 337.49 ms
-  - **Erlang (BEAM OTP 26):** 992.63 ms
-  - **Python (CPython 3.12):** 2,802.33 ms
-  - **C `-O0` / Rust `-O0`:** 418.2 / 1,374.1 ms
+- **`parse-audit` (`2,801,764` nodes):**
+  - **Alien `-O2`:** **177.96 ms**
+  - **Alien `-O1`:** 276.63 ms
+  - **C `-O2`:** 205.59 ms
+  - **Go (`go1.27.3`):** 185.19 ms
+  - **Rust `-O`:** 392.69 ms
+  - **Node.js (v24):** 333.76 ms
+  - **Erlang (BEAM OTP 26):** 1,092.75 ms
+  - **Python (CPython 3.12):** 3,236.97 ms
+  - **C `-O0` / Rust `-O0`:** 462.8 / 1,517.5 ms
 - **`eval-symbolic` (`50k` TCO + HAMT):**
-  - **Alien `-O2`:** **9.86 ms**
-  - **Alien `-O1`:** 10.28 ms
-  - **C `-O2`:** 12.77 ms
-  - **Go (`go1.27.3`):** 21.23 ms
-  - **Rust `-O`:** 18.55 ms
-  - **Node.js (v24):** 86.89 ms
-  - **Erlang (BEAM OTP 26):** 160.13 ms
-  - **Python (CPython 3.12):** 376.41 ms
-  - **C `-O0` / Rust `-O0`:** 22.5 / 76.0 ms
+  - **Alien `-O2`:** **9.73 ms**
+  - **Alien `-O1`:** 10.22 ms
+  - **C `-O2`:** 12.99 ms
+  - **Go (`go1.27.3`):** 22.81 ms
+  - **Rust `-O`:** 19.21 ms
+  - **Node.js (v24):** 94.19 ms
+  - **Erlang (BEAM OTP 26):** 167.69 ms
+  - **Python (CPython 3.12):** 374.13 ms
+  - **C `-O0` / Rust `-O0`:** 22.4 / 74.1 ms
 - **`parallel-batch` (`72` files, `6,126,716` nodes, 4c):**
-  - **Alien `-O2`:** **24.79 ms**
-  - **Alien `-O1`:** 31.53 ms
-  - **C `-O2`:** 72.13 ms
-  - **Go (`go1.27.3`):** 91.41 ms
-  - **Rust `-O`:** 156.83 ms
-  - **Node.js (v24):** 243.06 ms
-  - **Erlang (BEAM OTP 26):** 416.42 ms
-  - **Python (CPython 3.12):** 1,200.23 ms
-  - **C `-O0` / Rust `-O0`:** 213.3 / 533.8 ms
+  - **Alien `-O2`:** **24.73 ms**
+  - **Alien `-O1`:** 30.37 ms
+  - **C `-O2`:** 71.58 ms
+  - **Go (`go1.27.3`):** 89.35 ms
+  - **Rust `-O`:** 153.31 ms
+  - **Node.js (v24):** 256.75 ms
+  - **Erlang (BEAM OTP 26):** 423.34 ms
+  - **Python (CPython 3.12):** 1,258.70 ms
+  - **C `-O0` / Rust `-O0`:** 210.0 / 503.1 ms
 - **`live-codegen` (`20` fns x `50k`)<sup>1</sup>:**
-  - **Alien `-O1`:** **24.46 ms** *(1-shot 35.14)*
-  - **C `-O2`:** 678.01 ms
-  - **Go (`go1.27.3`):** 6,755.38 ms
-  - **Rust `-O`:** 3,220.60 ms
-  - **Node.js (v24):** 43.72 ms
-  - **Erlang (BEAM OTP 26):** 271.22 ms
-  - **Python (CPython 3.12):** 131.19 ms
-  - **C `-O0` / Rust `-O0`:** 735.1 / 3,278.5 ms
+  - **Alien `-O1`:** **27.85 ms** *(1-shot 44.64)*
+  - **C `-O2`:** 706.34 ms
+  - **Go (`go1.27.3`):** 6,631.23 ms
+  - **Rust `-O`:** 3,227.20 ms
+  - **Node.js (v24):** 47.52 ms
+  - **Erlang (BEAM OTP 26):** 290.97 ms
+  - **Python (CPython 3.12):** 136.44 ms
+  - **C `-O0` / Rust `-O0`:** 832.2 / 3,211.8 ms
 
 Verified bit-for-bit identical stdout across all 10 execution arms (7 languages):
-- `parse-audit`: `AUDIT defuns=20294 forms=20397 nodes=2690305 issues=26495`
+- `parse-audit`: `AUDIT defuns=21334 forms=21437 nodes=2801764 issues=27166`
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
 - `parallel-batch`: `PAR files=72 defuns=47828 forms=48888 nodes=6126716`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
@@ -229,10 +229,10 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 </p>
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **70.7 ns/hop** (**2.29x** Go, **2.20x** Node.js, **5.28x** Erlang, **83x–92x** C/Rust; **1.56 MB** VmHWM).
-- **Ring & actor churn:** `ring` at **117.7 ns/hop** (**1.61x** Go, **2.25x** Node.js, **4.96x** Erlang); `churn` at **0.46 us/actor** (**7.38x** Erlang, **49.1x–50.1x** C/Rust).
-- **HTTP/1.1 keep-alive:** Delivers **667.6k req/s** (**3.23x** Go `net/http`, **2.86x** Erlang, **4.79x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.92 KB/actor** (vs Go 2.77, Node.js 3.61, Erlang 3.95 KB/actor; C/Rust hit OS-thread limits at 1,000).
+- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **71.2 ns/hop** (**2.34x** Go, **2.18x** Node.js, **5.28x** Erlang, **94x–99x** C/Rust; **1.54 MB** VmHWM).
+- **Ring & actor churn:** `ring` at **128.4 ns/hop** (**1.57x** Go, **1.97x** Node.js, **4.28x** Erlang); `churn` at **0.46 us/actor** (**7.43x** Erlang, **49.2x–52.3x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **612.4k req/s** (**3.03x** Go `net/http`, **2.76x** Erlang, **4.69x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.92 KB/actor** (vs Go 2.80, Node.js 3.58, Erlang 3.87 KB/actor; C/Rust hit OS-thread limits at 1,000).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 <details>
@@ -241,54 +241,54 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 - **`pingpong` (`100k` rounds / `200k` hops):**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **70.70** (14.14 ms)
-  - **Go (`go1.27.3`):** 161.79 (32.36 ms)
-  - **Erlang (`OTP-26`):** 373.16 (74.63 ms)
-  - **Node.js (`v24.19.0`):** 155.55 (31.11 ms)
-  - **C (`pthreads`/`epoll`):** 5,879.11 (1,175.82 ms)
-  - **Rust (`std`):** 6,476.72 (1,295.34 ms)
+  - **Alien ACR:** **71.20** (14.24 ms)
+  - **Go (`go1.27.3`):** 166.31 (33.26 ms)
+  - **Erlang (`OTP-26`):** 375.98 (75.20 ms)
+  - **Node.js (`v24.19.0`):** 155.10 (31.02 ms)
+  - **C (`pthreads`/`epoll`):** 6,716.31 (1,343.26 ms)
+  - **Rust (`std`):** 7,020.50 (1,404.10 ms)
 - **`ring` (`N=1,000`, `M=100` / `100k` hops):**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **117.67** (11.76 ms)
-  - **Go (`go1.27.3`):** 189.88 (18.99 ms)
-  - **Erlang (`OTP-26`):** 583.43 (58.34 ms)
-  - **Node.js (`v24.19.0`):** 264.87 (26.49 ms)
-  - **C (`pthreads`/`epoll`):** 13,873.02 (1,387.30 ms)
-  - **Rust (`std`):** 14,110.02 (1,411.00 ms)
+  - **Alien ACR:** **128.38** (12.83 ms)
+  - **Go (`go1.27.3`):** 201.87 (20.19 ms)
+  - **Erlang (`OTP-26`):** 549.43 (54.94 ms)
+  - **Node.js (`v24.19.0`):** 253.27 (25.33 ms)
+  - **C (`pthreads`/`epoll`):** 14,038.30 (1,403.83 ms)
+  - **Rust (`std`):** 14,778.07 (1,477.81 ms)
 - **`fanout` (live barrier + sum `1..N`):**
   - **Metric:** wall ms / VmHWM (`KB/actor`)
-  - **Alien ACR:** **91.70 ms / 46,080 KB** (0.92 KB/act, N=50k)
-  - **Go (`go1.27.3`):** 114.08 ms / 138,336 KB (2.77 KB/act, N=50k)
-  - **Erlang (`OTP-26`):** 246.67 ms / 197,296 KB (3.95 KB/act, N=50k)
-  - **Node.js (`v24.19.0`):** 101.37 ms / 180,468 KB (3.61 KB/act, N=50k)
-  - **C (`pthreads`/`epoll`):** 39.04 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit)
-  - **Rust (`std`):** 52.65 ms / 6,172 KB (6.17 KB/act, N=1k OS-limit)
+  - **Alien ACR:** **82.24 ms / 46,080 KB** (0.92 KB/act, N=50k)
+  - **Go (`go1.27.3`):** 116.24 ms / 139,880 KB (2.80 KB/act, N=50k)
+  - **Erlang (`OTP-26`):** 255.24 ms / 193,668 KB (3.87 KB/act, N=50k)
+  - **Node.js (`v24.19.0`):** 101.32 ms / 178,892 KB (3.58 KB/act, N=50k)
+  - **C (`pthreads`/`epoll`):** 42.20 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit)
+  - **Rust (`std`):** 56.26 ms / 4,628 KB (4.63 KB/act, N=1k OS-limit)
 - **`churn` (`N=10,000`, `batch=64`):**
   - **Metric:** us/actor (wall ms)
-  - **Alien ACR:** **0.46** (4.64 ms)
-  - **Go (`go1.27.3`):** 0.92 (9.22 ms)
-  - **Erlang (`OTP-26`):** 3.43 (34.30 ms)
-  - **Node.js (`v24.19.0`):** 0.54 (5.38 ms)
-  - **C (`pthreads`/`epoll`):** 23.27 (232.68 ms)
-  - **Rust (`std`):** 22.80 (227.99 ms)
+  - **Alien ACR:** **0.46** (4.63 ms)
+  - **Go (`go1.27.3`):** 1.00 (9.97 ms)
+  - **Erlang (`OTP-26`):** 3.44 (34.45 ms)
+  - **Node.js (`v24.19.0`):** 0.54 (5.43 ms)
+  - **C (`pthreads`/`epoll`):** 22.84 (228.40 ms)
+  - **Rust (`std`):** 24.25 (242.54 ms)
 - **`http_ka` (`64x200` = `12,800` reqs):**
   - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
-  - **Alien ACR:** **667,584.4** (86.2 / 207.9 us, 3,988 KB)
-  - **Go (`go1.27.3`):** 206,971.3 (232.3 / 1,154.9 us, 14,692 KB)
-  - **Erlang (`OTP-26`):** 233,790.2 (255.5 / 480.2 us, 72,500 KB)
-  - **Node.js (`v24.19.0`):** 139,238.2 (283.0 / 1,613.5 us, 351,324 KB)
-  - **C (`pthreads`/`epoll`):** 665,126.0 (73.6 / 192.3 us, 2,204 KB)
-  - **Rust (`std`):** 542,062.4 (61.9 / 219.1 us, 3,408 KB)
+  - **Alien ACR:** 612,449.9 (89.9 / 207.2 us, 3,980 KB)
+  - **Go (`go1.27.3`):** 202,011.6 (232.1 / 1,253.8 us, 14,364 KB)
+  - **Erlang (`OTP-26`):** 221,798.6 (144.8 / 560.6 us, 68,504 KB)
+  - **Node.js (`v24.19.0`):** 130,608.7 (304.5 / 1,632.4 us, 353,708 KB)
+  - **C (`pthreads`/`epoll`):** **614,418.2** (71.9 / 224.7 us, 2,220 KB)
+  - **Rust (`std`):** 586,334.9 (68.4 / 241.3 us, 3,484 KB)
 - **`http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`):**
   - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
-  - **Alien ACR:** 597,943.4 (92.1 / 229.3 us, 3,476 KB)
-  - **Go (`go1.27.3`):** 202,712.0 (235.7 / 1,087.9 us, 14,244 KB)
-  - **Erlang (`OTP-26`):** 221,333.4 (264.4 / 484.0 us, 72,180 KB)
-  - **Node.js (`v24.19.0`):** 128,834.0 (316.1 / 2,020.2 us, 349,100 KB)
-  - **C (`pthreads`/`epoll`):** **629,409.0** (74.9 / 208.1 us, 2,220 KB)
-  - **Rust (`std`):** 594,119.0 (63.4 / 280.3 us, 3,412 KB)
+  - **Alien ACR:** 576,795.8 (90.8 / 216.9 us, 3,476 KB)
+  - **Go (`go1.27.3`):** 202,861.1 (233.6 / 1,267.1 us, 14,344 KB)
+  - **Erlang (`OTP-26`):** 218,536.2 (232.0 / 535.9 us, 69,392 KB)
+  - **Node.js (`v24.19.0`):** 115,693.1 (333.6 / 1,856.0 us, 354,056 KB)
+  - **C (`pthreads`/`epoll`):** **642,460.5** (73.4 / 210.1 us, 2,216 KB)
+  - **Rust (`std`):** 581,327.2 (67.8 / 268.4 us, 3,476 KB)
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `6c67009c2`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `866d478d6`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 </details>
@@ -1000,64 +1000,64 @@ Alien compiles to compact, standalone static zero-libc native ELF64 executables 
 
 <!-- BENCH:CODE_TABLE:START -->
 - **Alien (`-O1`):**
-  - **Compile (med):** **45.09 ms**
-  - **Compile (min):** 42.02 ms
-  - **Binary / Bytecode:** **354.7 KB**
+  - **Compile (med):** **46.55 ms**
+  - **Compile (min):** 44.52 ms
+  - **Binary / Bytecode:** **355.6 KB**
   - **Deps / Runtime:** **static (0 libc)**
   - **Source LOC:** **1,318**
   - **Source Bytes:** **51.9 KB**
   - **Est. LLM Tokens:** **~12,968**
 - **Alien (`-O2`):**
-  - **Compile (med):** **81.18 ms**
-  - **Compile (min):** 78.69 ms
-  - **Binary / Bytecode:** **380.1 KB**
+  - **Compile (med):** **94.22 ms**
+  - **Compile (min):** 93.69 ms
+  - **Binary / Bytecode:** **380.8 KB**
   - **Deps / Runtime:** **static (0 libc)**
   - **Source LOC:** **1,318**
   - **Source Bytes:** **51.9 KB**
   - **Est. LLM Tokens:** **~12,968**
 - **Go (`go1.27.3`):**
-  - **Compile (med):** 68.66 ms
-  - **Compile (min):** 64.75 ms
+  - **Compile (med):** 84.08 ms
+  - **Compile (min):** 77.61 ms
   - **Binary / Bytecode:** 5.65 MB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 3,182
   - **Source Bytes:** 76.1 KB
   - **Est. LLM Tokens:** ~19,025
 - **Erlang (`erlc`, BEAM OTP 26):**
-  - **Compile (med):** 875.80 ms
-  - **Compile (min):** 836.10 ms
+  - **Compile (med):** 878.04 ms
+  - **Compile (min):** 857.18 ms
   - **Binary / Bytecode:** 38.0 KB (.beam)
   - **Deps / Runtime:** BEAM OTP 26 (VM required)
   - **Source LOC:** 1,642
   - **Source Bytes:** 65.3 KB
   - **Est. LLM Tokens:** ~16,336
 - **C11 (`gcc -O0`):**
-  - **Compile (med):** 157.00 ms
-  - **Compile (min):** 155.54 ms
+  - **Compile (med):** 155.63 ms
+  - **Compile (min):** 152.50 ms
   - **Binary / Bytecode:** 71.9 KB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 2,839
   - **Source Bytes:** 94.2 KB
   - **Est. LLM Tokens:** ~23,562
 - **C11 (`gcc -O2`):**
-  - **Compile (med):** 783.84 ms
-  - **Compile (min):** 783.67 ms
+  - **Compile (med):** 790.72 ms
+  - **Compile (min):** 786.31 ms
   - **Binary / Bytecode:** 65.7 KB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 2,839
   - **Source Bytes:** 94.2 KB
   - **Est. LLM Tokens:** ~23,562
 - **Rust (`rustc -O0`):**
-  - **Compile (med):** 528.68 ms
-  - **Compile (min):** 526.02 ms
+  - **Compile (med):** 570.51 ms
+  - **Compile (min):** 563.28 ms
   - **Binary / Bytecode:** 11.22 MB
   - **Deps / Runtime:** dynamic (2 libs)
   - **Source LOC:** 2,458
   - **Source Bytes:** 90.3 KB
   - **Est. LLM Tokens:** ~22,587
 - **Rust (`rustc -O`):**
-  - **Compile (med):** 2,427.08 ms
-  - **Compile (min):** 2,402.07 ms
+  - **Compile (med):** 2,555.27 ms
+  - **Compile (min):** 2,478.80 ms
   - **Binary / Bytecode:** 10.78 MB
   - **Deps / Runtime:** dynamic (2 libs)
   - **Source LOC:** 2,458
@@ -1096,49 +1096,49 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-4-light.svg"><img src="assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactivity" width="390"></picture>
 </p>
 
-- **Full-Fidelity 720p Paint** (200 cards, rounded + glyphs):
+- ****Full-Fidelity 720p Paint** (200 cards, rounded + glyphs):**
   - **AlienBrowser (`-O2`):** **104 us** (`9,615 FPS`)
   - **C11 (`-O3`):** 222 us
   - **Rust (`-O3`):** 279 us
   - **Bun (JSC):** 1,322 us
   - **Node.js (V8):** 1,623 us
   - **Result:** **#1** (**2.13x** C11, **2.68x** Rust, **12.7x** Bun, **15.6x** Node)
-- **Dirty-Tile Repaint** (1/15 tile, full fidelity):
+- ****Dirty-Tile Repaint** (1/15 tile, full fidelity):**
   - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`)
   - **C11 (`-O3`):** 30 us (`11 us` flat)
   - **Rust (`-O3`):** 35 us (`11 us` flat)
   - **Bun (JSC):** 106 us
   - **Node.js (V8):** 213 us
   - **Result:** **#1** (**3.75x** C11, **4.38x** Rust, **13.3x** Bun, **26.6x** Node; **1.38x** faster than flat `11 us`)
-- **20-Domain Tab Recycle** (`DRAIN_SLOT` vs OS proc/VM ctx):
+- ****20-Domain Tab Recycle** (`DRAIN_SLOT` vs OS proc/VM ctx):**
   - **AlienBrowser (`-O2`):** **8 us**
   - **C11 (`-O3`):** 125 us
   - **Rust (`-O3`):** 378 us
   - **Bun (JSC):** 124 us
   - **Node.js (V8):** 509 us
   - **Result:** **#1** (**15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node)
-- **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
+- ****Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):**
   - **AlienBrowser (`-O2`):** **55 ns** / **68 ns**
   - **C11 (`-O3`):** 42 ns (unsandboxed)
   - **Rust (`-O3`):** 33 ns (unsandboxed)
   - **Bun (JSC):** 480 ns
   - **Node.js (V8):** 297 ns
   - **Result:** **#1 vs VMs** (`AMLV1` **5.40x** V8 & **8.73x** JSC; `JBC` **4.37x** V8)
-- **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
+- ****Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):**
   - **AlienBrowser (`-O2`):** **206 us** (`35 us` parse, `33 us` layout)
   - **C11 (`-O3`):** -
   - **Rust (`-O3`):** -
   - **Bun (JSC):** -
   - **Node.js (V8):** -
   - **Result:** **6.20x faster** cold frame & **32.8x faster** parse vs Legacy (`1,278 us`)
-- **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
+- ****Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):**
   - **AlienBrowser (`-O2`):** **3.29 ms** (`3.08 ms` H3 + `207 us` frame)
   - **C11 (`-O3`):** -
   - **Rust (`-O3`):** -
   - **Bun (JSC):** -
   - **Node.js (V8):** -
   - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
-- **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
+- ****Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):**
   - **AlienBrowser (`-O2`):** **1 us** layout / **9 us** E2E
   - **C11 (`-O3`):** -
   - **Rust (`-O3`):** -

@@ -47,119 +47,119 @@ The compiler source is organized into **191 modular `.aln` files** (171 core mod
 
 - **x86-64 Encoder & Object Emitters:**
   - **Module:** [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln)
-  - **Responsibility:** x86-64 instruction set (opcodes `0..226`), direct ELF64 and W^X JIT streaming assembler, `-O2` running GC-slot counts (`xa-gcd-run`), radix-trie and hash-AVL helpers
-- **x86-64 Encoder & Object Emitters:**
+  - **Responsibility:** x86-64 instruction set (opcodes `0..238`), direct ELF64 and W^X JIT streaming assembler, `-O2` running GC-slot counts (`xa-gcd-run`), radix-trie and hash-AVL helpers
+- **n/a:**
   - **Module:** `src/xa_obj_{elf,macho,coff,wasm}.aln`
   - **Responsibility:** Relocatable object & binary emitters: `ELF64` (`xa_obj_elf.aln`, sizing unsized code symbols), Apple `Mach-O 64` (`xa_obj_macho.aln`), Win64 `COFF64` + `.pdata`/`.xdata` (`xa_obj_coff.aln`, which fails closed on unwind entries that are out of order, out of `.text` bounds or exceed the one-byte `UNWIND_INFO` prolog fields), and WebAssembly `.wasm` binary encoder (`xa_obj_wasm.aln`)
 - **Embedded Standard Library:**
   - **Module:** [`src/xa_stdlib.aln`](../src/xa_stdlib.aln)
   - **Responsibility:** 100% tail-recursive Lisp parser ([`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)), `format-sexp`, 88-column `format-program`, canonical [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) sort ([`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528)), persistent `pvec-*`
-- **Embedded Standard Library:**
+- **n/a:**
   - **Module:** [`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embed.aln)
   - **Responsibility:** Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking
 - **AIR Core, Lowering & FFI ABI:**
   - **Module:** [`src/xa_air.aln`](../src/xa_air.aln)
   - **Responsibility:** AIR-H / AIR-L data structures, op/type/effect/trap tables (`call.ext`/`call.ext.raw`), 10-bit capability mask (`0..1023`), header kinds and TC slots, parser, canonical printer, verifier
-- **AIR Core, Lowering & FFI ABI:**
+- **n/a:**
   - **Module:** [`src/xa_air_lower.aln`](../src/xa_air_lower.aln)
   - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1315) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
-- **AIR Core, Lowering & FFI ABI:**
+- **n/a:**
   - **Module:** [`src/xa_ffi_abi.aln`](../src/xa_ffi_abi.aln)
   - **Responsibility:** `(export-c ...)` / `(extern-c ...)` parsing, closed v1 FFI type and ABI validation, `--lib-prefix` collision checks, and deterministic C99/C++ `--emit-header` generation
 - **Portable Runtime & OS PAL (Alien-S v2):**
   - **Module:** [`src/xa_air_rt.aln`](../src/xa_air_rt.aln)
   - **Responsibility:** Alien-S v2 privileged compiler, hierarchical `(impl ...)` target-chain dispatch, Typed Alien-S expander (`xa-air-rt-s-*`), and the core runtime (pairs, strings, vectors, symbols, copying GC, `rt_tail_guard`)
-- **Portable Runtime & OS PAL (Alien-S v2):**
+- **n/a:**
   - **Module:** [`src/xa_air_rt_pal.aln`](../src/xa_air_rt_pal.aln)
   - **Responsibility:** OS Platform Abstraction Layer (`rt_pal_*` for Linux static syscalls, Linux `--lib` pthreads, and Apple `libSystem` public ABI). File, process, and `--lib` lifecycle forms live in [`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln).
-- **Portable Runtime & OS PAL (Alien-S v2):**
+- **n/a:**
   - **Module:** [`src/xa_air_rt_w1_num.aln`](../src/xa_air_rt_w1_num.aln)
   - **Responsibility:** BigInt (including 2-limb u64 format and 18-digit chunk parsing), IEEE-754 `f64`, Ryu shortest-decimal printer, Eisel-Lemire parser
-- **Portable Runtime & OS PAL (Alien-S v2):**
+- **n/a:**
   - **Module:** [`src/xa_air_rt_w1_data.aln`](../src/xa_air_rt_w1_data.aln)
   - **Responsibility:** HAMT maps, slices, packed vectors (AVX2/SSE2 and 128-bit NEON kernels, FMA 4-chunk `f64-vec` reductions), bytes, SHA-256/HMAC-SHA256
-- **Portable Runtime & OS PAL (Alien-S v2):**
+- **n/a:**
   - **Module:** [`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)
   - **Responsibility:** Closures, HOFs, arenas, 2-generation GC with remembered set, 16K keyed-wymix symbol table, OS/file/`AF_UNIX` syscalls (`statx -> newfstatat` fallback), CLI driver flags, native S-expression parser/formatter
-- **Portable Runtime & OS PAL (Alien-S v2):**
+- **n/a:**
   - **Module:** [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)
   - **Responsibility:** Sandbox, fuel metering, `seccomp-bpf`, W^X JIT
-- **Portable Runtime & OS PAL (Alien-S v2):**
+- **n/a:**
   - **Module:** [`src/xa_air_rt_w2_par.aln`](../src/xa_air_rt_w2_par.aln)
   - **Responsibility:** Work-stealing pool, futures, actors, monitors, 5-class transfer pool, distributed TCP
-- **Portable Runtime & OS PAL (Alien-S v2):**
+- **n/a:**
   - **Module:** [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln)
   - **Responsibility:** Reader and shard list for the preassembled x86-64 runtime templates (format, decoder, packed record index)
-- **Portable Runtime & OS PAL (Alien-S v2):**
+- **n/a:**
   - **Module:** `src/xa_air_rt_x64_tmpl_{core,num,data,sys,sb,par,pal}.aln`
   - **Responsibility:** Generated tables of preassembled x86-64 templates (including `-O2` GC-slot variants), one self-contained shard per portable runtime source module, linked by x86-64 compiles instead of lowering each routine
 - **AIR Optimizer & Register Allocator:**
   - **Module:** [`src/xa_air_opt.aln`](../src/xa_air_opt.aln)
   - **Responsibility:** Target-neutral AIR-H and AIR-L optimization passes (`xa-air-opt-*`)
-- **AIR Optimizer & Register Allocator:**
+- **n/a:**
   - **Module:** [`src/xa_air_ra.aln`](../src/xa_air_ra.aln)
   - **Responsibility:** Shared MIR register allocator: liveness, hole-aware linear scan, parallel-copy resolver, frame layout and scrub plans, `O(N)` sandbox allocator, post-RA checker (`xa-air-ra-*`)
 - **Target Backend Kits:**
   - **Module:** [`src/xa_be_x64.aln`](../src/xa_be_x64.aln)
   - **Responsibility:** x86-64 kit: MIR builder, instruction selection (AVX2/SSE2 SIMD), frames, streaming peephole, emitter, checker, W^X JIT
-- **Target Backend Kits:**
+- **n/a:**
   - **Module:** [`src/xa_be_a64.aln`](../src/xa_be_a64.aln)
   - **Responsibility:** AArch64 kit: ARMv8-A encoder, ELF64 writer, MIR builder, instruction selection (128-bit NEON SIMD), frames, emitter, checker, standalone program builder, W^X JIT
-- **Target Backend Kits:**
+- **n/a:**
   - **Module:** [`src/xa_be_a64_peep.aln`](../src/xa_be_a64_peep.aln)
   - **Responsibility:** AArch64 post-RA peepholes (`cset` sinking, dead/self moves, frame reload forwarding, `cbz`/`cbnz` fusion), no-heap-regs call facts (callers of NHR leaves drop counted GC frames), f64 constants (`movi`, `fmov #imm`, data-pool `adrp`+`ldr d`) ([AIR §11](AIR.md#11-backend-kits))
-- **Target Backend Kits:**
+- **n/a:**
   - **Module:** [`src/xa_be_wasm.aln`](../src/xa_be_wasm.aln)
   - **Responsibility:** WebAssembly (`wasm32`) kit (`xa_be_wasm.aln`, `xa_be_wasm_isel.aln`): verified AIR-L -> Wasm32 lowering (SIMD128 `v128` lowering of every `v.*` op), shadow-stack copying GC, WASI/host FFI bridge
 - **Frontend (46 `src/xa_comp_*.aln` modules):**
   - **Module:** [`src/xa_comp_mac.aln`](../src/xa_comp_mac.aln)
   - **Responsibility:** Module/context structs, 391 builtins across `src/xa_comp_mac.aln` (363) + `src/xa_comp_word.aln` (28), gradual type representation and builtin signatures, type-alias expansion, `struct`/`data`/`match` and module-macro expansion with template hygiene
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_traits.aln`](../src/xa_comp_traits.aln)
   - **Responsibility:** Wave-T9C traits and constrained generics (`xa-tr-*` passes A and B, separate-compilation metadata), Wave-T14 cross-unit constrained generic templates (`xa-tgx-*`), cross-module `.xao` interface seeding, and the free-var/purity/caps/shake/fixparam prepasses
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_traits_mp.aln`](../src/xa_comp_traits_mp.aln), [`src/xa_comp_traits_at.aln`](../src/xa_comp_traits_at.aln)
   - **Responsibility:** Wave-T15 Feature A: multi-parameter traits (trait records, `:where` constraints, impl overlap and matching, `__xa_trait_meta2` / `__xa_impl_meta2` interface records) and associated types (declarations, impl bindings, projections such as `(Elem c)` and their normalization). [`src/xa_comp_traits_xu.aln`](../src/xa_comp_traits_xu.aln) carries parameterized impls and trait default methods across separately compiled units (`__xa_pimpl_meta` / `__xa_tdef_meta` records, cross-unit instantiation and default inheritance, recursive-group COMDAT identities).
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_tref.aln`](../src/xa_comp_tref.aln), [`src/xa_comp_trdyn.aln`](../src/xa_comp_trdyn.aln)
   - **Responsibility:** Wave-T18 Pillar B: effect-polymorphic traits (header effect parameters, effect normal form and variance, impl effect arguments, `:where` on parameterized impls, determined effects per specialization, the `__xa_trait_meta2` slot 8 / `__xa_impl_meta2` slot 6 effect records) and object-safe `(dyn Trait)` existentials (object safety in Pass A, metadata-only `" dyn:<trait>"` structs, `pack-dyn` thunks and slot calls in Pass B, the `__xa_dynpack` / `__xa_dynm` / `__xa_dynself` / `__xa_dynabs` checker markers, opacity and the capability arms).
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_types.aln`](../src/xa_comp_types.aln)
   - **Responsibility:** Bidirectional type inference, the `xa-gtyp-*` gradual and strict unifier, predicate narrowing, closed unions, length vectors, and the `xa-typ-chk-*` static checks
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_types_strict.aln`](../src/xa_comp_types_strict.aln)
   - **Responsibility:** Strict-mode typed-`(pid M)` / closure nominal analysis, rigid type-parameter refinement and opaque derived-element helpers, and strict `apply`/`spawn` checks
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_newtype.aln`](../src/xa_comp_newtype.aln), [`src/xa_comp_nt_erase.aln`](../src/xa_comp_nt_erase.aln)
   - **Responsibility:** Wave-T21 Pillar A: compiler-native nominal `newtype`. `xa_comp_newtype` desugars `(newtype Hdr Base [field])` (top level and module bodies) into a one-field struct carrier `(struct Hdr (field (__xa_ntbase Base)))`, collects ` ?ntmeta:` / ` ?ntrep:` (chains, cycles, representation classes), emits the cast-based helpers and the seven-element `__xa_newtype_meta` record, rejects in the scan pre-pass any other definition of a generated helper name of a local or imported newtype in the unit (`xa-nt-chk-helper-redefs`, mirrored by `xae-t21a-chk-helper-redefs` in `alien-eval`), types the nominal code `"nt:<n>:<rk>"` in both checkers (`<n>-p` admissibility, equality, refined `any` flow) and rewrites `!N` / `&N` / bare affine `N` into `__xa_ntu` / `__xa_ntb`. `xa_comp_nt_erase` is the one erasure stage: `xa-infer-types-mod-core` erases every module once (` ?nt_erased`), `xa-nte-stage` moves erasure before the `-O2` transforms, helper calls become their argument (guarded only when the operand's base kind is not statically known), unreferenced helpers are dropped and `xa-nte-assert-done` fails the build on any surviving `nt:` code or cast; it also owns the XIF1 newtype records, the `t21` marker and the per-producer `xif-unit` group check
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_sym.aln`](../src/xa_comp_sym.aln)
   - **Responsibility:** Wave-T12 literal (singleton) symbol types, closed symbol unions, symbol-type narrowing on equality tests, and the exhaustiveness check behind `case`
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_vecn.aln`](../src/xa_comp_vecn.aln)
   - **Responsibility:** Length-indexed vector types: kinds and runtime descriptors, literal and generic-parameter lengths, surface parsing and the one-role-per-parameter signature check, length unification in the generic checker, packed-builtin length refinement, and the shared-length runtime entry guard
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_vecn_lin.aln`](../src/xa_comp_vecn_lin.aln)
   - **Responsibility:** Canonical linear length arithmetic, collision-free descriptors, and whole-signature guards
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_vecn_unify.aln`](../src/xa_comp_vecn_unify.aln)
   - **Responsibility:** Transactional length-equation solving, and length inference for vector builtins
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_refine.aln`](../src/xa_comp_refine.aln)
   - **Responsibility:** Refinement type aliases, struct/ADT field invariants and static struct encapsulation: desugars refined aliases and refined binders into inline refinements before type-alias expansion, builds the generated constructor/updater/accessor contracts, and seals `vec-set`/`put` writes into declared struct and ADT values
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_refine_ctr.aln`](../src/xa_comp_refine_ctr.aln)
   - **Responsibility:** Wave-T18D refinements split out of `xa_comp_refine.aln`: container-element refinements and their generated all-elements loops, element checks on writes into refined containers, and the cross-unit refinement metadata (`__xa_type_meta` slot 5) seeded into the desugaring tables (`xa-ref-build-tabs`)
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_rec.aln`](../src/xa_comp_rec.aln), [`src/xa_comp_rec_ty.aln`](../src/xa_comp_rec_ty.aln)
   - **Responsibility:** Wave-T15 Feature B: typed structural record maps. `xa_comp_rec` parses and validates `record` / `!record` types, builds canonical shapes and runtime guard predicates for AIR lowering; `xa_comp_rec_ty` checks records in the generic checker (rows, `&open`, literal versus annotated mode).
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_mpat.aln`](../src/xa_comp_mpat.aln), [`src/xa_comp_mty.aln`](../src/xa_comp_mty.aln)
   - **Responsibility:** Wave-T18 Pillar A: record patterns `(record ...)`, type patterns `(: p T)`, typed `match` and the binding forms `if-some` / `when-some` / `if-match` / `when-match`. `xa_comp_mpat` (expander, `xa-mpat-*`) compiles record arms into one probe expression (one map lookup per field, all structural tests before any default, each default at most once) and builds runtime type tests from raw types; `xa_comp_mty` (generic-checker half, `xa-mty-*`) runs admissibility, exactness, reachability and exhaustiveness over runtime-class atoms and types pattern binders from the 4-slot `__xa_uniq` marker specs `__xa_mexh`, `__xa_mty`, `__xa_msrc`, `__xa_mfld`, `__xa_mdflt`, `__xa_nn`, `__xa_many` and `__xa_mchk` (a per-position admissibility check of a type pattern, `t` at run time), which the annotation strip removes before lowering
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_o2.aln`](../src/xa_comp_o2.aln)
   - **Responsibility:** `-O2` free-variable check, weighted parameter ordering, leaf-loop and inline tables, slice deforestation, AST simplification, FBIP linear-ownership, `noalloc`, `$f64` dual-entry and multi-value analyses
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+- **n/a:**
   - **Module:** [`src/xa_comp_caps.aln`](../src/xa_comp_caps.aln)
   - **Responsibility:** Per-function effect and capability verification (pure-by-default, `!dyn`, `.xao2`), affine `!T` uniqueness and `with-arena` purity checking, and `&rest` runtime lowering
 - **Module Driver:**
@@ -192,50 +192,50 @@ The compiler source is organized into **191 modular `.aln` files** (171 core mod
 - **Opt-In ACR Runtime (`--acr`):**
   - **Module:** `src/xa_acr_driver.aln`
   - **Responsibility:** ACR compiler bridge: manifest records, native relocation, static-data driver, and rewrite/CFG self-tests
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_x64_switch.aln`
   - **Responsibility:** x86-64 green-context switch (`rt_acr_ctx_switch`), saved-frame layout and fresh-context entry trampoline
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_a64_switch.aln`
   - **Responsibility:** AArch64 green-context switch (`rt_acr_a64_ctx_switch`, TC pinned in `x28`)
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_links.aln`
   - **Responsibility:** Links, exit trapping and exit signals for supervision trees
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_runtime.aln`
   - **Responsibility:** ACR runtime manifest, static data, handwritten x86-64 stubs, and actor ABI routines
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_runtime_core.aln`
   - **Responsibility:** Actor storage, descriptor table, timers, runqueues, and work stealing
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_runtime_sched.aln`
   - **Responsibility:** Worker startup and scheduling, message delivery, context handoff, and actor reaping
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_dirty_io.aln`
   - **Responsibility:** Dirty I/O ABI wrappers, static state, and manifest
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_dirty_io_pool.aln`
   - **Responsibility:** Dirty I/O worker pools and job handlers
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_reactor.aln`
   - **Responsibility:** Non-blocking I/O reactor (`epoll` + `eventfd2` / `io_uring` on Linux, `kqueue` + `EVFILT_USER` on Apple), sharded across `src/xa_acr_reactor_{uring,core,net,node}.aln` and `src/xa_acr_uring_pbuf.aln` for Unix-domain, IPv4/IPv6 TCP/UDP, and distributed node socket I/O
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_reactor_tcp.aln`
   - **Responsibility:** Owned-handle TCP reads into per-worker 64 KiB scratch regions (or a host thread's stack buffer)
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_par.aln`
   - **Responsibility:** Structured parallelism on green actors: `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run` and `par-let` run as ACR actors instead of stock OS worker threads
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_pass.aln`
   - **Responsibility:** AIR-L audit, actor rewrite, preemption poll insertion, and the post-RA x86-64 machine-CFG preemption verifier
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_compile.aln`
   - **Responsibility:** x86-64 ACR compile pipeline
-- **Opt-In ACR Runtime (`--acr`):**
+- **n/a:**
   - **Module:** `src/xa_acr_compile_a64.aln`
   - **Responsibility:** AArch64 ACR compile pipeline
 
-The table above groups the main compiler modules by subsystem rather than listing all 189 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
+The table above groups the main compiler modules by subsystem rather than listing all 191 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
 
 *(Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 
@@ -341,7 +341,7 @@ Alien-S v2 ──►  AIR-L (portable machine words, explicit traps/safepoints/e
 ```
 
 - **Targets (10 total)**: all 10 triples across x86-64, AArch64, and `wasm32` (`x86-64-linux`, `aarch64-linux`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-linux-android`, `x86-64-linux-android`, `x86-64-pc-windows-msvc`, `wasm32-unknown-unknown`, `wasm32-wasi`; see [Multi-Target Guide](MULTI-TARGET.md#1-supported-targets--default-static-invariant)). Static zero-libc Linux ELF64 executables are the default (`x86-64-linux` / `aarch64-linux`, with `qemu-aarch64` auto-detected for `--run`), while `--out-obj` and `--target wasm32*` emit relocatable `ELF64` (`src/xa_obj_elf.aln`), Apple `Mach-O 64` (`src/xa_obj_macho.aln`), Win64 `COFF64` (`src/xa_obj_coff.aln`), or `.wasm` (`src/xa_obj_wasm.aln`) modules with zero external assembler.
-- **x86-64 encoding**: the x86-64 kit lowers MIR to an instruction IR that [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln) encodes directly into ELF64 segments, `XAO7` objects or W^X JIT buffers, with no external assembler or linker. The instruction set (opcodes `0..226`, with `215..226` adding W13-D FMA/SDOT/F16C/pack/compare ops) covers GPR ALU/memory/control flow, `cmovcc`, `setcc`, SIB addressing, `gs:`-relative TC access, full `xmm0..xmm15` scalar `f64`/`f32` (including `minsd`/`maxsd`), 128-bit SSE2/SSSE3 packed ops, SHA-NI rounds, 32-bit rotate/byte-swap for SHA-256, 64-bit rotate, scalar FMA, and runtime **CPUID+XGETBV-gated 256-bit AVX2+FMA3** 4-wide `f64` (including `vsubpd` / `vdivpd` / `vsqrtpd` ymm, opcodes `212..214`, for the dual-width `f64` loops of the vectorizer), 8-wide `f32`/`i32`, and 32-wide `u8` SIMD.
+- **x86-64 encoding**: the x86-64 kit lowers MIR to an instruction IR that [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln) encodes directly into ELF64 segments, `XAO7` objects or W^X JIT buffers, with no external assembler or linker. The instruction set (opcodes `0..238`, with `215..226` adding W13-D FMA/SDOT/F16C/pack/compare ops, `227..237` D4a privileged/entropy ops, and `238` `div-r32`) covers GPR ALU/memory/control flow, `cmovcc`, `setcc`, SIB addressing, `gs:`-relative TC access, full `xmm0..xmm15` scalar `f64`/`f32` (including `minsd`/`maxsd`), 128-bit SSE2/SSSE3 packed ops, SHA-NI rounds, 32-bit rotate/byte-swap for SHA-256, 64-bit rotate, scalar FMA, and runtime **CPUID+XGETBV-gated 256-bit AVX2+FMA3** 4-wide `f64` (including `vsubpd` / `vdivpd` / `vsqrtpd` ymm, opcodes `212..214`, for the dual-width `f64` loops of the vectorizer), 8-wide `f32`/`i32`, and 32-wide `u8` SIMD.
 - **Encoding verification**: `alien-ir-verify --check-encoder` size-checks every opcode and, when GNU `as` and `objdump` are installed, cross-checks the direct encoder against them (zero `(bad)` opcodes).
 - **AArch64**: the AArch64 kit has its own ARMv8-A encoder and 2-segment ELF64 writer, 128-bit NEON SIMD, far-branch widening, and instruction-cache maintenance for the W^X JIT.
 - **Portable dispatch, register allocation & allocation fast paths**: AIR lowering emits O(1) multiplicative perfect-hash symbol `case` dispatch and dense jump-table / balanced-BST integer `case` dispatch for both targets; the shared allocator uses hole-aware call/safepoint crossing, loop-weighted edge-copy coalescing (backedge and hot-join copies first, callee-saved affinity for values live across calls), rematerialization of cheap `fixnum`, `nil` and `f64` constants, and a post-RA soundness checker; and x86-64 `l.alloc` uses a cold-safepoint fast path (only `rax`/`rcx` clobbered on the hot path, with RA-planned register saves on the out-of-line slow path); calls in cold blocks use the same save plan, and `xmm15` is a reserved FP lowering scratch on SysV and Android x86-64 (never saved around temporaries).
