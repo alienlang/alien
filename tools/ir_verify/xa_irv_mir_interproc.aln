@@ -173,7 +173,7 @@
 ;; writes its return address below rsp: it writes every GPR in xav-gpr-write-superset, rbp included.
 (def- xav-amir-may-write-slot-p ((ins list) (off i64)) -> bool
   (let ((op (car ins)))
-    (or (fx= op 18) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 72) (fx= op 73) (fx= op 74)
+    (or (fx= op 18) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 72) (fx= op 73) (fx= op 74)
         (not (fx= (fxand (xav-gpr-write-superset ins) 32) 0))
         (bind (mk b d w) (xav-amir-mem-info ins)
           (or (fx= mk 7)
@@ -231,7 +231,7 @@
         ((and (or (fx= op 9) (fx= op 7) (fx= op 8)) (xav-trap-label-p (xav-i1 ins)))
          (xav-amir-trap-leaf-blk-p imap (fx+ idx 1) end t))
         ((or (fx= op 9) (fx= op 59) (fx= op 60) (fx= op 21) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)
-             (fx= op 14) (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 148))
+             (fx= op 14) (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 148))
          nil)
         ((and (fx= op 1) (or (equal (xav-i2 ins) 4) (equal (xav-i2 ins) 5))) nil)
         ((bind (mk _b _d _w) (xav-amir-mem-info ins) (not (fx= mk 0))) nil)
@@ -353,7 +353,7 @@
            (op (car ins)))
       (cond
         ((or (fx= op 70) (fx= op 71) (fx= op 150) (fx= op 18) (fx= op 20)
-             (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 59) (fx= op 60)
+             (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 59) (fx= op 60)
              (fx= op 103) (fx= op 104))
          nil)
         ((fx= op 19)
@@ -398,7 +398,7 @@
          (op (car ins))
          (n (vec-len imap)))
     (cond
-      ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 72) (fx= op 73) (fx= op 74)) nil)
+      ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 72) (fx= op 73) (fx= op 74)) nil)
       ((equal ins '(1 4 5))
        (and (fx< (fx+ i 2) n) (equal (at imap (fx+ i 1)) '(19 5)) (xav-amir-tsv-exit-p (at imap (fx+ i 2)) lmap)))
       ((equal ins '(19 5))
@@ -1380,7 +1380,7 @@
                    (t (xav-env-acc-ext ext (xav-env-shift bo disp) w)))))
       (cond
         ((and (not (fx= vt 0))
-              (or (fx= mk 3) (fx= mk 4) (fx= mk 5) (fx= op 17) (fx= op 18) (fx= op 71) (fx= op 54) (fx= op 55)
+              (or (fx= mk 3) (fx= mk 4) (fx= mk 5) (fx= op 17) (fx= op 18) (fx= op 71) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244)
                   (not (fx= xw 0))))
          (values s (xav-env-unbounded)))
         ((fx>= mk 1) (values (xav-env-kill s wm) ext1))
@@ -2294,7 +2294,7 @@
                        blk-start)))
        (bind (_rm _wm xrm xwm) (xav-amir-rw-masks ins)
          (cond
-           ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 59)
+           ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 59)
                 (fx= op 70) (fx= op 71) (fx= op 103) (fx= op 104) (fx= op 105)
                 (fx= op 150) (fx= op 177) (fx= op 178) (fx= op 180)
                 (not (fx= (fxor xrm xwm) 0)))
