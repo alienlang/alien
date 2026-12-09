@@ -123,7 +123,11 @@
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
         "tests/ml_mobile/runtime_harness.c"))
 
-;; Write the container, plan and runtime fixtures and their expected outputs into wd/mlm-{format,plan,runtime};
+;; The ml_mobile tokenizer harness sources (Section 7.8 & Section 10.2).
+(def- mlm-tok-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
+
+;; Write the container, plan, runtime and tokenizer fixtures into wd/mlm-{format,plan,runtime,tok};
 ;; returns 0, or non-zero after [FAIL] lines when any emission fails.
 (def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
   (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd "/mlm-format")) ""))
@@ -131,10 +135,13 @@
          (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_plan.aln" "--emit" (cat wd "/mlm-plan")) ""))
          (ok2 (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS] plan fixtures written")))
          (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit" (cat wd "/mlm-runtime")) ""))
-         (ok3 (and (fx= (at r3 0) 0) (s/contains (at r3 1) "[PASS] runtime fixtures written"))))
+         (ok3 (and (fx= (at r3 0) 0) (s/contains (at r3 1) "[PASS] runtime fixtures written")))
+         (r4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_tokenizer.aln" "--emit" (cat wd "/mlm-tok")) ""))
+         (ok4 (and (fx= (at r4 0) 0) (s/contains (at r4 1) "[PASS] tokenizer fixtures written"))))
     (fx+ (if ok1 0 (progn (print (cat "[FAIL] ml_mobile format fixtures: " (cat (at r1 1) (at r1 2)))) 1))
          (fx+ (if ok2 0 (progn (print (cat "[FAIL] ml_mobile plan fixtures: " (cat (at r2 1) (at r2 2)))) 1))
-              (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))))))
+              (fx+ (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))
+                   (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2)))) 1)))))))
 
 ;; The run checks of one tier's format and runtime harnesses over container, plan and full text runtime paths.
 (def- mlm-format-checks ((wd str) (t0 Tier)) -> (list Check)
@@ -172,7 +179,10 @@
                       "[PASS] admission")
           (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (ffi)")
                            (list rt "ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
-                      "[PASS] ffi handle-table"))))
+                      "[PASS] ffi handle-table")
+          (make-check (vec (cat (tier-name t0) " ml_mobile tok_harness")
+                           (list (art wd t0 "ampk_tok_harness") (cat wd "/mlm-tok/tok_cases.bin")) (san-env) nil 120)
+                      "[PASS] tok_harness"))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
@@ -352,6 +362,9 @@
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
                               nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs) (list "-o" (art wd t0 "ampk_tok_harness"))))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-runtime-srcs)
                                       (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
@@ -362,7 +375,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))))
+                         (link-specs wd t0 (touch-harnesses) nil))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.

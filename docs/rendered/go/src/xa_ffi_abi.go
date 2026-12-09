@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -82,6 +82,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -154,15 +155,25 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type).
 func xaFfiMkExtern(alienName any, cSym any, paramsTyped any, retType any) any {
 	return []any{alSym("extern-c"), alienName, cSym, paramsTyped, retType}
 }
 
-// Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type).
+// Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type [on-error]).
 func xaFfiMkExport(cSym any, alienFn any, paramsTyped any, retType any) any {
 	return []any{alSym("export-c"), cSym, alienFn, paramsTyped, retType}
+}
+
+// Construct a normalized export-c declaration record with an optional non-zero integer error sentinel at slot 5.
+func xaFfiMkExportErr(cSym any, alienFn any, paramsTyped any, retType any, onError any) any {
+	if ((onError == nil) || alEqual(onError, 0)) {
+		return []any{alSym("export-c"), cSym, alienFn, paramsTyped, retType}
+	} else {
+		return []any{alSym("export-c"), cSym, alienFn, paramsTyped, retType, onError}
+	}
 }
 
 // Return the Alien-side binding name of an extern-c declaration.
@@ -203,6 +214,16 @@ func xaFfiExpParams(d any) any {
 // Return the FFI return type string of an export-c declaration.
 func xaFfiExpRet(d any) any {
 	return nth(4, d)
+}
+
+// Return the compile-time integer error sentinel of an export-c declaration (default 0).
+func xaFfiExpOnError(d any) any {
+	t5 := alTail(alTail(alTail(alTail(alTail(d)))))
+	if pairp(t5) {
+		return alHead(t5)
+	} else {
+		return 0
+	}
 }
 
 // Check whether an ASCII byte code is a valid C identifier leading character (`A-Z`, `a-z`, `_`).
@@ -634,10 +655,53 @@ func xaFfiParseExtern(form any) any {
 	}
 }
 
-// Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty)` form.
+// Return true when FFI return type `rty` supports a custom integer/pointer `:on-error` sentinel.
+func xaFfiOnErrorRetValidP(rty any) any {
+	return (stringp(rty) &&
+		(alEqual(rty, "i64") ||
+			alEqual(rty, "u64") ||
+			alEqual(rty, "i32") ||
+			alEqual(rty, "u32") ||
+			alEqual(rty, "c-ptr")))
+}
+
+// Return true when integer `v` fits in the exact signed or unsigned range of FFI return type `rty`.
+func xaFfiOnErrorInRangeP(rty any, v any) any {
+	if alEqual(rty, "i32") {
+		return ((v >= -2147483648) && (v <= 2147483647))
+	} else if alEqual(rty, "u32") {
+		return ((v >= 0) && (v <= 4294967295))
+	} else if alEqual(rty, "i64") {
+		return ((v >= -9223372036854775808) && (v <= 9223372036854775807))
+	} else if (alEqual(rty, "u64") || alEqual(rty, "c-ptr")) {
+		return ((v >= 0) && (v <= alBigInt("18446744073709551615")))
+	} else {
+		return nil
+	}
+}
+
+// Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
+func xaFfiParseExportOnError(form any, ctx any, rty any) any {
+	kw := nth(6, form)
+	val := nth(7, form)
+	if ((symbolp(kw) == nil) || (!(alEqual(stringDowncase(alStr(kw)), ":on-error")))) {
+		panic(alCat("FFI error in ", alCat(ctx, alCat(": unknown export-c option ", alCat(alStr(kw), " (expected :on-error <const-int>)")))))
+	} else if (xaFfiOnErrorRetValidP(rty) == nil) {
+		panic(alCat("FFI error in ", alCat(ctx, alCat(": :on-error is only allowed on integer/pointer return types (i64, int, u64, i32, u32, c-ptr), not ", rty))))
+	} else if ((numberp(val) == nil) || f64p(val)) {
+		panic(alCat("FFI error in ", alCat(ctx, alCat(": :on-error value must be a compile-time integer literal, got ", alStr(val)))))
+	} else if (xaFfiOnErrorInRangeP(rty, val) == nil) {
+		panic(alCat("FFI error in ", alCat(ctx, alCat(": :on-error value ", alCat(alStr(val), alCat(" is out of range for return type ", rty))))))
+	} else {
+		return val
+	}
+}
+
+// Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
 func xaFfiParseExport(form any) any {
-	if ((pairp(form) == nil) || (!(xaFfiListLen(form) == 6))) {
-		panic("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty)")
+	flen := func() any { if pairp(form) { return xaFfiListLen(form) }; return -1 }()
+	if (!((flen == 6) || (flen == 8))) {
+		panic("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])")
 	} else {
 		cSym := nth(1, form)
 		afnSym := nth(2, form)
@@ -666,7 +730,8 @@ func xaFfiParseExport(form any) any {
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
-				return xaFfiMkExport(cSym, alStr(afnSym), params, rty)
+				onErr := func() any { if (flen == 8) { return xaFfiParseExportOnError(form, ctx, rty) }; return 0 }()
+				return xaFfiMkExportErr(cSym, alStr(afnSym), params, rty, onErr)
 			}
 		}
 	}
@@ -994,27 +1059,125 @@ func xaFfiValidateExternsLoop(exts any, isa any, symPfx any, funs any, tbl any) 
 	}
 }
 
-// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
-func xaFfiCheckExpParamsLoop(ffiPs any, normPs any, rawPs any, idx any, csym any, afn any) any {
+// Return true when object-CLI flag `a` consumes a following value argument after `--`.
+func xaFfiCliObjValFlagP(a any) any {
+	return xaFfiStrInP(
+		a,
+		[]any{
+			"--target",
+			"--out-obj",
+			"--gc-size",
+			"--lib-prefix",
+			"--emit-header",
+			"--emit-modulemap",
+			"--minos",
+			"--sdk-version",
+			"--caps",
+			"--file",
+			"--aln-manifest",
+			"--wasm-min-pages",
+			"--wasm-max-pages",
+			"--debug-comp-dir",
+			"--debug-src",
+			"--debug-rt",
+			"--debug-rt-root",
+		},
+	)
+}
+
+// Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
+func xaFfiCliStrictCAbiAfterDdP(argv any, seenDd any) any {
+	if (!pairp(argv)) {
+		return nil
+	} else {
+		a := alHead(argv)
+		rest := alTail(argv)
+		if (!alTruthy(seenDd)) {
+			return xaFfiCliStrictCAbiAfterDdP(rest, alEqual(a, "--"))
+		} else if alEqual(a, "--strict-c-abi") {
+			return true
+		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
+			if pairp(rest) {
+				return xaFfiCliStrictCAbiAfterDdP(alTail(rest), true)
+			} else {
+				return nil
+			}
+		} else {
+			return xaFfiCliStrictCAbiAfterDdP(rest, true)
+		}
+	}
+}
+
+// Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
+// !caps: (!io !try)
+func xaFfiCliStrictCAbiP() any {
+	r := xaTry(
+		func() any {
+			return sysArgv()
+		},
+	)
+	if (alEq(alVecRef(r, 0), alSym("ok")) && pairp(alVecRef(r, 1))) {
+		return xaFfiCliStrictCAbiAfterDdP(alTail(alVecRef(r, 1)), nil)
+	} else {
+		return nil
+	}
+}
+
+// Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
+func xaFfiStrictI64NarrowP(fty any, nty any, rawTy any) any {
+	return alAnd(
+		alEqual(fty, "i64"),
+		func() any {
+			return alOr(
+				alEqual(nty, 1),
+				func() any {
+					return func() any {
+						ratom := xaFfiRawTypeAtom(rawTy)
+						return (alEqual(ratom, "i64") || alEqual(ratom, "fixnum"))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Raise an actionable `--strict-c-abi` diagnostic for a narrow 61-bit Alien parameter paired with C `i64`.
+func xaFfiStrictI64Err(ctx any, idx any, afn any, rawTy any) any {
+	ratom := xaFfiRawTypeAtom(rawTy)
+	disp := func() any { if (alEqual(ratom, "i64") || alEqual(ratom, "fixnum")) { return ratom }; return "i64" }()
+	panic(alCat("FFI error in ", alCat(ctx, alCat(": --strict-c-abi rejects narrow 61-bit Alien parameter ", alCat(alStr(idx), alCat(" (", alCat(disp, alCat(") of ", alCat(afn, " for C i64 (int64_t); declare the Alien parameter as full 64-bit int (or narrow the C ABI type to i32/u32)")))))))))
+}
+
+// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types, enforcing
+// `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+func xaFfiCheckExpParamsLoopOpts(ffiPs any, normPs any, rawPs any, idx any, csym any, afn any, strictP any) any {
 	if (ffiPs == nil) {
 		return true
 	} else {
 		fty := alTail(alHead(ffiPs))
 		nty := func() any { if pairp(normPs) { return alHead(normPs) }; return 0 }()
 		rty := func() any { if pairp(rawPs) { return alHead(rawPs) }; return nil }()
-		if alTruthy(xaFfiAlienTypeCompatP(fty, nty, rty, nil)) {
-			return xaFfiCheckExpParamsLoop(
+		if (alTruthy(strictP) && alTruthy(xaFfiStrictI64NarrowP(fty, nty, rty))) {
+			return xaFfiStrictI64Err(alCat("export-c ", csym), idx, afn, rty)
+		} else if alTruthy(xaFfiAlienTypeCompatP(fty, nty, rty, nil)) {
+			return xaFfiCheckExpParamsLoopOpts(
 				alTail(ffiPs),
 				func() any { if pairp(normPs) { return alTail(normPs) }; return nil }(),
 				func() any { if pairp(rawPs) { return alTail(rawPs) }; return nil }(),
 				alWrap((idx + 1)),
 				csym,
 				afn,
+				strictP,
 			)
 		} else {
 			panic(alCat("FFI error in export-c ", alCat(csym, alCat(": parameter ", alCat(alStr(idx), alCat(" of ", alCat(afn, alCat(" is incompatible with FFI type ", fty))))))))
 		}
 	}
+}
+
+// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
+func xaFfiCheckExpParamsLoop(ffiPs any, normPs any, rawPs any, idx any, csym any, afn any) any {
+	return xaFfiCheckExpParamsLoopOpts(ffiPs, normPs, rawPs, idx, csym, afn, nil)
 }
 
 // Detect optional-arity markers even when parsed as ordinary parameter names.
@@ -1049,11 +1212,14 @@ func xaFfiValidateExportsLoop(exps any, mod any, isa any, symPfx any, funs any, 
 		afn := xaFfiExpAlienFn(d)
 		ps := xaFfiExpParams(d)
 		rty := xaFfiExpRet(d)
+		onErr := xaFfiExpOnError(d)
+		strictP := xaCmodStrictCAbiP(mod)
 		nsym := xaFfiNormSym(symPfx, csym)
 		_ns := func() any { if (xaFfiInternalPrefix(csym) == nil) { return xaFfiCheckCSymbolNamespace(nsym) }; return true }()
 		why := xaFfiExportReservedWhy(csym, palImports)
 		_why := func() any { if (why == nil) { return true }; return func() any { panic(alCat("FFI error: export-c symbol ", alCat(csym, alCat(" is reserved: ", why)))) }() }()
 		_rok := xaFfiCheckAbiRegs(ps, isa, alCat("export-c ", csym))
+		_werr := func() any { if (alEqual(isa, "wasm32") && alEqual(rty, "c-ptr") && (onErr > 4294967295)) { return func() any { panic(alCat("FFI error in export-c ", alCat(csym, ": :on-error value for wasm32 c-ptr must fit in u32 [0, 4294967295]"))) }() }; return true }()
 		hit := xaSbGetVal(nsym, tbl)
 		if (!(hit == nil)) {
 			panic(alCat("FFI error: export-c symbol collides with ", alCat(alStr(alHead(hit)), alCat(" symbol ", nsym))))
@@ -1082,7 +1248,7 @@ func xaFfiValidateExportsLoop(exps any, mod any, isa any, symPfx any, funs any, 
 				rawRec := func() any { if (stypes == nil) { return nil }; return xaSbGetVal(alCat(" ?ffi_raw:", afn), stypes) }()
 				rawPs := func() any { if pairp(rawRec) { return alHead(rawRec) }; return nil }()
 				rawRet := func() any { if pairp(rawRec) { return alTail(rawRec) }; return nil }()
-				_pok := xaFfiCheckExpParamsLoop(ps, normPs, rawPs, 0, csym, afn)
+				_pok := xaFfiCheckExpParamsLoopOpts(ps, normPs, rawPs, 0, csym, afn, strictP)
 				if (xaFfiAlienTypeCompatP(rty, normRet, rawRet, true) == nil) {
 					panic(alCat("FFI error in export-c ", alCat(csym, alCat(": return type of ", alCat(afn, alCat(" is incompatible with FFI type ", rty))))))
 				} else {
@@ -1500,26 +1666,35 @@ func xaFfiCbDescsFrozen(ds any, acc any) any {
 	}
 }
 
-// Check every callback parameter type against the target Alien function's normalized and raw parameter types.
-func xaFfiCheckCbParamsLoop(ffiPs any, normPs any, rawPs any, idx any, afn any) any {
+// Check every callback parameter type against the target Alien function's normalized and raw parameter types,
+// enforcing `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+func xaFfiCheckCbParamsLoopOpts(ffiPs any, normPs any, rawPs any, idx any, afn any, strictP any) any {
 	if (ffiPs == nil) {
 		return true
 	} else {
 		fty := alTail(alHead(ffiPs))
 		nty := func() any { if pairp(normPs) { return alHead(normPs) }; return 0 }()
 		rty := func() any { if pairp(rawPs) { return alHead(rawPs) }; return nil }()
-		if alTruthy(xaFfiAlienTypeCompatP(fty, nty, rty, nil)) {
-			return xaFfiCheckCbParamsLoop(
+		if (alTruthy(strictP) && alTruthy(xaFfiStrictI64NarrowP(fty, nty, rty))) {
+			return xaFfiStrictI64Err(alCat("ffi-callback ", afn), idx, afn, rty)
+		} else if alTruthy(xaFfiAlienTypeCompatP(fty, nty, rty, nil)) {
+			return xaFfiCheckCbParamsLoopOpts(
 				alTail(ffiPs),
 				func() any { if pairp(normPs) { return alTail(normPs) }; return nil }(),
 				func() any { if pairp(rawPs) { return alTail(rawPs) }; return nil }(),
 				alWrap((idx + 1)),
 				afn,
+				strictP,
 			)
 		} else {
 			panic(alCat("FFI error in ffi-callback ", alCat(afn, alCat(": parameter ", alCat(alStr(idx), alCat(" of ", alCat(afn, alCat(" is incompatible with FFI type ", fty))))))))
 		}
 	}
+}
+
+// Check every callback parameter type against the target Alien function's normalized and raw parameter types.
+func xaFfiCheckCbParamsLoop(ffiPs any, normPs any, rawPs any, idx any, afn any) any {
+	return xaFfiCheckCbParamsLoopOpts(ffiPs, normPs, rawPs, idx, afn, nil)
 }
 
 // Validate all collected callback descriptors against their target top-level Alien `def` functions.
@@ -1556,7 +1731,7 @@ func xaFfiValidateCallbacksLoop(cbs any, mod any, isa any, funs any, ftypes any,
 			rawRec := func() any { if (stypes == nil) { return nil }; return xaSbGetVal(alCat(" ?ffi_raw:", afn), stypes) }()
 			rawPs := func() any { if pairp(rawRec) { return alHead(rawRec) }; return nil }()
 			rawRet := func() any { if pairp(rawRec) { return alTail(rawRec) }; return nil }()
-			_pok := xaFfiCheckCbParamsLoop(ps, normPs, rawPs, 0, afn)
+			_pok := xaFfiCheckCbParamsLoopOpts(ps, normPs, rawPs, 0, afn, xaCmodStrictCAbiP(mod))
 			if (xaFfiAlienTypeCompatP(rty, normRet, rawRet, true) == nil) {
 				panic(alCat("FFI error in ffi-callback ", alCat(afn, alCat(": return type of ", alCat(afn, alCat(" is incompatible with FFI type ", rty))))))
 			} else {
@@ -2361,8 +2536,9 @@ func xaFfiCollectCbTypedefsDecls(decls any, pfx any, cbMap any, idx any, linesRe
 	}
 }
 
-// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
-func xaFfiEmitExportsLoopCb(exps any, cbMap any, acc any) any {
+// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for callback typedefs and
+// annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()`.
+func xaFfiEmitExportsLoopCbPfx(exps any, cbMap any, pfx any, acc any) any {
 	if (exps == nil) {
 		return acc
 	} else {
@@ -2370,11 +2546,18 @@ func xaFfiEmitExportsLoopCb(exps any, cbMap any, acc any) any {
 		csym := xaFfiExpCSym(d)
 		ps := xaFfiExpParams(d)
 		rty := xaFfiExpRet(d)
+		onErr := xaFfiExpOnError(d)
 		retC := xaFfiTypeToC99(rty)
 		psC := xaFfiC99ParamsLoopCb(ps, 0, map[any]any{}, cbMap, "")
-		line := alCat(xaFfiC99Decl(retC, csym), alCat("(", alCat(psC, ");\n")))
-		return xaFfiEmitExportsLoopCb(alTail(exps), cbMap, alCat(acc, line))
+		note := func() any { if alEqual(onErr, 0) { return "" }; return alCat(" /* returns ", alCat(alStr(onErr), alCat(" on runtime/lifecycle error; inspect ", alCat(pfx, "alien_last_error() */")))) }()
+		line := alCat(xaFfiC99Decl(retC, csym), alCat("(", alCat(psC, alCat(");", alCat(note, "\n")))))
+		return xaFfiEmitExportsLoopCbPfx(alTail(exps), cbMap, pfx, alCat(acc, line))
 	}
+}
+
+// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
+func xaFfiEmitExportsLoopCb(exps any, cbMap any, acc any) any {
+	return xaFfiEmitExportsLoopCbPfx(exps, cbMap, "", acc)
 }
 
 // Format all `(export-c ...)` entries into C99 function prototype lines.
@@ -2466,7 +2649,7 @@ func xaFfiEmitHeaderExt(exports any, externs any, libPfx any) any {
 			},
 			"",
 		)
-		body := func() any { if (exports == nil) { return "" }; return alCat("/* User-exported Alien functions (export-c) */\n", alCat(xaFfiEmitExportsLoopCb(exports, cbMap, ""), "\n")) }()
+		body := func() any { if (exports == nil) { return "" }; return alCat("/* User-exported Alien functions (export-c) */\n", alCat(xaFfiEmitExportsLoopCbPfx(exports, cbMap, pfx, ""), "\n")) }()
 		ftr := alCat("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ", alCat(guard, " */\n"))
 		return xaFfiJoinStrs([]any{hdr, incs, cbSec, life, body, ftr}, "")
 	}

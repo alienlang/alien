@@ -432,6 +432,8 @@ function xacCheckOnlyConflictErr(opts: XacOpts): unknown {
     return "--check-only cannot be combined with --acr";
   } else if (al_truthy((opts.get("lib") ?? null))) {
     return "--check-only cannot be combined with --lib";
+  } else if (al_truthy((opts.get("strict-c-abi") ?? null))) {
+    return "--check-only cannot be combined with --strict-c-abi";
   } else if ((!((opts.get("assemble") ?? null) === null))) {
     return "--check-only cannot be combined with --assemble";
   } else {
@@ -978,7 +980,7 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
       (!((opts.get("sdk-version") ?? null) === null))))) {
     return cons(
       "compile",
-      ("--acr on " + (opts.get("target") ?? null) + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types and -O2")
+      ("--acr on " + (opts.get("target") ?? null) + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types, --strict-c-abi and -O2")
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) && al_truthy((opts.get("no-typecheck") ?? null)))) {
     return cons("compile", ("--acr on " + (opts.get("target") ?? null) + " does not support --no-typecheck"));
@@ -1172,6 +1174,8 @@ export function xacFirstMtFlag(opts: XacOpts): unknown {
     return "--link-staticlib";
   } else if (al_truthy((opts.get("lib") ?? null))) {
     return "--lib";
+  } else if (al_truthy((opts.get("strict-c-abi") ?? null))) {
+    return "--strict-c-abi";
   } else if ((!((opts.get("lib-prefix") ?? null) === null))) {
     return "--lib-prefix";
   } else if ((!((opts.get("emit-header") ?? null) === null))) {
@@ -1347,6 +1351,8 @@ export function xacMtConflictErr(opts: XacOpts): unknown {
     return cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)");
   } else if (((!((opts.get("emit-header") ?? null) === null)) && (!al_truthy(xacObjModeP(opts))))) {
     return cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
+  } else if ((al_truthy((opts.get("strict-c-abi") ?? null)) && (!al_truthy(xacObjModeP(opts))))) {
+    return cons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
   } else if ((((!((opts.get("link-libs-rev") ?? null) === null)) ||
       (!((opts.get("link-dirs-rev") ?? null) === null))) &&
     ((opts.get("link-exe") ?? null) === null) &&
