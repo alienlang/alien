@@ -5,8 +5,11 @@
 ;;;   - Validates board-map-fixed read-only partition tables (BOOT-SLOT, SIGNED-IMAGE, ALIENFS-RESERVATION):
 ;;;     pairwise disjoint, erase-block aligned, within FlashChip.density, and strictly read-only
 ;;;     (rejecting any writable/unqualified chip or >16 MiB NOR part without dedicated 4-byte opcodes).
-;;;   - Arbitrates boot-slot-read and signed-image-read under one single-bus-owner lock (FlashBusLock),
-;;;     refusing concurrent overlapping reads with DevErrClean ERR_STATE and zero bus operations.
+;;;   - Arbitrates boot-slot-read and signed-image-read under one affine single-bus-owner handle
+;;;     (FlashRoBus = (!vec any)) and FlashBusLock, statically forbidding same-snapshot interleaving,
+;;;     refusing concurrent overlapping reads with DevErrClean ERR_STATE and zero bus operations, and
+;;;     retaining ownership across cancel until verified cleanup retires the active transfer.
+;;;   - Rejects ALIENFS-STORE reservations overlapping any resolved chip write-protection range [wp-lo, wp-hi).
 ;;;   - Drives ht/FlashChip (read-begin / step) with overflow-safe subtractive bounds checks, Root 22 READ
 ;;;     validation, Root 23 read projection, and SPI-NAND ECC class propagation (0..2 DevOk, 3 ERR_DEV_FAULT).
 ;;;   - Exports ZERO program, erase or non-volatile register write operations.
@@ -19,19 +22,24 @@
     FLASH-RO-LIMIT-3B FLASH-RO-MAX-STEPS
     FlashRoRegion make-flashroregion flashroregion-p flashroregion-part-id flashroregion-role
     flashroregion-slot-idx flashroregion-offset flashroregion-size flashroregion-wp-lo flashroregion-wp-hi
-    FlashBusLock make-flashbuslock flashbuslock-p flashbuslock-locked flashbuslock-owner-kind
-    flashbuslock-owner-id flashbuslock-part-id flashbuslock-off flashbuslock-rlen
+    FlashBusLock make-flashbuslock flashbuslock-p flashbuslock-locked flashbuslock-retiring
+    flashbuslock-owner-kind flashbuslock-owner-id flashbuslock-part-id flashbuslock-off flashbuslock-rlen
     flashbuslock-drv-state flashbuslock-started
     FlashRoDev make-flashrodev flashrodev-p flashrodev-dev-id flashrodev-chip flashrodev-regions
     flashrodev-lock flashrodev-next-req flashrodev-ecc-corr flashrodev-ecc-refresh
     flashrodev-ecc-uncorr flashrodev-reads-ok
     FlashRoStep make-flashrostep flashrostep-p flashrostep-dev flashrostep-ops
     flashrostep-done flashrostep-out
+    FlashRoBus
     flash-ro-ecc-class flash-ro-ecc-corr-pages flash-ro-ecc-refresh-pages
     flash-ro-chip-check flash-ro-chip-ok-p flash-ro-region-ok-p flash-ro-regions-ok-p
     flash-ro-dev-init flash-ro-locked-p flash-ro-find-region
-    boot-slot-read-begin signed-image-read-begin flash-ro-step flash-ro-step-checked
-    flash-ro-cancel boot-slot-read signed-image-read)
+    flash-ro-bus-init flash-ro-bus-dev flash-ro-bus-ops flash-ro-bus-done flash-ro-bus-out
+    flash-ro-bus-locked-p flash-ro-bus-retiring-p
+    boot-slot-read-begin signed-image-read-begin
+    boot-slot-read-begin-checked signed-image-read-begin-checked
+    flash-ro-step flash-ro-step-checked flash-ro-cancel flash-ro-retire-cleanup
+    boot-slot-read signed-image-read)
 
   (import result :as res)
   (import os_sys :as sys)
@@ -66,7 +74,7 @@
 
   ;; Single-bus-owner lock state serializing boot-slot-read and signed-image-read.
   (struct FlashBusLock
-    (locked bool) (owner-kind i64) (owner-id i64) (part-id i64) (off i64) (rlen i64)
+    (locked bool) (retiring bool) (owner-kind i64) (owner-id i64) (part-id i64) (off i64) (rlen i64)
     (drv-state ht/DrvState) (started bool))
 
   ;; Validated read-only raw-flash device binding a qualified FlashChip, partition table and bus lock.
@@ -77,6 +85,9 @@
   ;; Result of one read-only raw-flash step.
   (struct FlashRoStep
     (dev FlashRoDev) (ops (list ht/BusOp)) (done bool) (out ht/DevOutcome))
+
+  ;; Affine single-bus-owner handle: #(FlashRoDev ops done out); statically forbids aliasing/interleaving.
+  (type FlashRoBus (!vec any))
 
   ;; Decode worst ECC class (0..3) from a SPI-NAND diagnostic word.
   (def flash-ro-ecc-class ((diag i64)) -> i64
@@ -92,7 +103,7 @@
 
   ;; Idle unlocked bus lock record.
   (def- idle-lock () -> FlashBusLock
-    (make-flashbuslock nil (FLASH-RO-OWNER-NONE) 0 0 0 0 (ht/drv-idle-state) nil))
+    (make-flashbuslock nil nil (FLASH-RO-OWNER-NONE) 0 0 0 0 (ht/drv-idle-state) nil))
 
   ;; Exact positive 52-bit identifier.
   (def- id52-p ((x i64)) -> bool
@@ -127,7 +138,15 @@
   (def flash-ro-chip-ok-p ((chip ht/FlashChip)) -> bool
     (equal (flash-ro-chip-check chip) ""))
 
-  ;; True iff region r is well-formed, erase-block aligned and within chip density (overflow-safe).
+  ;; True iff extent [a-lo, a-lo + a-sz) is disjoint from protection range [b-lo, b-hi) (overflow-safe).
+  (def- extent-wp-disjoint-p ((a-lo i64) (a-sz i64) (b-lo i64) (b-hi i64)) -> bool
+    (cond
+      ((fx>= b-lo b-hi) t)
+      ((fx<= a-lo b-lo) (fx<= a-sz (fx- b-lo a-lo)))
+      (t (fx<= b-hi a-lo))))
+
+  ;; True iff region r is well-formed, erase-block aligned, within chip density and (for ALIENFS-STORE
+  ;; reservations) disjoint from its resolved write-protection range [wp-lo, wp-hi) (overflow-safe).
   (def flash-ro-region-ok-p ((chip ht/FlashChip) (r FlashRoRegion)) -> bool
     (let* ((eb (ht/flashchip-erase-blk chip))
            (den (ht/flashchip-density chip))
@@ -150,7 +169,9 @@
            (nat52-p wlo)
            (nat52-p whi)
            (fx<= wlo whi)
-           (fx<= whi den))))
+           (fx<= whi den)
+           (or (not (fx= role (FLASH-RO-ROLE-ALIENFS-RESV)))
+               (extent-wp-disjoint-p off sz wlo whi)))))
 
   ;; True iff two regions have disjoint byte extents (overflow-safe subtractive comparison).
   (def- regions-disjoint-p ((a FlashRoRegion) (b FlashRoRegion)) -> bool
@@ -160,12 +181,22 @@
         (fx<= as (fx- bo ao))
         (fx<= bs (fx- ao bo)))))
 
-  ;; True iff region a conflicts with any region in bs (overlap, duplicate part-id or duplicate role+slot-idx).
+  ;; True iff an ALIENFS-STORE reservation in (a, b) overlaps the other region's write-protection range.
+  (def- resv-wp-conflict-p ((a FlashRoRegion) (b FlashRoRegion)) -> bool
+    (or (and (fx= (flashroregion-role a) (FLASH-RO-ROLE-ALIENFS-RESV))
+             (not (extent-wp-disjoint-p (flashroregion-offset a) (flashroregion-size a)
+                                        (flashroregion-wp-lo b) (flashroregion-wp-hi b))))
+        (and (fx= (flashroregion-role b) (FLASH-RO-ROLE-ALIENFS-RESV))
+             (not (extent-wp-disjoint-p (flashroregion-offset b) (flashroregion-size b)
+                                        (flashroregion-wp-lo a) (flashroregion-wp-hi a))))))
+
+  ;; True iff region a conflicts with any region in bs (overlap, WP overlap, duplicate part-id or slot-idx).
   (def- region-conflicts-p ((a FlashRoRegion) (bs (list FlashRoRegion))) -> bool
     (if (null bs)
       nil
       (let ((b (car bs)))
         (if (or (not (regions-disjoint-p a b))
+                (resv-wp-conflict-p a b)
                 (fx= (flashroregion-part-id a) (flashroregion-part-id b))
                 (and (fx= (flashroregion-role a) (flashroregion-role b))
                      (not (fx= (flashroregion-role a) (FLASH-RO-ROLE-ALIENFS-RESV)))
@@ -267,9 +298,44 @@
               (d1 (flashrodev-with-lock dev lk2)))
          (make-flashrostep d1 (ht/drvstep-ops cs) nil (core/hal-ok (ht/DvNone) 0))))))
 
-  ;; Begin a validated read from a board-map region of role and slot-idx under the single-bus-owner lock.
-  (def- read-role-begin ((dev FlashRoDev) (role i64) (owner-kind i64) (slot-idx i64)
-                         (off i64) (rlen i64)) -> FlashRoStep
+  ;; Wrap a validated FlashRoDev in a single affine linear bus-owner handle.
+  (def flash-ro-bus-init ((dev FlashRoDev)) -> FlashRoBus
+    (vec dev nil t (core/hal-ok (ht/DvNone) 0)))
+
+  ;; Borrow the current FlashRoDev snapshot from a linear bus handle.
+  (def flash-ro-bus-dev ((bus (&vec any))) -> FlashRoDev
+    (at bus 0))
+
+  ;; Borrow the pending BusOps emitted by the most recent bus operation.
+  (def flash-ro-bus-ops ((bus (&vec any))) -> (list ht/BusOp)
+    (at bus 1))
+
+  ;; True iff the most recent bus operation terminated (or refused).
+  (def flash-ro-bus-done ((bus (&vec any))) -> bool
+    (at bus 2))
+
+  ;; Borrow the DevOutcome of the most recent bus operation.
+  (def flash-ro-bus-out ((bus (&vec any))) -> ht/DevOutcome
+    (at bus 3))
+
+  ;; True iff the single-bus-owner lock is currently held (active or retiring cleanup).
+  (def flash-ro-bus-locked-p ((bus (&vec any))) -> bool
+    (flash-ro-locked-p (at bus 0)))
+
+  ;; True iff a cancelled transfer is awaiting verified bus cleanup before ownership can clear.
+  (def flash-ro-bus-retiring-p ((bus (&vec any))) -> bool
+    (flashbuslock-retiring (flashrodev-lock (at bus 0))))
+
+  ;; Write a FlashRoStep result into affine bus handle bus in place.
+  (def- bus-store-step ((bus FlashRoBus) (st FlashRoStep)) -> FlashRoBus
+    (let* (((b1 FlashRoBus) (vec-set bus 0 (flashrostep-dev st)))
+           ((b2 FlashRoBus) (vec-set b1 1 (flashrostep-ops st)))
+           ((b3 FlashRoBus) (vec-set b2 2 (flashrostep-done st))))
+      (vec-set b3 3 (flashrostep-out st))))
+
+  ;; Begin a validated read from a board-map region of role and slot-idx under the linear bus owner.
+  (def- read-role-begin-step ((dev FlashRoDev) (role i64) (owner-kind i64) (slot-idx i64)
+                              (off i64) (rlen i64) (checked bool) (reg core/HalReg) (tk i64)) -> FlashRoStep
     (let ((chip (flashrodev-chip dev))
           (cwhy (flash-ro-chip-check (flashrodev-chip dev))))
       (cond
@@ -280,9 +346,9 @@
         (t
          (match (flash-ro-find-region dev role slot-idx)
            ((res/None) (make-flashrostep dev nil t (core/hal-err 1 "ERR_ENOENT" 0)))
-           ((res/Some reg)
-            (let ((rsz (flashroregion-size reg))
-                  (roff (flashroregion-offset reg)))
+           ((res/Some r)
+            (let ((rsz (flashroregion-size r))
+                  (roff (flashroregion-offset r)))
               (cond
                 ((or (fx< off 0) (fx<= rlen 0) (fx> rlen rsz) (fx> off (fx- rsz rlen)))
                  (make-flashrostep dev nil t (core/hal-err 1 "ERR_ARG" 0)))
@@ -294,69 +360,116 @@
                  (let* ((abs-off (fx+ roff off))
                         (req-id (flashrodev-next-req dev))
                         (st0 (funcall (ht/flashchip-read-begin chip) abs-off rlen))
-                        (lk (make-flashbuslock t owner-kind req-id (flashroregion-part-id reg)
+                        (lk (make-flashbuslock t nil owner-kind req-id (flashroregion-part-id r)
                                                abs-off rlen st0 nil))
                         (d1 (flashrodev-with-next-req (flashrodev-with-lock dev lk) (fx+ req-id 1)))
-                        (cs (funcall (ht/flashchip-step chip) st0 (ht/EvStart))))
+                        (cs (if checked
+                              (core/hal-drive reg (flashrodev-dev-id dev) tk (ht/flashchip-step chip)
+                                              st0 (ht/EvStart))
+                              (funcall (ht/flashchip-step chip) st0 (ht/EvStart)))))
                    (apply-chip-step d1 lk cs)))))))))))
 
+  ;; Placeholder empty HalReg used only when checked=nil in read-role-begin-step.
+  (def- dummy-reg () -> core/HalReg
+    (core/hal-reg-empty 1 1 1 1 1))
+
   ;; Begin a boot-slot-read (SPINE-9(o)) at slot-idx, byte offset off and length rlen.
-  (def boot-slot-read-begin ((dev FlashRoDev) (slot-idx i64) (off i64) (rlen i64)) -> FlashRoStep
-    (read-role-begin dev (FLASH-RO-ROLE-BOOT-SLOT) (FLASH-RO-OWNER-BOOT-SLOT) slot-idx off rlen))
+  (def boot-slot-read-begin ((bus FlashRoBus) (slot-idx i64) (off i64) (rlen i64)) -> FlashRoBus
+    (let ((st (read-role-begin-step (at bus 0) (FLASH-RO-ROLE-BOOT-SLOT) (FLASH-RO-OWNER-BOOT-SLOT)
+                                    slot-idx off rlen nil (dummy-reg) 0)))
+      (bus-store-step bus st)))
 
   ;; Begin a signed-image read at slot-idx, byte offset off and length rlen.
-  (def signed-image-read-begin ((dev FlashRoDev) (slot-idx i64) (off i64) (rlen i64)) -> FlashRoStep
-    (read-role-begin dev (FLASH-RO-ROLE-SIGNED-IMAGE) (FLASH-RO-OWNER-SIGNED-IMAGE) slot-idx off rlen))
+  (def signed-image-read-begin ((bus FlashRoBus) (slot-idx i64) (off i64) (rlen i64)) -> FlashRoBus
+    (let ((st (read-role-begin-step (at bus 0) (FLASH-RO-ROLE-SIGNED-IMAGE) (FLASH-RO-OWNER-SIGNED-IMAGE)
+                                    slot-idx off rlen nil (dummy-reg) 0)))
+      (bus-store-step bus st)))
+
+  ;; Begin a boot-slot-read driving EvStart through core/hal-drive under HalReg reg and ticket tk.
+  (def boot-slot-read-begin-checked ((reg core/HalReg) (tk i64) (bus FlashRoBus)
+                                     (slot-idx i64) (off i64) (rlen i64)) -> FlashRoBus
+    (let ((st (read-role-begin-step (at bus 0) (FLASH-RO-ROLE-BOOT-SLOT) (FLASH-RO-OWNER-BOOT-SLOT)
+                                    slot-idx off rlen t reg tk)))
+      (bus-store-step bus st)))
+
+  ;; Begin a signed-image read driving EvStart through core/hal-drive under HalReg reg and ticket tk.
+  (def signed-image-read-begin-checked ((reg core/HalReg) (tk i64) (bus FlashRoBus)
+                                        (slot-idx i64) (off i64) (rlen i64)) -> FlashRoBus
+    (let ((st (read-role-begin-step (at bus 0) (FLASH-RO-ROLE-SIGNED-IMAGE) (FLASH-RO-OWNER-SIGNED-IMAGE)
+                                    slot-idx off rlen t reg tk)))
+      (bus-store-step bus st)))
 
   ;; Advance an active read-only raw-flash operation by one DevEvent.
-  (def flash-ro-step ((dev FlashRoDev) (ev ht/DevEvent)) -> FlashRoStep
-    (let ((lk (flashrodev-lock dev))
-          (chip (flashrodev-chip dev)))
-      (cond
-        ((not (flashbuslock-locked lk))
-         (make-flashrostep dev nil t (core/hal-err 1 "ERR_STATE" 0)))
-        ((not (ht/dev-event-valid-p ev))
-         (finish-read dev (flashbuslock-rlen lk) (core/hal-err 1 "ERR_STATE" 0)))
-        (t
-         (let ((cs (funcall (ht/flashchip-step chip) (flashbuslock-drv-state lk) ev)))
-           (apply-chip-step dev lk cs))))))
+  (def flash-ro-step ((bus FlashRoBus) (ev ht/DevEvent)) -> FlashRoBus
+    (let* ((dev (at bus 0))
+           (lk (flashrodev-lock dev))
+           (chip (flashrodev-chip dev))
+           (st (cond
+                 ((or (not (flashbuslock-locked lk)) (flashbuslock-retiring lk))
+                  (make-flashrostep dev nil t (core/hal-err 1 "ERR_STATE" 0)))
+                 ((not (ht/dev-event-valid-p ev))
+                  (finish-read dev (flashbuslock-rlen lk) (core/hal-err 1 "ERR_STATE" 0)))
+                 (t
+                  (let ((cs (funcall (ht/flashchip-step chip) (flashbuslock-drv-state lk) ev)))
+                    (apply-chip-step dev lk cs))))))
+      (bus-store-step bus st)))
 
   ;; Advance an active read-only raw-flash operation through core/hal-drive under reservation ticket tk.
-  (def flash-ro-step-checked ((reg core/HalReg) (tk i64) (dev FlashRoDev) (ev ht/DevEvent)) -> FlashRoStep
-    (let ((lk (flashrodev-lock dev))
-          (chip (flashrodev-chip dev)))
-      (cond
-        ((not (flashbuslock-locked lk))
-         (make-flashrostep dev nil t (core/hal-err 1 "ERR_STATE" 0)))
-        (t
-         (let ((cs (core/hal-drive reg (flashrodev-dev-id dev) tk (ht/flashchip-step chip)
-                                   (flashbuslock-drv-state lk) ev)))
-           (apply-chip-step dev lk cs))))))
+  (def flash-ro-step-checked ((reg core/HalReg) (tk i64) (bus FlashRoBus) (ev ht/DevEvent)) -> FlashRoBus
+    (let* ((dev (at bus 0))
+           (lk (flashrodev-lock dev))
+           (chip (flashrodev-chip dev))
+           (st (cond
+                 ((or (not (flashbuslock-locked lk)) (flashbuslock-retiring lk))
+                  (make-flashrostep dev nil t (core/hal-err 1 "ERR_STATE" 0)))
+                 (t
+                  (let ((cs (core/hal-drive reg (flashrodev-dev-id dev) tk (ht/flashchip-step chip)
+                                            (flashbuslock-drv-state lk) ev)))
+                    (apply-chip-step dev lk cs))))))
+      (bus-store-step bus st)))
 
-  ;; Cancel an active read, releasing the single-bus-owner lock with a clean read failure.
-  (def flash-ro-cancel ((dev FlashRoDev)) -> FlashRoStep
-    (if (not (flash-ro-locked-p dev))
-      (make-flashrostep dev nil t (core/hal-err 1 "ERR_STATE" 0))
-      (make-flashrostep (flashrodev-with-lock dev (idle-lock)) nil t (core/hal-err 1 "ERR_DEV_FAULT" 0))))
+  ;; Cancel an active read, marking it retiring WITHOUT clearing bus ownership until verified cleanup.
+  (def flash-ro-cancel ((bus FlashRoBus)) -> FlashRoBus
+    (let* ((dev (at bus 0))
+           (lk (flashrodev-lock dev))
+           (st (if (not (flashbuslock-locked lk))
+                 (make-flashrostep dev nil t (core/hal-err 1 "ERR_STATE" 0))
+                 (let ((d1 (flashrodev-with-lock dev (flashbuslock-with-retiring lk t))))
+                   (make-flashrostep d1 nil nil (core/hal-err 1 "ERR_DEV_FAULT" 0))))))
+      (bus-store-step bus st)))
+
+  ;; Retire a cancelled transfer once bus cleanup is verified (verified=nil retains ownership).
+  (def flash-ro-retire-cleanup ((bus FlashRoBus) (verified bool)) -> FlashRoBus
+    (let* ((dev (at bus 0))
+           (lk (flashrodev-lock dev))
+           (st (cond
+                 ((or (not (flashbuslock-locked lk)) (not (flashbuslock-retiring lk)))
+                  (make-flashrostep dev nil t (core/hal-err 1 "ERR_STATE" 0)))
+                 ((not verified)
+                  (make-flashrostep dev nil nil (core/hal-err 1 "ERR_STATE" 0)))
+                 (t
+                  (make-flashrostep (flashrodev-with-lock dev (idle-lock)) nil t
+                                    (core/hal-err 1 "ERR_DEV_FAULT" 0))))))
+      (bus-store-step bus st)))
 
   ;; Bounded step loop driving an active read against a pure bus evaluator bus-fn.
-  (def- drive-read-loop ((step FlashRoStep) (bus-fn (fn ((list ht/BusOp) i64) ht/DevEvent))
-                         (iter i64)) -> FlashRoStep
+  (def- drive-read-loop ((bus FlashRoBus) (bus-fn (fn ((list ht/BusOp) i64) ht/DevEvent))
+                         (iter i64)) -> FlashRoBus
     (cond
-      ((flashrostep-done step) step)
+      ((at bus 2) bus)
       ((fx>= iter (FLASH-RO-MAX-STEPS))
-       (flash-ro-cancel (flashrostep-dev step)))
+       (flash-ro-cancel bus))
       (t
-       (let* ((ev (funcall bus-fn (flashrostep-ops step) iter))
-              (nxt (flash-ro-step (flashrostep-dev step) ev)))
+       (let* ((ev (funcall bus-fn (at bus 1) iter))
+              ((nxt FlashRoBus) (flash-ro-step bus ev)))
          (drive-read-loop nxt bus-fn (fx+ iter 1))))))
 
   ;; Synchronous boot-slot-read (SPINE-9(o)) over a pure bus evaluator function.
-  (def boot-slot-read ((dev FlashRoDev) (slot-idx i64) (off i64) (rlen i64)
-                       (bus-fn (fn ((list ht/BusOp) i64) ht/DevEvent))) -> FlashRoStep
-    (drive-read-loop (boot-slot-read-begin dev slot-idx off rlen) bus-fn 0))
+  (def boot-slot-read ((bus FlashRoBus) (slot-idx i64) (off i64) (rlen i64)
+                       (bus-fn (fn ((list ht/BusOp) i64) ht/DevEvent))) -> FlashRoBus
+    (drive-read-loop (boot-slot-read-begin bus slot-idx off rlen) bus-fn 0))
 
   ;; Synchronous signed-image read over a pure bus evaluator function.
-  (def signed-image-read ((dev FlashRoDev) (slot-idx i64) (off i64) (rlen i64)
-                          (bus-fn (fn ((list ht/BusOp) i64) ht/DevEvent))) -> FlashRoStep
-    (drive-read-loop (signed-image-read-begin dev slot-idx off rlen) bus-fn 0)))
+  (def signed-image-read ((bus FlashRoBus) (slot-idx i64) (off i64) (rlen i64)
+                          (bus-fn (fn ((list ht/BusOp) i64) ht/DevEvent))) -> FlashRoBus
+    (drive-read-loop (signed-image-read-begin bus slot-idx off rlen) bus-fn 0)))

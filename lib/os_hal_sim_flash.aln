@@ -39,19 +39,20 @@
     ActiveErase make-activeerase activeerase-p activeerase-active activeerase-blk activeerase-phase
     activeerase-etok activeerase-agen activeerase-issued
     ActiveFlush make-activeflush activeflush-p activeflush-frontier activeflush-agen
-    activeflush-issued activeflush-cmd-free
+    activeflush-waited activeflush-issued activeflush-cmd-free activeflush-covered-outs
     RamFs make-ramfs ramfs-p ramfs-media-id ramfs-part-id ramfs-geom ramfs-attach-gen
-    ramfs-inc-lo ramfs-inc-hi ramfs-bound-mtok ramfs-mounted-ro ramfs-mounted-rw ramfs-rw-gen
+    ramfs-inc-lo ramfs-inc-hi ramfs-bound-mtok ramfs-mounted-ro ramfs-ro-open-gen
+    ramfs-mounted-rw ramfs-rw-gen
     ramfs-pending ramfs-erase-state ramfs-flush-state ramfs-ecc-corr-count ramfs-power-fail
     ramfs-media-writes ramfs-flush-cmds
     RamFsRes make-ramfsres ramfsres-p ramfsres-fs ramfsres-out ramfsres-etok ramfsres-report
     ramfs-geom-ok-p ramfs-ctrl-qualifies-p ramfs-init ramfs-attachment-generation
     ramfs-open-ro ramfs-promote-rw ramfs-unmount ramfs-bump-generation ramfs-publish-authority
     ramfs-open-raw ramfs-set-power-fail ramfs-set-blk-ecc
-    ramfs-is-range-blank ramfs-read ramfs-write-begin ramfs-write ramfs-write-key-block
-    ramfs-fail-pending-write ramfs-erase-begin ramfs-erase-step ramfs-erase
+    ramfs-is-range-blank ramfs-is-range-blank-checked ramfs-read ramfs-write-begin ramfs-write
+    ramfs-write-key-block ramfs-fail-pending-write ramfs-erase-begin ramfs-erase-step ramfs-erase
     ramfs-erase-completed ramfs-wipe-physical-p
-    ramfs-flush-begin ramfs-flush-issue ramfs-flush-complete ramfs-flush
+    ramfs-flush-begin ramfs-flush-wait ramfs-flush-issue ramfs-flush-complete ramfs-flush
     ramfs-power-cut ramfs-erase-evidence-ok-p ramfs-durable-block)
 
   (import result :as res)
@@ -361,18 +362,19 @@
   (struct ActiveErase
     (active bool) (blk i64) (phase i64) (etok EraseTok) (agen i64) (issued bool))
 
-  ;; In-flight flush frontier state.
+  ;; In-flight flush frontier state (separated wait -> issue -> complete).
   (struct ActiveFlush
-    (active bool) (frontier i64) (agen i64) (issued bool) (cmd-free bool))
+    (active bool) (frontier i64) (agen i64) (waited bool) (issued bool)
+    (cmd-free bool) (covered-outs (list ht/DevOutcome)))
 
   ;; Full Section 6.5 RAM FsBackend state.
   (struct RamFs
     (media-id str) (part-id i64) (geom FsGeom)
     (attach-gen i64) (inc-lo i64) (inc-hi i64) (next-eseq i64) (next-wseq i64)
-    (bound-mtok i64) (mounted-ro bool) (mounted-rw bool) (rw-gen i64)
+    (bound-mtok i64) (mounted-ro bool) (ro-open-gen i64) (mounted-rw bool) (rw-gen i64)
     (durable-blks (map i64 str)) (unit-erased (map i64 bool))
     (pending (list RamWrite)) (erase-state ActiveErase) (flush-state ActiveFlush)
-    (completed-erases (map i64 bool)) (blk-ecc (map i64 i64)) (ecc-corr-count i64)
+    (completed-erases (map i64 (vec i64))) (blk-ecc (map i64 i64)) (ecc-corr-count i64)
     (power-fail bool) (media-writes i64) (flush-cmds i64))
 
   ;; Unified result record for RamFs operations.
@@ -397,7 +399,7 @@
 
   ;; Idle active flush record.
   (def- idle-flush () -> ActiveFlush
-    (make-activeflush nil 0 0 nil t))
+    (make-activeflush nil 0 0 nil nil t nil))
 
   ;; Empty FlushReport placeholder for non-flush calls.
   (def- empty-frep () -> core/FlushReport
@@ -459,7 +461,22 @@
         ((fx= sev (FS-EV-ATOMIC-UNIT)) (fx= (fxand cm (FS-CTRL-ATOMIC-UNIT)) (FS-CTRL-ATOMIC-UNIT)))
         (t nil))))
 
-  ;; Construct a fresh RAM FsBackend with all blocks initially erased (0xFF).
+  ;; Mix a 52-bit non-zero hash over string bytes into acc for attachment incarnation binding.
+  (def- mix-str-52 ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s))
+      acc
+      (let ((nxt (fxand (fx+ (fx* acc 131) (fx+ (byte s i) 17)) 4503599627370495)))
+        (mix-str-52 s (fx+ i 1) nxt))))
+
+  ;; Derive a fresh non-zero 52-bit incarnation half bound to media-id, part-id, geometry and seed.
+  (def- derive-inc-half ((media-id str) (part-id i64) (g FsGeom) (seed i64) (salt i64)) -> i64
+    (let* ((h0 (mix-str-52 media-id 0 (fxxor seed salt)))
+           (h1 (fxand (fx+ (fx* h0 65537) (fx* part-id 257)) 4503599627370495))
+           (h2 (fxand (fx+ (fx* h1 31) (fx+ (fsgeom-erase-blk g) (fsgeom-usable-bytes g)))
+                      4503599627370495)))
+      (fxor 1 h2)))
+
+  ;; Construct a fresh RAM FsBackend with all blocks initially erased (0xFF) and a fresh incarnation.
   (def ramfs-init ((media-id str) (part-id i64) (g FsGeom) (inc-lo i64) (inc-hi i64))
       -> (res/Result RamFs str)
     (cond
@@ -467,8 +484,11 @@
       ((not (id52-p part-id)) (res/Err "ERR_ARG"))
       ((not (and (id52-p inc-lo) (id52-p inc-hi))) (res/Err "ERR_ARG"))
       ((not (ramfs-geom-ok-p g)) (res/Err "ERR_ARG"))
-      (t (res/Ok (make-ramfs media-id part-id g 1 inc-lo inc-hi 1 1 0 nil nil 0
-                             (map) (map) nil (idle-erase) (idle-flush) (map) (map) 0 nil 0 0)))))
+      (t
+       (let ((ilo (derive-inc-half media-id part-id g inc-lo 104729))
+             (ihi (derive-inc-half media-id part-id g inc-hi 1299709)))
+         (res/Ok (make-ramfs media-id part-id g 1 ilo ihi 1 1 0 nil 0 nil 0
+                             (map) (map) nil (idle-erase) (idle-flush) (map) (map) 0 nil 0 0))))))
 
   ;; Current attachment generation (Rule 10).
   (def ramfs-attachment-generation ((fs RamFs)) -> i64
@@ -483,7 +503,7 @@
   (def- num-blocks ((fs RamFs)) -> i64
     (fx/ (fsgeom-usable-bytes (ramfs-geom fs)) (fsgeom-erase-blk (ramfs-geom fs))))
 
-  ;; Rule 10: open-ro(mtok) acquires the exclusive media token with zero media writes.
+  ;; Rule 10: open-ro(mtok) acquires the exclusive media token and binds ro-open-gen with zero media writes.
   (def ramfs-open-ro ((fs RamFs) (mtok i64)) -> RamFsRes
     (cond
       ((not (id52-p mtok)) (rres fs (core/hal-err 1 "ERR_ARG" 0)))
@@ -492,14 +512,19 @@
       (t
        (let* ((f1 (ramfs-with-bound-mtok fs mtok))
               (f2 (ramfs-with-mounted-ro f1 t))
-              (f3 (ramfs-with-mounted-rw f2 nil)))
-         (rres f3 (core/hal-ok (ht/DvInt (ramfs-attach-gen f3)) 0))))))
+              (f3 (ramfs-with-ro-open-gen f2 (ramfs-attach-gen f2)))
+              (f4 (ramfs-with-mounted-rw f3 nil))
+              (f5 (ramfs-with-rw-gen f4 0)))
+         (rres f5 (core/hal-ok (ht/DvInt (ramfs-attach-gen f5)) 0))))))
 
-  ;; Rule 10 & 12: promote-rw(mtok, exp-gen) re-checks token and attachment-generation with zero writes
-  ;; on ERR_STALE, and refuses with ERR_KIND if the controller does not qualify the signed evidence class.
+  ;; Rule 10 & 12: promote-rw(mtok, exp-gen) requires a live open-ro witness at the current generation,
+  ;; re-checks token and attachment-generation with zero writes on ERR_STALE, and refuses ERR_KIND if
+  ;; the controller does not qualify the signed evidence class.
   (def ramfs-promote-rw ((fs RamFs) (mtok i64) (exp-gen i64)) -> RamFsRes
     (cond
-      ((or (not (ramfs-mounted-ro fs)) (not (fx= (ramfs-bound-mtok fs) mtok))
+      ((or (not (ramfs-mounted-ro fs))
+           (not (fx= (ramfs-ro-open-gen fs) (ramfs-attach-gen fs)))
+           (not (fx= (ramfs-bound-mtok fs) mtok))
            (not (fx= exp-gen (ramfs-attach-gen fs))))
        (rres fs (core/hal-err 1 "ERR_STALE" 0)))
       ((not (ramfs-ctrl-qualifies-p (ramfs-geom fs)))
@@ -515,9 +540,10 @@
       (rres fs (core/hal-err 1 "ERR_STALE" 0))
       (let* ((f1 (ramfs-with-bound-mtok fs 0))
              (f2 (ramfs-with-mounted-ro f1 nil))
-             (f3 (ramfs-with-mounted-rw f2 nil))
-             (f4 (ramfs-with-rw-gen f3 0)))
-        (rres f4 (core/hal-ok (ht/DvNone) 0)))))
+             (f3 (ramfs-with-ro-open-gen f2 0))
+             (f4 (ramfs-with-mounted-rw f3 nil))
+             (f5 (ramfs-with-rw-gen f4 0)))
+        (rres f5 (core/hal-ok (ht/DvNone) 0)))))
 
   ;; Mark all pending writes from ended generation as DevErrIndeterminate.
   (def- fail-gen-writes ((ws (list RamWrite)) (acc (list RamWrite))) -> (list RamWrite)
@@ -529,14 +555,21 @@
                    w)))
         (fail-gen-writes (cdr ws) (cons w1 acc)))))
 
-  ;; Rule 10: reset, respawn or quarantine bumps attachment-generation(), ends the writable mount,
-  ;; turns in-flight writes/erases indeterminate, and keeps bound-mtok held for re-mount.
+  ;; Rule 10: reset, respawn or quarantine bumps attachment-generation(), invalidates the read-only
+  ;; promotion witness and writable mount while retaining bound-mtok, turns pending writes indeterminate,
+  ;; keeps any active erase intact so its next step reports DevErrIndeterminate ERR_STALE, and draws a
+  ;; fresh erase-token incarnation.
   (def ramfs-bump-generation ((fs RamFs)) -> RamFs
-    (let* ((f1 (ramfs-with-attach-gen fs (fx+ (ramfs-attach-gen fs) 1)))
-           (f2 (ramfs-with-mounted-rw f1 nil))
-           (f3 (ramfs-with-pending f2 (fail-gen-writes (ramfs-pending f2) nil)))
-           (f4 (ramfs-with-erase-state f3 (idle-erase))))
-      f4))
+    (let* ((ngen (fx+ (ramfs-attach-gen fs) 1))
+           (f1 (ramfs-with-attach-gen fs ngen))
+           (f2 (ramfs-with-mounted-ro f1 nil))
+           (f3 (ramfs-with-ro-open-gen f2 0))
+           (f4 (ramfs-with-mounted-rw f3 nil))
+           (f5 (ramfs-with-rw-gen f4 0))
+           (f6 (ramfs-with-pending f5 (fail-gen-writes (ramfs-pending f5) nil)))
+           (f7 (ramfs-with-inc-lo f6 (fxor 1 (fxand (fx+ (ramfs-inc-lo f6) 13) 4503599627370495))))
+           (f8 (ramfs-with-inc-hi f7 (fxor 1 (fxand (fx+ (ramfs-inc-hi f7) 29) 4503599627370495)))))
+      (ramfs-with-completed-erases f8 (map))))
 
   ;; Rule 10: authority publication re-checks promoted-gen against live attachment-generation().
   (def ramfs-publish-authority ((fs RamFs) (promoted-gen i64)) -> RamFsRes
@@ -624,21 +657,39 @@
                (eo (fx* (activeerase-blk ae) eb)))
           (and (fx< off (fx+ eo eb)) (fx< eo (fx+ off rlen)))))))
 
-  ;; Rule 2: is-range-blank reports true iff all bytes in [off, off + rlen) read back 0xFF
-  ;; and no command is in flight to that range on the current attachment.
-  (def ramfs-is-range-blank ((fs RamFs) (off i64) (rlen i64)) -> bool
-    (and (range-in-bounds-p fs off rlen)
-         (not (pending-overlaps-p (ramfs-pending fs) (ramfs-attach-gen fs) off rlen))
-         (not (erase-overlaps-p fs off rlen))
-         (let ((bs (read-visible-loop fs off rlen "")))
-           (all-byte-p bs 0 (len bs) 255))))
-
   ;; Worst ECC class across erase blocks [b0..b1].
   (def- worst-blk-ecc ((fs RamFs) (b i64) (b1 i64) (worst i64)) -> i64
     (if (fx> b b1)
       worst
       (let ((ec (get-or (ramfs-blk-ecc fs) b 0)))
         (worst-blk-ecc fs (fx+ b 1) b1 (if (fx> ec worst) ec worst)))))
+
+  ;; Rule 2: is-range-blank reports true iff all bytes in [off, off + rlen) read back 0xFF, no command
+  ;; is in flight to that range on the current attachment, and no block has uncorrectable ECC (fail-closed).
+  (def ramfs-is-range-blank ((fs RamFs) (off i64) (rlen i64)) -> bool
+    (if (not (range-in-bounds-p fs off rlen))
+      nil
+      (let* ((eb (fsgeom-erase-blk (ramfs-geom fs)))
+             (b0 (fx/ off eb))
+             (b1 (fx/ (fx+ off (fx- rlen 1)) eb))
+             (ec (worst-blk-ecc fs b0 b1 0)))
+        (and (not (fx= ec 3))
+             (not (pending-overlaps-p (ramfs-pending fs) (ramfs-attach-gen fs) off rlen))
+             (not (erase-overlaps-p fs off rlen))
+             (let ((bs (read-visible-loop fs off rlen "")))
+               (all-byte-p bs 0 (len bs) 255))))))
+
+  ;; Rule 2 & 6: checked blank probe returning DevErrClean ERR_DEV_FAULT (diag=3) on uncorrectable ECC.
+  (def ramfs-is-range-blank-checked ((fs RamFs) (off i64) (rlen i64)) -> RamFsRes
+    (if (not (range-in-bounds-p fs off rlen))
+      (rres fs (core/hal-err 1 "ERR_ARG" 0))
+      (let* ((eb (fsgeom-erase-blk (ramfs-geom fs)))
+             (b0 (fx/ off eb))
+             (b1 (fx/ (fx+ off (fx- rlen 1)) eb))
+             (ec (worst-blk-ecc fs b0 b1 0)))
+        (if (fx= ec 3)
+          (rres fs (core/hal-project-root23 3 t nil "" (ht/DvNone) 3))
+          (rres fs (core/hal-ok (ht/DvInt (if (ramfs-is-range-blank fs off rlen) 1 0)) ec))))))
 
   ;; Rule 6 & 9: read bytes from mounted backend with ECC classification.
   (def ramfs-read ((fs RamFs) (mtok i64) (off i64) (rlen i64)) -> RamFsRes
@@ -741,39 +792,49 @@
                    w)))
         (mark-pending-loop (cdr ws) wseq indet (cons w1 acc)))))
 
-  ;; True iff any undrained (pending or indeterminate) write exists for erase block blk.
-  (def- blk-has-undrained-p ((ws (list RamWrite)) (blk i64)) -> bool
+  ;; True iff any undrained (pending or indeterminate) write in generation agen exists for block blk.
+  (def- blk-has-undrained-p ((ws (list RamWrite)) (agen i64) (blk i64)) -> bool
     (if (null ws)
       nil
       (let ((w (car ws)))
-        (if (and (fx= (ramwrite-blk w) blk)
+        (if (and (fx= (ramwrite-agen w) agen)
+                 (fx= (ramwrite-blk w) blk)
                  (or (fx= (ramwrite-wstate w) (FS-WSTATE-PENDING))
                      (fx= (ramwrite-wstate w) (FS-WSTATE-INDET-ERR))))
           t
-          (blk-has-undrained-p (cdr ws) blk)))))
+          (blk-has-undrained-p (cdr ws) agen blk)))))
 
-  ;; Rules 2, 3, 11: begin an exclusive erase (TWO-PHASE or ATOMIC-UNIT-WRITE) on blk,
-  ;; refusing if an earlier write to blk is undrained or another erase is active, returning a unique EraseTok.
+  ;; Rules 2, 3, 11: begin an exclusive erase (TWO-PHASE or ATOMIC-UNIT-WRITE) on blk, immediately
+  ;; invalidating unit-erased for every unit of blk before any media mutation, refusing if an earlier
+  ;; write to blk in this generation is undrained or another erase is active, returning a unique EraseTok.
   (def ramfs-erase-begin ((fs RamFs) (mtok i64) (blk i64)) -> RamFsRes
     (cond
       ((not (rw-live-p fs mtok)) (rres fs (core/hal-err 1 "ERR_STALE" 0)))
       ((ramfs-power-fail fs) (rres fs (core/hal-project-root23 1 nil nil "ERR_DEV_FAULT" (ht/DvNone) 0)))
       ((or (fx< blk 0) (fx>= blk (num-blocks fs))) (rres fs (core/hal-err 1 "ERR_ARG" 0)))
       ((activeerase-active (ramfs-erase-state fs)) (rres fs (core/hal-err 1 "ERR_STATE" 0)))
-      ((blk-has-undrained-p (ramfs-pending fs) blk) (rres fs (core/hal-err 1 "ERR_STATE" 0)))
+      ((blk-has-undrained-p (ramfs-pending fs) (ramfs-attach-gen fs) blk)
+       (rres fs (core/hal-err 1 "ERR_STATE" 0)))
       (t
-       (let* ((eseq (ramfs-next-eseq fs))
+       (let* ((g (ramfs-geom fs))
+              (eb (fsgeom-erase-blk g))
+              (pu (fsgeom-prog-unit g))
+              (u0 (fx/ (fx* blk eb) pu))
+              (u1 (fx+ u0 (fx/ eb pu)))
+              (ue1 (mark-units (ramfs-unit-erased fs) u0 u1 nil))
+              (eseq (ramfs-next-eseq fs))
               (et (make-erasetok (ramfs-inc-lo fs) (ramfs-inc-hi fs) eseq))
-              (ph (if (fx= (fsgeom-signed-ev (ramfs-geom fs)) (FS-EV-TWO-PHASE))
+              (ph (if (fx= (fsgeom-signed-ev g) (FS-EV-TWO-PHASE))
                     (FS-ERASE-ZERO-PASS)
                     (FS-ERASE-FF-PASS)))
               (ae (make-activeerase t blk ph et (ramfs-attach-gen fs) t))
-              (f1 (ramfs-with-erase-state (ramfs-with-next-eseq fs (fx+ eseq 1)) ae))
+              (f0 (ramfs-with-unit-erased fs ue1))
+              (f1 (ramfs-with-erase-state (ramfs-with-next-eseq f0 (fx+ eseq 1)) ae))
               (f2 (ramfs-with-media-writes f1 (fx+ (ramfs-media-writes f1) 1))))
          (make-ramfsres f2 (core/hal-ok (ht/DvInt eseq) 0) et (empty-frep))))))
 
   ;; Advance an active erase by one phase (TWO-PHASE: ZERO-PASS -> ZERO-FLUSHED -> FF-PASS -> DONE;
-  ;; ATOMIC-UNIT-WRITE: single atomic step -> DONE).
+  ;; ATOMIC-UNIT-WRITE: single atomic step -> DONE). Restores unit-erased ONLY on clean completion.
   (def ramfs-erase-step ((fs RamFs)) -> RamFsRes
     (let ((ae (ramfs-erase-state fs))
           (g (ramfs-geom fs)))
@@ -805,9 +866,10 @@
              (t
               (let* ((u0 (fx/ (fx* blk eb) pu))
                      (u1 (fx+ u0 (fx/ eb pu)))
+                     (rec (vec (erasetok-inc-lo et) (erasetok-inc-hi et) blk))
                      (f1 (ramfs-with-durable-blks fs (put (ramfs-durable-blks fs) blk (fill-bytes 255 eb))))
                      (f2 (ramfs-with-unit-erased f1 (mark-units (ramfs-unit-erased f1) u0 u1 t)))
-                     (f3 (ramfs-with-completed-erases f2 (put (ramfs-completed-erases f2) (erasetok-seq et) t)))
+                     (f3 (ramfs-with-completed-erases f2 (put (ramfs-completed-erases f2) (erasetok-seq et) rec)))
                      (f4 (ramfs-with-flush-cmds f3 (fx+ (ramfs-flush-cmds f3) 1)))
                      (f5 (ramfs-with-erase-state f4 (idle-erase))))
                 (make-ramfsres f5 (core/hal-ok (ht/DvInt (erasetok-seq et)) 0) et (empty-frep))))))))))
@@ -829,17 +891,35 @@
             r1
             (erase-drain-loop r1 (fx+ iters 1)))))))
 
+  ;; Return the erase block index recorded for completed token et in this incarnation, or -1.
+  (def- erase-completed-blk ((fs RamFs) (et EraseTok)) -> i64
+    (let ((ce (ramfs-completed-erases fs))
+          (sq (erasetok-seq et)))
+      (if (not (has ce sq))
+        -1
+        (let ((rec (get ce sq)))
+          (if (and (fx= (at rec 0) (ramfs-inc-lo fs))
+                   (fx= (at rec 1) (ramfs-inc-hi fs))
+                   (fx= (erasetok-inc-lo et) (ramfs-inc-lo fs))
+                   (fx= (erasetok-inc-hi et) (ramfs-inc-hi fs)))
+            (at rec 2)
+            -1)))))
+
   ;; Rule 11: true iff the exact erase identified by etok completed in this attachment incarnation.
   (def ramfs-erase-completed ((fs RamFs) (et EraseTok)) -> bool
-    (and (fx= (erasetok-inc-lo et) (ramfs-inc-lo fs))
-         (fx= (erasetok-inc-hi et) (ramfs-inc-hi fs))
-         (get-or (ramfs-completed-erases fs) (erasetok-seq et) nil)))
+    (fx>= (erase-completed-blk fs et) 0))
 
-  ;; Rules 10 & 11: true iff a key-slot wipe is physical (both mirror erases completed AND non-retaining media).
+  ;; Rules 10 & 11: true iff a key-slot wipe is physical: distinct completed tokens covering BOTH
+  ;; exact key-block mirrors {2, 3} in this incarnation AND non-retaining media.
   (def ramfs-wipe-physical-p ((fs RamFs) (et0 EraseTok) (et1 EraseTok)) -> bool
-    (and (ramfs-erase-completed fs et0)
-         (ramfs-erase-completed fs et1)
-         (not (fsgeom-media-retains-erased (ramfs-geom fs)))))
+    (let ((b0 (erase-completed-blk fs et0))
+          (b1 (erase-completed-blk fs et1)))
+      (and (fx>= b0 0)
+           (fx>= b1 0)
+           (not (fx= (erasetok-seq et0) (erasetok-seq et1)))
+           (or (and (fx= b0 2) (fx= b1 3))
+               (and (fx= b0 3) (fx= b1 2)))
+           (not (fsgeom-media-retains-erased (ramfs-geom fs))))))
 
   ;; Commit one pending write to durable-blks.
   (def- commit-write-durable ((fs RamFs) (w RamWrite)) -> RamFs
@@ -849,95 +929,129 @@
            (b1 (splice-bytes (ramfs-durable-block fs blk) rel (ramwrite-payload w))))
       (ramfs-with-durable-blks fs (put (ramfs-durable-blks fs) blk b1))))
 
-  ;; Drain covered writes (wseq <= frontier), returning (vec updated-fs covered-outcomes remaining-pending).
-  (def- drain-covered ((fs RamFs) (ws (list RamWrite)) (frontier i64) (pf bool) (gen-ended bool)
-                       (outs (list ht/DevOutcome)) (rem (list RamWrite))) -> (vec any)
+  ;; Drain covered writes (agen == flush-agen and wseq <= frontier), returning
+  ;; (vec updated-fs covered-outcomes remaining-pending).
+  (def- drain-covered ((fs RamFs) (ws (list RamWrite)) (agen i64) (frontier i64) (pf bool)
+                       (gen-ended bool) (outs (list ht/DevOutcome)) (rem (list RamWrite))) -> (vec any)
     (if (null ws)
       (vec fs (reverse outs) (reverse rem))
       (let ((w (car ws)))
-        (if (fx> (ramwrite-wseq w) frontier)
-          (drain-covered fs (cdr ws) frontier pf gen-ended outs (cons w rem))
-          (let ((ws-st (ramwrite-wstate w)))
-            (cond
-              ((fx= ws-st (FS-WSTATE-CLEAN-ERR))
-               (drain-covered fs (cdr ws) frontier pf gen-ended
-                              (cons (core/hal-err 1 "ERR_DEV_FAULT" 0) outs) rem))
-              ((fx= ws-st (FS-WSTATE-INDET-ERR))
-               (drain-covered fs (cdr ws) frontier pf gen-ended
-                              (cons (core/hal-err 3 "ERR_DEV_FAULT" 0) outs) rem))
-              ((or gen-ended pf)
-               (drain-covered fs (cdr ws) frontier pf gen-ended
-                              (cons (core/hal-err 3 (if gen-ended "ERR_STALE" "ERR_DEV_FAULT") 0) outs)
-                              rem))
-              (t
-               (let ((f1 (commit-write-durable fs w)))
-                 (drain-covered f1 (cdr ws) frontier pf gen-ended
-                                (cons (core/hal-ok (ht/DvNone) 0) outs) rem)))))))))
+        (cond
+          ((not (fx= (ramwrite-agen w) agen))
+           (drain-covered fs (cdr ws) agen frontier pf gen-ended outs rem))
+          ((fx> (ramwrite-wseq w) frontier)
+           (drain-covered fs (cdr ws) agen frontier pf gen-ended outs (cons w rem)))
+          (t
+           (let ((ws-st (ramwrite-wstate w)))
+             (cond
+               ((fx= ws-st (FS-WSTATE-CLEAN-ERR))
+                (drain-covered fs (cdr ws) agen frontier pf gen-ended
+                               (cons (core/hal-err 1 "ERR_DEV_FAULT" 0) outs) rem))
+               ((fx= ws-st (FS-WSTATE-INDET-ERR))
+                (drain-covered fs (cdr ws) agen frontier pf gen-ended
+                               (cons (core/hal-err 3 "ERR_DEV_FAULT" 0) outs) rem))
+               ((or gen-ended pf)
+                (drain-covered fs (cdr ws) agen frontier pf gen-ended
+                               (cons (core/hal-err 3 (if gen-ended "ERR_STALE" "ERR_DEV_FAULT") 0) outs)
+                               rem))
+               (t
+                (let ((f1 (commit-write-durable fs w)))
+                  (drain-covered f1 (cdr ws) agen frontier pf gen-ended
+                                 (cons (core/hal-ok (ht/DvNone) 0) outs) rem))))))))))
 
-  ;; True iff any pending write with wseq <= frontier exists.
-  (def- has-covered-pending-p ((ws (list RamWrite)) (frontier i64)) -> bool
+  ;; True iff any pending write in generation agen with wseq <= frontier exists.
+  (def- has-covered-pending-p ((ws (list RamWrite)) (agen i64) (frontier i64)) -> bool
     (cond
       ((null ws) nil)
-      ((and (fx<= (ramwrite-wseq (car ws)) frontier)
+      ((and (fx= (ramwrite-agen (car ws)) agen)
+            (fx<= (ramwrite-wseq (car ws)) frontier)
             (fx= (ramwrite-wstate (car ws)) (FS-WSTATE-PENDING)))
        t)
-      (t (has-covered-pending-p (cdr ws) frontier))))
+      (t (has-covered-pending-p (cdr ws) agen frontier))))
 
-  ;; Rule 5 & 8: begin a flush covering every write accepted before it (per-namespace frontier).
+  ;; Rule 5 & 8: begin a flush recording the per-namespace frontier of writes accepted before it.
   (def ramfs-flush-begin ((fs RamFs) (mtok i64)) -> RamFsRes
     (cond
       ((not (rw-live-p fs mtok)) (rres fs (core/hal-err 1 "ERR_STALE" 0)))
       ((activeflush-active (ramfs-flush-state fs)) (rres fs (core/hal-err 1 "ERR_STATE" 0)))
       (t
-       (let* ((fr (fx- (ramfs-next-wseq fs) 1))
+       (let* ((ag (ramfs-attach-gen fs))
+              (fr (fx- (ramfs-next-wseq fs) 1))
               (cfree (or (not (fsgeom-volatile-cache (ramfs-geom fs)))
-                         (not (has-covered-pending-p (ramfs-pending fs) fr))))
-              (af (make-activeflush t fr (ramfs-attach-gen fs) nil cfree))
+                         (not (has-covered-pending-p (ramfs-pending fs) ag fr))))
+              (af (make-activeflush t fr ag nil nil cfree nil))
               (f1 (ramfs-with-flush-state fs af)))
          (rres f1 (core/hal-ok (ht/DvInt fr) 0))))))
 
-  ;; Mark an active non-empty flush as having issued its FLUSH command frame to the device (Rule 8).
+  ;; Rule 5: drain all covered writes (wseq <= frontier) before FLUSH may be issued.
+  (def ramfs-flush-wait ((fs RamFs)) -> RamFsRes
+    (let ((af (ramfs-flush-state fs)))
+      (cond
+        ((not (activeflush-active af)) (rres fs (core/hal-err 1 "ERR_STATE" 0)))
+        ((activeflush-waited af)
+         (rres fs (core/hal-ok (ht/DvInt (activeflush-frontier af)) 0)))
+        (t
+         (let* ((gen-ended (not (fx= (activeflush-agen af) (ramfs-attach-gen fs))))
+                (pf (ramfs-power-fail fs))
+                (dr (drain-covered fs (ramfs-pending fs) (activeflush-agen af)
+                                   (activeflush-frontier af) pf gen-ended nil nil))
+                (cov (at dr 1))
+                (af1 (activeflush-with-covered-outs (activeflush-with-waited af t) cov))
+                (f1 (ramfs-with-flush-state (ramfs-with-pending (at dr 0) (at dr 2)) af1)))
+           (if gen-ended
+             (rres f1 (core/hal-err 3 "ERR_STALE" 0))
+             (rres f1 (core/hal-ok (ht/DvInt (activeflush-frontier af)) 0))))))))
+
+  ;; Rule 5 & 8: post FLUSH ONCE after covered writes have drained; refuses before wait and preserves
+  ;; sticky issued=t across subsequent power-fail latches.
   (def ramfs-flush-issue ((fs RamFs)) -> RamFsRes
     (let ((af (ramfs-flush-state fs)))
       (cond
         ((not (activeflush-active af)) (rres fs (core/hal-err 1 "ERR_STATE" 0)))
+        ((not (activeflush-waited af)) (rres fs (core/hal-err 1 "ERR_STATE" 0)))
+        ((activeflush-issued af)
+         (if (not (fx= (activeflush-agen af) (ramfs-attach-gen fs)))
+           (rres fs (core/hal-err 3 "ERR_STALE" 0))
+           (rres fs (core/hal-ok (ht/DvNone) 0))))
         ((not (fx= (activeflush-agen af) (ramfs-attach-gen fs)))
          (rres fs (core/hal-err 3 "ERR_STALE" 0)))
         ((activeflush-cmd-free af) (rres fs (core/hal-ok (ht/DvNone) 0)))
+        ((fx= (core/hal-covered-aggregate (activeflush-covered-outs af)) 2)
+         (rres fs (core/hal-err 3 "ERR_DEV_FAULT" 0)))
         ((ramfs-power-fail fs)
-         (let ((f1 (ramfs-with-flush-state fs (idle-flush))))
-           (rres f1 (core/hal-project-root23 1 nil nil "ERR_DEV_FAULT" (ht/DvNone) 0))))
+         (rres fs (core/hal-project-root23 1 nil nil "ERR_DEV_FAULT" (ht/DvNone) 0)))
         (t
          (let* ((f1 (ramfs-with-flush-state fs (activeflush-with-issued af t)))
                 (f2 (ramfs-with-flush-cmds f1 (fx+ (ramfs-flush-cmds f1) 1))))
            (rres f2 (core/hal-ok (ht/DvNone) 0)))))))
 
-  ;; Rule 5 & 8: complete an active flush, projecting through core/hal-flush-compose (Root 23).
+  ;; Rule 5 & 8: complete an active flush, composing every terminal outcome through os_hal_core (Root 23).
   (def ramfs-flush-complete ((fs RamFs)) -> RamFsRes
-    (let ((af (ramfs-flush-state fs)))
-      (if (not (activeflush-active af))
+    (let ((af0 (ramfs-flush-state fs)))
+      (if (not (activeflush-active af0))
         (rres fs (core/hal-err 1 "ERR_STATE" 0))
-        (let* ((gen-ended (not (fx= (activeflush-agen af) (ramfs-attach-gen fs))))
-               (pf (ramfs-power-fail fs))
-               (dr (drain-covered fs (ramfs-pending fs) (activeflush-frontier af) pf gen-ended nil nil))
-               (f1 (ramfs-with-flush-state (ramfs-with-pending (at dr 0) (at dr 2)) (idle-flush)))
-               (cov (at dr 1))
+        (let* ((fs-w (if (activeflush-waited af0) fs (ramfsres-fs (ramfs-flush-wait fs))))
+               (af (ramfs-flush-state fs-w))
+               (gen-ended (not (fx= (activeflush-agen af) (ramfs-attach-gen fs-w))))
+               (pf (ramfs-power-fail fs-w))
+               (cov (activeflush-covered-outs af))
                (agg (core/hal-covered-aggregate cov))
                (cfree (activeflush-cmd-free af))
                (was-issued (activeflush-issued af))
+               (need-issue (and (not cfree) (not was-issued) (not gen-ended) (fx= agg 0) (not pf)))
                (own-r23 (cond (cfree 0) ((and pf was-issued) 2) (pf 1) (t 0)))
                (frep (core/hal-flush-compose cov gen-ended cfree own-r23))
-               (f2 (if (and (not cfree) (not was-issued) (not gen-ended) (fx= agg 0) (not pf))
-                     (ramfs-with-flush-cmds f1 (fx+ (ramfs-flush-cmds f1) 1))
-                     f1)))
+               (f1 (ramfs-with-flush-state fs-w (idle-flush)))
+               (f2 (if need-issue (ramfs-with-flush-cmds f1 (fx+ (ramfs-flush-cmds f1) 1)) f1)))
           (make-ramfsres f2 (core/flushreport-final frep) (zero-etok) frep)))))
 
-  ;; Synchronous flush covering all writes accepted before it (Rule 5).
+  ;; Synchronous flush covering all writes accepted before it (begin -> wait -> complete).
   (def ramfs-flush ((fs RamFs) (mtok i64)) -> RamFsRes
     (let ((r0 (ramfs-flush-begin fs mtok)))
       (if (not (fx= (ht/dev-outcome-tag (ramfsres-out r0)) 0))
         r0
-        (ramfs-flush-complete (ramfsres-fs r0)))))
+        (let ((r1 (ramfs-flush-wait (ramfsres-fs r0))))
+          (ramfs-flush-complete (ramfsres-fs r1))))))
 
   ;; Apply a subset of pending writes (selected by bitmask subset-mask) for cut reordering (Rule 3).
   (def- apply-cut-writes ((fs RamFs) (ws (list RamWrite)) (idx i64) (mask i64)) -> RamFs
@@ -982,29 +1096,9 @@
                (ramfs-with-durable-blks fs (put (ramfs-durable-blks fs) blk b1))))
             (t fs))))))
 
-  ;; Rebuild unit-erased map for block blk from its post-cut durable bytes.
-  (def- rebuild-blk-ue ((bstr str) (pu i64) (base-u i64) (u i64) (nu i64)
-                       (ue (map i64 bool))) -> (map i64 bool)
-    (if (fx>= u nu)
-      ue
-      (let* ((off (fx* u pu))
-             (is-ff (all-byte-p bstr off (fx+ off pu) 255)))
-        (rebuild-blk-ue bstr pu base-u (fx+ u 1) nu (put ue (fx+ base-u u) is-ff)))))
-
-  ;; Rebuild unit-erased map for all touched durable blocks after a power cut.
-  (def- rebuild-all-ue ((fs RamFs) (ks (list i64)) (ue (map i64 bool))) -> (map i64 bool)
-    (if (null ks)
-      ue
-      (let* ((blk (car ks))
-             (g (ramfs-geom fs))
-             (eb (fsgeom-erase-blk g))
-             (pu (fsgeom-prog-unit g))
-             (nu (fx/ eb pu))
-             (ue1 (rebuild-blk-ue (ramfs-durable-block fs blk) pu (fx* blk nu) 0 nu ue)))
-        (rebuild-all-ue fs (cdr ks) ue1))))
-
   ;; Rule 3: inject a deterministic power cut with arbitrary pending-write reordering (subset-mask),
-  ;; resetting volatile state, bumping attachment-generation and drawing a fresh erase-token incarnation.
+  ;; resetting volatile state, bumping attachment-generation, drawing a fresh erase-token incarnation,
+  ;; and NEVER forging erase evidence from all-0xFF bytes (dirty/uncertain units stay unit-erased = nil).
   (def ramfs-power-cut ((fs RamFs) (subset-mask i64)) -> RamFs
     (let* ((f1 (apply-cut-writes fs (ramfs-pending fs) 0 subset-mask))
            (f2 (apply-cut-erase f1 subset-mask))
@@ -1012,23 +1106,41 @@
            (f4 (ramfs-with-erase-state f3 (idle-erase)))
            (f5 (ramfs-with-flush-state f4 (idle-flush)))
            (f6 (ramfs-with-attach-gen f5 (fx+ (ramfs-attach-gen f5) 1)))
-           (f7 (ramfs-with-bound-mtok (ramfs-with-mounted-ro (ramfs-with-mounted-rw f6 nil) nil) 0))
-           (f8 (ramfs-with-inc-lo (ramfs-with-inc-hi f7 (fx+ (ramfs-inc-hi f7) 7))
-                                  (fx+ (ramfs-inc-lo f7) 1)))
-           (f9 (ramfs-with-completed-erases f8 (map)))
-           (f10 (ramfs-with-power-fail f9 nil))
-           (ue1 (rebuild-all-ue f10 (map-keys (ramfs-durable-blks f10)) (map))))
-      (ramfs-with-unit-erased f10 ue1)))
+           (f7 (ramfs-with-ro-open-gen
+                 (ramfs-with-bound-mtok (ramfs-with-mounted-ro (ramfs-with-mounted-rw f6 nil) nil) 0) 0))
+           (f8 (ramfs-with-rw-gen f7 0))
+           (f9 (ramfs-with-inc-lo (ramfs-with-inc-hi f8 (fxor 1 (fxand (fx+ (ramfs-inc-hi f8) 7) 4503599627370495)))
+                                  (fxor 1 (fxand (fx+ (ramfs-inc-lo f8) 1) 4503599627370495))))
+           (f10 (ramfs-with-completed-erases f9 (map))))
+      (ramfs-with-power-fail f10 nil)))
+
+  ;; True iff every program unit [u..nu) of cur equals either the old unit or all-0x00.
+  (def- zero-pass-units-ok-p ((cur str) (old-blk str) (pu i64) (u i64) (nu i64)) -> bool
+    (if (fx>= u nu)
+      t
+      (let* ((off (fx* u pu))
+             (end (fx+ off pu))
+             (u-cur (sub cur off end))
+             (u-old (sub old-blk off end)))
+        (if (or (equal u-cur u-old) (all-byte-p cur off end 0))
+          (zero-pass-units-ok-p cur old-blk pu (fx+ u 1) nu)
+          nil))))
 
   ;; Rule 3: verify the AlienFS erase-evidence invariant on block blk after a power cut.
   ;; cut-kind: 1 TWO-PHASE zero-pass, 2 TWO-PHASE post-zero-flush/ff-pass, 4 ATOMIC-UNIT-WRITE.
   (def ramfs-erase-evidence-ok-p ((fs RamFs) (blk i64) (old-blk str) (cut-kind i64)) -> bool
-    (let* ((eb (fsgeom-erase-blk (ramfs-geom fs)))
+    (let* ((g (ramfs-geom fs))
+           (eb (fsgeom-erase-blk g))
+           (pu (fsgeom-prog-unit g))
+           (nu (fx/ eb pu))
            (cur (ramfs-durable-block fs blk))
            (blank (ramfs-is-range-blank fs (fx* blk eb) eb))
            (all-ff (all-byte-p cur 0 eb 255)))
       (and (or (not blank) all-ff)
            (cond
+             ((fx= cut-kind 1)
+              (and (zero-pass-units-ok-p cur old-blk pu 0 nu)
+                   (or (not blank) (and (equal cur old-blk) (all-byte-p old-blk 0 eb 255)))))
              ((fx= cut-kind 2) (all-zero-or-ff-p cur 0 eb))
              ((fx= cut-kind 4) (or (equal cur old-blk) all-ff))
-             (t t))))))
+             (t nil))))))
