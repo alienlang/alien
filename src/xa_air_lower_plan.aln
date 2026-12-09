@@ -860,7 +860,8 @@
      ((and mv-rt-p (fx> eff-mv 1))
       (let ((r (xa-air-l-emit-mv "r" eff-mv "call.rt" call-args attrs st1)))
         (xa-air-l-return (list 'mv (car r) nil "call") in-tail want-mv kstk (cdr r))))
-     ((xa-air-l-ffi-inline-p rt-name)
+     ((and (xa-air-l-ffi-inline-p rt-name)
+           (not (and (equal rt-name "rt_ffi_ptr_add") (xa-sb-has-p " ?wasm" (xa-air-l-st-fnsigs st1)))))
       (let ((r (xa-air-l-emit-ffi-scalar rt-name vnames st1)))
         (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
      (t

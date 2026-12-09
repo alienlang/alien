@@ -1,0 +1,446 @@
+;;; src/xa_be_x64_media_leaf.aln -- x86-64 AVX2/SSSE3 Hand-Assembled R4 Byte-Lane Media Leaves
+;;;
+;;; Provides the seven `x64-hw-leaf` routines dispatched from `xa-x64-media-leaf-ir`:
+;;;   rt_r4_byte_op_hw, rt_r4_swizzle4_hw, rt_r4_deinterleave_hw, rt_r4_interleave_hw,
+;;;   rt_r4_macc_u8_hw, rt_r4_resample_h_hw, rt_r4_resample_v16_hw.
+
+;; Pack a list of byte integers into a raw byte string.
+(def- xa-r4x-bytes (bs acc)
+  (if (null bs)
+    (bytes-concat (reverse acc))
+    (xa-r4x-bytes (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Emit raw x86-64 machine-code bytes onto an `xa-asm` accumulator.
+(def- xa-r4x-raw (acc bs)
+  (xa-asm acc (ascii (xa-r4x-bytes bs nil))))
+
+;; Store a list of 32-bit words to `[rsp + off]` using scratch GPR `tmp`.
+(def- xa-r4x-st32s (acc tmp off ws)
+  (if (null ws)
+    acc
+    (xa-r4x-st32s (xa-asm acc (mov-ri tmp (car ws)) (mov-mr32 4 off tmp)) tmp (+ off 4) (cdr ws))))
+
+;; Materialize a 128-bit constant on `[rsp + off]` and load into `xmm` (legacy SSE movdqu).
+(def- xa-r4x-ld128 (acc xmm tmp off ws)
+  (xa-asm (xa-r4x-st32s acc tmp off ws) (movdqu-xm xmm 4 off)))
+
+;; Compute optional REX prefix (0 if unneeded) for (reg, rm).
+(def- xa-r4x-rex (reg rm)
+  (let ((r (if (>= reg 8) 4 0)) (b (if (>= rm 8) 1 0)))
+    (if (and (= r 0) (= b 0)) 0 (+ 64 r b))))
+
+;; Compute reg-reg ModRM byte.
+(def- xa-r4x-mrm (reg rm)
+  (+ 192 (* (mod reg 8) 8) (mod rm 8)))
+
+;; Emit legacy `66 [REX] 0F opc dst, src`.
+(def- xa-r4x-sse2 (acc opc dst src)
+  (let ((rex (xa-r4x-rex dst src)) (m (xa-r4x-mrm dst src)))
+    (xa-r4x-raw acc (if (= rex 0) (list 102 15 opc m) (list 102 rex 15 opc m)))))
+
+;; Emit legacy `66 [REX] 0F 38 opc dst, src` (e.g. pshufb = 0).
+(def- xa-r4x-sse38 (acc opc dst src)
+  (let ((rex (xa-r4x-rex dst src)) (m (xa-r4x-mrm dst src)))
+    (xa-r4x-raw acc (if (= rex 0) (list 102 15 56 opc m) (list 102 rex 15 56 opc m)))))
+
+;; Emit legacy `66 [REX.B] 0F opc /ext dst, imm8`.
+(def- xa-r4x-sse-imm (acc opc ext dst imm)
+  (let ((rex (xa-r4x-rex 0 dst)) (m (xa-r4x-mrm ext dst)))
+    (xa-r4x-raw acc (if (= rex 0) (list 102 15 opc m imm) (list 102 rex 15 opc m imm)))))
+
+;; Emit 3-byte VEX reg-reg instruction (`pp=66` by default; `imm < 0` omits imm8).
+(def- xa-r4x-vex (acc mmmmm w l vvvv opc reg rm imm)
+  (let* ((r-inv (if (>= reg 8) 0 128))
+         (b-inv (if (>= rm 8) 0 32))
+         (b1 (+ r-inv 64 b-inv mmmmm))
+         (b2 (+ (* w 128) (* (- 15 vvvv) 8) (* l 4) 1))
+         (m (xa-r4x-mrm reg rm)))
+    (xa-r4x-raw acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
+
+;; Emit 3-byte VEX `vmovdqu` load/store for XMM (`L=0, pp=F3(2)`) at `[base + disp8]` (base != rsp/r12).
+(def- xa-r4x-vxmm-mem (acc store-p xmm base disp)
+  (let* ((r-inv (if (>= xmm 8) 0 128))
+         (b-inv (if (>= base 8) 0 32))
+         (b1 (+ r-inv 64 b-inv 1))
+         (b2 (+ 120 2))
+         (opc (if store-p 127 111))
+         (d (mod (+ disp 256) 256)))
+    (if (= (mod base 8) 4)
+      (xa-r4x-raw acc (list 196 b1 b2 opc (+ 64 (* (mod xmm 8) 8) 4) 36 d))
+      (xa-r4x-raw acc (list 196 b1 b2 opc (+ 64 (* (mod xmm 8) 8) (mod base 8)) d)))))
+
+;; Emit VEX `vmovd xmm, [base]` (0F 6E, pp=66, L=0, W=0, base != rsp/rbp/r12/r13).
+(def- xa-r4x-vmovd-xm (acc xmm base)
+  (let* ((r-inv (if (>= xmm 8) 0 128))
+         (b-inv (if (>= base 8) 0 32))
+         (b1 (+ r-inv 64 b-inv 1)))
+    (xa-r4x-raw acc (list 196 b1 121 110 (+ (* (mod xmm 8) 8) (mod base 8))))))
+
+;; Emit VEX `vmovq xmm, [base]` (F3 0F 7E, L=0, W=0, base != rsp/rbp/r12/r13).
+(def- xa-r4x-vmovq-xm (acc xmm base)
+  (let* ((r-inv (if (>= xmm 8) 0 128))
+         (b-inv (if (>= base 8) 0 32))
+         (b1 (+ r-inv 64 b-inv 1)))
+    (xa-r4x-raw acc (list 196 b1 122 126 (+ (* (mod xmm 8) 8) (mod base 8))))))
+
+;; Emit VEX `vmovq xmm, r64` (`66 W=1 0F 6E`).
+(def- xa-r4x-vmovq-xr (acc xmm r64)
+  (xa-r4x-vex acc 1 1 0 0 110 xmm r64 -1))
+
+;; Emit VEX `vmovq [base], xmm` (`66 0F D6`, L=0, base != rsp/rbp/r12/r13).
+(def- xa-r4x-vmovq-mx (acc base xmm)
+  (let* ((r-inv (if (>= xmm 8) 0 128))
+         (b-inv (if (>= base 8) 0 32))
+         (b1 (+ r-inv 64 b-inv 1)))
+    (xa-r4x-raw acc (list 196 b1 121 214 (+ (* (mod xmm 8) 8) (mod base 8))))))
+
+;; Emit legacy `movq xmm, [base]` (`F3 [REX] 0F 7E`, base != rsp/rbp/r12/r13).
+(def- xa-r4x-movq-xm (acc xmm base)
+  (let ((rex (xa-r4x-rex xmm base)) (m (+ (* (mod xmm 8) 8) (mod base 8))))
+    (xa-r4x-raw acc (if (= rex 0) (list 243 15 126 m) (list 243 rex 15 126 m)))))
+
+;; Emit legacy `movq [base], xmm` (`66 [REX] 0F D6`, base != rsp/rbp/r12/r13).
+(def- xa-r4x-movq-mx (acc base xmm)
+  (let ((rex (xa-r4x-rex xmm base)) (m (+ (* (mod xmm 8) 8) (mod base 8))))
+    (xa-r4x-raw acc (if (= rex 0) (list 102 15 214 m) (list 102 rex 15 214 m)))))
+
+;; Emit one AVX2 byte-op loop (32B/iter) for `op` at label `lbl`: r6=dst, r2=a, r1=b, r8=cnt32 > 0.
+(def- xa-r4x-byte-op-avx-arm (acc lbl op)
+  (let* ((a0 (xa-asm acc (label lbl) (vmovdqu-ym 0 2 0) (vmovdqu-ym 1 1 0)))
+         (a1 (cond
+               ((= op 0) (xa-r4x-vex a0 1 0 1 0 252 0 1 -1))
+               ((= op 1) (xa-r4x-vex a0 1 0 1 0 248 0 1 -1))
+               ((= op 2) (let* ((b0 (xa-r4x-vex a0 1 0 1 0 224 2 1 -1))
+                                (b1 (xa-r4x-vex b0 1 0 1 0 239 0 1 -1))
+                                (b2 (xa-r4x-vex b1 1 0 1 0 219 0 3 -1)))
+                           (xa-r4x-vex b2 1 0 1 2 248 0 0 -1)))
+               ((= op 3) (let* ((b0 (xa-r4x-vex a0 1 0 1 0 216 2 1 -1))
+                                (b1 (xa-r4x-vex b0 1 0 1 1 216 1 0 -1)))
+                           (xa-r4x-vex b1 1 0 1 2 235 0 1 -1)))
+               ((= op 4) (xa-r4x-vex a0 1 0 1 0 218 0 1 -1))
+               (t        (xa-r4x-vex a0 1 0 1 0 222 0 1 -1)))))
+    (xa-asm a1 (vmovdqu-my 6 0 0) (add-ri 6 32) (add-ri 2 32) (add-ri 1 32)
+      (sub-ri 8 32) (jcc "ne" lbl) (vzeroupper) (jmp 29))))
+
+;; Emit one SSE2 byte-op loop (16B/iter) for `op` at label `lbl`: r6=dst, r2=a, r1=b, r8=cnt16 > 0.
+(def- xa-r4x-byte-op-sse-arm (acc lbl op)
+  (let* ((a0 (xa-asm acc (label lbl) (movdqu-xm 0 2 0) (movdqu-xm 1 1 0)))
+         (a1 (cond
+               ((= op 0) (xa-r4x-sse2 a0 252 0 1))
+               ((= op 1) (xa-r4x-sse2 a0 248 0 1))
+               ((= op 2) (let* ((b0 (xa-asm a0 (movdqa-xx 2 0)))
+                                (b1 (xa-r4x-sse2 b0 224 2 1))
+                                (b2 (xa-r4x-sse2 (xa-r4x-sse2 b1 239 0 1) 219 0 3)))
+                           (xa-asm (xa-r4x-sse2 b2 248 2 0) (movdqa-xx 0 2))))
+               ((= op 3) (let* ((b0 (xa-asm a0 (movdqa-xx 2 0)))
+                                (b1 (xa-r4x-sse2 b0 216 2 1))
+                                (b2 (xa-r4x-sse2 b1 216 1 0)))
+                           (xa-asm (xa-r4x-sse2 b2 235 2 1) (movdqa-xx 0 2))))
+               ((= op 4) (xa-r4x-sse2 a0 218 0 1))
+               (t        (xa-r4x-sse2 a0 222 0 1)))))
+    (xa-asm a1 (movdqu-mx 6 0 0) (add-ri 6 16) (add-ri 2 16) (add-ri 1 16)
+      (sub-ri 8 16) (jcc "ne" lbl) (jmp 29))))
+
+;; Emit `rt_r4_byte_op_hw(rdi=op, rsi=dst, rdx=a, rcx=b, r8=cnt, r9=mode) -> rax=0`.
+(def- xa-r4x-byte-op-ir ()
+  (let* ((a0 (xa-asm nil (label "rt_r4_byte_op_hw") (sub-ri 4 24)
+               (cmp-ri 9 2) (jcc "ne" 10)
+               (mov-ri 0 16843009)))
+         (a1 (xa-r4x-vex (xa-r4x-vmovq-xr a0 3 0) 2 0 1 0 88 3 3 -1))
+         (a2 (xa-asm a1
+               (cmp-ri 7 0) (jcc "e" 1) (cmp-ri 7 1) (jcc "e" 2)
+               (cmp-ri 7 2) (jcc "e" 3) (cmp-ri 7 3) (jcc "e" 4)
+               (cmp-ri 7 4) (jcc "e" 5) (jmp 6)))
+         (a3 (xa-r4x-byte-op-avx-arm (xa-r4x-byte-op-avx-arm (xa-r4x-byte-op-avx-arm
+               (xa-r4x-byte-op-avx-arm (xa-r4x-byte-op-avx-arm (xa-r4x-byte-op-avx-arm a2 1 0) 2 1) 3 2) 4 3) 5 4) 6 5))
+         (a4 (xa-r4x-ld128 (xa-asm a3 (label 10)) 3 0 0 '(16843009 16843009 16843009 16843009)))
+         (a5 (xa-asm a4
+               (cmp-ri 7 0) (jcc "e" 11) (cmp-ri 7 1) (jcc "e" 12)
+               (cmp-ri 7 2) (jcc "e" 13) (cmp-ri 7 3) (jcc "e" 14)
+               (cmp-ri 7 4) (jcc "e" 15) (jmp 16)))
+         (a6 (xa-r4x-byte-op-sse-arm (xa-r4x-byte-op-sse-arm (xa-r4x-byte-op-sse-arm
+               (xa-r4x-byte-op-sse-arm (xa-r4x-byte-op-sse-arm (xa-r4x-byte-op-sse-arm a5 11 0) 12 1) 13 2) 14 3) 15 4) 16 5)))
+    (reverse (xa-asm a6 (label 29) (xor-rr 0 0) (add-ri 4 24) (ret)))))
+
+;; Emit `rt_r4_swizzle4_hw(rdi=dst, rsi=src, rdx=perm, rcx=cnt_px, r8=mode) -> rax=0`.
+;; Builds 16B shuffle + OR-0xff masks on `[rsp..rsp+31]`, then runs AVX2 8px/iter or SSSE3 4px/iter.
+(def- xa-r4x-swizzle4-ir ()
+  (let* ((a0 (xa-asm nil (label "rt_r4_swizzle4_hw") (sub-ri 4 56)
+               ;; Build 4 pixels (16 bytes) of shuf mask at [rsp+0..15] and or mask at [rsp+16..31].
+               (xor-rr 9 9)
+               (label 1)
+               (mov-rr 10 9) (and-ri 10 3) (mov-rr 11 10) (add-rr 11 11) (add-rr 11 10)
+               (mov-rr 0 2) (mov-rr 1 1)
+               ;; shift perm right by 3*(i&3) using rcx saved in r10? Save rcx in r11 first!
+               (mov-mr 4 32 1) (mov-rr 1 11) (shr-rcl 0) (and-ri 0 7) (mov-rm 1 4 32)
+               (mov-rr 10 9) (and-ri 10 -4)
+               (cmp-ri 0 4) (jcc "ge" 2)
+               (add-rr 0 10) (mov-mr8 4 0 0) (xor-rr 0 0) (mov-mr8 4 16 0) (jmp 3)
+               (label 2)
+               (mov-ri 10 128) (mov-mr8 4 0 10)
+               (cmp-ri 0 5) (mov-ri 10 0) (mov-ri 11 255) (cmovcc "e" 10 11)
+               (mov-mr8 4 16 10)
+               (label 3)
+               (add-ri 4 1) (add-ri 9 1) (cmp-ri 9 16) (jcc "b" 1)
+               (sub-ri 4 16)
+               (cmp-ri 8 2) (jcc "ne" 5)))
+         ;; AVX2: broadcast 16B masks to 32B ymm1, ymm2 via vinserti128.
+         (a1 (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem a0 nil 1 4 0) nil 2 4 16))
+         (a2 (xa-r4x-vex (xa-r4x-vex a1 3 0 1 1 56 1 1 1) 3 0 1 2 56 2 2 1))
+         (a3 (xa-asm a2 (label 4) (vmovdqu-ym 0 6 0)))
+         (a4 (xa-r4x-vex (xa-r4x-vex a3 2 0 1 0 0 0 1 -1) 1 0 1 0 235 0 2 -1))
+         (a5 (xa-asm a4 (vmovdqu-my 7 0 0) (add-ri 7 32) (add-ri 6 32) (sub-ri 1 8) (jcc "ne" 4)
+               (vzeroupper) (jmp 9) (label 5)
+               (movdqu-xm 1 4 0) (movdqu-xm 2 4 16) (label 6) (movdqu-xm 0 6 0)))
+         (a6 (xa-r4x-sse2 (xa-r4x-sse38 a5 0 0 1) 235 0 2)))
+    (reverse (xa-asm a6 (movdqu-mx 7 0 0) (add-ri 7 16) (add-ri 6 16) (sub-ri 1 4) (jcc "ne" 6)
+               (label 9) (xor-rr 0 0) (add-ri 4 56) (ret)))))
+
+;; Emit `rt_r4_deinterleave_hw(rdi=dst, rsi=dstr, rdx=src, rcx=ch, r8=cnt16, r9=mode) -> rax=0`.
+;; SSSE3 16 pixels/iter for ch in {2, 3, 4} (dst planes at rdi + c*rsi).
+(def- xa-r4x-deinterleave-ir ()
+  (let* ((a0 (xa-asm nil (label "rt_r4_deinterleave_hw") (sub-ri 4 104)
+               (mov-rr 10 7) (add-rr 10 6) (mov-rr 11 10) (add-rr 11 6) (mov-rr 9 11) (add-rr 9 6)
+               (cmp-ri 1 2) (jcc "e" 1) (cmp-ri 1 4) (jcc "e" 4) (jmp 7)))
+         ;; ch == 2: 32B -> 16B c0 + 16B c1.
+         (a1 (xa-r4x-ld128 (xa-asm a0 (label 1)) 5 0 0 '(100925952 235670024 117768961 252513033)))
+         (a2 (xa-asm a1 (label 2) (movdqu-xm 0 2 0) (movdqu-xm 1 2 16)))
+         (a3 (xa-r4x-sse38 (xa-r4x-sse38 a2 0 0 5) 0 1 5))
+         (a4 (xa-r4x-sse2 (xa-r4x-sse2 (xa-asm a3 (movdqa-xx 2 0)) 108 0 1) 109 2 1))
+         (a5 (xa-asm a4 (movdqu-mx 7 0 0) (movdqu-mx 10 0 2)
+               (add-ri 7 16) (add-ri 10 16) (add-ri 2 32) (sub-ri 8 16) (jcc "ne" 2) (jmp 9)))
+         ;; ch == 4: 64B -> 4x 16B planes via pshufb + 4x4 dword transpose.
+         (a6 (xa-r4x-ld128 (xa-asm a5 (label 4)) 5 0 0 '(201851904 218694913 235537922 252380931)))
+         (a7 (xa-asm a6 (label 5) (movdqu-xm 0 2 0) (movdqu-xm 1 2 16) (movdqu-xm 2 2 32) (movdqu-xm 3 2 48)))
+         (a8 (xa-r4x-sse38 (xa-r4x-sse38 (xa-r4x-sse38 (xa-r4x-sse38 a7 0 0 5) 0 1 5) 0 2 5) 0 3 5))
+         (a9 (xa-r4x-sse2 (xa-r4x-sse2 (xa-asm a8 (movdqa-xx 4 0) (movdqa-xx 6 2)) 98 0 1) 106 4 1))
+         (aa (xa-r4x-sse2 (xa-r4x-sse2 a9 98 2 3) 106 6 3))
+         (ab (xa-r4x-sse2 (xa-r4x-sse2 (xa-asm aa (movdqa-xx 1 0) (movdqa-xx 3 4)) 108 0 2) 109 1 2))
+         (ac (xa-r4x-sse2 (xa-r4x-sse2 ab 108 4 6) 109 3 6))
+         (ad (xa-asm ac (movdqu-mx 7 0 0) (movdqu-mx 10 0 1) (movdqu-mx 11 0 4) (movdqu-mx 9 0 3)
+               (add-ri 7 16) (add-ri 10 16) (add-ri 11 16) (add-ri 9 16)
+               (add-ri 2 64) (sub-ri 8 16) (jcc "ne" 5) (jmp 9)))
+         ;; ch == 3: 48B -> 3x 16B planes (exact 16-pixel gather loop).
+         (am (xa-asm ad (label 7) (label 8) (xor-rr 0 0) (label 6)
+               (movzx-rm8 1 2 0) (mov-mr8 7 0 1)
+               (movzx-rm8 1 2 1) (mov-mr8 10 0 1)
+               (movzx-rm8 1 2 2) (mov-mr8 11 0 1)
+               (add-ri 2 3) (add-ri 7 1) (add-ri 10 1) (add-ri 11 1)
+               (add-ri 0 1) (cmp-ri 0 16) (jcc "b" 6)
+               (sub-ri 8 16) (jcc "ne" 8))))
+    (reverse (xa-asm am (label 9) (xor-rr 0 0) (add-ri 4 104) (ret)))))
+
+;; Emit `rt_r4_interleave_hw(rdi=dst, rsi=src, rdx=sstr, rcx=ch, r8=cnt16, r9=mode) -> rax=0`.
+;; SSSE3 16 pixels/iter for ch in {2, 3, 4} (src planes at rsi + c*rdx).
+(def- xa-r4x-interleave-ir ()
+  (let* ((a0 (xa-asm nil (label "rt_r4_interleave_hw")
+               (mov-rr 10 6) (add-rr 10 2) (mov-rr 11 10) (add-rr 11 2) (mov-rr 9 11) (add-rr 9 2)
+               (cmp-ri 1 2) (jcc "e" 1) (cmp-ri 1 4) (jcc "e" 4) (jmp 7)))
+         ;; ch == 2: 16B c0 + 16B c1 -> 32B packed.
+         (a1 (xa-asm a0 (label 1) (movdqu-xm 0 6 0) (movdqu-xm 1 10 0) (movdqa-xx 2 0)))
+         (a2 (xa-r4x-sse2 (xa-r4x-sse2 a1 96 0 1) 104 2 1))
+         (a3 (xa-asm a2 (movdqu-mx 7 0 0) (movdqu-mx 7 16 2)
+               (add-ri 7 32) (add-ri 6 16) (add-ri 10 16) (sub-ri 8 16) (jcc "ne" 1) (jmp 9)))
+         ;; ch == 4: 4x 16B planes -> 64B packed RGBA via punpcklbw/hbw + punpcklwd/hwd.
+         (a4 (xa-asm a3 (label 4) (movdqu-xm 0 6 0) (movdqu-xm 1 10 0) (movdqu-xm 2 11 0) (movdqu-xm 3 9 0)
+               (movdqa-xx 4 0) (movdqa-xx 5 2)))
+         (a5 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 a4 96 0 1) 104 4 1) 96 2 3) 104 5 3))
+         (a6 (xa-r4x-sse2 (xa-r4x-sse2 (xa-asm a5 (movdqa-xx 1 0) (movdqa-xx 3 4)) 97 0 2) 105 1 2))
+         (a7 (xa-r4x-sse2 (xa-r4x-sse2 a6 97 4 5) 105 3 5))
+         (a8 (xa-asm a7 (movdqu-mx 7 0 0) (movdqu-mx 7 16 1) (movdqu-mx 7 32 4) (movdqu-mx 7 48 3)
+               (add-ri 7 64) (add-ri 6 16) (add-ri 10 16) (add-ri 11 16) (add-ri 9 16)
+               (sub-ri 8 16) (jcc "ne" 4) (jmp 9)))
+         ;; ch == 3: 3x 16B planes -> 48B packed RGB.
+         (a9 (xa-asm a8 (label 7) (xor-rr 0 0) (label 6)
+               (movzx-rm8 1 6 0) (mov-mr8 7 0 1)
+               (movzx-rm8 1 10 0) (mov-mr8 7 1 1)
+               (movzx-rm8 1 11 0) (mov-mr8 7 2 1)
+               (add-ri 7 3) (add-ri 6 1) (add-ri 10 1) (add-ri 11 1)
+               (add-ri 0 1) (cmp-ri 0 16) (jcc "b" 6)
+               (sub-ri 8 16) (jcc "ne" 7))))
+    (reverse (xa-asm a9 (label 9) (xor-rr 0 0) (ret)))))
+
+;; Emit VEX lane-loader for `rt_r4_macc_u8_hw` AVX2 path: loads 16 u8s from `[r11]` with stride `r10` into `xmm2`,
+;; using masks in `xmm6` (even), `xmm7` (dup-even), `xmm8` (stride-4) and clobbering `rax, xmm3, xmm4, xmm5`.
+(def- xa-r4x-macc-load-avx (acc)
+  (let* ((a0 (xa-asm acc
+               (cmp-ri 10 1) (jcc "e" 11) (cmp-ri 10 -4) (jcc "e" 12)
+               (cmp-ri 10 -2) (jcc "e" 13) (cmp-ri 10 0) (jcc "e" 14)
+               (cmp-ri 10 2) (jcc "e" 15) (cmp-ri 10 4) (jcc "e" 16) (jmp 17)))
+         ;; st == 1: contiguous 16B.
+         (a1 (xa-asm (xa-r4x-vxmm-mem (xa-asm a0 (label 11)) nil 2 11 0) (add-ri 11 16) (jmp 18)))
+         ;; st == -4: 16B -> pshufb dup-even [0,0,2,2,...,14,14].
+         (a2 (xa-asm (xa-r4x-vex (xa-r4x-vxmm-mem (xa-asm a1 (label 12)) nil 2 11 0) 2 0 0 2 0 2 7 -1)
+               (add-ri 11 16) (jmp 18)))
+         ;; st == -2: 8B -> punpcklbw dup.
+         (a3 (xa-asm (xa-r4x-vex (xa-r4x-vmovq-xm (xa-asm a2 (label 13)) 2 11) 1 0 0 2 96 2 2 -1)
+               (add-ri 11 8) (jmp 18)))
+         ;; st == 0: broadcast 1 byte.
+         (a4 (xa-asm (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a3 (label 14) (movzx-rm8 0 11 0)) 2 0) 2 0 0 0 120 2 2 -1)
+               (jmp 18)))
+         ;; st == 2: 32B -> even bytes of lo + hi.
+         (a5 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-asm a4 (label 15)) nil 2 11 0) nil 3 11 16)
+               2 0 0 2 0 2 6 -1) 2 0 0 3 0 3 6 -1))
+         (a6 (xa-asm (xa-r4x-vex a5 1 0 0 2 108 2 3 -1) (add-ri 11 32) (jmp 18)))
+         ;; st == 4: 64B -> every 4th byte via pshufb + punpckldq + punpcklqdq.
+         (a7 (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-asm a6 (label 16))
+               nil 2 11 0) nil 3 11 16) nil 4 11 32) nil 5 11 48))
+         (a8 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a7 2 0 0 2 0 2 8 -1) 2 0 0 3 0 3 8 -1)
+               2 0 0 4 0 4 8 -1) 2 0 0 5 0 5 8 -1))
+         (a9 (xa-asm (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a8 1 0 0 2 98 2 3 -1) 1 0 0 4 98 4 5 -1)
+               1 0 0 2 108 2 4 -1) (add-ri 11 64) (jmp 18)))
+         ;; st == 3: gather 16 bytes at stride 3 onto [rsp+64..79] and load into xmm2.
+         (aa (xa-asm a9 (label 17) (xor-rr 0 0) (label 19)
+               (movzx-rm8 3 11 0) (mov-mr8 4 64 3) (add-ri 4 1) (add-ri 11 3)
+               (add-ri 0 1) (cmp-ri 0 16) (jcc "b" 19) (sub-ri 4 16))))
+    (xa-asm (xa-r4x-vxmm-mem aa nil 2 4 64) (label 18))))
+
+;; Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
+;; AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter.
+;; SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
+(def- xa-r4x-macc-avx-body (acc)
+  (let* ((a0 (xa-r4x-st32s (xa-r4x-st32s (xa-r4x-st32s acc 0 0 '(100925952 235670024 -2139062144 -2139062144))
+               0 16 '(33685504 101057540 168429576 235801612))
+               0 32 '(201851904 -2139062144 -2139062144 -2139062144)))
+         (a1 (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem a0 nil 6 4 0) nil 7 4 16) nil 8 4 32))
+         (a3 (xa-r4x-vmovq-xr (xa-asm (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a1 (mov-rm 0 2 80)) 9 0) 2 0 1 0 88 9 9 -1)
+               (mov-rm 0 2 88)) 10 0))
+         (a4 (xa-asm (xa-r4x-vex (xa-r4x-vex (xa-asm a3
+               (mov-rm 0 6 0) (mov-mr 4 80 0) (mov-rm 0 6 8) (mov-mr 4 88 0)
+               (mov-rm 0 6 16) (mov-mr 4 96 0) (mov-rm 0 6 24) (mov-mr 4 104 0)
+               (label 1)) 1 0 1 0 111 0 9 -1) 1 0 1 0 111 1 9 -1)
+               (xor-rr 9 9) (label 2)
+               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 4) (mov-rm 11 0 80)
+               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 2) (mov-rm 10 0 48)))
+         (a5 (xa-r4x-macc-load-avx a4))
+         (a6 (xa-asm a5 (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 4) (mov-mr 0 80 11)
+               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 2) (mov-rm 0 0 16)))
+         (a7 (xa-r4x-vex (xa-r4x-vmovq-xr a6 5 0) 2 0 1 0 88 5 5 -1))
+         (a8 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a7 2 0 1 0 49 3 2 -1) 2 0 1 3 64 3 5 -1) 1 0 1 0 254 0 3 -1))
+         (a9 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a8 1 0 0 4 115 3 2 8)
+               2 0 1 0 49 4 4 -1) 2 0 1 4 64 4 5 -1) 1 0 1 1 254 1 4 -1))
+         (aa (xa-asm a9 (add-ri 9 1) (mov-rm 0 2 0) (cmp-rr 9 0) (jcc "b" 2)))
+         (ab (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex aa
+               1 0 1 0 226 0 10 -1) 1 0 1 1 226 1 10 -1) 1 0 1 0 107 0 1 -1)
+               3 1 1 0 0 0 0 216) 1 0 1 0 103 0 0 -1) 3 1 1 0 0 0 0 216)))
+    (xa-asm (xa-r4x-vxmm-mem ab t 0 7 0) (add-ri 7 16) (sub-ri 1 16) (jcc "ne" 1) (vzeroupper) (jmp 29))))
+
+;; Emit SSSE3 narrow-coeff body for `rt_r4_macc_u8_hw` (mode==1, |c_k| <= 32767, 16 B/iter via 2x8B pmaddwd).
+(def- xa-r4x-macc-sse-body (acc)
+  (let* ((a0 (xa-asm acc (label 20)
+               (mov-rm 0 6 0) (mov-mr 4 80 0) (mov-rm 0 6 8) (mov-mr 4 88 0)
+               (mov-rm 0 6 16) (mov-mr 4 96 0) (mov-rm 0 6 24) (mov-mr 4 104 0)
+               (mov-rm 0 2 80) (movq-xr 9 0) (pshufd-xxi 9 9 0)
+               (mov-rm 0 2 88) (movq-xr 10 0) (pxor-xx 11 11)
+               (label 21) (movdqa-xx 0 9) (movdqa-xx 1 9) (xor-rr 9 9) (label 22)
+               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 4) (mov-rm 11 0 80)
+               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 2) (mov-rm 10 0 48)
+               ;; Gather 8 bytes for lane k onto [rsp+64..71] (works for every st_k in {0,1,2,3,4,-2,-4}).
+               (xor-rr 0 0) (label 23)
+               (cmp-ri 10 0) (jcc "e" 24) (cmp-ri 10 0) (jcc "g" 25)
+               (mov-rr 3 0) (shr-ri 3 1) (cmp-ri 10 -4) (jcc "ne" 26) (add-rr 3 3) (jmp 26)
+               (label 24) (xor-rr 3 3) (jmp 26)
+               (label 25) (mov-rr 3 0) (imul-rr 3 10)
+               (label 26) (add-rr 3 11) (movzx-rm8 3 3 0) (mov-mr8 4 64 3)
+               (add-ri 4 1) (add-ri 0 1) (cmp-ri 0 8) (jcc "b" 23) (sub-ri 4 8)
+               ;; Advance lane pointer by 8 elements.
+               (cmp-ri 10 0) (jcc "e" 27) (cmp-ri 10 0) (jcc "g" 28)
+               (mov-ri 3 4) (cmp-ri 10 -4) (jcc "ne" 30) (mov-ri 3 8) (label 30) (add-rr 11 3) (jmp 27)
+               (label 28) (mov-rr 3 10) (shl-ri 3 3) (add-rr 11 3)
+               (label 27) (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 4) (mov-mr 0 80 11)
+               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 2) (mov-rm 0 0 16) (and-ri 0 65535)
+               (movq-xr 5 0) (pshufd-xxi 5 5 0)))
+         (a2 (xa-r4x-sse2 (xa-asm a0 (movdqu-xm 2 4 64)) 96 2 11))
+         (a3 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 (xa-asm a2 (movdqa-xx 3 2)) 97 3 11) 245 3 5) 254 0 3))
+         (a4 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 a3 105 2 11) 245 2 5) 254 1 2))
+         (a5 (xa-asm a4 (add-ri 9 1) (mov-rm 0 2 0) (cmp-rr 9 0) (jcc "b" 22)))
+         (a6 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 a5 226 0 10) 226 1 10) 107 0 1) 103 0 0)))
+    (xa-asm (xa-r4x-movq-mx a6 7 0) (add-ri 7 8) (sub-ri 1 8) (jcc "ne" 21))))
+
+;; Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
+(def- xa-r4x-macc-u8-ir ()
+  (let* ((a0 (xa-asm nil (label "rt_r4_macc_u8_hw") (push 3) (sub-ri 4 120)
+               (cmp-ri 8 2) (jcc "ne" 20)))
+         (a1 (xa-r4x-macc-sse-body (xa-r4x-macc-avx-body a0))))
+    (reverse (xa-asm a1 (label 29) (xor-rr 0 0) (add-ri 4 120) (pop 3) (ret)))))
+
+;; Emit `rt_r4_resample_h_hw(rdi=dst16, rsi=src, rdx=tidx, rcx=tw, r8=toff, r9=params) -> rax=0`.
+;; AVX2 ch==4 horizontal resampler with exact 64-bit `vpmuldq`/`vpaddq` accumulators + deterministic clamp_i32.
+(def- xa-r4x-resample-h-ir ()
+  (let* ((a0 (xa-asm nil (label "rt_r4_resample_h_hw")
+               (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 40)
+               (mov-rr 12 7) (mov-rr 13 6) (mov-rr 14 2) (mov-rr 15 1) (mov-rr 3 9)
+               ;; r12=dst16, r13=src, r14=tidx, r15=tw, r8=toff, r3=params, r10=d=0.
+               (xor-rr 10 10)
+               (label 1)
+               (mov-rm 0 3 0) (cmp-rr 10 0) (jcc "ae" 9)
+               (mov-rr 0 10) (shl-ri 0 3) (add-rr 0 8)
+               (mov-rm 11 0 0) (mov-rm 9 0 8)))
+         ;; ymm0 = 0 (4x i64 accumulators for R, G, B, A).
+         (a1 (xa-asm (xa-r4x-vex a0 1 0 1 0 239 0 0 -1) (label 2) (cmp-rr 11 9) (jcc "ae" 3)
+               (mov-rr 0 11) (shl-ri 0 3) (add-rr 0 14) (mov-rm 0 0 0) (shl-ri 0 2) (add-rr 0 13)))
+         (a2 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vmovd-xm a1 1 0) 2 0 0 0 49 1 1 -1) 2 0 1 0 37 1 1 -1))
+         (a3 (xa-asm a2 (mov-rr 0 11) (shl-ri 0 3) (add-rr 0 15) (mov-rm 0 0 0)))
+         (a4 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vmovq-xr a3 2 0) 2 0 1 0 89 2 2 -1)
+               2 0 1 1 40 1 2 -1) 1 0 1 0 212 0 1 -1))
+         (a5 (xa-asm a4 (add-ri 11 1) (jmp 2) (label 3) (vmovdqu-my 4 0 0)
+               ;; Finalize 4 channels from [rsp + c*8] -> [r12 + (d*4 + c)*4].
+               (xor-rr 11 11) (label 4) (mov-rr 0 11) (shl-ri 0 3) (add-rr 0 4) (mov-rm 0 0 0)
+               (mov-rm 1 3 16) (cmp-ri 1 0) (jcc "ne" 5)
+               (mov-rm 1 3 24) (add-rr 0 1) (mov-rm 1 3 32) (sar-rcl 0) (jmp 6)
+               (label 5) (shl-ri 0 8) (mov-rm 1 3 24) (add-rr 0 1) (xor-rr 2 2) (mov-rm 1 3 32) (div-r 1)
+               (label 6)
+               (mov-ri 1 -2147483648) (cmp-rr 0 1) (cmovcc "l" 0 1)
+               (mov-ri 1 2147483647) (cmp-rr 0 1) (cmovcc "g" 0 1)
+               (mov-rr 1 10) (shl-ri 1 2) (add-rr 1 11) (shl-ri 1 2) (add-rr 1 12) (mov-mr32 1 0 0)
+               (add-ri 11 1) (cmp-ri 11 4) (jcc "b" 4)
+               (add-ri 10 1) (jmp 1))))
+    (reverse (xa-asm a5 (label 9) (vzeroupper) (xor-rr 0 0)
+               (add-ri 4 40) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (ret)))))
+
+;; Emit `rt_r4_resample_v16_hw(rdi=dst, rsi=hbuf, rdx=hstr, rcx=tidx, r8=tw, r9=desc) -> rax=0`.
+;; AVX2 vertical resampler with exact 64-bit `vpmovsxdq`+`vpmuldq`+`vpaddq` accumulators for all i32 hbuf values.
+(def- xa-r4x-resample-v16-ir ()
+  (let* ((a0 (xa-asm nil (label "rt_r4_resample_v16_hw")
+               (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 40)
+               (mov-rr 12 7) (mov-rr 13 6) (mov-rr 14 1) (mov-rr 15 8) (mov-rr 3 9) (mov-mr 4 32 2)
+               ;; r12=dst, r13=hbuf, [rsp+32]=hstr, r14=tidx, r15=tw, r3=desc, r10=k=0.
+               (xor-rr 10 10)
+               (label 1)
+               (mov-rm 0 3 8) (cmp-rr 10 0) (jcc "ae" 9)
+               (mov-rm 11 3 16) (mov-rm 9 3 24)))
+         (a1 (xa-asm (xa-r4x-vex a0 1 0 1 0 239 0 0 -1) (label 2) (cmp-rr 11 9) (jcc "ae" 3)
+               (mov-rr 0 11) (shl-ri 0 3) (add-rr 0 14) (mov-rm 0 0 0) (mov-rm 1 3 32) (sub-rr 0 1)
+               (mov-rm 1 4 32) (imul-rr 0 1) (add-rr 0 10) (shl-ri 0 2) (add-rr 0 13)))
+         (a2 (xa-r4x-vex (xa-r4x-vxmm-mem a1 nil 1 0 0) 2 0 1 0 37 1 1 -1))
+         (a3 (xa-asm a2 (mov-rr 0 11) (shl-ri 0 3) (add-rr 0 15) (mov-rm 0 0 0)))
+         (a4 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vmovq-xr a3 2 0) 2 0 1 0 89 2 2 -1)
+               2 0 1 1 40 1 2 -1) 1 0 1 0 212 0 1 -1))
+         (a5 (xa-asm a4 (add-ri 11 1) (jmp 2) (label 3) (vmovdqu-my 4 0 0)
+               ;; Finalize 4 elements from [rsp + c*8] -> [r12 + k + c].
+               (xor-rr 11 11) (label 4) (mov-rr 0 11) (shl-ri 0 3) (add-rr 0 4) (mov-rm 0 0 0)
+               (mov-rm 1 3 48) (add-rr 0 1)
+               (mov-rm 1 3 40) (cmp-ri 1 0) (jcc "ne" 5)
+               (mov-rm 1 3 56) (sar-rcl 0) (jmp 7)
+               (label 5) (cmp-ri 0 0) (jcc "g" 6) (xor-rr 0 0) (jmp 7)
+               (label 6) (xor-rr 2 2) (mov-rm 1 3 56) (div-r 1)
+               (label 7)
+               (xor-rr 1 1) (cmp-ri 0 0) (cmovcc "l" 0 1)
+               (mov-ri 1 255) (cmp-ri 0 255) (cmovcc "g" 0 1)
+               (mov-rr 1 10) (add-rr 1 11) (add-rr 1 12) (mov-mr8 1 0 0)
+               (add-ri 11 1) (cmp-ri 11 4) (jcc "b" 4)
+               (add-ri 10 4) (jmp 1))))
+    (reverse (xa-asm a5 (label 9) (vzeroupper) (xor-rr 0 0)
+               (add-ri 4 40) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (ret)))))
+
+;; Dispatch R4 hand-assembled x86-64 SysV `x64-hw-leaf` routines by name (returns nil if not an R4 leaf).
+(def xa-x64-r4-media-leaf-ir (fname)
+  (cond
+    ((equal fname "rt_r4_byte_op_hw") (xa-r4x-byte-op-ir))
+    ((equal fname "rt_r4_swizzle4_hw") (xa-r4x-swizzle4-ir))
+    ((equal fname "rt_r4_deinterleave_hw") (xa-r4x-deinterleave-ir))
+    ((equal fname "rt_r4_interleave_hw") (xa-r4x-interleave-ir))
+    ((equal fname "rt_r4_macc_u8_hw") (xa-r4x-macc-u8-ir))
+    ((equal fname "rt_r4_resample_h_hw") (xa-r4x-resample-h-ir))
+    ((equal fname "rt_r4_resample_v16_hw") (xa-r4x-resample-v16-ir))
+    (t nil)))

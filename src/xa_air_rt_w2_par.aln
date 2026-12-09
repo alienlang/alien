@@ -189,6 +189,7 @@
     (data "rt_d_w2p_nsec_lbl_s" "raw" (65 76 78 79 68 69 45 83))
     (data "rt_d_w2p_env_cookie" "raw" "ALIEN_NODE_COOKIE=")
     (data "rt_d_w2p_env_bind" "raw" "ALIEN_NODE_BIND=")
+    (data "rt_d_w2p_env_max_workers" "raw" "ALIEN_POOL_MAX_WORKERS=")
     (data "rt_d_w2p_thread_status" "raw" "/proc/thread-self/status")
     (data "rt_d_w2p_cpu_online" "raw" "/sys/devices/system/cpu/online")
     (data "rt_d_w2p_proc_task" "raw" "/proc/self/task/")
