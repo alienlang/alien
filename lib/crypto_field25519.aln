@@ -268,16 +268,6 @@
   (def- ed-cache-prog ((o int)) -> (list int)
     (list (w0 'add o 4 0) (w0 'sub (+ o 4) 4 0) (w0 'add (+ o 8) 8 8) (w0 'mul (+ o 12) 12 112)))
 
-  ;; Tail-recursive builder for `(name-<i> . body)` for i = 0..n-1 from (f i).
-  (def- ed-variants-loop ((name str) (n int) (f (fn (int) (list int))) (i int)
-                          (acc (list (pair sym (list int))))) -> (list (pair sym (list int)))
-    (if (= i n) (reverse acc)
-      (ed-variants-loop name n f (+ i 1) (cons (cons (sym (cat name (str i))) (funcall f i)) acc))))
-
-  ;; Generate `(name-<i> . body)` for i = 0..n-1 from (f i).
-  (def- ed-variants ((name str) (n int) (f (fn (int) (list int)))) -> (list (pair sym (list int)))
-    (ed-variants-loop name n f 0 nil))
-
   ;; Comb pass steps j..31 for odd (par = 1) or even (par = 0) nibbles: masked lookup + fused Niels mixed add.
   (def- ed-comb-pass ((j int) (par int)) -> (list int)
     (if (= j 32) nil

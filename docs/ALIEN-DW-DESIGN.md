@@ -647,7 +647,9 @@ Verified via `make verify-dw` invoking `lean` directly (zero Mathlib dependency;
 
 ## 9. Unified Milestone Roadmap (`M1a -> M1b -> M2 -> M3`)
 
-**Status on `main` (35 modules in `lib/dw/`, `53` public / `57` total Lean 4 theorems, 20 test suites in `tests/dw/run_dw_tests.aln`):** M1a, M1b/M1c, M2a, M2b, M3, and Waves 5A-6C are landed and verified on `main` (see [AlienDW User Guide](ALIEN-DW-GUIDE.md) for current module inventory and reproduction commands):
+**Status on `main`:** AlienDW is now an **AlienQL (`AQL`)-only** analytical lakehouse comprising **52 modules** in `lib/dw/`, **150 public (`159` total)** `#print axioms`-verified Lean 4 theorems, **33 core test suites** (`88` multi-mode + AArch64 package checks), and the asynchronous ALDW streaming C ABI (`ext/ml/rt_dw_stream*`). For the live module map, deployment footprint, and reproduction commands, see the **[AlienDW User Guide](ALIEN-DW-GUIDE.md)**; the sections below preserve the original milestone design record and initial M1a budgets (note that the legacy SQL parser/engine and PGWire modules listed in the historical M1a/Wave 6C plan were retired in favor of pure AlienQL execution and `dw.sql_render` export-only rendering).
+
+*Historical design milestone summary (original M1a-Wave 6C plan):*
 
 - **M1a (Landed -- Zero `src/` Changes, Pure Core, Proofs, Tests & Honest Baseline)**: Pure `lib/dw/` core modules (§10), Lean 4 `0 sorry` theorems (now expanded to `53` public / `57` total) + `#eval` conformance vectors, `-O1`/`-O2`/`GC64K` tests, Wave R0 Phase 0, zero-stock-cost SHA-256 parity, cross-model adversarial review APPROVE, and Q1-Q10 scorecard.
 - **M1b / M1c (Landed -- Profile-Driven General-Purpose `src/` Acceleration & Benchmark Iteration)**: Separate reviewed `src/` PRs: inline `i32`/`f32`/`u8` vec refs & nursery-fast-path `*-vec-set`, bulk `bytes<->*-vec` copy, hardware Castagnoli `crc32c`, SIMD range-filter/gather/min/max, and AVX2 vectorized kernels.

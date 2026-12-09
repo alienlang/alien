@@ -4,6 +4,8 @@
 
 (module dw.aql_exec_ext
   (export
+    ;; 0. Columnar Gather Helpers
+    dw-ext-gather-col dw-ext-gather-chunk
     ;; 1. Zero-Flatten Dense Bitset Semi/Anti Join Filter
     DwBitSetJoin make-dwbitsetjoin dwbitsetjoin-nrows dwbitsetjoin-bmin dwbitsetjoin-bmax
     dwbitsetjoin-has-null dwbitsetjoin-bits
@@ -30,10 +32,11 @@
     dw-ext-left-join-cnt-merge
     dw-ext-left-join-cnt-finalize
     ;; 6. Vectorized Multi-Key (1..3 int keys) GROUP BY + COUNT(DISTINCT) + Optional CASE SUM + HAVING (Q16, Q21!)
-    DwGrpCdPlan DwGrpCdState
+    DwGrpCdPlan DwGrpCdState dwgrpcdplan-has-case dwgrpcdplan-cd-nonnull
     dw-ext-plan-grp-cd
-    dw-ext-grp-cd-slice
-    dw-ext-grp-cd-merge
+    dw-ext-grp-cd-slice dw-ext-grp-cd-slice-ponly
+    dw-ext-grp-cd-total-pcnt
+    dw-ext-grp-cd-merge dw-ext-grp-cd-merge-part
     dw-ext-grp-cd-finalize dw-ext-grp-cd-finalize-having
     dw-ext-eval-having-rows
     ;; 7. Zero-Boxing Columnar PlanTopN over DwTable (Q18, Q11, Q2!)
@@ -77,6 +80,14 @@
       (gather-bm bm idxs (fx+ i 1) n (c/dw-valid-set out i (c/dw-valid-get bm (i32-vec-ref idxs i))))))
   (def- gather-strs ((col c/DwColChunk) (idxs i32-vec) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
     (if (fx>= i n) acc (gather-strs col idxs (fx+ i 1) n (pvec-push acc (c/dw-col-str-at col (i32-vec-ref idxs i))))))
+
+  ;; Gather column col at row indices idxs[0..n) into a compact DwColChunk.
+  (def dw-ext-gather-col ((col c/DwColChunk) (idxs i32-vec) (n i64)) -> c/DwColChunk
+    (gather-col-fast col idxs n))
+
+  ;; Gather all columns cols at row indices idxs[0..n) into a compact DwChunk.
+  (def dw-ext-gather-chunk ((cols (pvec c/DwColChunk)) (idxs i32-vec) (n i64)) -> c/DwChunk
+    (gather-chunk-all cols idxs n))
 
   (def- gather-col-fast ((col c/DwColChunk) (idxs i32-vec) (n i64)) -> c/DwColChunk
     (let* ((bm (c/dw-col-valid col))
@@ -1251,6 +1262,7 @@
     (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
     (min0 i64) (s0 i64) (min1 i64) (s1 i64) (min2 i64) (s2 i64)
     (cd-col i64)
+    (cd-nonnull bool)
     (has-case bool)
     (case-pred (? p/DwPred))
     (case-ci i64))
@@ -1297,6 +1309,7 @@
                         nil
                         (make-dwgrpcdplan ng g0 g1 g2 ty0 ty1 ty2 mn0 s0 mn1 s1 mn2 s2
                                           (p/dwaggspec-col sp0)
+                                          (tbl-int-col-nonnull-p sts (p/dwaggspec-col sp0) 0 ns)
                                           (fx= na 2)
                                           (if (null c1) nil (dwcondaggspec-pred c1))
                                           (if (null c1) 0 (dwcondaggspec-const-i c1))))))))))))))
@@ -1410,9 +1423,11 @@
                      gcap gcnt gks gus gcds gcss pcap (fx+ pcnt 1)
                      (i64-vec-set pgks sl gk) (i64-vec-set pvs sl v) (u8-vec-set pus sl 1))))
       ((and (fx= (i64-vec-ref pgks sl) gk) (fx= (i64-vec-ref pvs sl) v))
-       (let ((gmask (fx- gcap 1)))
-         (cd-g-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk 0 dcs (au/dw-hash-i64-slot gk gmask) gmask
-                     gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus)))
+       (if (fx= dcs 0)
+         (cd-row-lp sc pl items lo hi c0 c1 c2 cdc idx cm (fx+ i 1) n gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus)
+         (let ((gmask (fx- gcap 1)))
+           (cd-g-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk 0 dcs (au/dw-hash-i64-slot gk gmask) gmask
+                       gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus))))
       (t
        (cd-p-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk v dcs (fxand (fx+ sl 1) pmask) pmask
                    gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus))))
@@ -1479,6 +1494,95 @@
                  ((res/Ok s2)
                   (let ((cm (cd-mark-sel-u8 (c/dwselvec-idx s2) 0 (c/dwselvec-len s2) (u8-vec-make (c/dwchunk-rows ch) 0))))
                     (cd-row-lp sc pl items lo hi c0 c1 c2 cdc idx cm 0 n gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus)))))))))))
+
+  ;; Hoisted non-null 3xChunkI32 + ChunkI64 p-only probe (zero ght work, zero per-row ADT dispatch!).
+  (def- cd-p3-probe ((d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec) (i i64) (n i64)
+                     (gk i64) (v i64) (sl i64) (pmask i64) (pcap i64) (pcnt i64)
+                     (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec)
+                     (pl DwGrpCdPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> DwGrpCdState
+    (cond
+      ((fx= (u8-vec-ref pus sl) 0)
+       (cd-row-3i32-ponly d0 d1 d2 dv (fx+ i 1) n pcap (fx+ pcnt 1)
+                          (i64-vec-set pgks sl gk) (i64-vec-set pvs sl v) (u8-vec-set pus sl 1) pl items lo hi))
+      ((and (fx= (i64-vec-ref pgks sl) gk) (fx= (i64-vec-ref pvs sl) v))
+       (cd-row-3i32-ponly d0 d1 d2 dv (fx+ i 1) n pcap pcnt pgks pvs pus pl items lo hi))
+      (t
+       (cd-p3-probe d0 d1 d2 dv i n gk v (fxand (fx+ sl 1) pmask) pmask pcap pcnt pgks pvs pus pl items lo hi))))
+
+  ;; Rehash p-only table for hoisted 3xChunkI32 + ChunkI64 path.
+  (def- cd-p3-rehash-ins ((ogk i64-vec) (ov i64-vec) (ou u8-vec) (ri i64) (ocap i64) (gk i64) (v i64) (sl i64) (nmask i64)
+                          (ngk !i64-vec) (nv !i64-vec) (nu !u8-vec)
+                          (d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec) (i i64) (n i64) (pcnt i64)
+                          (pl DwGrpCdPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> DwGrpCdState
+    (if (fx= (u8-vec-ref nu sl) 0)
+      (cd-p3-rehash-lp ogk ov ou (fx+ ri 1) ocap nmask (i64-vec-set ngk sl gk) (i64-vec-set nv sl v) (u8-vec-set nu sl 1)
+                       d0 d1 d2 dv i n pcnt pl items lo hi)
+      (cd-p3-rehash-ins ogk ov ou ri ocap gk v (fxand (fx+ sl 1) nmask) nmask ngk nv nu
+                        d0 d1 d2 dv i n pcnt pl items lo hi)))
+
+  ;; Rehash loop for p-only 3xChunkI32 + ChunkI64 path.
+  (def- cd-p3-rehash-lp ((ogk i64-vec) (ov i64-vec) (ou u8-vec) (ri i64) (ocap i64) (nmask i64)
+                         (ngk !i64-vec) (nv !i64-vec) (nu !u8-vec)
+                         (d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec) (i i64) (n i64) (pcnt i64)
+                         (pl DwGrpCdPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> DwGrpCdState
+    (cond
+      ((fx>= ri ocap) (cd-row-3i32-ponly d0 d1 d2 dv i n (fx+ nmask 1) pcnt ngk nv nu pl items lo hi))
+      ((fx= (u8-vec-ref ou ri) 1)
+       (let ((gk (i64-vec-ref ogk ri)) (v (i64-vec-ref ov ri)))
+         (cd-p3-rehash-ins ogk ov ou ri ocap gk v (hash-pair gk v nmask) nmask ngk nv nu
+                           d0 d1 d2 dv i n pcnt pl items lo hi)))
+      (t (cd-p3-rehash-lp ogk ov ou (fx+ ri 1) ocap nmask ngk nv nu d0 d1 d2 dv i n pcnt pl items lo hi))))
+
+  ;; Tight non-null 3xChunkI32 + ChunkI64 p-only row loop (Q16!).
+  (def- cd-row-3i32-ponly ((d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec) (i i64) (n i64)
+                           (pcap i64) (pcnt i64) (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec)
+                           (pl DwGrpCdPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> DwGrpCdState
+    (cond
+      ((fx>= i n) (cd-ponly-next-chunk pl items (fx+ lo 1) hi pcap pcnt pgks pvs pus))
+      ((fx>= (fx* pcnt 10) (fx* pcap 6))
+       (let ((nc (fxshl pcap 1)))
+         (cd-p3-rehash-lp pgks pvs pus 0 pcap (fx- nc 1) (i64-vec-make nc 0) (i64-vec-make nc 0) (u8-vec-make nc 0)
+                          d0 d1 d2 dv i n pcnt pl items lo hi)))
+      (t
+       (let* ((k0 (fx- (i32-vec-ref d0 i) (dwgrpcdplan-min0 pl)))
+              (k1 (fx- (i32-vec-ref d1 i) (dwgrpcdplan-min1 pl)))
+              (k2 (fx- (i32-vec-ref d2 i) (dwgrpcdplan-min2 pl)))
+              (gk (fx+ (fx* (fx+ (fx* k0 (dwgrpcdplan-s1 pl)) k1) (dwgrpcdplan-s2 pl)) k2))
+              (v (i64-vec-ref dv i)) (pmask (fx- pcap 1)))
+         (cd-p3-probe d0 d1 d2 dv i n gk v (hash-pair gk v pmask) pmask pcap pcnt pgks pvs pus pl items lo hi)))))
+
+  ;; Chunk loop for p-only non-null 3xChunkI32 + ChunkI64 COUNT(DISTINCT) slice.
+  (def- cd-ponly-next-chunk ((pl DwGrpCdPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
+                             (pcap i64) (pcnt i64) (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec)) -> DwGrpCdState
+    (if (fx>= lo hi)
+      (make-dwgrpcdstate 1 0 (i64-vec-make 1 0) (u8-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) pcap pcnt pgks pvs pus)
+      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it)) (cols (c/dwchunk-cols ch))
+             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
+        (if (fx= n 0)
+          (cd-ponly-next-chunk pl items (fx+ lo 1) hi pcap pcnt pgks pvs pus)
+          (match (pvec-ref cols (dwgrpcdplan-g0 pl))
+            ((c/ChunkI32 d0 nil)
+             (match (pvec-ref cols (dwgrpcdplan-g1 pl))
+               ((c/ChunkI32 d1 nil)
+                (match (pvec-ref cols (dwgrpcdplan-g2 pl))
+                  ((c/ChunkI32 d2 nil)
+                   (match (pvec-ref cols (dwgrpcdplan-cd-col pl))
+                     ((c/ChunkI64 dv nil)
+                      (if (null sel)
+                        (cd-row-3i32-ponly d0 d1 d2 dv 0 n pcap pcnt pgks pvs pus pl items lo hi)
+                        (make-dwgrpcdstate 0 0 (i64-vec-make 1 0) (u8-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) 0 0 (i64-vec-make 1 0) (i64-vec-make 1 0) (u8-vec-make 1 0))))
+                     (_ (make-dwgrpcdstate 0 0 (i64-vec-make 1 0) (u8-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) 0 0 (i64-vec-make 1 0) (i64-vec-make 1 0) (u8-vec-make 1 0)))))
+                  (_ (make-dwgrpcdstate 0 0 (i64-vec-make 1 0) (u8-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) 0 0 (i64-vec-make 1 0) (i64-vec-make 1 0) (u8-vec-make 1 0)))))
+               (_ (make-dwgrpcdstate 0 0 (i64-vec-make 1 0) (u8-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) 0 0 (i64-vec-make 1 0) (i64-vec-make 1 0) (u8-vec-make 1 0)))))
+            (_ (make-dwgrpcdstate 0 0 (i64-vec-make 1 0) (u8-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) 0 0 (i64-vec-make 1 0) (i64-vec-make 1 0) (u8-vec-make 1 0))))))))
+
+  ;; Fast p-only slice for non-null 3-key ChunkI32 + ChunkI64 COUNT(DISTINCT) without CASE; falls back cleanly to dw-ext-grp-cd-slice.
+  (def dw-ext-grp-cd-slice-ponly ((sc s/DwSchema) (pl DwGrpCdPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
+                                  (lo i64) (hi i64)) -> (res/Result DwGrpCdState s/DwErr)
+    (if (and (fx= (dwgrpcdplan-ng pl) 3) (not (dwgrpcdplan-has-case pl)) (dwgrpcdplan-cd-nonnull pl))
+      (let ((st (cd-ponly-next-chunk pl items lo hi 8192 0 (i64-vec-make 8192 0) (i64-vec-make 8192 0) (u8-vec-make 8192 0))))
+        (if (fx> (dwgrpcdstate-p-cap st) 0) (res/Ok st) (dw-ext-grp-cd-slice sc pl items lo hi)))
+      (dw-ext-grp-cd-slice sc pl items lo hi)))
 
   (def dw-ext-grp-cd-slice ((sc s/DwSchema) (pl DwGrpCdPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
                             (lo i64) (hi i64)) -> (res/Result DwGrpCdState s/DwErr)
@@ -1550,10 +1654,120 @@
          (t
           (mg-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 1 src (fx+ si 1) scap))))))
 
+  ;; Partition id in [0..nparts) using high hash bits orthogonal to low table-slot mask bits.
+  (def- cd-gk-part ((gk i64) (nparts i64)) -> i64
+    (let ((h (fxshr (au/dw-hash-i64-slot gk 1073741823) 20)))
+      (if (fx= (fxand nparts (fx- nparts 1)) 0)
+        (fxand h (fx- nparts 1))
+        (fxmod h nparts))))
+
+  ;; Count entries in u8-vec used with keys in partition part across [i..cap).
+  (def- cnt-part-vec ((ks i64-vec) (us u8-vec) (i i64) (cap i64) (part i64) (nparts i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i cap) acc)
+      ((and (fx= (u8-vec-ref us i) 1) (fx= (cd-gk-part (i64-vec-ref ks i) nparts) part))
+       (cnt-part-vec ks us (fx+ i 1) cap part nparts (fx+ acc 1)))
+      (t (cnt-part-vec ks us (fx+ i 1) cap part nparts acc))))
+
+  ;; Count total (gcnt . pcnt) belonging to partition part across all worker states.
+  (def- cnt-cd-part-sts ((sts (list DwGrpCdState)) (part i64) (nparts i64) (gc i64) (pc i64)) -> (pair i64 i64)
+    (if (null sts) (cons gc pc)
+      (let ((s (car sts)))
+        (cnt-cd-part-sts (cdr sts) part nparts
+                         (cnt-part-vec (dwgrpcdstate-g-keys s) (dwgrpcdstate-g-used s) 0 (dwgrpcdstate-g-cap s) part nparts gc)
+                         (cnt-part-vec (dwgrpcdstate-p-gkeys s) (dwgrpcdstate-p-used s) 0 (dwgrpcdstate-p-cap s) part nparts pc)))))
+
+  ;; Partitioned merge g-table probe (only inserts entries in partition part).
+  (def- mgp-g-probe ((gks !i64-vec) (gus !u8-vec) (gcds !i64-vec) (gcss !i64-vec) (gmask i64) (gcnt i64)
+                     (gk i64) (dcd i64) (dcs i64) (sl i64)
+                     (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec) (pmask i64) (pcnt i64)
+                     (sts (list DwGrpCdState)) (phase i64) (src DwGrpCdState) (si i64) (scap i64)
+                     (part i64) (nparts i64)) -> DwGrpCdState
+    (cond
+      ((fx= (u8-vec-ref gus sl) 0)
+       (mgp-cd-lp (i64-vec-set gks sl gk) (u8-vec-set gus sl 1) (i64-vec-set gcds sl dcd) (i64-vec-set gcss sl dcs)
+                  gmask (fx+ gcnt 1) pgks pvs pus pmask pcnt sts phase src (fx+ si 1) scap part nparts))
+      ((fx= (i64-vec-ref gks sl) gk)
+       (mgp-cd-lp gks gus (if (fx= dcd 0) gcds (i64-vec-set gcds sl (fx+ (i64-vec-ref gcds sl) dcd)))
+                  (if (fx= dcs 0) gcss (i64-vec-set gcss sl (fx+ (i64-vec-ref gcss sl) dcs)))
+                  gmask gcnt pgks pvs pus pmask pcnt sts phase src (fx+ si 1) scap part nparts))
+      (t
+       (mgp-g-probe gks gus gcds gcss gmask gcnt gk dcd dcs (fxand (fx+ sl 1) gmask)
+                    pgks pvs pus pmask pcnt sts phase src si scap part nparts))))
+
+  ;; Partitioned merge p-table probe (only inserts (gk, v) pairs in partition part).
+  (def- mgp-p-probe ((gks !i64-vec) (gus !u8-vec) (gcds !i64-vec) (gcss !i64-vec) (gmask i64) (gcnt i64)
+                     (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec) (pmask i64) (pcnt i64) (gk i64) (v i64) (sl i64)
+                     (sts (list DwGrpCdState)) (src DwGrpCdState) (si i64) (scap i64)
+                     (part i64) (nparts i64)) -> DwGrpCdState
+    (cond
+      ((fx= (u8-vec-ref pus sl) 0)
+       (mgp-g-probe gks gus gcds gcss gmask gcnt gk 1 0 (au/dw-hash-i64-slot gk gmask)
+                    (i64-vec-set pgks sl gk) (i64-vec-set pvs sl v) (u8-vec-set pus sl 1) pmask (fx+ pcnt 1)
+                    sts 0 src si scap part nparts))
+      ((and (fx= (i64-vec-ref pgks sl) gk) (fx= (i64-vec-ref pvs sl) v))
+       (mgp-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 0 src (fx+ si 1) scap part nparts))
+      (t
+       (mgp-p-probe gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt gk v (fxand (fx+ sl 1) pmask)
+                    sts src si scap part nparts))))
+
+  ;; Partitioned affine merge loop for partition part of nparts.
+  (def- mgp-cd-lp ((gks !i64-vec) (gus !u8-vec) (gcds !i64-vec) (gcss !i64-vec) (gmask i64) (gcnt i64)
+                   (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec) (pmask i64) (pcnt i64)
+                   (sts (list DwGrpCdState)) (phase i64) (src DwGrpCdState) (si i64) (scap i64)
+                   (part i64) (nparts i64)) -> DwGrpCdState
+    (cond
+      ((fx= phase 0)
+       (cond
+         ((fx>= si scap)
+          (mgp-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 1 src 0 (dwgrpcdstate-g-cap src) part nparts))
+         ((fx= (u8-vec-ref (dwgrpcdstate-p-used src) si) 1)
+          (let ((gk (i64-vec-ref (dwgrpcdstate-p-gkeys src) si)))
+            (if (fx= (cd-gk-part gk nparts) part)
+              (let ((v (i64-vec-ref (dwgrpcdstate-p-vals src) si)))
+                (mgp-p-probe gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt gk v (hash-pair gk v pmask) sts src si scap part nparts))
+              (mgp-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 0 src (fx+ si 1) scap part nparts))))
+         (t
+          (mgp-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 0 src (fx+ si 1) scap part nparts))))
+      (t
+       (cond
+         ((fx>= si scap)
+          (if (null sts)
+            (make-dwgrpcdstate (fx+ gmask 1) gcnt gks gus gcds gcss (fx+ pmask 1) pcnt pgks pvs pus)
+            (let ((nx (car sts)))
+              (mgp-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt (cdr sts) 0 nx 0 (dwgrpcdstate-p-cap nx) part nparts))))
+         ((fx= (u8-vec-ref (dwgrpcdstate-g-used src) si) 1)
+          (let ((gk (i64-vec-ref (dwgrpcdstate-g-keys src) si)))
+            (if (fx= (cd-gk-part gk nparts) part)
+              (let ((cs (i64-vec-ref (dwgrpcdstate-g-csum src) si)))
+                (mgp-g-probe gks gus gcds gcss gmask gcnt gk 0 cs (au/dw-hash-i64-slot gk gmask)
+                             pgks pvs pus pmask pcnt sts 1 src si scap part nparts))
+              (mgp-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 1 src (fx+ si 1) scap part nparts))))
+         (t
+          (mgp-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 1 src (fx+ si 1) scap part nparts))))))
+
+  ;; Merge only partition part of nparts from worker DwGrpCdStates (enables W-way parallel L2-resident merge!).
+  (def dw-ext-grp-cd-merge-part ((sts (list DwGrpCdState)) (part i64) (nparts i64)) -> DwGrpCdState
+    (let* ((cnts (cnt-cd-part-sts sts part nparts 0 0))
+           (gc0 (if (fx> (car cnts) (cdr cnts)) (car cnts) (cdr cnts)))
+           (gcap (next-p2-ge (fx+ (fx* gc0 2) 16) 64))
+           (pcap (next-p2-ge (fx+ (fx* (cdr cnts) 2) 16) 64))
+           (s0 (car sts)))
+      (mgp-cd-lp (i64-vec-make gcap 0) (u8-vec-make gcap 0) (i64-vec-make gcap 0) (i64-vec-make gcap 0) (fx- gcap 1) 0
+                 (i64-vec-make pcap 0) (i64-vec-make pcap 0) (u8-vec-make pcap 0) (fx- pcap 1) 0
+                 (cdr sts) 0 s0 0 (dwgrpcdstate-p-cap s0) part nparts)))
+
+  ;; Sum distinct pair counts across worker DwGrpCdStates to decide single vs partitioned merge.
+  (def dw-ext-grp-cd-total-pcnt ((sts (list DwGrpCdState))) -> i64
+    (sum-cd-pcnt sts 0))
+
   (def dw-ext-grp-cd-merge ((sts (list DwGrpCdState))) -> DwGrpCdState
     (if (null (cdr sts)) (car sts)
-      (let* ((gcap (next-p2-ge (fx+ (fx* (sum-cd-gcnt sts 0) 2) 16) 64))
-             (pcap (next-p2-ge (fx+ (fx* (sum-cd-pcnt sts 0) 2) 16) 64))
+      (let* ((gc-raw (sum-cd-gcnt sts 0))
+             (pc-raw (sum-cd-pcnt sts 0))
+             (gc0 (if (fx> gc-raw pc-raw) gc-raw pc-raw))
+             (gcap (next-p2-ge (fx+ (fx* gc0 2) 16) 64))
+             (pcap (next-p2-ge (fx+ (fx* pc-raw 2) 16) 64))
              (s0 (car sts)))
         (mg-cd-lp (i64-vec-make gcap 0) (u8-vec-make gcap 0) (i64-vec-make gcap 0) (i64-vec-make gcap 0) (fx- gcap 1) 0
                   (i64-vec-make pcap 0) (i64-vec-make pcap 0) (u8-vec-make pcap 0) (fx- pcap 1) 0
