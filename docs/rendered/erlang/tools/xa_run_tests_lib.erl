@@ -426,6 +426,7 @@ xrt_fmt_check_test_files_a() ->
         "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
         "tests/multi_target/p12_wasm32_opt_w2_test.aln",
         "tests/multi_target/wasm32_serial_par_r6_test.aln",
+        "tests/multi_target/r2_r3_crc32_adler32_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",

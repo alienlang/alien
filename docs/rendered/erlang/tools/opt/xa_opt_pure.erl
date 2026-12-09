@@ -100,6 +100,10 @@ xao_pure_op_p(Sym) ->
         'u8-vec-set' -> true;
         'u8-vec-find' -> true;
         'u8-vec-sum' -> true;
+        'crc32-ieee-str' -> true;
+        'crc32-ieee-u8-vec' -> true;
+        'adler32-update' -> true;
+        'adler32-combine' -> true;
         _ -> nil
     end.
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 12 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 15 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -81,9 +81,39 @@ pub fn xal_bytes_builtin_binary(op: Val) -> Val {
     }
 }
 
+/// Three-argument byte/checksum builtins whose AVal model lives in the bytes prelude chunk.
+pub fn xal_bytes_builtin_ternary(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("adler32-combine") {
+        "aAdler32Combine"
+    } else {
+        None
+    }
+}
+
+/// Four-argument byte/checksum builtins whose AVal model lives in the bytes prelude chunk.
+pub fn xal_bytes_builtin_quaternary(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("crc32-ieee-str") {
+        "aCrc32IeeeStr"
+    } else if __xar_case_k == sym("crc32-ieee-u8-vec") {
+        "aCrc32IeeeU8Vec"
+    } else if __xar_case_k == sym("adler32-update") {
+        "aAdler32Update"
+    } else {
+        None
+    }
+}
+
 /// Admits the modelled byte builtins to the purity whitelist.
 pub fn xal_bytes_builtin_p(op: Val) -> Val {
-    ((!xal_bytes_builtin_unary(op).is_none()) || (!xal_bytes_builtin_binary(op).is_none()))
+    (
+        (!xal_bytes_builtin_unary(op).is_none()) ||
+        (
+            (!xal_bytes_builtin_binary(op).is_none()) ||
+            ((!xal_bytes_builtin_ternary(op).is_none()) || (!xal_bytes_builtin_quaternary(op).is_none()))
+        )
+    )
 }
 
 /// Compiler arity of a modelled byte builtin as `(min . max)`, or nil when `op` is not one.
@@ -92,6 +122,10 @@ pub fn xal_bytes_builtin_arity(op: Val) -> Val {
         cons(1, 1)
     } else if (!xal_bytes_builtin_binary(op).is_none()) {
         cons(2, 2)
+    } else if (!xal_bytes_builtin_ternary(op).is_none()) {
+        cons(3, 3)
+    } else if (!xal_bytes_builtin_quaternary(op).is_none()) {
+        cons(4, 4)
     } else {
         None
     }
@@ -212,13 +246,81 @@ fn xal_emit_prelude_bytes_builders() -> String {
     )
 }
 
-/// Bytes prelude chunk emitted after the text chunk: word loads, constructors and builders.
-pub fn xal_emit_prelude_bytes() -> String {
-    concat(xal_emit_prelude_bytes_loads(), xal_emit_prelude_bytes_builders())
+/// Exact Init-only Lean 4 AVal models for IEEE 802.3 CRC-32 and RFC 1950 Adler-32.
+// local
+fn xal_emit_prelude_bytes_checksums() -> String {
+    bytes_concat(
+        vec![
+            "-- One reflected IEEE 802.3 CRC-32 byte step (polynomial 0xEDB88320) over Nat u32.\n",
+            "def aCrc32IeeeBit (c : Nat) : Nat := if c % 2 == 1 then Nat.xor (c / 2) 3988292384 else c / 2\n",
+            "def aCrc32IeeeByte (c : Nat) (b : UInt8) : Nat :=\n",
+            "  aCrc32IeeeBit (aCrc32IeeeBit (aCrc32IeeeBit (aCrc32IeeeBit\n",
+            "    (aCrc32IeeeBit (aCrc32IeeeBit (aCrc32IeeeBit (aCrc32IeeeBit (Nat.xor c b.toNat))))))))\n",
+            "def aCrc32IeeeBytes (crc : Nat) : List UInt8 -> Nat\n",
+            "  | [] => crc\n",
+            "  | b :: bs => aCrc32IeeeBytes (aCrc32IeeeByte crc b) bs\n",
+            "def aCrc32IeeeSlice (seed off count : Int) (bs : List UInt8) : AVal :=\n",
+            "  if !(aIsFix seed && aIsFix off && aIsFix count) then AVal.err \"not-num\"\n",
+            "  else if off < 0 ∨ count < 0 ∨ bs.length < off.toNat + count.toNat then AVal.err \"oob\"\n",
+            "  else\n",
+            "    let s32 := Int.toNat (seed % 4294967296)\n",
+            "    if count == 0 then AVal.int (Int.ofNat s32)\n",
+            "    else\n",
+            "      let out := Nat.xor (aCrc32IeeeBytes (Nat.xor s32 4294967295) ((bs.drop off.toNat).take count.toNat)) 4294967295\n",
+            "      AVal.int (Int.ofNat out)\n",
+            "def aCrc32IeeeStr : AVal -> AVal -> AVal -> AVal -> AVal\n",
+            "  | AVal.int seed, AVal.str bs, AVal.int off, AVal.int count => aCrc32IeeeSlice seed off count bs\n",
+            "  | _, AVal.str _, _, _ => AVal.err \"not-num\"\n",
+            "  | _, _, _, _ => AVal.err \"not-str\"\n",
+            "def aCrc32IeeeU8Vec : AVal -> AVal -> AVal -> AVal -> AVal\n",
+            "  | AVal.int seed, AVal.u8vec xs, AVal.int off, AVal.int count =>\n",
+            "    aCrc32IeeeSlice seed off count (xs.map (fun x => UInt8.ofNat (Int.toNat (aU8Wrap x))))\n",
+            "  | _, AVal.u8vec _, _, _ => AVal.err \"not-num\"\n",
+            "  | _, _, _, _ => AVal.err \"type\"\n",
+            "-- Canonical RFC 1950 Adler-32 state predicate: 0 <= st <= 0xFFFFFFFF and both a, b in 0..65520.\n",
+            "def aAdler32Canon (st : Int) : Bool :=\n",
+            "  aIsFix st && decide (0 ≤ st ∧ st ≤ 4294967295 ∧ st % 65536 < 65521 ∧ st / 65536 < 65521)\n",
+            "def aAdler32Step (a b : Nat) : List UInt8 -> Nat × Nat\n",
+            "  | [] => (a, b)\n",
+            "  | x :: xs => let a1 := (a + x.toNat) % 65521; aAdler32Step a1 ((b + a1) % 65521) xs\n",
+            "def aAdler32Slice (st off count : Int) (bs : List UInt8) : AVal :=\n",
+            "  if !(aIsFix st && aIsFix off && aIsFix count) then AVal.err \"not-num\"\n",
+            "  else if !aAdler32Canon st then AVal.err \"adler32-state\"\n",
+            "  else if off < 0 ∨ count < 0 ∨ bs.length < off.toNat + count.toNat then AVal.err \"oob\"\n",
+            "  else if count == 0 then AVal.int st\n",
+            "  else\n",
+            "    let r := aAdler32Step (st.toNat % 65536) (st.toNat / 65536) ((bs.drop off.toNat).take count.toNat)\n",
+            "    AVal.int (Int.ofNat (r.2 * 65536 + r.1))\n",
+            "def aAdler32Update : AVal -> AVal -> AVal -> AVal -> AVal\n",
+            "  | AVal.int st, AVal.str bs, AVal.int off, AVal.int count => aAdler32Slice st off count bs\n",
+            "  | AVal.int st, AVal.u8vec xs, AVal.int off, AVal.int count =>\n",
+            "    aAdler32Slice st off count (xs.map (fun x => UInt8.ofNat (Int.toNat (aU8Wrap x))))\n",
+            "  | _, AVal.str _, _, _ => AVal.err \"not-num\"\n",
+            "  | _, AVal.u8vec _, _, _ => AVal.err \"not-num\"\n",
+            "  | _, _, _, _ => AVal.err \"type\"\n",
+            "def aAdler32Combine : AVal -> AVal -> AVal -> AVal\n",
+            "  | AVal.int s1, AVal.int s2, AVal.int len2 =>\n",
+            "    if !(aIsFix s1 && aIsFix s2 && aIsFix len2) then AVal.err \"not-num\"\n",
+            "    else if !(aAdler32Canon s1 && aAdler32Canon s2) then AVal.err \"adler32-state\"\n",
+            "    else if len2 < 0 then AVal.err \"adler32-len\"\n",
+            "    else\n",
+            "      let rem := len2.toNat % 65521\n",
+            "      let a1 := s1.toNat % 65536\n",
+            "      let sum1 := (a1 + s2.toNat % 65536 + 65520) % 65521\n",
+            "      let sum2 := ((rem * a1) % 65521 + s1.toNat / 65536 + s2.toNat / 65536 + 65521 - rem) % 65521\n",
+            "      AVal.int (Int.ofNat (sum2 * 65536 + sum1))\n",
+            "  | _, _, _ => AVal.err \"not-num\"\n"
+        ]
+    )
 }
 
-/// AlienPrelude re-export names declared by the two bytes chunks, appended to `xal-emit-prelude-exports`.
+/// Bytes prelude chunk emitted after the text chunk: word loads, constructors, builders, and checksums.
+pub fn xal_emit_prelude_bytes() -> String {
+    concat(xal_emit_prelude_bytes_loads(), xal_emit_prelude_bytes_builders(), xal_emit_prelude_bytes_checksums())
+}
+
+/// AlienPrelude re-export names declared by the bytes chunks, appended to `xal-emit-prelude-exports`.
 pub fn xal_emit_prelude_bytes_exports() -> String {
-    concat("aUtf8 aDecodeUtf8 aLeNat aBytesLoad aBytesU16At aBytesU32At aBytesU56At aBytesU64At aBytesU16BeAt ", "aBytesU32BeAt aLeBytes aLowBytes aBytesOfInt aBytesByte aBytesU32 aBytesU64 aStrbufMax aIsStrbuf aStrbufAppend ", "aStrbufNew aStrbufLen aStrbufToStr aStrbufPushByte aStrbufPushWord aStrbufPushU16 aStrbufPushU32 ", "aStrbufPushU56 aStrbufPushU64 aStrbufPushStr")
+    concat("aUtf8 aDecodeUtf8 aLeNat aBytesLoad aBytesU16At aBytesU32At aBytesU56At aBytesU64At aBytesU16BeAt ", "aBytesU32BeAt aLeBytes aLowBytes aBytesOfInt aBytesByte aBytesU32 aBytesU64 aStrbufMax aIsStrbuf aStrbufAppend ", "aStrbufNew aStrbufLen aStrbufToStr aStrbufPushByte aStrbufPushWord aStrbufPushU16 aStrbufPushU32 ", "aStrbufPushU56 aStrbufPushU64 aStrbufPushStr ", "aCrc32IeeeBit aCrc32IeeeByte aCrc32IeeeBytes aCrc32IeeeSlice aCrc32IeeeStr aCrc32IeeeU8Vec ", "aAdler32Canon aAdler32Step aAdler32Slice aAdler32Update aAdler32Combine")
 }
 

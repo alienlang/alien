@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 111 fns, 3 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -42,7 +42,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_crypto
 
-# export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
+# export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
 import acr_tls as tls
 
@@ -256,6 +256,99 @@ def acr_quic_crypto__quic_secret_len_ok(secret: str) -> bool:
 # TLS 1.3 Transcript-Hash of msgs under the suite's hash (SHA-384 for TLS_AES_256_GCM_SHA384, else SHA-256).
 def acr_quic_crypto__quic_transcript_hash(cipher: int, msgs: str) -> str:
     return tc.tls_th(cipher, msgs)
+
+# Zero-GC-residue 1-RTT packet protection key set backed by non-moving SecretSlots (zero !ffi needed).
+@dataclass(frozen=True)
+class AcrQuicCrypto__QSlotKeys:
+    cipher: int
+    sec_slot: int
+    key_slot: int
+    iv: str
+    hp_slot: int
+
+# RFC 8446 / 9001 HkdfLabel wire encoding for secret-slot-hkdf-expand / -iv12.
+# local
+def acr_quic_crypto__quic_slot_hkdf_info(out_len: int, label: str) -> str:
+    full = ("tls13 " + label)
+    return (bytes_byte(((out_len >> 8) & 255)) + bytes_byte((out_len & 255)) + bytes_byte(al_len(full)) + full + bytes_byte(0))
+
+# SecretSlot AEAD alg ID matching a QUIC TLS 1.3 cipher suite.
+# local
+def acr_quic_crypto__quic_slot_alg(cipher: int) -> int:
+    if al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()):
+        return 1
+    elif al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()):
+        return 2
+    else:
+        return 3
+
+# Derive 1-RTT QSlotKeys (sec-slot, key-slot, 12-B iv, hp-slot) directly into non-moving SecretSlots.
+def acr_quic_crypto__quic_slot_keys_from_secret(cipher: int, secret: str) -> AcrQuicCrypto__QSlotKeys:
+    halg = (2 if al_num_eq(al_len(secret), 48) else 1)
+    kl = acr_quic_crypto__quic_key_len(cipher)
+    ss = secret_slot_from_bytes(secret)
+    ks = secret_slot_hkdf_expand(halg, ss, acr_quic_crypto__quic_slot_hkdf_info(kl, "quic key"), kl)
+    iv = secret_slot_hkdf_iv12(halg, ss, acr_quic_crypto__quic_slot_hkdf_info(12, "quic iv"))
+    hs = secret_slot_hkdf_expand(halg, ss, acr_quic_crypto__quic_slot_hkdf_info(kl, "quic hp"), kl)
+    return acr_quic_crypto__make_qslotkeys(cipher, ss, ks, iv, hs)
+
+# RFC 9001 Section 6.1 Key Update directly SecretSlot -> SecretSlot; wipes previous sec-slot and key-slot.
+def acr_quic_crypto__quic_slot_ku_next_bang(sk: AcrQuicCrypto__QSlotKeys) -> AcrQuicCrypto__QSlotKeys:
+    cipher = acr_quic_crypto__qslotkeys_cipher(sk)
+    old_ss = acr_quic_crypto__qslotkeys_sec_slot(sk)
+    old_ks = acr_quic_crypto__qslotkeys_key_slot(sk)
+    hl = (48 if al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()) else 32)
+    halg = (2 if al_num_eq(hl, 48) else 1)
+    kl = acr_quic_crypto__quic_key_len(cipher)
+    nss = secret_slot_hkdf_expand(halg, old_ss, acr_quic_crypto__quic_slot_hkdf_info(hl, "quic ku"), hl)
+    nks = secret_slot_hkdf_expand(halg, nss, acr_quic_crypto__quic_slot_hkdf_info(kl, "quic key"), kl)
+    niv = secret_slot_hkdf_iv12(halg, nss, acr_quic_crypto__quic_slot_hkdf_info(12, "quic iv"))
+    _w1 = (secret_slot_wipe_bang(old_ks) if (old_ks > 0) else None)
+    _w2 = (secret_slot_wipe_bang(old_ss) if (old_ss > 0) else None)
+    return acr_quic_crypto__make_qslotkeys(cipher, nss, nks, niv, acr_quic_crypto__qslotkeys_hp_slot(sk))
+
+# Seal a QUIC packet payload reading the AEAD key directly from QSlotKeys (zero GC key copy).
+def acr_quic_crypto__quic_slot_aead_seal(sk: AcrQuicCrypto__QSlotKeys, nonce: str, aad: str, pt: str) -> str:
+    return secret_slot_aead_seal(
+        acr_quic_crypto__quic_slot_alg(acr_quic_crypto__qslotkeys_cipher(sk)),
+        acr_quic_crypto__qslotkeys_key_slot(sk),
+        nonce,
+        aad,
+        pt
+    )
+
+# Open a QUIC packet payload reading the AEAD key directly from QSlotKeys; nil on auth failure.
+def acr_quic_crypto__quic_slot_aead_open(sk: AcrQuicCrypto__QSlotKeys, nonce: str, aad: str, ct: str) -> str | None:
+    return secret_slot_aead_open(
+        acr_quic_crypto__quic_slot_alg(acr_quic_crypto__qslotkeys_cipher(sk)),
+        acr_quic_crypto__qslotkeys_key_slot(sk),
+        nonce,
+        aad,
+        ct
+    )
+
+# Compute 5-byte AES-128-ECB QUIC header protection mask directly from QSlotKeys hp-slot.
+def acr_quic_crypto__quic_slot_aes128_hp(sk: AcrQuicCrypto__QSlotKeys, sample: str) -> str:
+    return al_sub((secret_slot_aes128_ecb(acr_quic_crypto__qslotkeys_hp_slot(sk), sample)), 0, 5)
+
+# Deterministically zeroize (store-rel + fence) all SecretSlots in QSlotKeys.
+def acr_quic_crypto__quic_slot_keys_wipe_bang(sk: AcrQuicCrypto__QSlotKeys) -> bool:
+    _1 = (
+        secret_slot_wipe_bang(acr_quic_crypto__qslotkeys_key_slot(sk))
+        if (acr_quic_crypto__qslotkeys_key_slot(sk) > 0)
+        else None
+    )
+    _2 = (
+        secret_slot_wipe_bang(acr_quic_crypto__qslotkeys_sec_slot(sk))
+        if (acr_quic_crypto__qslotkeys_sec_slot(sk) > 0)
+        else None
+    )
+    _3 = (
+        secret_slot_wipe_bang(acr_quic_crypto__qslotkeys_hp_slot(sk))
+        if (acr_quic_crypto__qslotkeys_hp_slot(sk) > 0)
+        else None
+    )
+    return True
 
 # Packet protection suite for keys of key's length negotiated as cipher: a 16-byte key is AES-128-GCM (Initial
 # keys are always AES-128-GCM), a 32-byte key AES-256-GCM when that suite was negotiated, else ChaCha20-Poly1305.

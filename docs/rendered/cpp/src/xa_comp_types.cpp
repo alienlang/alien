@@ -2697,7 +2697,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           if (al_equal(argc, int64_t{2}) && al_equal(idx, int64_t{1}) && al_equal(hn, "at")) {
             return int64_t{1};
           } else {
-            return int64_t{0};
+            return xa_word_arg_type(hn, argc, idx);
           }
         }
         default: break;
