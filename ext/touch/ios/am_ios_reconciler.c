@@ -106,6 +106,9 @@ struct AmIosHost {
   int32_t display_scale_q4;
   int32_t w3_vp_w, w3_vp_h, w3_safe_top, w3_safe_bot, w3_safe_left, w3_safe_right, w3_kb_bot;
   bool w3_has_env;
+  bool pending_w3_env;
+  int32_t prev_scale_q4;
+  int32_t pend_w3_w, pend_w3_h, pend_w3_st, pend_w3_sb, pend_w3_sl, pend_w3_sr, pend_w3_kb;
   /* §A.5.4 bounded 16-cap drop-newest deep-link FIFO. */
   struct {
     uint32_t code_epoch;
@@ -624,6 +627,8 @@ static int validate_final(const AmIosHost *host, ShadowTree *t) {
   }
   for (uint32_t i = 0; i < t->count; ++i) {
     ShadowNode *n = &t->nodes[i];
+    if (n->kind == AM_VIEW_NATIVE && (n->child_count != 0U || !n->has_native_kind))
+      return AM_ERR_INVALID;
     if (n->kind == AM_VIEW_TEXT_FIELD) {
       if (n->saw_text != n->saw_text_rev)
         return AM_ERR_INVALID;
@@ -1058,10 +1063,6 @@ static int pass2_deferred(AmIosHost *host, const ShadowTree *cand,
     const ShadowNode *n = &cand->nodes[i];
     if (n->kind == IOS_NODE_EMPTY)
       continue;
-    if (n->kind == AM_VIEW_NATIVE && (n->child_count != 0U || !n->has_native_kind)) {
-      rc = AM_ERR_INVALID;
-      break;
-    }
     if (n->saw_text) {
       rc = callback_result(host, host->ops.set_prop_str(
           host->ops_ctx, n->node_id, AM_PROP_TEXT, n->text, n->text_len));
@@ -1461,7 +1462,8 @@ static int apply_patch_locked(AmIosHost *h, const AmPatchEnvelope *e,
   if (rc == AM_OK && commit_turn)
     rc = am_app_commit(h->app, e->pending_token);
   if (rc != AM_OK) {
-    (void)h->ops.reset_all(h->ops_ctx);
+    if (!h->deferred_destroy)
+      (void)h->ops.reset_all(h->ops_ctx);
     stage_discard(cand);
     tree_clear(&h->live);
     h->needs_full_reset = true;
@@ -1764,6 +1766,18 @@ static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
     uint32_t rev = (uint32_t)origin->arg1;
     if (n && n->kind == AM_VIEW_TEXT_FIELD && rev > n->local_text_rev)
       n->local_text_rev = rev;
+  }
+  /* Commit or rollback staged Wave-3 viewport/scale env before deferred_destroy frees h. */
+  if (h->pending_w3_env) {
+    h->pending_w3_env = false;
+    if (out == AM_OK) {
+      h->w3_vp_w = h->pend_w3_w; h->w3_vp_h = h->pend_w3_h;
+      h->w3_safe_top = h->pend_w3_st; h->w3_safe_bot = h->pend_w3_sb;
+      h->w3_safe_left = h->pend_w3_sl; h->w3_safe_right = h->pend_w3_sr;
+      h->w3_kb_bot = h->pend_w3_kb; h->w3_has_env = true;
+    } else {
+      h->display_scale_q4 = h->prev_scale_q4;
+    }
   }
   h->apply_in_progress = false;
   /* Clear bulk_update_in_progress BEFORE destroy_now: writing to the flag
