@@ -20,11 +20,9 @@ export PATH="$PWD/build:$PATH"
 
 Download these pinned public C sources into `$scratch/c`; they are not vendored and are not needed for library use or tests:
 
-| Repository / revision | Source paths |
-|---|---|
-| [`quiet/libfec`](https://github.com/quiet/libfec) `9750ca0a6d0a786b506e44692776b541f90daa91` | `fec.h`, `char.h`, `rs-common.h`, `init_rs.h`, `encode_rs.h`, `decode_rs.h`, `init_rs_char.c`, `encode_rs_char.c`, `decode_rs_char.c` |
-| [`nayuki/QR-Code-generator`](https://github.com/nayuki/QR-Code-generator) `v1.8.0` | `c/qrcodegen.c`, `c/qrcodegen.h` |
-| [`dlbeer/quirc`](https://github.com/dlbeer/quirc) `v1.2` | `lib/quirc.h`, `lib/quirc_internal.h`, `lib/decode.c`, `lib/version_db.c` |
+- **[`quiet/libfec`](https://github.com/quiet/libfec) `9750ca0a6d0a786b506e44692776b541f90daa91`:** `fec.h`, `char.h`, `rs-common.h`, `init_rs.h`, `encode_rs.h`, `decode_rs.h`, `init_rs_char.c`, `encode_rs_char.c`, `decode_rs_char.c`
+- **[`nayuki/QR-Code-generator`](https://github.com/nayuki/QR-Code-generator) `v1.8.0`:** `c/qrcodegen.c`, `c/qrcodegen.h`
+- **[`dlbeer/quirc`](https://github.com/dlbeer/quirc) `v1.2`:** `lib/quirc.h`, `lib/quirc_internal.h`, `lib/decode.c`, `lib/version_db.c`
 
 ```sh
 # Change 0 to an allowed, quiet logical CPU on the benchmark machine.

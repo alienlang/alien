@@ -42,9 +42,7 @@ int memcmp(const void *a, const void *b, size_t n) {
 }
 
 void hx_puts(int fd, const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    hx_js_write(fd, s, n);
+    hx_js_write(fd, s, hx_len(s));
 }
 
 void hx_put_dec(int fd, uint64_t v) {

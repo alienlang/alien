@@ -653,9 +653,70 @@ async function main() {
   host2.destroy();
   console.log(`[PASS] Live AlienDB + ADML v1 WAL (tx=${dbSess2.state().tx}, ${dbSess2.state().wal_bytes} B) write-through & torn-tail cold restart verified`);
 
-  assert.equal(faults.length, 0, "Zero host faults across all 20 flows");
+  // Flow 21: Sticky World-Section Header Banner tracks active filter + photo count + DB tx live
+  assert.ok(allTexts().some((t) => t.includes("Mars") && t.includes("1667 photos") && t.includes("DB tx #")),
+    "Sticky world header shows live Mars + 1667 photos + DB tx count");
+  const allChip = findBtn(env.mount, "All");
+  assert.ok(allChip, "All world filter chip present");
+  const [allChipId] = findNodeId(host, (_id, r) => r.el === allChip);
+  host.enqueue({ kind: 2, target: allChipId, handler: 3, arg3: host.epoch() });
+  await flushAll();
+  assert.ok(allTexts().some((t) => t.includes("All Worlds") && t.includes("10000 photos") && t.includes("DB tx #")),
+    "Sticky world header switched live to All Worlds + 10000 photos + DB tx count");
+  console.log("[PASS] Sticky world-section header banner live-synced with filter & AlienDB tx");
+
+  // Flow 22: Feed Card Swipe-to-Like (AM_EV_SWIPE dir=2) & Swipe-to-Bookmark (dir=1) -> AlienDB write-through!
+  const cardSwipe = findNodeId(host, (_id, r) => r.node?.b?.[11] >= 500000 && r.node?.b?.[11] < 600000);
+  assert.ok(cardSwipe, "Feed card binds AM_EV_SWIPE (grp=5)");
+  const txBeforeSwipe = dbSess1.state().tx;
+  // Swipe left (dir=1, dx=-1200 q4, dy=0, elapsed=120 ms) -> Bookmark/Save card into AlienDB!
+  host.enqueue({ kind: 11, target: cardSwipe[0], handler: cardSwipe[1].node.b[11], arg0: -1200, arg1: 1, arg2: 0, arg3: host.epoch(), arg4: 120 });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(dbSess1.state().tx > txBeforeSwipe, "Swipe-left committed bookmark to AlienDB WAL");
+  assert.ok(allTexts().some((t) => /Swiped:\s*(Saved!|Unsaved)/.test(t)),
+    "Sticky status reflects Swiped: Saved!/Unsaved");
+  // Swipe right (dir=2, dx=+1200 q4, dy=0, elapsed=120 ms) -> Like card into AlienDB!
+  const txBeforeLikeSwipe = dbSess1.state().tx;
+  host.enqueue({ kind: 11, target: cardSwipe[0], handler: cardSwipe[1].node.b[11], arg0: 1200, arg1: 2, arg2: 0, arg3: host.epoch(), arg4: 120 });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(dbSess1.state().tx > txBeforeLikeSwipe, "Swipe-right committed like toggle to AlienDB WAL");
+  console.log("[PASS] Feed card AM_EV_SWIPE right (Like) & left (Bookmark) persisted live to AlienDB");
+
+  // Flow 23: Draggable Bottom-Sheet Comment Drawer (AM_PRES_SHEET) -> post comment -> AlienDB -> swipe-down dismiss!
+  const sheetTrigger = findNodeId(host, (_id, r) => r.node?.b?.[2] >= 600000 && r.node?.b?.[2] < 700000);
+  assert.ok(sheetTrigger, "Feed card comments pill binds AM_PRES_SHEET drawer (grp=6)");
+  host.enqueue({ kind: 2, target: sheetTrigger[0], handler: sheetTrigger[1].node.b[2], arg3: host.epoch() });
+  await flushAll();
+  assert.ok(findBtn(env.mount, "Done"), "AM_PRES_SHEET Bottom-Sheet Comment Drawer opened with Done button");
+  assert.ok(findBtn(env.mount, "Full Photo"), "Comment sheet exposes Full Photo jump button");
+  const sheetInput = findNodeId(host, (_id, r) => r.node?.kind === 6 && r.node?.b?.[4] === 28);
+  assert.ok(sheetInput, "Comment sheet mounts live TEXT_FIELD composer");
+  const txBeforeSheetPost = dbSess1.state().tx;
+  host.enqueue({ kind: 4, target: sheetInput[0], handler: 28, arg1: 2, arg3: host.epoch(), str: "Sheet comment via AlienDB!" });
+  await flushAll();
+  const sheetPostBtn = findBtn(env.mount, "Post");
+  const [sheetPostId] = findNodeId(host, (_id, r) => r.el === sheetPostBtn);
+  host.enqueue({ kind: 2, target: sheetPostId, handler: 29, arg3: host.epoch() });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(dbSess1.state().tx > txBeforeSheetPost, "Sheet comment committed to AlienDB + ADML v1 WAL");
+  assert.ok(allTexts().some((t) => t.includes("Sheet comment via AlienDB!")), "Posted sheet comment rendered live");
+  // Dismiss sheet via swipe-down (AM_EV_SWIPE dir=4, dx=0, dy=+1200 q4, elapsed=120 ms)!
+  const sheetRoot = findNodeId(host, (_id, r) => r.node?.b?.[11] === 20);
+  assert.ok(sheetRoot, "Comment sheet root binds swipe-down dismiss");
+  host.enqueue({ kind: 11, target: sheetRoot[0], handler: 20, arg0: 0, arg1: 4, arg2: 1200, arg3: host.epoch(), arg4: 120 });
+  await flushAll();
+  assert.ok(!findBtn(env.mount, "Full Photo"), "Swipe-down dismissed AM_PRES_SHEET cleanly");
+  console.log("[PASS] AM_PRES_SHEET Bottom-Sheet Comment Drawer + AlienDB post + swipe-down dismiss verified");
+
+  assert.equal(faults.length, 0, "Zero host faults across all 23 flows");
   host.destroy();
-  console.log("[PASS] ALL 20 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 23 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

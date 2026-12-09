@@ -282,38 +282,85 @@
      (cons (car xs) (mlm-tree-paths (cdr xs))))
     (t (mlm-tree-paths (cdr xs)))))
 
-;; Index of the first whitespace or closing paren at or after i.
-(def- mlm-mod-end ((text str) (i i64) (n i64)) -> i64
-  (if (fx>= i n)
-    n
-    (let ((c (byte text i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 41)) i (mlm-mod-end text (fx+ i 1) n)))))
+;; Strip a leading #! shebang line before passing an Alien script to try-parse-lisp.
+(def- mlm-strip-shebang ((raw str)) -> str
+  (if (s/starts-with raw "#!")
+    (let ((nl (string-find raw "\n" 0))) (if (fx< nl 0) "" (sub raw (fx+ nl 1) (len raw))))
+    raw))
 
 ;; Replace every "." in a dotted module name with "/" for its file path.
 (def- mlm-dots-to-slashes ((name str)) -> str
   (string-join (s/split-char name ".") "/"))
 
-;; The lib/ml_mobile paths of `(import ml_mobile.X ...)` forms in comment-stripped code, skipping string literals.
-(def- mlm-imports ((code str) (pos i64) (acc (list str))) -> (list str)
-  (let ((n (len code)) (pfx "(import ml_mobile."))
-    (mlm-imports-scan code pfx pos n acc)))
+;; Collect module names from `(import <sym> ...)` forms at top level and as direct children of `(module ...)`,
+;; matching the compiler's own import positions (never matching quoted data or expressions inside functions).
+(def- mlm-collect-import-names ((forms (list any)) (acc (list str))) -> (list str)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'import) (pairp (cdr f)) (symbolp (car (cdr f))))
+         (mlm-collect-import-names (cdr forms) (cons (str (car (cdr f))) acc)))
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
+         (mlm-collect-import-names (cdr forms) (mlm-collect-import-names (cdr (cdr f)) acc)))
+        (t (mlm-collect-import-names (cdr forms) acc))))))
 
-;; Scan comment-stripped code outside strings, |...| symbols and #\x chars for `(import ml_mobile.<mod>` forms.
-(def- mlm-imports-scan ((code str) (pfx str) (i i64) (n i64) (acc (list str))) -> (list str)
+;; Parse raw Alien source with try-parse-lisp and return every module name imported at declaration positions.
+(def- mlm-parsed-import-names ((raw str)) -> (list str)
+  (let ((r (try-parse-lisp (mlm-strip-shebang raw))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (mlm-collect-import-names (at r 1) nil)
+      nil)))
+
+;; The lib/ml_mobile paths of `(import ml_mobile.X ...)` declaration forms in raw Alien source (tested directly by
+;; mlm-self-check).
+(def- mlm-imports ((raw str) (pos i64) (acc (list str))) -> (list str)
+  (mlm-lib-import-paths (mlm-parsed-import-names (if (fx> pos 0) (sub raw pos (len raw)) raw)) acc))
+
+;; Keep ml_mobile.* module names as lib/ml_mobile/ paths.
+(def- mlm-lib-import-paths ((names (list str)) (acc (list str))) -> (list str)
   (cond
-    ((fx>= i n) acc)
-    ((fx= (byte code i) 34)
-     (let ((e (mlm-str-end code (fx+ i 1) n))) (if (fx< e 0) acc (mlm-imports-scan code pfx (fx+ e 1) n acc))))
-    ((fx= (byte code i) 124)
-     (let ((e (mlm-bar-end code (fx+ i 1) n))) (if (fx< e 0) acc (mlm-imports-scan code pfx (fx+ e 1) n acc))))
-    ((mlm-atom-start-p code i) (mlm-imports-scan code pfx (mlm-atom-end code (fx+ i 1) n) n acc))
-    ((and (fx<= (fx+ i (len pfx)) n) (equal (sub code i (fx+ i (len pfx))) pfx))
-     (let* ((start (fx+ i (len pfx)))
-            (end (mlm-mod-end code start n)))
-       (if (fx> end start)
-         (mlm-imports-scan code pfx end n (cons (cat "lib/ml_mobile/" (mlm-dots-to-slashes (sub code start end)) ".aln") acc))
-         (mlm-imports-scan code pfx (fx+ i 1) n acc))))
-    (t (mlm-imports-scan code pfx (fx+ i 1) n acc))))
+    ((null names) acc)
+    ((s/starts-with (car names) "ml_mobile.")
+     (mlm-lib-import-paths (cdr names)
+                           (cons (cat "lib/ml_mobile/" (mlm-dots-to-slashes (sub (car names) 10 (len (car names)))) ".aln") acc)))
+    (t (mlm-lib-import-paths (cdr names) acc))))
+
+;; Resolve one imported module name to a file under lib/ml_mobile/ or (only when importing from tests/ml_mobile/)
+;; a sibling file under tests/ml_mobile/, or nil for other modules.
+(def- mlm-import-path ((root str) (name str) (in-tests bool)) -> (? str) !fs-ro
+  (cond
+    ((s/starts-with name "ml_mobile.")
+     (cat "lib/ml_mobile/" (mlm-dots-to-slashes (sub name 10 (len name))) ".aln"))
+    ((and in-tests (not (s/contains name ".")))
+     (let ((p (cat "tests/ml_mobile/" name ".aln")))
+       (if (sh/file-p (sh/path-join root p)) p nil)))
+    (t nil)))
+
+;; Resolve a list of imported module names to lib/ml_mobile/ and (for tests/ml_mobile/ files) sibling paths.
+(def- mlm-resolve-imports ((root str) (names (list str)) (in-tests bool) (acc (list str))) -> (list str) !fs-ro
+  (if (null names)
+    acc
+    (let ((p (mlm-import-path root (car names) in-tests)))
+      (mlm-resolve-imports root (cdr names) in-tests (if (null p) acc (cons p acc))))))
+
+;; Transitive closure of lib/ml_mobile/ and tests/ml_mobile/ imports reachable from `queue`.
+(def- mlm-imports-walk ((root str) (queue (list str)) (seen (list str))) -> (list str) !fs-ro
+  (cond
+    ((null queue) seen)
+    ((mlm-member (car queue) seen) (mlm-imports-walk root (cdr queue) seen))
+    (t
+     (let* ((p (car queue))
+            (full (sh/path-join root p))
+            (in-tests (s/starts-with p "tests/ml_mobile/"))
+            (more (if (sh/file-p full)
+                    (mlm-resolve-imports root (mlm-parsed-import-names (read-file full)) in-tests nil)
+                    nil)))
+       (mlm-imports-walk root (append more (cdr queue)) (cons p seen))))))
+
+;; Every lib/ml_mobile/ and sibling tests/ml_mobile/ module transitively imported by raw script text.
+(def- mlm-transitive-imports ((root str) (raw str)) -> (list str) !fs-ro
+  (mlm-imports-walk root (mlm-resolve-imports root (mlm-parsed-import-names raw) t nil) nil))
 
 ;; C text with // and /* */ comments removed (string and character literals kept), so a commented-out include
 ;; never counts as wiring.
@@ -387,9 +434,8 @@
 ;; suite may name them), the modules it imports and the headers its tabled C files include.
 (def- mlm-suite-inputs ((root str) (script str)) -> (list str) !fs-ro
   (let* ((text (read-file (sh/path-join root script)))
-         (code (mlm-strip text 0 (len text) nil nil 0))
          (tabled (mlm-tree-paths (mlm-def-strings text "(def- suite-inputs"))))
-    (cons script (append tabled (append (mlm-imports code 0 nil) (mlm-headers root tabled nil))))))
+    (cons script (append tabled (append (mlm-transitive-imports root text) (mlm-headers root tabled nil))))))
 
 ;; The group keys of a suite-inputs table (its quoted strings that are not paths).
 (def- mlm-group-keys ((xs (list str))) -> (list str)
@@ -430,19 +476,34 @@
     (in (cons (car xs) (mlm-group-paths (cdr xs) key in)))
     (t (mlm-group-paths (cdr xs) key in))))
 
+;; Check that no imported tests/ml_mobile/ helper module quotes a tests/ml_mobile/ or lib/ml_mobile/ path
+;; (every test file path must live in a suite's suite-inputs table).
+(def- mlm-helper-strays ((root str) (mods (list str))) -> i64 (!io !fs-ro)
+  (cond
+    ((null mods) 0)
+    ((s/starts-with (car mods) "tests/ml_mobile/")
+     (let* ((raw (read-file (sh/path-join root (car mods))))
+            (code (mlm-strip raw 0 (len raw) nil nil 0))
+            (stray (mlm-tree-paths (mlm-quoted code 0 nil))))
+       (fx+ (mlm-missing-list stray nil (cat (car mods) ": helper module quotes a test path outside suite-inputs: "))
+            (mlm-helper-strays root (cdr mods)))))
+    (t (mlm-helper-strays root (cdr mods)))))
+
 ;; A script suite's structure: it has a suite-inputs table; every group is used in code (comments stripped)
 ;; through (inputs-of "group"), or through (input-of "group") only when it lists exactly one file; and no
-;; tests/ml_mobile or lib/ml_mobile path is quoted outside the table, so a file merely mentioned somewhere
-;; cannot pass as wired. Returns the failure count.
+;; tests/ml_mobile or lib/ml_mobile path is quoted outside the table (including in imported test helpers), so a
+;; file merely mentioned somewhere cannot pass as wired. Returns the failure count.
 (def- mlm-script-structure ((root str) (script str)) -> i64 (!io !fs-ro)
   (let* ((text (read-file (sh/path-join root script)))
          (table (mlm-def-strings text "(def- suite-inputs"))
          (outside (mlm-without text "(def- suite-inputs"))
          (code (mlm-strip outside 0 (len outside) nil nil 0))
-         (stray (mlm-tree-paths (mlm-quoted code 0 nil))))
+         (stray (mlm-tree-paths (mlm-quoted code 0 nil)))
+         (mods (mlm-transitive-imports root text)))
     (fx+ (if (null table) (mlm-fail (cat script ": no suite-inputs table")) 0)
          (fx+ (mlm-unused-groups script code table (mlm-group-keys table))
-              (mlm-missing-list stray nil (cat script ": quotes a test path outside suite-inputs: "))))))
+              (fx+ (mlm-missing-list stray nil (cat script ": quotes a test path outside suite-inputs: "))
+                   (mlm-helper-strays root mods))))))
 
 ;; Count the groups that code never uses, or uses only through input-of while listing other than one file.
 (def- mlm-unused-groups ((script str) (code str) (table (list str)) (keys (list str))) -> i64 !io
@@ -553,20 +614,23 @@
          (mid-raw "'a|b \"tests/ml_mobile/x.c\" 'b| '(#\\\"tests/ml_mobile/y.c\")")
          (mid-ok (equal (mlm-tree-paths (mlm-quoted (mlm-strip mid-raw 0 (len mid-raw) nil nil 0) 0 nil))
                         (list "tests/ml_mobile/x.c" "tests/ml_mobile/y.c")))
-         (mid-imp-raw "(list 'a|b 'c| \"x|\" \"(import ml_mobile.orphan)\" (import ml_mobile.real))")
-         (mid-imp-ok (equal (mlm-imports (mlm-strip mid-imp-raw 0 (len mid-imp-raw) nil nil 0) 0 nil)
+         (mid-imp-raw "(def- f () (list 'a|b 'c| \"x|\" \"(import ml_mobile.orphan)\" '(import ml_mobile.quoted))) (import ml_mobile.real)")
+         (mid-imp-ok (equal (mlm-imports mid-imp-raw 0 nil)
                             (list "lib/ml_mobile/real.aln")))
          (span-src ";; (def- suite-ids decoy)\n(def- suite-ids ()\n\n  (list \"a\" \"b\"))\n(def- next () \"c\")\n")
          (span-ok (equal (mlm-def-strings span-src "(def- suite-ids") (list "a" "b")))
-         (imp-src "(let ((s \"(import ml_mobile.decoy )\")) (import ml_mobile.sub.mod))")
+         (imp-src "(module m (|import| ml_mobile.sub.mod :as s) (def f () (let ((x \"(import ml_mobile.decoy )\")) '(import ml_mobile.quoted))))")
          (imp-ok (equal (mlm-imports imp-src 0 nil) (list "lib/ml_mobile/sub/mod.aln")))
-         (bar-imp-raw "'|(import ml_mobile.orphan)| '|\"| \"(import ml_mobile.decoy)\" (import ml_mobile.real)")
-         (bar-imp-ok (equal (mlm-imports (mlm-strip bar-imp-raw 0 (len bar-imp-raw) nil nil 0) 0 nil)
+         (bar-imp-raw "(def- g () (list '|(import ml_mobile.orphan)| '|\"| \"(import ml_mobile.decoy)\")) ( import ml_mobile.real)")
+         (bar-imp-ok (equal (mlm-imports bar-imp-raw 0 nil)
                             (list "lib/ml_mobile/real.aln")))
+         (sib-imp-raw "( IMPORT   |mlm_helper| :as h) (def f () (list \"(import mlm_orphan)\" '(import mlm_quoted :as q)))")
+         (sib-imp-ok (equal (mlm-parsed-import-names sib-imp-raw)
+                            (list "mlm_helper")))
          (inc-src "const char *s = \"#include \\\"fake.h\\\"\";\n#  include   \"real.h\"\n")
          (inc-ok (equal (mlm-includes-lines (s/split-lines (mlm-strip-c inc-src 0 (len inc-src) 0 nil 0)) nil)
                         (list "tests/ml_mobile/real.h"))))
-    (if (and q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok inc-ok)
+    (if (and q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
       0
       (mlm-fail "internal ml_mobile scanner self-check failed"))))
 
@@ -667,18 +731,33 @@
     (recipe-lines (cdr lines) (cat acc " " (car lines)))
     acc))
 
-;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: its recipe must be exactly
-;; the pinned one, which ends with the unconditional runner invocation under `set -eu`.
+;; Count how many recipe-bearing definitions of target `name:` occur in Makefile lines.
+(def- recipe-def-count ((lines (list str)) (name str) (n i64)) -> i64
+  (cond
+    ((null lines) n)
+    ((and (s/starts-with (car lines) (cat name ":")) (not (equal (recipe-lines (cdr lines) "") "")))
+     (recipe-def-count (cdr lines) name (fx+ n 1)))
+    (t (recipe-def-count (cdr lines) name n))))
+
+;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: it must appear with a
+;; recipe exactly once (preventing a later GNU Make override) and equal the pinned recipe under `set -eu`.
 (def- check-audio-rt-recipe ((lines (list str))) -> i64 !io
   (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
                    " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
                    " \ttest -f bench/verify/audio_rt/AdspCertificates.lean; \\"
-                   " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
-    (if (equal (recipe-of lines "verify-audio-rt") want)
-      0
-      (progn
-        (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
-        1))))
+                   " \ttest -f bench/verify/audio_rt/AdspHelpers.lean; \\"
+                   " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean"))
+        (cnt (recipe-def-count lines "verify-audio-rt" 0)))
+    (cond
+      ((not (fx= cnt 1))
+       (progn
+         (print-err (cat "[FAIL] Makefile verify-audio-rt: expected exactly 1 recipe definition, found " (str cnt)))
+         1))
+      ((equal (recipe-of lines "verify-audio-rt") want) 0)
+      (t
+       (progn
+         (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
+         1)))))
 
 ;; Check whether a single discovered `.lean` path is wired into its authoritative runner or Makefile target.
 (def- lean-path-wired-p ((rel str) (mk str) (rv str) (crypto-r str) (os-f str) (os-e str)) -> bool

@@ -250,15 +250,15 @@
         ((ParamStr) (fx> slen 0))
         ((ParamI64) (and (fx> slen 0) (fx<= slen 18) (slice-digits-ok path pos end))))))
 
-  ;; Zero-allocation static-child lookup over path[pos..end) using string-eq-at.
-  (def- static-list-find ((sl (list (pair str TrieNode))) (path str) (pos i64) (slen i64)) -> (? TrieNode)
+  ;; Zero-allocation static-child lookup over path[pos..end) using preloaded first byte b0 and string-eq-at.
+  (def- static-list-find ((sl (list (pair str TrieNode))) (path str) (pos i64) (slen i64) (b0 i64)) -> (? TrieNode)
     (if (null sl)
       nil
       (let* ((kv (car sl))
              (lit (car kv)))
-        (if (and (fx= (len lit) slen) (fx= (byte lit 0) (byte path pos)) (string-eq-at path pos lit))
+        (if (and (fx= (len lit) slen) (fx= (byte lit 0) b0) (string-eq-at path pos lit))
           (cdr kv)
-          (static-list-find (cdr sl) path pos slen)))))
+          (static-list-find (cdr sl) path pos slen b0)))))
 
   ;; Convert reversed captured parameter list into a compact vector (fast path for 0, 1, 2 captures avoids apply).
   (def- rev-params-vec ((rev (list (pair str str)))) -> (vec (pair str str))
@@ -267,6 +267,14 @@
       ((null (cdr rev)) (vec (car rev)))
       ((null (cdr (cdr rev))) (vec (car (cdr rev)) (car rev)))
       (t (apply vec (reverse rev)))))
+
+  ;; Build the ordered captured-parameter vector for (cons kv caps) without an intermediate cons cell on 0..2 prior captures.
+  (def- rev-params-vec-push ((caps (list (pair str str))) (kv (pair str str))) -> (vec (pair str str))
+    (cond
+      ((null caps) (vec kv))
+      ((null (cdr caps)) (vec (car caps) kv))
+      ((null (cdr (cdr caps))) (vec (car (cdr caps)) (car caps) kv))
+      (t (rev-params-vec (cons kv caps)))))
 
   ;; Scan segment boundaries once, rejecting empty and dot segments without slicing.
   (def- canonical-segs-p ((p str) (pos i64) (n i64)) -> bool
@@ -293,22 +301,35 @@
          (let* ((sep (bytes-find-byte path pos 47))
                 (end (if (fx< sep 0) n sep))
                 (slen (fx- end pos))
-                (next (if (fx< sep 0) n (fx+ sep 1))))
+                (next (if (fx< sep 0) n (fx+ sep 1)))
+                (b0 (byte path pos)))
            (if (or (fx= slen 0)
-                   (and (fx<= slen 2) (fx= (byte path pos) 46) (or (fx= slen 1) (fx= (byte path (fx+ pos 1)) 46)))
+                   (and (fx<= slen 2) (fx= b0 46) (or (fx= slen 1) (fx= (byte path (fx+ pos 1)) 46)))
                    (and (fx>= sep 0) (fx= next n)))
              nil
-             (let* ((st-child (if (null sl) nil (static-list-find sl path pos slen)))
-                    (st-hit (if (null st-child) nil (trie-match st-child path next n caps))))
+             (let* ((st-child (if (null sl) nil (static-list-find sl path pos slen b0)))
+                    (st-hit (cond
+                              ((null st-child) nil)
+                              ((fx< sep 0)
+                               (let ((shid (trienode-handler-id st-child)))
+                                 (if (null shid) nil (make-routematch shid (rev-params-vec caps)))))
+                              (t (trie-match st-child path next n caps)))))
                (if (not (null st-hit))
                  st-hit
-                 (let ((p-hit (if (and (not (null pc)) (param-slice-ok-p pkind path pos end))
-                                (trie-match pc path next n (cons (cons pname (sub path pos end)) caps))
-                                nil)))
+                 (let ((p-hit (cond
+                                ((null pc) nil)
+                                ((fx< sep 0)
+                                 (let ((pc-hid (trienode-handler-id pc)))
+                                   (if (and (not (null pc-hid)) (param-slice-ok-p pkind path pos end))
+                                     (make-routematch pc-hid (rev-params-vec-push caps (cons pname (sub path pos end))))
+                                     nil)))
+                                ((param-slice-ok-p pkind path pos end)
+                                 (trie-match pc path next n (cons (cons pname (sub path pos end)) caps)))
+                                (t nil))))
                    (cond
                      ((not (null p-hit)) p-hit)
                      ((or (null wid) (not (canonical-segs-p path pos n))) nil)
-                     (t (make-routematch wid (rev-params-vec (cons (cons wname (sub path pos n)) caps))))))))))))))
+                     (t (make-routematch wid (rev-params-vec-push caps (cons wname (sub path pos n)))))))))))))))
 
   ;; Reject non-canonical request paths (empty, missing leading '/', "//", trailing '/' when len > 1, or "."/".." segments)
   ;; so exact static lookups and dynamic trie lookups NEVER disagree on path spelling.
