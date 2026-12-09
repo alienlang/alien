@@ -653,5 +653,5 @@ Landed since the M5 design baseline: certifying block-tile GPU DSL (`lib/ml/trit
 
 Still deferred / in progress:
 - Single-GPU A100 training optimization and BF16 parity against `torch.compile(mode="max-autotune-no-cudagraphs")` (`bench/ml/results_a100_train.json`).
-- Hopper/Blackwell arch-specific PTX (`sm_90a` `wgmma`/TMA, `sm_100a` `tcgen05`/FP8/FP4), multi-node InfiniBand RDMA, and opt-in `:unsafe-ptx`.
+- Blackwell arch-specific PTX (`sm_100a` `tcgen05`/FP4; Hopper `sm_90a` WGMMA+TMA and cuBLASLt FP8 are landed in `lib/ml/cuda_sm90a_wgmma.aln` and `lib/ml/cuda_fp8_lt.aln`), multi-node InfiniBand RDMA, and opt-in `:unsafe-ptx`.
 - Optional core Alien `!ffi` / mutable-`shm` graduation hook.
