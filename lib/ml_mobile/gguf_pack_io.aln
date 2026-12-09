@@ -1,0 +1,265 @@
+;;; lib/ml_mobile/gguf_pack_io.aln -- Bounded-memory streaming GGUF->AMPK file packer built on
+;;; `fd-pread` and `fd-pwrite` with pure streaming XXH64 (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 4.3).
+;;;
+;;; Reads the GGUF header incrementally (growing only on "need-more-bytes" up to 64 MiB), validates
+;;; all metadata/shapes/tokenizer/PLAN/MEMPLAN upfront, then streams one tensor at a time from
+;;; `fd-pread` through `packer_plan/repack-task-bytes` directly to `fd-pwrite` while updating
+;;; streaming XXH64, patching the 8-byte header digest at offset 56 on completion.
+;;; Compiles cleanly with `--lib-dir lib --strict-types --caps fs,fs-ro`.
+
+(module ml_mobile.gguf_pack_io
+  (import ml.num :as num)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.packer_plan :as pp)
+  (export XxhState xxh-init xxh-update xxh-final pack-gguf-file)
+
+  ;; 64-bit unsigned integer as (lo32 . hi32) pair matching ml.num.
+  (type U64 (pair i64 i64))
+
+  ;; Streaming XXH64 state (seed 0): 4 stripe accumulators, total byte count, and <32-byte tail buffer.
+  (struct XxhState (v1 U64) (v2 U64) (v3 U64) (v4 U64) (total i64) (tail str))
+
+  ;; XXH64 primes as (lo32 . hi32) pairs.
+  (def- p1 () -> U64 (num/u64-make 2246822535 2654435761)) ;; 0x9E3779B185EBCA87
+  (def- p2 () -> U64 (num/u64-make 668265295 3266489917)) ;; 0xC2B2AE3D27D4EB4F
+  (def- p3 () -> U64 (num/u64-make 2654435833 374761393)) ;; 0x165667B19E3779F9
+  (def- p4 () -> U64 (num/u64-make 3266489955 2246822519)) ;; 0x85EBCA77C2B2AE63
+  (def- p5 () -> U64 (num/u64-make 374761413 668265263)) ;; 0x27D4EB2F165667C5
+
+  ;; Left-rotate U64 by `k` bits (1 <= k <= 63).
+  (def- u64-rotl ((x U64) (k i64)) -> U64 (num/u64-or (num/u64-shl x k) (num/u64-shr x (fx- 64 k))))
+
+  ;; Read little-endian U64 from string `s` at byte `off`.
+  (def- read-u64-le ((s str) (off i64)) -> U64
+    (num/u64-make (ad/u32 s off) (ad/u32 s (fx+ off 4))))
+
+  ;; XXH64 round: `rotl(acc + input * P2, 31) * P1`.
+  (def- xxh-round ((acc U64) (inp U64)) -> U64
+    (num/u64-mul (u64-rotl (num/u64-add acc (num/u64-mul inp (p2))) 31) (p1)))
+
+  ;; XXH64 merge-round: `(acc ^ xxh_round(0, val)) * P1 + P4`.
+  (def- xxh-merge ((acc U64) (val U64)) -> U64
+    (num/u64-add (num/u64-mul (num/u64-xor acc (xxh-round (num/u64-make 0 0) val)) (p1)) (p4)))
+
+  ;; Initialize seed-0 streaming XXH64 state.
+  (def xxh-init () -> XxhState
+    (make-xxhstate (num/u64-add (p1) (p2)) (p2) (num/u64-make 0 0) (num/u64-neg (p1)) 0 ""))
+
+  ;; Process whole 32-byte stripes from `s` starting at `off`.
+  (def- xxh-stripes ((s str) (off i64) (lim i64) (v1 U64) (v2 U64) (v3 U64) (v4 U64) (tot i64)) -> XxhState
+    (if (fx> (fx+ off 32) lim)
+      (make-xxhstate v1 v2 v3 v4 tot (sub s off lim))
+      (xxh-stripes s (fx+ off 32) lim
+                   (xxh-round v1 (read-u64-le s off))
+                   (xxh-round v2 (read-u64-le s (fx+ off 8)))
+                   (xxh-round v3 (read-u64-le s (fx+ off 16)))
+                   (xxh-round v4 (read-u64-le s (fx+ off 24)))
+                   tot)))
+
+  ;; Feed byte chunk `chunk` into streaming XXH64 state.
+  (def xxh-update ((st XxhState) (chunk str)) -> XxhState
+    (let ((cl (len chunk)))
+      (if (fx= cl 0)
+        st
+        (let* ((ntot (fx+ (xxhstate-total st) cl))
+               (tl (len (xxhstate-tail st)))
+               (buf (if (fx= tl 0) chunk (cat (xxhstate-tail st) chunk)))
+               (bl (len buf)))
+          (if (fx< bl 32)
+            (make-xxhstate (xxhstate-v1 st) (xxhstate-v2 st) (xxhstate-v3 st) (xxhstate-v4 st) ntot buf)
+            (xxh-stripes buf 0 bl (xxhstate-v1 st) (xxhstate-v2 st) (xxhstate-v3 st) (xxhstate-v4 st) ntot))))))
+
+  ;; Finalize streaming XXH64 state and return the 8-byte little-endian digest string.
+  (def xxh-final ((st XxhState)) -> str
+    (let* ((tot (xxhstate-total st))
+           (h0 (if (fx>= tot 32)
+                 (let* ((v1 (xxhstate-v1 st)) (v2 (xxhstate-v2 st))
+                        (v3 (xxhstate-v3 st)) (v4 (xxhstate-v4 st))
+                        (ha (num/u64-add (num/u64-add (u64-rotl v1 1) (u64-rotl v2 7))
+                                         (num/u64-add (u64-rotl v3 12) (u64-rotl v4 18)))))
+                   (xxh-merge (xxh-merge (xxh-merge (xxh-merge ha v1) v2) v3) v4))
+                 (p5)))
+           (h1 (num/u64-add h0 (num/u64-from-fixnum tot)))
+           (h2 (xxh-tail-u64 (xxhstate-tail st) 0 (len (xxhstate-tail st)) h1))
+           (h3 (num/u64-mul (num/u64-xor h2 (num/u64-shr h2 33)) (p2)))
+           (h4 (num/u64-mul (num/u64-xor h3 (num/u64-shr h3 29)) (p3)))
+           (hf (num/u64-xor h4 (num/u64-shr h4 32))))
+      (cat (ad/le32 (num/u64-lo hf)) (ad/le32 (num/u64-hi hf)))))
+
+  ;; Consume remaining 8-byte, 4-byte, and 1-byte tail pieces.
+  (def- xxh-tail-u64 ((s str) (i i64) (n i64) (h U64)) -> U64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((k1 (xxh-round (num/u64-make 0 0) (read-u64-le s i)))
+              (h2 (num/u64-add (num/u64-mul (u64-rotl (num/u64-xor h k1) 27) (p1)) (p4))))
+         (xxh-tail-u64 s (fx+ i 8) n h2)))
+      ((fx<= (fx+ i 4) n)
+       (let* ((k1 (num/u64-mul (num/u64-make (ad/u32 s i) 0) (p1)))
+              (h2 (num/u64-add (num/u64-mul (u64-rotl (num/u64-xor h k1) 23) (p2)) (p3))))
+         (xxh-tail-u64 s (fx+ i 4) n h2)))
+      ((fx< i n)
+       (let* ((k1 (num/u64-mul (num/u64-make (byte s i) 0) (p5)))
+              (h2 (num/u64-mul (u64-rotl (num/u64-xor h k1) 11) (p1))))
+         (xxh-tail-u64 s (fx+ i 1) n h2)))
+      (t h)))
+
+  ;; ---- Chunked fd-pread / fd-pwrite helpers ----
+
+  ;; Read exactly `need` bytes from `fd` at `off` in <= 16 MiB chunks; returns (ok . bytes-or-err).
+  (def- pread-exact ((fd i64) (off i64) (need i64)) -> (pair bool str) !fs-ro
+    (pread-loop fd off need nil))
+
+  ;; Loop for pread-exact.
+  (def- pread-loop ((fd i64) (off i64) (rem i64) (acc (list str))) -> (pair bool str) !fs-ro
+    (if (fx<= rem 0)
+      (cons t (bytes-concat (reverse acc)))
+      (let* ((step (if (fx> rem 16777216) 16777216 rem))
+             (ch (fd-pread fd step off))
+             (got (len ch)))
+        (if (fx<= got 0)
+          (cons nil "short fd-pread on GGUF input")
+          (pread-loop fd (fx+ off got) (fx- rem got) (cons ch acc))))))
+
+  ;; Write all bytes of `data` to `fd` at `off`; returns 0 on success or -1 on error.
+  (def- pwrite-exact ((fd i64) (off i64) (data str)) -> i64 !fs
+    (pwrite-loop fd off data 0 (len data)))
+
+  ;; Loop for pwrite-exact.
+  (def- pwrite-loop ((fd i64) (off i64) (data str) (pos i64) (n i64)) -> i64 !fs
+    (if (fx>= pos n)
+      0
+      (let* ((slice (if (fx= pos 0) data (sub data pos n)))
+             (w (fd-pwrite fd slice (fx+ off pos))))
+        (if (fx<= w 0) -1 (pwrite-loop fd off data (fx+ pos w) n)))))
+
+  ;; Write `n` zero bytes at `off` in <= 64 KiB chunks while updating XXH64; returns (ok . next-xxh).
+  (def- pwrite-zeros-xxh ((fd i64) (off i64) (n i64) (st XxhState)) -> (pair bool XxhState) !fs
+    (if (fx<= n 0)
+      (cons t st)
+      (let* ((step (if (fx> n 65536) 65536 n))
+             (zs (ad/zeros step)))
+        (if (not (fx= (pwrite-exact fd off zs) 0))
+          (cons nil st)
+          (pwrite-zeros-xxh fd (fx+ off step) (fx- n step) (xxh-update st zs))))))
+
+  ;; Incrementally read & parse GGUF header from `fd` starting at 64 KiB, growing ONLY on "need-more-bytes"
+  ;; up to 64 MiB (never loading weight payloads into the header buffer).
+  (def- read-gguf-header-fd ((fd i64) (fsize i64) (want i64)) -> (pair bool (pair str (? gs/GgufHeader))) !fs-ro
+    (let* ((n (if (fx> want fsize) fsize want))
+           (rr (pread-exact fd 0 n)))
+      (if (not (car rr))
+        (cons nil (cons (cdr rr) nil))
+        (let ((pr (gs/gguf-parse-header (cdr rr))))
+          (cond
+            ((car pr) pr)
+            ((and (equal (car (cdr pr)) "need-more-bytes") (fx< n fsize) (fx< want 67108864))
+             (let ((nx (fx* want 2)))
+               (read-gguf-header-fd fd fsize (if (fx> nx 67108864) 67108864 nx))))
+            (t pr))))))
+
+  ;; Stream one tensor at a time from `in-fd` -> repack -> `out-fd` + XXH64.
+  (def- stream-weights-loop ((in-fd i64) (out-fd i64) (woff i64) (cur i64) (wsize i64)
+                             (ts (list pp/FetchTask)) (rcos str) (rsin str) (st XxhState)) -> (pair bool (pair str XxhState)) (!fs !fs-ro)
+    (if (null ts)
+      (let ((zr (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- wsize cur) st)))
+        (if (car zr) (cons t (cons "" (cdr zr))) (cons nil (cons "fd-pwrite failed on trailing pad" st))))
+      (let* ((t0 (car ts))
+             (k (pp/fetchtask-kind t0))
+             (pr (cond
+                   ((fx= k 2) (cons t (cons rcos "")))
+                   ((fx= k 3) (cons t (cons rsin "")))
+                   ((fx= k 0)
+                    (let ((r1 (pread-exact in-fd (pp/fetchtask-off1 t0) (pp/fetchtask-len1 t0))))
+                      (if (car r1) (pp/repack-task-bytes t0 (cdr r1) "") (cons nil (cons (cdr r1) "")))))
+                   (t (let ((r1 (pread-exact in-fd (pp/fetchtask-off1 t0) (pp/fetchtask-len1 t0))))
+                        (if (not (car r1))
+                          (cons nil (cons (cdr r1) ""))
+                          (let ((r2 (pread-exact in-fd (pp/fetchtask-off2 t0) (pp/fetchtask-len2 t0))))
+                            (if (car r2) (pp/repack-task-bytes t0 (cdr r1) (cdr r2))
+                              (cons nil (cons (cdr r2) ""))))))))))
+        (if (not (car pr))
+          (cons nil (cons (car (cdr pr)) st))
+          (let* ((qb (car (cdr pr)))
+                 (sb (cdr (cdr pr)))
+                 (qo (pp/fetchtask-qoff t0))
+                 (so (pp/fetchtask-soff t0))
+                 (z1 (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- qo cur) st)))
+            (cond
+              ((not (car z1))
+               (cons nil (cons "fd-pwrite failed on quant pad" st)))
+              ((not (fx= (pwrite-exact out-fd (fx+ woff qo) qb) 0))
+               (cons nil (cons "fd-pwrite failed on quant payload" st)))
+              (t
+               (let* ((st1 (xxh-update (cdr z1) qb))
+                      (c1 (fx+ qo (len qb))))
+                 (if (fx= (len sb) 0)
+                   (stream-weights-loop in-fd out-fd woff c1 wsize (cdr ts) rcos rsin st1)
+                   (let ((z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
+                     (cond
+                       ((not (car z2))
+                        (cons nil (cons "fd-pwrite failed on scale pad" st1)))
+                       ((not (fx= (pwrite-exact out-fd (fx+ woff so) sb) 0))
+                        (cons nil (cons "fd-pwrite failed on scale payload" st1)))
+                       (t
+                        (stream-weights-loop in-fd out-fd woff (fx+ so (len sb)) wsize (cdr ts)
+                                             rcos rsin (xxh-update (cdr z2) sb))))))))))))))
+
+  ;; Stream-pack an on-disk Llama GGUF file `in-path` to a validated AMPK v1 package at `out-path`
+  ;; using `fd-pread` and `fd-pwrite` with O(single_tensor) peak memory.
+  ;; Returns (t . "") on success or (nil . error-reason) on failure.
+  (def pack-gguf-file ((in-path str) (out-path str) (use-l1 bool) (kv-fmt i64)
+                       (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str) (!fs !fs-ro)
+    (let ((in-fd (fd-open in-path 64 0)))
+      (if (fx< in-fd 0)
+        (cons nil (cat "failed to open input GGUF: " in-path))
+        (let ((res (pack-gguf-from-fd in-fd out-path use-l1 kv-fmt p-cap max-threads t-max-cap)))
+          (progn (fd-close in-fd) res)))))
+
+  ;; Inner streaming driver with open `in-fd`.
+  (def- pack-gguf-from-fd ((in-fd i64) (out-path str) (use-l1 bool) (kv-fmt i64)
+                           (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str) (!fs !fs-ro)
+    (let ((fsize (fd-size in-fd)))
+      (if (fx< fsize 24)
+        (cons nil "GGUF file shorter than 24 bytes")
+        (let* ((hr (read-gguf-header-fd in-fd fsize 65536))
+               (hdr (cdr (cdr hr))))
+          (if (or (not (car hr)) (null hdr))
+            (cons nil (car (cdr hr)))
+            (let* ((jr (pp/llama-plan-tasks hdr use-l1 kv-fmt p-cap max-threads t-max-cap))
+                   (job (cdr (cdr jr))))
+              (cond
+                ((or (not (car jr)) (null job)) (cons nil (car (cdr jr))))
+                ((fx> (pp/llamajob-max-src-end job) fsize)
+                 (cons nil "GGUF file truncated before end of tensor payload"))
+                (t
+                 (let* ((rf-off (pp/llamajob-rope-freqs-off job))
+                        (rf-len (pp/llamajob-rope-freqs-len job))
+                        (rf-r (if (fx>= rf-off 0) (pread-exact in-fd rf-off rf-len) (cons t ""))))
+                   (if (not (car rf-r))
+                     (cons nil (cdr rf-r))
+                     (let* ((sr (pp/llama-prepare-stream job (if (fx>= rf-off 0) (cdr rf-r) nil)))
+                            (sl (cdr (cdr sr))))
+                       (if (or (not (car sr)) (null sl))
+                         (cons nil (car (cdr sr)))
+                         (write-stream-ampk in-fd out-path sl)))))))))))))
+
+  ;; Write validated StreamLayout + streamed tensors to `out-path` and patch XXH64 at offset 56.
+  (def- write-stream-ampk ((in-fd i64) (out-path str) (sl pp/StreamLayout)) -> (pair bool str) (!fs !fs-ro)
+    (let ((out-fd (fd-open out-path 85 420)))
+      (if (fx< out-fd 0)
+        (cons nil (cat "failed to open output AMPK: " out-path))
+        (let* ((pref (pp/streamlayout-prefix sl))
+               (w0 (pwrite-exact out-fd 0 pref)))
+          (if (not (fx= w0 0))
+            (progn (fd-close out-fd) (cons nil "fd-pwrite failed on AMPK prefix"))
+            (let* ((st0 (xxh-update (xxh-init) pref))
+                   (wr (stream-weights-loop in-fd out-fd (pp/streamlayout-weights-off sl) 0
+                                            (pp/streamlayout-weights-size sl) (pp/streamlayout-tasks sl)
+                                            (pp/streamlayout-rope-cos sl) (pp/streamlayout-rope-sin sl) st0)))
+              (if (not (car wr))
+                (progn (fd-close out-fd) (cons nil (car (cdr wr))))
+                (let* ((dig (xxh-final (cdr (cdr wr))))
+                       (wp (pwrite-exact out-fd 56 dig)))
+                  (fd-close out-fd)
+                  (if (fx= wp 0) (cons t "") (cons nil "fd-pwrite failed patching XXH64")))))))))))
