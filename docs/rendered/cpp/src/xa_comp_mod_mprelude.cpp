@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 196 fns, 0 structs | 37 effectful]
+// [Alien pure view (cpp) | 201 fns, 0 structs | 37 effectful]
 
 #include <any>
 #include <cstddef>
@@ -490,6 +490,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_xao_alias_names_set(auto aliases, auto acc);
 [[nodiscard]] AlVal xa_xao_after_sep(auto forms);
 [[nodiscard]] AlVal xa_xao_is_mangled_helper_p(auto f);
+[[nodiscard]] AlVal xa_xao_alias_hit_p(auto hit);
+[[nodiscard]] AlVal xa_xao_collect_mac_type_ext_refs(auto tmacs, auto hmap, auto tmap, auto acc);
 [[nodiscard]] AlVal xa_air_add_def_lbls_loop(auto defs, auto sigs, auto m);
 [[nodiscard]] AlVal xa_air_prep_cmod_tc(auto forms, auto caps_str, auto shk, auto prof, auto pure, auto o2, auto contracts, auto trace_fn, auto no_std_hooks_p, auto tc_mode, auto pre_p);
 [[nodiscard]] AlVal xa_air_prep_cmod_core(auto forms, auto caps_str, auto shk, auto prof, auto pure, auto o2, auto contracts, auto trace_fn, auto no_std_hooks_p, auto tc_mode, auto pre_p, auto allow_stash, auto mt_opts);
@@ -1617,19 +1619,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-[[nodiscard]] AlVal xa_xao_other_mods_for_unit(auto forms, auto all_mods, auto acc) {
+/// Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
+[[nodiscard]] AlVal xa_xao_other_mod_metas(auto forms, auto all_mods, auto acc) {
   if (al_is_null(all_mods)) {
-    return xa_mod_ifm_mods(al_reverse(acc), nullptr);
+    return al_reverse(acc);
   } else {
     const auto m = al_head(all_mods);
     const auto mnm = al_string_downcase(al_nth(int64_t{1}, m));
     if (al_truthy(xa_xao_unit_defines_mod_p(forms, mnm))) {
-      return xa_xao_other_mods_for_unit(forms, al_tail(all_mods), acc);
+      return xa_xao_other_mod_metas(forms, al_tail(all_mods), acc);
     } else {
-      return xa_xao_other_mods_for_unit(forms, al_tail(all_mods), al_cons(m, acc));
+      return xa_xao_other_mod_metas(forms, al_tail(all_mods), al_cons(m, acc));
     }
   }
+}
+
+/// Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+[[nodiscard]] AlVal xa_xao_other_mods_for_unit(auto forms, auto all_mods, auto acc) {
+  return xa_mod_ifm_mods(xa_xao_other_mod_metas(forms, all_mods, acc), nullptr);
 }
 
 /// Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
@@ -2174,7 +2181,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       nullptr
     );
-    const auto ext0 = xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, nullptr);
+    const auto ext0 = xa_xao_collect_mac_type_ext_refs(
+      pmacs,
+      hmap,
+      tmap,
+      xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, nullptr)
+    );
     const auto ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0);
     const auto need_full = al_and(
       (!al_is_null(ext_refs)),
@@ -2414,12 +2426,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             xa_umac_all_syms_loop(al_list(al_tail(al_tail(al_tail(mf)))), nullptr),
             nullptr
           );
+          const auto dhit = xa_avl_get(nm, hmap);
+          const auto is_data = ((!al_is_null(dhit)) &&
+            al_is_pair(al_tail(dhit)) &&
+            al_is_pair(al_tail(al_tail(dhit))) &&
+            al_is_sym(al_head(al_tail(al_tail(dhit)))) &&
+            al_equal(al_string_downcase(al_str(al_head(al_tail(al_tail(dhit))))), "data"));
+          const auto todo1 = xa_rev_prepend(msyms, rem);
           return xa_xao_reach_all(
-            xa_rev_prepend(msyms, rem),
+            al_if(al_truthy(is_data), [&]() { return al_cons(it, todo1); }, [&]() { return todo1; }),
             hmap,
             tmap,
             mmap,
-            al_cons(xa_avl_put(nm, true, vvis), vemit),
+            al_if(al_truthy(is_data), [&]() { return vseen; }, [&]() { return al_cons(xa_avl_put(nm, true, vvis), vemit); }),
             tseen,
             xa_avl_put(nm, true, mseen),
             facc
@@ -3330,7 +3349,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   [[maybe_unused]] const auto _chk3p = xa_umac_chk_no_xam_in(pitems, true);
   [[maybe_unused]] const auto _nchk = xa_mod_chk_nested_modimp(uforms);
   const auto hasm = xa_mod_has_forms_p(uforms);
-  const auto seed_mods = al_if((al_truthy(hasm) && (!al_is_null(outer_mods))), [&]() { return xa_xao_other_mods_for_unit(uforms, outer_mods, nullptr); }, [&]() { return nullptr; });
+  const auto other_mods = al_if((al_truthy(hasm) && (!al_is_null(outer_mods))), [&]() { return xa_xao_other_mod_metas(uforms, outer_mods, nullptr); }, [&]() { return nullptr; });
+  const auto seed_mods = al_if(al_is_null(other_mods), [&]() { return nullptr; }, [&]() { return xa_mod_ifm_mods(other_mods, nullptr); });
   const auto mres = al_if(al_truthy(hasm), [&]() { return xa_expand_modules_with_mods_ext(uforms, outer_types, seed_mods, nullptr, nullptr); }, [&]() { return al_cons(uforms, nullptr); });
   const auto umforms = al_head(mres);
   const auto top_unqual = al_tail(mres);
@@ -3343,12 +3363,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   if (al_is_null(xa_umac_has_defmacro_p(uforms)) &&
     al_is_null(hasm) &&
     al_is_null(xa_umac_mentions_any(uforms, pmset))) {
-    return al_list(
-      uforms,
-      nullptr,
-      nullptr,
-      al_if(al_truthy(hasm), [&]() { return al_tail(xa_mod_unit_iface(uforms, nullptr)); }, [&]() { return nullptr; })
-    );
+    return al_list(uforms, nullptr, nullptr, nullptr, nullptr);
   } else {
     [[maybe_unused]] const auto _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, nullptr));
     const auto start_id = (xa_umac_max_mg_loop(al_list(other_p, umforms), int64_t{0}) + int64_t{1});
@@ -3377,9 +3392,80 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         xa_umac_prune_dead_helpers(uout1, hset),
         mac_names,
         imp_names,
-        xa_umac_out_privmap(hasm, uout0)
+        xa_umac_out_privmap(hasm, uout0),
+        al_if(al_truthy(hasm), [&]() { return al_head(xa_mod_unit_iface(uforms, other_mods)); }, [&]() { return nullptr; })
       );
     }
+  }
+}
+
+/// Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+/// special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+/// A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+[[nodiscard]] AlVal xa_xao_put_type_ext_syms(auto syms, auto hmap, auto tmap, auto acc) {
+  if (al_is_null(syms)) {
+    return acc;
+  } else {
+    const auto nm = al_head(syms);
+    const auto thit = xa_avl_get(nm, tmap);
+    const auto tag = [&]() -> AlVal {
+      if (!(al_is_null(xa_avl_get(nm, hmap)))) {
+        return nullptr;
+      } else if (al_is_null(thit)) {
+        return al_cat("@t:", nm);
+      } else if (al_truthy(xa_xao_alias_hit_p(thit))) {
+        return al_cat("@c:", nm);
+      } else {
+        return nullptr;
+      }
+    }();
+    return xa_xao_put_type_ext_syms(
+      al_tail(syms),
+      hmap,
+      tmap,
+      al_if(al_is_null(tag), [&]() { return acc; }, [&]() { return xa_avl_put(tag, true, acc); })
+    );
+  }
+}
+
+/// True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
+[[nodiscard]] AlVal xa_xao_alias_hit_p(auto hit) {
+  return (al_is_pair(hit) &&
+    al_is_pair(al_tail(hit)) &&
+    al_is_pair(al_tail(al_tail(hit))) &&
+    al_is_sym(al_head(al_tail(al_tail(hit)))) &&
+    al_equal(al_string_downcase(al_str(al_head(al_tail(al_tail(hit))))), "type"));
+}
+
+/// Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching.
+[[nodiscard]] AlVal xa_xao_collect_mac_type_ext_refs(auto tmacs, auto hmap, auto tmap, auto acc) {
+  if (al_is_null(tmacs)) {
+    return acc;
+  } else {
+    const auto all_s = xa_umac_all_syms_loop(
+      al_list(al_tail(al_tail(al_tail(al_tail(al_head(tmacs)))))),
+      nullptr
+    );
+    return xa_xao_collect_mac_type_ext_refs(
+      al_tail(tmacs),
+      hmap,
+      tmap,
+      xa_xao_put_type_ext_syms(all_s, hmap, tmap, acc)
+    );
+  }
+}
+
+/// Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form.
+[[nodiscard]] AlVal xa_xao_add_data_type_tags(auto vars, auto acc) {
+  if (al_is_null(vars)) {
+    return acc;
+  } else {
+    const auto v = al_head(vars);
+    const auto vn = al_string_downcase(al_str(al_if(al_is_pair(v), [&]() { return al_head(v); }, [&]() { return v; })));
+    return xa_xao_add_data_type_tags(
+      al_tail(vars),
+      xa_avl_put(al_cat("@c:", vn), true, xa_avl_put(al_cat("@t:", vn), true, acc))
+    );
   }
 }
 

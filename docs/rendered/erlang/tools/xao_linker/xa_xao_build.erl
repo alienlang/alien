@@ -399,7 +399,7 @@ xal_unit_needs_mexp_p(Src, Pmset) ->
 xal_xme_path_narrow(CacheDir, CompKey, Idx, SrcSha, TypesSha, MacSha, ModsSha) ->
     xal_path_join(
         CacheDir,
-        ("xme_" ++ xal_sha256_multi_hex([CompKey, "xme5", al_str(Idx), SrcSha, TypesSha, MacSha, ModsSha]) ++ ".xme")
+        ("xme_" ++ xal_sha256_multi_hex([CompKey, "xme6", al_str(Idx), SrcSha, TypesSha, MacSha, ModsSha]) ++ ".xme")
     ).
 
 %% Index `(mname exps typs nullaries macs)` entries of `(xao-pre-mods (...))` into `lowercase-mname -> formatted-entry`.
@@ -720,8 +720,8 @@ xal_xme_load_fstats(Entries, Secret, Idx, PathsRev, FstatsRev, Mowners, Iowners)
 % -spec xal_upre_path(string(), string(), integer(), string(), boolean()) -> string().
 xal_upre_path(CacheDir, CompKey, Idx, SrcSha, MayMac) ->
     Parts = case al_truthy(MayMac) of
-        true -> [CompKey, "xpu3", al_str(Idx), SrcSha];
-        false -> [CompKey, "xpu3", SrcSha]
+        true -> [CompKey, "xpu4", al_str(Idx), SrcSha];
+        false -> [CompKey, "xpu4", SrcSha]
     end,
     xal_path_join(CacheDir, ("xpu_" ++ xal_sha256_multi_hex(Parts) ++ ".xpu")).
 
@@ -952,7 +952,7 @@ xal_upre_put_mod_pubs(Ms, PubSet) ->
             )
     end.
 
-%% Insert `mnm/exp` entries for one module's export list into `pub-set`.
+%% Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 % -spec xal_upre_put_mod_exps(string(), any(), any()) -> any().
 xal_upre_put_mod_exps(Mnm, Exps, PubSet) ->
     case (not (is_list(Exps) andalso Exps =/= [])) of
@@ -962,7 +962,9 @@ xal_upre_put_mod_exps(Mnm, Exps, PubSet) ->
                 Mnm,
                 al_cdr(Exps),
                 case is_list(al_car(Exps)) of
-                    true -> al_put(PubSet, (Mnm ++ "/" ++ string:lowercase(al_car(Exps))), true);
+                    true ->
+                        Q = (Mnm ++ "/" ++ string:lowercase(al_car(Exps))),
+                        al_put(al_put(PubSet, Q, true), ("@t:" ++ Q), true);
                     false -> PubSet
                 end
             )

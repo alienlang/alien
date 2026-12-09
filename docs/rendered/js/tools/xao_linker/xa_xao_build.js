@@ -455,7 +455,7 @@ function xalUnitNeedsMexpP(src, pmset) {
 function xalXmePathNarrow(cacheDir, compKey, idx, srcSha, typesSha, macSha, modsSha) {
   return xalPathJoin(
     cacheDir,
-    ("xme_" + xalSha256MultiHex([compKey, "xme5", al_str(idx), srcSha, typesSha, macSha, modsSha]) + ".xme")
+    ("xme_" + xalSha256MultiHex([compKey, "xme6", al_str(idx), srcSha, typesSha, macSha, modsSha]) + ".xme")
   );
 }
 
@@ -652,7 +652,7 @@ function xalXmeLoadFstats(entries, secret, idx, pathsRev, fstatsRev, mowners, io
 /** Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear. */
 /** @param {string} cacheDir @param {string} compKey @param {bigint} idx @param {string} srcSha @param {boolean} mayMac @returns {string} */
 function xalUprePath(cacheDir, compKey, idx, srcSha, mayMac) {
-  const parts = (al_truthy(mayMac) ? [compKey, "xpu3", al_str(idx), srcSha] : [compKey, "xpu3", srcSha]);
+  const parts = (al_truthy(mayMac) ? [compKey, "xpu4", al_str(idx), srcSha] : [compKey, "xpu4", srcSha]);
   return xalPathJoin(cacheDir, ("xpu_" + xalSha256MultiHex(parts) + ".xpu"));
 }
 
@@ -835,13 +835,20 @@ function xalUprePutModPubs(ms, pubSet) {
   }
 }
 
-/** Insert `mnm/exp` entries for one module's export list into `pub-set`. */
+/** Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`. */
 /** @param {string} mnm */
 function xalUprePutModExps(mnm, exps, pubSet) {
   if ((!pairp(exps))) {
     return pubSet;
   } else {
-    return xalUprePutModExps(mnm, tail(exps), (stringp(head(exps)) ? mapPut(pubSet, (mnm + "/" + stringDowncase(head(exps))), true) : pubSet));
+    return xalUprePutModExps(mnm, tail(exps), (
+      stringp(head(exps))
+        ? (() => {
+          const q = (mnm + "/" + stringDowncase(head(exps)));
+          return mapPut(mapPut(pubSet, q, true), ("@t:" + q), true);
+        })()
+        : pubSet
+    ));
   }
 }
 

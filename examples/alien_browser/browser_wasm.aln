@@ -54,6 +54,7 @@
 (import browser.web_v10 :as w10)
 (import browser.devtools :as dt)
 (import browser.storage_wal :as wal)
+(import browser.omnibox_search :as omni)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -179,9 +180,9 @@
            ((res/Err e)
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
-            (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
+            (write-out (cat "{\"ok\":true,\"version\":\"12.0\",\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
                             (str (osb/browserosstate-next-nav-id bs1))
-                            ",\"lean4_theorems\":408,\"security_assertions\":655,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"lean4_theorems\":444,\"security_assertions\":731,\"anet5\":true,\"bm25_omnibox\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
                             ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
@@ -947,11 +948,11 @@
       (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st)
       (lim/browser-default-limits))))
 
-;; Click result `(page nav-url hit-id changed?)` for CSS point `(x, y)` at scroll `sy` on `pg`.
-(def- click-page ((st BwState) (pg we/WebPage) (x i64) (y i64) (sy i64)) -> (tuple we/WebPage str str bool)
+;; Click result `(page nav-url hit-id changed?)` for CSS point `(x, y)` at scroll `sy` on `pg` using form map `fvs`.
+(def- click-page ((st BwState) (pg we/WebPage) (x i64) (y i64) (sy i64) (fvs (map str str))) -> (tuple we/WebPage str str bool)
   (let ((sb (bwstate-sub st)))
     (we/web-click-page-v9 pg x y sy
-      (bwsub-ext-css sb) (bwsub-imgs sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb)
+      (bwsub-ext-css sb) (bwsub-imgs sb) fvs (bwsub-focus-ctl sb)
       (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st)
       (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits))))
 
@@ -1004,6 +1005,46 @@
          (ci (ctl-at cs (fx- (len cs) 1) x y)))
     (cond ((fx>= ci 0) (we/webcontrol-kind (at cs ci))) ((fx> (len nav) 0) "link") (changed "js") (t "none"))))
 
+;; Strip stale restored keys for a clicked `<summary>` or `<select>` so the engine's toggle/cycle takes effect cleanly.
+;; Extract JSON string field `"ctl":"..."` from click info JSON (viewport-aware hit target).
+(def- click-info-ctl-id ((info str)) -> str
+  (let ((k (string-find info "\"ctl\":\"" 0)))
+    (if (fx< k 0)
+      ""
+      (let* ((s0 (fx+ k 7)) (e0 (bytes-find-byte info s0 34)))
+        (if (fx< e0 0) "" (sub info s0 e0))))))
+
+(def- click-fvs-prepare ((pg we/WebPage) (x i64) (y i64) (scroll i64) (fvs (map str str))) -> (map str str)
+  (let* ((info (we/web-click-info-json-vp pg x y scroll))
+         (cid (click-info-ctl-id info)))
+    (if (fx= (len cid) 0)
+      fvs
+      (let* ((ci (find-ctl pg cid)))
+        (cond
+          ((fx>= (string-find info "\"details_toggle\"" 0) 0) (del fvs cid))
+          ((fx>= (string-find info "\"select_cycle\"" 0) 0)
+           (if (not (null ci))
+             (del (del (del fvs (cat "__select:" cid)) cid) (ctl-key ci))
+             (del (del fvs (cat "__select:" cid)) cid)))
+          (t fvs))))))
+
+;; Reconcile `BwSub` form-vals with a committed `<summary>` toggle or `<select>` cycle on `pg1` (non-dirty).
+(def- reconcile-click-sub ((sb BwSub) (pg1 we/WebPage) (kind str) (hit-id str)) -> BwSub
+  (if (not (or (equal kind "summary") (equal kind "select")))
+    sb
+    (let* ((sel-pref (and (equal kind "select") (fx> (len hit-id) 9) (equal (sub hit-id 0 9) "__select:")))
+           (ctl-id (if sel-pref (sub hit-id 9 (len hit-id)) hit-id))
+           (c1 (find-ctl pg1 ctl-id)))
+      (if (null c1)
+        sb
+        (let* ((v1 (we/webcontrol-value c1))
+               (fvs0 (bwsub-form-vals sb))
+               (fvs1 (if (equal kind "summary")
+                       (put fvs0 ctl-id v1)
+                       (put (put (del fvs0 (cat "__select:" ctl-id)) (ctl-key c1) v1) ctl-id v1))))
+          (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb) (bwsub-css-bytes sb)
+            (bwsub-css-urls sb) (bwsub-imgs sb) (bwsub-img-count sb) (bwsub-img-px sb) fvs1 (bwsub-focus-ctl sb) nil))))))
+
 ;; Dispatch a click (CSS px) on the cached page: follows links, runs sandboxed JS handlers, and commits the
 ;; updated WebPage when the DOM changed. Returns JSON `{ok, nav_url, hit_id, changed, title, content_h, kind, info}`
 ;; where `info` is the engine's control/link hit-test (`we/web-click-info-json`, page coordinates). When the JSON
@@ -1019,18 +1060,22 @@
        (let* ((x (clampi x-px -65536 65536))
               (y (clampi y-px -65536 65536))
               (sy (clampi scroll-y 0 1073741824))
-              (r (click-page st pg x y sy))
+              (fvs-click (click-fvs-prepare pg x y sy (bwsub-form-vals (bwstate-sub st))))
+              (r (click-page st pg x y sy fvs-click))
               (pg1 (at r 0))
               (changed (at r 3))
+              (kind (click-kind pg x (fx+ y sy) (at r 1) changed))
+              (info-pg (if (and changed (or (equal kind "summary") (equal kind "select"))) pg1 pg))
               (js (cat "{\"ok\":true,\"nav_url\":" (json/quote-str (at r 1))
                        ",\"hit_id\":" (json/quote-str (at r 2))
                        ",\"changed\":" (if changed "true" "false")
                        ",\"title\":" (json/quote-str (we/webpage-title pg1))
                        ",\"content_h\":" (str (we/webpage-content-h pg1))
-                       ",\"kind\":" (json/quote-str (click-kind pg x (fx+ y sy) (at r 1) changed))
-                       ",\"info\":" (we/web-click-info-json-vp pg x y sy) "}")))
+                       ",\"kind\":" (json/quote-str kind)
+                       ",\"info\":" (we/web-click-info-json-vp info-pg x y sy) "}")))
          (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
-           (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
+           (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
+                                       (reconcile-click-sub (bwstate-sub st) pg1 kind (at r 2))))
            nil)
          (write-out js out-buf out-cap))))))
 
@@ -1405,10 +1450,13 @@
 (def- find-ctl-go ((cs (vec we/WebControl)) (i i64) (n i64) (id str)) -> (? we/WebControl)
   (cond ((fx>= i n) nil) ((equal (we/webcontrol-id (at cs i)) id) (at cs i)) (t (find-ctl-go cs (fx+ i 1) n id))))
 
-;; Resolve handle `id` against `pg` only when `id` carries `pg`'s exact parse generation (`n:<parse-gen>:<nid>`).
+;; Resolve handle `id` against `pg` only when `id` carries `pg`'s exact parse generation (`n:<parse-gen>:<nid>` or `__details:n:<parse-gen>:<nid>`).
 (def- find-ctl ((pg we/WebPage) (id str)) -> (? we/WebControl)
-  (let ((pfx (cat "n:" (str (we/webpage-parse-gen pg)) ":")))
-    (if (and (fx> (len id) (len pfx)) (equal (sub id 0 (len pfx)) pfx))
+  (let* ((gs (str (we/webpage-parse-gen pg)))
+         (pfx (cat "n:" gs ":"))
+         (dpfx (cat "__details:n:" gs ":")))
+    (if (or (and (fx> (len id) (len pfx)) (equal (sub id 0 (len pfx)) pfx))
+            (and (fx> (len id) (len dpfx)) (equal (sub id 0 (len dpfx)) dpfx)))
       (let ((cs (we/webpage-controls pg)))
         (find-ctl-go cs 0 (len cs) id))
       nil)))
@@ -1716,6 +1764,125 @@
            ((res/Err _) -1)
            ((res/Ok st) (write-out (wal/browser-wal-to-json st) out-buf out-cap))))))))
 
+;; Store a pre-decoded RGBA bitmap (from lazy `alien_browser_media.wasm`) directly into the page image cache.
+;; Enforces strict dimension bounds (`1..4096`), exact `rgba-len == w * h * 4` (<= 16 MiB), `vs/sec-img-dim-clamp`,
+;; and Lean `vs/sec-subresource-img-ok` before reading RGBA bytes or allocating the pixel buffer.
+(def browser-web-put-image-rgba ((url-ptr any) (url-len i64) (w i64) (h i64) (rgba-ptr any) (rgba-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr)
+         (ffi-ptr-null? rgba-ptr)
+         (fx< w 1) (fx> w 4096) (fx< h 1) (fx> h 4096)
+         (fx< rgba-len 4) (fx> rgba-len 16777216)
+         (not (fx= rgba-len (fxshl (fx* w h) 2)))
+         (not (fx= (vs/sec-img-dim-clamp w h 4096) 1))) -1)
+    (t
+     (let* ((st (bw-state))
+            (sb (bwstate-sub st))
+            (url (ffi-read-str url-ptr url-len))
+            (new-px (fx* w h))
+            (replacing (has (bwsub-imgs sb) url))
+            (old-px (if replacing
+                      (let ((old-bm (get (bwsub-imgs sb) url)))
+                        (fx* (pt/bitmapasset-w old-bm) (pt/bitmapasset-h old-bm)))
+                      0))
+            (base-px (if replacing
+                       (let ((d (fx- (bwsub-img-px sb) old-px))) (if (fx< d 0) 0 d))
+                       (bwsub-img-px sb)))
+            (cnt0 (if replacing
+                    (let ((c (fx- (bwsub-img-count sb) 1))) (if (fx< c 0) 0 c))
+                    (bwsub-img-count sb))))
+       (if (not (fx= (vs/sec-subresource-img-ok (clampi cnt0 -1 1000000) (clampi base-px -1 100000000) new-px) 1))
+         -1
+         (let* ((raw (ffi-read-str rgba-ptr rgba-len))
+                ((buf !u8-vec) (u8-vec-copy-str (r/buf-make w h) 0 raw))
+                (bm (pt/make-bitmapasset 0 "web" 1 w h buf)))
+           (if replacing
+             (let ((sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
+                          (bwsub-css-bytes sb) (bwsub-css-urls sb) (put (bwsub-imgs sb) url bm)
+                          (bwsub-img-count sb) (fx+ base-px new-px) (bwsub-form-vals sb) (bwsub-focus-ctl sb) t)))
+               (ffi-state-set (bw-with-sub st sb1))
+               0)
+             (progn
+               (ffi-state-set (bw-with-sub st (sub-with-img sb url bm new-px)))
+               0))))))))
+
+;; Return inline `data:image/*` img srcs and `<svg>...</svg>` payloads from the current raw HTML as JSON.
+(def browser-web-inline-media-json ((out-ptr any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (let ((raw (bwsub-raw-html (bwstate-sub (bw-state)))))
+      (if (fx= (len raw) 0)
+        (write-out "[]" out-ptr out-cap)
+        (with-arena
+          (write-out (wm/web-collect-inline-media-json raw 32) out-ptr out-cap))))))
+
+;; V12 bounded live Find-in-Page over the active WebPage returning `{ok, query, count, truncated, matches:[...]}`.
+(def browser-web-find-v12-json ((q-ptr any) (q-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< q-len 0) (fx> q-len 256) (fx< out-cap 0) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))) -1)
+    (t
+     (let ((pg (cur-page (bw-state))))
+       (if (null pg)
+         (write-out "{\"ok\":true,\"query\":\"\",\"count\":0,\"truncated\":false,\"matches\":[]}" out-ptr out-cap)
+         (with-arena
+           (let ((q (if (fx= q-len 0) "" (ffi-read-str q-ptr q-len))))
+             (write-out (we/web-find-in-page-v12-json pg q) out-ptr out-cap))))))))
+
+;; Extract integer field from a parsed JSON map with a fallback default.
+(def- json-int-or ((m any) (k str) (def-v i64)) -> i64
+  (let ((v (get-or m k nil)))
+    (cond ((fixnump v) v) ((f64p v) (int v)) (t def-v))))
+
+;; Extract string field from a parsed JSON map with a fallback default.
+(def- json-str-or ((m any) (k str) (def-v str)) -> str
+  (let ((v (get-or m k nil)))
+    (if (stringp v) v def-v)))
+
+;; Parse a JSON array of omnibox doc objects into `(list omni/OmniboxDoc)` (bounded to `OMNIBOX-MAX-DOCS`).
+(def- parse-omnibox-docs ((arr any) (i i64) (n i64) (acc (list omni/OmniboxDoc))) -> (list omni/OmniboxDoc)
+  (if (or (fx>= i n) (fx>= i (omni/OMNIBOX-MAX-DOCS)))
+    (reverse acc)
+    (let ((it (at arr i)))
+      (if (not (mapp it))
+        (parse-omnibox-docs arr (fx+ i 1) n acc)
+        (let* ((id0 (json-int-or it "id" (fx+ i 1)))
+               (id (if (fx< id0 1) (fx+ i 1) id0))
+               (kind (json-str-or it "kind" "history"))
+               (url (json-str-or it "url" ""))
+               (title (json-str-or it "title" ""))
+               (vis0 (json-int-or it "visits" 1))
+               (vis (if (fx< vis0 0) 0 vis0)))
+          (parse-omnibox-docs arr (fx+ i 1) n
+            (if (and (fx> (len url) 0)
+                     (or (equal kind "bookmark") (equal kind "history") (equal kind "tab")))
+              (cons (omni/make-omniboxdoc id kind url title vis) acc)
+              acc)))))))
+
+;; Execute pure BM25 Omnibox search over a JSON array of bookmark/history/tab docs and write JSON results.
+(def browser-omnibox-search-json ((docs-ptr any) (docs-len i64) (q-ptr any) (q-len i64)
+                                  (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< docs-len 2) (fx> docs-len 2097152) (ffi-ptr-null? docs-ptr)
+         (fx< q-len 0) (fx> q-len 256) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))
+         (fx< out-cap 0)) -1)
+    ((fx= q-len 0) (write-out "[]" out-ptr out-cap))
+    (t
+     (with-arena
+       (let* ((raw (ffi-read-str docs-ptr docs-len))
+              (q (ffi-read-str q-ptr q-len))
+              (pr (json/parse raw)))
+         (if (or (not (car pr)) (not (vecp (cdr pr))))
+           (write-out "[]" out-ptr out-cap)
+           (let ((docs (parse-omnibox-docs (cdr pr) 0 (len (cdr pr)) nil)))
+             (if (null docs)
+               (write-out "[]" out-ptr out-cap)
+               (match (omni/omnibox-index-build docs)
+                 ((res/Err _) (write-out "[]" out-ptr out-cap))
+                 ((res/Ok idx)
+                  (match (omni/omnibox-search-json idx q 12)
+                    ((res/Err _) (write-out "[]" out-ptr out-cap))
+                    ((res/Ok res-pr) (write-out (car res-pr) out-ptr out-cap)))))))))))))
+
 (export-c "browser_web_reader_mode_json" browser-web-reader-mode-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
 
@@ -1727,3 +1894,15 @@
 
 (export-c "browser_storage_import_wal" browser-storage-import-wal
   ((wal-ptr c-ptr) (wal-len i64) (salt-ptr c-ptr) (salt-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_put_image_rgba" browser-web-put-image-rgba
+  ((url-ptr c-ptr) (url-len i64) (w i64) (h i64) (rgba-ptr c-ptr) (rgba-len i64)) -> i64)
+
+(export-c "browser_web_inline_media_json" browser-web-inline-media-json
+  ((out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_find_v12_json" browser-web-find-v12-json
+  ((q-ptr c-ptr) (q-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_omnibox_search_json" browser-omnibox-search-json
+  ((docs-ptr c-ptr) (docs-len i64) (q-ptr c-ptr) (q-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)

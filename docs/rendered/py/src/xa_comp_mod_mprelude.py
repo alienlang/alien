@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 196 fns, 0 structs | 37 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 37 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -683,17 +683,21 @@ def xa_xao_prescan_mods(units, seen, acc):
         else:
             return xa_xao_prescan_mods(tail(units), seen, acc)
 
-# Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-def xa_xao_other_mods_for_unit(forms, all_mods, acc):
+# Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
+def xa_xao_other_mod_metas(forms, all_mods, acc):
     if (all_mods is None):
-        return xa_mod_ifm_mods(reverse(acc), None)
+        return reverse(acc)
     else:
         m = head(all_mods)
         mnm = string_downcase(nth(1, m))
         if al_truthy(xa_xao_unit_defines_mod_p(forms, mnm)):
-            return xa_xao_other_mods_for_unit(forms, tail(all_mods), acc)
+            return xa_xao_other_mod_metas(forms, tail(all_mods), acc)
         else:
-            return xa_xao_other_mods_for_unit(forms, tail(all_mods), cons(m, acc))
+            return xa_xao_other_mod_metas(forms, tail(all_mods), cons(m, acc))
+
+# Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+def xa_xao_other_mods_for_unit(forms, all_mods, acc):
+    return xa_mod_ifm_mods(xa_xao_other_mod_metas(forms, all_mods, acc), None)
 
 # Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
 def xa_xao_unit_defines_mod_p(forms, mnm):
@@ -1010,7 +1014,7 @@ def xa_xao_priv_mac_ext_refs(u0, types_avl):
         mmap = xa_xao_index_mac_map(pmacs, None)
         todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None)
         helpers = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
-        ext0 = xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, None)
+        ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, None))
         ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0)
         need_full = (xa_xao_unit_has_unqual_import_stk([u0]) if (not (ext_refs is None)) else None)
         return cons(ext_refs, need_full)
@@ -1179,7 +1183,22 @@ def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
                 if ((not (mhit is None)) and (xa_avl_get(nm, mseen) is None)):
                     mf = tail(mhit)
                     msyms = xa_umac_tag_val_syms(xa_umac_all_syms_loop([tail(tail(tail(mf)))], None), None)
-                    return xa_xao_reach_all(xa_rev_prepend(msyms, rem), hmap, tmap, mmap, cons(xa_avl_put(nm, True, vvis), vemit), tseen, xa_avl_put(nm, True, mseen), facc)
+                    dhit = xa_avl_get(nm, hmap)
+                    is_data = (
+                        al_bool((not (dhit is None))) and
+                        (
+                            pairp(tail(dhit)) and
+                            (
+                                pairp(tail(tail(dhit))) and
+                                (
+                                    symbolp(head(tail(tail(dhit)))) and
+                                    al_equal(string_downcase(str(head(tail(tail(dhit))))), "data")
+                                )
+                            )
+                        )
+                    )
+                    todo1 = xa_rev_prepend(msyms, rem)
+                    return xa_xao_reach_all((cons(it, todo1) if al_truthy(is_data) else todo1), hmap, tmap, mmap, (vseen if al_truthy(is_data) else cons(xa_avl_put(nm, True, vvis), vemit)), tseen, xa_avl_put(nm, True, mseen), facc)
                 else:
                     hit = xa_avl_get(nm, hmap)
                     if (hit is None):
@@ -1788,11 +1807,12 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
     _chk3p = xa_umac_chk_no_xam_in(pitems, True)
     _nchk = xa_mod_chk_nested_modimp(uforms)
     hasm = xa_mod_has_forms_p(uforms)
-    seed_mods = (
-        xa_xao_other_mods_for_unit(uforms, outer_mods, None)
+    other_mods = (
+        xa_xao_other_mod_metas(uforms, outer_mods, None)
         if (al_truthy(hasm) and (not (outer_mods is None)))
         else None
     )
+    seed_mods = (None if (other_mods is None) else xa_mod_ifm_mods(other_mods, None))
     mres = (
         xa_expand_modules_with_mods_ext(uforms, outer_types, seed_mods, None, None)
         if al_truthy(hasm)
@@ -1809,7 +1829,7 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
     if ((xa_umac_has_defmacro_p(uforms) is None) and
         (hasm is None) and
         (xa_umac_mentions_any(uforms, pmset) is None)):
-        return [uforms, None, None, (tail(xa_mod_unit_iface(uforms, None)) if al_truthy(hasm) else None)]
+        return [uforms, None, None, None, None]
     else:
         _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, None))
         start_id = (xa_umac_max_mg_loop([other_p, umforms], 0) + 1)
@@ -1834,7 +1854,58 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
             mac_names = (None if (seen_unit is None) else xa_avl_keys_stk([seen_unit], None))
             uout1 = (xa_mod_enforce_privs(xa_mh_strip(uout0)) if al_truthy(hasm) else uout0)
             _chk4 = xa_check_no_internal_ops(uout1)
-            return [xa_umac_prune_dead_helpers(uout1, hset), mac_names, imp_names, xa_umac_out_privmap(hasm, uout0)]
+            return [
+                xa_umac_prune_dead_helpers(uout1, hset),
+                mac_names,
+                imp_names,
+                xa_umac_out_privmap(hasm, uout0),
+                (head(xa_mod_unit_iface(uforms, other_mods)) if al_truthy(hasm) else None)
+            ]
+
+# Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+# special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+# A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+def xa_xao_put_type_ext_syms(syms, hmap, tmap, acc):
+    if (syms is None):
+        return acc
+    else:
+        nm = head(syms)
+        thit = xa_avl_get(nm, tmap)
+        tag = (None if (not (xa_avl_get(nm, hmap) is None)) else (("@t:" + nm) if (thit is None) else (("@c:" + nm) if al_truthy(xa_xao_alias_hit_p(thit)) else None)))
+        return xa_xao_put_type_ext_syms(tail(syms), hmap, tmap, (acc if (tag is None) else xa_avl_put(tag, True, acc)))
+
+# True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
+def xa_xao_alias_hit_p(hit):
+    return (
+        pairp(hit) and
+        (
+            pairp(tail(hit)) and
+            (
+                pairp(tail(tail(hit))) and
+                (
+                    symbolp(head(tail(tail(hit)))) and
+                    al_equal(string_downcase(str(head(tail(tail(hit))))), "type")
+                )
+            )
+        )
+    )
+
+# Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching.
+def xa_xao_collect_mac_type_ext_refs(tmacs, hmap, tmap, acc):
+    if (tmacs is None):
+        return acc
+    else:
+        all_s = xa_umac_all_syms_loop([tail(tail(tail(tail(head(tmacs)))))], None)
+        return xa_xao_collect_mac_type_ext_refs(tail(tmacs), hmap, tmap, xa_xao_put_type_ext_syms(all_s, hmap, tmap, acc))
+
+# Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form.
+def xa_xao_add_data_type_tags(vars, acc):
+    if (vars is None):
+        return acc
+    else:
+        v = head(vars)
+        vn = string_downcase(str((head(v) if pairp(v) else v)))
+        return xa_xao_add_data_type_tags(tail(vars), xa_avl_put(("@c:" + vn), True, xa_avl_put(("@t:" + vn), True, acc)))
 
 # Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 # !caps: !jit

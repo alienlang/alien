@@ -26,7 +26,9 @@
           sec-zstd-budget-ok sec-aosn1-zone-ok sec-aosd1-tab-sub-ok
           sec-audio-pcm-ok sec-pdf-page-budget-ok sec-storage-origin-ok
           sec-wal-budget-ok sec-css-var-depth-ok
-          sec-timer-queue-ok sec-fetch-cap-ok)
+          sec-timer-queue-ok sec-fetch-cap-ok
+          sec-media-scroll-ok sec-find-budget-ok
+          sec-webstorage-quota-ok sec-sync-replica-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -793,5 +795,112 @@
                       (not (= scheme 1)) (not (= zone 1))
                       (not (= method-is-get 1)) (not (= cors-ok 1)))))
     (if (and (= scheme 1) (= zone 1) (= method-is-get 1) (= cors-ok 1))
+      1
+      0))
+
+  ;; Viewport and inner overflow:scroll bounds guard: vw,vh in 1..8192 and 0 <= scroll <= max <= 65536.
+  (def sec-media-scroll-ok ((vw i64) (vh i64) (scroll-x i64) (scroll-y i64) (max-x i64) (max-y i64)) -> i64
+    (requires (and (<= -1000000 vw) (<= vw 1000000)
+                   (<= -1000000 vh) (<= vh 1000000)
+                   (<= -1000000 scroll-x) (<= scroll-x 1000000)
+                   (<= -1000000 scroll-y) (<= scroll-y 1000000)
+                   (<= -1000000 max-x) (<= max-x 1000000)
+                   (<= -1000000 max-y) (<= max-y 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 vw) (<= vw 8192)
+                           (<= 1 vh) (<= vh 8192)
+                           (<= 0 max-x) (<= max-x 65536)
+                           (<= 0 max-y) (<= max-y 65536)
+                           (<= 0 scroll-x) (<= scroll-x max-x) (<= scroll-x 65536)
+                           (<= 0 scroll-y) (<= scroll-y max-y) (<= scroll-y 65536)))
+                  (or (= result 1)
+                      (< vw 1) (> vw 8192) (< vh 1) (> vh 8192)
+                      (< max-x 0) (> max-x 65536) (< max-y 0) (> max-y 65536)
+                      (< scroll-x 0) (> scroll-x max-x)
+                      (< scroll-y 0) (> scroll-y max-y))))
+    (if (and (<= 1 vw) (<= vw 8192)
+             (<= 1 vh) (<= vh 8192)
+             (<= 0 max-x) (<= max-x 65536)
+             (<= 0 max-y) (<= max-y 65536)
+             (<= 0 scroll-x) (<= scroll-x max-x)
+             (<= 0 scroll-y) (<= scroll-y max-y))
+      1
+      0))
+
+  ;; Find-in-Page anti-DoS budget guard: query 1..256 B, matches 0..256, scanned boxes 0..8192.
+  (def sec-find-budget-ok ((qlen i64) (matches i64) (scanned i64)) -> i64
+    (requires (and (<= -1000000 qlen) (<= qlen 1000000)
+                   (<= -1000000 matches) (<= matches 1000000)
+                   (<= -1000000 scanned) (<= scanned 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 qlen) (<= qlen 256)
+                           (<= 0 matches) (<= matches 256)
+                           (<= 0 scanned) (<= scanned 8192)))
+                  (or (= result 1)
+                      (< qlen 1) (> qlen 256)
+                      (< matches 0) (> matches 256)
+                      (< scanned 0) (> scanned 8192))))
+    (if (and (<= 1 qlen) (<= qlen 256)
+             (<= 0 matches) (<= matches 256)
+             (<= 0 scanned) (<= scanned 8192))
+      1
+      0))
+
+  ;; WebStorage hard origin quota and private-mode non-persistence guard: <=128 keys, <=256 KiB total, <=256 B key, <=16 KiB val.
+  (def sec-webstorage-quota-ok ((keys i64) (bytes i64) (key-len i64) (val-len i64) (is-private i64)) -> i64
+    (requires (and (<= -1000000 keys) (<= keys 1000000)
+                   (<= -100000000 bytes) (<= bytes 100000000)
+                   (<= -1000000 key-len) (<= key-len 1000000)
+                   (<= -1000000 val-len) (<= val-len 1000000)
+                   (<= 0 is-private) (<= is-private 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= is-private 1)) (= result 0))
+                  (or (= result 0)
+                      (and (= is-private 0)
+                           (<= 0 keys) (<= keys 128)
+                           (<= 0 bytes) (<= bytes 262144)
+                           (<= 0 key-len) (<= key-len 256)
+                           (<= 0 val-len) (<= val-len 16384)
+                           (<= (+ bytes (+ key-len val-len)) 262144)))
+                  (or (= result 1)
+                      (not (= is-private 0))
+                      (< keys 0) (> keys 128)
+                      (< bytes 0) (> bytes 262144)
+                      (< key-len 0) (> key-len 256)
+                      (< val-len 0) (> val-len 16384)
+                      (> (+ bytes (+ key-len val-len)) 262144))))
+    (if (and (= is-private 0)
+             (<= 0 keys) (<= keys 128)
+             (<= 0 bytes) (<= bytes 262144)
+             (<= 0 key-len) (<= key-len 256)
+             (<= 0 val-len) (<= val-len 16384)
+             (<= (+ key-len val-len) (- 262144 bytes)))
+      1
+      0))
+
+  ;; Bookmark Merkle replica sync guard: confirmed==1, peers <= 4, rows <= 4096, msg-bytes <= 256 KiB.
+  (def sec-sync-replica-ok ((peers i64) (rows i64) (msg-bytes i64) (is-confirmed i64)) -> i64
+    (requires (and (<= -1000000 peers) (<= peers 1000000)
+                   (<= -1000000 rows) (<= rows 1000000)
+                   (<= -100000000 msg-bytes) (<= msg-bytes 100000000)
+                   (<= 0 is-confirmed) (<= is-confirmed 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= is-confirmed 0)) (= result 0))
+                  (or (= result 0)
+                      (and (= is-confirmed 1)
+                           (<= 0 peers) (<= peers 4)
+                           (<= 0 rows) (<= rows 4096)
+                           (<= 0 msg-bytes) (<= msg-bytes 262144)))
+                  (or (= result 1)
+                      (not (= is-confirmed 1))
+                      (< peers 0) (> peers 4)
+                      (< rows 0) (> rows 4096)
+                      (< msg-bytes 0) (> msg-bytes 262144))))
+    (if (and (= is-confirmed 1)
+             (<= 0 peers) (<= peers 4)
+             (<= 0 rows) (<= rows 4096)
+             (<= 0 msg-bytes) (<= msg-bytes 262144))
       1
       0)))

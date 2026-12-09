@@ -65,131 +65,140 @@
   (def- trim ((s str)) -> str (css-trim s))
 
   ;; True for a newline byte (LF, CR or FF): it ends a CSS string and cannot be escaped outside one.
-  (def- nl-byte? ((b i64)) -> bool (or (= b 10) (= b 12) (= b 13)))
+  (def- nl-byte? ((b i64)) -> bool (or (fx= b 10) (fx= b 12) (fx= b 13)))
 
   ;; Index of the quote q closing the CSS string that opens at i - 1, or of the newline or end of input that ends it
   ;; as a bad string (CSS Syntax 3: a backslash escapes the next byte and backslash + CRLF is one escaped newline).
   (def- css-string-end ((s str) (i i64) (n i64) (q i64)) -> i64
     (cond
-      ((>= i n) n)
-      ((= (byte s i) q) i)
+      ((fx>= i n) n)
+      ((fx= (byte s i) q) i)
       ((nl-byte? (byte s i)) i)
-      ((and (= (byte s i) 92) (< (+ i 2) n) (= (byte s (+ i 1)) 13) (= (byte s (+ i 2)) 10))
-       (css-string-end s (+ i 3) n q))
-      ((and (= (byte s i) 92) (< (+ i 1) n)) (css-string-end s (+ i 2) n q))
-      (t (css-string-end s (+ i 1) n q))))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10))
+       (css-string-end s (fx+ i 3) n q))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (css-string-end s (fx+ i 2) n q))
+      (t (css-string-end s (fx+ i 1) n q))))
 
   ;; Index just past the CSS string whose opening quote q sits at i - 1 (its closing quote included), so quoted text is
   ;; one atomic token.
   (def- skip-css-string ((s str) (i i64) (n i64) (q i64)) -> i64
     (let ((e (css-string-end s i n q)))
-      (if (and (< e n) (= (byte s e) q)) (+ e 1) e)))
+      (if (and (fx< e n) (fx= (byte s e) q)) (fx+ e 1) e)))
 
   ;; True for a byte that can continue a CSS identifier (so `myurl(` is not a `url(` token).
   (def- ident-byte? ((b i64)) -> bool
-    (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90)) (and (>= b 48) (<= b 57)) (= b 45) (= b 95) (>= b 128)))
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 45) (fx= b 95) (fx>= b 128)))
 
   ;; True for a byte that can start a CSS identifier: a letter, `_` or a non-ASCII byte.
   (def- ident-start-byte? ((b i64)) -> bool
-    (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90)) (= b 95) (>= b 128)))
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95) (fx>= b 128)))
 
   ;; True for an ASCII hex digit.
   (def- hex-byte? ((b i64)) -> bool
-    (or (and (>= b 48) (<= b 57)) (and (>= b 97) (<= b 102)) (and (>= b 65) (<= b 70))))
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70))))
 
   ;; True when a CSS escape starts at i: a backslash followed by a byte that is not a newline (CSS Syntax 3 4.3.8).
   (def- escape-at? ((s str) (i i64) (n i64)) -> bool
-    (and (< (+ i 1) n) (= (byte s i) 92) (not (nl-byte? (byte s (+ i 1))))))
+    (and (fx< (fx+ i 1) n) (fx= (byte s i) 92) (not (nl-byte? (byte s (fx+ i 1))))))
 
   ;; End of the hex digits of an escape that start at i (at most up to lim, 6 digits).
   (def- hex-run-end ((s str) (i i64) (n i64) (lim i64)) -> i64
-    (if (and (< i n) (< i lim) (hex-byte? (byte s i))) (hex-run-end s (+ i 1) n lim) i))
+    (if (and (fx< i n) (fx< i lim) (hex-byte? (byte s i))) (hex-run-end s (fx+ i 1) n lim) i))
 
   ;; Index just past the escape at i (`escape-at?`): 1-6 hex digits plus one optional whitespace (CRLF counts as one),
   ;; or the one escaped byte.
   (def- escape-end ((s str) (i i64) (n i64)) -> i64
-    (if (hex-byte? (byte s (+ i 1)))
-      (let ((h (hex-run-end s (+ i 1) n (+ i 7))))
+    (if (hex-byte? (byte s (fx+ i 1)))
+      (let ((h (hex-run-end s (fx+ i 1) n (fx+ i 7))))
         (cond
-          ((and (< (+ h 1) n) (= (byte s h) 13) (= (byte s (+ h 1)) 10)) (+ h 2))
-          ((and (< h n) (ws? (byte s h))) (+ h 1))
+          ((and (fx< (fx+ h 1) n) (fx= (byte s h) 13) (fx= (byte s (fx+ h 1)) 10)) (fx+ h 2))
+          ((and (fx< h n) (ws? (byte s h))) (fx+ h 1))
           (t h)))
-      (+ i 2)))
+      (fx+ i 2)))
 
   ;; Value of the hex digits s[i, e).
   (def- hex-val ((s str) (i i64) (e i64) (acc i64)) -> i64
-    (if (>= i e)
+    (if (fx>= i e)
       acc
       (let ((b (byte s i)))
-        (hex-val s (+ i 1) e (+ (* acc 16) (cond ((<= b 57) (- b 48)) ((<= b 70) (- b 55)) (t (- b 87))))))))
+        (hex-val s (fx+ i 1) e (fx+ (fxshl acc 4) (cond ((fx<= b 57) (fx- b 48)) ((fx<= b 70) (fx- b 55)) (t (fx- b 87))))))))
 
   ;; Appends code point cp (at most U+10FFFF) to sb as UTF-8.
   (def- push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
     (cond
-      ((< cp 128) (strbuf-push-byte! sb cp))
-      ((< cp 2048)
-       (let (((b1 !strbuf) (strbuf-push-byte! sb (+ 192 (fxshr cp 6)))))
-         (strbuf-push-byte! b1 (+ 128 (fxand cp 63)))))
-      ((< cp 65536)
-       (let* (((b1 !strbuf) (strbuf-push-byte! sb (+ 224 (fxshr cp 12))))
-              ((b2 !strbuf) (strbuf-push-byte! b1 (+ 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! b2 (+ 128 (fxand cp 63)))))
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (let (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 192 (fxshr cp 6)))))
+         (strbuf-push-byte! b1 (fx+ 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12))))
+              ((b2 !strbuf) (strbuf-push-byte! b1 (fx+ 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! b2 (fx+ 128 (fxand cp 63)))))
       (t
-       (let* (((b1 !strbuf) (strbuf-push-byte! sb (+ 240 (fxshr cp 18))))
-              ((b2 !strbuf) (strbuf-push-byte! b1 (+ 128 (fxand (fxshr cp 12) 63))))
-              ((b3 !strbuf) (strbuf-push-byte! b2 (+ 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! b3 (+ 128 (fxand cp 63)))))))
+       (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 240 (fxshr cp 18))))
+              ((b2 !strbuf) (strbuf-push-byte! b1 (fx+ 128 (fxand (fxshr cp 12) 63))))
+              ((b3 !strbuf) (strbuf-push-byte! b2 (fx+ 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! b3 (fx+ 128 (fxand cp 63)))))))
 
   ;; Decoded text of CSS source s[i, n): an escape becomes its code point (a hex value of zero, a surrogate or past
   ;; U+10FFFF becomes U+FFFD) and a backslash before a newline is a dropped line continuation, so a reported URL is the
   ;; one a CSS engine would request.
   (def- css-unescape-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (cond
-      ((>= i n) (strbuf-to-str sb))
-      ((not (= (byte s i) 92)) (css-unescape-go s (+ i 1) n (strbuf-push-byte! sb (byte s i))))
-      ((and (escape-at? s i n) (hex-byte? (byte s (+ i 1))))
-       (let ((v (hex-val s (+ i 1) (hex-run-end s (+ i 1) n (+ i 7)) 0)))
+      ((fx>= i n) (strbuf-to-str sb))
+      ((not (fx= (byte s i) 92)) (css-unescape-go s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))
+      ((and (escape-at? s i n) (hex-byte? (byte s (fx+ i 1))))
+       (let ((v (hex-val s (fx+ i 1) (hex-run-end s (fx+ i 1) n (fx+ i 7)) 0)))
          (css-unescape-go s (escape-end s i n) n
-           (push-utf8 sb (if (or (= v 0) (and (>= v 55296) (<= v 57343)) (> v 1114111)) 65533 v)))))
-      ((escape-at? s i n) (css-unescape-go s (+ i 2) n (strbuf-push-byte! sb (byte s (+ i 1)))))
-      ((and (< (+ i 2) n) (= (byte s (+ i 1)) 13) (= (byte s (+ i 2)) 10)) (css-unescape-go s (+ i 3) n sb))
-      (t (css-unescape-go s (+ i 2) n sb))))
+           (push-utf8 sb (if (or (fx= v 0) (and (fx>= v 55296) (fx<= v 57343)) (fx> v 1114111)) 65533 v)))))
+      ((escape-at? s i n) (css-unescape-go s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
+      ((and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10)) (css-unescape-go s (fx+ i 3) n sb))
+      (t (css-unescape-go s (fx+ i 2) n sb))))
 
   ;; True when a CSS identifier starts at i (CSS Syntax 3 "would start an ident sequence").
   (def- ident-start? ((s str) (i i64) (n i64)) -> bool
     (let ((b (byte s i)))
       (cond
         ((ident-start-byte? b) t)
-        ((= b 92) (escape-at? s i n))
-        ((= b 45) (and (< (+ i 1) n)
-                       (let ((c (byte s (+ i 1))))
-                         (or (ident-start-byte? c) (= c 45) (escape-at? s (+ i 1) n)))))
+        ((fx= b 92) (escape-at? s i n))
+        ((fx= b 45) (and (fx< (fx+ i 1) n)
+                         (let ((c (byte s (fx+ i 1))))
+                           (or (ident-start-byte? c) (fx= c 45) (escape-at? s (fx+ i 1) n)))))
         (t nil))))
 
   ;; Index just past the identifier that starts at i: its identifier bytes and escapes.
   (def- ident-end ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((>= i n) n)
-      ((ident-byte? (byte s i)) (ident-end s (+ i 1) n))
+      ((fx>= i n) n)
+      ((ident-byte? (byte s i)) (ident-end s (fx+ i 1) n))
       ((escape-at? s i n) (ident-end s (escape-end s i n) n))
       (t i)))
 
+  ;; Zero-alloc ASCII case-insensitive equality between s[i..i+wn) and lowercase ASCII literal word.
+  (def- ascii-ci-eq? ((s str) (i i64) (word str) (wi i64) (wn i64)) -> bool
+    (if (fx>= wi wn)
+      t
+      (let* ((b (byte s (fx+ i wi)))
+             (lo (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (if (fx= lo (byte word wi)) (ascii-ci-eq? s i word (fx+ wi 1) wn) nil))))
+
   ;; True when the identifier s[i, e) reads word (lowercase ASCII) in any ASCII case once escapes are decoded, so
-  ;; `u\72l` and `\55 RL` read `url`; an identifier without escapes is compared directly.
+  ;; `u\72l` and `\55 RL` read `url`; an identifier without escapes is compared directly with zero allocation.
   (def- ident-is? ((s str) (i i64) (e i64) (word str)) -> bool
-    (let ((k (- e i)) (wn (len word)))
+    (let ((k (fx- e i)) (wn (len word)))
       (cond
-        ((or (< k wn) (> k (* wn 9))) nil)
-        ((< (find-b s i e 92) 0) (and (= k wn) (equal (bytes-ascii-downcase (sub s i e)) word)))
+        ((or (fx< k wn) (fx> k (fx* wn 9))) nil)
+        ((fx< (find-b s i e 92) 0) (and (fx= k wn) (ascii-ci-eq? s i word 0 wn)))
         (t (equal (bytes-ascii-downcase (css-unescape-go s i e (strbuf-new wn))) word)))))
 
   ;; Index of the `)` closing an unquoted url(...) argument from i (a backslash escapes the next byte), or n.
   (def- url-rp ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((>= i n) n)
-      ((= (byte s i) 41) i)
-      ((and (= (byte s i) 92) (< (+ i 1) n)) (url-rp s (+ i 2) n))
-      (t (url-rp s (+ i 1) n))))
+      ((fx>= i n) n)
+      ((fx= (byte s i) 41) i)
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (url-rp s (fx+ i 2) n))
+      (t (url-rp s (fx+ i 1) n))))
 
   ;; Index just past the token at i that every scanner reads as one unit: a quoted string, an unquoted url(...) token
   ;; (CSS Syntax 3 consumes it up to its `)`, quotes included, so `url(x"y)` opens no string; a quoted argument is left
@@ -198,23 +207,23 @@
   (def- atom-end ((s str) (i i64) (n i64)) -> i64
     (let ((b (byte s i)))
       (cond
-        ((or (= b 34) (= b 39)) (skip-css-string s (+ i 1) n b))
+        ((or (fx= b 34) (fx= b 39)) (skip-css-string s (fx+ i 1) n b))
         ((ident-start? s i n)
          (let ((e (ident-end s i n)))
-           (if (and (< e n) (= (byte s e) 40) (ident-is? s i e "url"))
-             (let ((j (trim-l s (+ e 1) n)))
+           (if (and (fx< e n) (fx= (byte s e) 40) (ident-is? s i e "url"))
+             (let ((j (trim-l s (fx+ e 1) n)))
                (cond
-                 ((and (< j n) (or (= (byte s j) 34) (= (byte s j) 39))) e)
-                 (t (let ((rp (url-rp s j n))) (if (< rp n) (+ rp 1) n)))))
+                 ((and (fx< j n) (or (fx= (byte s j) 34) (fx= (byte s j) 39))) e)
+                 (t (let ((rp (url-rp s j n))) (if (fx< rp n) (fx+ rp 1) n)))))
              e)))
-        (t (+ i 1)))))
+        (t (fx+ i 1)))))
 
   ;; First index in [i, n) of byte c1 or c2 outside quoted strings, unquoted url(...) tokens, identifiers and escapes,
   ;; or -1 (`content: "}"` never closes a block).
   (def- find-unquoted ((s str) (i i64) (n i64) (c1 i64) (c2 i64)) -> i64
     (cond
-      ((>= i n) -1)
-      ((or (= (byte s i) c1) (= (byte s i) c2)) i)
+      ((fx>= i n) -1)
+      ((or (fx= (byte s i) c1) (fx= (byte s i) c2)) i)
       (t (find-unquoted s (atom-end s i n) n c1 c2))))
 
   ;; Splits s on byte sep outside quoted strings, escapes and ()/[]/{} nesting, so `:is(h1, h2)`, `[title="a,b"]`,
@@ -224,26 +233,26 @@
     (split-top-go s 0 0 (len s) sep 0 nil))
 
   (def- split-top-go ((s str) (i i64) (st0 i64) (n i64) (sep i64) (depth i64) (acc (list str))) -> (list str)
-    (if (>= i n)
+    (if (fx>= i n)
       (reverse (cons (sub s st0 n) acc))
       (let ((b (byte s i)))
         (cond
-          ((and (= b sep) (= depth 0)) (split-top-go s (+ i 1) (+ i 1) n sep depth (cons (sub s st0 i) acc)))
-          ((or (= b 40) (= b 91) (= b 123)) (split-top-go s (+ i 1) st0 n sep (+ depth 1) acc))
-          ((or (= b 41) (= b 93) (= b 125)) (split-top-go s (+ i 1) st0 n sep (if (> depth 0) (- depth 1) 0) acc))
+          ((and (fx= b sep) (fx= depth 0)) (split-top-go s (fx+ i 1) (fx+ i 1) n sep depth (cons (sub s st0 i) acc)))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (split-top-go s (fx+ i 1) st0 n sep (fx+ depth 1) acc))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (split-top-go s (fx+ i 1) st0 n sep (if (fx> depth 0) (fx- depth 1) 0) acc))
           (t (split-top-go s (atom-end s i n) st0 n sep depth acc))))))
 
   ;; Strip /* ... */ CSS comments with bounded linear scan; quoted strings, unquoted url(...) tokens and identifiers
   ;; (escapes included, so `\"` opens no string) are copied verbatim, exactly as the block scanners read them.
   (def- strip-css-comments-go ((s str) (i i64) (n i64) (in-cmt bool) (sb !strbuf)) -> str
     (cond
-      ((>= i n) (strbuf-to-str sb))
+      ((fx>= i n) (strbuf-to-str sb))
       (in-cmt
-       (if (and (< (+ i 1) n) (= (byte s i) 42) (= (byte s (+ i 1)) 47))
-         (strip-css-comments-go s (+ i 2) n nil sb)
-         (strip-css-comments-go s (+ i 1) n t sb)))
-      ((and (< (+ i 1) n) (= (byte s i) 47) (= (byte s (+ i 1)) 42))
-       (strip-css-comments-go s (+ i 2) n t sb))
+       (if (and (fx< (fx+ i 1) n) (fx= (byte s i) 42) (fx= (byte s (fx+ i 1)) 47))
+         (strip-css-comments-go s (fx+ i 2) n nil sb)
+         (strip-css-comments-go s (fx+ i 1) n t sb)))
+      ((and (fx< (fx+ i 1) n) (fx= (byte s i) 47) (fx= (byte s (fx+ i 1)) 42))
+       (strip-css-comments-go s (fx+ i 2) n t sb))
       (t (let ((e (atom-end s i n)))
            (strip-css-comments-go s e n nil (strbuf-push-slice! sb s i e))))))
 
@@ -280,23 +289,23 @@
   ;; the (a, b, c) triples do (Selectors 4 compares them lexicographically, so no number of classes outranks one id)
   ;; and stay in the fixnum range.
   (def- spec-sat ((x i64)) -> i64
-    (cond ((< x 0) 0) ((> x 999999) 999999) (t x)))
+    (cond ((fx< x 0) 0) ((fx> x 999999) 999999) (t x)))
 
   (def- spec-key ((a i64) (b i64) (c i64)) -> i64
-    (+ (* (spec-sat a) 1000000000000) (* (spec-sat b) 1000000) (spec-sat c)))
+    (fx+ (fx+ (fx* (spec-sat a) 1000000000000) (fx* (spec-sat b) 1000000)) (spec-sat c)))
 
   ;; Compute CSS selector specificity key from counted #ids, .classes and tags (`spec-key`).
   (def- spec-scan ((s str) (i i64) (n i64) (ids i64) (cls i64) (tags i64)) -> i64
-    (if (>= i n)
+    (if (fx>= i n)
       (spec-key ids cls tags)
       (let ((b (byte s i)))
         (cond
-          ((= b 35) (spec-scan s (+ i 1) n (+ ids 1) cls tags))
-          ((= b 46) (spec-scan s (+ i 1) n ids (+ cls 1) tags))
-          ((and (or (= i 0) (ws? (byte s (- i 1))) (= (byte s (- i 1)) 62))
-                (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90))))
-           (spec-scan s (+ i 1) n ids cls (+ tags 1)))
-          (t (spec-scan s (+ i 1) n ids cls tags))))))
+          ((fx= b 35) (spec-scan s (fx+ i 1) n (fx+ ids 1) cls tags))
+          ((fx= b 46) (spec-scan s (fx+ i 1) n ids (fx+ cls 1) tags))
+          ((and (or (fx= i 0) (ws? (byte s (fx- i 1))) (fx= (byte s (fx- i 1)) 62))
+                (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
+           (spec-scan s (fx+ i 1) n ids cls (fx+ tags 1)))
+          (t (spec-scan s (fx+ i 1) n ids cls tags))))))
 
   ;; Compute CSS Selectors Level 4 specificity key (`spec-key` of the (a, b, c) triple) via css_selector,
   ;; falling back to spec-scan on non-standard tokens.
@@ -476,9 +485,9 @@
   ;; or escapes never count); rulesets and @-rule blocks both close here, so a nested `{}` value stays inside.
   (def- find-matching-brace ((s str) (i i64) (n i64) (depth i64)) -> i64
     (cond
-      ((>= i n) -1)
-      ((= (byte s i) 123) (find-matching-brace s (+ i 1) n (+ depth 1)))
-      ((= (byte s i) 125) (if (= depth 1) i (find-matching-brace s (+ i 1) n (- depth 1))))
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 123) (find-matching-brace s (fx+ i 1) n (fx+ depth 1)))
+      ((fx= (byte s i) 125) (if (fx= depth 1) i (find-matching-brace s (fx+ i 1) n (fx- depth 1))))
       (t (find-matching-brace s (atom-end s i n) n depth))))
 
   ;; Evaluate simple @media condition: (min-width: Npx), (max-width: Npx), (prefers-color-scheme: dark).
@@ -617,20 +626,20 @@
   (def- str-in-list? ((x str) (xs (list str))) -> bool (css-str-in-list? x xs))
 
   (def css-selector-matches-elem? ((sel str) (tag str) (id-val str) (classes (list str))) -> bool
-    (let* ((s (bytes-ascii-downcase (trim sel)))
+    (let* ((s (fast-lo (fast-trim sel)))
            (n (len s))
-           (tl (bytes-ascii-downcase tag)))
+           (tl (fast-lo tag)))
       (cond
-        ((= n 0) nil)
-        ((equal s "*") t)
-        ((= (byte s 0) 35) (equal (sub s 1 n) id-val))
-        ((= (byte s 0) 46) (str-in-list? (sub s 1 n) classes))
+        ((fx= n 0) nil)
+        ((and (fx= n 1) (fx= (byte s 0) 42)) t)
+        ((fx= (byte s 0) 35) (equal (sub s 1 n) id-val))
+        ((fx= (byte s 0) 46) (str-in-list? (sub s 1 n) classes))
         (t
          ;; Support tag.class or tag#id or plain tag.
          (let ((dot (find-b s 0 n 46)) (hash (find-b s 0 n 35)))
            (cond
-             ((> dot 0) (and (equal (sub s 0 dot) tl) (str-in-list? (sub s (+ dot 1) n) classes)))
-             ((> hash 0) (and (equal (sub s 0 hash) tl) (equal (sub s (+ hash 1) n) id-val)))
+             ((fx> dot 0) (and (equal (sub s 0 dot) tl) (str-in-list? (sub s (fx+ dot 1) n) classes)))
+             ((fx> hash 0) (and (equal (sub s 0 hash) tl) (equal (sub s (fx+ hash 1) n) id-val)))
              (t (equal s tl))))))))
 
   ;; Parse named CSS colors, #hex, rgb()/rgba() and hsl()/hsla() into packed u32 RGBA (`css-color-rgba`).
@@ -670,13 +679,18 @@
         (if (fx= idx 2) q (if pad? (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-margin-b-q4 st)))
         (if (fx= idx 3) q (if pad? (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-l-q4 st))))))
 
-  ;; Index 0..3 of a box longhand side suffix (-top, -right, -bottom, -left), or -1.
+  ;; Index 0..3 of a box longhand side suffix (-top, -right, -bottom, -left), or -1 (zero-alloc via string-eq-at).
   (def css-side-idx ((p str) (pre str)) -> i64
-    (let ((k (len pre)))
-      (if (or (<= (len p) k) (not (equal (sub p 0 k) pre)))
+    (let ((k (len pre)) (pn (len p)))
+      (if (or (fx<= pn k) (not (string-eq-at p 0 pre)))
         -1
-        (let ((sfx (sub p k (len p))))
-          (cond ((equal sfx "top") 0) ((equal sfx "right") 1) ((equal sfx "bottom") 2) ((equal sfx "left") 3) (t -1))))))
+        (let ((rem (fx- pn k)))
+          (cond
+            ((and (fx= rem 3) (string-eq-at p k "top")) 0)
+            ((and (fx= rem 5) (string-eq-at p k "right")) 1)
+            ((and (fx= rem 6) (string-eq-at p k "bottom")) 2)
+            ((and (fx= rem 4) (string-eq-at p k "left")) 3)
+            (t -1))))))
 
   (def- side-idx ((p str) (pre str)) -> i64 (css-side-idx p pre))
 
@@ -804,18 +818,20 @@
              (p (cssdecl-prop d))
              (v (resolve-css-var (cssdecl-val d) vars 0)))
         (cond
-          ((and (>= (len p) 2) (equal (sub p 0 2) "--"))
+          ((and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
            (apply-decls (cdr ds) (put vars p v) cs disp-none))
           ((equal p "display")
-           (apply-decls (cdr ds) vars cs (equal (bytes-ascii-downcase v) "none")))
+           (apply-decls (cdr ds) vars cs (equal (fast-lo v) "none")))
           ((equal p "width") (apply-decls (cdr ds) vars (st/style-with-w cs (parse-css-len-q4 v)) disp-none))
           ((equal p "height") (apply-decls (cdr ds) vars (st/style-with-h cs (parse-css-len-q4 v)) disp-none))
           ((equal p "max-width") (apply-decls (cdr ds) vars (st/style-with-max-w cs (parse-css-len-q4 v)) disp-none))
           ((equal p "min-width") (apply-decls (cdr ds) vars (st/style-with-min-w cs (parse-css-len-q4 v)) disp-none))
           ((equal p "padding") (apply-decls (cdr ds) vars (style-with-sides cs t v) disp-none))
           ((equal p "margin") (apply-decls (cdr ds) vars (style-with-sides cs nil v) disp-none))
-          ((>= (side-idx p "padding-") 0) (apply-decls (cdr ds) vars (sides-with cs t (side-idx p "padding-") v) disp-none))
-          ((>= (side-idx p "margin-") 0) (apply-decls (cdr ds) vars (sides-with cs nil (side-idx p "margin-") v) disp-none))
+          ((and (fx>= (len p) 11) (fx= (byte p 0) 112) (fx>= (side-idx p "padding-") 0))
+           (apply-decls (cdr ds) vars (sides-with cs t (side-idx p "padding-") v) disp-none))
+          ((and (fx>= (len p) 10) (fx= (byte p 0) 109) (fx>= (side-idx p "margin-") 0))
+           (apply-decls (cdr ds) vars (sides-with cs nil (side-idx p "margin-") v) disp-none))
           ((or (equal p "gap") (equal p "row-gap") (equal p "column-gap") (equal p "grid-gap"))
            (apply-decls (cdr ds) vars (st/style-with-gap cs (side-q4 (at (css-box-sides v) 0))) disp-none))
           ((equal p "opacity")
@@ -885,7 +901,7 @@
   ;; Sort matched CssRules ascending by (specificity, order) so higher-specificity rules always win (M1 fix).
   (def- rule-before? ((a CssRule) (b CssRule)) -> bool
     (let ((sa (cssrule-specificity a)) (sb (cssrule-specificity b)))
-      (if (= sa sb) (< (cssrule-order a) (cssrule-order b)) (< sa sb))))
+      (if (fx= sa sb) (fx< (cssrule-order a) (cssrule-order b)) (fx< sa sb))))
 
   ;; Merges two rule lists sorted by `rule-before?` (acc holds the merged prefix reversed).
   (def- merge-rules ((a (list CssRule)) (b (list CssRule)) (acc (list CssRule))) -> (list CssRule)
@@ -897,15 +913,15 @@
 
   ;; Splits xs into its first k elements and the rest.
   (def- take-rules ((xs (list CssRule)) (k i64) (acc (list CssRule))) -> (pair (list CssRule) (list CssRule))
-    (if (or (<= k 0) (null xs)) (cons (reverse acc) xs) (take-rules (cdr xs) (- k 1) (cons (car xs) acc))))
+    (if (or (fx<= k 0) (null xs)) (cons (reverse acc) xs) (take-rules (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
   ;; Merge sort of the n matched rules xs by `rule-before?`: O(n log n) per element, where inserting each match into
   ;; a sorted list cost O(n^2) (2,048 universal rules over 2,000 elements took minutes).
   (def css-sort-rules ((xs (list CssRule)) (n i64)) -> (list CssRule)
-    (if (<= n 1)
+    (if (fx<= n 1)
       xs
-      (let* ((h (/ n 2)) (pr (take-rules xs h nil)))
-        (merge-rules (css-sort-rules (car pr) h) (css-sort-rules (cdr pr) (- n h)) nil))))
+      (let* ((h (fxshr n 1)) (pr (take-rules xs h nil)))
+        (merge-rules (css-sort-rules (car pr) h) (css-sort-rules (cdr pr) (fx- n h)) nil))))
 
   (def- sort-rules ((xs (list CssRule)) (n i64)) -> (list CssRule) (css-sort-rules xs n))
 
@@ -914,12 +930,12 @@
                                 (work i64) (max-work i64) (acc (list CssRule))) -> (res/Result (list CssRule) str)
     (cond
       ((null rs) (res/Ok (sort-rules (reverse acc) (len acc))))
-      ((>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
+      ((fx>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
       (t
        (let ((r (car rs)))
          (if (css-selector-matches-elem? (cssrule-selector r) tag id-val classes)
-           (collect-matched-rules (cdr rs) tag id-val classes (+ work 1) max-work (cons r acc))
-           (collect-matched-rules (cdr rs) tag id-val classes (+ work 1) max-work acc))))))
+           (collect-matched-rules (cdr rs) tag id-val classes (fx+ work 1) max-work (cons r acc))
+           (collect-matched-rules (cdr rs) tag id-val classes (fx+ work 1) max-work acc))))))
 
   ;; Normal and !important declarations of the sorted rules rs, each in cascade order; the accumulators hold them
   ;; reversed so the walk stays linear in the declaration count.
@@ -969,14 +985,14 @@
     (if (null cls)
       acc
       (elem-cls-cands idx (cdr cls)
-        (prepend-rules (get-or idx (cat "." (bytes-ascii-downcase (car cls))) nil) acc))))
+        (prepend-rules (get-or idx (cat "." (fast-lo (car cls))) nil) acc))))
 
   ;; Candidate rules from the stylesheet's bucket index for (tag, id-val, classes) plus universal `*` rules.
   (def- elem-candidates ((sheet CssSheet) (tag str) (id-val str) (classes (list str))) -> (list CssRule)
     (let* ((idx (csssheet-index sheet))
            (c0 (get-or idx "*" nil))
-           (c1 (prepend-rules (get-or idx (cat "t:" (bytes-ascii-downcase tag)) nil) c0))
-           (c2 (if (= (len id-val) 0) c1 (prepend-rules (get-or idx (cat "#" (bytes-ascii-downcase id-val)) nil) c1))))
+           (c1 (prepend-rules (get-or idx (cat "t:" (fast-lo tag)) nil) c0))
+           (c2 (if (fx= (len id-val) 0) c1 (prepend-rules (get-or idx (cat "#" (fast-lo id-val)) nil) c1))))
       (elem-cls-cands idx classes c2)))
 
   ;; Resolve final ComputedStyle + display:none boolean for an element sorted by (important, specificity, order).
@@ -1049,55 +1065,72 @@
   ;; Value of a CSS number token s[i, n) in thousandths (`1.5` -> 1500, `-0.25` -> -250), as (value . end-index);
   ;; end-index equals i when no digits were read.
   (def- num-milli ((s str) (i0 i64) (n i64)) -> (pair i64 i64)
-    (let* ((neg (and (< i0 n) (= (byte s i0) 45)))
-           (i (if (and (< i0 n) (or (= (byte s i0) 45) (= (byte s i0) 43))) (+ i0 1) i0))
+    (let* ((neg (and (fx< i0 n) (fx= (byte s i0) 45)))
+           (i (if (and (fx< i0 n) (or (fx= (byte s i0) 45) (fx= (byte s i0) 43))) (fx+ i0 1) i0))
            (ip (read-dec-px s i n 0))
            (ie (int-digits-end s i n))
-           (has-frac (and (< ie n) (= (byte s ie) 46)))
-           (fe (if has-frac (int-digits-end s (+ ie 1) n) ie))
-           (fr (if has-frac (frac-milli s (+ ie 1) fe 0 100) 0))
-           (v (+ (* (if (> ip 1000000) 1000000 ip) 1000) fr)))
-      (if (or (= fe i) (and has-frac (= ie i) (= fe (+ ie 1)))) (cons 0 i0) (cons (if neg (- 0 v) v) fe))))
+           (has-frac (and (fx< ie n) (fx= (byte s ie) 46)))
+           (fe (if has-frac (int-digits-end s (fx+ ie 1) n) ie))
+           (fr (if has-frac (frac-milli s (fx+ ie 1) fe 0 100) 0))
+           (v (fx+ (fx* (if (fx> ip 1000000) 1000000 ip) 1000) fr)))
+      (if (or (fx= fe i) (and has-frac (fx= ie i) (fx= fe (fx+ ie 1)))) (cons 0 i0) (cons (if neg (fx- 0 v) v) fe))))
 
   ;; End of the decimal digit run from i.
   (def- int-digits-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (>= (byte s i) 48) (<= (byte s i) 57)) (int-digits-end s (+ i 1) n) i))
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (int-digits-end s (fx+ i 1) n) i))
 
   ;; Thousandths of the fraction digits s[i, e) (at most three are significant).
   (def- frac-milli ((s str) (i i64) (e i64) (acc i64) (scale i64)) -> i64
-    (if (or (>= i e) (= scale 0)) acc (frac-milli s (+ i 1) e (+ acc (* (- (byte s i) 48) scale)) (/ scale 10))))
+    (if (or (fx>= i e) (fx= scale 0)) acc (frac-milli s (fx+ i 1) e (fx+ acc (fx* (fx- (byte s i) 48) scale)) (fx/ scale 10))))
+
+  ;; Clamp integer v into [-500000000000000000, 500000000000000000] so binary i64 calc() arithmetic never overflows fixnums.
+  (def- clamp-calc-safe ((v i64)) -> i64
+    (cond ((fx< v -500000000000000000) -500000000000000000)
+          ((fx> v 500000000000000000) 500000000000000000)
+          (t v)))
+
+  ;; Clamp integer v into [-1000000000, 1000000000] so `vs/sec-css-calc-clamp` preconditions always hold.
+  (def- clamp-calc-i64 ((v i64)) -> i64
+    (cond ((fx< v -1000000000) -1000000000) ((fx> v 1000000000) 1000000000) (t v)))
 
   ;; Evaluate simple binary `calc(a + b)` or `calc(a - b)` (bounded, never crashes on malformed expressions).
   (def- eval-calc-px ((inner str) (font-px i64) (rel-px i64)) -> i64
-    (let ((ts (value-tokens inner 0 (len inner) 0 0 nil)))
+    (let ((ts (value-tokens inner 0 (len inner) 0 0 nil))
+          (fp (cond ((fx< font-px 0) 0) ((fx> font-px 65536) 65536) (t font-px)))
+          (rp (cond ((fx< rel-px -1) -1) ((fx> rel-px 65536) 65536) (t rel-px))))
       (cond
-        ((= (len ts) 1) (css-len-px-simple (at ts 0) font-px rel-px))
-        ((= (len ts) 3)
-         (let ((a (css-len-px-simple (at ts 0) font-px rel-px))
+        ((fx= (len ts) 1) (css-len-px-simple (at ts 0) fp rp))
+        ((fx= (len ts) 3)
+         (let ((a (css-len-px-simple (at ts 0) fp rp))
                (op (at ts 1))
-               (b (css-len-px-simple (at ts 2) font-px rel-px)))
+               (b (css-len-px-simple (at ts 2) fp rp)))
            (cond
-             ((or (= a (css-len-none)) (= b (css-len-none))) (css-len-none))
-             ((equal op "+") (vs/sec-css-calc-clamp (+ a b)))
-             ((equal op "-") (vs/sec-css-calc-clamp (- a b)))
+             ((or (fx= a (css-len-none)) (fx= b (css-len-none))) (css-len-none))
+             ((equal op "+") (vs/sec-css-calc-clamp (clamp-calc-i64 (fx+ (clamp-calc-safe a) (clamp-calc-safe b)))))
+             ((equal op "-") (vs/sec-css-calc-clamp (clamp-calc-i64 (fx- (clamp-calc-safe a) (clamp-calc-safe b)))))
              (t (css-len-none)))))
         (t (css-len-none)))))
 
-  ;; Resolved length in whole pixels of one non-calc CSS length token.
+  ;; Resolved length in whole pixels of one non-calc CSS length token (zero-alloc unit checks).
   (def- css-len-px-simple ((s str) (font-px i64) (rel-px i64)) -> i64
-    (let* ((n (len s)) (nv (num-milli s 0 n)) (v (car nv)) (e (cdr nv))
-           (unit (sub s e n)))
+    (let* ((n (len s)) (nv (num-milli s 0 n)) (v (car nv)) (e (cdr nv)) (ul (fx- n e)))
       (cond
-        ((= e 0) (css-len-none))
-        ((equal unit "px") (/ v 1000))
-        ((equal unit "") (if (= v 0) 0 (/ v 1000)))
-        ((equal unit "em") (/ (* v font-px) 1000))
-        ((equal unit "rem") (/ (* v 16) 1000))
-        ((equal unit "%") (if (< rel-px 0) (css-len-none) (/ (* v rel-px) 100000)))
-        ((or (equal unit "vw") (equal unit "vh") (equal unit "vmin") (equal unit "vmax"))
-         (if (< rel-px 0) (css-len-none) (/ (* v rel-px) 100000)))
-        ((equal unit "pt") (/ (* v 4) 3000))
-        ((equal unit "ch") (/ (* v font-px) 2000))
+        ((fx= e 0) (css-len-none))
+        ((fx= ul 0) (if (fx= v 0) 0 (fx/ v 1000)))
+        ((fx= ul 2)
+         (cond
+           ((string-eq-at s e "px") (fx/ v 1000))
+           ((string-eq-at s e "em") (fx/ (fx* v font-px) 1000))
+           ((string-eq-at s e "pt") (fx/ (fx* v 4) 3000))
+           ((string-eq-at s e "ch") (fx/ (fx* v font-px) 2000))
+           ((or (string-eq-at s e "vw") (string-eq-at s e "vh"))
+            (if (fx< rel-px 0) (css-len-none) (fx/ (fx* v rel-px) 100000)))
+           (t (css-len-none))))
+        ((and (fx= ul 1) (fx= (byte s e) 37))
+         (if (fx< rel-px 0) (css-len-none) (fx/ (fx* v rel-px) 100000)))
+        ((and (fx= ul 3) (string-eq-at s e "rem")) (fx/ (fx* v 16) 1000))
+        ((and (fx= ul 4) (or (string-eq-at s e "vmin") (string-eq-at s e "vmax")))
+         (if (fx< rel-px 0) (css-len-none) (fx/ (fx* v rel-px) 100000)))
         (t (css-len-none)))))
 
   ;; Resolved length in whole pixels of one CSS length token: px, em, rem, %, vw/vh, pt, ch, simple calc(),
