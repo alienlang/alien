@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 117 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2951,7 +2951,8 @@ pub fn xa_be_a64_emit_fused_mul_addsub(m: Val, ctx: Val, st: Val) -> Val {
 /// Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 /// (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
-fn xa_be_a64_lower_blk_insts_op(insts: Val, i: Val, n: Val, bstart: Val, air_fn: Val, ctx: Val, st: Val, ins: Val, op0: Val, c0: Val) -> Val {
+fn xa_be_a64_lower_blk_insts_op(insts: Val, i: Val, n: Val, bstart: Val, air_fn: Val, ctx: Val, st0: Val, ins: Val, op0: Val, c0: Val) -> Val {
+    let st = xa_be_a64_ev_mark(ctx, i, st0);
     let rot = if ((c0 == 108) && (op0.len() > 2) && (al_at(op0, 2) == 115)) {
         xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st)
     } else {
@@ -3220,7 +3221,7 @@ pub fn xa_be_a64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
         let ivinfo = xa_air_ra_res_ivinfo(al_at(ctx, 5));
         let bsh = xa_air_ra_ivinfo_blk_spans(ivinfo).get(bid);
         let bstart = (if bsh.is_none() { 0 } else { head(bsh) });
-        let st0 = xa_be_a64_emit(vec![sym("lbl"), blbl], st);
+        let st0 = xa_be_a64_emit(vec![sym("lbl"), blbl], xa_be_a64_ev_mark(ctx, al_wrap((-1 - bid)), st));
         let jmap = (if (ctx.len() > 11) { al_at(ctx, 11) } else { None });
         let jlbl = (if jmap.is_none() { None } else { jmap.get(bid) });
         let st0a = (if jlbl.is_none() { st0 } else { xa_be_a64_emit(vec![sym("lbl"), jlbl], st0) });
@@ -3253,7 +3254,7 @@ pub fn xa_be_a64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
             None
         };
         let emit_n = (if pairp(bfus) { al_wrap((ni - 2)) } else { (if al_eq(bfus, sym("fuse")) { al_wrap((ni - 1)) } else { ni }) });
-        let st2 = xa_be_a64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1);
+        let st2 = xa_be_a64_ev_mark(ctx, ni, xa_be_a64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1));
         let st3 = (if pairp(bfus) { {
             let fk = head(bfus);
             let fm = tail(bfus);
@@ -3266,6 +3267,18 @@ pub fn xa_be_a64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
             }
         } } else { (if al_eq(bfus, sym("fuse")) { xa_be_a64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { xa_be_a64_lower_term(bid, term, next_bid, air_fn, ctx, st2) }) });
         xa_be_a64_lower_blks_loop(tail(ord), air_fn, ctx, st3)
+    }
+}
+
+/// `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+/// dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+/// `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+pub fn xa_be_a64_ev_mark(ctx: Val, k: Val, st: Val) -> Val {
+    if ((ctx.len() > 15) && (!(al_at(ctx, 15)).is_none())) {
+        let m = vec![sym("air-mark"), k];
+        cons(cons(m, head(st)), cons(cons(m, head(tail(st))), tail(tail(st))))
+    } else {
+        st
     }
 }
 

@@ -26,6 +26,7 @@
     bankspec-stage bankspec-size bankspec-unit-size bankspec-partial-p bankspec-mag-bound bankspec-margin
     bankspec-biquad-p bankspec-log-to-phys bankspec-defaults bankspec-state-regions bankspec-fade-len
     bankspec-warm-hist
+    bank-xf-step-idx step-xf-bank bank-xf-active-state bank-xf-target-state bank-xf-hist-region
     DelaySpec make-delayspec delayspec-region delayspec-node
     ResetInit make-resetinit resetinit-region resetinit-values
     ConstInit make-constinit constinit-region constinit-values
@@ -55,6 +56,7 @@
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.guards :as grd)
+  (import audio_rt.xfade :as xf)
 
   ;; ABI version reported by `<p>_abi_version()`.
   (def ABI-VERSION () -> i64 1)
@@ -146,9 +148,79 @@
       (let ((rb (bank-reset-bytes k (bankspec-state-regions (car bs)) 0)))
         (max-bank-reset-bytes k (cdr bs) (if (fx> rb acc) rb acc)))))
 
+  ;; Step index owning crossfading bank `b`, or -1 when `fade-len == 0` or invalid.
+  (def bank-xf-step-idx ((k ir/Kernel) (b BankSpec)) -> i64
+    (if (fx<= (bankspec-fade-len b) 0) -1
+      (let ((idxs (xf/bank-step-indices k (bankspec-active b))))
+        (if (fx= (len idxs) 1) (car idxs) -1))))
+
+  ;; Crossfading bank (`fade-len > 0`) bound to step `si`, or nil.
+  (def- find-step-xf-bank ((k ir/Kernel) (bs (list BankSpec)) (si i64)) -> (? BankSpec)
+    (cond
+      ((null bs) nil)
+      ((fx= (bank-xf-step-idx k (car bs)) si) (car bs))
+      (t (find-step-xf-bank k (cdr bs) si))))
+
+  ;; Crossfading bank bound to step index `si` in program `p`, or nil.
+  (def step-xf-bank ((p Program) (si i64)) -> (? BankSpec)
+    (find-step-xf-bank (program-kernel p) (program-banks p) si))
+
+  ;; Active state region of crossfading bank `b` (or "").
+  (def bank-xf-active-state ((b BankSpec)) -> str
+    (let ((srs (bankspec-state-regions b))) (if (null srs) "" (car srs))))
+
+  ;; Target (Instance B) state region of crossfading bank `b` (or "").
+  (def bank-xf-target-state ((b BankSpec)) -> str
+    (let ((srs (bankspec-state-regions b))) (if (fx>= (len srs) 2) (nth 1 srs) "")))
+
+  ;; Circular input history region of crossfading bank `b` when `warm-hist > 0` (or "").
+  (def bank-xf-hist-region ((b BankSpec)) -> str
+    (let ((srs (bankspec-state-regions b))) (if (and (fx> (bankspec-warm-hist b) 0) (fx>= (len srs) 3)) (nth 2 srs) "")))
+
+  ;; Crossfade extra per-frame, per-segment, and per-call worst-case costs across `bs` (exact `int`, section 6.3).
+  ;; Charges per-frame dual-instance + blend + history write, per-segment seg-min + Phase 2 check,
+  ;; every crossfade start (`min(E + 1, ceil(max_frames / L) + 1)`) including `H_w` warm-up replays + loads,
+  ;; AND every crossfade retirement (`starts + 1`, covering one carried-in fade from a previous call).
+  (def- xf-template-costs ((k ir/Kernel) (bs (list BankSpec)) (a-acc int) (k-acc int) (fix-acc int)) -> (pair int (pair int int))
+    (if (null bs)
+      (cons a-acc (cons k-acc fix-acc))
+      (let* ((b (car bs))
+             (fl (bankspec-fade-len b))
+             (hw (bankspec-warm-hist b)))
+        (if (fx<= fl 0)
+          (xf-template-costs k (cdr bs) a-acc k-acc fix-acc)
+          (let* ((si (bank-xf-step-idx k b))
+                 (st (if (fx>= si 0) (nth si (ir/kernel-steps k)) nil))
+                 (cs (if (null st) 0 (wk/step-cost st)))
+                 (ch (if (null st) 0 (ir/step-ins st)))
+                 (mf (ir/kernel-max-frames k))
+                 (eb (ir/kernel-budget-e k))
+                 (s1 (fx+ eb 1))
+                 (s2 (fx+ (fx/ (fx+ mf (fx- fl 1)) fl) 1))
+                 (starts (if (fx< s1 s2) s1 s2))
+                 (retires (fx+ starts 1))
+                 (sb-rn (bank-xf-target-state b))
+                 (rb-sb
+                   (if-some (r (ir/kernel-find-region k sb-rn))
+                     (ir/region-bytes r)
+                     0))
+                 (sz (bankspec-size b))
+                 (per-start (+ (* hw (+ cs (+ (* 4 ch) 4))) (+ (* 4 sz) (* 2 rb-sb))))
+                 (per-retire (+ (* 4 sz) (+ (* 4 rb-sb) 16)))
+                 (a1 (+ a-acc (+ cs (+ 16 (* 8 ch)))))
+                 (k1 (+ k-acc 8))
+                 (f1 (+ fix-acc (+ (* starts per-start) (* retires per-retire)))))
+            (xf-template-costs k (cdr bs) a1 k1 f1))))))
+
+  ;; Extract positive crossfade lengths from `bs` for section 6.3 segment-split bounds.
+  (def- xf-fade-lens ((bs (list BankSpec)) (acc (list i64))) -> (list i64)
+    (if (null bs) (reverse acc)
+      (let ((fl (bankspec-fade-len (car bs))))
+        (xf-fade-lens (cdr bs) (if (fx> fl 0) (cons fl acc) acc)))))
+
   ;; Program-derived scheduler template costs for audio_rt.work (section 6.3): accounts for prologue/epilogue
   ;; channel copies, delay cursor advances, block buffer fills, periodic checks, drain classification and copy,
-  ;; and full bank staging/validation/install plus byte-loop state reset per bank group.
+  ;; full bank staging/validation/install plus state reset, and dual-instance crossfade warm-up/mix/retire bounds.
   (def sched-template-costs ((p Program)) -> wk/Template
     (let* ((k (program-kernel p))
            (ci (ir/kernel-chans-in k))
@@ -161,10 +233,11 @@
            (mbs (max-bank-size (program-banks p) 0))
            (mrb (max-bank-reset-bytes k (program-banks p) 0))
            (gb (ir/kernel-group-g k))
-           (a-seg (fx+ 16 (fx+ (fx* 2 (fx+ ci co)) (fx+ (fx* 2 nd) (fx+ (fx* 2 bp) (fx+ nb nc))))))
-           (k-seg (fx+ 32 (fx* 4 (fx+ nb nc))))
+           (xfc (xf-template-costs k (program-banks p) 0 0 0))
+           (a-seg (+ (car xfc) (fx+ 16 (fx+ (fx* 2 (fx+ ci co)) (fx+ (fx* 2 nd) (fx+ (fx* 2 bp) (fx+ nb nc)))))))
+           (k-seg (+ (car (cdr xfc)) (fx+ 32 (fx* 4 (fx+ nb nc)))))
            (ev-c (fx+ 48 (fx+ (fx* 4 (if (fx> gb 0) gb 1)) (fx+ (fx* 4 mbs) mrb))))
-           (fix-c (fx+ 128 (fx* 4 (fx+ ci co)))))
+           (fix-c (+ (cdr (cdr xfc)) (fx+ 128 (fx* 4 (fx+ ci co))))))
       (wk/make-template a-seg k-seg ev-c fix-c)))
 
   ;; Signal wiring between kernel inputs, step ports, and kernel outputs.
@@ -209,7 +282,9 @@
   ;; Classifier verdict for the unit at the front of a window (mirrors Lean `Cls`).
   (data UnitCls (ClsBad) (ClsGood (size i64) (when i64)))
 
-  ;; Runtime bank metadata kept in `_adsp_sched`.
+  ;; Runtime bank metadata kept in `_adsp_sched` (4 i32 slots per bank):
+  ;; `active` holds circular input-history write cursor `hist_pos` in `0 .. warm_hist - 1` (0 when `warm_hist == 0`),
+  ;; `fading` is 0/1, `prog` is frames completed in the active crossfade, `has-pending` is 0/1.
   (struct BankRt (active i64) (fading bool) (prog i64) (has-pending bool))
 
   ;; Complete mutable state of one slab instance in the reference runtime.
@@ -490,22 +565,96 @@
   (def- disjoint-names ((ns (list str)) (used (list str))) -> bool
     (or (null ns) (and (null (member (car ns) used)) (disjoint-names (cdr ns) used))))
 
-  ;; Violations of coefficient-bank declarations, including compile-time bank validation of defaults.
-  (def- bank-violations ((k ir/Kernel) (bs (list BankSpec)) (idx i64) (used (list str))) -> (list str)
+  ;; True when `n` is a positive power of two.
+  (def- pow2-pos ((n i64)) -> bool (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; True when two optional ResetInit images for `sa` and `sb` agree (both absent or identical value lists).
+  (def- resets-match-p ((rs (list ResetInit)) (sa str) (sb str)) -> bool
+    (let ((ra (find-reset rs sa)) (rb (find-reset rs sb)))
+      (cond
+        ((and (null ra) (null rb)) t)
+        ((or (null ra) (null rb)) nil)
+        (t (equal (resetinit-values ra) (resetinit-values rb))))))
+
+  ;; Validate crossfade-specific invariants of bank `b` (when `fade-len > 0`), enforcing strict instance state
+  ;; isolation across all steps of `k`, disjointness, and single reset image semantics (§§5.3, 5.5).
+  (def- bank-xf-error ((k ir/Kernel) (rs (list ResetInit)) (b BankSpec) (used-steps (list i64))) -> str
+    (let ((fl (bankspec-fade-len b)) (hw (bankspec-warm-hist b)) (srs (bankspec-state-regions b))
+          (sts (ir/kernel-steps k)))
+      (cond
+        ((or (fx< fl 0) (fx> fl 4096)) "crossfade fade_len must be in 0 .. 4096")
+        ((and (fx= fl 0) (not (fx= hw 0))) "warm_hist must be 0 when fade_len is 0")
+        ((fx= fl 0) "")
+        ((and (not (fx= hw 0)) (or (fx< hw 1) (fx> hw 256) (not (pow2-pos hw))))
+         "crossfade warm_hist must be 0 or a power of two in 1 .. 256")
+        (t (let ((idxs (xf/bank-step-indices k (bankspec-active b))))
+             (if (not (fx= (len idxs) 1))
+               "crossfading bank active region must be read by exactly one SKFrame step"
+               (let* ((si (car idxs))
+                      (st (nth si sts))
+                      (want-sr (if (fx> hw 0) 3 2)))
+                 (cond
+                   ((not (null (member si used-steps))) "two crossfading banks cannot bind to the same step")
+                   ((not (equal (ir/step-kind st) (ir/SKFrame))) "crossfading bank step must be SKFrame")
+                   ((or (fx<= (ir/step-ins st) 0) (not (fx= (ir/step-ins st) (ir/step-outs st))))
+                    "crossfading bank step must have equal positive ins and outs")
+                   ((xf/step-uses-delay st) "crossfading bank step cannot directly use delay primitives")
+                   ((or (xf/any-other-step-uses-region sts (bankspec-target b) -1 0)
+                        (xf/any-other-step-uses-region sts (bankspec-pending b) -1 0)
+                        (xf/any-other-step-uses-region sts (bankspec-stage b) -1 0))
+                    "no step may directly access a crossfading bank's target, pending, or stage region")
+                   ((not (fx= (len srs) want-sr))
+                    "crossfading bank state_regions must list [active_state, xf_state] (+ hist_state if warm_hist > 0)")
+                   (t (let* ((sa (nth 0 srs)) (sb (nth 1 srs))
+                             (ra (ir/kernel-find-region k sa)) (rb (ir/kernel-find-region k sb))
+                             (sh (if (fx> hw 0) (nth 2 srs) ""))
+                             (rh (if (fx> hw 0) (ir/kernel-find-region k sh) nil))
+                             (st-kstates (xf/step-state-regions k st)))
+                        (cond
+                          ((or (null ra) (null rb) (equal sa sb))
+                           "crossfading bank active_state and xf_state must be distinct KState regions")
+                          ((or (not (equal (ir/region-owner ra) (ir/step-node st)))
+                               (not (equal (ir/region-owner rb) (ir/step-node st))))
+                           "crossfading bank state regions must belong to the filter step's node")
+                          ((or (not (equal (ir/region-elem ra) (ir/region-elem rb)))
+                               (not (fx= (ir/region-count ra) (ir/region-count rb))))
+                           "crossfading bank xf_state must match active_state element type and count")
+                          ((not (equal st-kstates (list sa)))
+                           "crossfading filter step must access active_state exclusively (no other KState regions)")
+                          ((or (xf/any-other-step-uses-region sts sa si 0)
+                               (xf/any-other-step-uses-region sts sb -1 0))
+                           "no other step may access a crossfading bank's active_state or xf_state")
+                          ((not (resets-match-p rs sa sb))
+                           "crossfading bank active_state and xf_state must share the same reset image")
+                          ((and (fx> hw 0)
+                                (or (null rh) (equal sh sa) (equal sh sb)
+                                    (not (equal (ir/region-owner rh) (ir/step-node st)))
+                                    (not (equal (ir/region-elem rh) (ir/EF32)))
+                                    (not (fx= (ir/region-count rh) (fx* (ir/step-ins st) hw)))
+                                    (xf/any-other-step-uses-region sts sh -1 0)
+                                    (not (null (find-reset rs sh)))))
+                           "crossfading bank hist_state must be an unaccessed zero-initialized EF32 KState of chans * warm_hist")
+                          (t ""))))))))))))
+
+  ;; Violations of coefficient-bank declarations, including compile-time bank validation and crossfade checks.
+  (def- bank-violations ((k ir/Kernel) (rs (list ResetInit)) (bs (list BankSpec)) (idx i64)
+                         (used (list str)) (used-states (list str)) (used-steps (list i64)))
+      -> (list str)
     (if (null bs) nil
       (let* ((b (car bs))
              (sz (bankspec-size b))
              (us (bankspec-unit-size b))
              (need-g (fx+ 1 (if (bankspec-partial-p b) us sz)))
              (bregs (list (bankspec-active b) (bankspec-target b) (bankspec-pending b) (bankspec-stage b)))
+             (sregs (bankspec-state-regions b))
+             (xfe (bank-xf-error k rs b used-steps))
+             (si (if (fx> (bankspec-fade-len b) 0) (bank-xf-step-idx k b) -1))
              (v (cond
                   ((not (fx= (bankspec-id b) idx)) (cat "bank id " (str (bankspec-id b)) " is not sequential"))
                   ((or (fx<= sz 0) (fx<= us 0) (not (fx= (fxmod sz us) 0)))
                    (cat "bank '" (bankspec-name b) "': size must be a positive multiple of unit_size"))
                   ((fx< (ir/kernel-group-g k) need-g)
                    (cat "bank '" (bankspec-name b) "': group bound G is too small for its unit/bank size"))
-                  ((not (fx= (bankspec-fade-len b) 0))
-                   (cat "bank '" (bankspec-name b) "': crossfade fade_len > 0 is not enabled yet"))
                   ((not (and (bank-reg-ok k (bankspec-active b) (ir/KBank) sz)
                              (bank-reg-ok k (bankspec-target b) (ir/KBank) sz)
                              (bank-reg-ok k (bankspec-pending b) (ir/KBank) sz)
@@ -516,14 +665,19 @@
                        (equal (bankspec-target b) (bankspec-pending b))
                        (not (disjoint-names bregs used)))
                    (cat "bank '" (bankspec-name b) "': bank regions must be distinct across and within banks"))
+                  ((not (disjoint-names sregs used-states))
+                   (cat "bank '" (bankspec-name b) "': state_regions must be disjoint across banks"))
                   ((not (perm-p (bankspec-log-to-phys b) sz))
                    (cat "bank '" (bankspec-name b) "': log_to_phys is not a bijection on 0 .. size - 1"))
                   ((not (validate-bank-f32 b (bankspec-defaults b)))
                    (cat "bank '" (bankspec-name b) "': initial default bank fails bank validation"))
-                  ((not (state-regs-ok k (bankspec-state-regions b)))
+                  ((not (state-regs-ok k sregs))
                    (cat "bank '" (bankspec-name b) "': state_regions must name KState regions"))
+                  ((not (equal xfe "")) (cat "bank '" (bankspec-name b) "': " xfe))
                   (t ""))))
-        (append (if (equal v "") nil (list v)) (bank-violations k (cdr bs) (fx+ idx 1) (append bregs used))))))
+        (append (if (equal v "") nil (list v))
+                (bank-violations k rs (cdr bs) (fx+ idx 1) (append bregs used) (append sregs used-states)
+                                 (if (fx>= si 0) (cons si used-steps) used-steps))))))
 
   ;; True when every name in `ns` is a KState region of `k` sharing one single non-`"_sched"` node owner.
   (def- state-regs-ok ((k ir/Kernel) (ns (list str))) -> bool (state-regs-same-owner k ns ""))
@@ -865,6 +1019,50 @@
   (def- custom-ev-violations ((cs (list (pair i64 i64)))) -> (list str)
     (if (null cs) nil (list "custom event kinds are not enabled until SKEvent dispatch lands")))
 
+  ;; Collect delay lines read by statements `ss`.
+  (def- stmts-delay-reads ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
+    (if (null ss) acc
+      (stmts-delay-reads (cdr ss)
+        (match (car ss)
+          ((ir/SLet _ _ e) (s-union (expr-delay-names e nil) acc))
+          ((ir/SSet _ e) (s-union (expr-delay-names e nil) acc))
+          ((ir/SStore _ _ _ v) (s-union (expr-delay-names v nil) acc))
+          ((ir/SOut _ e) (s-union (expr-delay-names e nil) acc))
+          ((ir/SDelayWrite _ v) (s-union (expr-delay-names v nil) acc))
+          ((ir/SIf c th el) (stmts-delay-reads el (stmts-delay-reads th (s-union (expr-delay-names c nil) acc))))
+          ((ir/SFor _ _ body) (stmts-delay-reads body acc))
+          ((ir/SLoopExit _ _ ex body) (stmts-delay-reads body (s-union (expr-delay-names ex nil) acc)))))))
+
+  ;; Collect delay lines written by statements `ss`.
+  (def- stmts-delay-writes ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
+    (if (null ss) acc
+      (stmts-delay-writes (cdr ss)
+        (match (car ss)
+          ((ir/SDelayWrite ln _) (s-union (list ln) acc))
+          ((ir/SIf _ th el) (stmts-delay-writes el (stmts-delay-writes th acc)))
+          ((ir/SFor _ _ body) (stmts-delay-writes body acc))
+          ((ir/SLoopExit _ _ _ body) (stmts-delay-writes body acc))
+          (_ acc)))))
+
+  ;; Check cross-step delay ordering: a delay line written in an earlier frame step cannot be read in a later
+  ;; frame step (section 5.4: split read/write steps must place read before write).
+  (def- cross-step-delay-order ((sts (list ir/Step)) (si i64) (written (list str))) -> (list str)
+    (if (null sts) nil
+      (let ((st (car sts)))
+        (match (ir/step-kind st)
+          ((ir/SKFrame)
+           (let* ((rds (stmts-delay-reads (ir/step-body st) nil))
+                  (wrs (stmts-delay-writes (ir/step-body st) nil))
+                  (bad (find-written-read rds written)))
+             (append (if (equal bad "") nil
+                       (list (cat "step " (str si) ": reads delay line '" bad "' after an earlier step wrote it")))
+                     (cross-step-delay-order (cdr sts) (fx+ si 1) (s-union wrs written)))))
+          (_ (cross-step-delay-order (cdr sts) (fx+ si 1) written))))))
+
+  ;; First name in `rds` that appears in `written`, or "".
+  (def- find-written-read ((rds (list str)) (written (list str))) -> str
+    (cond ((null rds) "") ((not (null (member (car rds) written))) (car rds)) (t (find-written-read (cdr rds) written))))
+
   ;; Every violation of a Program: header, layout, bounds, step structure/permissions, work ceiling, template
   ;; regions, parameters, tables, banks, delays, wires, delay order, recurrence guards, resets/consts, and
   ;; custom events.
@@ -875,19 +1073,20 @@
         (append (lay/layout-violations (ir/kernel-regions k) (program-layout p))
           (append (bnd/kernel-bounds-violations k)
             (append (chk/kernel-check-violations k)
-              (append (wk/ceiling-violations k (sched-template-costs p))
+              (append (wk/ceiling-violations-with-xf k (sched-template-costs p) (xf-fade-lens (program-banks p) nil))
                 (append (tmpl-region-violations p)
                   (append (param-violations k (program-params p) 0 nil)
                     (append (table-violations k (program-tables p) 0 nil)
-                      (append (bank-violations k (program-banks p) 0 nil)
+                      (append (bank-violations k (program-resets p) (program-banks p) 0 nil nil nil)
                         (append (delay-violations k (program-delays p) nil)
                           (append (undeclared-delays (all-step-delays (ir/kernel-steps k) nil)
                                                      (delay-names (program-delays p)))
                             (append (delay-order-violations (ir/kernel-steps k) 0)
-                              (append wv
-                                (append (if (null wv) (grd/guard-violations k (all-wire-refs (program-step-wires p) nil)) nil)
-                                  (append (init-violations k (program-resets p) (program-consts p))
-                                          (custom-ev-violations (program-custom-events p)))))))))))))))))))
+                              (append (cross-step-delay-order (ir/kernel-steps k) 0 nil)
+                                (append wv
+                                  (append (if (null wv) (grd/guard-violations k (all-wire-refs (program-step-wires p) nil)) nil)
+                                    (append (init-violations k (program-resets p) (program-consts p))
+                                            (custom-ev-violations (program-custom-events p))))))))))))))))))))
 
   ;; Lookup custom event max target, or 0 if undeclared.
   (def- custom-ev-max ((cs (list (pair i64 i64))) (kd i64)) -> i64
@@ -1341,8 +1540,53 @@
     (if (null ms) base
       (patch-bank-logical (list-set-f64 base (event-target (car ms)) (fe/f32-round (event-value (car ms)))) (cdr ms))))
 
-  ;; Apply one `BANK` group: stage from newest accepted bank, patch members, validate in f32, and on acceptance
-  ;; install into active and reset the filter's state regions (section 5.5: no recursive state crosses banks).
+  ;; Copy raw slab vector from region `src-rn` to `dst-rn`.
+  (def- copy-region ((sl ev/Slab) (src-rn str) (dst-rn str)) -> ev/Slab
+    (let ((v (ev/slab-get sl src-rn)))
+      (if (null v) sl (ev/slab-put sl dst-rn v))))
+
+  ;; Read one historical frame `slot` across channels `c .. chans - 1` from `hist-v`.
+  (def- read-hist-frame ((hist-v (vec ev/Val)) (hw i64) (slot i64) (c i64) (chans i64) (acc (list ev/Val)))
+      -> (list ev/Val)
+    (if (fx>= c chans) (reverse acc)
+      (read-hist-frame hist-v hw slot (fx+ c 1) chans (cons (vec-ref hist-v (fx+ (fx* c hw) slot)) acc))))
+
+  ;; Replay `hw` input history frames chronologically into Instance B step `xf-st` to warm `st_b`.
+  (def- replay-xf-warmup ((k ir/Kernel) (xf-st ir/Step) (hist-v (vec ev/Val)) (hw i64) (hp i64)
+                          (h i64) (chans i64) (cursors (map str i64)) (sl ev/Slab)) -> ev/Slab
+    (if (fx>= h hw) sl
+      (let* ((slot (fxand (fx+ hp h) (fx- hw 1)))
+             (ins (read-hist-frame hist-v hw slot 0 chans nil))
+             (pr (ev/make-prims ins nil cursors)))
+        (match (ev/eval-step k xf-st sl pr)
+          ((res/Err m) (error (cat "audio_rt.sched: crossfade warm-up failed: " m)))
+          ((res/Ok r) (replay-xf-warmup k xf-st hist-v hw hp (fx+ h 1) chans cursors (ev/run-slab r)))))))
+
+  ;; Start a dual-instance crossfade for bank `b` from source bank `src-rn` (`stage` or `pending`):
+  ;; copies `src-rn -> target`, resets `st_b`, replays `warm_hist` frames from `st_hist`, sets `fading=t, prog=0`.
+  (def- start-bank-crossfade ((p Program) (b BankSpec) (src-rn str) (st SchedState)) -> SchedState
+    (let* ((k (program-kernel p))
+           (bid (bankspec-id b))
+           (br (or (map-get (schedstate-banks st) bid) (make-bankrt 0 nil 0 nil)))
+           (hp (bankrt-active br))
+           (sa (bank-xf-active-state b))
+           (sb (bank-xf-target-state b))
+           (sh (bank-xf-hist-region b))
+           (hw (bankspec-warm-hist b))
+           (si (bank-xf-step-idx k b))
+           (fstep (nth si (ir/kernel-steps k)))
+           (xf-st (xf/step-subst-regions fstep (bankspec-active b) (bankspec-target b) sa sb))
+           (sl1 (copy-region (schedstate-slab st) src-rn (bankspec-target b)))
+           (sl2 (reset-named-states p (list sb) sl1))
+           (sl3 (if (fx<= hw 0) sl2
+                  (let ((hv (ev/slab-get sl2 sh)))
+                    (if (null hv) sl2
+                      (replay-xf-warmup k xf-st hv hw hp 0 (ir/step-ins fstep) (schedstate-cursors st) sl2)))))
+           (br1 (make-bankrt hp t 0 (bankrt-has-pending br))))
+      (schedstate-with-banks (schedstate-with-slab st sl3) (map-put (schedstate-banks st) bid br1))))
+
+  ;; Apply one `BANK` group: stage from newest accepted bank, patch members, validate in f32; on acceptance,
+  ;; either immediately activate + reset (fade_len == 0) or start/queue a dual-instance crossfade (fade_len > 0).
   (def- apply-bank-group ((p Program) (bid i64) (ms (list Event)) (st SchedState)) -> SchedState
     (let* ((b (nth bid (program-banks p)))
            (br (or (map-get (schedstate-banks st) bid) (make-bankrt 0 nil 0 nil)))
@@ -1351,11 +1595,96 @@
                          (t (bankspec-active b))))
            (staged (patch-bank-logical (read-bank-logical (schedstate-slab st) src-rn (bankspec-log-to-phys b)) ms))
            (sl1 (write-bank-phys (schedstate-slab st) (bankspec-stage b) (bankspec-log-to-phys b) staged)))
-      (if (not (validate-bank-f32 b staged))
-        (bump-stat (schedstate-with-slab st sl1) (STAT-REJECTED-BANKS) 1)
-        (let* ((sl2 (write-bank-phys sl1 (bankspec-active b) (bankspec-log-to-phys b) staged))
-               (sl3 (reset-named-states p (bankspec-state-regions b) sl2)))
-          (schedstate-with-slab st sl3)))))
+      (cond
+        ((not (validate-bank-f32 b staged))
+         (bump-stat (schedstate-with-slab st sl1) (STAT-REJECTED-BANKS) 1))
+        ((fx<= (bankspec-fade-len b) 0)
+         (let* ((sl2 (write-bank-phys sl1 (bankspec-active b) (bankspec-log-to-phys b) staged))
+                (sl3 (reset-named-states p (bankspec-state-regions b) sl2)))
+           (schedstate-with-slab st sl3)))
+        ((not (bankrt-fading br))
+         (start-bank-crossfade p b (bankspec-stage b) (schedstate-with-slab st sl1)))
+        (t
+         (let* ((sl2 (copy-region sl1 (bankspec-stage b) (bankspec-pending b)))
+                (br1 (make-bankrt (bankrt-active br) t (bankrt-prog br) t)))
+           (schedstate-with-banks (schedstate-with-slab st sl2) (map-put (schedstate-banks st) bid br1)))))))
+
+  ;; Blend Instance A outputs `oa` and Instance B outputs `ob` for ports `c .. n - 1` at crossfade progress `prog`.
+  (def- blend-step-outs ((oa (map i64 ev/Val)) (ob (map i64 ev/Val)) (prog i64) (fl i64)
+                         (c i64) (n i64) (acc (map i64 ev/Val))) -> (map i64 ev/Val)
+    (if (fx>= c n) acc
+      (let* ((va (match (or (map-get oa c) (ev/VF 0.0)) ((ev/VF x) x) (_ 0.0)))
+             (vb (match (or (map-get ob c) (ev/VF 0.0)) ((ev/VF x) x) (_ 0.0)))
+             (y (xf/xf-blend-f32 prog fl va vb)))
+        (blend-step-outs oa ob prog fl (fx+ c 1) n (map-put acc c (ev/VF y))))))
+
+  ;; Write frame inputs `ins` into circular history vector `hv` at slot `hp`.
+  (def- write-hist-frame ((hv (vec ev/Val)) (hw i64) (hp i64) (c i64) (ins (list ev/Val))) -> (vec ev/Val)
+    (if (null ins) hv
+      (write-hist-frame (vec-set hv (fx+ (fx* c hw) hp) (car ins)) hw hp (fx+ c 1) (cdr ins))))
+
+  ;; Run one `SKFrame` step `st` (index `si`), executing Instance B + blend + history update if bound to a
+  ;; crossfading bank; returns `(pair (pair slab banks) outs-map)`.
+  (def- run-one-frame-step ((p Program) (st ir/Step) (si i64) (ins (list ev/Val)) (cursors (map str i64))
+                            (sl ev/Slab) (banks (map i64 BankRt)))
+      -> (pair (pair ev/Slab (map i64 BankRt)) (map i64 ev/Val))
+    (let* ((k (program-kernel p))
+           (pr (ev/make-prims ins nil cursors))
+           (ra (match (ev/eval-step k st sl pr)
+                 ((res/Err m) (error (cat "audio_rt.sched: frame step " (str si) " failed: " m)))
+                 ((res/Ok r) r)))
+           (sl1 (ev/run-slab ra))
+           (oa (ev/run-outs ra)))
+      (if-some (b (step-xf-bank p si))
+        (let* ((bid (bankspec-id b))
+               (br (or (map-get banks bid) (make-bankrt 0 nil 0 nil)))
+               (hp (bankrt-active br))
+               (fading (bankrt-fading br))
+               (prog (bankrt-prog br))
+               (hw (bankspec-warm-hist b))
+               (fl (bankspec-fade-len b))
+               (sb-pr
+                 (if fading
+                   (let* ((xf-st (xf/step-subst-regions st (bankspec-active b) (bankspec-target b)
+                                                        (bank-xf-active-state b) (bank-xf-target-state b)))
+                          (rb (match (ev/eval-step k xf-st sl1 pr)
+                                ((res/Err m) (error (cat "audio_rt.sched: xf step " (str si) " failed: " m)))
+                                ((res/Ok r) r))))
+                     (cons (ev/run-slab rb) (blend-step-outs oa (ev/run-outs rb) prog fl 0 (ir/step-outs st) (map))))
+                   (cons sl1 oa)))
+               (sl2 (car sb-pr))
+               (outs-f (cdr sb-pr))
+               (sl3 (if (fx<= hw 0) sl2
+                      (let* ((sh (bank-xf-hist-region b))
+                             (hv (ev/slab-get sl2 sh)))
+                        (if (null hv) sl2 (ev/slab-put sl2 sh (write-hist-frame hv hw hp 0 ins))))))
+               (hp1 (if (fx<= hw 0) 0 (fxand (fx+ hp 1) (fx- hw 1))))
+               (prog1 (if fading (fx+ prog 1) 0))
+               (br1 (make-bankrt hp1 fading prog1 (bankrt-has-pending br))))
+          (cons (cons sl3 (map-put banks bid br1)) outs-f))
+        (cons (cons sl1 banks) oa))))
+
+  ;; Retire any bank crossfades that reached `prog >= fade_len`, starting queued pending bank if present (§5.5).
+  (def- retire-due-crossfades ((p Program) (bs (list BankSpec)) (st SchedState)) -> SchedState
+    (if (null bs) st
+      (let* ((b (car bs)) (fl (bankspec-fade-len b)) (bid (bankspec-id b)))
+        (if (fx<= fl 0)
+          (retire-due-crossfades p (cdr bs) st)
+          (let ((br (or (map-get (schedstate-banks st) bid) (make-bankrt 0 nil 0 nil))))
+            (if (and (bankrt-fading br) (fx>= (bankrt-prog br) fl))
+              (let* ((sa (bank-xf-active-state b))
+                     (sb (bank-xf-target-state b))
+                     (sl1 (copy-region (schedstate-slab st) (bankspec-target b) (bankspec-active b)))
+                     (sl2 (copy-region sl1 sb sa))
+                     (sl3 (reset-named-states p (list sb) sl2))
+                     (hp (bankrt-active br))
+                     (has-p (bankrt-has-pending br))
+                     (br-clr (make-bankrt hp nil 0 nil))
+                     (st1 (schedstate-with-banks (schedstate-with-slab st sl3)
+                                                 (map-put (schedstate-banks st) bid br-clr)))
+                     (st2 (if has-p (start-bank-crossfade p b (bankspec-pending b) st1) st1)))
+                (retire-due-crossfades p (cdr bs) st2))
+              (retire-due-crossfades p (cdr bs) st)))))))
 
   ;; Resolve a Wire from the current frame's kernel inputs and step outputs.
   (def- resolve-wire ((w Wire) (frame-ins (list ev/Val)) (step-outs (map i64 (map i64 ev/Val)))) -> ev/Val
@@ -1371,22 +1700,20 @@
     (if (null ws) (reverse acc)
       (resolve-wires (cdr ws) frame-ins step-outs (cons (resolve-wire (car ws) frame-ins step-outs) acc))))
 
-  ;; Run all `SKFrame` steps in order for one frame; returns `(slab . step-outputs-map)`.
+  ;; Run all `SKFrame` steps in order for one frame; returns `((slab . banks) . step-outputs-map)`.
   (def- run-frame-steps ((p Program) (sts (list ir/Step)) (sws (list (list Wire))) (si i64)
                          (frame-ins (list ev/Val)) (cursors (map str i64)) (sl ev/Slab)
-                         (souts (map i64 (map i64 ev/Val)))) -> (pair ev/Slab (map i64 (map i64 ev/Val)))
-    (if (null sts) (cons sl souts)
+                         (banks (map i64 BankRt)) (souts (map i64 (map i64 ev/Val))))
+      -> (pair (pair ev/Slab (map i64 BankRt)) (map i64 (map i64 ev/Val)))
+    (if (null sts) (cons (cons sl banks) souts)
       (let ((st (car sts)))
         (match (ir/step-kind st)
           ((ir/SKFrame)
            (let* ((ins (resolve-wires (car sws) frame-ins souts nil))
-                  (pr (ev/make-prims ins nil cursors)))
-             (match (ev/eval-step (program-kernel p) st sl pr)
-               ((res/Err m) (error (cat "audio_rt.sched: frame step " (str si) " failed: " m)))
-               ((res/Ok r)
-                (run-frame-steps p (cdr sts) (cdr sws) (fx+ si 1) frame-ins cursors (ev/run-slab r)
-                                 (map-put souts si (ev/run-outs r)))))))
-          (_ (run-frame-steps p (cdr sts) (cdr sws) (fx+ si 1) frame-ins cursors sl souts))))))
+                  (r (run-one-frame-step p st si ins cursors sl banks)))
+             (run-frame-steps p (cdr sts) (cdr sws) (fx+ si 1) frame-ins cursors
+                              (car (car r)) (cdr (car r)) (map-put souts si (cdr r)))))
+          (_ (run-frame-steps p (cdr sts) (cdr sws) (fx+ si 1) frame-ins cursors sl banks souts))))))
 
   ;; Advance every delay cursor by 1 modulo its line's capacity.
   (def- advance-cursors ((k ir/Kernel) (ds (list DelaySpec)) (cs (map str i64))) -> (map str i64)
@@ -1490,13 +1817,17 @@
              (st1 (cdr au))
              (fins (frame-inputs in-chans fr nil))
              (rf (run-frame-steps p (ir/kernel-steps (program-kernel p)) (program-step-wires p) 0
-                                  fins (schedstate-cursors st1) (schedstate-slab st1) (map)))
+                                  fins (schedstate-cursors st1) (schedstate-slab st1) (schedstate-banks st1) (map)))
              (fouts (frame-outputs (program-out-wires p) fins (cdr rf) nil))
              (cs1 (advance-cursors (program-kernel p) (program-delays p) (schedstate-cursors st1)))
-             (st2 (schedstate-with-cursors (schedstate-with-slab st1 (car rf)) cs1))
-             (st3 (step-periodic p (ir/kernel-steps (program-kernel p)) (program-step-wires p) 0
-                                 fins (cdr rf) st2)))
-        (run-frames p in-chans (fx+ fr 1) frames us1 st3 (push-outs out-accs fouts nil)))))
+             (st2 (schedstate-with-banks
+                    (schedstate-with-cursors (schedstate-with-slab st1 (car (car rf))) cs1)
+                    (cdr (car rf))))
+             ;; Phase 2 order matches `AdspModel.lean.in`: crossfade retirements FIRST, then due periodic steps.
+             (st3 (retire-due-crossfades p (program-banks p) st2))
+             (st4 (step-periodic p (ir/kernel-steps (program-kernel p)) (program-step-wires p) 0
+                                 fins (cdr rf) st3)))
+        (run-frames p in-chans (fx+ fr 1) frames us1 st4 (push-outs out-accs fouts nil)))))
 
   ;; True when every channel buffer in `chans` has length >= `frames`.
   (def- chans-len-ok ((chans (list (list f64))) (frames i64)) -> bool

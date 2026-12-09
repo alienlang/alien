@@ -2645,18 +2645,22 @@ func xaAirFmtFnExtraAttrs(xs any, acc any) any {
 		return reverse(acc)
 	} else {
 		x := alHead(xs)
-		return xaAirFmtFnExtraAttrs(
-			alTail(xs),
-			alCons(func() any {
-				if stringp(x) {
-					return xaAirSymRepr(x)
-				} else if (pairp(x) && alEqual(alHead(x), "wproof-body")) {
-					return xaAirWproofFmtBody(x)
-				} else {
-					return xaStdFormatSexp(x)
-				}
-			}(), acc),
-		)
+		if alEqual(x, "mod-local") {
+			return xaAirFmtFnExtraAttrs(alTail(xs), acc)
+		} else {
+			return xaAirFmtFnExtraAttrs(
+				alTail(xs),
+				alCons(func() any {
+					if stringp(x) {
+						return xaAirSymRepr(x)
+					} else if (pairp(x) && alEqual(alHead(x), "wproof-body")) {
+						return xaAirWproofFmtBody(x)
+					} else {
+						return xaStdFormatSexp(x)
+					}
+				}(), acc),
+			)
+		}
 	}
 }
 
