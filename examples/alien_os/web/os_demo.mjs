@@ -420,15 +420,15 @@ function capstoneNodes(doc, st) {
       pill(doc, "pill-info", `Space-${txt(cs.space_epoch)}`),
       pill(doc, cs.dom_hwm > 1 ? "pill-bad" : "pill-ok", `hwm=${txt(cs.dom_hwm)}`),
       txt(cs.dom_sinks),
-      strong(doc, cs.cow_count),
+      strong(doc, txt(cs.cow_count)),
     ]]),
     title(doc, "One-Shot Owner-Bound Cap32 Handles (AOSD1)"),
     hs.length === 0
-      ? el(doc, "div", "empty-note", "No Cap32 handles minted yet. Run 'cap consent sunset 450'.")
+      ? el(doc, "div", "empty-note", "No Cap32 handles minted yet. Run 'cap consent sunset 450' (simulated 400 ms Root-11 quiet interval).")
       : table(doc, ["Handle", "File", "Class", "Owner", "Gen/Ep", "State"], hs.map((h) => [
         strong(doc, h?.id), txt(h?.file), pill(doc, h?.cls > 1 ? "pill-bad" : "pill-ok", `cls=${txt(h?.cls)}`),
         txt(h?.owner), `${txt(h?.gen)}/${txt(h?.epoch)}`,
-        pill(doc, h?.state === "live" ? "pill-ok" : "pill-warn", h?.state),
+        pill(doc, h?.state === "live" ? "pill-ok" : "pill-warn", txt(h?.state)),
       ])),
     title(doc, "Space-3 CoW export.log (AOSRCPT1 Receipts)"),
     exps.length === 0
