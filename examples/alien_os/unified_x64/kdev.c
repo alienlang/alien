@@ -885,8 +885,7 @@ int capstone_gpu_boot_init(void) {
 i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 rh, u64 buf_va, u64 timeout_ms) {
     if (!gpu_up || __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
     if (!gpu_lock_acquire(timeout_ms)) {
-        __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
-        return AOS_EIO;
+        return __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE) ? AOS_EIO : AOS_EBUSY;
     }
     u8 *dst_base = (u8 *)(uintptr_t)(band == 0 ? G_DMA_GPU_FB : G_DMA_GPU_OVL);
     u64 row_bytes = (u64)rw * 4ull;
@@ -929,7 +928,9 @@ i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 r
 
 i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
     if (!gpu_up || __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
-    if (!gpu_lock_acquire(timeout_ms)) {
+    /* Wait > 2 * 500 ms max legitimate hold before latching permanent display quarantine on lock contention. */
+    u64 lock_ms = timeout_ms > 1100ull ? timeout_ms : 1100ull;
+    if (!gpu_lock_acquire(lock_ms)) {
         __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
         return AOS_EIO;
     }
@@ -1028,7 +1029,7 @@ int capstone_inp_arm_wait(unsigned d, void *out32) {
     u64 srf = spin_lock_irqsave(&sched_lock);
     u32 stv = g32(st, ST_DOM(d) + D_STATE);
     if (stv == DS_RUNNING || stv == DS_RUNNABLE) {
-        doms[d].inp_wait = 1;
+        __atomic_store_n(&doms[d].inp_wait, 1, __ATOMIC_RELEASE);
         sched_set(st, ST_LEN, d, DS_BLOCKED);
     }
     spin_unlock_irqrestore(&sched_lock, srf);
@@ -1039,5 +1040,12 @@ int capstone_inp_arm_wait(unsigned d, void *out32) {
 void capstone_inp_clear_waiter(unsigned d) {
     u64 rf = spin_lock_irqsave(&inp_lock);
     if (inp_waiter_slot == (int)d) inp_waiter_slot = -1;
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    if (d < ST_ND) {
+        __atomic_store_n(&doms[d].inp_wait, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&doms[d].inp_deadline_ns, 0ull, __ATOMIC_RELEASE);
+        doms[d].inp_restarted = 0;
+    }
+    spin_unlock_irqrestore(&sched_lock, srf);
     spin_unlock_irqrestore(&inp_lock, rf);
 }

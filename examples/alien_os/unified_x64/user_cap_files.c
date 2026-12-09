@@ -845,9 +845,21 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             continue;
         }
 
+        u32 src_dom = (u32)(rdx >> 32);
+
         if (op == OP_FS_STAT) {
+            if (plen < 12u) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             u64 sid = u_g64(pl, 0);
             u16 path_len = u_g16(pl, 8);
+            if (sid == 2ull) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             struct fs_obj *o = (12u + path_len == plen) ? find_obj(sid, pl + 12, path_len) : 0;
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
             if (!o) {
@@ -863,12 +875,15 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             continue;
         }
 
-        u32 src_dom = (u32)(rdx >> 32);
-
         if (op == OP_FS_READ) {
+            if (plen < 12u) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             u64 sid = u_g64(pl, 0);
             u16 path_len = u_g16(pl, 8);
-            if (sid == 2ull && (src_dom == DOM_DISPLAY || src_dom == DOM_ALIEN_PIC)) {
+            if (sid == 2ull) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);
                 send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
@@ -895,7 +910,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             }
             u64 sid = u_g64(pl, 0);
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
-            if (sid == 2ull && (src_dom == DOM_DISPLAY || src_dom == DOM_ALIEN_PIC)) {
+            if (sid == 2ull) {
                 send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
@@ -982,9 +997,13 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             u_memcpy(mreq, pl, sizeof *mreq);
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
 
+            if (mreq->space_id != 2ull) {
+                send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             struct fs_obj *found = 0;
             for (u32 i = 0; i < MAX_OBJS; ++i) {
-                if (g_objs[i].used && g_objs[i].space_id == mreq->space_id && g_objs[i].obj_id == mreq->obj_id) {
+                if (g_objs[i].used && g_objs[i].space_id == 2ull && g_objs[i].obj_id == mreq->obj_id) {
                     found = &g_objs[i];
                     break;
                 }
