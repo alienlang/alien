@@ -564,9 +564,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienDW Optimizer & GPU Layout:**
   - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
   - **Files:** 1
-  - **Public Theorems:** 148
-  - **Total Theorems:** 155
-  - **Make Target / Notes:** `make verify-dw` (via `verify-domains`; 148 `#print axioms`-audited)
+  - **Public Theorems:** 150
+  - **Total Theorems:** 159
+  - **Make Target / Notes:** `make verify-dw` (via `verify-domains`; 150 `#print axioms`-audited)
 - **AlienOS Layer-0 Microkernel:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`)
   - **Files:** 6
