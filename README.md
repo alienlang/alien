@@ -518,10 +518,10 @@ fun view(s: State): Any? {
   - **1.05x-3.70x** faster Llama-3 8B inference on 4xA100 TP2/TP4
   - **1.005x** on 16-layer DP4 FSDP training on 4xA100
   - Parity-verified GPT pre-training faster than PyTorch 2.17 (**1.007x**) and JAX 0.12.1 (**1.057x**; BF16 parity in progress, [results](bench/ml/results_a100_train.json))
-- **Multimodal A100-80GB inference (beats PyTorch `torch.compile`, 0 PyTorch wins; [results](bench/ml/results_a100_multimodal_oss.json)):**
-  - **11.6x-22.7x** faster Whisper Large v3 (`1.55B`, BF16)
-  - **1.14x-1.76x** faster Qwen3-VL-8B ViT (`224x224` through `1024x1024`)
-  - **1.04x-1.17x** faster Flux.1-Schnell (`12B`, `512` and `1024` end-to-end)
+- **Multimodal & tabular A100 GPU kernels (0 PyTorch wins):**
+  - Multimodal (`BF16` vs PyTorch `torch.compile`; [results](bench/ml/results_a100_multimodal_oss.json)): Whisper Large v3 (`1.55B`, **11.6x-22.7x**), Qwen3-VL-8B ViT (**1.14x-1.76x**), and Flux.1-Schnell (`12B`, **1.04x-1.17x**)
+  - Fused GPU `PLE` & atom indicators (A100-40GB, `B=4096`; [results](bench/ml/results_a100_tabular.json)): **3.36x** (`FP32`, `153.7 us`), **7.44x** (`BF16`, `115.6 us`), and **6.99x** (`BF16` + atoms, `125.3 us`) faster than PyTorch 2.8 Eager
+  - `Flash-NODE` & `NODE` oblivious decision trees (A100-40GB, 1 CUDA Graph; [results](bench/ml/results_a100_tabular.json)): **3.77x-6.36x** faster per step (`622.9-1,150.9 us` vs `3,964-4,598 us` PyTorch 2.8 Eager)
 - **CPU LLM serving & training:**
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
   - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU

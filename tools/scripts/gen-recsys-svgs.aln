@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys SVG charts from bench/ml/results_a100_recsys.json.
+;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys & Tabular SVG charts.
 ;;;
 ;;; Emits 8 responsive 386x416 Light/Dark panel SVGs under docs/assets/bench/ml-recsys-{1..4}-{light,dark}.svg
-;;; matching the exact typography, palette, and iPhone 13 readability floor of update-bench-docs.aln.
-;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSON.
+;;; from bench/ml/results_a100_recsys.json and (when present) 4 responsive 386x330 Light/Dark panel SVGs under
+;;; docs/assets/bench/ml-tabular-{1..2}-{light,dark}.svg from bench/ml/results_a100_tabular.json.
+;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSONs.
 
 (import str :as s)
 (import sjson :as j)
@@ -54,7 +55,10 @@
     (let* ((r (car rows))
            (a (f64 (at r 1)))
            (p (f64 (at r 2)))
-           (sp (if (f64> a 0.0) (f64/ p a) 0.0))
+           (_ (if (not (and (f64> a 0.0) (f64> p 0.0)))
+                (error (cat "non-positive latency in chart row: " (str (at r 0))))
+                nil))
+           (sp (f64/ p a))
            (mn2 (if (or (not (f64> mn 0.0)) (f64< sp mn)) sp mn))
            (mx2 (if (f64> sp mx) sp mx))
            (low (if (f64< a p) a p))
@@ -82,39 +86,116 @@
       "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"" wa "\" height=\"7.5\" rx=\"3.5\" fill=\"#0f766e\"/>\n"
       "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" wb "\" height=\"7.5\" rx=\"3.5\" fill=\"#d97706\"/>\n")))
 
-;; Emits all rows starting at y0 with stride 43.5px.
-(def- emit-rows ((rows (list any)) (mx f64) (y f64) (acc (list str))) -> str
+;; Emits all rows starting at y0 with configurable row stride.
+(def- emit-rows-s ((rows (list any)) (mx f64) (y f64) (stride f64) (acc (list str))) -> str
   (if (null rows)
     (bytes-concat (reverse acc))
     (let ((r (car rows)))
-      (emit-rows (cdr rows) mx (f64+ y 43.5)
-                 (cons (emit-row (at r 0) (at r 1) (at r 2) mx y) acc)))))
+      (emit-rows-s (cdr rows) mx (f64+ y stride) stride
+                   (cons (emit-row (at r 0) (at r 1) (at r 2) mx y) acc)))))
 
-;; Renders a complete 386x416 Light-mode panel SVG matching docs/assets/bench/ml-a100-*.svg.
-(def- render-panel ((title str) (desc str) (rows (list any)) (b1 str) (b2 str)) -> str
-  (let ((mx (max-row rows 1.0)))
+;; Renders a complete Light-mode panel SVG with configurable height, row stride, and legend subtitle.
+(def- render-panel-h ((title str) (desc str) (legend str) (rows (list any)) (b1 str) (b2 str)
+                      (h i64) (stride f64)) -> str
+  (let* ((mx (max-row rows 1.0))
+         (hs (str h))
+         (ch (fmt-us (f64 (fx- h 4))))
+         (by (f64 (fx- h 64)))
+         (bys (fmt-us by))
+         (bt1 (fmt-us (f64+ by 19.5)))
+         (bt2 (fmt-us (f64+ by 37.5))))
     (cat
-      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 416\" width=\"390\" height=\"416\" role=\"img\" aria-label=\"" title "\">\n"
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " hs "\" width=\"390\" height=\"" hs "\" role=\"img\" aria-label=\"" title "\">\n"
       "  <title>" title "</title>\n"
       "  <desc>" desc "</desc>\n"
       "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
-      "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"412.0\" rx=\"10\" fill=\"#f6f8fa\" stroke=\"#d0d7de\" stroke-width=\"1\"/>\n"
+      "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" ch "\" rx=\"10\" fill=\"#f6f8fa\" stroke=\"#d0d7de\" stroke-width=\"1\"/>\n"
       "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"#1f2328\">" title "</text>\n"
-      "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"#57606a\">Teal: Alien-ML · Amber: Best PyTorch</text>\n"
+      "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"#57606a\">" legend "</text>\n"
       "  <text x=\"16.0\" y=\"65.0\" font-size=\"13.5\" fill=\"#57606a\">Lower is better (median us)</text>\n"
-      (emit-rows rows mx 89.0 nil)
-      "  <rect x=\"16.0\" y=\"352.0\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\"#ccfbf1\" stroke=\"#5eead4\" stroke-width=\"0.9\"/>\n"
-      "  <text x=\"193.0\" y=\"371.5\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b1 "</text>\n"
-      "  <text x=\"193.0\" y=\"389.5\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b2 "</text>\n"
+      (emit-rows-s rows mx 89.0 stride nil)
+      "  <rect x=\"16.0\" y=\"" bys "\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\"#ccfbf1\" stroke=\"#5eead4\" stroke-width=\"0.9\"/>\n"
+      "  <text x=\"193.0\" y=\"" bt1 "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b1 "</text>\n"
+      "  <text x=\"193.0\" y=\"" bt2 "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b2 "</text>\n"
       "</svg>\n")))
+
+;; Renders a complete 386x416 Light-mode panel SVG matching docs/assets/bench/ml-a100-*.svg.
+(def- render-panel ((title str) (desc str) (rows (list any)) (b1 str) (b2 str)) -> str
+  (render-panel-h title desc "Teal: Alien-ML · Amber: Best PyTorch" rows b1 b2 416 43.5))
+
+;; Indexes a JSON array of maps by string key-field -> object map, failing closed on bad rows.
+(def- index-by ((arr any) (key-field str) (i i64) (n i64) (acc (map str any))) -> (map str any)
+  (if (fx>= i n)
+    acc
+    (let ((obj (at arr i)))
+      (if (not (mapp obj))
+        (error (cat "expected object element at index " (str i) " for key '" key-field "'"))
+        (let ((nm (get obj key-field)))
+          (if (not (stringp nm))
+            (error (cat "missing string '" key-field "' at index " (str i)))
+            (index-by arr key-field (fx+ i 1) n (put acc nm obj))))))))
+
+;; Extracts a strictly positive finite f64 from field key of a cell map, failing closed otherwise.
+(def- pos-num ((o any) (cell str) (key str)) -> f64
+  (let ((v (get o key)))
+    (if (not (or (integerp v) (f64p v)))
+      (error (cat "missing or non-numeric field '" key "' in cell '" cell "'"))
+      (let ((x (f64 v)))
+        (if (not (f64> x 0.0))
+          (error (cat "non-positive field '" key "' in cell '" cell "'"))
+          x)))))
+
+;; Extracts #(label alien_us pytorch_us) from a tabular cell map with explicit keys.
+(def- pick-tab ((m (map str any)) (cell str) (label str) (ak str) (pk str)) -> any
+  (let ((o (get m cell)))
+    (if (not (mapp o))
+      (error (cat "missing cell in results_a100_tabular.json: " cell))
+      (vec label (pos-num o cell ak) (pos-num o cell pk)))))
+
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_tabular.json when present.
+(def- build-tabular-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((tpath (sh/path-join root "bench/ml/results_a100_tabular.json")))
+    (if (not (sh/file-p tpath))
+      nil
+      (let* ((dec (j/decode (read-file tpath)))
+             (doc (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))
+                    (cdr dec)
+                    (error "bad JSON object in results_a100_tabular.json")))
+             (rarr (get doc "rows"))
+             (_ (if (not (vecp rarr))
+                  (error "missing or non-array 'rows' in results_a100_tabular.json")
+                  nil))
+             (tm (index-by rarr "cell" 0 (len rarr) (map)))
+             (rows-ple (list (pick-tab tm "ple_f32_b4096_d128_k8" "PLE FP32 (K=8)" "total_us" "pt_eager_total_us")
+                             (pick-tab tm "ple_bf16_b4096_d128_k8" "PLE BF16 (K=8)" "total_us" "pt_eager_total_us")
+                             (pick-tab tm "ple_atoms_bf16_b4096_d128_k8" "PLE+Atoms BF16" "total_us" "pt_eager_total_us")))
+             (rows-node (list (pick-tab tm "flash_node_f32_m160_d6_adamw" "Flash-NODE F32" "step_us" "pt_eager_step_us")
+                              (pick-tab tm "flash_node_tf32_m160_d6_adamw" "Flash-NODE TF32" "step_us" "pt_eager_step_us")
+                              (pick-tab tm "flash_node_bf16_m160_d6" "Flash-NODE BF16" "step_us" "pt_eager_step_us")
+                              (pick-tab tm "node_bf16_b4096_m128_d6_c8" "NODE BF16 B=4096" "step_us" "pt_eager_step_us")))
+             (sp (rows-stats rows-ple 0.0 0.0 0 0 0))
+             (sn (rows-stats rows-node 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 Eager")
+             (tp1 (render-panel-h
+                    "A100-40GB: Fused GPU PLE (us)"
+                    "Alien-ML CUDA Graph vs PyTorch 2.8 Eager fused PLE and atom indicators fwd+bwd latency."
+                    leg rows-ple
+                    (cat (fmt-x (at sp 0)) "-" (fmt-x (at sp 1)) " faster (" (fmt-wtl sp) ")")
+                    "B=4096, D_in=128 (fwd + bwd, CUDA Graph)"
+                    330 44.5))
+             (tp2 (render-panel-h
+                    "A100-40GB: Flash-NODE Trees (us)"
+                    "Alien-ML CUDA Graph vs PyTorch 2.8 Eager fused oblivious decision tree step latency."
+                    leg rows-node
+                    (cat (fmt-x (at sn 0)) "-" (fmt-x (at sn 1)) " faster (" (fmt-wtl sn) ")")
+                    "1 CUDA Graph (F32/TF32 incl. AdamW)"
+                    330 44.5)))
+        (append (bresp/emit-pair bdir "ml-tabular-1" tp1)
+                (bresp/emit-pair bdir "ml-tabular-2" tp2))))))
 
 ;; Converts a JSON array of result objects into a name -> object map.
 (def- index-rows ((arr any) (i i64) (n i64) (acc (map str any))) -> (map str any)
-  (if (fx>= i n)
-    acc
-    (let* ((obj (at arr i))
-           (nm (get obj "name")))
-      (index-rows arr (fx+ i 1) n (put acc nm obj)))))
+  (index-by arr "name" i n acc))
 
 ;; Extracts #(label alien_us pytorch_us) from an indexed map using pt-key.
 (def- pick ((m (map str any)) (name str) (label str) (pt-key str)) -> any
@@ -184,89 +265,99 @@
     ((equal (car argv) key) (car (cdr argv)))
     (t (flag-or (cdr argv) key dflt))))
 
-;; Reads bench/ml/results_a100_recsys.json and writes (or --check verifies) the 8 RecSys panel SVGs.
+;; Builds 8 Light/Dark 386x416 RecSys panel SVGs from bench/ml/results_a100_recsys.json when present.
+(def- build-recsys-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((jpath (sh/path-join root "bench/ml/results_a100_recsys.json")))
+    (if (not (sh/file-p jpath))
+      nil
+      (let* ((dec (j/decode (read-file jpath)))
+             (doc (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))
+                    (cdr dec)
+                    (error "bad JSON in results_a100_recsys.json")))
+             (iarr (get doc "interleaved_plan_results"))
+             (farr (get doc "fused_recsys_results"))
+             (summ (get doc "summary"))
+             (par-ok (get summ "all_parity_pass"))
+             (im (index-rows iarr 0 (len iarr) (map)))
+             (fm (index-rows farr 0 (len farr) (map)))
+             (rows1 (list (pick fm "dlrm_b4096_infer_bf16" "DLRM B=4096 BF16" "pytorch_best_us")
+                          (pick fm "dcnv2_b4096_d512_l4_infer_bf16" "DCN-V2 L4 BF16" "pytorch_best_us")
+                          (pick fm "mmoe_b4096_e8_t4_infer_bf16" "MMoE E8 T4 BF16" "pytorch_best_us")
+                          (pick fm "hstu_jagged_b64_s128_l4_infer_bf16" "Jagged HSTU L4 BF16" "pytorch_best_us")
+                          (pick fm "sparse_moe_t4096_e8_k2_infer_bf16" "Sparse MoE E8 K2" "pytorch_best_us")
+                          (pick im "dlrm_b256_infer_int8" "DLRM B=256 INT8" "best_pytorch_us")))
+             (rows2 (list (pick fm "dlrm_b4096_train_bf16" "DLRM B=4096 BF16" "pytorch_best_us")
+                          (pick fm "dlrm_b4096_train_f32" "DLRM B=4096 FP32" "pytorch_best_us")
+                          (pick fm "dcnv2_b4096_d512_l4_train_bf16" "DCN-V2 L4 BF16" "pytorch_best_us")
+                          (pick fm "mmoe_b4096_e8_t4_train_bf16" "MMoE E8 T4 BF16" "pytorch_best_us")
+                          (pick im "dlrm_b256_train_step" "DLRM B=256 Adagrad*" "best_pytorch_us")
+                          (pick im "hstu_b64_s128_train_step" "HSTU B=64 S=128" "best_pytorch_us")))
+             (rows3 (list (pick fm "seq_colsum_bf16" "colsum BF16" "pytorch_best_us")
+                          (pick fm "seq_ln_dwdb_bf16" "ln_dwdb BF16" "pytorch_best_us")
+                          (pick fm "seq_ln_fwd_bf16" "ln_fwd BF16" "pytorch_best_us")
+                          (pick fm "seq_bar_silu_bf16" "bar_silu BF16" "pytorch_best_us")
+                          (pick fm "seq_ams_silu_bf16" "ams_silu BF16" "pytorch_best_us")
+                          (pick fm "seq_colsum_f16" "colsum F16" "pytorch_best_us")))
+             (rows4 (list (pick im "dlrm_b32_infer_f32" "DLRM B=32 FP32" "best_pytorch_us")
+                          (pick im "dlrm_b32_infer_int8" "DLRM B=32 INT8" "best_pytorch_us")
+                          (pick im "dlrm_b32_train_step" "DLRM B=32 Train*" "best_pytorch_us")
+                          (pick im "dlrm_b256_infer_f32" "DLRM B=256 FP32" "best_pytorch_us")
+                          (pick im "hstu_b16_s32_infer" "HSTU B=16 S=32" "best_pytorch_us")
+                          (pick im "hstu_b64_s128_infer" "HSTU B=64 S=128" "best_pytorch_us")))
+             (s1 (rows-stats rows1 0.0 0.0 0 0 0))
+             (s2 (rows-stats rows2 0.0 0.0 0 0 0))
+             (seq-all (collect-fam farr 0 (len farr) "seq_ops" "pytorch_best_us" nil))
+             (s3 (rows-stats seq-all 0.0 0.0 0 0 0))
+             (int-all (collect-fam iarr 0 (len iarr) "" "best_pytorch_us" nil))
+             (s4 (rows-stats int-all 0.0 0.0 0 0 0))
+             (n-int (len iarr))
+             (n-eag (count-eager-only iarr 0 n-int 0))
+             (n-tot (fx+ n-int (len farr)))
+             (n-par (fx+ (count-parity-pass iarr 0 n-int 0)
+                         (count-parity-pass farr 0 (len farr) 0)))
+             (par-txt (if (and par-ok (fx= n-par n-tot))
+                        (cat "Live PyTorch parity PASS (" (str n-par) "/" (str n-tot) ")")
+                        (cat "Parity check FAILED (" (str n-par) "/" (str n-tot) ")")))
+             (p1 (render-panel
+                   "A100-40GB: RecSys Infer (us)"
+                   "Alien-ML vs best-of-6 PyTorch A100-40GB RecSys inference latency in microseconds."
+                   rows1
+                   (cat (fmt-x (at s1 0)) "-" (fmt-x (at s1 1)) " vs best PyTorch (" (fmt-wtl s1) ")")
+                   par-txt))
+             (p2 (render-panel
+                   "A100-40GB: RecSys Train (us)"
+                   "Alien-ML vs best-of-6 PyTorch A100-40GB RecSys training step latency in microseconds."
+                   rows2
+                   (cat (fmt-x (at s2 0)) "-" (fmt-x (at s2 1)) " (" (fmt-wtl s2) ")")
+                   "*DLRM B=256 Adagrad vs PyTorch eager"))
+             (p3 (render-panel
+                   "A100-40GB: 16-Bit Seq Ops (us)"
+                   "Alien-ML static CUDA Graph vs best-of-6 PyTorch 16-bit sequence ops at [65536, 384]."
+                   rows3
+                   (cat (fmt-x (at s3 0)) "-" (fmt-x (at s3 1)) " vs best PyTorch")
+                   (cat (str (at s3 2)) "W / " (str (at s3 3)) "T / " (str (at s3 4)) "L across 10 ops")))
+             (p4 (render-panel
+                   "A100-40GB: Interleaved PLAN_RUN"
+                   "Alien-ML PLAN_RUN vs best-of-6 PyTorch interleaved RecSys latency."
+                   rows4
+                   (cat (fmt-x (at s4 0)) "-" (fmt-x (at s4 1)) " (" (fmt-wtl s4) ")")
+                   (cat (str (fx- n-int n-eag)) " vs best-of-6, " (str n-eag) " vs eager (*)"))))
+        (append (bresp/emit-pair bdir "ml-recsys-1" p1)
+                (append (bresp/emit-pair bdir "ml-recsys-2" p2)
+                        (append (bresp/emit-pair bdir "ml-recsys-3" p3)
+                                (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
+
+;; Reads A100 RecSys/Tabular JSONs and writes (or --check verifies) the 8 RecSys + 4 Tabular SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
          (root (flag-or argv "--root" "."))
-         (jpath (sh/path-join root "bench/ml/results_a100_recsys.json"))
-         (dec (j/decode (read-file jpath)))
-         (doc (if (and (pairp dec) (eq (car dec) 'ok)) (cdr dec) (error "bad JSON in results_a100_recsys.json")))
-         (iarr (get doc "interleaved_plan_results"))
-         (farr (get doc "fused_recsys_results"))
-         (summ (get doc "summary"))
-         (par-ok (get summ "all_parity_pass"))
-         (im (index-rows iarr 0 (len iarr) (map)))
-         (fm (index-rows farr 0 (len farr) (map)))
-         (rows1 (list (pick fm "dlrm_b4096_infer_bf16" "DLRM B=4096 BF16" "pytorch_best_us")
-                      (pick fm "dcnv2_b4096_d512_l4_infer_bf16" "DCN-V2 L4 BF16" "pytorch_best_us")
-                      (pick fm "mmoe_b4096_e8_t4_infer_bf16" "MMoE E8 T4 BF16" "pytorch_best_us")
-                      (pick fm "hstu_jagged_b64_s128_l4_infer_bf16" "Jagged HSTU L4 BF16" "pytorch_best_us")
-                      (pick fm "sparse_moe_t4096_e8_k2_infer_bf16" "Sparse MoE E8 K2" "pytorch_best_us")
-                      (pick im "dlrm_b256_infer_int8" "DLRM B=256 INT8" "best_pytorch_us")))
-         (rows2 (list (pick fm "dlrm_b4096_train_bf16" "DLRM B=4096 BF16" "pytorch_best_us")
-                      (pick fm "dlrm_b4096_train_f32" "DLRM B=4096 FP32" "pytorch_best_us")
-                      (pick fm "dcnv2_b4096_d512_l4_train_bf16" "DCN-V2 L4 BF16" "pytorch_best_us")
-                      (pick fm "mmoe_b4096_e8_t4_train_bf16" "MMoE E8 T4 BF16" "pytorch_best_us")
-                      (pick im "dlrm_b256_train_step" "DLRM B=256 Adagrad*" "best_pytorch_us")
-                      (pick im "hstu_b64_s128_train_step" "HSTU B=64 S=128" "best_pytorch_us")))
-         (rows3 (list (pick fm "seq_colsum_bf16" "colsum BF16" "pytorch_best_us")
-                      (pick fm "seq_ln_dwdb_bf16" "ln_dwdb BF16" "pytorch_best_us")
-                      (pick fm "seq_ln_fwd_bf16" "ln_fwd BF16" "pytorch_best_us")
-                      (pick fm "seq_bar_silu_bf16" "bar_silu BF16" "pytorch_best_us")
-                      (pick fm "seq_ams_silu_bf16" "ams_silu BF16" "pytorch_best_us")
-                      (pick fm "seq_colsum_f16" "colsum F16" "pytorch_best_us")))
-         (rows4 (list (pick im "dlrm_b32_infer_f32" "DLRM B=32 FP32" "best_pytorch_us")
-                      (pick im "dlrm_b32_infer_int8" "DLRM B=32 INT8" "best_pytorch_us")
-                      (pick im "dlrm_b32_train_step" "DLRM B=32 Train*" "best_pytorch_us")
-                      (pick im "dlrm_b256_infer_f32" "DLRM B=256 FP32" "best_pytorch_us")
-                      (pick im "hstu_b16_s32_infer" "HSTU B=16 S=32" "best_pytorch_us")
-                      (pick im "hstu_b64_s128_infer" "HSTU B=64 S=128" "best_pytorch_us")))
-         (s1 (rows-stats rows1 0.0 0.0 0 0 0))
-         (s2 (rows-stats rows2 0.0 0.0 0 0 0))
-         (seq-all (collect-fam farr 0 (len farr) "seq_ops" "pytorch_best_us" nil))
-         (s3 (rows-stats seq-all 0.0 0.0 0 0 0))
-         (int-all (collect-fam iarr 0 (len iarr) "" "best_pytorch_us" nil))
-         (s4 (rows-stats int-all 0.0 0.0 0 0 0))
-         (n-int (len iarr))
-         (n-eag (count-eager-only iarr 0 n-int 0))
-         (n-tot (fx+ n-int (len farr)))
-         (n-par (fx+ (count-parity-pass iarr 0 n-int 0)
-                     (count-parity-pass farr 0 (len farr) 0)))
-         (par-txt (if (and par-ok (fx= n-par n-tot))
-                    (cat "Live PyTorch parity PASS (" (str n-par) "/" (str n-tot) ")")
-                    (cat "Parity check FAILED (" (str n-par) "/" (str n-tot) ")")))
-         (p1 (render-panel
-               "A100-40GB: RecSys Infer (us)"
-               "Alien-ML vs best-of-6 PyTorch A100-40GB RecSys inference latency in microseconds."
-               rows1
-               (cat (fmt-x (at s1 0)) "-" (fmt-x (at s1 1)) " vs best PyTorch (" (fmt-wtl s1) ")")
-               par-txt))
-         (p2 (render-panel
-               "A100-40GB: RecSys Train (us)"
-               "Alien-ML vs best-of-6 PyTorch A100-40GB RecSys training step latency in microseconds."
-               rows2
-               (cat (fmt-x (at s2 0)) "-" (fmt-x (at s2 1)) " (" (fmt-wtl s2) ")")
-               "*DLRM B=256 Adagrad vs PyTorch eager"))
-         (p3 (render-panel
-               "A100-40GB: 16-Bit Seq Ops (us)"
-               "Alien-ML static CUDA Graph vs best-of-6 PyTorch 16-bit sequence ops at [65536, 384]."
-               rows3
-               (cat (fmt-x (at s3 0)) "-" (fmt-x (at s3 1)) " vs best PyTorch")
-               (cat (str (at s3 2)) "W / " (str (at s3 3)) "T / " (str (at s3 4)) "L across 10 ops")))
-         (p4 (render-panel
-               "A100-40GB: Interleaved PLAN_RUN"
-               "Alien-ML PLAN_RUN vs best-of-6 PyTorch interleaved RecSys latency."
-               rows4
-               (cat (fmt-x (at s4 0)) "-" (fmt-x (at s4 1)) " (" (fmt-wtl s4) ")")
-               (cat (str (fx- n-int n-eag)) " vs best-of-6, " (str n-eag) " vs eager (*)")))
          (bdir (sh/path-join root "docs/assets/bench"))
-         (pairs (append (bresp/emit-pair bdir "ml-recsys-1" p1)
-                        (append (bresp/emit-pair bdir "ml-recsys-2" p2)
-                                (append (bresp/emit-pair bdir "ml-recsys-3" p3)
-                                        (bresp/emit-pair bdir "ml-recsys-4" p4))))))
+         (pairs (append (build-recsys-pairs root bdir)
+                        (build-tabular-pairs root bdir)))
+         (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
-             "[OK] All 8 A100 RecSys SVG charts are up to date."
-             "[OK] Generated 8 A100 RecSys Light/Dark SVG charts under docs/assets/bench/."))
+             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular SVG charts are up to date.")
+             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular Light/Dark SVG charts under docs/assets/bench/.")))
     0))
