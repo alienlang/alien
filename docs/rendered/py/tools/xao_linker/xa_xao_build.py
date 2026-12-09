@@ -370,7 +370,7 @@ def xal_unit_needs_mexp_p(src, pmset):
 def xal_xme_path_narrow(cache_dir: str, comp_key: str, idx: int, src_sha: str, types_sha: str, mac_sha: str, mods_sha: str) -> str:
     return xal_path_join(
         cache_dir,
-        ("xme_" + xal_sha256_multi_hex([comp_key, "xme5", str(idx), src_sha, types_sha, mac_sha, mods_sha]) + ".xme")
+        ("xme_" + xal_sha256_multi_hex([comp_key, "xme6", str(idx), src_sha, types_sha, mac_sha, mods_sha]) + ".xme")
     )
 
 # Index `(mname exps typs nullaries macs)` entries of `(xao-pre-mods (...))` into `lowercase-mname -> formatted-entry`.
@@ -538,7 +538,7 @@ def xal_xme_load_fstats(entries: list[Any], secret: str, idx: int, paths_rev: Xa
 
 # Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 def xal_upre_path(cache_dir: str, comp_key: str, idx: int, src_sha: str, may_mac: bool) -> str:
-    parts = ([comp_key, "xpu3", str(idx), src_sha] if al_truthy(may_mac) else [comp_key, "xpu3", src_sha])
+    parts = ([comp_key, "xpu4", str(idx), src_sha] if al_truthy(may_mac) else [comp_key, "xpu4", src_sha])
     return xal_path_join(cache_dir, ("xpu_" + xal_sha256_multi_hex(parts) + ".xpu"))
 
 # Validate and parse one cached `(xao-unit-pre types mods has-exp self-items need-full pub-defs ext-refs)` record.
@@ -698,13 +698,16 @@ def xal_upre_put_mod_pubs(ms, pub_set):
         exps = (head(tail(e)) if (pairp(e) and pairp(tail(e))) else None)
         return xal_upre_put_mod_pubs(tail(ms), (pub_set if al_num_eq(al_len(mnm), 0) else xal_upre_put_mod_exps(mnm, exps, pub_set)))
 
-# Insert `mnm/exp` entries for one module's export list into `pub-set`.
+# Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 def xal_upre_put_mod_exps(mnm: str, exps, pub_set):
     if (not pairp(exps)):
         return pub_set
     else:
         return xal_upre_put_mod_exps(mnm, tail(exps), (
-            map_put(pub_set, (mnm + "/" + string_downcase(head(exps))), True)
+            (
+                lambda q:
+                    map_put(map_put(pub_set, q, True), ("@t:" + q), True)
+            )((mnm + "/" + string_downcase(head(exps))))
             if stringp(head(exps))
             else pub_set
         ))
