@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 194 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -613,8 +613,7 @@ pub fn xa_air_m4b_merge_bclos(a: Val, b: Val) -> Val {
     xa_air_m4b_merge_bclos_loop(xa_append_fast(a, b), HashMap::new(), None)
 }
 
-/// Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
-/// (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
+/// Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
 pub fn xa_air_m4b_static_rt_roots() -> Val {
     vec![
         "rt_gc_run",
@@ -639,14 +638,11 @@ pub fn xa_air_m4b_static_rt_roots() -> Val {
         "rt_w1s_str_from_cstr",
         "rt_b_cons",
         "rt_b_reverse",
-        "rt_cstr_to_num",
-        "rt_b_f64",
         "rt_prim_oob",
         "rt_sb_stack_err",
         "rt_alloc",
         "rt_alloc_slow",
         "rt_rem_slot",
-        "rt_w2p_alloc_vec_nil",
         "rt_cli_env_telemetry",
         "rt_print_profile"
     ]
@@ -658,6 +654,7 @@ pub fn xa_air_m4b_generic_cli_roots() -> Val {
         "rt_b_format_sexp",
         "rt_b_string_to_number",
         "rt_b_number_to_string",
+        "rt_cstr_to_num",
         "rt_b_parse_lisp",
         "rt_cli_args_list",
         "rt_b_car",
@@ -673,9 +670,8 @@ pub fn xa_air_m4b_generic_cli_roots() -> Val {
     ]
 }
 
-/// Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
-pub fn xa_air_m4b_main_export_p(cmod: Val) -> Val {
-    let nm = "xa-cli-main";
+/// Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
+pub fn xa_air_m4b_export_p(cmod: Val, nm: Val) -> Val {
     if al_truthy(&(xa_sb_has_p(nm, xa_cmod_xcmfuns(cmod)))) {
         if al_truthy(&(xa_str_in_list_p(nm, xa_cmod_xcmfunord(cmod)))) {
             {
@@ -694,6 +690,20 @@ pub fn xa_air_m4b_main_export_p(cmod: Val) -> Val {
     }
 }
 
+/// Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
+pub fn xa_air_m4b_main_export_p(cmod: Val) -> Val {
+    xa_air_m4b_export_p(cmod, "xa-cli-main")
+}
+
+/// True when `cmod` exports both `--compile-daemon` hooks (`xa-daemon-prefix` and `xa-daemon-compile`).
+pub fn xa_air_m4b_daemon_export_p(cmod: Val) -> Val {
+    if al_truthy(&(xa_air_m4b_export_p(cmod, "xa-daemon-prefix"))) {
+        xa_air_m4b_export_p(cmod, "xa-daemon-compile")
+    } else {
+        None
+    }
+}
+
 /// Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 pub fn xa_air_m4b_extra_roots_opts(cmod: Val, bclo_refs: Val, bclo_tbl: Val, uses_jit_p: Val) -> Val {
     let base = xa_air_m4b_static_rt_roots();
@@ -707,34 +717,15 @@ pub fn xa_air_m4b_extra_roots_opts(cmod: Val, bclo_refs: Val, bclo_tbl: Val, use
     } else {
         r0a
     };
-    let r1 = (if xa_cmod_xcmbigord(cmod).is_none() { r0 } else { cons("rt_cstr_to_num", r0) });
-    let r2 = if xa_cmod_xcmquos(cmod).is_none() {
-        r1
-    } else {
-        cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", r1))))
-    };
-    xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, r2)
+    let __th_1 = (if xa_cmod_xcmbigord(cmod).is_none() { r0 } else { cons("rt_cstr_to_num", r0) });
+    let __th_2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod), true, __th_1);
+    xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, __th_2)
 }
 
 /// True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
 // local
 fn xa_rt_shani_needed_p(rt_names: Val) -> Val {
-    (
-        (!(xa_sb_has_p("rt_w1d_sha256_block", rt_names)).is_none()) ||
-        (
-            (!(xa_sb_has_p("rt_w1d_sha_update", rt_names)).is_none()) ||
-            (
-                (!(xa_sb_has_p("rt_sha256_raw", rt_names)).is_none()) ||
-                (
-                    (!(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)).is_none()) ||
-                    (
-                        (!(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names)).is_none()) ||
-                        (!(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)).is_none())
-                    )
-                )
-            )
-        )
-    )
+    xa_air_m4b_rt_shani_needed_p(rt_names)
 }
 
 /// Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
@@ -2290,10 +2281,35 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
     }
 }
 
-/// Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs.
-pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: Val, jit_p: Val, bseen: Val, bacc: Val, rseen: Val, racc: Val, has_quos_p: Val) -> Val {
+/// Sum cons-cell counts of all static quote images (`>= xa-qs-min-cells` cells) in `(qid . qv)` list `quos`.
+// local
+fn xa_air_m4b_qs_cells_sum(quos: Val, acc: Val) -> Val {
+    if quos.is_none() {
+        acc
+    } else {
+        let qv = tail(head(quos));
+        let n = (if pairp(qv) { xa_qs_cells_loop(vec![qv], 0) } else { -1 });
+        xa_air_m4b_qs_cells_sum(tail(quos), (if (n >= xa_qs_min_cells()) { al_wrap((acc + n)) } else { acc }))
+    }
+}
+
+/// Convert total static quote image cell count `qs-cells` into exact `xa_qs_*` prefault helper roots.
+// local
+fn xa_air_m4b_qs_roots(qs_cells: Val) -> Val {
+    if (qs_cells <= 0) {
+        None
+    } else if (qs_cells >= 65536) {
+        vec!["rt_w2s_qs_prefault", "rt_w2s_qs_pf_kick"]
+    } else {
+        vec!["rt_w2s_qs_pf_kick"]
+    }
+}
+
+/// Unpack parallel fused M4b worker results into chunks while merging JIT flags, static quote cell totals, and
+/// deduplicated runtime refs (including exact bigint/quote initializer roots discovered per chunk).
+pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: Val, jit_p: Val, bseen: Val, bacc: Val, rseen: Val, racc: Val, qs_cells: Val) -> Val {
     if (idx >= n) {
-        vec![xa_air_list_to_vec(reverse(chunks_rev)), jit_p, reverse(bacc), racc, has_quos_p]
+        vec![xa_air_list_to_vec(reverse(chunks_rev)), jit_p, reverse(bacc), racc, qs_cells]
     } else {
         let it = al_at(raw_vec, idx);
         let pch = nth(0, it);
@@ -2301,7 +2317,11 @@ pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: 
         let cbclos = nth(2, it);
         let crefs = nth(3, it);
         let njit = (if al_truthy(&(jit_p)) { jit_p } else { cjit });
-        let nhq = (if al_truthy(&(has_quos_p)) { has_quos_p } else { (!(nth(9, pch)).is_none()) });
+        let cquos = nth(9, pch);
+        let nqs = (if al_truthy(&(njit)) { qs_cells } else { xa_air_m4b_qs_cells_sum(cquos, qs_cells) });
+        let qrefs0 = (if (al_truthy(&(njit)) || (nth(8, pch)).is_none()) { None } else { vec!["rt_cstr_to_num"] });
+        let qrefs = (if al_truthy(&(njit)) { None } else { xa_air_rt_scan_quos_roots(cquos, true, qrefs0) });
+        let crefs1 = (if qrefs.is_none() { crefs } else { xa_rev_prepend(qrefs, crefs) });
         let br = if al_truthy(&(njit)) {
             cons(bseen, bacc)
         } else {
@@ -2310,9 +2330,9 @@ pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: 
         let rr = if al_truthy(&(njit)) {
             cons(rseen, racc)
         } else {
-            xa_air_m4b_dedup_refs_loop(crefs, rseen, racc)
+            xa_air_m4b_dedup_refs_loop(crefs1, rseen, racc)
         };
-        xa_air_m4b_unpack_fused_loop(raw_vec, al_wrap((idx + 1)), n, cons(pch, chunks_rev), njit, head(br), tail(br), head(rr), tail(rr), nhq)
+        xa_air_m4b_unpack_fused_loop(raw_vec, al_wrap((idx + 1)), n, cons(pch, chunks_rev), njit, head(br), tail(br), head(rr), tail(rr), nqs)
     }
 }
 
@@ -2326,7 +2346,7 @@ pub fn xa_air_m4b_select_rt_raw(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_
 /// With a complete index (every shard has its link line and every reached routine a record) a non-sandbox compile
 /// selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
 pub fn xa_air_m4b_select_rt_raw_indexed(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, has_quos_p: Val, bclo_tbl: Val, index: Val) -> Val {
-    xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, index, None, (!al_truthy(&(xa_cmod_o2_p(cmod0b)))))
+    xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, index, None, true)
 }
 
 /// Select the runtime using the fused wave's preparation `prep` when available.
@@ -2338,28 +2358,39 @@ pub fn xa_air_m4b_select_rt_raw_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, 
             xa_air_rt_full_raw_and_lbl_map()
         }
     } else {
-        let link_mode = (if al_truthy(&(compact_p)) { sym("compact") } else { true });
         let er0 = xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None);
-        let extra_roots = if al_truthy(&(has_quos_p)) {
+        let er1 = if al_truthy(&(compact_p)) {
+            er0
+        } else {
+            cons("rt_cstr_to_num", cons("rt_b_f64", cons("rt_w2p_alloc_vec_nil", er0)))
+        };
+        let extra_roots = (if pairp(has_quos_p) { xa_rev_prepend(has_quos_p, er1) } else { (if has_quos_p.is_none() { er1 } else { cons(
+            "rt_w2s_qs_prefault",
             cons(
-                "rt_w2s_qs_prefault",
+                "rt_w2s_qs_pf_kick",
                 cons(
-                    "rt_w2s_qs_pf_kick",
-                    cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
+                    "rt_w2p_alloc_vec_nil",
+                    cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er1))))
                 )
             )
-        } else {
-            er0
-        };
+        ) }) });
         let roots = if al_truthy(&(xa_air_m4b_main_export_p(cmod0b))) {
             extra_roots
         } else {
             xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, extra_roots, compact_p)
         };
+        let daemon_p = xa_air_m4b_daemon_export_p(cmod0b);
+        let alts = if al_truthy(&(compact_p)) {
+            xa_air_rt_compact_elf_alts(u_refs, roots, daemon_p)
+        } else {
+            None
+        };
+        let par_p = al_or(xa_air_rt_refs_use_par_p(u_refs), || xa_air_rt_refs_use_par_p(roots));
+        let link_mode = (if al_truthy(&(compact_p)) { cons(sym("compact"), alts) } else { true });
         let fast = if (index.is_none() || al_truthy(&(xa_cmod_sandbox_p(cmod0b)))) {
             None
         } else {
-            xa_air_m4b_select_rt_tmpl(index, u_refs, roots, bclo_tbl, prep, compact_p)
+            xa_air_m4b_select_rt_tmpl_alts(index, u_refs, roots, bclo_tbl, prep, compact_p, alts, par_p)
         };
         if (!fast.is_none()) {
             fast
@@ -2383,16 +2414,10 @@ pub fn xa_air_m4b_select_rt_raw_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, 
     }
 }
 
-/// Template-only runtime selection for a static x86-64 compile: walk the dependency prefixes, order the reached routines
-/// by the shards' link lines and keep only the portable data they reference, never loading the raw routine forms (their
-/// lazily fixed quote images, merge and per-routine maps cost the critical path milliseconds and megabytes). Returns
-/// (data routine-names nil nil visited), the shape of `xa-air-m4b-select-rt-raw-indexed` with names in place of forms
-/// and the visited set (a superset that agrees on every routine name) as the kept-name set, or nil when a shard lacks
-/// its link line, a reached routine lacks a record, or the template workers would not link the whole runtime. With the
-/// wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
-/// holds (per-record-closure-lists) for the closure merge.
-pub fn xa_air_m4b_select_rt_tmpl(index: Val, u_refs: Val, roots: Val, bclo_tbl: Val, prep: Val, compact_p: Val) -> Val {
-    let li = xa_air_m4b_tmpl_standalone_link_info(index, compact_p);
+/// Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
+// local
+fn xa_air_m4b_select_rt_tmpl_alts(index: Val, u_refs: Val, roots: Val, bclo_tbl: Val, prep: Val, compact_p: Val, alts: Val, par_p: Val) -> Val {
+    let li = xa_air_m4b_tmpl_standalone_link_info_alts(index, alts);
     if li.is_none() {
         None
     } else {
@@ -2402,18 +2427,15 @@ pub fn xa_air_m4b_select_rt_tmpl(index: Val, u_refs: Val, roots: Val, bclo_tbl: 
             rnames,
             xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(roots, u_refs))
         );
-        let v0 = xa_air_m4b_tmpl_reach(
-            wl0,
-            if (prep.is_none() || (al_at(prep, 4)).is_none() || (!(al_eq(compact_p, al_at(prep, 7))))) {
-                HashMap::new()
-            } else {
-                al_at(prep, 4)
-            },
-            recs,
-            head(tail(li)),
-            bclo_tbl,
-            index
-        );
+        let seed = if ((!prep.is_none()) &&
+                (!(al_at(prep, 4)).is_none()) &&
+                al_eq(compact_p, al_at(prep, 7)) &&
+                (!al_truthy(&(par_p)))) {
+            al_at(prep, 4)
+        } else {
+            HashMap::new()
+        };
+        let v0 = xa_air_m4b_tmpl_reach(wl0, seed, recs, head(tail(li)), bclo_tbl, index);
         let v1 = if ((!v0.is_none()) &&
                 al_truthy(&(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", v0))) &&
                 (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", v0)))))) {
@@ -2445,9 +2467,14 @@ pub fn xa_air_m4b_select_rt_tmpl(index: Val, u_refs: Val, roots: Val, bclo_tbl: 
     }
 }
 
+/// Template-only runtime selection for a static x86-64 compile using the default standalone JIT alias set.
+pub fn xa_air_m4b_select_rt_tmpl(index: Val, u_refs: Val, roots: Val, bclo_tbl: Val, prep: Val, compact_p: Val) -> Val {
+    xa_air_m4b_select_rt_tmpl_alts(index, u_refs, roots, bclo_tbl, prep, compact_p, (if al_truthy(&(compact_p)) { xa_air_rt_standalone_jit_alts() } else { None }), true)
+}
+
 /// M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
 /// stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
-/// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+/// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms cli-main-p rt-kept).
 pub fn xa_air_m4b_stage2_rt_from_refs(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, has_quos_p: Val, jit_note_p: Val, compact_p: Val) -> Val {
     xa_air_m4b_stage2_rt_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p, None, compact_p)
 }
@@ -2461,6 +2488,7 @@ pub fn xa_air_m4b_stage2_rt_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo
     let rt_data = nth(0, raw);
     let rt_rforms = nth(1, raw);
     let rt_fn_lbl_map = nth(3, raw);
+    let rt_kept = (if al_truthy(&(uses_jit_p)) { None } else { nth(4, raw) });
     let cli_main_p = (if (!al_truthy(&(uses_jit_p))) { xa_air_m4b_main_export_p(cmod0b) } else { None });
     let sst1a = if ((!prep.is_none()) && (!al_truthy(&(jit_note_p))) && (cli_main_p == al_at(prep, 6))) {
         al_at(prep, 0)
@@ -2478,7 +2506,7 @@ pub fn xa_air_m4b_stage2_rt_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo
         xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a)
     } else {
         {
-            let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
+            let stubs = xa_air_m4b_nonjit_stubs_ir(rt_kept);
             if stubs.is_none() {
                 sst1a
             } else {
@@ -2499,7 +2527,16 @@ pub fn xa_air_m4b_stage2_rt_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo
         index
     );
     let cmod0d = nth(0, rpr);
-    let sst2 = nth(1, rpr);
+    let sst2a = nth(1, rpr);
+    let sst2 = if al_truthy(&(uses_jit_p)) {
+        sst2a
+    } else {
+        vec![
+            head(sst2a),
+            xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), nth(1, sst2a)),
+            nth(2, sst2a)
+        ]
+    };
     let bclo_refs = (if al_truthy(&(uses_jit_p)) { map_keys(bclo_tbl) } else { (if pairp(nth(5, raw)) { xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_lists(nth(2, rpr), head(nth(5, raw)))) } else { xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), rt_data, None, bclo_tbl)) }) });
     let jit_syms = if al_truthy(&(uses_jit_p)) {
         {
@@ -2514,7 +2551,7 @@ pub fn xa_air_m4b_stage2_rt_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo
     } else {
         None
     };
-    vec![cmod0d, sst2, bclo_refs, jit_syms]
+    vec![cmod0d, sst2, bclo_refs, jit_syms, cli_main_p, rt_kept]
 }
 
 /// Parallel worker lowering one slice of user defs to AIR-H and running H-opt -> H2L -> L-opt for M4b Stage 1.
@@ -2670,15 +2707,38 @@ pub fn xa_air_m4b_require_verified(res: Val) -> Val {
     }
 }
 
+/// Collect exact x86-64 initializer runtime roots required by AIR functions `lfuncs` and module data `mod-data`.
+// local
+fn xa_air_m4b_mod_init_roots(lfuncs: Val, mod_data: Val) -> Val {
+    xa_air_rt_scan_mod_data_roots(
+        mod_data,
+        true,
+        (if al_truthy(&(xa_air_rt_scan_fns_immf_p(lfuncs))) { vec!["rt_b_f64"] } else { None })
+    )
+}
+
+/// Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` (full layout for JIT hosts).
+// local
+fn xa_air_m4b_rt_data_for_live(bclo_refs: Val, jit_syms: Val, uses_jit_p: Val, sst: Val, udata: Val) -> Val {
+    let live = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_air_m4b_collect_udata_lbls(udata, xa_air_m4b_collect_codeacc_lbls(nth(2, sst), HashMap::new()))
+    };
+    xa_air_m4b_rt_data_shaken(bclo_refs, jit_syms, live)
+}
+
 /// M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 /// compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 pub fn xa_air_m4b_stage2_rt_opts(lmod: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, jit_note_p: Val) -> Val {
-    let u_refs = if (al_truthy(&(uses_jit_p)) || lmod.is_none()) {
+    let lfuncs = (if (al_truthy(&(uses_jit_p)) || lmod.is_none()) { None } else { xa_air_mod_funcs(lmod) });
+    let u_refs = (if lfuncs.is_none() { None } else { xa_air_rt_shake_scan_mod_fns(lfuncs, None) });
+    let q_roots = if (al_truthy(&(uses_jit_p)) || lmod.is_none()) {
         None
     } else {
-        xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
+        xa_air_m4b_mod_init_roots(lfuncs, xa_air_mod_data(lmod))
     };
-    xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, None, jit_note_p, (!al_truthy(&(xa_cmod_o2_p(cmod0b)))))
+    xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, q_roots, jit_note_p, true)
 }
 
 /// True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
@@ -3296,8 +3356,9 @@ pub fn xa_air_m4b_rt_prep_index(task: Val, index: Val) -> Val {
     let cli_main_p = nth(2, task);
     let bclo_tbl = xa_air_rt_bclo_table();
     let pal = xa_air_rt_pal_data();
-    let compact_p = (!(al_truthy(&(nth(3, task)))));
-    let li = xa_air_m4b_tmpl_standalone_link_info(index, compact_p);
+    let compact_p = true;
+    let prep_alts = cons(cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), xa_air_rt_standalone_jit_alts());
+    let li = xa_air_m4b_tmpl_standalone_link_info_alts(index, prep_alts);
     vec![
         xa_stream_add_ir(
             xa_air_m4b_trampoline_ir_opts(cli_main_p),
@@ -3551,7 +3612,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
         let raw_vec = head(wave);
         let prep = tail(wave);
         let top_raw = (if al_truthy(&(has_top)) { al_at(raw_vec, k_user) } else { None });
-        let unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, k_user, None, pre_jit_p, HashMap::new(), None, HashMap::new(), None, None);
+        let unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, k_user, None, pre_jit_p, HashMap::new(), None, HashMap::new(), None, 0);
         let unp = if top_raw.is_none() {
             unp0
         } else {
@@ -3568,7 +3629,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
         let jit_chunks = nth(1, unp);
         let chunk_bclos = nth(2, unp);
         let u_refs = nth(3, unp);
-        let has_quos_p = nth(4, unp);
+        let qs_roots = xa_air_m4b_qs_roots(nth(4, unp));
         let md_bclos = (if al_truthy(&(jit_chunks)) { None } else { al_at(prep, 3) });
         let cmod_bclos = (if al_truthy(&(jit_chunks)) { None } else { cmod_bclos0 });
         let bclo_refs0 = if al_truthy(&(jit_chunks)) {
@@ -3583,7 +3644,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
         };
         let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp);
         let cmod_rt0 = xa_cmod_upd(cmodp, _id, (id0 + ((k_user + 3) * 10000000)));
-        let s2 = xa_air_m4b_stage2_rt_prep(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p, prep, (!al_truthy(&(xa_cmod_o2_p(cmod_rt0)))));
+        let s2 = xa_air_m4b_stage2_rt_prep(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, qs_roots, jit_note_p, prep, true);
         let cmod0d = nth(0, s2);
         let sst2 = nth(1, s2);
         let bclo_refs = nth(2, s2);
@@ -3624,8 +3685,8 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
         } else {
             xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
         };
-        let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
         let udata = xa_air_m4b_user_data_qs(modf, tail(iq));
+        let rtdata = xa_air_m4b_rt_data_for_live(bclo_refs_f, jit_syms, uses_jit_p, sstf, udata);
         xa_dwarf_finish_elf(
             modf,
             sstf,
@@ -3927,7 +3988,7 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 let raw_vec = head(wave);
                 let prep = tail(wave);
                 let top_raw = (if al_truthy(&(has_top)) { al_at(raw_vec, k_user) } else { None });
-                let unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, k_user, None, pre_jit_p, HashMap::new(), None, HashMap::new(), None, None);
+                let unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, k_user, None, pre_jit_p, HashMap::new(), None, HashMap::new(), None, 0);
                 let unp = if top_raw.is_none() {
                     unp0
                 } else {
@@ -3944,7 +4005,7 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 let jit_chunks = nth(1, unp);
                 let chunk_bclos = nth(2, unp);
                 let u_refs = nth(3, unp);
-                let has_quos_p = nth(4, unp);
+                let qs_roots = xa_air_m4b_qs_roots(nth(4, unp));
                 let cmod_bclos = (if al_truthy(&(jit_chunks)) { None } else { al_at(prep, 2) });
                 let bclo_refs0 = (if al_truthy(&(jit_chunks)) { None } else { xa_air_m4b_merge_bclos(chunk_bclos, cmod_bclos) });
                 let uses_jit_p = if al_truthy(&(jit_chunks)) {
@@ -3954,7 +4015,7 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 };
                 let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp);
                 let cmod_rt0 = xa_cmod_upd(cmodp, _id, (id0 + ((k_user + 3) * 10000000)));
-                let s2 = xa_air_m4b_stage2_rt_prep(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p, prep, (!al_truthy(&(xa_cmod_o2_p(cmod_rt0)))));
+                let s2 = xa_air_m4b_stage2_rt_prep(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, qs_roots, jit_note_p, prep, true);
                 let cmod0d = nth(0, s2);
                 let sst2 = nth(1, s2);
                 let bclo_refs = nth(2, s2);
@@ -3995,8 +4056,8 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 } else {
                     xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
                 };
-                let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
                 let udata = xa_air_m4b_user_data_qs(modf, tail(iq));
+                let rtdata = xa_air_m4b_rt_data_for_live(bclo_refs_f, jit_syms, uses_jit_p, sstf, udata);
                 xa_dwarf_finish_elf(
                     modf,
                     sstf,
@@ -4081,8 +4142,8 @@ pub fn xa_air_m4b_finish_hmod_ir(cmod0: Val, top_fn: Val, prof: Val, inline_p: V
     } else {
         xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
     };
-    let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
     let udata = xa_build_user_data_pooled(modf);
+    let rtdata = xa_air_m4b_rt_data_for_live(bclo_refs_f, jit_syms, uses_jit_p, sstf, udata);
     xa_dwarf_finish_elf(
         modf,
         sstf,
@@ -4286,7 +4347,8 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
     let bclo_tbl = xa_air_rt_bclo_table();
     let index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
     let u_refs = xa_air_rt_shake_scan_mod_fns(lfuncs, None);
-    let raw = xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, None, bclo_refs0, None, bclo_tbl, index, None, (!al_truthy(&(o2))));
+    let q_roots = xa_air_m4b_mod_init_roots(lfuncs, mod_data);
+    let raw = xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, None, bclo_refs0, q_roots, bclo_tbl, index, None, true);
     let cli_main_p = xa_air_m4b_main_export_p(cmod0b);
     let tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p);
     let stub_ir = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
@@ -4304,12 +4366,18 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
         sst1,
         index
     );
+    let sst2a = nth(1, rpr);
+    let sst2 = vec![
+        head(sst2a),
+        xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), nth(1, sst2a)),
+        nth(2, sst2a)
+    ];
     let bclo_refs = if pairp(nth(5, raw)) {
         xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_lists(nth(2, rpr), head(nth(5, raw))))
     } else {
         xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), nth(0, raw), None, bclo_tbl))
     };
-    let ipr3 = xa_air_m4b_stage3_verified_irs(lfuncs, fn_lbl_map, data_map, nth(0, rpr), top_fn, nth(1, rpr));
+    let ipr3 = xa_air_m4b_stage3_verified_irs(lfuncs, fn_lbl_map, data_map, nth(0, rpr), top_fn, sst2);
     let modf = nth(0, ipr3);
     let sstf = nth(1, ipr3);
     let user_irs = nth(2, ipr3);
@@ -4329,8 +4397,8 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
         HashMap::new()
     );
     let bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf));
-    let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, None);
     let udata = xa_build_user_data_pooled(modf);
+    let rtdata = xa_air_m4b_rt_data_for_live(bclo_refs_f, None, None, sstf, udata);
     let bsssize = 0;
     let parts = xa_stream_finish_elf_parts(sstf, rtdata, udata, bsssize, None);
     let elf_bytes = xa_chunks_to_bytes(tail(al_at(parts, 0)));

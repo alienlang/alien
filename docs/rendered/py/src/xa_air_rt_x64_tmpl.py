@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 61 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 62 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -518,20 +518,23 @@ def xa_air_m4b_tmpl_have_jit_alts_p(alts, recs):
         )
     )
 
-# Return (routine-names aliases records), optionally binding the compact static alternatives.
-def xa_air_m4b_tmpl_standalone_link_info(index, compact_p):
+# Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+def xa_air_m4b_tmpl_standalone_link_info_alts(index, alts):
     li = xa_air_m4b_tmpl_link_info(index, 0, None, {})
     recs = al_at(index, 3)
-    alts = xa_air_rt_standalone_jit_alts()
     if (li is None):
         return None
-    elif (not al_truthy(compact_p)):
+    elif (alts is None):
         return [head(li), tail(li), recs]
     elif al_truthy(xa_air_m4b_tmpl_have_jit_alts_p(alts, recs)):
         link = xa_air_rt_standalone_jit_aliases(alts, recs, tail(li))
         return [head(li), tail(link), head(link)]
     else:
         return None
+
+# Return (routine-names aliases records), optionally binding the compact static alternatives.
+def xa_air_m4b_tmpl_standalone_link_info(index, compact_p):
+    return xa_air_m4b_tmpl_standalone_link_info_alts(index, (xa_air_rt_standalone_jit_alts() if al_truthy(compact_p) else None))
 
 # Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
 def xa_air_m4b_standalone_jit_stubs(alts, rt_names, acc):

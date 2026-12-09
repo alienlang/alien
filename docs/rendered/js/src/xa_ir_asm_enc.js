@@ -4392,7 +4392,6 @@ function xaStreamResolveLoop(revacc, tbl, out) {
  * Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
  * initialized records, or members of a range traversed through start/end labels.
  */
-// local
 function xaRtBssBufferP(lbl) {
   return (
     al_equal(lbl, "rt_actor_buckets") ||

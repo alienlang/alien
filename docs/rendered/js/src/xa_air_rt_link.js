@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -45,6 +45,11 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -1198,19 +1203,32 @@ function xaAirRtShakeFnRefsInst(ins, acc) {
   } else if (al_equal(op, "h.clo.new")) {
     const acc1 = ((xaListLen(args) > 1n) ? cons("rt_alloc_clo", acc) : acc);
     return xaAirRtShakeAddCloRef(xaAirVCalleeName(args), acc1);
-  } else if (al_equal(op, "h.const")) {
-    if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
-      return cons(
-        (() => {
-          const a0 = xaAirVOpArg1(head(args));
-          if (stringp(a0)) {
-            return a0;
-          } else {
-            return al_str(a0);
-          }
-        })(),
-        acc
-      );
+  } else if ((al_equal(op, "h.const") || al_equal(op, "l.const"))) {
+    if (pairp(args)) {
+      const tg = xaAirVOpTag(head(args));
+      const v = xaAirVOpArg1(head(args));
+      if (al_eq(tg, sym("imm-sym"))) {
+        return cons((stringp(v) ? v : al_str(v)), acc);
+      } else if ((al_eq(tg, sym("imm-i")) &&
+        numberp(v) &&
+        (!f64p(v)) &&
+        (!al_truthy(xaAirRtFixnumFitsP(v))) &&
+        (al_equal(op, "h.const") ||
+          al_truthy((() => {
+            const ds = xaAirInstDsts(ins);
+            return (pairp(ds) && al_equal(nth(1n, head(ds)), "val"));
+          })())))) {
+        return cons("rt_cstr_to_num", acc);
+      } else if (al_eq(tg, sym("imm-data"))) {
+        const ds = (stringp(v) ? v : al_str(v));
+        if (((al_len(ds) >= 3n) && al_equal(al_sub(ds, 0n, 3n), "bi_"))) {
+          return cons("rt_cstr_to_num", acc);
+        } else {
+          return acc;
+        }
+      } else {
+        return acc;
+      }
     } else {
       return acc;
     }
@@ -1316,6 +1334,266 @@ function xaAirRtShakeScanModFns(fns, acc) {
   } else {
     const blks = xaAirFnBlocks(head(fns));
     return xaAirRtShakeScanModFns(tail(fns), xaAirRtShakeScanBlks(blks, 0n, xaAirVNblks(blks), acc));
+  }
+}
+
+/** True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot. */
+// local
+function xaAirRtFixnumFitsP(n) {
+  return (
+    numberp(n) &&
+    (
+      al_bool((!f64p(n))) &&
+      (al_bool((n >= -1152921504606846976n)) && al_bool((n <= 1152921504606846975n)))
+    )
+  );
+}
+
+/** True when float literal string `s` lowers to static IEEE-754 bits (hex or special inf/nan) rather than `rt_b_f64`. */
+// local
+function xaAirRtF64StaticStrP(s) {
+  return al_or(
+    xaAirHexImmP(s),
+    () => (() => {
+      const low = stringDowncase(s);
+      return (
+        al_equal(low, "inf") ||
+        (al_equal(low, "+inf") || (al_equal(low, "-inf") || al_equal(low, "nan")))
+      );
+    })()
+  );
+}
+
+/** Push elements of vector `v` onto quote-root worklist `stk` at init-frame slot `slot`. */
+// local
+function xaAirRtQvalPushVec(v, i, slot, stk) {
+  if ((i < 0n)) {
+    return stk;
+  } else {
+    return xaAirRtQvalPushVec(v, al_wrap((i - 1n)), slot, cons(cons(slot, al_vec_ref(v, i)), stk));
+  }
+}
+
+/** Push every element of proper list `xs` onto quote-root worklist `stk` at `slot`. */
+// local
+function xaAirRtQvalPushElems(xs, slot, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaAirRtQvalPushElems(tail(xs), slot, cons(cons(slot, head(xs)), stk));
+  }
+}
+
+/**
+ * Push every car and non-nil tail of proper or improper list `xs` onto quote-root worklist `stk` at `slot`,
+ * preserving dotted `__xa_vec_lit` / `__xa_map_lit` tails as single values (matching `xa-be-a64-q-list-split`).
+ */
+// local
+function xaAirRtQvalPushList(xs, slot, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else if ((pairp(xs) &&
+    symbolp(head(xs)) &&
+    al_truthy((() => {
+      const hd = al_str(head(xs));
+      return (al_equal(hd, "__xa_vec_lit") || al_equal(hd, "__xa_map_lit"));
+    })()))) {
+    return cons(cons(slot, xs), stk);
+  } else if (pairp(xs)) {
+    return xaAirRtQvalPushList(tail(xs), slot, cons(cons(slot, head(xs)), stk));
+  } else {
+    return cons(cons(slot, xs), stk);
+  }
+}
+
+/** Push every key and value of compile-time map `m` onto quote-root worklist `stk` at `slot`. */
+// local
+function xaAirRtQvalPushMap(ks, m, slot, stk) {
+  if ((ks === null)) {
+    return stk;
+  } else {
+    const k = head(ks);
+    return xaAirRtQvalPushMap(tail(ks), m, slot, cons(cons(slot, k), cons(cons(slot, (m.get(k) ?? null)), stk)));
+  }
+}
+
+/**
+ * Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
+ * 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
+ * 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+ */
+// local
+function xaAirRtScanQvalLoop(stk, flags) {
+  if ((stk === null)) {
+    return flags;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const slot = head(it);
+    const x = tail(it);
+    if ((x === null)) {
+      return xaAirRtScanQvalLoop(rem, flags);
+    } else if (f64p(x)) {
+      return xaAirRtScanQvalLoop(rem, (flags | 1n));
+    } else if (numberp(x)) {
+      return xaAirRtScanQvalLoop(rem, (al_truthy(xaAirRtFixnumFitsP(x)) ? flags : (flags | 2n)));
+    } else if ((stringp(x) || symbolp(x))) {
+      return xaAirRtScanQvalLoop(rem, flags);
+    } else if (mapp(x)) {
+      return xaAirRtScanQvalLoop(xaAirRtQvalPushMap(mapKeys(x), x, slot, rem), (flags | 4n));
+    } else if (vecp(x)) {
+      const n = al_len(x);
+      const staged = ((n === 0n) ? true : xaInitQvecStagedP(slot, n));
+      const slot1 = ((n === 0n) ? slot : (al_truthy(staged) ? al_wrap((slot + n)) : al_wrap((slot + 1n))));
+      const f1 = (al_truthy(staged) ? flags : (flags | 8n));
+      return xaAirRtScanQvalLoop(xaAirRtQvalPushVec(x, al_wrap((n - 1n)), slot1, rem), f1);
+    } else if (pairp(x)) {
+      const hd = head(x);
+      if ((symbolp(hd) && al_equal(al_str(hd), "__xa_map_lit"))) {
+        return xaAirRtScanQvalLoop(cons(cons(slot, tail(x)), rem), (flags | 4n));
+      } else if ((symbolp(hd) && al_equal(al_str(hd), "__xa_vec_lit"))) {
+        const elems = tail(x);
+        const n = xaListLen(elems);
+        const staged = ((n === 0n) ? true : xaInitQvecStagedP(slot, n));
+        const slot1 = ((n === 0n) ? slot : (al_truthy(staged) ? al_wrap((slot + n)) : al_wrap((slot + 1n))));
+        const f1 = (al_truthy(staged) ? flags : (flags | 8n));
+        return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1);
+      } else {
+        const s1 = al_wrap((slot + 1n));
+        return xaAirRtScanQvalLoop(xaAirRtQvalPushList(tail(x), s1, cons(cons(s1, head(x)), rem)), (flags | 16n));
+      }
+    } else {
+      return xaAirRtScanQvalLoop(rem, flags);
+    }
+  }
+}
+
+/** Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`. */
+function xaAirRtQflagsToRoots(flags, f64P, acc) {
+  const a0 = ((al_truthy(f64P) && (!((flags & 1n) === 0n))) ? cons("rt_b_f64", acc) : acc);
+  const a1 = ((!((flags & 2n) === 0n)) ? cons("rt_cstr_to_num", a0) : a0);
+  const a2 = ((!((flags & 4n) === 0n)) ? cons("rt_b_map_from_pairs", a1) : a1);
+  const a3 = ((!((flags & 8n) === 0n)) ? cons("rt_w2p_alloc_vec_nil", a2) : a2);
+  if ((!((flags & 16n) === 0n))) {
+    return cons("rt_b_cons", a3);
+  } else {
+    return a3;
+  }
+}
+
+/** Accumulate quote-requirement bitmask across `(qid . datum)` entries `quos`. */
+// local
+function xaAirRtScanQuosFlags(quos, flags) {
+  if ((quos === null)) {
+    return flags;
+  } else {
+    return xaAirRtScanQuosFlags(tail(quos), xaAirRtScanQvalLoop([cons(0n, tail(head(quos)))], flags));
+  }
+}
+
+/** Scan `(qid . datum)` quote entries `quos` and prepend only the runtime initializer helpers they actually need. */
+function xaAirRtScanQuosRoots(quos, f64P, acc) {
+  if ((quos === null)) {
+    return acc;
+  } else {
+    return xaAirRtQflagsToRoots(xaAirRtScanQuosFlags(quos, 0n), f64P, acc);
+  }
+}
+
+/** Accumulate quote-requirement bitmask across AIR module `(data name kind payload)` entries `ds`. */
+// local
+function xaAirRtScanModDataFlags(ds, flags) {
+  if ((ds === null)) {
+    return flags;
+  } else {
+    const d = head(ds);
+    const kd = nth(1n, d);
+    const pl = nth(2n, d);
+    if (al_equal(kd, "bigint")) {
+      return xaAirRtScanModDataFlags(tail(ds), (flags | 2n));
+    } else if (al_equal(kd, "f64")) {
+      const s = (f64p(pl) ? f64ToStr(pl) : al_str(pl));
+      return xaAirRtScanModDataFlags(tail(ds), (al_truthy(xaAirRtF64StaticStrP(s)) ? flags : (flags | 1n)));
+    } else if (al_equal(kd, "map")) {
+      return xaAirRtScanModDataFlags(tail(ds), xaAirRtScanQvalLoop([cons(0n, pl)], (flags | 4n)));
+    } else if ((al_equal(kd, "pair") || al_equal(kd, "vec"))) {
+      return xaAirRtScanModDataFlags(tail(ds), xaAirRtScanQvalLoop([cons(0n, pl)], flags));
+    } else {
+      return xaAirRtScanModDataFlags(tail(ds), flags);
+    }
+  }
+}
+
+/** Scan AIR module data `ds` and prepend only the runtime initializer helpers required by bigint/f64/quote entries. */
+function xaAirRtScanModDataRoots(ds, f64P, acc) {
+  if ((ds === null)) {
+    return acc;
+  } else {
+    return xaAirRtQflagsToRoots(xaAirRtScanModDataFlags(ds, 0n), f64P, acc);
+  }
+}
+
+/** True when any operand in `ops` is a non-static `imm-f` literal that x86-64 codegen lowers via `rt_b_f64`. */
+// local
+function xaAirRtOpsHasImmfP(ops) {
+  if ((ops === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const op = head(ops);
+    return (
+      al_eq(xaAirVOpTag(op), sym("imm-f")) &&
+      al_bool((!al_truthy(xaAirRtF64StaticStrP(al_str(xaAirVOpArg1(op))))))
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirRtOpsHasImmfP(tail(ops));
+  }
+}
+
+/** True when any instruction in block `insts[i..n)` holds a non-static `imm-f` operand. */
+// local
+function xaAirRtInstsHasImmfP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaAirRtOpsHasImmfP(xaAirInstArgs(xaAirVInstAt(insts, i))))) {
+    return true;
+  } else {
+    return xaAirRtInstsHasImmfP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/** True when any block in `blks[i..n)` holds a non-static `imm-f` operand. */
+// local
+function xaAirRtBlksHasImmfP(blks, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const blk = xaAirVBlkAt(blks, i);
+    const insts = xaAirBlkInsts(blk);
+    const tm = xaAirBlkTerm(blk);
+    return al_or(
+      xaAirRtInstsHasImmfP(insts, 0n, xaAirVNinsts(insts)),
+      () => ((!(tm === null)) ? xaAirRtOpsHasImmfP(xaAirTermArgs(tm)) : null)
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirRtBlksHasImmfP(blks, al_wrap((i + 1n)), n);
+  }
+}
+
+/** True when any AIR function in `fns` references a non-static inline `imm-f` operand (needing `rt_b_f64` on x86-64). */
+function xaAirRtScanFnsImmfP(fns) {
+  if ((fns === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const blks = xaAirFnBlocks(head(fns));
+    return xaAirRtBlksHasImmfP(blks, 0n, xaAirVNblks(blks));
+  })())) {
+    return true;
+  } else {
+    return xaAirRtScanFnsImmfP(tail(fns));
   }
 }
 
@@ -1489,6 +1767,8 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
       } else {
         return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
       }
+    } else if (f64p(form)) {
+      return xaAirRtRawScanBody(rem, target, bcloTbl, (al_equal(target, "x86-64") ? cons("rt_b_f64", acc) : acc));
     } else if ((!pairp(form))) {
       return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
     } else if ((!al_truthy(xaAirProperListP(form)))) {
@@ -1557,6 +1837,8 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
       } else if ((al_equal(hd, "xa-s-call-leaf") || al_equal(hd, "xa-s-call-leaf-sync"))) {
         const nm = xaAirRtLblStr(nth(1n, form));
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, (stringp(nm) ? cons(nm, acc_2) : acc_2));
+      } else if (al_equal(hd, "f")) {
+        return xaAirRtRawScanBody(rem, target, bcloTbl, (al_equal(target, "x86-64") ? cons("rt_b_f64", acc_2) : acc_2));
       } else if (al_equal(hd, "trap")) {
         const kind = xaAirRtKwStr(nth(1n, form));
         return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc_2));
@@ -1780,6 +2062,57 @@ function xaAirRtCompactNoparAlts() {
   ];
 }
 
+/**
+ * Zero-stub standalone ELF aliases resolved directly to their alternative routine addresses on x86-64 (or via
+ * branch stubs on AArch64) when parallelism, compile-daemon hooks, or `apply` are unreachable.
+ */
+function xaAirRtZeroStubAlts() {
+  return [
+    cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+    cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+    cons("rt_apply_list", "rt_apply_list_plain")
+  ];
+}
+
+/** True when any runtime symbol reference can invoke variadic `apply` (`rt_b_apply` / `rt_apply_tp`). */
+function xaAirRtRefsUseApplyP(refs) {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const nm = head(refs);
+    return (
+      stringp(nm) &&
+      (
+        al_equal(nm, "rt_b_apply") ||
+        (al_equal(nm, "rt_apply_tp") || (al_equal(nm, "rt_clo_apply") || al_equal(nm, "rt_w1s_apply")))
+      )
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirRtRefsUseApplyP(tail(refs));
+  }
+}
+
+/** Build the compact standalone ELF alias list from user refs, extra roots, and compile-daemon export presence. */
+function xaAirRtCompactElfAlts(uRefs, extraRoots, daemonP) {
+  const a0 = xaAirRtStandaloneJitAlts();
+  const parP = al_or(xaAirRtRefsUseParP(uRefs), () => xaAirRtRefsUseParP(extraRoots));
+  const a1 = (al_truthy(parP) ? a0 : cons(cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0));
+  const a2 = (
+    (al_truthy(parP) ||
+      al_truthy(xaAirRtRefsUseApplyP(uRefs)) ||
+      al_truthy(xaAirRtRefsUseApplyP(extraRoots)))
+      ? a1
+      : cons(cons("rt_apply_list", "rt_apply_list_plain"), a1)
+  );
+  if (al_truthy(daemonP)) {
+    return a2;
+  } else {
+    return cons(cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2);
+  }
+}
+
 /** Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends. */
 function xaAirRtCompactAllAlts() {
   return cons(
@@ -1939,7 +2272,7 @@ function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, linkMode, index
       ? xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs))
       : xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)))
   );
-  const alts = (al_truthy(clP) ? (() => {
+  const alts = ((pairp(linkMode) && al_eq(head(linkMode), sym("compact"))) ? tail(linkMode) : (al_truthy(clP) ? (() => {
     const a0 = (
       (al_truthy(xaAirRtRefsUseParP(uRefs)) || al_truthy(xaAirRtRefsUseParP(extraRoots)))
         ? xaAirRtStandaloneJitAlts()
@@ -1950,7 +2283,11 @@ function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, linkMode, index
     } else {
       return cons(cons("rt_err_arity_clo", "rt_err_arity"), a0);
     }
-  })() : (al_eq(linkMode, sym("compact")) ? xaAirRtStandaloneJitAlts() : null));
+  })() : (al_eq(linkMode, sym("compact")) ? (
+    (al_truthy(xaAirRtRefsUseParP(uRefs)) || al_truthy(xaAirRtRefsUseParP(extraRoots)))
+      ? xaAirRtStandaloneJitAlts()
+      : xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts())
+  ) : null)));
   const aliasM = ((alts === null) ? aliasM0 : tail(xaAirRtStandaloneJitAliases(alts, null, aliasM0)));
   const bcloTbl = xaAirRtBcloTable();
   const visited = (

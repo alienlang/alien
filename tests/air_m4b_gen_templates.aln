@@ -521,12 +521,21 @@
                     (xa-air-m4b-gen-reloc-refs (nth 7 row) (nth 8 row) (nth 4 row)) aliases bclo-tbl (map))))
     (xa-air-m4b-gen-check-edge-loop (map-keys targets) known mandatory name)))
 
+;; Add zero-byte standalone ELF aliases whose target is in `mandatory` onto `acc`.
+(def- xa-air-m4b-gen-zero-stub-lbls (alts mandatory acc)
+  (if (null alts)
+    acc
+    (let ((edge (car alts)))
+      (xa-air-m4b-gen-zero-stub-lbls (cdr alts) mandatory
+        (if (xa-sb-has-p (cdr edge) mandatory) (xa-lbl-put (car edge) t acc) acc)))))
+
 ;; Check that the fixed startup/CLI trampoline and static ABI data need only mandatory routines or existing stubs.
 (def xa-air-m4b-gen-check-root-edges (aliases bclo-tbl mandatory)
   (let* ((sst (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 0 (xa-stream-new 0 nil)))
          (refs (xa-air-m4b-gen-reloc-refs (nth 2 sst) (xa-air-m4b-rt-data-opts nil nil) nil))
          (targets (xa-air-m4b-gen-canonical-refs refs aliases bclo-tbl (map)))
-         (stubs (xa-air-m4b-collect-data-lbls (xa-air-m4b-nonjit-stubs-ir mandatory) (map))))
+         (stubs (xa-air-m4b-gen-zero-stub-lbls (xa-air-rt-zero-stub-alts) mandatory
+                  (xa-air-m4b-collect-data-lbls (xa-air-m4b-nonjit-stubs-ir mandatory) (map)))))
     (xa-air-m4b-gen-check-edge-loop (map-keys targets) stubs mandatory "static ELF roots")))
 
 ;; Verify graph closure for all emitted records, not just routines exercised by one compiled program.
@@ -758,7 +767,7 @@
 ;; the same fallback stubs and, from the prepared per-record closure lists, the same data closures.
 (def xa-air-m4b-gen-verify-select (u-refs bclos has-quos-p index bclo-tbl prep cmod what)
   (let* ((fast (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl index))
-         (fastp (xa-air-m4b-select-rt-raw-prep u-refs cmod nil bclos has-quos-p bclo-tbl index prep (not (xa-cmod-o2-p cmod))))
+         (fastp (xa-air-m4b-select-rt-raw-prep u-refs cmod nil bclos has-quos-p bclo-tbl index prep t))
          (slow (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl nil))
          (names (xa-air-m4b-gen-routine-names (nth 1 slow) nil))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 slow))))

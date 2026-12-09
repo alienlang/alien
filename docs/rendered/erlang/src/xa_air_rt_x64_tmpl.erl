@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 61 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 62 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_link_at/3, xa_air_m4b_tmpl_read_fpre/4, xa_air_m4b_tmpl_shard/6, xa_air_m4b_tmpl_index_loop/7, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_fpre_table/1, xa_air_m4b_tmpl_fpre_only/2, xa_air_m4b_tmpl_fpre_p/2, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_skip_deps/3, xa_air_m4b_tmpl_tok_end_nl/2, xa_air_m4b_tmpl_push_deps/6, xa_air_m4b_tmpl_deps/3, xa_air_m4b_tmpl_start_deps/3, xa_air_m4b_tmpl_link_aliases/5, xa_air_m4b_tmpl_link_info/4, xa_air_m4b_tmpl_standalone_link_info/2, xa_air_m4b_standalone_jit_stubs/3, xa_air_m4b_tmpl_err_roots/2, xa_air_m4b_tmpl_reach/6, xa_air_m4b_tmpl_kept/4, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0, xa_air_m4b_full_runtime_ref_p/1, xa_air_m4b_any_full_runtime_ref_p/1, xa_air_m4b_mod_uses_jit_p/2, xa_air_m4b_unbacked_jit_roots/4]).
+-export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_link_at/3, xa_air_m4b_tmpl_read_fpre/4, xa_air_m4b_tmpl_shard/6, xa_air_m4b_tmpl_index_loop/7, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_fpre_table/1, xa_air_m4b_tmpl_fpre_only/2, xa_air_m4b_tmpl_fpre_p/2, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_skip_deps/3, xa_air_m4b_tmpl_tok_end_nl/2, xa_air_m4b_tmpl_push_deps/6, xa_air_m4b_tmpl_deps/3, xa_air_m4b_tmpl_start_deps/3, xa_air_m4b_tmpl_link_aliases/5, xa_air_m4b_tmpl_link_info/4, xa_air_m4b_tmpl_standalone_link_info_alts/2, xa_air_m4b_tmpl_standalone_link_info/2, xa_air_m4b_standalone_jit_stubs/3, xa_air_m4b_tmpl_err_roots/2, xa_air_m4b_tmpl_reach/6, xa_air_m4b_tmpl_kept/4, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0, xa_air_m4b_full_runtime_ref_p/1, xa_air_m4b_any_full_runtime_ref_p/1, xa_air_m4b_mod_uses_jit_p/2, xa_air_m4b_unbacked_jit_roots/4]).
 
 %% Abort an air-m4b compile on a malformed template table instead of linking wrong code.
 xa_air_m4b_tmpl_corrupt() ->
@@ -689,14 +689,13 @@ xa_air_m4b_tmpl_have_jit_alts_p(Alts, Recs) ->
             end
     end.
 
-%% Return (routine-names aliases records), optionally binding the compact static alternatives.
-xa_air_m4b_tmpl_standalone_link_info(Index, CompactP) ->
+%% Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+xa_air_m4b_tmpl_standalone_link_info_alts(Index, Alts) ->
     Li = xa_air_m4b_tmpl_link_info(Index, 0, nil, #{}),
     Recs = al_at(Index, 3),
-    Alts = xa_air_rt_standalone_jit_alts(),
     case (Li =:= nil orelse Li =:= []) of
         true -> nil;
-        false -> case (not al_truthy(CompactP)) of
+        false -> case (Alts =:= nil orelse Alts =:= []) of
             true -> [al_car(Li), al_cdr(Li), Recs];
             false -> case al_truthy(xa_air_m4b_tmpl_have_jit_alts_p(Alts, Recs)) of
                 true -> Link = xa_air_rt_standalone_jit_aliases(Alts, Recs, al_cdr(Li)),
@@ -705,6 +704,16 @@ xa_air_m4b_tmpl_standalone_link_info(Index, CompactP) ->
             end
         end
     end.
+
+%% Return (routine-names aliases records), optionally binding the compact static alternatives.
+xa_air_m4b_tmpl_standalone_link_info(Index, CompactP) ->
+    xa_air_m4b_tmpl_standalone_link_info_alts(
+        Index,
+        case al_truthy(CompactP) of
+            true -> xa_air_rt_standalone_jit_alts();
+            false -> nil
+        end
+    ).
 
 %% Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
 xa_air_m4b_standalone_jit_stubs(Alts, RtNames, Acc) ->

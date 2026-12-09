@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 144 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
@@ -1231,6 +1232,26 @@ pub fn xa_air_m4b_data_z(lbl: Val, n: Val, acc: Val) -> Val {
     xa_asm(acc, label(lbl), zero_bytes(n))
 }
 
+/// True when the kept runtime routine set `rt-names` retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+pub fn xa_air_m4b_rt_shani_needed_p(rt_names: Val) -> Val {
+    (
+        (!(xa_sb_has_p("rt_w1d_sha256_block", rt_names)).is_none()) ||
+        (
+            (!(xa_sb_has_p("rt_w1d_sha_update", rt_names)).is_none()) ||
+            (
+                (!(xa_sb_has_p("rt_sha256_raw", rt_names)).is_none()) ||
+                (
+                    (!(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)).is_none()) ||
+                    (
+                        (!(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names)).is_none()) ||
+                        (!(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)).is_none())
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 pub fn xa_air_m4b_rt_data_scalars(acc: Val) -> Val {
     let __th_1 = acc;
@@ -1407,7 +1428,7 @@ pub fn xa_air_m4b_rt_jsym_ents(syms: Val, idx: Val, acc: Val) -> Val {
 /// AIR x86-64 JIT) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 pub fn xa_air_m4b_rt_symtab_onto(jit_syms: Val, acc: Val) -> Val {
     if jit_syms.is_none() {
-        xa_asm(acc, label("rt_jit_symtab"), quad_data(0), quad_data(0))
+        xa_asm(acc, align8(), label("rt_jit_symtab"), quad_data(0), quad_data(0))
     } else {
         let acc1 = xa_asm(acc, label("rt_js_arch"), ascii("__xa_arch_x64_air"), zero_bytes(1), align8());
         let __th_1 = acc1;
@@ -1434,6 +1455,125 @@ pub fn xa_air_m4b_collect_data_lbls(xs: Val, tbl: Val) -> Val {
             xa_air_m4b_collect_data_lbls(tail(xs), xa_lbl_put(nth(1, f), true, tbl))
         } else {
             xa_air_m4b_collect_data_lbls(tail(xs), tbl)
+        }
+    }
+}
+
+/// Collect target label names from a packed chunk's deferred relocation list `rels` into map `m`.
+// local
+fn xa_air_m4b_collect_rels_lbls(rels: Val, m: Val) -> Val {
+    if rels.is_none() {
+        m
+    } else {
+        let lbl = head(tail(head(rels)));
+        xa_air_m4b_collect_rels_lbls(tail(rels), (if stringp(lbl) { xa_sb_put(lbl, true, m) } else { m }))
+    }
+}
+
+/// Collect all label names referenced by streaming x86-64 code accumulator `codeacc` into map `m`.
+pub fn xa_air_m4b_collect_codeacc_lbls(codeacc: Val, m: Val) -> Val {
+    if codeacc.is_none() {
+        m
+    } else {
+        let el = head(codeacc);
+        if pairp(el) {
+            let lbl = head(el);
+            xa_air_m4b_collect_codeacc_lbls(tail(codeacc), (if stringp(lbl) { xa_sb_put(lbl, true, m) } else { m }))
+        } else if vecp(el) {
+            xa_air_m4b_collect_codeacc_lbls(tail(codeacc), xa_air_m4b_collect_rels_lbls(al_at(el, 2), m))
+        } else {
+            xa_air_m4b_collect_codeacc_lbls(tail(codeacc), m)
+        }
+    }
+}
+
+/// Collect all label names referenced by user data quad-label entries in `udata` into map `m`.
+pub fn xa_air_m4b_collect_udata_lbls(udata: Val, m: Val) -> Val {
+    if udata.is_none() {
+        m
+    } else {
+        let it = head(udata);
+        if (pairp(it) && ((head(it) == 47) || (head(it) == "quad-label")) && stringp(nth(1, it))) {
+            xa_air_m4b_collect_udata_lbls(tail(udata), xa_sb_put(nth(1, it), true, m))
+        } else {
+            xa_air_m4b_collect_udata_lbls(tail(udata), m)
+        }
+    }
+}
+
+/// True when runtime `.data` label `nm` must be retained for `live-lbls` (referenced, zero-file-byte BSS buffer,
+/// `rt_clo_*`, or `rt_jit_symtab`).
+// local
+fn xa_air_m4b_rt_data_keep_lbl_p(nm: Val, live_lbls: Val) -> Val {
+    al_or(
+        xa_sb_has_p(nm, live_lbls),
+        || al_or(
+            xa_rt_bss_buffer_p(nm),
+            || (
+                (nm == "rt_jit_symtab") ||
+                (
+                    (nm.len() >= 7) &&
+                    ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")
+                )
+            )
+        )
+    )
+}
+
+/// Merge an incoming alignment directive `it` onto `pend-align`, keeping the stricter alignment (`51` > `50`).
+// local
+fn xa_air_m4b_merge_align(pend_align: Val, it: Val) -> Val {
+    if ((!pend_align.is_none()) && (head(pend_align) == 51)) {
+        pend_align
+    } else {
+        it
+    }
+}
+
+/// Shake canonical M4b runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+/// the GC root range (`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size` anchor block
+/// (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+// local
+fn xa_air_m4b_shake_rt_data_loop(xs: Val, live_lbls: Val, pin: Val, keep: Val, pend_align: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(xs);
+        let op = (if pairp(it) { head(it) } else { None });
+        if ((op == 50) || (op == 51)) {
+            if (!pin.is_none()) {
+                xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, pin, keep, None, cons(it, acc))
+            } else {
+                xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, keep, xa_air_m4b_merge_align(pend_align, it), acc)
+            }
+        } else if (op == 0) {
+            let nm = nth(1, it);
+            let acc_a = (if pend_align.is_none() { acc } else { cons(pend_align, acc) });
+            if al_eq(pin, sym("roots")) {
+                if (nm == "rt_static_roots_end") {
+                    xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, cons(it, acc_a))
+                } else {
+                    xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), true, None, cons(it, acc_a))
+                }
+            } else if al_eq(pin, sym("semi")) {
+                if (nm == "rt_peer_lock") {
+                    xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+                } else {
+                    xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), true, None, cons(it, acc_a))
+                }
+            } else if (nm == "rt_static_roots_start") {
+                xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), true, None, cons(it, acc_a))
+            } else if (nm == "rt_cli_argc") {
+                xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), true, None, cons(it, acc_a))
+            } else if al_truthy(&(xa_air_m4b_rt_data_keep_lbl_p(nm, live_lbls))) {
+                xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+            } else {
+                xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, acc)
+            }
+        } else if al_truthy(&(keep)) {
+            xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, pin, true, pend_align, cons(it, acc))
+        } else {
+            xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, pin, None, pend_align, acc)
         }
     }
 }
@@ -1490,6 +1630,7 @@ pub fn xa_air_m4b_rt_data_opts(bclo_refs: Val, jit_syms: Val) -> Val {
         align8(),
         label("m4b_shani_shuf"),
         xa_rt_act_emit_u32s_onto(vec![66051, 67438087, 134810123, 202182159]),
+        align8(),
         label("m4b_shani_k32"),
         xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()),
         align8()
@@ -1499,6 +1640,17 @@ pub fn xa_air_m4b_rt_data_opts(bclo_refs: Val, jit_syms: Val) -> Val {
     let __th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), __th_3);
     let __th_5 = xa_air_m4b_rt_symtab_onto(jit_syms, __th_4);
     reverse(__th_5)
+}
+
+/// Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+/// hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+pub fn xa_air_m4b_rt_data_shaken(bclo_refs: Val, jit_syms: Val, live_lbls: Val) -> Val {
+    let base = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms);
+    if ((!jit_syms.is_none()) || live_lbls.is_none()) {
+        base
+    } else {
+        xa_air_m4b_shake_rt_data_loop(base, live_lbls, None, None, None, None)
+    }
 }
 
 /// Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
@@ -2293,11 +2445,24 @@ pub fn xa_m4b_build_rt_air_v1(ctx: Val) -> Val {
     )
 }
 
+/// Add zero-byte label aliases `(orig -> alt-va)` to `tbl` for any compact alternative kept in place of `orig`.
+pub fn xa_m4b_apply_zero_stub_lbls(alts: Val, tbl: Val) -> Val {
+    if alts.is_none() {
+        tbl
+    } else {
+        let edge = head(alts);
+        let orig = head(edge);
+        let alt = tail(edge);
+        let va = (if numberp(xa_lbl_get_val(orig, tbl)) { None } else { xa_lbl_get_val(alt, tbl) });
+        xa_m4b_apply_zero_stub_lbls(tail(alts), (if numberp(va) { xa_lbl_put(orig, va, tbl) } else { tbl }))
+    }
+}
+
 /// Populate label table `tbl` from a list of `(name va)` pairs, rejecting duplicate names.
 // local
 fn xa_m4b_lbl_pairs_to_tbl(ps: Val, tbl: Val) -> Val {
     if ps.is_none() {
-        tbl
+        xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), tbl)
     } else {
         let p = head(ps);
         let nm = nth(0, p);
@@ -2331,12 +2496,29 @@ fn xa_m4b_user_ir_safe_p(insts: Val) -> Val {
     }
 }
 
-/// Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
-/// rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ...)`.
+/// Merge local/re-encoded label entries from `src` over `dst` without mutating `dst`.
 // local
-fn xa_m4b_reencode_user_loop(ufns: Val, vbase: Val, tbl: Val, acc: Val) -> Val {
+fn xa_m4b_merge_tbl_loop(ks: Val, src: Val, dst: Val) -> Val {
+    if ks.is_none() {
+        dst
+    } else {
+        let k = head(ks);
+        xa_m4b_merge_tbl_loop(tail(ks), src, xa_lbl_put(k, src.get(k), dst))
+    }
+}
+
+/// Merge all label bindings in `src` onto `dst`.
+// local
+fn xa_m4b_merge_tbl(src: Val, dst: Val) -> Val {
+    xa_m4b_merge_tbl_loop(map_keys(src), src, dst)
+}
+
+/// Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
+/// rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ... . ref-m)`.
+// local
+fn xa_m4b_reencode_user_loop(ufns: Val, vbase: Val, tbl: Val, ref_m: Val, acc: Val) -> Val {
     if ufns.is_none() {
-        reverse(acc)
+        cons(reverse(acc), ref_m)
     } else {
         let u = head(ufns);
         let flbl = nth(0, u);
@@ -2348,13 +2530,14 @@ fn xa_m4b_reencode_user_loop(ufns: Val, vbase: Val, tbl: Val, acc: Val) -> Val {
             panic!("{}", concat("forbidden raw-byte/align op in USER-MIR: ", flbl));
         } else {
             let pos0 = al_wrap((st - vbase));
-            let st1 = xa_stream_add_fn_ir(insts, vbase, vec![pos0, tbl, None]);
+            let st1 = xa_stream_add_fn_ir(insts, vbase, vec![pos0, HashMap::new(), None]);
             let end_off = nth(0, st1);
-            let tbl1 = nth(1, st1);
+            let tbl1 = xa_m4b_merge_tbl(nth(1, st1), tbl);
+            let ref_m1 = xa_air_m4b_collect_codeacc_lbls(nth(2, st1), ref_m);
             let chunks = xa_stream_resolve_loop(nth(2, st1), tbl1, None);
             let bs = xa_chunks_to_bytes(chunks);
             let sh = xa_m4b_sha256_hex(bs);
-            xa_m4b_reencode_user_loop(tail(ufns), vbase, tbl, cons(vec![flbl, st, al_wrap((end_off - pos0)), sh], acc))
+            xa_m4b_reencode_user_loop(tail(ufns), vbase, tbl, ref_m1, cons(vec![flbl, st, al_wrap((end_off - pos0)), sh], acc))
         }
     }
 }
@@ -2401,12 +2584,12 @@ fn xa_m4b_tmpl_scan_defs(lut: Val, s: Val, i: Val, end: Val, dict_2: Val, st: Va
     }
 }
 
-/// Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`
-/// and recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels.
+/// Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`,
+/// recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels, and collecting global label refs.
 // local
-fn xa_m4b_tmpl_reenc_code(lut: Val, s: Val, i: Val, end: Val, sub: Val, st: Val, pos: Val, ltbl: Val, ev: Val, tbl: Val, acc: Val, opens: Val) -> Val {
+fn xa_m4b_tmpl_reenc_code(lut: Val, s: Val, i: Val, end: Val, sub: Val, st: Val, pos: Val, ltbl: Val, ev: Val, tbl: Val, ref_m: Val, acc: Val, opens: Val) -> Val {
     if (i >= end) {
-        vec![pos, acc, opens]
+        vec![pos, acc, opens, ref_m]
     } else {
         let j = xa_air_m4b_tmpl_tok_end(s, i, end);
         let c = al_at(s, i);
@@ -2419,17 +2602,17 @@ fn xa_m4b_tmpl_reenc_code(lut: Val, s: Val, i: Val, end: Val, sub: Val, st: Val,
                 let lva = ltbl.get(lbl);
                 if numberp(lva) {
                     let rel = al_wrap((lva - al_wrap((st + next))));
-                    xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, cons((288230376151711744 | (rel & 4294967295)), acc), opens)
+                    xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, ref_m, cons((288230376151711744 | (rel & 4294967295)), acc), opens)
                 } else if (!ev.contains_key(lbl)) {
                     let gva = xa_lbl_get_val(lbl, tbl);
                     if (!numberp(gva)) {
                         panic!("{}", concat("unknown label in rt template re-encode: ", lbl));
                     } else {
                         let rel = al_wrap((gva - al_wrap((st + next))));
-                        xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, cons((288230376151711744 | (rel & 4294967295)), acc), opens)
+                        xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, xa_sb_put(lbl, true, ref_m), cons((288230376151711744 | (rel & 4294967295)), acc), opens)
                     }
                 } else {
-                    xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, cons(288230376151711744, acc), cons(pos, opens))
+                    xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, ref_m, cons(288230376151711744, acc), cons(pos, opens))
                 }
             }
         } else if (c == 35) {
@@ -2437,17 +2620,17 @@ fn xa_m4b_tmpl_reenc_code(lut: Val, s: Val, i: Val, end: Val, sub: Val, st: Val,
                 xa_air_m4b_tmpl_corrupt()
             } else {
                 let piece = al_at(al_at(sub, 2), xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 1))));
-                xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, al_wrap((pos + head(piece))), ltbl, ev, tbl, xa_rev_prepend(tail(piece), acc), opens)
+                xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, al_wrap((pos + head(piece))), ltbl, ev, tbl, ref_m, xa_rev_prepend(tail(piece), acc), opens)
             }
         } else {
-            xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, al_wrap((pos + xa_air_m4b_tmpl_run_len(i, j))), ltbl, ev, tbl, xa_air_m4b_tmpl_run(lut, s, i, j, acc), opens)
+            xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, al_wrap((pos + xa_air_m4b_tmpl_run_len(i, j))), ltbl, ev, tbl, ref_m, xa_air_m4b_tmpl_run(lut, s, i, j, acc), opens)
         }
     }
 }
 
-/// Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `(nm len sha256 open-offs)`.
+/// Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `((nm len sha256 open-offs) . ref-m)`.
 // local
-fn xa_m4b_reencode_rt_one(index: Val, o2_p: Val, nm: Val, st: Val, tbl: Val) -> Val {
+fn xa_m4b_reencode_rt_one(index: Val, o2_p: Val, nm: Val, st: Val, tbl: Val, ref_m: Val) -> Val {
     let o1 = xa_sb_get_val(nm, al_at(index, 3));
     let o2 = (if al_truthy(&(o2_p)) { xa_sb_get_val(nm, al_at(index, 5)) } else { None });
     let start = (if o2.is_none() { o1 } else { o2 });
@@ -2466,20 +2649,21 @@ fn xa_m4b_reencode_rt_one(index: Val, o2_p: Val, nm: Val, st: Val, tbl: Val) -> 
         let i3 = xa_m4b_tmpl_skip_kind(s, head(evr), end, 37);
         let dfr = xa_m4b_tmpl_scan_defs(lut, s, i3, end, dict_2, st, HashMap::new());
         let i5 = xa_m4b_tmpl_skip_kind(s, head(dfr), end, 46);
-        let cr = xa_m4b_tmpl_reenc_code(lut, s, i5, end, sub, st, 0, tail(dfr), tail(evr), tbl, None, None);
+        let cr = xa_m4b_tmpl_reenc_code(lut, s, i5, end, sub, st, 0, tail(dfr), tail(evr), tbl, ref_m, None, None);
         let bs = xa_chunks_to_bytes(reverse(nth(1, cr)));
-        vec![nm, nth(0, cr), xa_m4b_sha256_hex(bs), reverse(nth(2, cr))]
+        cons(vec![nm, nth(0, cr), xa_m4b_sha256_hex(bs), reverse(nth(2, cr))], nth(3, cr))
     }
 }
 
-/// Re-encode every `rt` item `(nm st)` from the trusted template shards.
+/// Re-encode every `rt` item `(nm st)` from the trusted template shards, returning `(entries . ref-m)`.
 // local
-fn xa_m4b_reencode_rt_loop(rt_items: Val, index: Val, o2_p: Val, tbl: Val, acc: Val) -> Val {
+fn xa_m4b_reencode_rt_loop(rt_items: Val, index: Val, o2_p: Val, tbl: Val, ref_m: Val, acc: Val) -> Val {
     if rt_items.is_none() {
-        reverse(acc)
+        cons(reverse(acc), ref_m)
     } else {
         let it = head(rt_items);
-        xa_m4b_reencode_rt_loop(tail(rt_items), index, o2_p, tbl, cons(xa_m4b_reencode_rt_one(index, o2_p, nth(0, it), nth(1, it), tbl), acc))
+        let pr = xa_m4b_reencode_rt_one(index, o2_p, nth(0, it), nth(1, it), tbl, ref_m);
+        xa_m4b_reencode_rt_loop(tail(rt_items), index, o2_p, tbl, tail(pr), cons(head(pr), acc))
     }
 }
 
@@ -2515,22 +2699,23 @@ fn xa_m4b_collect_stub_vas(ir: Val, tbl1: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
-/// and resolve against `tbl`, returning `(tramp-len tramp-sha256 stub-vas)`.
+/// and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 // local
-fn xa_m4b_pin_stubs(cli_main_p: Val, rt_items: Val, tbl: Val, vbase: Val) -> Val {
+fn xa_m4b_pin_stubs(cli_main_p: Val, rt_items: Val, tbl: Val, vbase: Val, ref_m: Val) -> Val {
     let rt_kept = xa_m4b_rt_kept_map(rt_items, HashMap::new());
     let tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p);
     let stub_ir = xa_air_m4b_nonjit_stubs_ir(rt_kept);
     let code0 = xa_elf_code_off();
-    let sst0 = vec![code0, tbl, None];
+    let sst0 = vec![code0, HashMap::new(), None];
     let sst1a = xa_stream_add_ir(tramp_ir, vbase, sst0);
     let sst1 = (if stub_ir.is_none() { sst1a } else { xa_stream_add_ir(stub_ir, vbase, sst1a) });
-    let tbl1 = nth(1, sst1);
+    let tbl1 = xa_m4b_merge_tbl(nth(1, sst1), tbl);
+    let ref_m1 = xa_air_m4b_collect_codeacc_lbls(nth(2, sst1), ref_m);
     let chunks = xa_stream_resolve_loop(nth(2, sst1), tbl1, None);
     let bs = xa_chunks_to_bytes(chunks);
     let s0 = xa_m4b_collect_stub_vas(tramp_ir, tbl1, HashMap::new(), None);
     let s1 = xa_m4b_collect_stub_vas(stub_ir, tbl1, HashMap::new(), None);
-    vec![al_wrap((nth(0, sst1) - code0)), xa_m4b_sha256_hex(bs), xa_append_fast(s0, s1)]
+    cons(vec![al_wrap((nth(0, sst1) - code0)), xa_m4b_sha256_hex(bs), xa_append_fast(s0, s1)], ref_m1)
 }
 
 /// Convert `(lbl . off)` pairs from `xa-rt-bss-split` into `(lbl off)` lists for S-expression serialization.
@@ -2594,9 +2779,9 @@ fn xa_m4b_ufn_has_p(ufns: Val, flbl: Val) -> Val {
 }
 
 /// Regenerate `xa_init_program` bytes from validated `init-args` using the trusted init generator and resolve against `tbl`.
-/// Returns `(init-va init-len init-sha256)`.
+/// Returns `((init-va init-len init-sha256) . ref-m)`.
 // local
-fn xa_m4b_pin_init(init_args: Val, ufns: Val, o2_p: Val, tbl: Val, vbase: Val) -> Val {
+fn xa_m4b_pin_init(init_args: Val, ufns: Val, o2_p: Val, tbl: Val, vbase: Val, ref_m: Val) -> Val {
     if (!(pairp(init_args) && (xa_list_len(init_args) == 7))) {
         panic!("{}", "malformed init-args for xa_init_program regeneration");
     } else {
@@ -2653,11 +2838,13 @@ fn xa_m4b_pin_init(init_args: Val, ufns: Val, o2_p: Val, tbl: Val, vbase: Val) -
                 None
             );
             let pos0 = al_wrap((init_va - vbase));
-            let res = xa_air_m4b_compile_init_program(cmod_init, top_fn, vec![pos0, tbl, None]);
+            let res = xa_air_m4b_compile_init_program(cmod_init, top_fn, vec![pos0, HashMap::new(), None]);
             let sst1 = tail(res);
-            let chunks = xa_stream_resolve_loop(nth(2, sst1), nth(1, sst1), None);
+            let tbl1 = xa_m4b_merge_tbl(nth(1, sst1), tbl);
+            let ref_m1 = xa_air_m4b_collect_codeacc_lbls(nth(2, sst1), ref_m);
+            let chunks = xa_stream_resolve_loop(nth(2, sst1), tbl1, None);
             let bs = xa_chunks_to_bytes(chunks);
-            vec![init_va, al_wrap((nth(0, sst1) - pos0)), xa_m4b_sha256_hex(bs)]
+            cons(vec![init_va, al_wrap((nth(0, sst1) - pos0)), xa_m4b_sha256_hex(bs)], ref_m1)
         }
     }
 }
@@ -2676,24 +2863,29 @@ pub fn xa_m4b_verify_grounding(req: Val) -> Val {
     let init_args = nth(8, req);
     let o2_p = nth(0, opts);
     let cli_main_p = nth(1, opts);
-    let rtdata = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms);
+    let core_roots = xa_air_rt_shake_core_roots();
+    let err_roots = xa_air_m4b_tmpl_err_roots(core_roots, None);
+    let fpre_names = map_keys(xa_be_x64_fpx_user_table());
+    let tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, HashMap::new());
+    let stub_pr = xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase, HashMap::new());
+    let stub_pin = head(stub_pr);
+    let index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
+    let rt_pr = xa_m4b_reencode_rt_loop(rt_items, index, o2_p, tbl, tail(stub_pr), None);
+    let rt_reenc = head(rt_pr);
+    let u_pr = xa_m4b_reencode_user_loop(ufns, vbase, tbl, tail(rt_pr), None);
+    let reenc = head(u_pr);
+    let init_pr = xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase, tail(u_pr));
+    let init_pin = head(init_pr);
+    let live_lbls = tail(init_pr);
+    let rtdata = xa_air_m4b_rt_data_shaken(bclo_refs, jit_syms, live_lbls);
     let rt_split = xa_rt_bss_split(rtdata, 0, 49);
     let prd = xa_pass1_data(head(rt_split), 0, datavaddr, HashMap::new());
     let rtdsz = head(tail(prd));
     let rt_fb_objs = reverse(xa_m4b_data_objs_walk(head(prd), 0, datavaddr, None, 0, None));
     let rt_bss_size = head(tail(rt_split));
     let rt_bss_lbls = xa_m4b_bss_pairs_to_lists(tail(tail(rt_split)), None);
-    let core_roots = xa_air_rt_shake_core_roots();
-    let err_roots = xa_air_m4b_tmpl_err_roots(core_roots, None);
-    let fpre_names = map_keys(xa_be_x64_fpx_user_table());
-    let tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, HashMap::new());
     let rt_fb_bytes = xa_chunks_to_bytes(reverse(xa_pass2_raw_loop(head(rt_split), 0, datavaddr, tbl, None)));
     let rt_fb_sha = xa_m4b_sha256_hex(rt_fb_bytes);
-    let stub_pin = xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase);
-    let index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
-    let rt_reenc = xa_m4b_reencode_rt_loop(rt_items, index, o2_p, tbl, None);
-    let reenc = xa_m4b_reencode_user_loop(ufns, vbase, tbl, None);
-    let init_pin = xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase);
     vec![
         rt_fb_objs,
         rtdsz,
