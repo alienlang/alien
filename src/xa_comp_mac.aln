@@ -553,7 +553,9 @@
     ((equal name "append-file") (list 2 "rt_b_append_file" "rt_clo_append_file"))
     ((equal name "assoc") (list 2 "rt_b_assoc" "rt_clo_assoc"))
     ((equal name "apply") (list -1 "rt_b_apply" "rt_clo_apply"))
-    (t nil)))
+    ((equal name "adler32-update") (list 4 "rt_b_adler32_update" "rt_clo_adler32_update"))
+    ((equal name "adler32-combine") (list 3 "rt_b_adler32_combine" "rt_clo_adler32_combine"))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`b*`): byte/bytes primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 (def xa-builtin-info-b (name)
@@ -623,7 +625,9 @@
     ((equal name "cli-args") (list 0 "rt_b_cli_args" "rt_clo_cli_args"))
     ((equal name "crc32c-u8-vec") (list 4 "rt_b_crc32c_u8_vec" "rt_clo_crc32c_u8_vec"))
     ((equal name "crc32c-str") (list 4 "rt_b_crc32c_str" "rt_clo_crc32c_str"))
-    (t nil)))
+    ((equal name "crc32-ieee-u8-vec") (list 4 "rt_b_crc32_ieee_u8_vec" "rt_clo_crc32_ieee_u8_vec"))
+    ((equal name "crc32-ieee-str") (list 4 "rt_b_crc32_ieee_str" "rt_clo_crc32_ieee_str"))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`e*`): equality, element access, and error mapped to runtime labels.
 (def xa-builtin-info-e (name)
@@ -2455,10 +2459,10 @@
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "bytes-crc32c" "u8-vec-find" "ffi-write-bytes"
-                   "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
+                   "adler32-combine" "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
                    "sys-fd-read-ptr" "sys-fd-read-exact-ptr" "sys-fd-write-ptr"
                    "ffi-memcpy" "ffi-memset" "ffi-write-f64-vec" "ffi-write-i64-vec") 1 0))
-    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes" "crc32c-u8-vec" "crc32c-str" "ffi-write-leb128" "ffi-write-zigzag" "ffi-write-i64-dec") 1 0))
+    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes" "crc32c-u8-vec" "crc32c-str" "crc32-ieee-u8-vec" "crc32-ieee-str" "adler32-update" "ffi-write-leb128" "ffi-write-zigzag" "ffi-write-i64-dec") 1 0))
     ((and (equal argc 5) (xa-str-in hname "ffi-copy-at" "ffi-parse-i64-to" "ffi-parse-f64-to" "ffi-read-leb128-to" "ffi-read-zigzag-to" "ffi-read-zigzag-array" "ffi-write-zigzag-from" "ffi-write-zigzag-array")) 1)
     ((and (equal argc 6) (equal hname "ffi-scan-copy-json-str")) 1)
     (t 0)))
