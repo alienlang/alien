@@ -65,8 +65,10 @@
 
   ;; Extract identifier prefix starting at byte 0 of src.
   (def- first-ident ((src str) (i i64)) -> str
-    (if (>= i (len src)) src
-      (if (ident-byte? (byte src i)) (first-ident src (+ i 1)) (sub src 0 i))))
+    (cond
+      ((>= i (len src)) src)
+      ((ident-byte? (byte src i)) (first-ident src (+ i 1)))
+      (t (sub src 0 i))))
 
   ;; Split comma-separated declarators at bracket/quote depth 0 for "export const a=..., b=...;".
   (def- collect-decl-idents ((s0 str) (i i64) (depth i64) (q i64) (expect-id bool)
@@ -116,17 +118,30 @@
                   ((equal ln "export { AM };")
                    (collect-exports (cdr lines) nxt (cons "AM" acc)))
                   ((s/starts-with ln "export const ")
-                   (collect-exports (cdr lines) nxt
-                     (append (reverse (collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)) acc)))
+                   (let ((ids (collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)))
+                     (if (null ids)
+                       (res/Err (cat "web_bundle: empty export const declaration: " ln))
+                       (collect-exports (cdr lines) nxt (append (reverse ids) acc)))))
                   ((s/starts-with ln "export let ")
-                   (collect-exports (cdr lines) nxt
-                     (append (reverse (collect-decl-idents (sub ln 11 (len ln)) 0 0 0 t nil)) acc)))
+                   (let ((ids (collect-decl-idents (sub ln 11 (len ln)) 0 0 0 t nil)))
+                     (if (null ids)
+                       (res/Err (cat "web_bundle: empty export let declaration: " ln))
+                       (collect-exports (cdr lines) nxt (append (reverse ids) acc)))))
                   ((s/starts-with ln "export function ")
-                   (collect-exports (cdr lines) nxt (cons (first-ident (sub ln 16 (len ln)) 0) acc)))
+                   (let ((id (first-ident (sub ln 16 (len ln)) 0)))
+                     (if (= (len id) 0)
+                       (res/Err (cat "web_bundle: missing export function name: " ln))
+                       (collect-exports (cdr lines) nxt (cons id acc)))))
                   ((s/starts-with ln "export async function ")
-                   (collect-exports (cdr lines) nxt (cons (first-ident (sub ln 22 (len ln)) 0) acc)))
+                   (let ((id (first-ident (sub ln 22 (len ln)) 0)))
+                     (if (= (len id) 0)
+                       (res/Err (cat "web_bundle: missing export async function name: " ln))
+                       (collect-exports (cdr lines) nxt (cons id acc)))))
                   ((s/starts-with ln "export class ")
-                   (collect-exports (cdr lines) nxt (cons (first-ident (sub ln 13 (len ln)) 0) acc)))
+                   (let ((id (first-ident (sub ln 13 (len ln)) 0)))
+                     (if (= (len id) 0)
+                       (res/Err (cat "web_bundle: missing export class name: " ln))
+                       (collect-exports (cdr lines) nxt (cons id acc)))))
                   ((s/starts-with ln "export ")
                    (res/Err (cat "web_bundle: unsupported export form: " ln)))
                   (t (collect-exports (cdr lines) nxt acc))))))))))
@@ -175,20 +190,21 @@
                 (mname (if (>= dot 0) (sub rest 0 dot) rest))
                 (lhs (s/trim (sub ln 7 from-pos)))
                 (mv (mod-var mname)))
-           (if (not (has exports-by-mod mname))
-             (res/Err (cat "web_bundle: unknown provider module: " mname))
-             (if (s/starts-with lhs "* as ")
-               (res/Ok (cat "const " (s/trim (sub lhs 5 (len lhs))) "=" mv ";"))
-               (if (and (s/starts-with lhs "{") (s/ends-with lhs "}"))
-                 (let ((inner (sub lhs 1 (- (len lhs) 1))))
-                   (match (check-named-bindings (s/split-str inner ",") (get exports-by-mod mname) mname)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok _)
-                      (let ((kept (prune-unused-am-names (s/split-str inner ",") (or keep-am (not (equal mname "codec"))) nil)))
-                        (if (null kept)
-                          (res/Ok "")
-                          (res/Ok (cat "const {" (s/join-nonempty kept ",") "}=" mv ";")))))))
-                 (res/Err (cat "web_bundle: unsupported import binding: " ln)))))))
+           (cond
+             ((not (has exports-by-mod mname))
+              (res/Err (cat "web_bundle: unknown provider module: " mname)))
+             ((s/starts-with lhs "* as ")
+              (res/Ok (cat "const " (s/trim (sub lhs 5 (len lhs))) "=" mv ";")))
+             ((and (s/starts-with lhs "{") (s/ends-with lhs "}"))
+              (let ((inner (sub lhs 1 (- (len lhs) 1))))
+                (match (check-named-bindings (s/split-str inner ",") (get exports-by-mod mname) mname)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _)
+                   (let ((kept (prune-unused-am-names (s/split-str inner ",") (or keep-am (not (equal mname "codec"))) nil)))
+                     (if (null kept)
+                       (res/Ok "")
+                       (res/Ok (cat "const {" (s/join-nonempty kept ",") "}=" mv ";"))))))))
+             (t (res/Err (cat "web_bundle: unsupported import binding: " ln))))))
         ((s/starts-with ln "import ")
          (res/Err (cat "web_bundle: unsupported import form: " ln)))
         ((equal ln "export { AM };") (res/Ok ""))
@@ -225,16 +241,36 @@
   (def- list-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m (list-to-set (cdr xs) (put m (car xs) t))))
 
+  ;; Verify that each top-level bundle re-export exists in its provider module's export map.
+  (def- check-top-reexports ((specs (list (pair str (list str)))) (exports-by-mod (map str (map str bool))))
+      -> (res/Result bool str)
+    (if (null specs)
+      (res/Ok t)
+      (let* ((mname (car (car specs)))
+             (names (cdr (car specs))))
+        (if (not (has exports-by-mod mname))
+          (res/Err (cat "web_bundle: missing provider module for top-level export: " mname))
+          (match (check-named-bindings names (get exports-by-mod mname) mname)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _) (check-top-reexports (cdr specs) exports-by-mod)))))))
+
   ;; Wrap one module in an isolated IIFE and register its derived exports for downstream modules.
   (def- bundle-mods-loop ((mods (list (pair str str))) (exports-by-mod (map str (map str bool)))
                           (used-by-mod (map str (map str bool))) (folded-am bool)
                           (acc (list str))) -> (res/Result str str)
     (if (null mods)
-      (res/Ok (minify-glue-js
-                (cat (s/join-nonempty (reverse acc) "")
-                     "export const {AlienWebHost,boot}=_h;\n"
-                     "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;\n"
-                     "export const {TextMeasurer}=_m;\n")))
+      (match (check-top-reexports
+               (list (cons "host" (list "AlienWebHost" "boot"))
+                     (cons "native" (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson"))
+                     (cons "measure" (list "TextMeasurer")))
+               exports-by-mod)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (res/Ok (minify-glue-js
+                   (cat (s/join-nonempty (reverse acc) "")
+                        "export const {AlienWebHost,boot}=_h;\n"
+                        "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;\n"
+                        "export const {TextMeasurer}=_m;\n")))))
       (let* ((mname (car (car mods)))
              (src (cdr (car mods)))
              (lines (s/split-lines src))
@@ -264,8 +300,10 @@
 
   ;; True if string s0 is an integer literal ("-?[0-9]+").
   (def- int-lit-loop ((s0 str) (i i64)) -> bool
-    (if (>= i (len s0)) t
-      (if (digit-byte? (byte s0 i)) (int-lit-loop s0 (+ i 1)) nil)))
+    (cond
+      ((>= i (len s0)) t)
+      ((digit-byte? (byte s0 i)) (int-lit-loop s0 (+ i 1)))
+      (t nil)))
 
   (def- int-lit? ((s0 str)) -> bool
     (let ((n (len s0)))
@@ -460,14 +498,15 @@
   ;; Collect all identifiers matching "AM.<IDENT>" across a list of module sources.
   (def- collect-am-refs-str ((src str) (i i64) (acc (map str bool))) -> (map str bool)
     (let ((n (len src)))
-      (if (>= (+ i 3) n) acc
-        (if (and (= (byte src i) 65) (= (byte src (+ i 1)) 77) (= (byte src (+ i 2)) 46)
-                 (or (= i 0) (let ((p (byte src (- i 1)))) (and (not (ident-byte? p)) (not (= p 46))))))
-          (let ((nm (first-ident (sub src (+ i 3) n) 0)))
-            (if (> (len nm) 0)
-              (collect-am-refs-str src (+ (+ i 3) (len nm)) (put acc nm t))
-              (collect-am-refs-str src (+ i 3) acc)))
-          (collect-am-refs-str src (+ i 1) acc)))))
+      (cond
+        ((>= (+ i 3) n) acc)
+        ((and (= (byte src i) 65) (= (byte src (+ i 1)) 77) (= (byte src (+ i 2)) 46)
+              (or (= i 0) (let ((p (byte src (- i 1)))) (and (not (ident-byte? p)) (not (= p 46))))))
+         (let ((nm (first-ident (sub src (+ i 3) n) 0)))
+           (if (> (len nm) 0)
+             (collect-am-refs-str src (+ (+ i 3) (len nm)) (put acc nm t))
+             (collect-am-refs-str src (+ i 3) acc))))
+        (t (collect-am-refs-str src (+ i 1) acc)))))
 
   ;; Check whether a consumer module uses AM dynamically (AM[ / AM?. / bare AM) or shadows AM as a parameter/local.
   (def- am-unsafe-use-line? ((ln str)) -> bool
@@ -477,18 +516,21 @@
         (am-unsafe-scan ln 0 n))))
 
   (def- am-unsafe-scan ((ln str) (i i64) (n i64)) -> bool
-    (if (> (+ i 2) n) nil
-      (if (and (= (byte ln i) 65) (= (byte ln (+ i 1)) 77)
-               (or (= i 0) (let ((p (byte ln (- i 1)))) (and (not (ident-byte? p)) (not (= p 46)))))
-               (or (>= (+ i 2) n) (not (ident-byte? (byte ln (+ i 2))))))
-        (let ((nxt (if (< (+ i 2) n) (byte ln (+ i 2)) 0)))
-          ;; In non-import lines, ONLY contiguous static "AM.<ident>" is safe to fold (matches collect-am-refs-str).
-          (if (not (= nxt 46)) t (am-unsafe-scan ln (+ i 2) n)))
-        (am-unsafe-scan ln (+ i 1) n))))
+    (cond
+      ((> (+ i 2) n) nil)
+      ((and (= (byte ln i) 65) (= (byte ln (+ i 1)) 77)
+            (or (= i 0) (let ((p (byte ln (- i 1)))) (and (not (ident-byte? p)) (not (= p 46)))))
+            (or (>= (+ i 2) n) (not (ident-byte? (byte ln (+ i 2))))))
+       (let ((nxt (if (< (+ i 2) n) (byte ln (+ i 2)) 0)))
+         ;; In non-import lines, ONLY contiguous static "AM.<ident>" is safe to fold (matches collect-am-refs-str).
+         (if (not (= nxt 46)) t (am-unsafe-scan ln (+ i 2) n))))
+      (t (am-unsafe-scan ln (+ i 1) n))))
 
   (def- am-unsafe-use-lines? ((lines (list str))) -> bool
-    (if (null lines) nil
-      (if (am-unsafe-use-line? (s/trim (car lines))) t (am-unsafe-use-lines? (cdr lines)))))
+    (cond
+      ((null lines) nil)
+      ((am-unsafe-use-line? (s/trim (car lines))) t)
+      (t (am-unsafe-use-lines? (cdr lines)))))
 
   ;; Check whether any consumer module imports from ./am_web_protocol.mjs using anything
   ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or uses dynamic/shadowed/template AM.
@@ -566,8 +608,10 @@
           (retain-surviving-consts (cdr lines) proto-folded consumers acc)))))
 
   (def- any-mod-contains-word? ((mods (list (pair str str))) (nm str)) -> bool
-    (if (null mods) nil
-      (if (contains-word? (cdr (car mods)) nm 0) t (any-mod-contains-word? (cdr mods) nm))))
+    (cond
+      ((null mods) nil)
+      ((contains-word? (cdr (car mods)) nm 0) t)
+      (t (any-mod-contains-word? (cdr mods) nm))))
 
   ;; Check whether non-import lines of a post-folded module still reference bare identifier "AM".
   (def- body-uses-am? ((lines (list str))) -> bool
@@ -832,7 +876,8 @@
         (add-named-to-set (cdr names) (if (> (len nm) 0) (put s0 nm t) s0)))))
 
   (def- collect-imported-from-lines ((lines (list str)) (used-by-mod (map str (map str bool))) (keep-am bool)) -> (map str (map str bool))
-    (if (null lines) used-by-mod
+    (if (null lines)
+      used-by-mod
       (let* ((ln (s/trim (car lines)))
              (from-pos (s/index-of ln " from \"./am_web_")))
         (if (and (s/starts-with ln "import ") (>= from-pos 0))
@@ -841,14 +886,16 @@
                  (mname (if (>= dot 0) (sub rest 0 dot) rest))
                  (lhs (s/trim (sub ln 7 from-pos)))
                  (cur (if (has used-by-mod mname) (get used-by-mod mname) (map))))
-            (if (s/starts-with lhs "* as ")
-              (collect-imported-from-lines (cdr lines) (put used-by-mod mname (put cur "*" t)) keep-am)
-              (if (and (s/starts-with lhs "{") (s/ends-with lhs "}"))
-                (let* ((inner (sub lhs 1 (- (len lhs) 1)))
-                       (names (prune-unused-am-names (s/split-str inner ",") (or keep-am (not (equal mname "codec"))) nil)))
-                  (collect-imported-from-lines (cdr lines)
-                    (put used-by-mod mname (add-named-to-set names cur)) keep-am))
-                (collect-imported-from-lines (cdr lines) used-by-mod keep-am))))
+            (cond
+              ((s/starts-with lhs "* as ")
+               (collect-imported-from-lines (cdr lines) (put used-by-mod mname (put cur "*" t)) keep-am))
+              ((and (s/starts-with lhs "{") (s/ends-with lhs "}"))
+               (let* ((inner (sub lhs 1 (- (len lhs) 1)))
+                      (names (prune-unused-am-names (s/split-str inner ",") (or keep-am (not (equal mname "codec"))) nil)))
+                 (collect-imported-from-lines (cdr lines)
+                   (put used-by-mod mname (add-named-to-set names cur)) keep-am)))
+              (t
+               (collect-imported-from-lines (cdr lines) used-by-mod keep-am))))
           (collect-imported-from-lines (cdr lines) used-by-mod keep-am)))))
 
   (def- collect-imported-all ((mods (list (pair str str))) (acc (map str (map str bool))) (folded-am bool)) -> (map str (map str bool))
