@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -136,6 +136,10 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{1, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"}
 	} else if alEqual(name, "bytes-hmac-sha1") {
 		return []any{2, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"}
+	} else if alEqual(name, "bytes-hmac-sha256-init") {
+		return []any{1, "rt_b_bytes_hmac_sha256_init", "rt_clo_bytes_hmac_sha256_init"}
+	} else if alEqual(name, "bytes-hmac-sha256-mac") {
+		return []any{2, "rt_b_bytes_hmac_sha256_mac", "rt_clo_bytes_hmac_sha256_mac"}
 	} else if alEqual(name, "bytes-blake2b") {
 		return []any{3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"}
 	} else if alEqual(name, "bytes-blake2b-param") {
@@ -162,6 +166,14 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{1, "rt_b_i64_ctz", "rt_clo_i64_ctz"}
 	} else if alEqual(name, "i64-clz") {
 		return []any{1, "rt_b_i64_clz", "rt_clo_i64_clz"}
+	} else if alEqual(name, "crc32-ieee-str") {
+		return []any{4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"}
+	} else if alEqual(name, "crc32-ieee-u8-vec") {
+		return []any{4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"}
+	} else if alEqual(name, "adler32-update") {
+		return []any{4, "rt_b_adler32_update", "rt_clo_adler32_update"}
+	} else if alEqual(name, "adler32-combine") {
+		return []any{3, "rt_b_adler32_combine", "rt_clo_adler32_combine"}
 	} else {
 		return nil
 	}
@@ -270,6 +282,17 @@ func xaWordSha1P(hn any, argc any) any {
 	}
 }
 
+// The keyed HMAC-SHA256 midstate builtins `(bytes-hmac-sha256-init key)` and `(bytes-hmac-sha256-mac state64 msg)`.
+func xaWordHmacKeyedP(hn any, argc any) any {
+	if alEqual(hn, "bytes-hmac-sha256-init") {
+		return alEqual(argc, 1)
+	} else if alEqual(hn, "bytes-hmac-sha256-mac") {
+		return alEqual(argc, 2)
+	} else {
+		return nil
+	}
+}
+
 // Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 // f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 // XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -317,8 +340,14 @@ func xaWordRetType(hn any, argc any) any {
 		return "str"
 	} else if alTruthy(xaWordSha1P(hn, argc)) {
 		return "str"
+	} else if alTruthy(xaWordHmacKeyedP(hn, argc)) {
+		return "str"
 	} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) {
 		return "i64-vec"
+	} else if ((alEqual(argc, 4) &&
+			alTruthy(xaStrIn(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update"))) ||
+		(alEqual(argc, 3) && alEqual(hn, "adler32-combine"))) {
+		return 1
 	} else {
 		return 0
 	}
@@ -373,6 +402,8 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		}
 	} else if alTruthy(xaWordSha1P(hn, argc)) {
 		return "str"
+	} else if alTruthy(xaWordHmacKeyedP(hn, argc)) {
+		return "str"
 	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ntt")) {
 		if alEqual(idx, 0) {
 			return "i64-vec"
@@ -393,6 +424,26 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		} else {
 			return 1
 		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "crc32-ieee-str")) {
+		if alEqual(idx, 1) {
+			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "crc32-ieee-u8-vec")) {
+		if alEqual(idx, 1) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "adler32-update")) {
+		if alEqual(idx, 1) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 3) && alEqual(hn, "adler32-combine")) {
+		return 1
 	} else {
 		return 0
 	}
@@ -455,6 +506,8 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_sha384",
 		"rt_b_bytes_sha1",
 		"rt_b_bytes_hmac_sha1",
+		"rt_b_bytes_hmac_sha256_init",
+		"rt_b_bytes_hmac_sha256_mac",
 		"rt_b_bytes_blake2b",
 		"rt_b_bytes_blake2b_param",
 		"rt_b_bytes_keccak_f1600_4x",
@@ -462,7 +515,15 @@ func xaWordRtKind(rtn any) any {
 	)) {
 		return "string"
 	} else if (alTruthy(xaWordRtBitopP(rtn)) ||
-		alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
+		alTruthy(xaStrIn(
+			rtn,
+			"rt_b_bytes_xxh32",
+			"rt_b_bytes_xxh64_low",
+			"rt_b_crc32_ieee_str",
+			"rt_b_crc32_ieee_u8_vec",
+			"rt_b_adler32_update",
+			"rt_b_adler32_combine",
+		))) {
 		return "fix"
 	} else if alTruthy(xaWordStrbufRtP(rtn)) {
 		return "strbuf"
@@ -542,6 +603,13 @@ func xaWordRtNogcP(rtn any) any {
 								"rt_aead_aes128_gcm_hw",
 								"rt_aead_aes256_gcm_hw",
 								"rt_aead_chacha20_avx2",
+								"rt_media_hw_probe",
+								"rt_crc32_ieee_hw",
+								"rt_adler32_hw",
+								"rt_b_crc32_ieee_str",
+								"rt_b_crc32_ieee_u8_vec",
+								"rt_b_adler32_update",
+								"rt_b_adler32_combine",
 							)
 						},
 					)
@@ -573,6 +641,7 @@ func xaWordRtArity2P(rtn any) any {
 											"rt_b_vec_make",
 											"rt_b_bytes_aes128_ecb_block",
 											"rt_b_bytes_hmac_sha1",
+											"rt_b_bytes_hmac_sha256_mac",
 										),
 										func() any {
 											return (alEqual(rtn, "rt_keccak4x_hw") || alEqual(rtn, "rt_keccak1x_hw"))
@@ -618,9 +687,11 @@ func xaWordRtArity1P(rtn any) any {
 								"rt_b_bytes_sha512",
 								"rt_b_bytes_sha384",
 								"rt_b_bytes_sha1",
+								"rt_b_bytes_hmac_sha256_init",
 								"rt_sha512_hw_probe",
 								"rt_b_bytes_keccak_f1600_4x",
 								"rt_pqc_hw_probe",
+								"rt_media_hw_probe",
 							)
 						},
 					)
@@ -644,9 +715,16 @@ func xaWordNttRtP(rtn any) any {
 	)
 }
 
-// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
+// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+// Adler-32 combine, and the IEEE CRC-32 HW leaf.
 func xaWordRtArity3P(rtn any) any {
-	return xaStrIn(rtn, "rt_b_bytes_keccak_absorb", "rt_b_bytes_blake2b")
+	return xaStrIn(
+		rtn,
+		"rt_b_bytes_keccak_absorb",
+		"rt_b_bytes_blake2b",
+		"rt_b_adler32_combine",
+		"rt_crc32_ieee_hw",
+	)
 }
 
 // Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
@@ -655,7 +733,7 @@ func xaWordRtArity5P(rtn any) any {
 }
 
 // Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-// Keccak sponge, the NTT and the SHA-512 hardware compressor.
+// Keccak sponge, the NTT, the SHA-512 hardware compressor, and the IEEE CRC-32 / Adler-32 checksum routines.
 func xaWordRtArity4P(rtn any) any {
 	return xaStrIn(
 		rtn,
@@ -682,6 +760,10 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_fbip_i64_vec_pqmul",
 		"rt_b_i64_vec_ecc",
 		"rt_fbip_i64_vec_ecc",
+		"rt_b_crc32_ieee_str",
+		"rt_b_crc32_ieee_u8_vec",
+		"rt_b_adler32_update",
+		"rt_adler32_hw",
 	)
 }
 
@@ -707,7 +789,13 @@ func xaWordAbiSelftest() any {
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_blake2b", 3)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_sha1", 1)) &&
-		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2))) {
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_adler32_update", 4)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_adler32_combine", 3))) {
 		return true
 	} else {
 		panic("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")

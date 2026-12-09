@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 96 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1904,5 +1904,94 @@ pub fn xa_a64_aead_leaf_ir(fname: Val, lbl: Val) -> Val {
     } else {
         panic!("{}", concat("xa-a64-aead-leaf-ir: unknown AEAD leaf ", fname));
     }
+}
+
+/// Materialize a 32-bit SHA-1 round constant (`lo` | `hi << 16`) broadcast across all 4S lanes of `vreg`.
+// local
+fn xa_a64_sha1_k(acc: Val, vreg: Val, lo: Val, hi: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = cons(vec![sym("movz"), 3, lo, 0], __th_1);
+    let __th_3 = cons(vec![sym("movk"), 3, hi, 1], __th_2);
+    cons(vec![sym("v-dup-gpr"), sym("s4"), vreg, 3], __th_3)
+}
+
+/// Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc.
+// local
+fn xa_a64_sha1_group(acc: Val, g: Val) -> Val {
+    let m0 = (4 + (g & 3));
+    let m1 = (4 + ((g + 1) & 3));
+    let m2 = (4 + ((g + 2) & 3));
+    let m3 = (4 + ((g + 3) & 3));
+    let kreg = (16 + al_div(g, 5));
+    let e_cur = (if ((g & 1) == 0) { 1 } else { 2 });
+    let e_nxt = (if ((g & 1) == 0) { 2 } else { 1 });
+    let op = (if (g < 5) { sym("v-sha1c") } else { (if (g < 10) { sym("v-sha1p") } else { (if (g < 15) { sym("v-sha1m") } else { sym("v-sha1p") }) }) });
+    let a1 = {
+        let __th_1 = acc;
+        let __th_2 = cons(vec![sym("v-add"), sym("s4"), 3, m0, kreg], __th_1);
+        let __th_3 = cons(vec![sym("v-sha1h"), e_nxt, 0], __th_2);
+        cons(vec![op, 0, e_cur, 3], __th_3)
+    };
+    if (g < 16) {
+        let __th_1 = a1;
+        let __th_2 = cons(vec![sym("v-sha1su0"), m0, m1, m2], __th_1);
+        cons(vec![sym("v-sha1su1"), m0, m3], __th_2)
+    } else {
+        a1
+    }
+}
+
+/// Tail-recursively emit all 20 4-round ARMv8 SHA-1 groups (rounds 0..79).
+// local
+fn xa_a64_sha1_groups(acc: Val, g: Val) -> Val {
+    if (g >= 20) {
+        acc
+    } else {
+        xa_a64_sha1_groups(xa_a64_sha1_group(acc, g), (g + 1))
+    }
+}
+
+/// Emit the frameless ARMv8.0-Crypto multi-block SHA-1 leaf at label `lbl`; zeroes scratch vector regs before ret.
+pub fn xa_a64_sha1_hw_ir(lbl: Val) -> Val {
+    let a0 = {
+        let __th_1 = vec![vec![sym("lbl"), lbl]];
+        let __th_2 = cons(vec![sym("cmp-i"), 2, 0], __th_1);
+        cons(vec![sym("bcond"), "le", ".La_sha1_done"], __th_2)
+    };
+    let a1 = xa_a64_sha1_k(xa_a64_sha1_k(xa_a64_sha1_k(xa_a64_sha1_k(a0, 16, 31129, 23170), 17, 60321, 28377), 18, 48348, 36635), 19, 49622, 51810);
+    let a2 = {
+        let __th_1 = a1;
+        let __th_2 = cons(vec![sym("movz"), 3, 0, 0], __th_1);
+        let __th_3 = cons(vec![sym("ldr-q"), 0, 0, 0], __th_2);
+        let __th_4 = cons(vec![sym("ldr-s"), 1, 0, 16], __th_3);
+        let __th_5 = cons(vec![sym("lbl"), ".La_sha1_blk"], __th_4);
+        let __th_6 = cons(vec![sym("v-mov"), 20, 0], __th_5);
+        let __th_7 = cons(vec![sym("v-mov"), 21, 1], __th_6);
+        let __th_8 = cons(vec![sym("ldr-q"), 4, 1, 0], __th_7);
+        let __th_9 = cons(vec![sym("v-rev32"), 4, 4], __th_8);
+        let __th_10 = cons(vec![sym("ldr-q"), 5, 1, 16], __th_9);
+        let __th_11 = cons(vec![sym("v-rev32"), 5, 5], __th_10);
+        let __th_12 = cons(vec![sym("ldr-q"), 6, 1, 32], __th_11);
+        let __th_13 = cons(vec![sym("v-rev32"), 6, 6], __th_12);
+        let __th_14 = cons(vec![sym("ldr-q"), 7, 1, 48], __th_13);
+        let __th_15 = cons(vec![sym("v-rev32"), 7, 7], __th_14);
+        cons(vec![sym("add-i"), 1, 1, 64], __th_15)
+    };
+    let a3 = {
+        let __th_1 = xa_a64_sha1_groups(a2, 0);
+        let __th_2 = cons(vec![sym("v-add"), sym("s4"), 0, 0, 20], __th_1);
+        let __th_3 = cons(vec![sym("v-add"), sym("s4"), 1, 1, 21], __th_2);
+        let __th_4 = cons(vec![sym("subs-i"), 2, 2, 1], __th_3);
+        let __th_5 = cons(vec![sym("bcond"), "ne", ".La_sha1_blk"], __th_4);
+        let __th_6 = cons(vec![sym("str-q"), 0, 0, 0], __th_5);
+        cons(vec![sym("str-s"), 1, 0, 16], __th_6)
+    };
+    reverse(
+        {
+            let __th_1 = xa_a64ae_zero_vregs(a3, vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21]);
+            let __th_2 = cons(vec![sym("lbl"), ".La_sha1_done"], __th_1);
+            cons(vec![sym("ret")], __th_2)
+        }
+    )
 }
 

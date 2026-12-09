@@ -5194,11 +5194,31 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 [[nodiscard]] AlVal xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra(auto air_l_fn0, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto target, auto sv_m, auto nhr, auto ipra) {
-  if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "a64-aead-hw"))) {
+  const auto fattrs = xa_air_fn_attrs(air_l_fn0);
+  if (al_truthy(xa_air_v_has_attr_p(fattrs, "a64-aead-hw"))) {
     const auto fname = xa_air_fn_name(air_l_fn0);
     return xa_air_ok(
       al_list(
         xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)),
+        cmod,
+        al_list(int64_t{0}, int64_t{0}, int64_t{0}, al_sym("fast"))
+      )
+    );
+  } else if (al_truthy(xa_air_v_has_attr_p(fattrs, "a64-media-hw"))) {
+    const auto fname = xa_air_fn_name(air_l_fn0);
+    return xa_air_ok(
+      al_list(
+        xa_a64_media_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)),
+        cmod,
+        al_list(int64_t{0}, int64_t{0}, int64_t{0}, al_sym("fast"))
+      )
+    );
+  } else if (al_truthy(xa_air_v_has_attr_p(fattrs, "hw-sha1")) &&
+    al_truthy(xa_air_v_has_attr_p(fattrs, "noguard")) &&
+    al_equal(xa_air_fn_name(air_l_fn0), "rt_sha1_blocks_shani")) {
+    return xa_air_ok(
+      al_list(
+        xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map)),
         cmod,
         al_list(int64_t{0}, int64_t{0}, int64_t{0}, al_sym("fast"))
       )
