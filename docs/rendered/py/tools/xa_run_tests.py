@@ -1450,6 +1450,7 @@ def xrt_compiler_modules():
         "src/xa_air_rt_w1_data_poly.aln",
         "src/xa_air_rt_w1_data_aead.aln",
         "src/xa_air_rt_w1_data_blake2b.aln",
+        "src/xa_air_rt_w1_data_sha1.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w1_sys_gc.aln",
         "src/xa_air_rt_w1_sys_gc_b.aln",
