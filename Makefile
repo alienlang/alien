@@ -1009,7 +1009,7 @@ MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops
 MLM_COLD_FLAGS := -Os
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
-.PHONY: ml-mobile-runtime test-ml-mobile
+.PHONY: ml-mobile-runtime test-ml-mobile verify-ml-mobile
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
 $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
@@ -1027,6 +1027,21 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 # and the AArch64 decoded-object canaries llvm-objdump (or LLVM_OBJDUMP) on non-AArch64 hosts.
 test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln $(MLM_TEST_ARGS) --jobs $(MLM_TEST_JOBS) "$$TD"
+
+# Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):
+# checks pinned Lean 4.36.0 version + commit, byte-exact alien-lean extraction freshness on single-read snapshots,
+# run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public theorem count equality), kernel-elaborated
+# SHA-256 obligation closures for all 23 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
+verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \
+	  bench/verify/ml_mobile/MlMobileQuantContracts.lean \
+	  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \
+	  bench/verify/ml_mobile/MlMobilePlanContracts.lean \
+	  bench/verify/ml_mobile/MlMobileQuantProofs.lean \
+	  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \
+	  bench/verify/ml_mobile/MlMobilePlanProofs.lean
 
 # Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c, AlienTouch core & ml_mobile units).
 SAN_STRICT_FLAG ?=
@@ -1433,7 +1448,7 @@ check: all stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 	@$(MAKE) --no-print-directory test-db-mobile
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienboot verify-os-ui verify-audio-rt
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienboot verify-os-ui verify-audio-rt verify-ml-mobile
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
@@ -1510,7 +1525,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-ml-mobile
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

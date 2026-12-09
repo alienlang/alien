@@ -56,6 +56,7 @@ static int dw_read_exact(DwSource *s, int stop, uint8_t *p, size_t len, bool bou
         if (r < 0) return RT_DW_IO;
         if (fds[0].revents) return RT_DW_STOPPED;
         if (fds[1].revents & POLLNVAL) return RT_DW_IO;
+        if (s->kind != DW_FILE && !fds[1].revents) continue;
         size_t want = len - done;
         if (want > (size_t)SSIZE_MAX) want = (size_t)SSIZE_MAX;
         ssize_t n;
@@ -179,7 +180,7 @@ static bool dw_decode_bits(uint8_t *dst, size_t count, unsigned width, const uin
 static bool dw_decode_column(uint8_t *dst, size_t count, unsigned width, unsigned tag,
                              bool is_float, const uint8_t *p, size_t n) {
     if (tag == RT_DW_RAW) {
-        if (n != count * width) return false;
+        if (count > SIZE_MAX / width || n != count * width) return false;
         if (dw_little_endian()) memcpy(dst, p, n);
         else for (size_t i = 0; i < count; ++i) dw_store(dst + i * width, width, dw_le(p + i * width, width));
         return true;
@@ -190,8 +191,9 @@ static bool dw_decode_column(uint8_t *dst, size_t count, unsigned width, unsigne
     if (dw_le(p, 4) != runs || runs > count) return false;
     p += 4;
     for (size_t i = 0; i < runs; ++i, p += 4 + width) {
-        size_t run = (size_t)dw_le(p, 4);
-        if (!run || run > count) return false;
+        uint64_t run64 = dw_le(p, 4);
+        if (!run64 || run64 > (uint64_t)count) return false;
+        size_t run = (size_t)run64;
         uint64_t v = dw_le(p + 4, width);
         for (size_t j = 0; j < run; ++j, dst += width) dw_store(dst, width, v);
         count -= run;

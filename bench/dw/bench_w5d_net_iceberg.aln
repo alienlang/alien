@@ -61,7 +61,7 @@
 
 ;; Spawn P loopback TCP workers over 16M rows (each worker synthesizes its 4M-row shard locally!).
 (def- start-tcp-workers ((w i64) (np i64) (ftbl c/DwTable) (acc (pvec dnet/DwNetWorkerHandle)))
-                        -> (pvec dnet/DwNetWorkerHandle) (!io !actors)
+                        -> (pvec dnet/DwNetWorkerHandle) (!io !fs-ro !actors !try)
   (if (fx>= w np)
     acc
     (let* ((lo (fx/ (fx* w 16000000) np))
