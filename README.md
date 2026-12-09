@@ -1,4 +1,4 @@
-<p align="center">
+<p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-lockup-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-lockup-light.svg">
