@@ -17,7 +17,8 @@
     uartcfg-baud uartcfg-poll-us uartcfg-max-polls
     UartRegSpec make-uartregspec uartregspec-p uartregspec-off uartregspec-width
     uartregspec-rw uartregspec-readback
-    uart-cfg-ok-p uart-reg-table uart-init-begin uart-tx-begin uart-rx-begin uart-step)
+    uart-cfg-ok-p uart-reg-table uart-init-begin uart-tx-begin uart-rx-begin
+    uart-rx-begin-with-err uart-step)
 
   (import result :as res)
   (import os_hal_core :as core)
@@ -160,11 +161,16 @@
 
   ;; Begin a polled RX of exactly count bytes (1..UART-MAX-XFER) with bounded polling and line-error checks.
   (def uart-rx-begin ((cfg UartCfg) (count i64)) -> ht/DrvState
+    (uart-rx-begin-with-err cfg count 0))
+
+  ;; Begin a polled RX carrying any 16550 LSR[4:1] RX error bits latched during an earlier TX poll.
+  (def uart-rx-begin-with-err ((cfg UartCfg) (count i64) (latched-err i64)) -> ht/DrvState
     (if (or (not (uart-cfg-ok-p cfg)) (fx<= count 0) (fx> count (UART-MAX-XFER)))
       (bad-state 1)
       (ht/make-drvstate 0
                         (vec 3 (uartcfg-kind cfg) (uartcfg-win cfg) (uartcfg-reg-width cfg)
-                             count 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg) 0)
+                             count 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg)
+                             (fxand latched-err (U16550-LSR-ERR-MASK)))
                         "")))
 
   ;; ---------------------------------------------------------------------------
@@ -287,7 +293,11 @@
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (or (fx= ph 0) (fx= ph 5)) 1 3) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
 
-  ;; Step polled TX: polls TX-ready, writes each byte, then polls TX-idle with bounded timeout.
+  ;; Build updated DrvState with new a, b, aux and bytes.
+  (def- next-st-full ((ph i64) (ws (vec i64)) (a i64) (b i64) (aux i64) (bs str)) -> ht/DrvState
+    (ht/make-drvstate ph (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) a b (at ws 6) (at ws 7) aux) bs))
+
+  ;; Step polled TX: polls TX-ready, writes each byte, polls TX-idle, and preserves 16550 LSR[4:1] RX errors in diag.
   (def- step-tx ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st))
           (k (at ws 1))
@@ -297,45 +307,49 @@
           (polls (at ws 5))
           (pu (at ws 6))
           (mp (at ws 7))
+          (lerr0 (at ws 8))
           (bs (ht/drvstate-bytes st)))
       (match ev
         ((ht/EvStart)
          (if (not (fx= ph 0))
            (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
-           (ht/drv-continue (next-st 10 ws 0 0 bs)
+           (ht/drv-continue (next-st-full 10 ws 0 0 0 bs)
                             (list (ht/MmioRd w (status-off k rw) rw 10)))))
         ((ht/EvRead tg lo _)
-          (cond
-            ((and (fx= ph 10) (fx= tg 10))
-             (cond
-               ((tx-ready-p k lo)
-                (let ((b (byte bs idx)) (ni (fx+ idx 1)))
-                  (if (fx>= ni (len bs))
-                    (ht/drv-continue (next-st 11 ws ni 0 bs)
-                                     (list (ht/MmioWr w (data-off k rw) rw b 0)
-                                           (ht/Fence (ht/FENCE-WRITE))
-                                           (ht/MmioRd w (status-off k rw) rw 11)))
-                    (ht/drv-continue (next-st 10 ws ni 0 bs)
-                                     (list (ht/MmioWr w (data-off k rw) rw b 0)
-                                           (ht/Fence (ht/FENCE-WRITE))
-                                           (ht/MmioRd w (status-off k rw) rw 10))))))
-               ((fx>= polls mp)
-                (ht/drv-finish st (core/hal-err (if (fx= idx 0) 1 3) "ERR_DEV_TIMEOUT" idx)))
-               (t
-                (ht/drv-continue (next-st 10 ws idx (fx+ polls 1) bs)
-                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
-                                       (ht/MmioRd w (status-off k rw) rw 10))))))
-            ((and (fx= ph 11) (fx= tg 11))
-             (cond
-               ((tx-idle-p k lo)
-                (ht/drv-finish (next-st 99 ws idx polls "") (core/hal-ok (ht/DvInt (len bs)) 0)))
-               ((fx>= polls mp)
-                (ht/drv-finish st (core/hal-err 3 "ERR_DEV_TIMEOUT" idx)))
-               (t
-                (ht/drv-continue (next-st 11 ws idx (fx+ polls 1) bs)
-                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
-                                       (ht/MmioRd w (status-off k rw) rw 11))))))
-            (t (ht/drv-finish st (core/hal-err (if (fx= idx 0) 1 3) "ERR_STATE" tg)))))
+          (let ((lerr (if (fx= k (UART-KIND-16550))
+                        (fxor lerr0 (fxand lo (U16550-LSR-ERR-MASK)))
+                        lerr0)))
+            (cond
+              ((and (fx= ph 10) (fx= tg 10))
+               (cond
+                 ((tx-ready-p k lo)
+                  (let ((b (byte bs idx)) (ni (fx+ idx 1)))
+                    (if (fx>= ni (len bs))
+                      (ht/drv-continue (next-st-full 11 ws ni 0 lerr bs)
+                                       (list (ht/MmioWr w (data-off k rw) rw b 0)
+                                             (ht/Fence (ht/FENCE-WRITE))
+                                             (ht/MmioRd w (status-off k rw) rw 11)))
+                      (ht/drv-continue (next-st-full 10 ws ni 0 lerr bs)
+                                       (list (ht/MmioWr w (data-off k rw) rw b 0)
+                                             (ht/Fence (ht/FENCE-WRITE))
+                                             (ht/MmioRd w (status-off k rw) rw 10))))))
+                 ((fx>= polls mp)
+                  (ht/drv-finish st (core/hal-err (if (fx= idx 0) 1 3) "ERR_DEV_TIMEOUT" idx)))
+                 (t
+                  (ht/drv-continue (next-st-full 10 ws idx (fx+ polls 1) lerr bs)
+                                   (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                         (ht/MmioRd w (status-off k rw) rw 10))))))
+              ((and (fx= ph 11) (fx= tg 11))
+               (cond
+                 ((tx-idle-p k lo)
+                  (ht/drv-finish (next-st-full 99 ws idx polls lerr "") (core/hal-ok (ht/DvInt (len bs)) lerr)))
+                 ((fx>= polls mp)
+                  (ht/drv-finish st (core/hal-err 3 "ERR_DEV_TIMEOUT" idx)))
+                 (t
+                  (ht/drv-continue (next-st-full 11 ws idx (fx+ polls 1) lerr bs)
+                                   (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                         (ht/MmioRd w (status-off k rw) rw 11))))))
+              (t (ht/drv-finish st (core/hal-err (if (fx= idx 0) 1 3) "ERR_STATE" tg))))))
         ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= idx 0) 1 3) "ERR_DEV_TIMEOUT" idx)))
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= idx 0) 1 3) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err (if (fx= idx 0) 1 3) "ERR_STATE" ph))))))
@@ -360,21 +374,23 @@
         ((ht/EvRead tg lo _)
           (cond
             ((and (fx= ph 20) (fx= tg 20))
-             (cond
-               ((and (fx= k (UART-KIND-16550)) (not (fx= (fxand lo (U16550-LSR-ERR-MASK)) 0)))
-                (let ((em (fxand lo (U16550-LSR-ERR-MASK))))
-                  (if (rx-ready-p k lo)
+             (let ((em (if (fx= k (UART-KIND-16550))
+                         (fxor (fxand lo (U16550-LSR-ERR-MASK)) (at ws 8))
+                         0)))
+               (cond
+                 ((not (fx= em 0))
+                  (if (and (not (fx= (fxand em 28) 0)) (rx-ready-p k lo))
                     (ht/drv-continue (next-st-aux 22 ws em) (list (ht/MmioRd w (data-off k rw) rw 22)))
-                    (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" em)))))
-               ((rx-ready-p k lo)
-                (ht/drv-continue (next-st 21 ws cnt polls bs)
-                                 (list (ht/MmioRd w (data-off k rw) rw 21))))
-               ((fx>= polls mp)
-                (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" (len bs))))
-               (t
-                (ht/drv-continue (next-st 20 ws cnt (fx+ polls 1) bs)
-                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
-                                       (ht/MmioRd w (status-off k rw) rw 20))))))
+                    (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" em))))
+                 ((rx-ready-p k lo)
+                  (ht/drv-continue (next-st 21 ws cnt polls bs)
+                                   (list (ht/MmioRd w (data-off k rw) rw 21))))
+                 ((fx>= polls mp)
+                  (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" (len bs))))
+                 (t
+                  (ht/drv-continue (next-st 20 ws cnt (fx+ polls 1) bs)
+                                   (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                         (ht/MmioRd w (status-off k rw) rw 20)))))))
             ((and (fx= ph 22) (fx= tg 22))
              (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" (at ws 8))))
             ((and (fx= ph 21) (fx= tg 21))
