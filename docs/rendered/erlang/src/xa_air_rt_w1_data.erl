@@ -796,6 +796,11 @@ xa_air_rt_w1d_helper_part_01() ->
             [attrs, noreturn],
             ['call-void', "rt_restore_heap_regs"],
             [
+                'if',
+                ['not', ['or', ['==', mx, 33554432], ['==', mx, 134217724], ['==', mx, 268435456]]],
+                [tailcall, "rt_prim_oob"]
+            ],
+            [
                 'let*',
                 [
                     [

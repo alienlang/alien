@@ -8,7 +8,10 @@
   (export
     ArtBundle make-ArtBundle bundle-prefix bundle-stem bundle-profile bundle-target bundle-source bundle-header
     bundle-cert bundle-manifest bundle-source-sha bundle-header-sha bundle-cert-sha
-    sha256-hex u64-hex json-escape kernel-names kernel-program build-c11-bundle verify-bundle)
+    WasmBundle make-WasmBundle wbundle-prefix wbundle-stem wbundle-unshared wbundle-shared wbundle-cert
+    wbundle-manifest wbundle-unshared-sha wbundle-shared-sha wbundle-cert-sha
+    sha256-hex u64-hex json-escape kernel-names kernel-program
+    build-c11-bundle verify-bundle build-wasm-bundle verify-wasm-bundle)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -16,6 +19,9 @@
   (import audio_rt.work :as wk)
   (import audio_rt.sched :as sc)
   (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.wasm_layout :as wl)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.wasm_audit :as wa)
   (import audio_rt.cert :as cert)
   (import audio_rt.cert_emit :as ce)
   (import audio_rt.kernels_w1 :as kw1)
@@ -249,4 +255,185 @@
            (equal s3 (ArtBundle-cert-sha b))
            (contains-p m (artifact-entry "source" (cat stem ".c") s1))
            (contains-p m (artifact-entry "header" (cat stem ".h") s2))
+           (contains-p m (artifact-entry "certificate" (cat stem ".cert.lean") s3)))))
+
+  ;; Audited wasm32 bundle containing both unshared and shared binaries, standalone Lean cert, and JSON manifest.
+  (struct WasmBundle
+    (prefix str) (stem str)
+    (unshared str) (shared str) (cert str) (manifest str)
+    (unshared-sha str) (shared-sha str) (cert-sha str))
+
+  ;; Return the C/Wasm kernel prefix of a `WasmBundle`.
+  (def wbundle-prefix ((b WasmBundle)) -> str (WasmBundle-prefix b))
+
+  ;; Return the filename stem of a `WasmBundle`.
+  (def wbundle-stem ((b WasmBundle)) -> str (WasmBundle-stem b))
+
+  ;; Return the audited unshared `.wasm` binary bytes.
+  (def wbundle-unshared ((b WasmBundle)) -> str (WasmBundle-unshared b))
+
+  ;; Return the audited shared (Threads/SAB) `.wasm` binary bytes.
+  (def wbundle-shared ((b WasmBundle)) -> str (WasmBundle-shared b))
+
+  ;; Return the standalone verifiable Lean 4 certificate bytes.
+  (def wbundle-cert ((b WasmBundle)) -> str (WasmBundle-cert b))
+
+  ;; Return the deterministic JSON manifest bytes (`adsp-wasm32-bundle-v1`).
+  (def wbundle-manifest ((b WasmBundle)) -> str (WasmBundle-manifest b))
+
+  ;; Return the SHA-256 hex digest of the unshared `.wasm` binary.
+  (def wbundle-unshared-sha ((b WasmBundle)) -> str (WasmBundle-unshared-sha b))
+
+  ;; Return the SHA-256 hex digest of the shared `.wasm` binary.
+  (def wbundle-shared-sha ((b WasmBundle)) -> str (WasmBundle-shared-sha b))
+
+  ;; Return the SHA-256 hex digest of the standalone certificate.
+  (def wbundle-cert-sha ((b WasmBundle)) -> str (WasmBundle-cert-sha b))
+
+  ;; Collect wasm `io_in` or `io_out` byte offsets for channels `i .. n - 1`.
+  (def- wasm-io-offs ((p sc/Program) (wml wl/WasmMemLayout) (is-in bool) (i i64) (n i64) (acc (list i64)))
+      -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (wasm-io-offs p wml is-in (fx+ i 1) n
+                    (cons (if is-in (wl/wasm-io-in-addr p wml i) (wl/wasm-io-out-addr p wml i)) acc))))
+
+  ;; Extract second elements from `(id . offset)` pairs.
+  (def- pair-snds ((xs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (pair-snds (cdr xs) (cons (cdr (car xs)) acc))))
+
+  ;; Render JSON array of table metadata entries (lengths, mirrors, and stage offsets).
+  (def- json-tables ((ts (list sc/TableSpec)) (wml wl/WasmMemLayout) (first bool) (acc str)) -> str
+    (if (null ts)
+      (cat "[" acc "]")
+      (let* ((tb (car ts))
+             (tid (sc/tablespec-id tb))
+             (entry (cat "{ \"id\": " (str tid)
+                         ", \"name\": " (json-str (sc/tablespec-name tb))
+                         ", \"length\": " (str (sc/tablespec-length tb))
+                         ", \"mirror\": " (str (sc/tablespec-mirror tb))
+                         ", \"stage_offset\": " (str (wl/wasm-table-stage-addr wml tid)) " }")))
+        (json-tables (cdr ts) wml nil (cat acc (if first "" ", ") entry)))))
+
+  ;; Render JSON array of bank metadata entries for the JavaScript AudioWorklet validator (section 5.6).
+  (def- json-banks ((bs (list sc/BankSpec)) (first bool) (acc str)) -> str
+    (if (null bs)
+      (cat "[" acc "]")
+      (let* ((b (car bs))
+             (entry (cat "{ \"id\": " (str (sc/bankspec-id b))
+                         ", \"name\": " (json-str (sc/bankspec-name b))
+                         ", \"size\": " (str (sc/bankspec-size b))
+                         ", \"unit_size\": " (str (sc/bankspec-unit-size b))
+                         ", \"partial\": " (if (sc/bankspec-partial-p b) "true" "false")
+                         ", \"log_to_phys\": " (json-ints (sc/bankspec-log-to-phys b) t "") " }")))
+        (json-banks (cdr bs) nil (cat acc (if first "" ", ") entry)))))
+
+  ;; Render the deterministic `adsp-wasm32-bundle-v1` JSON manifest with layout, header, staging, and bank metadata.
+  (def- render-wasm-manifest ((p sc/Program) (wml wl/WasmMemLayout) (stem str)
+                              (u-sha str) (s-sha str) (c-sha str)) -> str
+    (let* ((k (sc/program-kernel p))
+           (l (sc/program-layout p))
+           (pfx (ir/kernel-name k))
+           (lhash (lay/layout-hash l))
+           (p1 (cat "{\n"
+                    "  \"schema\": \"adsp-wasm32-bundle-v1\",\n"
+                    "  \"prefix\": " (json-str pfx) ",\n"
+                    "  \"stem\": " (json-str stem) ",\n"
+                    "  \"fp_profile\": \"unfused\",\n"
+                    "  \"target\": \"wasm32\",\n"
+                    "  \"abi_version\": " (str (sc/ABI-VERSION)) ",\n"
+                    "  \"layout_hash\": " (json-str (str lhash)) ",\n"
+                    "  \"layout_hash_hex\": " (json-str (u64-hex lhash)) ",\n"
+                    "  \"wasm_pages\": " (str (wl/wasmmemlayout-pages wml)) ",\n"
+                    "  \"slab_offset\": " (str (wl/wasmmemlayout-slab-base wml)) ",\n"
+                    "  \"slab_bytes\": " (str (lay/layout-slab-bytes l)) ",\n"
+                    "  \"slab_align\": " (str (lay/layout-slab-align l)) ",\n"))
+           (p2 (cat "  \"channels_in\": " (str (ir/kernel-chans-in k)) ",\n"
+                    "  \"channels_out\": " (str (ir/kernel-chans-out k)) ",\n"
+                    "  \"max_frames\": " (str (ir/kernel-max-frames k)) ",\n"
+                    "  \"latency_frames\": " (str (sc/program-latency p)) ",\n"
+                    "  \"sample_rates\": " (json-ints (ir/kernel-rates k) t "") ",\n"
+                    "  \"ring_cap\": " (str (fxshl 1 (ir/kernel-ring-log2 k))) ",\n"
+                    "  \"event_cap\": " (str (ir/kernel-budget-e k)) ",\n"
+                    "  \"group_cap\": " (str (ir/kernel-group-g k)) ",\n"
+                    "  \"param_count\": " (str (len (sc/program-params p))) ",\n"
+                    "  \"table_count\": " (str (len (sc/program-tables p))) ",\n"
+                    "  \"bank_count\": " (str (len (sc/program-banks p))) ",\n"
+                    "  \"work_budget\": " (work-budget-str p) ",\n"
+                    "  \"work_ceiling\": " (str (ir/kernel-ceiling k)) ",\n"))
+           (p3 (cat "  \"header_offsets\": { \"magic\": " (str (lay/HDR-MAGIC-OFF))
+                    ", \"init\": " (str (lay/HDR-INIT-OFF)) ", \"hash\": " (str (lay/HDR-HASH-OFF))
+                    ", \"size\": " (str (lay/HDR-SIZE-OFF)) ", \"prod\": " (str (lay/HDR-PROD-OFF))
+                    ", \"cons\": " (str (lay/HDR-CONS-OFF)) ", \"pos\": " (str (lay/HDR-POS-OFF)) " },\n"
+                    "  \"wasm_offsets\": {\n"
+                    "    \"mailbox\": " (str (wl/wasmmemlayout-mailbox-off wml)) ",\n"
+                    "    \"ring\": " (str (wl/wasm-region-addr p wml (sc/program-ring p))) ",\n"
+                    "    \"io_in\": " (json-ints (wasm-io-offs p wml t 0 (ir/kernel-chans-in k) nil) t "") ",\n"
+                    "    \"io_out\": " (json-ints (wasm-io-offs p wml nil 0 (ir/kernel-chans-out k) nil) t "") ",\n"
+                    "    \"table_stage\": " (json-ints (pair-snds (wl/wasmmemlayout-table-stages wml) nil) t "") ",\n"
+                    "    \"bank_stage\": " (json-ints (pair-snds (wl/wasmmemlayout-bank-stages wml) nil) t "") "\n"
+                    "  },\n"
+                    "  \"tables\": " (json-tables (sc/program-tables p) wml t "") ",\n"
+                    "  \"banks\": " (json-banks (sc/program-banks p) t "") ",\n"
+                    "  \"event_kinds\": { \"param\": " (str (sc/EV-PARAM)) ", \"param_group\": " (str (sc/EV-PARAM-GROUP))
+                    ", \"bank\": " (str (sc/EV-BANK)) ", \"bank_coef\": " (str (sc/EV-BANK-COEF)) " },\n"
+                    "  \"artifacts\": {\n"
+                    "    " (artifact-entry "wasm_unshared" (cat stem ".unshared.wasm") u-sha) ",\n"
+                    "    " (artifact-entry "wasm_shared" (cat stem ".shared.wasm") s-sha) ",\n"
+                    "    " (artifact-entry "certificate" (cat stem ".cert.lean") c-sha) "\n"
+                    "  }\n"
+                    "}\n")))
+      (cat p1 p2 p3)))
+
+  ;; Validate `p` (must be unfused) and `model-text`, emit and audit both unshared and shared wasm32 binaries
+  ;; plus standalone Lean 4 certificate, and package everything with a deterministic SHA-256 manifest.
+  (def build-wasm-bundle ((p sc/Program) (model-text str)) -> (res/Result WasmBundle str)
+    (let ((vs (sc/program-violations p))
+          (mvs (cert/cert-source-violations model-text)))
+      (cond
+        ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
+        ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
+        ((ir/kernel-fused (sc/program-kernel p))
+         (res/Err "wasm32 bundle requires the unfused floating-point profile"))
+        (t
+         (match (ew/emit-wasm p nil)
+           ((res/Err m) (res/Err (cat "emit-wasm (unshared) failed: " m)))
+           ((res/Ok bu)
+            (match (ew/emit-wasm p t)
+              ((res/Err m) (res/Err (cat "emit-wasm (shared) failed: " m)))
+              ((res/Ok bs)
+               (let ((au (wa/audit-wasm p nil bu))
+                     (as (wa/audit-wasm p t bs)))
+                 (cond
+                   ((not (null au)) (res/Err (cat "wasm_audit (unshared) failed: " (car au))))
+                   ((not (null as)) (res/Err (cat "wasm_audit (shared) failed: " (car as))))
+                   (t
+                    (match (ce/cert-for-program p)
+                      ((res/Err m) (res/Err (cat "cert-for-program failed: " m)))
+                      ((res/Ok cert-sec)
+                       (let ((cvs (cert/cert-source-violations cert-sec)))
+                         (if (not (null cvs))
+                           (res/Err (cat "certificate source violation: " (car cvs)))
+                           (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+                                  (stem (cat pfx "_unfused"))
+                                  (wml (wl/wasm-layout-of p))
+                                  (full-cert (cert/cert-render model-text (list cert-sec)))
+                                  (u-sha (sha256-hex bu))
+                                  (s-sha (sha256-hex bs))
+                                  (c-sha (sha256-hex full-cert))
+                                  (m-txt (render-wasm-manifest p wml stem u-sha s-sha c-sha)))
+                             (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha))))))))))))))))))
+
+  ;; Verify that a WasmBundle's recorded hashes match its artifact bytes and key/filename-bound manifest entries.
+  (def verify-wasm-bundle ((b WasmBundle)) -> bool
+    (let* ((stem (WasmBundle-stem b))
+           (s1 (sha256-hex (WasmBundle-unshared b)))
+           (s2 (sha256-hex (WasmBundle-shared b)))
+           (s3 (sha256-hex (WasmBundle-cert b)))
+           (m (WasmBundle-manifest b)))
+      (and (equal s1 (WasmBundle-unshared-sha b))
+           (equal s2 (WasmBundle-shared-sha b))
+           (equal s3 (WasmBundle-cert-sha b))
+           (contains-p m (artifact-entry "wasm_unshared" (cat stem ".unshared.wasm") s1))
+           (contains-p m (artifact-entry "wasm_shared" (cat stem ".shared.wasm") s2))
            (contains-p m (artifact-entry "certificate" (cat stem ".cert.lean") s3))))))

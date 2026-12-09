@@ -3,6 +3,7 @@
 
 (import result :as res)
 (import testkit :as tk)
+(import db.types :as dbt)
 (import db.sql_render :as sr)
 (import db.graph :as gr)
 (import db.graph_sql :as gsql)
@@ -42,7 +43,8 @@
          (hop2 (gr/graph-2hop-neighbors s10 1 'peer 10 10))
          ;; SQL renderer for AlienGraph DDL & edge_range
          (ddl-pg (gsql/graph-render-ddl (sr/DialectPostgres)))
-         (q-pg (gsql/graph-render-edge-range-sql (sr/DialectPostgres) 1 'peer 0 20)))
+         (q-pg (gsql/graph-render-edge-range-sql (sr/DialectPostgres) 1 'peer 0 20))
+         (q-neg (gsql/graph-render-edge-range-sql (sr/DialectSqlite) 1 'peer -5 -1)))
     (and (chk "graph-obj-get" (let ((o (gr/graph-obj-get s9 1))) (and (not (null o)) (equal (gr/graphobj-data o) "gateway"))))
          (chk "graph-count-no-double-on-overwrite" (= c1 2))
          (chk "graph-inverse-count" (and (= c2 2) (= c100 1)))
@@ -53,7 +55,11 @@
          (chk "graph-2hop-neighbors" (= hop2 1))
          (chk "graph-render-ddl-pg" (>= (string-find ddl-pg "idx_graph_range" 0) 0))
          (chk "graph-render-range-sql" (and (>= (string-find (sr/renderedsql-sql q-pg) "ORDER BY time DESC" 0) 0)
-                                            (= (len (sr/renderedsql-params q-pg)) 4))))))
+                                            (= (len (sr/renderedsql-params q-pg)) 4)))
+         (chk "graph-render-range-sql-clamps-neg"
+              (and (equal (nth 2 (sr/renderedsql-params q-neg)) (dbt/DbInt 0))
+                   (equal (nth 3 (sr/renderedsql-params q-neg)) (dbt/DbInt 0))
+                   (null (gr/graph-edge-range s9 1 'peer -5 -1)))))))
 
 ;; Run the pure AlienGraph test suite; any failure exits nonzero via tk/finish!.
 (def main () -> i64 !io
