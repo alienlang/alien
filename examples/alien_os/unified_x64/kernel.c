@@ -303,6 +303,7 @@ static u64 kernel_pte_want(u64 pa) {
     u64 ro_hi = (u64)(uintptr_t)__kernel_ro_end, lv = (u64)(uintptr_t)__alien_leaves_vma;
     u64 lv_hi = (u64)(uintptr_t)__alien_leaves_end;
     if (pa == 0) return 0;
+    if (capstone_mode && pa == G_PVH_INFO) return pa | g | NX_BIT;
     if (pa == G_AP_TRAMP || (pa >= text_lo && pa < text_hi)) return pa | g;
     if (lv_hi > lv && pa >= (lv & ~4095ull) && pa < lv_hi) return pa | g;
     if (pa >= text_hi && pa < ro_hi) return pa | g | NX_BIT;
@@ -495,9 +496,9 @@ void kick_cpu(unsigned c) {
 
 /* ---- Scheduler glue: the leaves pick and swap contexts; the glue switches FPU state and CR3 under the lock ---- */
 static void switch_cr3(struct percpu *p, u64 cr3) {
-    if (p->cr3 != cr3) {
+    if (__atomic_load_n(&p->cr3, __ATOMIC_RELAXED) != cr3) {
         write_cr3(cr3); /* no PCID no-flush bit: a resumed PCID always starts with a cold TLB */
-        p->cr3 = cr3;
+        __atomic_store_n(&p->cr3, cr3, __ATOMIC_RELEASE);
     }
 }
 static void finish_switch(unsigned c, i64 prev, i64 next) {
