@@ -174,30 +174,36 @@
   ;; 3. Boot catalog and installed-app validation (Sections 5.2, 9.1, Appendix B.3)
   ;; ---------------------------------------------------------------------------
 
+  ;; True when integer x is in xs.
+  (def- member-i ((x i64) (xs (list i64))) -> bool
+    (and (not (null xs)) (or (fx= x (car xs)) (member-i x (cdr xs)))))
+
   ;; Build AlienShell from boot-pinned AOSD1 rows: records every fixed row's skeleton (unavailable to installed
-  ;; apps) and admits launchable APP rows excluding dom 11 (Inspector), TCB rows, dom 17 (decoder), and dom 5
-  ;; (AlienBrowser) while browser-gate-ok is nil (Appendix B.3).
+  ;; apps), rejects duplicate dom_ids, and admits launchable APP rows excluding dom 11 (Inspector), TCB rows,
+  ;; dom 17 (decoder), and dom 5 (AlienBrowser) while browser-gate-ok is nil (Appendix B.3).
   (def os-shell-from-rows ((rows (list prof/UiDomRow)) (browser-gate-ok bool)) -> (res/Result UiShell str)
-    (build-from-rows rows browser-gate-ok nil nil))
+    (build-from-rows rows browser-gate-ok nil nil nil))
 
   ;; Loop behind os-shell-from-rows.
   (def- build-from-rows ((rows (list prof/UiDomRow)) (browser-ok bool) (entries (list UiShellEntry))
-                         (skels (list str))) -> (res/Result UiShell str)
+                         (skels (list str)) (seen-doms (list i64))) -> (res/Result UiShell str)
     (if (null rows)
       (res/Ok (make-uishell (reverse entries) (reverse skels) nil 0 nil 0 0 0 0 1 1 nil 0 0 0 0 1 1 (map)))
       (let* ((r (car rows)) (dom (prof/uidomrow-dom-id r)) (nm (prof/uidomrow-display-name r))
              (h (prof/uidomrow-holder r)))
-        (if (not (prof/os-ui-prof-name-allowed-p dom h nm))
-          (res/Err "ERR_CORRUPT: invalid or reserved display name in AOSD1 row")
-          (let ((sk (prof/os-ui-prof-skeleton nm)))
-            (cond
-              ((member-s sk skels) (res/Err "ERR_CORRUPT: confusable display name collision in AOSD1 rows"))
-              ((and (fx= (prof/uidomrow-launchable r) 1) (fx= h (ui/HOLDER-APP))
-                    (not (fx= dom 11)) (or browser-ok (not (fx= dom 5))))
-               (build-from-rows (cdr rows) browser-ok
-                                (cons (make-uishellentry dom nm h (TC-SYSTEM) (prof/uidomrow-icon-cid r) nil 0) entries)
-                                (cons sk skels)))
-              (t (build-from-rows (cdr rows) browser-ok entries (cons sk skels)))))))))
+        (cond
+          ((member-i dom seen-doms) (res/Err "ERR_CORRUPT: duplicate dom_id in AOSD1 rows"))
+          ((not (prof/os-ui-prof-name-allowed-p dom h nm))
+           (res/Err "ERR_CORRUPT: invalid or reserved display name in AOSD1 row"))
+          (t (let ((sk (prof/os-ui-prof-skeleton nm)))
+               (cond
+                 ((member-s sk skels) (res/Err "ERR_CORRUPT: confusable display name collision in AOSD1 rows"))
+                 ((and (fx= (prof/uidomrow-launchable r) 1) (fx= h (ui/HOLDER-APP))
+                       (not (fx= dom 11)) (or browser-ok (not (fx= dom 5))))
+                  (build-from-rows (cdr rows) browser-ok
+                                   (cons (make-uishellentry dom nm h (TC-SYSTEM) (prof/uidomrow-icon-cid r) nil 0) entries)
+                                   (cons sk skels) (cons dom seen-doms)))
+                 (t (build-from-rows (cdr rows) browser-ok entries (cons sk skels) (cons dom seen-doms))))))))))
 
   ;; Legal installed-app (holder, trust-class) pairs (Section 4.1, 11.2 SHELL).
   (def- install-holder-tc-ok-p ((holder i64) (trust-class i64)) -> bool
@@ -253,8 +259,9 @@
 
   ;; Screen rectangle [x, y, 112, 112] of launcher tile index idx on screen-w with strip height strip-h.
   (def os-shell-tile-rect ((screen-w i64) (strip-h i64) (idx i64)) -> (vec i64)
-    (let* ((cols (os-shell-grid-cols screen-w))
-           (c (fxmod idx cols)) (r (fx/ idx cols))
+    (let* ((ii (max-i 0 idx))
+           (cols (os-shell-grid-cols screen-w))
+           (c (fxmod ii cols)) (r (fx/ ii cols))
            (x (fx+ (UI-LAUNCHER-MARGIN) (fx* c (UI-LAUNCHER-STEP-PX))))
            (y (fx+ (fx+ strip-h (UI-LAUNCHER-MARGIN)) (fx* r (UI-LAUNCHER-STEP-PX)))))
       (vec x y (UI-LAUNCHER-TILE-PX) (UI-LAUNCHER-TILE-PX))))
@@ -281,8 +288,10 @@
   (def os-shell-dock-hit ((sh UiShell) (screen-w i64) (screen-h i64) (x i64) (y i64)) -> i64
     (let ((dy (fx- screen-h (UI-DOCK-H))))
       (cond
-        ((or (fx< x 0) (fx>= x screen-w) (fx< y dy) (fx>= y screen-h)) (DOCK-HIT-NONE))
-        ((in-box x y 8 (fx+ dy 6) (UI-DOCK-BTN-W) (fx- (UI-DOCK-H) 12)) (DOCK-HIT-LAUNCHER))
+        ((or (fx< screen-h (UI-DOCK-H)) (fx< x 0) (fx>= x screen-w) (fx< y dy) (fx>= y screen-h)) (DOCK-HIT-NONE))
+        ((and (fx<= (fx+ 8 (UI-DOCK-BTN-W)) screen-w)
+              (in-box x y 8 (fx+ dy 6) (UI-DOCK-BTN-W) (fx- (UI-DOCK-H) 12)))
+         (DOCK-HIT-LAUNCHER))
         (t (dock-hit-loop (uishell-entries sh) screen-w dy x y 0)))))
 
   ;; Loop behind os-shell-dock-hit.
