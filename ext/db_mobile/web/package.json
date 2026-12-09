@@ -1,0 +1,25 @@
+{
+  "name": "alien-db-mobile-web",
+  "version": "0.1.0",
+  "description": "Zero-dependency AlienDB Mobile Web ESM SDK, dedicated Worker shell, and OPFS storage adapter",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./index.mjs": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./worker.mjs": "./worker.mjs",
+    "./opfs_adapter.mjs": "./opfs_adapter.mjs",
+    "./admp_codec.mjs": "./admp_codec.mjs",
+    "./wasm_bridge.mjs": "./wasm_bridge.mjs",
+    "./index.d.ts": "./index.d.ts"
+  },
+  "sideEffects": false
+}
