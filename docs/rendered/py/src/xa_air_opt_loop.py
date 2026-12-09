@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 253 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 254 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -309,10 +309,49 @@ def xa_air_opt_loop_rec_n(h, fx, lim: int):
     else:
         return [h, body, bids, head(latches), pre, hname, la, pa]
 
-# True when header parameter `vn` (at index k) is passed back unchanged by the latch.
+# Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
+def xa_air_opt_loop_join_in_args(u, lp, fx):
+    site = (xa_air_opt_licm_site(nth(1, u), fx[2], fx[0]) if al_truthy(xa_air_opt_licm_var_p(u)) else None)
+    m = (nth(0, site) if (pairp(site) and (nth(1, site) is None)) else None)
+    mb = (al_vec_ref(fx[0], m) if numberp(m) else None)
+    as_ = (
+        sym("no")
+        if ((mb is None) or al_num_eq(m, lp[0]) or (not (m in lp[1])))
+        else xa_air_opt_loop_in_args(xa_air_opt_loop_param_idx(xa_air_blk_params(mb), nth(1, u), 0), fx[3].get(m), fx[0], xa_air_blk_name(mb), None)
+    )
+    if (al_eq(as_, sym("no")) or (as_ is None)):
+        return None
+    else:
+        return as_
+
+# True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
+def xa_air_opt_loop_inv_wl(ws, want, lp, fx, seen, n: int):
+    if (ws is None):
+        return True
+    elif al_equal(head(ws), want):
+        return xa_air_opt_loop_inv_wl(tail(ws), want, lp, fx, seen, n)
+    elif ((n > 16) or (not al_truthy(xa_air_opt_licm_var_p(head(ws))))):
+        return None
+    elif (nth(1, head(ws)) in seen):
+        return xa_air_opt_loop_inv_wl(tail(ws), want, lp, fx, seen, n)
+    else:
+        as_ = xa_air_opt_loop_join_in_args(head(ws), lp, fx)
+        if (as_ is None):
+            return None
+        else:
+            return xa_air_opt_loop_inv_wl(append(as_, tail(ws)), want, lp, fx, map_put(seen, nth(1, head(ws)), True), al_wrap((n + 1)))
+
+# True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
+# non-header body joins, as xa-air-opt-loop-fwd's merged latch).
 def xa_air_opt_loop_inv_param_p(vn, lp, fx):
     k = xa_air_opt_loop_param_idx(xa_air_blk_params(al_vec_ref(fx[0], lp[0])), vn, 0)
-    return (al_bool((k >= 0)) and al_equal(nth(k, lp[6]), [sym("var"), vn]))
+    la = (None if (k < 0) else nth(k, lp[6]))
+    want = [sym("var"), vn]
+    return (
+        (True if al_equal(la, want) else xa_air_opt_loop_inv_wl([la], want, lp, fx, {}, 0))
+        if (k >= 0)
+        else None
+    )
 
 # Fresh materialization state over the `taken` name map.
 def xa_air_opt_loop_ms(taken):
@@ -818,32 +857,32 @@ def xa_air_opt_loop_plain_step(u, p, pval, fx):
     else:
         return None
 
-# Plain step shared by the arguments that every in-edge passes for the parameter `u` of a non-header body block (a
-# merged latch, xa-air-opt-loop-fwd), or nil.
-def xa_air_opt_loop_join_step(u, p, pval, lp, fx):
-    site = (xa_air_opt_licm_site(nth(1, u), fx[2], fx[0]) if al_truthy(xa_air_opt_licm_var_p(u)) else None)
-    m = (nth(0, site) if (pairp(site) and (nth(1, site) is None)) else None)
-    mb = (al_vec_ref(fx[0], m) if numberp(m) else None)
-    as_ = (
-        sym("no")
-        if ((mb is None) or al_num_eq(m, lp[0]) or (not (m in lp[1])))
-        else xa_air_opt_loop_in_args(xa_air_opt_loop_param_idx(xa_air_blk_params(mb), nth(1, u), 0), fx[3].get(m), fx[0], xa_air_blk_name(mb), None)
-    )
-    if (al_eq(as_, sym("no")) or (as_ is None)):
-        return None
-    else:
-        return xa_air_opt_loop_same_step(as_, p, pval, fx, None)
-
-# The plain step (xa-air-opt-loop-plain-step) every operand of `as` has, seeded by `c`, or nil.
-def xa_air_opt_loop_same_step(as_, p, pval, fx, c):
-    if (as_ is None):
-        return c
-    else:
-        c1 = xa_air_opt_loop_plain_step(head(as_), p, pval, fx)
-        if (numberp(c1) and ((c is None) or al_equal(c, c1))):
-            return xa_air_opt_loop_same_step(tail(as_), p, pval, fx, c1)
+# Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
+# operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
+def xa_air_opt_loop_join_iv(ws, p, pval, lp, fx, c, ovf, rs, seen, n: int):
+    if (ws is None):
+        if numberp(c):
+            return [c, ovf, rs]
         else:
             return None
+    elif ((n > 16) or (not al_truthy(xa_air_opt_licm_var_p(head(ws))))):
+        return None
+    else:
+        a = head(ws)
+        c1 = xa_air_opt_loop_plain_step(a, p, pval, fx)
+        ov = (None if (numberp(c1) or (not al_truthy(pval))) else xa_air_opt_loop_ovf_step(a, lp, p, fx))
+        if (numberp(c1) and ((c is None) or al_equal(c, c1))):
+            return xa_air_opt_loop_join_iv(tail(ws), p, pval, lp, fx, c1, ovf, rs, seen, n)
+        elif (pairp(ov) and ((c is None) or al_equal(c, nth(0, ov)))):
+            return xa_air_opt_loop_join_iv(tail(ws), p, pval, lp, fx, nth(0, ov), True, append(nth(1, ov), rs), seen, n)
+        elif (nth(1, a) in seen):
+            return xa_air_opt_loop_join_iv(tail(ws), p, pval, lp, fx, c, ovf, rs, seen, n)
+        else:
+            nx = xa_air_opt_loop_join_in_args(a, lp, fx)
+            if (nx is None):
+                return None
+            else:
+                return xa_air_opt_loop_join_iv(append(nx, tail(ws)), p, pval, lp, fx, c, ovf, rs, map_put(seen, nth(1, a), True), al_wrap((n + 1)))
 
 # Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
 # `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
@@ -957,12 +996,25 @@ def xa_air_opt_loop_iv_x(lp, fx, gm: int):
     else:
         u = nth(k, lp[6])
         c1 = xa_air_opt_loop_plain_step(u, pn, pval, fx)
-        c0 = (c1 if (numberp(c1) or al_num_eq(gm, 0)) else xa_air_opt_loop_join_step(u, pn, pval, lp, fx))
-        ov = (None if (numberp(c0) or (not al_truthy(pval))) else xa_air_opt_loop_ovf_step(u, lp, pn, fx))
-        c = (nth(0, ov) if pairp(ov) else c0)
+        ov0 = (None if (numberp(c1) or (not al_truthy(pval))) else xa_air_opt_loop_ovf_step(u, lp, pn, fx))
+        jv = (
+            None
+            if (numberp(c1) or pairp(ov0) or al_num_eq(gm, 0))
+            else (
+                lambda as_:
+                    (
+                        None
+                        if (as_ is None)
+                        else xa_air_opt_loop_join_iv(as_, pn, pval, lp, fx, None, None, None, {}, 0)
+                    )
+            )(xa_air_opt_loop_join_in_args(u, lp, fx))
+        )
+        c = (c1 if numberp(c1) else (nth(0, ov0) if pairp(ov0) else (nth(0, jv) if pairp(jv) else None)))
+        ovp = (True if pairp(ov0) else (nth(1, jv) if pairp(jv) else None))
+        rs = (nth(1, ov0) if pairp(ov0) else (nth(2, jv) if pairp(jv) else None))
         if (al_truthy(nth(9, g)) and numberp(c) and (not al_num_eq((c & al_wrap((c - 1))), 0))):
             return None
-        elif (numberp(c0) or pairp(ov)):
+        elif numberp(c):
             return [
                 k,
                 pn,
@@ -972,8 +1024,8 @@ def xa_air_opt_loop_iv_x(lp, fx, gm: int):
                 c,
                 nth(3, g),
                 nth(4, g),
-                (sym("add") if numberp(c0) else sym("ovf")),
-                (None if numberp(c0) else nth(1, ov)),
+                (sym("ovf") if al_truthy(ovp) else sym("add")),
+                rs,
                 nth(0, g),
                 nth(5, g),
                 nth(6, g),
@@ -3216,43 +3268,66 @@ def xa_air_opt_loop_fwd_rm(ps, blocks, bm, rm):
     else:
         return xa_air_opt_loop_fwd_rm(tail(ps), blocks, bm, map_put(rm, head(ps), xa_air_opt_loop_retarget(al_vec_ref(blocks, head(ps)), bm, None, None)))
 
+# True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
+def xa_air_opt_loop_reaches_p(wl, tgt: int, s1: int, s2: int, fx, seen):
+    if (wl is None):
+        return None
+    else:
+        b = head(wl)
+        if (not numberp(b)):
+            return xa_air_opt_loop_reaches_p(tail(wl), tgt, s1, s2, fx, seen)
+        elif al_num_eq(b, tgt):
+            return True
+        elif (al_num_eq(b, s1) or al_num_eq(b, s2) or (b in seen)):
+            return xa_air_opt_loop_reaches_p(tail(wl), tgt, s1, s2, fx, seen)
+        else:
+            return xa_air_opt_loop_reaches_p(xa_air_opt_loop_ref_ids(xa_air_opt_loop_blk_refs(al_vec_ref(fx[0], b)), fx[1], tail(wl)), tgt, s1, s2, fx, map_put(seen, b, True))
+
 # BCE of a loop of header `h` with the latches `ls`, rebuilt by xa-air-opt-loop-fwd: first with every latch merged
 # (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
-# inner loop: (new-fn . header-names) for the first that versions, else nil. `cs` lists the candidate predecessor
-# sets; an inner loop, whose dispatch runs on every outer iteration, needs at least `mn` (4) checks to pay for it.
+# inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
+# `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
 def xa_air_opt_loop_sep_bce(cs, fn, fx, h: int, mn: int):
     if (cs is None):
         return None
     else:
-        f1 = xa_air_opt_loop_fwd(fn, fx, h, head(cs))
+        cand = head(cs)
+        f1 = xa_air_opt_loop_fwd(fn, fx, h, head(cand))
         fx1 = xa_air_opt_loop_fcx(f1)
         lp = (None if (fx1 is None) else xa_air_opt_loop_rec_n(h, fx1, 128))
         iv = (xa_air_opt_loop_iv_x(lp, fx1, 2) if ((not (lp is None)) and numberp(lp[4])) else None)
-        r = (None if (iv is None) else xa_air_opt_loop_bce_n(f1, fx1, lp, iv, mn))
+        ok = (
+            (
+                True
+                if (tail(cand) is None)
+                else xa_air_opt_loop_reaches_p([fx1[1].get(nth(1, iv[7]))], tail(cand), h, lp[4], fx1, {})
+            )
+            if (not (iv is None))
+            else None
+        )
+        r = (None if (not al_truthy(ok)) else xa_air_opt_loop_bce_n(f1, fx1, lp, iv, mn))
         if (r is None):
             return xa_air_opt_loop_sep_bce(tail(cs), fn, fx, h, 4)
         else:
             return r
 
-# Candidate predecessor sets of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches, then, for two
-# latches only, each by decreasing natural-loop instruction count with every other predecessor of h (splitting more
-# latches, as radix-4 FFT stages, nests short inner trips behind a dispatch per outer trip and measured slower).
+# Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
+# merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
 def xa_air_opt_loop_sep_sets(ls, fx, h: int):
     return cons(
-        ls,
+        cons(ls, None),
         (
             None
             if pairp(tail(tail(ls)))
-            else xa_air_opt_loop_sep_each(xa_air_opt_loop_by_size(ls, fx, h, None), fx[3].get(h), None)
+            else (
+                lambda ord, ps:
+                    [
+                        cons(xa_air_opt_licm_outside_preds(ps, map_put({}, nth(0, ord), True), None), nth(1, ord)),
+                        cons(xa_air_opt_licm_outside_preds(ps, map_put({}, nth(1, ord), True), None), nth(0, ord))
+                    ]
+            )(xa_air_opt_loop_by_size(ls, fx, h, None), fx[3].get(h))
         )
     )
-
-# Predecessor lists `ps` without each latch of `ls` in turn.
-def xa_air_opt_loop_sep_each(ls, ps, acc):
-    if (ls is None):
-        return reverse(acc)
-    else:
-        return xa_air_opt_loop_sep_each(tail(ls), ps, cons(xa_air_opt_licm_outside_preds(ps, map_put({}, head(ls), True), None), acc))
 
 # Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
 def xa_air_opt_loop_by_size(ls, fx, h: int, acc):
