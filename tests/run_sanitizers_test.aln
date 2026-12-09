@@ -101,7 +101,8 @@
 
 ;; The ml_mobile structural and plan validators with the harness that replays the container fixtures (Section 10.2).
 (def- mlm-format-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
+  (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+        "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
 ;; Write the container and plan fixtures and their expected verdicts into wd/mlm-format and wd/mlm-plan; returns
 ;; 0, or 1 after a [FAIL] line when either emission fails.

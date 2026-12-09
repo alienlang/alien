@@ -291,7 +291,7 @@
   (def- db-mode ((d disk/DiskDb) (mode disk/DurabilityMode)) -> disk/DiskDb
     (disk/make-diskdb (disk/diskdb-dir d) mode (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d)
       (disk/diskdb-ckpt-thresh d) (disk/diskdb-engine d) (disk/diskdb-crc-tbl d) (disk/diskdb-wal-fd d)
-      (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d)))
+      (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d) (disk/diskdb-last-ckpt-err d)))
 
   ;; Keep runtime durability policy separate from storage's handle mode.
   (def- with-db ((s CommitState) (db disk/DiskDb) (mode i64) (at-ns i64)) -> CommitState
@@ -304,7 +304,7 @@
                   (st/dbengine-leases e) (st/dbengine-next-lease-id e) t (st/dbengine-max-mem-rows e))))
       (disk/make-diskdb (disk/diskdb-dir d) (disk/diskdb-mode d) (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d)
         (disk/diskdb-ckpt-thresh d) bad (disk/diskdb-crc-tbl d) (disk/diskdb-wal-fd d)
-        (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d))))
+        (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d) (disk/diskdb-last-ckpt-err d))))
 
   ;; Flush acknowledged buffered work before switching tier, checkpointing or stopping.
   (def- flush ((s CommitState)) -> CommitState !fs
@@ -433,7 +433,8 @@
   (def- publish-group ((d disk/DiskDb) (eng st/DbEngine) (bytes i64)) -> disk/DiskDb
     (disk/make-diskdb (disk/diskdb-dir d) (disk/diskdb-mode d) (disk/diskdb-epoch d)
       (fx+ (disk/diskdb-wal-bytes d) bytes) (disk/diskdb-ckpt-thresh d) eng (disk/diskdb-crc-tbl d)
-      (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d)))
+      (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d)
+      (disk/diskdb-last-ckpt-err d)))
 
   ;; Roll over below storage's 64 MiB replay limit; a failed checkpoint backpressures writes.
   (def- commit-bodies ((s CommitState) (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
