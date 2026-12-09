@@ -890,9 +890,9 @@
           ((eq act 'relu) (list (pi (cat "max.NaN.f32 " out ", " v ", 0f00000000"))))
           (t (list (pi (cat "mov.f32 " out ", " v))))))
 
-  ;; 128-bit vectors per input per thread trip of an elementwise kernel (A100 GPU 3: ams 1 = 145.7 us vs 148.1 us
-  ;; for 2, bar 2 = 113.2 us vs 113.5 us for 1 on [65536, 384] bf16).
-  (def pk-ew-unroll ((op sym)) -> i64 (if (eq op 'ams) 1 2))
+  ;; 128-bit vectors per input per thread trip of an elementwise kernel (1 keeps both ams and bar at
+  ;; <= 32 registers for 100% SM occupancy and peak A100 streaming bandwidth on [65536, 384] bf16).
+  (def pk-ew-unroll ((op sym)) -> i64 (let ((_ op)) 1))
 
   ;; Elementwise op element e (0..8U): ams = silu(a + b) * c over %x(e), %x(32 + e), %x(64 + e); bar = act(x + bias)
   ;; + res over %x(e), %x(96 + e), %x(32 + e). The result lands in %x(128 + e).
@@ -1063,62 +1063,49 @@
   (def pk-ew-name ((op sym) (act sym) (dt sym)) -> str
     (if (eq op 'ams) (cat "alien_pk_ams_" (str dt)) (cat "alien_pk_bar_" (str act) "_" (str dt))))
 
-  ;; Rows per in-flight group of the split-row Stage 1 PTX kernels (loads issued before any accumulation).
+  ;; Rows per in-flight group of the dwdb split-row Stage 1 PTX kernel (colsum uses 8-way unroll).
   (def pk-sr-unroll () -> i64 4)
 
   ;; Number of 16-bit inputs streamed per row by a split-row reduction (colsum: x; dwdb: dy and x).
   (def- pk-sr-nin ((op sym)) -> i64 (if (eq op 'colsum) 1 2))
 
   ;; Unpredicated fast-path load of slot u when all U rows are strictly in bounds (zero predication, zero zero-fill).
+  ;; For colsum, %rd61 already includes base %rd1 (single pointer chain so all U 128-bit loads stay in flight).
   (def- pk-sr-load-fast ((op sym) (u i64)) -> (list str)
     (let ((nin (pk-sr-nin op)))
-      (append
-        (list (pi (if (fx= u 0) "mov.u32 %r20, %r11" (cat "mad.lo.u32 " (rg "r" (fx+ 20 u)) ", %r4, " (str u) ", %r11")))
-              (pi (if (fx= u 0) "mov.u64 %rd10, %rd61" (cat "add.u64 " (rg "rd" (fx+ 10 u)) ", " (rg "rd" (fx+ 9 u)) ", %rd63"))))
-        (for-n nin (lambda ((j i64)) -> (list str)
-                     (let ((ad (rg "rd" (fx+ 20 (fx+ (fx* 4 j) u)))) (wb (fx+ (fx* 16 j) (fx* 4 u))))
-                       (list (pi (cat "add.u64 " ad ", " (rg "rd" (fx+ 1 j)) ", " (rg "rd" (fx+ 10 u))))
-                             (pi (cat "ld.global.nc.L1::no_allocate.v4.u32 " (rg4 "w" wb) ", [" ad "]"))))))
-        (if (eq op 'colsum) nil
+      (if (eq op 'colsum)
+        (let ((ad (rg "rd" (fx+ 10 u))) (wb (fx* 4 u)))
+          (list (pi (if (fx= u 0) "mov.u64 %rd10, %rd61" (cat "add.u64 " ad ", " (rg "rd" (fx+ 9 u)) ", %rd63")))
+                (pi (cat "ld.global.nc.L1::no_allocate.v4.u32 " (rg4 "w" wb) ", [" ad "]"))))
+        (append
+          (list (pi (if (fx= u 0) "mov.u32 %r20, %r11" (cat "mad.lo.u32 " (rg "r" (fx+ 20 u)) ", %r4, " (str u) ", %r11")))
+                (pi (if (fx= u 0) "mov.u64 %rd10, %rd61" (cat "add.u64 " (rg "rd" (fx+ 10 u)) ", " (rg "rd" (fx+ 9 u)) ", %rd63"))))
+          (for-n nin (lambda ((j i64)) -> (list str)
+                       (let ((ad (rg "rd" (fx+ 20 (fx+ (fx* 4 j) u)))) (wb (fx+ (fx* 16 j) (fx* 4 u))))
+                         (list (pi (cat "add.u64 " ad ", " (rg "rd" (fx+ 1 j)) ", " (rg "rd" (fx+ 10 u))))
+                               (pi (cat "ld.global.nc.L1::no_allocate.v4.u32 " (rg4 "w" wb) ", [" ad "]"))))))
           (list (pi (cat "mul.wide.u32 %rd50, " (rg "r" (fx+ 20 u)) ", 4")) (pi "add.u64 %rd51, %rd3, %rd50") (pi "add.u64 %rd52, %rd4, %rd50")
                 (pi (cat "ld.global.nc.f32 " (rg "f" (fx+ 30 u)) ", [%rd51]"))
                 (pi (cat "ld.global.nc.f32 " (rg "f" (fx+ 40 u)) ", [%rd52]")))))))
 
-  ;; Zeroes the vector words (and dwdb row statistics) of slot u, then issues its predicated loads.
-  (def- pk-sr-load ((op sym) (u i64)) -> (list str)
-    (let ((p (rg "p" (fx+ 1 u))) (nin (pk-sr-nin op)))
-      (append
-        (list (pi (if (fx= u 0) "mov.u32 %r20, %r11" (cat "mad.lo.u32 " (rg "r" (fx+ 20 u)) ", %r4, " (str u) ", %r11")))
-              (pi (cat "setp.lt.u32 " p ", " (rg "r" (fx+ 20 u)) ", %r10"))
-              (pi (if (fx= u 0) "mov.u64 %rd10, %rd61" (cat "add.u64 " (rg "rd" (fx+ 10 u)) ", " (rg "rd" (fx+ 9 u)) ", %rd63"))))
-        (for-n nin (lambda ((j i64)) -> (list str)
-                     (let ((ad (rg "rd" (fx+ 20 (fx+ (fx* 4 j) u)))) (wb (fx+ (fx* 16 j) (fx* 4 u))))
-                       (list (pi (cat "mov.b32 " (rg "w" wb) ", 0")) (pi (cat "mov.b32 " (rg "w" (fx+ wb 1)) ", 0"))
-                             (pi (cat "mov.b32 " (rg "w" (fx+ wb 2)) ", 0")) (pi (cat "mov.b32 " (rg "w" (fx+ wb 3)) ", 0"))
-                             (pi (cat "add.u64 " ad ", " (rg "rd" (fx+ 1 j)) ", " (rg "rd" (fx+ 10 u))))
-                             (pi (cat "@" p " ld.global.nc.L1::no_allocate.v4.u32 " (rg4 "w" wb) ", [" ad "]"))))))
-        (if (eq op 'colsum) nil
-          (list (pi (cat "mov.f32 " (rg "f" (fx+ 30 u)) ", 0f00000000")) (pi (cat "mov.f32 " (rg "f" (fx+ 40 u)) ", 0f00000000"))
-                (pi (cat "mul.wide.u32 %rd50, " (rg "r" (fx+ 20 u)) ", 4")) (pi "add.u64 %rd51, %rd3, %rd50") (pi "add.u64 %rd52, %rd4, %rd50")
-                (pi (cat "@" p " ld.global.nc.f32 " (rg "f" (fx+ 30 u)) ", [%rd51]"))
-                (pi (cat "@" p " ld.global.nc.f32 " (rg "f" (fx+ 40 u)) ", [%rd52]")))))))
-
-  ;; Widens slot u and adds it to the accumulators in row order: colsum %x(h) += x; dwdb %x(h) = fma(dy, (x - mu)
-  ;; rstd, %x(h)) and %x(8 + h) += dy. Zero-filled slots past the split add +0.
+  ;; Widens slot u and adds it to the accumulators in row order: colsum %x(h) += x (streaming pair widen into
+  ;; %f20/%f21 so all U 128-bit loads stay live simultaneously); dwdb %x(h) = fma(dy, (x - mu) rstd, %x(h)) and
+  ;; %x(8 + h) += dy. Zero-filled slots past the split add +0.
   (def- pk-sr-acc ((op sym) (dt sym) (u i64)) -> (list str)
-    (append
-      (pk-widen4 dt (fx* 4 u) (fx+ 32 (fx* 8 u)))
-      (if (eq op 'colsum)
+    (if (eq op 'colsum)
+      (for-n 4 (lambda ((q i64)) -> (list str)
+                 (append (pk-widen dt (rg "w" (fx+ (fx* 4 u) q)) "%f20" "%f21")
+                         (list (pi (cat "add.f32 " (rg "x" (fx* 2 q)) ", " (rg "x" (fx* 2 q)) ", %f20"))
+                               (pi (cat "add.f32 " (rg "x" (fx+ (fx* 2 q) 1)) ", " (rg "x" (fx+ (fx* 2 q) 1)) ", %f21"))))))
+      (append
+        (pk-widen4 dt (fx* 4 u) (fx+ 32 (fx* 8 u)))
+        (pk-widen4 dt (fx+ 16 (fx* 4 u)) (fx+ 64 (fx* 8 u)))
         (for-n 8 (lambda ((h i64)) -> (list str)
-                   (list (pi (cat "add.f32 " (rg "x" h) ", " (rg "x" h) ", " (rg "x" (fx+ 32 (fx+ (fx* 8 u) h))))))))
-        (append
-          (pk-widen4 dt (fx+ 16 (fx* 4 u)) (fx+ 64 (fx* 8 u)))
-          (for-n 8 (lambda ((h i64)) -> (list str)
-                     (let ((g (rg "x" (fx+ 32 (fx+ (fx* 8 u) h)))) (xv (rg "x" (fx+ 64 (fx+ (fx* 8 u) h)))))
-                       (list (pi (cat "sub.f32 %f21, " xv ", " (rg "f" (fx+ 30 u))))
-                             (pi (cat "mul.f32 %f21, %f21, " (rg "f" (fx+ 40 u))))
-                             (pi (cat "fma.rn.f32 " (rg "x" h) ", " g ", %f21, " (rg "x" h)))
-                             (pi (cat "add.f32 " (rg "x" (fx+ 8 h)) ", " (rg "x" (fx+ 8 h)) ", " g))))))))))
+                   (let ((g (rg "x" (fx+ 32 (fx+ (fx* 8 u) h)))) (xv (rg "x" (fx+ 64 (fx+ (fx* 8 u) h)))))
+                     (list (pi (cat "sub.f32 %f21, " xv ", " (rg "f" (fx+ 30 u))))
+                           (pi (cat "mul.f32 %f21, %f21, " (rg "f" (fx+ 40 u))))
+                           (pi (cat "fma.rn.f32 " (rg "x" h) ", " g ", %f21, " (rg "x" h)))
+                           (pi (cat "add.f32 " (rg "x" (fx+ 8 h)) ", " (rg "x" (fx+ 8 h)) ", " g)))))))))
 
   ;; Parameters of a split-row Stage 1 kernel.
   (def- pk-sr-params ((op sym)) -> (list any)
@@ -1194,17 +1181,18 @@
                   (pi "add.u32 %r11, %r9, %r6") (pi "shl.b32 %r12, %r101, 1") (pi "mul.wide.u32 %rd61, %r11, %r12")
                   (pi "mul.wide.u32 %rd62, %r8, 16") (pi "add.u64 %rd61, %rd61, %rd62") (pi "mul.wide.u32 %rd63, %r4, %r12")
                   (pi (cat "mul.lo.u64 %rd64, %rd63, " (str u)))
-                  (pi "@%p29 bra L_sr_scalar")
-                  (pi (cat "mul.lo.u32 %r13, %r4, " (str u))) (pi "setp.lt.u32 %p0, %r10, %r13") (pi "@%p0 bra L_top")
+                  (pi "@%p29 bra L_sr_scalar"))
+            (if (eq op 'colsum) (list (pi "add.u64 %rd61, %rd61, %rd1")) nil)
+            (list (pi (cat "mul.lo.u32 %r13, %r4, " (str u))) (pi "setp.lt.u32 %p0, %r10, %r13") (pi "@%p0 bra L_top")
                   (pi "sub.u32 %r14, %r10, %r13")
                   "L_fast:" (pi "setp.gt.u32 %p0, %r11, %r14") (pi "@%p0 bra L_top"))
             (for-n u (lambda ((k i64)) -> (list str) (pk-sr-load-fast op k)))
             (for-n u (lambda ((k i64)) -> (list str) (pk-sr-acc op dt k)))
             (list (pi (cat "mad.lo.u32 %r11, %r4, " (str u) ", %r11")) (pi "add.u64 %rd61, %rd61, %rd64") (pi "bra L_fast")
                   "L_top:" (pi "setp.ge.u32 %p0, %r11, %r10") (pi "@%p0 bra L_red"))
-            (for-n u (lambda ((k i64)) -> (list str) (pk-sr-load op k)))
-            (for-n u (lambda ((k i64)) -> (list str) (pk-sr-acc op dt k)))
-            (list (pi (cat "mad.lo.u32 %r11, %r4, " (str u) ", %r11")) (pi "add.u64 %rd61, %rd61, %rd64") (pi "bra L_top"))
+            (pk-sr-load-fast op 0)
+            (pk-sr-acc op dt 0)
+            (list (pi "add.u32 %r11, %r11, %r4") (pi "add.u64 %rd61, %rd61, %rd63") (pi "bra L_top"))
             (pk-sr-scalar op dt)
             (pk-sr-fold op threads))))
 
@@ -1291,8 +1279,8 @@
     (let ((_ok (assert-ew! "pk-ew-ptx-module" op act dt rows cols)))
       (pk-ptx-module (list (pk-ew-ptx op (if (eq op 'ams) 'none act) dt)))))
 
-  ;; Grid of an elementwise kernel: 512 vectors per CTA (ams 2 trips of 1, bar 1 trip of 2; A100 GPU 3 ams 145.7 us
-  ;; vs 145.9 us one-shot), grid-stride past 65535 CTAs.
+  ;; Grid of an elementwise kernel: 512 vectors per CTA (2 trips of 1 vector per thread for both ams and bar),
+  ;; grid-stride past 65535 CTAs.
   (def pk-ew-grid ((op sym) (dt sym) (rows i64) (cols i64)) -> (list i64)
     (let* ((_ok (assert-ew! "pk-ew-grid" op 'none dt rows cols))
            (g (ceil-div (fx/ (fx* rows cols) 8) 512)))
@@ -1312,11 +1300,11 @@
   ;; Stage 1 block: 256 threads = 16 row lanes x 16 column vectors.
   (def pk-sr-block () -> (list i64) '(256 1 1))
 
-  ;; Split count S of a split-row reduction: about 648 (colsum) or 324 (dwdb) Stage 1 CTAs (A100 GPU 3 optimum for
-  ;; [65536, 384]: colsum 42.3 us, dwdb 77.2 us), at least 16 rows per split, at most 1024 splits.
+  ;; Split count S of a split-row reduction: about 216 (colsum, u=8) or 324 (dwdb, u=4) Stage 1 CTAs
+  ;; (A100 optimum for [65536, 384] bf16), at least 16 rows per split, at most 1024 splits.
   (def pk-sr-splits ((op sym) (rows i64) (cols i64)) -> i64
     (let* ((gx (ceil-div (fx/ cols 8) (pk-sr-vc)))
-           (want (ceil-div (if (eq op 'colsum) 648 324) (if (fx< gx 1) 1 gx)))
+           (want (ceil-div (if (eq op 'colsum) 216 324) (if (fx< gx 1) 1 gx)))
            (cap (ceil-div rows 16))
            (s0 (cond ((fx> want cap) cap) ((fx> want 1024) 1024) (t want)))
            (s1 (if (fx< s0 1) 1 s0))
@@ -1340,10 +1328,11 @@
   (def pk-sr-s2-block () -> (list i64) (list (fx* 32 (pk-s2-lanes)) 1 1))
 
   ;; PTX module text of a split-row Stage 1 kernel ('colsum or 'dwdb) for 16-bit dt.
+  ;; colsum uses u=8 (8 rows of 128-bit loads in flight, 40 regs); dwdb uses u=4 to keep 0 spills.
   (def pk-sr-s1-module ((op sym) (dt sym)) -> str
     (cond ((not (half-dt-p dt)) (error (cat "pk-sr-s1-module: unsupported dtype " (str dt))))
           ((not (or (eq op 'colsum) (eq op 'dwdb))) (error (cat "pk-sr-s1-module: unsupported op " (str op))))
-          (t (pk-ptx-module (list (pk-sr-s1-ptx op dt 256 (pk-sr-unroll)))))))
+          (t (pk-ptx-module (list (pk-sr-s1-ptx op dt 256 (if (eq op 'colsum) 8 (pk-sr-unroll))))))))
 
   ;; PTX module text of a split-row Stage 2 kernel.
   (def pk-sr-s2-module ((op sym)) -> str
