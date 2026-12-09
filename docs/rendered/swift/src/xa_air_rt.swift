@@ -559,6 +559,11 @@ func xaAirRtNogcExtP(_ fnm: Any?) -> Any? {
         fnm == "rt_fe25519_ed_dbl_hw" ||
         fnm == "rt_fe25519_ed_add_hw" ||
         fnm == "rt_ecc_lookup_hw" ||
+        fnm == "rt_modexp_hw_probe" ||
+        fnm == "rt_mont_mul_hw" ||
+        fnm == "rt_mont_sqr_hw" ||
+        fnm == "rt_mont_gather_hw" ||
+        fnm == "rt_mont_rmodn_hw" ||
         fnm == "rt_ffi_bmi2_probe" ||
         fnm == "rt_ffi_leb128_dec_bmi2" ||
         fnm == "rt_ffi_leb128_enc_bmi2")
@@ -604,15 +609,20 @@ func xaAirRtDefaultSigs() -> Any? {
     let m_36 = xaSbPut("rt_fe25519_ed_dbl_hw", ["i64"], m_35)
     let m_37 = xaSbPut("rt_fe25519_ed_add_hw", ["i64"], m_36)
     let m_38 = xaSbPut("rt_ecc_lookup_hw", ["i64"], m_37)
-    let m_39 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_38)
-    let m_40 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_39)
-    let m_41 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_40)
-    let m_42 = xaSbPut("rt_b_xa_try", ["val"], m_41)
-    let m_43 = xaSbPut("rt_unwind_return", nil, m_42)
-    let m_44 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_43)
-    let m_45 = xaSbPut("rt_restore_heap_regs", nil, m_44)
-    let m_46 = xaSbPut("xa_init_program", nil, m_45)
-    return m_46
+    let m_39 = xaSbPut("rt_modexp_hw_probe", ["i64"], m_38)
+    let m_40 = xaSbPut("rt_mont_mul_hw", ["i64"], m_39)
+    let m_41 = xaSbPut("rt_mont_sqr_hw", ["i64"], m_40)
+    let m_42 = xaSbPut("rt_mont_gather_hw", ["i64"], m_41)
+    let m_43 = xaSbPut("rt_mont_rmodn_hw", ["i64"], m_42)
+    let m_44 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_43)
+    let m_45 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_44)
+    let m_46 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_45)
+    let m_47 = xaSbPut("rt_b_xa_try", ["val"], m_46)
+    let m_48 = xaSbPut("rt_unwind_return", nil, m_47)
+    let m_49 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_48)
+    let m_50 = xaSbPut("rt_restore_heap_regs", nil, m_49)
+    let m_51 = xaSbPut("xa_init_program", nil, m_50)
+    return m_51
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

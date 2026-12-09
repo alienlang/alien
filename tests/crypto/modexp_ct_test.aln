@@ -1,0 +1,217 @@
+;;; tests/crypto/modexp_ct_test.aln -- Constant-time Montgomery modular exponentiation (`bytes-modexp-ct`):
+;;; 324-case differential sweep pinned against Python `pow(b, e, m)` across 8..4096 bits,
+;;; edge-case KATs, full RSA-2048 CRT + non-CRT round-trip, closure invocation, and 12 error checks.
+(import crypto :as c)
+(import result :as r)
+
+;; Unwrap a known-valid hex string via `crypto/hex-decode`, raising on invalid fixture data.
+(def- must-hex ((s str)) -> str
+  (match (c/hex-decode s)
+    ((r/Ok v) v)
+    ((r/Err e) (error (cat "invalid hex fixture: " e)))))
+
+;; Assert exact equality of two strings, failing immediately with the check name on mismatch.
+(def- check ((label str) (want str) (got str)) -> bool
+  (if (equal want got) t (error (cat label ": modexp mismatch want=" want " got=" got))))
+
+;; Deterministic LCG byte generator matching the Python differential oracle.
+(def- pat-loop ((seed i64) (rem i64) (buf !strbuf)) -> str
+  (if (fx<= rem 0)
+    (strbuf-to-str buf)
+    (let ((nx (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (pat-loop nx (fx- rem 1) (strbuf-push-byte! buf (fxand (fxshr nx 16) 255))))))
+
+;; Generate n deterministic pseudo-random bytes from seed.
+(def- make-pat ((seed i64) (n i64)) -> str
+  (pat-loop (fxand seed 2147483647) n (strbuf-new n)))
+
+;; Construct a string of n copies of byte b.
+(def- rep-byte ((b i64) (n i64) (buf !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str buf) (rep-byte b (fx- n 1) (strbuf-push-byte! buf b))))
+
+;; Construct an odd modulus >= 3 of exact length mlen (with top byte 0 when lead-zero and mlen >= 2).
+(def- make-odd-mod ((seed i64) (mlen i64) (lead-zero bool)) -> str
+  (let* ((raw (make-pat seed mlen))
+         (b0 (if (and lead-zero (fx>= mlen 2)) 0 (fxor (at raw 0) 128)))
+         (bl (fxor (at raw (fx- mlen 1)) 1)))
+    (if (fx= mlen 1)
+      (let ((v (fxor b0 1)))
+        (bytes-byte (if (fx< v 3) 3 v)))
+      (let* ((mid (if (fx> mlen 2) (sub raw 1 (fx- mlen 1)) ""))
+             (s (cat (bytes-byte b0) (cat mid (bytes-byte bl)))))
+        (if (and (fx= mlen 2) (fx= b0 0) (fx< bl 3))
+          (cat (bytes-byte 0) (bytes-byte 3))
+          s)))))
+
+;; Run one bytes-modexp-ct case and verify exact output length == len(mod).
+(def- run-case ((b str) (e str) (m str)) -> str
+  (let ((r (bytes-modexp-ct b e m)))
+    (if (fx= (len r) (len m))
+      r
+      (error (cat "modexp output length mismatch want=" (str (len m)) " got=" (str (len r)))))))
+
+;; Append a list of `(list b e m)` case triples into buf.
+(def- push-cases ((cs (list (list str))) (buf !strbuf)) -> !strbuf
+  (if (null cs)
+    buf
+    (let ((c (car cs)))
+      (push-cases (cdr cs) (strbuf-push-str! buf (run-case (nth 0 c) (nth 1 c) (nth 2 c)))))))
+
+;; Run all 18 test variants for one modulus byte length ml and append results to buf.
+(def- sweep-one-len ((idx i64) (ml i64) (buf !strbuf)) -> !strbuf
+  (let* ((s (fx* idx 7))
+         (m-hi (make-odd-mod (fx+ 100 s) ml nil))
+         (m-lz (make-odd-mod (fx+ 200 s) ml t))
+         (b-eq (make-pat (fx+ 300 s) ml))
+         (b-ff (rep-byte 255 ml (strbuf-new ml)))
+         (big-n (let ((n2 (fx+ (fxshl ml 1) 5))) (if (fx> n2 512) 512 n2)))
+         (b-big (make-pat (fx+ 400 s) big-n))
+         (b-lz (if (fx>= ml 3) (cat (cat (bytes-byte 0) (bytes-byte 0)) (make-pat (fx+ 500 s) (fx- ml 2))) (bytes-byte 0)))
+         (e-full (make-pat (fx+ 600 s) (if (fx< ml 32) ml 32)))
+         (e-ff (rep-byte 255 (if (fx< ml 16) ml 16) (strbuf-new (if (fx< ml 16) ml 16))))
+         (e-lz (cat (cat (bytes-byte 0) (bytes-byte 0)) (make-pat (fx+ 700 s) (if (fx< ml 16) ml 16))))
+         (e-65537 (cat (bytes-byte 1) (cat (bytes-byte 0) (bytes-byte 1))))
+         (z1 (bytes-byte 0))
+         (o1 (bytes-byte 1)))
+    (push-cases
+      (list (list "" "" m-hi) (list z1 z1 m-hi) (list z1 o1 m-hi) (list o1 e-full m-hi)
+            (list b-eq "" m-hi) (list b-eq z1 m-hi) (list b-eq o1 m-hi) (list b-eq e-65537 m-hi)
+            (list b-eq e-full m-hi) (list b-eq e-ff m-hi) (list b-eq e-lz m-hi) (list b-ff e-full m-hi)
+            (list b-ff e-ff m-hi) (list b-big e-full m-hi) (list b-big e-65537 m-hi) (list b-lz e-full m-hi)
+            (list b-eq e-full m-lz) (list b-big e-ff m-lz))
+      buf)))
+
+;; Sweep all 18 modulus byte lengths (1..512 B, 8..4096 bits) into one concatenated transcript.
+(def- sweep-all ((mlens (list i64)) (idx i64) (buf !strbuf)) -> str
+  (if (null mlens)
+    (strbuf-to-str buf)
+    (sweep-all (cdr mlens) (fx+ idx 1) (sweep-one-len idx (car mlens) buf))))
+
+;; Verify explicit edge-case KATs and first-class closure invocation.
+(def- check-kats () -> bool
+  (let ((b2 (bytes-byte 2))
+        (e10 (bytes-byte 10))
+        (m1001 (cat (bytes-byte 3) (bytes-byte 233)))
+        (m3 (bytes-byte 3))
+        (m3-pad (cat (bytes-byte 0) (bytes-byte 3))))
+    (check "kat-2-10-1001" "0017" (c/hex-encode (bytes-modexp-ct b2 e10 m1001)))
+    (check "kat-closure" "0017" (c/hex-encode (funcall bytes-modexp-ct b2 e10 m1001)))
+    (check "kat-0-0-mod3" "01" (c/hex-encode (bytes-modexp-ct "" "" m3)))
+    (check "kat-0-0-mod3-pad" "0001" (c/hex-encode (bytes-modexp-ct (bytes-byte 0) (bytes-byte 0) m3-pad)))
+    (check "kat-0-1-mod3" "00" (c/hex-encode (bytes-modexp-ct (bytes-byte 0) (bytes-byte 1) m3)))
+    (check "kat-base-ge-mod" "01" (c/hex-encode (bytes-modexp-ct (bytes-byte 254) (bytes-byte 2) (bytes-byte 5))))
+    (check "kat-base-eq-mod" "0000" (c/hex-encode (bytes-modexp-ct m1001 (bytes-byte 3) m1001)))
+    (check "kat-base-gt-mod-long" "0001"
+      (c/hex-encode (bytes-modexp-ct (rep-byte 255 32 (strbuf-new 32)) (bytes-byte 0) m3-pad)))))
+
+;; Verify full RSA-2048 encrypt, non-CRT decrypt, and CRT half-decryptions against Python oracle vectors.
+(def- check-rsa2048 () -> bool
+  (let* ((p (must-hex (cat "fb03f4ce5f709128755242764254348bf52ded5c77c13b8036f7e067b158fa5a"
+                               "c46c3436b1d5afe8f228aea7c18f04f4631f3d5338fa8fc784247f0efb2653a1"
+                               "0e653b6af83f3e4387ebe533ab0daa67c01c1ff29b74df44563a356cdcf38d0d"
+                               "33e39f228c2755710c9280d058473f1be31b2bf0f7a8433184309b37ac38c453")))
+         (q (must-hex (cat "c1a571d5004cc6056f6e1aa9a252b6ff8674b23dbd3432183d406313a7c33488"
+                               "684bd477917bf0127774aa040a045885f68c011f7bb3983d0dcdf678ab0999a2"
+                               "ff5c1f8e3a3180a5adcd0e2a28842e48139ed4e14e06c015c8b87a94e1e80ea4"
+                               "80f387f1f4072e188c9180f2f469f0a156c0615b2cc561f9e71a273e42fa4f1b")))
+         (n (must-hex (cat "bde034b9f89c702a3934acd4582eaf5f1c0d7ca8100237446295da92fda4328b"
+                               "cae557c249aa1e68e3f5da5a72e1f71a52b88a06c12b2853838aaed111fda46e"
+                               "0ce3bf0766f8ee2729fb14b43673b4e92ef829cca3aa8de870bd503d48b42244"
+                               "2442b211ceba9965fcb625f65ea2c8aaefaa01f4091f1ce8753d718f268597d0"
+                               "54677ecaaeb53940f1a2cffc24ef7a147d49b0577baaa7b1105fba6a1819c896"
+                               "a3009c09601e04febb367ea3a335e2498666cd8f38048e2d93967236115bff7d"
+                               "b86c5d026a11ba94062c4545d66ed2f48abfd9833d67f243c229bad1edf47e89"
+                               "22a4e6b1cd466b0f4cd9e0b2b3705ecd5a3debf236de2ede10e1902bcda051c1")))
+         (d (must-hex (cat "4bc9e561e1d1179852f32a952b899ee878bb0d69cbd2069b5e3a705f41acbb9c"
+                               "3ee5622d23d82a813594998e86d2991e41ac7533930115fc97c1d05b9531c7e3"
+                               "4173da792ae9ebad683d571b43acd5a649e03656ff710169a92e778baeac700d"
+                               "00e83a498f59be070e62ea2e37c20414eecace32c93d48fda4665d208580c782"
+                               "67e131a4e7095c8cbc14db41fccab952087dd5d9a7128958ef63753e80af9b1d"
+                               "1df68412d720e2a4fb7a04c4b3a6a41a49c1a7b2fadd8eb3897b1a4dc86b73ee"
+                               "dea7998d724de8865ae3dcea9dd1f4775f122df1a9aee7bd682f7d3a71c21e31"
+                               "5d1bc6031495990d2e19471e09c6001410c912fc78d9c0acb519c78c7376e96d")))
+         (dp (must-hex (cat "0c2149d03b3e76554d2e17761d88722d9d4085eae5029a7c7cab87d59af560cb"
+                                "c8182e81c220406af260d2e7da6bade29d73a2040689dd2ed80ce772f2e20c42"
+                                "892e8d2b83299339b234cd13ad1d70f1a88ff35f46f1e3e42a828f985e290ad4"
+                                "eb80016daaf62fa3d1e6b680daf33e727b8c1198886f4227ff6a55e5dfd5b26f")))
+         (dq (must-hex (cat "8d7714eabb765aaf7bd11ecf50134736f2fdeb7ca8ed29af8587b51995d4485b"
+                                "627e0b30726aed5e40404d37f82d66922f23e66a1e8f7c27161fa1f0535b070f"
+                                "09a83e31441807d88158ad016569f2f99ac3ccd6ef8e84e3252887fc9df04e4a"
+                                "251e43f12109e1c5f36314a5e8a240354d4feb8f94ec797ffc31a1fb9d288983")))
+         (m (must-hex (cat "00020848efdba228fce3698bf2dc0350387417ba761e03a729b1438ae5bf9c2d"
+                               "6db60c2975b97120313cfbc1a5615379ac1688f9c5ebbe6da1b495766de35aeb"
+                               "dfa2f05402b37d22c208d4b03721a5fab229661f88d00098a1e73a36bfbde6dd"
+                               "8e3bcd0370c15ce607bf0b907f14918ba026c96497c662e27fc14a04b245d8bb"
+                               "d3fabb6c97dca62456dab9995530aee4d085c800cac47c0295badc162174c73d"
+                               "0456d2c84dfbf59408d0f503917095bd99bd7c2bfac2e5b03a4b09a5e1424c1b"
+                               "7bc829506c17dfed761ad9050bc9dece5446fd1dfdb936a3c7ece8eacba5ff0d"
+                               "8fc7d93aca27fde9f72f7bd99c3520cf5799620eada106959214931bb89877cb")))
+         (c-want (cat "75fd6092ef097586973ac143eec412e068abae0c9f47d2222bbad956d24258db"
+                      "392a6f8a43431893c03b4de166a123d2ce0e749a871a242f66070866a5b3b90d"
+                      "cd514c5a04bb6cfc35eaa2a3f79ddb0583f57279427ab08e447cdfdcf9679d57"
+                      "f4f2d27ed858e8aa3824a447070201f7178ed9211fcd3fbc5c0dca8a00bbd0f8"
+                      "b86b0b0bdd5b8367a12698556db7b4f6ed12aa57a861c11441b1cb0562e54090"
+                      "71824f71b08d61485e0c56203b09709c42a8cce94a4600e04c3854cd3ee0d61b"
+                      "a6d8c5b231fedfc52ad32b3826d47e05fd25e917ef85aa11f3a358e272a52a87"
+                      "e741da4552c8dbfd318971853799e02192b3ba27a36eb81eeb6ebe74b54eba75"))
+         (m1-want (cat "8ff1c74d3c4231ad0ff35a4e919d86f35290367a53910bea1158bc9d2b327555"
+                       "8b9fb8b6c1055138dd98a1f6906e3c358a9cb6b44939cb4cfc0dbeea667de906"
+                       "93ad6dfc6f53810c6c70bd7c10107a67102486913dfc6e908228e9c342bc32dc"
+                       "ff994a086434b1e00cf43af87cd911a27a14764ccc4967622232fc628f175590"))
+         (m2-want (cat "315fa2fe2e78a63f4721ff451df2b858ee1a65d1c8c658cbf3c0e0c846f01b07"
+                       "0b7846ff293f729f0dfb83e198495e2618e8f9dd110a82b68d94d6317e99e863"
+                       "109b1a1d88a47f21879f465bc9f37f543ba87517254ba3a3ab62d8a0b0b3faf7"
+                       "b705ae98f7c7ca1eee13a059ae72d8a54bff0b7cbb19c246281e61af1001c598"))
+         (e65537 (cat (bytes-byte 1) (cat (bytes-byte 0) (bytes-byte 1))))
+         (ct (bytes-modexp-ct m e65537 n))
+         (pt (bytes-modexp-ct ct d n))
+         (m1 (bytes-modexp-ct ct dp p))
+         (m2 (bytes-modexp-ct ct dq q)))
+    (check "rsa2048-enc" c-want (c/hex-encode ct))
+    (check "rsa2048-dec-full" (c/hex-encode m) (c/hex-encode pt))
+    (check "rsa2048-crt-m1" m1-want (c/hex-encode m1))
+    (check "rsa2048-crt-m2" m2-want (c/hex-encode m2))))
+
+;; Assert that a thunk raises a runtime error via xa-try and its message contains needle.
+(def- assert-fails ((label str) (needle str) (thunk (fn () str))) -> bool !try
+  (let* ((r (xa-try thunk))
+         (txt (format-sexp r)))
+    (if (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find txt needle 0) 0))
+      t
+      (error (cat label ": expected error containing " needle ", got " txt)))))
+
+;; Verify all 12 invalid-modulus, out-of-range length, and non-string argument rejections fail closed.
+(def- check-errors () -> bool !try
+  (let ((s513 (rep-byte 1 513 (strbuf-new 513)))
+        (m3 (bytes-byte 3)))
+    (assert-fails "mod-empty" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" "b" "")))
+    (assert-fails "mod-zero" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" "b" (bytes-byte 0))))
+    (assert-fails "mod-zero-2b" "invalid modulus"
+      (lambda () -> str (bytes-modexp-ct "a" "b" (cat (bytes-byte 0) (bytes-byte 0)))))
+    (assert-fails "mod-one" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" "b" (bytes-byte 1))))
+    (assert-fails "mod-one-2b" "invalid modulus"
+      (lambda () -> str (bytes-modexp-ct "a" "b" (cat (bytes-byte 0) (bytes-byte 1)))))
+    (assert-fails "mod-two" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" "b" (bytes-byte 2))))
+    (assert-fails "mod-even" "invalid modulus"
+      (lambda () -> str (bytes-modexp-ct "a" "b" (cat (bytes-byte 1) (bytes-byte 0)))))
+    (assert-fails "mod-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" "b" s513)))
+    (assert-fails "base-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct s513 "b" m3)))
+    (assert-fails "exp-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" s513 m3)))
+    (assert-fails "base-not-str" "Expected string"
+      (lambda () -> str (str (apply bytes-modexp-ct (list 42 "a" m3)))))
+    (assert-fails "mod-not-str" "Expected string"
+      (lambda () -> str (str (apply bytes-modexp-ct (list "a" "b" 42)))))))
+
+;; Run all KATs, 324 differential cases, RSA-2048 CRT + non-CRT round-trip, and 12 error checks.
+(def main () -> str !try
+  (let* ((mlens (list 1 7 8 9 16 24 32 40 64 72 128 136 248 256 264 384 504 512))
+         (tr (sweep-all mlens 0 (strbuf-new 48690))))
+    (check-kats)
+    (check-rsa2048)
+    (check "sweep-bytes" "48690" (str (len tr)))
+    (check "sweep-sha256" "8cba07e892278c742e4497e9fa9d945eabd3c88ab9004084f0e370651166823f"
+      (c/hex-encode (sha256 tr)))
+    (check-errors)
+    "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, and 12 error checks"))
+
+(print (main))

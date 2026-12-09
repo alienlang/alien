@@ -198,9 +198,14 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_37 = xa_sb_put("rt_fe25519_ed_dbl_hw", vec!["rt_fe25519_ed_dbl_hw", None, 3], __th_36);
     let __th_38 = xa_sb_put("rt_fe25519_ed_add_hw", vec!["rt_fe25519_ed_add_hw", None, 4], __th_37);
     let __th_39 = xa_sb_put("rt_ecc_lookup_hw", vec!["rt_ecc_lookup_hw", None, 5], __th_38);
-    let __th_40 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_39);
-    let __th_41 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_40);
-    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_41)
+    let __th_40 = xa_sb_put("rt_modexp_hw_probe", vec!["rt_modexp_hw_probe", None, 1], __th_39);
+    let __th_41 = xa_sb_put("rt_mont_mul_hw", vec!["rt_mont_mul_hw", None, 6], __th_40);
+    let __th_42 = xa_sb_put("rt_mont_sqr_hw", vec!["rt_mont_sqr_hw", None, 6], __th_41);
+    let __th_43 = xa_sb_put("rt_mont_gather_hw", vec!["rt_mont_gather_hw", None, 4], __th_42);
+    let __th_44 = xa_sb_put("rt_mont_rmodn_hw", vec!["rt_mont_rmodn_hw", None, 4], __th_43);
+    let __th_45 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_44);
+    let __th_46 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_45);
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_46)
 }
 
 /// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -258,6 +263,7 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
             xa_air_rt_w1n_routines(),
             xa_air_rt_w1d_routines(),
             xa_air_rt_w1d_aead_nonx64_stubs(),
+            xa_air_rt_w1d_modexp_nonx64_stubs(),
             xa_air_rt_w1s_routines(),
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
@@ -272,7 +278,13 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
         xa_append_fast(dlist, routines)
     } else {
         let f0 = xa_air_rt_full_merged_forms();
-        let f1 = (if al_truthy(&(xa_air_rt_target_x64_sysv_p(target))) { f0 } else { (if al_truthy(&(xa_air_rt_target_a64_hw_aead_p(target))) { xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs()) } else { xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs()) }) });
+        let f1 = (if al_truthy(&(xa_air_rt_target_x64_sysv_p(target))) { f0 } else { (if al_truthy(&(xa_air_rt_target_a64_hw_aead_p(target))) { xa_append_fast(
+            xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs()),
+            xa_air_rt_w1d_modexp_nonx64_stubs()
+        ) } else { xa_append_fast(
+            xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs()),
+            xa_air_rt_w1d_modexp_nonx64_stubs()
+        ) }) });
         if al_truthy(&(xa_air_rt_target_x64_sysv_bmi2_p(target))) {
             f1
         } else {
@@ -768,6 +780,7 @@ fn xa_air_rt_bclo_table_b(m1: Val) -> Val {
         vec!["bytes_hmac_sha256_mac", 2],
         vec!["bytes_blake2b", 3],
         vec!["bytes_blake2b_param", 5],
+        vec!["bytes_modexp_ct", 3],
         vec!["bytes_keccak_f1600", 1],
         vec!["bytes_keccak_absorb", 3],
         vec!["bytes_keccak_sponge", 4],
@@ -2492,6 +2505,11 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_fe25519_ed_dbl_hw",
         "rt_fe25519_ed_add_hw",
         "rt_ecc_lookup_hw",
+        "rt_modexp_hw_probe",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
