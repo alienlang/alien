@@ -3210,6 +3210,8 @@ xa_be_a64_tramp_cpu_detect_ir() ->
         [cbnz, 9, ".La_cpu_sha_off"],
         [cbz, 6, ".La_cpu_sha_st"],
         [tbz, 8, 6, ".La_cpu_sha_off"],
+        [movz, 6, 2, 0],
+        [tbz, 8, 5, ".La_cpu_sha_st"],
         [movz, 6, 1, 0],
         [b, ".La_cpu_sha_st"],
         [lbl, ".La_cpu_sha_off"],

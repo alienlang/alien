@@ -32,6 +32,8 @@
 (import ml.math_pure :as mp)
 (import ml.cuda_dlrm_fused :as df)
 (import ml.cuda_dlrm_train_fused :as dt)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
 (import sh :as sh)
 (import str :as s)
 
@@ -153,21 +155,32 @@
     (check "bot last != D rejected" (not (dt/dlrm-train-cfg-ok-p (dt/make-dlrmtraincfg 'f32 17 7 3 13 '(11 12) '(19 1) 'bce))))
     (check "top last != 1 rejected" (not (dt/dlrm-train-cfg-ok-p (dt/make-dlrmtraincfg 'f32 17 7 3 13 '(11 13) '(19 2) 'bce))))
     (check "u32 overflow rejected" (not (dt/dlrm-train-cfg-ok-p (dt/make-dlrmtraincfg 'f32 1000000 7 3 64 '(5000 64) '(64 1) 'bce))))
+    (check "huge nt overflow rejected" (not (dt/dlrm-train-cfg-ok-p (dt/make-dlrmtraincfg 'f32 1 7 10000000000 4 '(4) '(1) 'bce))))
     (check "bad cfg build fails" (fails-p (lambda () (dt/dlrm-fused-train-plan-build
                                                        (dt/make-dlrmtraincfg 'f32 0 7 3 13 '(11 13) '(19 1) 'bce) kids refs))))
     (check "missing kid fails" (fails-p (lambda () (dt/dlrm-fused-train-plan-build good (map) refs))))
     (check "missing ref fails" (fails-p (lambda () (dt/dlrm-fused-train-plan-build good kids (map)))))
-    ;; compile! must return (err . msg) without raising or loading kernels when refs are missing
+    ;; compile! must return (err . msg) without raising or loading kernels when refs or n-in are invalid
     (let* ((r-miss (dt/dlrm-fused-train-plan-compile!
                      (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on missing ref"))
                      (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
                      good (map) 3))
+           (r-nin (dt/dlrm-fused-train-plan-compile!
+                    (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on n-in<=0"))
+                    (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                    good refs 0))
            (r-badk (dt/dlrm-fused-train-plan-compile!
                      (lambda ((nm str) (ptx str) (bx i64)) (cons 'ok 0))
                      (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                     good refs 3))
+           (r-badp (dt/dlrm-fused-train-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (cons 'ok 1))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 0))
                      good refs 3)))
       (check "compile! missing ref returns err" (and (pairp r-miss) (eq (car r-miss) 'err)))
-      (check "compile! bad kid returns err" (and (pairp r-badk) (eq (car r-badk) 'err))))
+      (check "compile! n-in<=0 returns err" (and (pairp r-nin) (eq (car r-nin) 'err)))
+      (check "compile! bad kid returns err" (and (pairp r-badk) (eq (car r-badk) 'err)))
+      (check "compile! bad pid returns err" (and (pairp r-badp) (eq (car r-badp) 'err))))
     (print "[PASS] Gate 1b: fail-closed config / dtype / loss / missing-kid / missing-ref / compile! checks")
     t))
 
@@ -1108,12 +1121,317 @@
                                       (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
 
+;; ---------------------------------------------------------------------------
+;; Gate 1d (CPU): ml.ptx_interp differential FP64 parity & launch-guard traps
+;; ---------------------------------------------------------------------------
+
+;; Expands single-line .visible .entry headers to multi-line .param format for ml.ptx_parse.
+(def- ptxi-norm-entry ((ln str)) -> str
+  (if (not (s/starts-with ln ".visible .entry "))
+    ln
+    (let* ((lp (string-find ln "(" 0)) (rp (string-find ln ")" lp)))
+      (if (or (fx< lp 0) (fx< rp 0))
+        ln
+        (cat (sub ln 0 (fx+ lp 1)) "\n  " (s/replace-all (sub ln (fx+ lp 1) rp) ", " ",\n  ") "\n)")))))
+
+;; Rewrites PTX instructions into exact ml.ptx_interp subset equivalents (trap -> null-load fault).
+(def- ptxi-rw-ins ((ln str)) -> (list str)
+  (let ((tr (s/trim ln)))
+    (cond
+      ((equal tr "{") (list "{" "  .reg .u64 %nzu<4>;" "  .reg .u32 %nzr<2>;" "  .reg .pred %nzp<1>;"))
+      ((s/starts-with tr "mul.wide.u32 ")
+       (let* ((ps (s/split-str (sub tr 13 (fx- (len tr) 1)) ","))
+              (dst (s/trim (car ps))) (a (s/trim (cadr ps))) (b (s/trim (nth 2 ps))))
+         (list (cat "  cvt.u64.u32 %nzu1, " a ";")
+               (if (s/starts-with b "%") (cat "  cvt.u64.u32 %nzu2, " b ";") (cat "  mov.u64 %nzu2, " b ";"))
+               (cat "  mul.lo.u64 " dst ", %nzu1, %nzu2;"))))
+      ((s/starts-with tr "mad.lo.u32 ")
+       (let* ((ps (s/split-str (sub tr 11 (fx- (len tr) 1)) ","))
+              (dst (s/trim (car ps))) (a (s/trim (cadr ps))) (b (s/trim (nth 2 ps))) (c (s/trim (nth 3 ps))))
+         (list (cat "  mul.lo.u32 %nzr0, " a ", " b ";") (cat "  add.u32 " dst ", %nzr0, " c ";"))))
+      ((s/starts-with tr "max.f32 ")
+       (let* ((ps (s/split-str (sub tr 8 (fx- (len tr) 1)) ","))
+              (dst (s/trim (car ps))) (a (s/trim (cadr ps))) (b (s/trim (nth 2 ps))))
+         (list (cat "  setp.ge.f32 %nzp0, " a ", " b ";") (cat "  selp.f32 " dst ", " a ", " b ", %nzp0;"))))
+      ((s/starts-with tr "ld.global.nc.v4.f32 ")
+       (let* ((lb (string-find tr "{" 0)) (rb (string-find tr "}" lb))
+              (rs (s/split-str (sub tr (fx+ lb 1) rb) ","))
+              (ab (string-find tr "[" rb)) (ae (string-find tr "]" ab))
+              (ad (s/trim (sub tr (fx+ ab 1) ae))))
+         (list (cat "  ld.global.f32 " (s/trim (nth 0 rs)) ", [" ad "];")
+               (cat "  add.u64 %nzu3, " ad ", 4;") (cat "  ld.global.f32 " (s/trim (nth 1 rs)) ", [%nzu3];")
+               (cat "  add.u64 %nzu3, " ad ", 8;") (cat "  ld.global.f32 " (s/trim (nth 2 rs)) ", [%nzu3];")
+               (cat "  add.u64 %nzu3, " ad ", 12;") (cat "  ld.global.f32 " (s/trim (nth 3 rs)) ", [%nzu3];"))))
+      ((s/starts-with tr "ld.global.nc.f32 ") (list (s/replace-all ln "ld.global.nc.f32" "ld.global.f32")))
+      ((s/starts-with tr "ex2.approx.ftz.f32 ") (list (s/replace-all ln "ex2.approx.ftz.f32" "ex2.approx.f32")))
+      ((s/starts-with tr "lg2.approx.ftz.f32 ") (list (s/replace-all ln "lg2.approx.ftz.f32" "lg2.approx.f32")))
+      ((s/contains tr "[%r95+32]")
+       (list "  add.u32 %nzr0, %r95, 32;" (s/replace-all ln "[%r95+32]" "[%nzr0]")))
+      ((equal tr "@%p28 trap;") (list "  @%p28 mov.u64 %nzu0, 0;" "  @%p28 ld.global.u32 %nzr1, [%nzu0];"))
+      (t (list ln)))))
+
+;; Normalizes full PTX module lines for ml.ptx_interp execution.
+(def- ptxi-norm-go ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (ptxi-norm-go (cdr ls) (append (reverse (ptxi-rw-ins (ptxi-norm-entry (car ls)))) acc))))
+
+;; Normalizes a PTX module string for ml.ptx_interp.
+(def- ptxi-norm ((src str)) -> str
+  (string-join (ptxi-norm-go (s/split-lines src) nil) "\n"))
+
+;; Converts f32-vec to an f64 list.
+(def- f32v->f64ls ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (f32v->f64ls v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Maximum absolute difference between two equal-length f64 lists.
+(def- ptxi-max-diff ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (if (or (null a) (null b)) mx
+    (let* ((d0 (f64- (car a) (car b))) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
+      (ptxi-max-diff (cdr a) (cdr b) (if (f64> d mx) d mx)))))
+
+;; Verifies dlrm-skinny-out-loss-bwd + final on CPU via ml.ptx_interp against pure-f64 reference.
+(def- ptxi-check-skinny! ((b i64) (h i64) (lk sym)) -> bool
+  (let* ((gx (car (dt/dlrm-skinny-out-loss-bwd-grid b)))
+         (xv (gen-f32 (fx* b h) 101 0.5)) (wv (gen-f32 h 202 0.5))
+         (bv (gen-f32 1 303 0.25)) (tv (gen-targets b 404))
+         (x64 (f32->f64 xv)) (w64 (f32->f64 wv)) (b64 (f32->f64 bv)) (t64 (f32->f64 tv))
+         (ref-lg (ref-lin-fwd x64 w64 b64 b h 1 nil))
+         (ref-ld (ref-loss-bwd ref-lg t64 b lk))
+         (ref-loss (at (car ref-ld) 0))
+         (ref-dl (car (cdr ref-ld)))
+         (ref-db (at (cdr (cdr ref-ld)) 0))
+         (args (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls xv 0 (len xv) nil)) 1))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls wv 0 (len wv) nil)) 2))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls bv 0 1 nil)) 3))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls tv 0 b nil)) 4))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make b 999.0) 5))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make b 888.0) 6))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make (fx* 2 gx) 777.0) 7))
+                     (sim/sim-arg-scalar 'u32 b) (sim/sim-arg-scalar 'u32 h) (sim/sim-arg-scalar 'u32 gx)))
+         (r1 (ok "ptxi-skinny" (pi/ptx-launch (ptxi-norm (dt/dlrm-skinny-out-loss-bwd-ptx 'f32 lk))
+                                              (list gx 1 1) (list 256 1 1) args 5000000)))
+         (b1 (nth 1 r1))
+         (fargs (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (get b1 "part") 1))
+                      (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 1 999.0) 2))
+                      (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 1 888.0) 3))
+                      (sim/sim-arg-scalar 'u32 gx)))
+         (r2 (ok "ptxi-skf" (pi/ptx-launch (ptxi-norm (dt/dlrm-skinny-out-loss-final-ptx))
+                                           (list 1 1 1) (list 256 1 1) fargs 5000000)))
+         (b2 (nth 1 r2))
+         (got-loss (car (sim/buf-f32-to-list (get b2 "loss_out"))))
+         (got-db (car (sim/buf-f32-to-list (get b2 "db_out")))))
+    (check "ptxi skinny logits" (not (f64> (ptxi-max-diff (sim/buf-f32-to-list (get b1 "logits"))
+                                                          (f64v->ls ref-lg 0 b nil) 0.0) 1e-5)))
+    (check "ptxi skinny dlogit" (not (f64> (ptxi-max-diff (sim/buf-f32-to-list (get b1 "dlogit"))
+                                                          (f64v->ls ref-dl 0 b nil) 0.0) 1e-5)))
+    (check "ptxi skinny loss" (not (f64> (let ((d (f64- got-loss ref-loss))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-5)))
+    (check "ptxi skinny db" (not (f64> (let ((d (f64- got-db ref-db))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-5)))
+    t))
+
+;; Converts f64-vec to an f64 list.
+(def- f64v->ls ((v f64-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (f64v->ls v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Verifies dlrm-relu-bwd-colsum + dlrm-colsum-final on CPU via ml.ptx_interp against pure-f64 reference.
+(def- ptxi-check-relu! ((m i64) (n i64) (s0 i64)) -> bool
+  (let* ((dxv (gen-f32 (fx* m n) 505 0.5)) (hv (gen-f32 (fx* m n) 606 0.5))
+         (ref-rb (ref-relu-bwd (f32->f64 dxv) (f32->f64 hv) m n))
+         (ref-dz (car ref-rb))
+         (ref-db (cdr ref-rb))
+         (args (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls dxv 0 (len dxv) nil)) 1))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls hv 0 (len hv) nil)) 2))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make (fx* m n) 999.0) 3))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make (fx* s0 n) 888.0) 4))
+                     (sim/sim-arg-scalar 'u32 m) (sim/sim-arg-scalar 'u32 n) (sim/sim-arg-scalar 'u32 s0)))
+         (r1 (ok "ptxi-relu" (pi/ptx-launch (ptxi-norm (dt/dlrm-relu-bwd-colsum-ptx 'f32))
+                                            (dt/dlrm-relu-bwd-colsum-grid n s0) (list 256 1 1) args 5000000)))
+         (b1 (nth 1 r1))
+         (fargs (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (get b1 "db_part") 1))
+                      (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make n 999.0) 2))
+                      (sim/sim-arg-scalar 'u32 s0) (sim/sim-arg-scalar 'u32 n)))
+         (r2 (ok "ptxi-cf" (pi/ptx-launch (ptxi-norm (dt/dlrm-colsum-final-ptx))
+                                          (dt/dlrm-colsum-final-grid n) (list 256 1 1) fargs 5000000)))
+         (b2 (nth 1 r2)))
+    (check "ptxi relu dz" (not (f64> (ptxi-max-diff (sim/buf-f32-to-list (get b1 "dz"))
+                                                    (f64v->ls ref-dz 0 (fx* m n) nil) 0.0) 1e-6)))
+    (check "ptxi relu db" (not (f64> (ptxi-max-diff (sim/buf-f32-to-list (get b2 "db_out"))
+                                                    (f64v->ls ref-db 0 n nil) 0.0) 1e-5)))
+    t))
+
+;; Verifies dlrm-dot-interact-bwd (SMEM & global fallback) on CPU via ml.ptx_interp vs pure-f64 reference.
+(def- ptxi-check-di-bwd! ((b i64) (nt i64) (d i64) (istr i64)) -> bool
+  (let* ((dtv (gen-f32 (fx* b istr) 707 0.5)) (bv (gen-f32 (fx* b d) 808 0.5))
+         (ev (gen-f32 (fx* b (fx* nt d)) 909 0.5))
+         (dt64 (f32->f64 dtv)) (b64 (f32->f64 bv)) (e64 (f32->f64 ev))
+         (ref-dbot (ref-dib-bot (f64-vec-make (fx* b d) 0.0) dt64 b64 e64 0 0 b nt d istr))
+         (ref-demb (ref-dib-emb (f64-vec-make (fx* b (fx* nt d)) 0.0) dt64 b64 e64 0 0 0 b nt d istr))
+         (args (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls dtv 0 (len dtv) nil)) 1))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls bv 0 (len bv) nil)) 2))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list (f32v->f64ls ev 0 (len ev) nil)) 3))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make (fx* b d) 999.0) 4))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make (fx* b (fx* nt d)) 888.0) 5))
+                     (sim/sim-arg-scalar 'u32 b) (sim/sim-arg-scalar 'u32 nt)
+                     (sim/sim-arg-scalar 'u32 d) (sim/sim-arg-scalar 'u32 istr)))
+         (r1 (ok "ptxi-dib" (pi/ptx-launch (ptxi-norm (dt/dlrm-dot-interact-bwd-ptx 'f32))
+                                           (list b 1 1) (list 256 1 1) args 25000000)))
+         (b1 (nth 1 r1)))
+    (check "ptxi di-bwd d_bot" (not (f64> (ptxi-max-diff (sim/buf-f32-to-list (get b1 "d_bot_out"))
+                                                         (f64v->ls ref-dbot 0 (fx* b d) nil) 0.0) 1e-5)))
+    (check "ptxi di-bwd d_emb" (not (f64> (ptxi-max-diff (sim/buf-f32-to-list (get b1 "d_emb"))
+                                                         (f64v->ls ref-demb 0 (fx* b (fx* nt d)) nil) 0.0) 1e-5)))
+    t))
+
+;; Value of operand x in guard state m (register or unsigned decimal immediate).
+(def- g-val ((m (map str i64)) (x str)) -> i64
+  (if (fx= (byte x 0) 37) (get-or m x 0) (s/parse-int-strict x)))
+
+;; Evaluates one instruction of a DLRM training kernel launch guard prefix.
+(def- g-step ((m (map str i64)) (env (map str i64)) (op str) (a (list str))) -> (map str i64)
+  (let* ((d (car a))
+         (x1 (cond ((null (cdr a)) 0)
+                   ((or (s/starts-with (nth 1 a) "[") (equal (nth 1 a) "dt_smem")) 0)
+                   (t (g-val m (nth 1 a)))))
+         (x2 (if (fx< (length a) 3) 0 (g-val m (nth 2 a)))))
+    (cond
+      ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+       (let ((p (sub (nth 1 a) 1 (fx- (len (nth 1 a)) 1))))
+         (check (cat "guard param " p " supplied") (has env p))
+         (put m d (get env p))))
+      ((or (equal op "cvta.to.global.u64") (equal op "mov.b16")) m)
+      ((and (equal op "mov.u32") (equal (nth 1 a) "dt_smem")) m)
+      ((or (equal op "mov.u32") (equal op "cvt.u64.u32")) (put m d (fxand x1 4294967295)))
+      ((equal op "mov.u64") (put m d x1))
+      ((or (equal op "mul.wide.u32") (equal op "mul.lo.u64")) (put m d (fx* x1 x2)))
+      ((equal op "mul.lo.u32") (put m d (fxand (fx* x1 x2) 4294967295)))
+      ((equal op "add.u32") (put m d (fxand (fx+ x1 x2) 4294967295)))
+      ((equal op "shr.u32") (put m d (fxshr (fxand x1 4294967295) x2)))
+      ((equal op "setp.eq.u32") (put m d (if (fx= x1 x2) 1 0)))
+      ((equal op "setp.ne.u32") (put m d (if (fx= x1 x2) 0 1)))
+      ((or (equal op "setp.lt.u32") (equal op "setp.lt.u64")) (put m d (if (fx< x1 x2) 1 0)))
+      ((or (equal op "setp.gt.u32") (equal op "setp.gt.u64")) (put m d (if (fx> x1 x2) 1 0)))
+      ((equal op "or.pred") (put m d (fxor x1 x2)))
+      (t (error (cat "m13_cr15_dlrm_train_fused_test: unexpected guard op: " op))))))
+
+;; Runs a kernel's PTX launch guard prefix up to "@%p28 trap;" under env and special-reg dims.
+(def- g-eval ((ls (list str)) (env (map str i64)) (m (map str i64)) (on bool)) -> sym
+  (if (null ls) (error "m13_cr15_dlrm_train_fused_test: missing @%p28 trap; in kernel")
+    (let ((tr (s/trim (car ls))))
+      (cond
+        ((not on) (g-eval (cdr ls) env m (equal tr "{")))
+        ((or (equal tr "") (s/starts-with tr ".")) (g-eval (cdr ls) env m t))
+        ((equal tr "@%p28 trap;") (if (fx= 1 (get-or m "%p28" 0)) 'trap 'ok))
+        (t (let* ((body (sub tr 0 (fx- (len tr) 1)))
+                  (sp (s/index-of body " ")))
+             (g-eval (cdr ls) env (g-step m env (sub body 0 sp) (s/split-str (sub body (fx+ sp 1) (len body)) ", ")) t)))))))
+
+;; Builds a map from a list of (key . val) pairs.
+(def- g-amap ((kvs (list any))) -> (map str i64)
+  (if (null kvs) (map) (put (g-amap (cdr kvs)) (car (car kvs)) (cdr (car kvs)))))
+
+;; Evaluates a PTX module's guard prefix with given parameter map and (ntid.x ntid.y ntid.z nctaid.x nctaid.y nctaid.z).
+(def- g-run ((ptx str) (env (map str i64)) (bx i64) (by i64) (bz i64) (gx i64) (gy i64) (gz i64)) -> sym
+  (let ((sregs (g-amap (list (cons "%ntid.x" bx) (cons "%ntid.y" by) (cons "%ntid.z" bz)
+                             (cons "%nctaid.x" gx) (cons "%nctaid.y" gy) (cons "%nctaid.z" gz)))))
+    (g-eval (s/split-lines ptx) env sregs nil)))
+
+;; Builds a skinny-out-loss-bwd guard parameter map with honest p_part_len = 2 * gx.
+(def- sk-genv ((gx i64)) -> (map str i64)
+  (g-amap (list (cons "p_x" 65536) (cons "p_x_len" 4) (cons "p_w" 131072) (cons "p_w_len" 4)
+                (cons "p_b_out" 196608) (cons "p_b_out_len" 1) (cons "p_target" 262144) (cons "p_target_len" 1)
+                (cons "p_logits" 327680) (cons "p_logits_len" 1) (cons "p_dlogit" 393216) (cons "p_dlogit_len" 1)
+                (cons "p_part" 458752) (cons "p_part_len" (fx* 2 gx))
+                (cons "p_b" 1) (cons "p_h" 4) (cons "p_gx" gx))))
+
+;; Verifies CPU launch guards across all 5 kernels: exact H1/H2 grid boundaries (2^29, 2^24) via guard-prefix
+;; evaluation with honest slice lengths, multi-dim blockDim/gridDim traps, and live ml.ptx_interp traps.
+(def- ptxi-check-traps! () -> bool
+  (let* ((sk-raw (dt/dlrm-skinny-out-loss-bwd-ptx 'f32 'bce))
+         (skf-raw (dt/dlrm-skinny-out-loss-final-ptx))
+         (rb-raw (dt/dlrm-relu-bwd-colsum-ptx 'f32))
+         (cf-raw (dt/dlrm-colsum-final-ptx))
+         (di-raw (dt/dlrm-dot-interact-bwd-ptx 'f32))
+         (skf-env (g-amap (list (cons "p_part" 65536) (cons "p_part_len" 2) (cons "p_loss_out" 131072)
+                                (cons "p_loss_out_len" 1) (cons "p_db_out" 196608) (cons "p_db_out_len" 1)
+                                (cons "p_gx" 1))))
+         (rb-env (g-amap (list (cons "p_dx" 65536) (cons "p_dx_len" 4) (cons "p_h" 131072) (cons "p_h_len" 4)
+                               (cons "p_dz" 196608) (cons "p_dz_len" 4) (cons "p_db_part" 262144) (cons "p_db_part_len" 4)
+                               (cons "p_m" 1) (cons "p_n" 4) (cons "p_s" 1))))
+         (cf-env (g-amap (list (cons "p_db_part" 65536) (cons "p_db_part_len" 4) (cons "p_db_out" 131072)
+                               (cons "p_db_out_len" 4) (cons "p_s" 1) (cons "p_n" 4))))
+         (di-env (g-amap (list (cons "p_d_top_in" 65536) (cons "p_d_top_in_len" 2) (cons "p_bot_out" 131072)
+                               (cons "p_bot_out_len" 1) (cons "p_emb" 196608) (cons "p_emb_len" 1)
+                               (cons "p_d_bot_out" 262144) (cons "p_d_bot_out_len" 1) (cons "p_d_emb" 327680)
+                               (cons "p_d_emb_len" 1) (cons "p_b" 1) (cons "p_nt" 1) (cons "p_d" 1) (cons "p_istr" 2))))
+         (sk-ptx (ptxi-norm sk-raw))
+         (sk-args (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 0.1) 1))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 0.1) 2))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 1 0.0) 3))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 1 1.0) 4))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 1 0.0) 5))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 1 0.0) 6))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 2 0.0) 7))
+                        (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'u32 1)))
+         (rb-ptx (ptxi-norm rb-raw))
+         (rb-args (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 0.1) 1))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 0.1) 2))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 0.0) 3))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 0.0) 4))
+                        (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'u32 1)))
+         (cf-ptx (ptxi-norm cf-raw))
+         (cf-args (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 0.1) 1))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 0.0) 2))
+                        (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4))))
+    ;; H1 exact boundary (2^29 ok, 2^29+1 trap with honest part_len = 2*gx) + blockDim/gridDim y/z
+    (check "guard skinny gx == 2^29 ok" (eq (g-run sk-raw (sk-genv 536870912) 256 1 1 536870912 1 1) 'ok))
+    (check "trap skinny gx > 2^29" (eq (g-run sk-raw (sk-genv 536870913) 256 1 1 536870913 1 1) 'trap))
+    (check "trap skinny ntid.y > 1" (eq (g-run sk-raw (sk-genv 1) 256 2 1 1 1 1) 'trap))
+    (check "trap skinny ntid.z > 1" (eq (g-run sk-raw (sk-genv 1) 256 1 2 1 1 1) 'trap))
+    ;; H3 skinny-final grid.y/grid.z
+    (check "guard skinny-final valid ok" (eq (g-run skf-raw skf-env 256 1 1 1 1 1) 'ok))
+    (check "trap skinny-final grid.y > 1" (eq (g-run skf-raw skf-env 256 1 1 1 2 1) 'trap))
+    (check "trap skinny-final grid.z > 1" (eq (g-run skf-raw skf-env 256 1 1 1 1 2) 'trap))
+    ;; H2a relu-bwd-colsum exact boundary (2^24 ok, 2^24+1 trap immediately)
+    (check "guard relu nctaid.x == 2^24 ok" (eq (g-run rb-raw rb-env 256 1 1 16777216 1 1) 'ok))
+    (check "trap relu nctaid.x > 2^24" (eq (g-run rb-raw rb-env 256 1 1 16777217 1 1) 'trap))
+    ;; H2b colsum-final exact boundary (2^24 ok, 2^24+1 trap immediately)
+    (check "guard colsum nctaid.x == 2^24 ok" (eq (g-run cf-raw cf-env 256 1 1 16777216 1 1) 'ok))
+    (check "trap colsum nctaid.x > 2^24" (eq (g-run cf-raw cf-env 256 1 1 16777217 1 1) 'trap))
+    ;; H3 dot-interact-bwd grid.y/grid.z
+    (check "guard di-bwd valid ok" (eq (g-run di-raw di-env 256 1 1 1 1 1) 'ok))
+    (check "trap di-bwd grid.y > 1" (eq (g-run di-raw di-env 256 1 1 1 2 1) 'trap))
+    (check "trap di-bwd grid.z > 1" (eq (g-run di-raw di-env 256 1 1 1 1 2) 'trap))
+    ;; Live ml.ptx_interp small-grid trap lowering verification
+    (check "trap skinny grid.y > 1" (eq (car (pi/ptx-launch sk-ptx (list 1 2 1) (list 256 1 1) sk-args 100000)) 'err))
+    (check "trap skinny grid.z > 1" (eq (car (pi/ptx-launch sk-ptx (list 1 1 2) (list 256 1 1) sk-args 100000)) 'err))
+    (check "trap relu grid.z > 1" (eq (car (pi/ptx-launch rb-ptx (list 1 1 2) (list 256 1 1) rb-args 100000)) 'err))
+    (check "trap colsum grid.y > 1" (eq (car (pi/ptx-launch cf-ptx (list 1 2 1) (list 256 1 1) cf-args 100000)) 'err))
+    t))
+
+;; Runs Gate 1d CPU PTX interpreter differential parity + SMEM/global fallback + trap-guard tests.
+(def- gate1d-ptx-interp! () -> bool !io
+  (ptxi-check-skinny! 1 1 'bce)
+  (ptxi-check-skinny! 11 13 'bce)
+  (ptxi-check-skinny! 11 13 'mse)
+  (ptxi-check-skinny! 9 12 'bce)
+  (ptxi-check-skinny! 9 12 'mse)
+  (ptxi-check-relu! 1 1 1)
+  (ptxi-check-relu! 7 13 2)
+  (ptxi-check-relu! 3 5 5)
+  (ptxi-check-di-bwd! 1 1 1 2)
+  (ptxi-check-di-bwd! 2 3 5 11)
+  (ptxi-check-di-bwd! 2 3 5 16)
+  (ptxi-check-di-bwd! 1 79 1 3161)
+  (ptxi-check-traps!)
+  (print "[PASS] Gate 1d: CPU ml.ptx_interp FP64 differential parity (all 5 kernels incl. global fallback) + 18 guard/trap checks")
+  t)
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr15-w6"))
          (_g1a (gate1a-caps!))
          (_g1b (gate1b-fail-closed!))
-         (_g1c (gate1c-ptxas! dir)))
+         (_g1c (gate1c-ptxas! dir))
+         (_g1d (gate1d-ptx-interp!)))
     (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
       (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
       (let* ((bin (daemon-bin))

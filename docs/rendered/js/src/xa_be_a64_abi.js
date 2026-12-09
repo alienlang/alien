@@ -448,7 +448,10 @@ function xaBeA64RtNogcP(rtName) {
               al_equal(rtName, "rt_b_map_has_sym_raw") ||
               (
                 al_equal(rtName, "rt_b_bytes_find_byte") ||
-                (al_equal(rtName, "rt_b_recv_stash_take") || al_equal(rtName, "rt_b_shm_ring_attach"))
+                (
+                  al_equal(rtName, "rt_b_recv_stash_take") ||
+                  (al_equal(rtName, "rt_b_shm_ring_attach") || al_equal(rtName, "rt_sha1_blocks_shani"))
+                )
               )
             )
           )
@@ -895,7 +898,8 @@ function xaBeA64RtFixedArity1G2(rtName) {
         return 2n;
       } else if ((al_equal(rtName, "rt_b_bytes_find_byte") ||
         al_equal(rtName, "rt_b_bytes_patch_u32") ||
-        al_equal(rtName, "rt_ffi_f64_dot_ptr_u"))) {
+        al_equal(rtName, "rt_ffi_f64_dot_ptr_u") ||
+        al_equal(rtName, "rt_sha1_blocks_shani"))) {
         return 3n;
       } else if (al_equal(rtName, "rt_map_get_str_range")) {
         return 4n;

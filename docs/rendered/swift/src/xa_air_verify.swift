@@ -4590,7 +4590,21 @@ func xaAirVVerifyFnOpts(_ fn: Any?, _ modAttrs: Any?, _ fnMap: Any?, _ dataMap: 
     )
     let e0a = ((privP == nil && xaAirVHasAttrP(fattrs, "noguard") != nil) ? xaAirVPushErr(e0p, fnName, nil, nil, "Function attr noguard requires privileged module") : e0p)
     let e0b = ((privP == nil && xaAirVHasAttrP(fattrs, "entry") != nil) ? xaAirVPushErr(e0a, fnName, nil, nil, "Function attr entry requires privileged module") : e0a)
-    let e1a = xaAirVCheckFnRets(frets, 0, fnName, e0b)
+    let e0c = ({
+        if (privP == nil &&
+            (xaAirVHasAttrP(fattrs, "hw-sha1") != nil || xaAirVHasAttrP(fattrs, "a64-aead-hw") != nil)) {
+            return xaAirVPushErr(
+                e0b,
+                fnName,
+                nil,
+                nil,
+                "Function attr hw-sha1/a64-aead-hw requires privileged module"
+            )
+        } else {
+            return e0b
+        }
+    }())
+    let e1a = xaAirVCheckFnRets(frets, 0, fnName, e0c)
     let rmvc = xaAirVCountMvTypes(frets, 0, 0)
     let e1b = ({
         if (xaAirVHasAttrP(fattrs, "var-results") != nil &&
