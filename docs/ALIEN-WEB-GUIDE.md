@@ -79,12 +79,18 @@ The handler itself is pure; the server owns networking, time and actor lifecycle
 
 The router does not invoke your handler or rewrite the request. The quick start dispatches by ID; the digit-only constraint is what makes its direct JSON interpolation safe. Use a JSON encoder for general strings.
 
-| Pattern | Matches | Captures |
-|---|---|---|
-| `/users/me` | Exact literal path | None |
-| `/users/:id<i64>` | One segment of 1 to 18 ASCII digits | `id` as a string, not an integer |
-| `/users/:slug` or `/users/:slug<str>` | One nonempty segment | `slug` as a string |
-| `/static/*path` | A trailing path such as `/static/css/app.css` | `path` as `css/app.css` |
+- **`/users/me`:**
+  - **Matches:** Exact literal path
+  - **Captures:** None
+- **`/users/:id<i64>`:**
+  - **Matches:** One segment of 1 to 18 ASCII digits
+  - **Captures:** `id` as a string, not an integer
+- **`/users/:slug` or `/users/:slug<str>`:**
+  - **Matches:** One nonempty segment
+  - **Captures:** `slug` as a string
+- **`/static/*path`:**
+  - **Matches:** A trailing path such as `/static/css/app.css`
+  - **Captures:** `path` as `css/app.css`
 
 Exact routes take precedence over parameter routes, which take precedence over wildcard routes when both match. The builder rejects duplicate routes and ambiguous sibling parameter patterns for the same method.
 
@@ -107,13 +113,11 @@ The [pure web suite](../tests/web/pure_web_test.aln) has runnable route registra
 
 This version uses constructors rather than an HTML template macro. Treat rendered values as opaque and use them unchanged: the current boxed representation is not a security boundary against application code that deliberately manipulates struct fields with generic vector operations.
 
-| Builder | Use it for |
-|---|---|
-| `h-text` | Literal text, including untrusted user input. The renderer escapes it. |
-| `h-el` | An element with a symbol tag, typed attributes and child nodes. Tags and attributes are allowlisted. |
-| `h-frag` | A list of sibling nodes without a wrapper tag. |
-| `h-json-script` | Non-executable JSON data with a reserved `aw-` ID. JSON is validated and script-sensitive characters are escaped. |
-| `h-bootstrap` | An external script looked up by asset symbol in an operator-owned `ScriptManifest`. Only approved local URLs and a valid CSP nonce are accepted. |
+- **`h-text`:** Literal text, including untrusted user input. The renderer escapes it.
+- **`h-el`:** An element with a symbol tag, typed attributes and child nodes. Tags and attributes are allowlisted.
+- **`h-frag`:** A list of sibling nodes without a wrapper tag.
+- **`h-json-script`:** Non-executable JSON data with a reserved `aw-` ID. JSON is validated and script-sensitive characters are escaped.
+- **`h-bootstrap`:** An external script looked up by asset symbol in an operator-owned `ScriptManifest`. Only approved local URLs and a valid CSP nonce are accepted.
 
 The closed `HtmlNode` ADT has no raw HTML branch. Use `html-render-safe` with `resp-html-safe` as in the quick start, or use `resp-html` with a node, manifest and request environment so the renderer takes the nonce from the request:
 
@@ -128,13 +132,11 @@ For hot pages, `SafeHtmlBuilder` emits the same escaped output as the tree rende
 
 The builder applies the same tag and attribute allowlists, void and RCDATA rules, `u-` ID prefixing, URL gate and depth bound as `html-render-safe`; the [HTML equivalence suite](../tests/web/html_perf_test.aln) checks that the two paths produce the same bytes.
 
-| Call | Effect |
-|---|---|
-| `html-builder-new` | Empty builder. |
-| `html-sb-open` / `html-sb-end-open` | Start an element by symbol tag, then finish its start tag. Disallowed tags drop their whole subtree. |
-| `html-sb-attr` / `html-sb-attr-url` / `html-sb-attr-id` | Plain (`AAttr` rules), URL (`AUrl` rules) and `u-`-prefixed `id` attributes, all attribute-escaped. |
-| `html-sb-text` / `html-sb-int` | Escaped text and decimal integers. |
-| `html-sb-close` / `html-sb-finish` | Close the innermost element; close everything and seal to `SafeHtml`. |
+- **`html-builder-new`:** Empty builder.
+- **`html-sb-open` / `html-sb-end-open`:** Start an element by symbol tag, then finish its start tag. Disallowed tags drop their whole subtree.
+- **`html-sb-attr` / `html-sb-attr-url` / `html-sb-attr-id`:** Plain (`AAttr` rules), URL (`AUrl` rules) and `u-`-prefixed `id` attributes, all attribute-escaped.
+- **`html-sb-text` / `html-sb-int`:** Escaped text and decimal integers.
+- **`html-sb-close` / `html-sb-finish`:** Close the innermost element; close everything and seal to `SafeHtml`.
 
 `html-render-table-page-safe` renders a whole escaped table page straight into one presized `!strbuf` (the W4 benchmark path). Save as `builder.aln`:
 
@@ -476,14 +478,12 @@ Multiplexing is part of the framing model. The checked-in [`web.rpc_net`](../lib
 
 `rpc-call-local` skips the network hop but still takes a payload string; call your underlying typed business function directly to skip serialization too. Method authority and idempotency fields describe policy, not an automatic authorization or retry mechanism.
 
-| Projection | What the current helper does |
-|---|---|
-| ALNR over HTTP | `rpc-dispatch-alnr-http` handles unary ABV1 bodies with `application/x-alien-rpc`; the app mounts the POST route. |
-| JSON over HTTP | `rpc-dispatch-json-http` checks `application/json` and dispatches a unary payload. The app supplies the JSON handler. |
-| JSON-RPC 2.0 | `rpc-dispatch-jsonrpc` processes a single request with an ID and validates the JSON result. |
-| gRPC | `rpc-dispatch-grpc-frame` converts a unary, uncompressed gRPC message frame to a handler call. Mounting a gRPC service and defining its Protobuf messages are separate steps. |
-| GraphQL | `rpc-dispatch-graphql-guarded` parses and validates a document and checks depth and complexity before invoking your resolver. |
-| OpenAPI 3.1 | `openapi-render-service` emits JSON from service metadata. It does not derive complete request/response schemas from arbitrary Alien types. |
+- **ALNR over HTTP:** `rpc-dispatch-alnr-http` handles unary ABV1 bodies with `application/x-alien-rpc`; the app mounts the POST route.
+- **JSON over HTTP:** `rpc-dispatch-json-http` checks `application/json` and dispatches a unary payload. The app supplies the JSON handler.
+- **JSON-RPC 2.0:** `rpc-dispatch-jsonrpc` processes a single request with an ID and validates the JSON result.
+- **gRPC:** `rpc-dispatch-grpc-frame` converts a unary, uncompressed gRPC message frame to a handler call. Mounting a gRPC service and defining its Protobuf messages are separate steps.
+- **GraphQL:** `rpc-dispatch-graphql-guarded` parses and validates a document and checks depth and complexity before invoking your resolver.
+- **OpenAPI 3.1:** `openapi-render-service` emits JSON from service metadata. It does not derive complete request/response schemas from arbitrary Alien types.
 
 The [shared Web status table](../lib/web/types.aln) uses gRPC-compatible `RpcCode` numbers `0..16` plus AlienWeb's `17` (`SCHEMA_MISMATCH`). The ALNR transport checks the service fingerprint.
 
@@ -937,13 +937,41 @@ Numbers below were measured on commit `944d1f30` (Wave 4). The core suite is the
 <details>
 <summary>Full core suite benchmark table (median of 5)</summary>
 
-| Workload | Unit | AlienWeb (`--acr -O2`) | C `-O3` | Go 1.27 | Node.js v24 | AlienWeb vs. C / Go / Node |
-|---|---|---:|---:|---:|---:|---:|
-| W1: Dynamic routed JSON API | req/s | **474,594** | 562,457 | 215,173 | 129,528 | 0.84x / 2.21x / 3.66x |
-| W3: ALNR v1 unary binary RPC | RPC/s | **574,845** | 552,367 | 489,425 | 253,270 | 1.04x / 1.17x / 2.27x |
-| W4: Escaped SSR, 100-row table (16 KiB nursery) | pages/s | 86,447 | 89,961 | 6,127 | 15,047 | 0.96x / 14.11x / 5.75x |
-| W4: Escaped SSR, 100-row table (64 KiB nursery) | pages/s | **110,372** | 89,961 | 6,127 | 15,047 | 1.23x / 18.01x / 7.34x |
-| W8a: HTTP plus 10k in-memory KV | req/s | **498,802** | 562,751 | 223,040 | 126,503 | 0.89x / 2.24x / 3.94x |
+- **W1: Dynamic routed JSON API:**
+  - **Unit:** req/s
+  - **AlienWeb (`--acr -O2`):** **474,594**
+  - **C `-O3`:** 562,457
+  - **Go 1.27:** 215,173
+  - **Node.js v24:** 129,528
+  - **AlienWeb vs. C / Go / Node:** 0.84x / 2.21x / 3.66x
+- **W3: ALNR v1 unary binary RPC:**
+  - **Unit:** RPC/s
+  - **AlienWeb (`--acr -O2`):** **574,845**
+  - **C `-O3`:** 552,367
+  - **Go 1.27:** 489,425
+  - **Node.js v24:** 253,270
+  - **AlienWeb vs. C / Go / Node:** 1.04x / 1.17x / 2.27x
+- **W4: Escaped SSR, 100-row table (16 KiB nursery):**
+  - **Unit:** pages/s
+  - **AlienWeb (`--acr -O2`):** 86,447
+  - **C `-O3`:** 89,961
+  - **Go 1.27:** 6,127
+  - **Node.js v24:** 15,047
+  - **AlienWeb vs. C / Go / Node:** 0.96x / 14.11x / 5.75x
+- **W4: Escaped SSR, 100-row table (64 KiB nursery):**
+  - **Unit:** pages/s
+  - **AlienWeb (`--acr -O2`):** **110,372**
+  - **C `-O3`:** 89,961
+  - **Go 1.27:** 6,127
+  - **Node.js v24:** 15,047
+  - **AlienWeb vs. C / Go / Node:** 1.23x / 18.01x / 7.34x
+- **W8a: HTTP plus 10k in-memory KV:**
+  - **Unit:** req/s
+  - **AlienWeb (`--acr -O2`):** **498,802**
+  - **C `-O3`:** 562,751
+  - **Go 1.27:** 223,040
+  - **Node.js v24:** 126,503
+  - **AlienWeb vs. C / Go / Node:** 0.89x / 2.24x / 3.94x
 
 </details>
 
@@ -963,22 +991,62 @@ Same load generator, request budgets and checksums for every stack (`./bench/web
 <details>
 <summary>Full 14-stack web framework benchmark table (median of 3)</summary>
 
-| Stack | W1 JSON (req/s) | W4 SSR (pages/s) | W8a HTTP + KV (req/s) |
-|---|---:|---:|---:|
-| **AlienWeb-O2** | **571,058** | **79,994** | **455,294** |
-| C `-O3` (GCC 11.5) | 615,541 | 75,236 | 557,202 |
-| Rust `-O3` (rustc 1.99) | 563,998 | 88,826 | 516,890 |
-| Bun 1.3.11 | 319,158 | 22,725 | 257,832 |
-| Go 1.27 `net/http` | 210,552 | 5,914 | 211,010 |
-| Node.js v24 raw | 93,492 | 14,476 | 75,002 |
-| Node.js v24 + Fastify 5 | 108,061 | 14,983 | 101,941 |
-| Node.js v24 + Express 5 | 69,927 | 13,427 | 93,446 |
-| Python aiohttp | 82,291 | 4,755 | 77,806 |
-| Python FastAPI + Uvicorn | 12,185 | 2,344 | 15,554 |
-| Python Flask + Gunicorn | 2,325 | 1,071 | 3,541 |
-| Python Django + Gunicorn | 2,179 | 306 | 2,952 |
-| Ruby 3.4 + YJIT, Puma + Rack `*` | 39,112 | 10,251 | 41,963 |
-| Ruby 3.4 + YJIT, Puma + Sinatra `*` | 15,876 | 7,273 | 20,889 |
+- **AlienWeb-O2:**
+  - **W1 JSON (req/s):** **571,058**
+  - **W4 SSR (pages/s):** **79,994**
+  - **W8a HTTP + KV (req/s):** **455,294**
+- **C `-O3` (GCC 11.5):**
+  - **W1 JSON (req/s):** 615,541
+  - **W4 SSR (pages/s):** 75,236
+  - **W8a HTTP + KV (req/s):** 557,202
+- **Rust `-O3` (rustc 1.99):**
+  - **W1 JSON (req/s):** 563,998
+  - **W4 SSR (pages/s):** 88,826
+  - **W8a HTTP + KV (req/s):** 516,890
+- **Bun 1.3.11:**
+  - **W1 JSON (req/s):** 319,158
+  - **W4 SSR (pages/s):** 22,725
+  - **W8a HTTP + KV (req/s):** 257,832
+- **Go 1.27 `net/http`:**
+  - **W1 JSON (req/s):** 210,552
+  - **W4 SSR (pages/s):** 5,914
+  - **W8a HTTP + KV (req/s):** 211,010
+- **Node.js v24 raw:**
+  - **W1 JSON (req/s):** 93,492
+  - **W4 SSR (pages/s):** 14,476
+  - **W8a HTTP + KV (req/s):** 75,002
+- **Node.js v24 + Fastify 5:**
+  - **W1 JSON (req/s):** 108,061
+  - **W4 SSR (pages/s):** 14,983
+  - **W8a HTTP + KV (req/s):** 101,941
+- **Node.js v24 + Express 5:**
+  - **W1 JSON (req/s):** 69,927
+  - **W4 SSR (pages/s):** 13,427
+  - **W8a HTTP + KV (req/s):** 93,446
+- **Python aiohttp:**
+  - **W1 JSON (req/s):** 82,291
+  - **W4 SSR (pages/s):** 4,755
+  - **W8a HTTP + KV (req/s):** 77,806
+- **Python FastAPI + Uvicorn:**
+  - **W1 JSON (req/s):** 12,185
+  - **W4 SSR (pages/s):** 2,344
+  - **W8a HTTP + KV (req/s):** 15,554
+- **Python Flask + Gunicorn:**
+  - **W1 JSON (req/s):** 2,325
+  - **W4 SSR (pages/s):** 1,071
+  - **W8a HTTP + KV (req/s):** 3,541
+- **Python Django + Gunicorn:**
+  - **W1 JSON (req/s):** 2,179
+  - **W4 SSR (pages/s):** 306
+  - **W8a HTTP + KV (req/s):** 2,952
+- **Ruby 3.4 + YJIT, Puma + Rack `*`:**
+  - **W1 JSON (req/s):** 39,112
+  - **W4 SSR (pages/s):** 10,251
+  - **W8a HTTP + KV (req/s):** 41,963
+- **Ruby 3.4 + YJIT, Puma + Sinatra `*`:**
+  - **W1 JSON (req/s):** 15,876
+  - **W4 SSR (pages/s):** 7,273
+  - **W8a HTTP + KV (req/s):** 20,889
 
 </details>
 
@@ -1005,18 +1073,56 @@ Pinned `RUNS=5` sweep (`W=4` workers, ran under ~180 1m background host load on 
 <details>
 <summary>Full pinned extended &amp; core protocol table (RUNS=5)</summary>
 
-| Workload | Unit | AlienWeb | Reference baseline | AlienWeb vs. reference |
-|---|---|---:|---:|---:|
-| W2: TLS 1.3 + HTTP/2 JSON, 16 streams | req/s | **22,288** (`7.05 MB`) | Go 1.27: 14,864 (`14.60 MB`) | **1.50x** (2.07x less RSS) |
-| W2b: HTTP/3 + QUIC JSON, 16 lanes (`h3_server`) | req/s | **11,333** (`7.44 MB`) | pure-Alien client & server | pooled H3 workers |
-| W5: Live CDC, 1,000 subscribers (1:1 actors) | deliv/s | **542,918** (`48.7 MB`) | Go 1.27: 441,858 (`21.1 MB`) | **1.23x** (58% lower p99) |
-| W5: Live CDC, 5,000 subscribers (1:1 actors) | deliv/s | **591,250** (`160.4 MB`) | Go 1.27: 534,399 (`83.2 MB`) | **1.11x** (lower p99; Go lower RSS) |
-| W6: AlienWeb + AlienDB MVCC (10k rows) | req/s | **53,213** (`11.3 MB`) | Go 1.27: 47,452 (`14.0 MB`) | **1.12x** (19% less RSS) |
-| W7: `wasm32-web` ALNR RPC vs. Node JSON | req/s | **51,125** (`3.20 MB`) | Node.js: 17,870 (`79.7 MB`) | **2.86x** (24.9x less server RSS) |
-| W1: Dynamic JSON API (HTTP/1.1) | req/s | 254,062 (`5.90 MB`) | C -O3: 275,240 / Go: 116,658 | 0.92x C / **2.18x** Go / **1.55x** Bun |
-| W3: Typed Binary RPC (`ALNR` v1) | RPC/s | **295,752** (`4.25 MB`) | C -O3: 287,529 / Go: 247,210 | **1.03x** C / **1.20x** Go / **1.35x** Bun |
-| W4: Escaped SSR HTML (100-Row Table) | pages/s | **42,486** (`5.03 MB`) | C -O3: 26,447 / Go: 3,249 | **1.61x** C / **13.08x** Go / **2.52x** Bun |
-| W8a: HTTP/1.1 + 10k In-Memory KV | req/s | 216,344 (`6.89 MB`) | C -O3: 277,479 / Go: 98,725 | 0.78x C / **2.19x** Go / **1.41x** Bun |
+- **W2: TLS 1.3 + HTTP/2 JSON, 16 streams:**
+  - **Unit:** req/s
+  - **AlienWeb:** **22,288** (`7.05 MB`)
+  - **Reference baseline:** Go 1.27: 14,864 (`14.60 MB`)
+  - **AlienWeb vs. reference:** **1.50x** (2.07x less RSS)
+- **W2b: HTTP/3 + QUIC JSON, 16 lanes (`h3_server`):**
+  - **Unit:** req/s
+  - **AlienWeb:** **11,333** (`7.44 MB`)
+  - **Reference baseline:** pure-Alien client & server
+  - **AlienWeb vs. reference:** pooled H3 workers
+- **W5: Live CDC, 1,000 subscribers (1:1 actors):**
+  - **Unit:** deliv/s
+  - **AlienWeb:** **542,918** (`48.7 MB`)
+  - **Reference baseline:** Go 1.27: 441,858 (`21.1 MB`)
+  - **AlienWeb vs. reference:** **1.23x** (58% lower p99)
+- **W5: Live CDC, 5,000 subscribers (1:1 actors):**
+  - **Unit:** deliv/s
+  - **AlienWeb:** **591,250** (`160.4 MB`)
+  - **Reference baseline:** Go 1.27: 534,399 (`83.2 MB`)
+  - **AlienWeb vs. reference:** **1.11x** (lower p99; Go lower RSS)
+- **W6: AlienWeb + AlienDB MVCC (10k rows):**
+  - **Unit:** req/s
+  - **AlienWeb:** **53,213** (`11.3 MB`)
+  - **Reference baseline:** Go 1.27: 47,452 (`14.0 MB`)
+  - **AlienWeb vs. reference:** **1.12x** (19% less RSS)
+- **W7: `wasm32-web` ALNR RPC vs. Node JSON:**
+  - **Unit:** req/s
+  - **AlienWeb:** **51,125** (`3.20 MB`)
+  - **Reference baseline:** Node.js: 17,870 (`79.7 MB`)
+  - **AlienWeb vs. reference:** **2.86x** (24.9x less server RSS)
+- **W1: Dynamic JSON API (HTTP/1.1):**
+  - **Unit:** req/s
+  - **AlienWeb:** 254,062 (`5.90 MB`)
+  - **Reference baseline:** C -O3: 275,240 / Go: 116,658
+  - **AlienWeb vs. reference:** 0.92x C / **2.18x** Go / **1.55x** Bun
+- **W3: Typed Binary RPC (`ALNR` v1):**
+  - **Unit:** RPC/s
+  - **AlienWeb:** **295,752** (`4.25 MB`)
+  - **Reference baseline:** C -O3: 287,529 / Go: 247,210
+  - **AlienWeb vs. reference:** **1.03x** C / **1.20x** Go / **1.35x** Bun
+- **W4: Escaped SSR HTML (100-Row Table):**
+  - **Unit:** pages/s
+  - **AlienWeb:** **42,486** (`5.03 MB`)
+  - **Reference baseline:** C -O3: 26,447 / Go: 3,249
+  - **AlienWeb vs. reference:** **1.61x** C / **13.08x** Go / **2.52x** Bun
+- **W8a: HTTP/1.1 + 10k In-Memory KV:**
+  - **Unit:** req/s
+  - **AlienWeb:** 216,344 (`6.89 MB`)
+  - **Reference baseline:** C -O3: 277,479 / Go: 98,725
+  - **AlienWeb vs. reference:** 0.78x C / **2.19x** Go / **1.41x** Bun
 
 </details>
 

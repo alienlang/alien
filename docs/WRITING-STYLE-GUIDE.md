@@ -59,11 +59,14 @@ Every documentation agent must follow these rules and **update this guide whenev
     - `**574.8k RPC/s** typed binary RPC (**4.1%** faster than C, **1.17x** Go)`
     - `**110.4k pages/s** escaped SSR (**1.23x** C, **18.0x** Go)`
 - **Keep unrelated topics in separate bullets:** Never combine orthogonal claims (such as HTTP/1.1 throughput and static binary size, or a Wasm footprint and a Lean theorem count) into one bullet.
-- **Zero Markdown tables in `README.md`:**
-  - GitHub strips custom CSS, so wide tables force horizontal scrolling on phones. Use nested bullets even inside `<details>` in `README.md` (enforced mechanically by `[README-TABLE]`).
-  - **One narrow layout exception:** the 2-column icon overview table inside `<!-- README-ICON-TABLE:START/END -->` (strictly `<= 2` `<td>` cells per row, `0` `<th>`, `0` `colspan`/`rowspan`, fixed `64px` icon column so it fits iPhone `358px` with zero horizontal scroll). All Markdown pipe tables and wider HTML tables in `README.md` remain forbidden.
-  - In `docs/*.md`, keep visible tables to at most 3 narrow columns; wrap dense 5+ column numeric matrices inside `<details>` directly beneath responsive `width="390"` Light/Dark SVG charts.
-- **Avoid prose em dashes (`U+2014`):** Use periods, commas, colons, parentheses, or shorter sentences in prose, headings, bullets, chart titles, and docblocks (Markdown tables may use an em dash only as an empty-cell placeholder).
+- **No-Table Policy (Zero Tables Repo-Wide):**
+  - GitHub strips custom CSS, so Markdown pipe tables (`|---|`) and HTML data `<table>` tags force horizontal scrolling on phones and break scannability.
+  - **Ban Markdown pipe tables and HTML data `<table>` tags across ALL documentation in the repo** (`README.md`, `docs/`, `bench/`, `lib/`, `examples/`, `tests/`, and `AGENTS.md`), including inside `<details>` blocks (enforced mechanically by `[README-TABLE]` on `README.md` and `[NO-TABLE]` across every other `.md` doc via `./tools/scripts/sync-doc-links.aln --check`).
+  - **One narrow layout exception:** `README.md`'s single 2-column icon overview table inside `<!-- README-ICON-TABLE:START/END -->` (strictly `<= 2` `<td>` cells per row, `0` `<th>`, `0` `colspan`/`rowspan`, fixed `64px` icon column so it fits iPhone `358px` with zero horizontal scroll). All Markdown pipe tables and wider HTML tables remain forbidden everywhere.
+  - **Always use crisp nested bullet lists instead of tables:**
+    - 2-column key/value mappings: `- **Key:** Value`
+    - 3+ column comparisons or matrices: `- **Item:**` with `  - **Col:** val` sub-bullets (wrap dense numeric breakdowns inside `<details>` directly beneath responsive `width="390"` Light/Dark SVG charts).
+- **Avoid prose em dashes (`U+2014`):** Use periods, commas, colons, parentheses, or shorter sentences in prose, headings, bullets, chart titles, and docblocks. Never emit `U+2014` anywhere in docs or SVGs (use `n/a` or `--` for empty/missing values).
 - **Add deep links everywhere:** Link every concrete capability, target list, proof inventory, caught-bug list, and benchmark claim directly to the exact owning file or `#anchor`.
 
 ## 4. Canonical `README.md` & Guide Structure
@@ -100,10 +103,11 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 ### Pillar User Guides (`docs/*.md`)
 
 - Open every pillar user guide with its matching Light/Dark horizontal design banner (`width="440"`).
-- Put architecture diagrams (such as `alien-os-arch`) in the owning design or user guide, not `README.md`.
+- Put architecture stacks, layer breakdowns, and text scorecards in the owning design or user guide as selectable, responsive HTML/Markdown (`<blockquote>` / `<details>` cards + nested bullets), never baked into SVGs or placed in `README.md`.
 
 ## 5. Visual Assets, Banners & SVG Chart Grids
 
+- **No stacked text-box, architecture, or scorecard SVGs:** Reserve SVGs strictly for **banners/lockups/icons** and **numeric data charts**. Never bake architecture stacks, layer boxes, or text scorecards into SVG images; render all architecture stacks, layer boxes, and scorecards across every guide as selectable, responsive HTML/Markdown (`<blockquote>` / `<details>` cards + nested bullets) so readers can select, copy, search, and read them cleanly at native font size on both mobile and desktop.
 - **Banner wordmark spacing:** Put spaces between distinct English words (`ALIEN BROWSER`, `ALIEN TOUCH`, `ALIEN WEB`, `ALIEN LANGUAGE`), and keep compound product names compact (`ALIENDB`, `ALIENDW`, `ALIENOS`, `ALIEN-ML`).
 - **Uniform style & exact equal heights inside every SVG grid:**
   - Every card in a 2-up or 2x2 grid MUST share the exact same visual system (`viewBox="0 0 386 H"`, `width="390"`, `rx="10"`, `16.5px` title at `y="29.0"`, `13.5px` subtitle/badge using middle-dot `·` rather than `|`, `14.5px` row labels, `11.0px rx="4"` bars or uniform paired bars, and matching Light/Dark `<picture>` palettes).
@@ -120,7 +124,7 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 - **Public open-source boundary:** Never write employer-internal hostnames, local `/home/<user>/` or `/Users/<user>/` paths, internal URLs, internal model codenames, or internal agent/automation names in any tracked doc, script, SVG, or `AGENTS.md`.
 - **Required doc checks before every push:**
-  - `./tools/scripts/sync-doc-links.aln --check` (verifies all local links, `#anchors`, `#L<line>` source deep links, `[README-TABLE]`, `[README-TIMELESS]`, `[BENCH-MARKER]`, and `[STALE-PATH]`).
+  - `./tools/scripts/sync-doc-links.aln --check` (verifies all local links, `#anchors`, `#L<line>` source deep links, `[README-TABLE]`, `[NO-TABLE]`, `[README-TIMELESS]`, `[BENCH-MARKER]`, and `[STALE-PATH]`).
   - `./tools/scripts/update-bench-docs.aln --check` (verifies all generated SVGs and `<!-- BENCH:*:START/END -->` blocks stay in sync).
   - `docs/README.md` indexes every non-rendered `docs/*.md` file.
 - **Keep this guide current:** Whenever the project maintainer asks for a new documentation, tone, formatting, structure, or visual-style rule, update `docs/WRITING-STYLE-GUIDE.md` alongside the requested edit so future documentation work follows it automatically.

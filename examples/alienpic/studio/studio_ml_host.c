@@ -10,10 +10,13 @@
 #include "ampk_kernels.h"
 #include "ampk_format.h"
 #include "ampk_plan.h"
+#include "adsp_abi.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+ADSP_DECLARE_KERNEL(adsp_studio_shutter);
 
 static void need(bool ok, const char *msg) {
     if (!ok) {
@@ -219,6 +222,35 @@ int main(int argc, char **argv) {
     float eq8 = 0.0f, ef32 = 0.0f;
     need(classify_photo_ml_mobile(tier, europa_photo, &eq8, &ef32) == 0, "Europa photo classified as world 0");
 
+    /* 4b. Dispatch touch.bridge.audio.v1 through REAL audio_rt freestanding C11 DSP kernel! */
+    {
+        need(adsp_studio_shutter_abi_version() == ADSP_ABI_VERSION_V1, "audio_rt ABI v1");
+        uint32_t sbytes = adsp_studio_shutter_slab_bytes();
+        uint32_t salign = adsp_studio_shutter_slab_align();
+        need(sbytes > 0U && sbytes <= 65536U && salign >= 8U && (salign & (salign - 1U)) == 0U,
+             "audio_rt slab bounds valid");
+        uint8_t *raw_slab = (uint8_t *)calloc(1, (size_t)sbytes + (size_t)salign);
+        need(raw_slab != NULL, "alloc audio_rt slab");
+        uintptr_t mask = (uintptr_t)(salign - 1U);
+        void *slab = (void *)(((uintptr_t)raw_slab + mask) & ~mask);
+        need(adsp_studio_shutter_init(slab, 48000U) == ADSP_OK, "audio_rt init 48kHz");
+        need(adsp_studio_shutter_prefault(slab) == ADSP_OK, "audio_rt prefault");
+        need(adsp_studio_shutter_param_set(slab, 0U, 0.75) == ADSP_OK, "audio_rt gain_a=0.75");
+        need(adsp_studio_shutter_param_set(slab, 1U, 0.25) == ADSP_OK, "audio_rt gain_b=0.25");
+        float in_l0[128], in_r0[128], in_l1[128], in_r1[128], out_l[128], out_r[128];
+        for (uint32_t i = 0; i < 128U; ++i) {
+            in_l0[i] = 0.8f; in_r0[i] = 0.4f;
+            in_l1[i] = 0.4f; in_r1[i] = 0.8f;
+        }
+        const float *ins[4] = { in_l0, in_r0, in_l1, in_r1 };
+        float *outs[2] = { out_l, out_r };
+        need(adsp_studio_shutter_process(slab, ins, outs, 128U) == ADSP_OK, "audio_rt 128-frame process");
+        /* Expected: L = 0.75*0.8 + 0.25*0.4 = 0.70, R = 0.75*0.4 + 0.25*0.8 = 0.50 */
+        need(fabsf(out_l[0] - 0.70f) < 1e-5f && fabsf(out_l[127] - 0.70f) < 1e-5f, "audio_rt L exact");
+        need(fabsf(out_r[0] - 0.50f) < 1e-5f && fabsf(out_r[127] - 0.50f) < 1e-5f, "audio_rt R exact");
+        free(raw_slab);
+    }
+
     /* 5. Deliver classification result back into AlienTouch State via AM_EV_EFFECT_RESULT! */
     const char *tag = WORLD_NAMES[top_world];
     need(am_ios_host_send_effect_result(h, eff_id, AM_OK, code_epoch,
@@ -230,7 +262,7 @@ int main(int argc, char **argv) {
          "AlienTouch UI updated atomically to Mars");
 
     am_ios_host_destroy(h);
-    printf("[PASS] AlienPic Studio E2E (ml_mobile tier=%s): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
+    printf("[PASS] AlienPic Studio v3 E2E (ml_mobile tier=%s + audio_rt 48kHz/128f): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) + shutter DSP (L=0.70/R=0.50) -> UI updated to 'Mars'\n",
            tier->name, best_q8, best_f32);
     return 0;
 }
