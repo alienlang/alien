@@ -3656,7 +3656,7 @@ static const char RT_EP8T_PTX[] =
 
 #define RT_EP8T_MAX_WORLD 16
 #define RT_EP8T_MAX_EXPERTS 256
-#define RT_EP8T_MAX_PLANS 2
+#define RT_EP8T_MAX_PLANS 64
 #define RT_EP8T_MAX_EV 512
 #define RT_EP8T_ERR(code, fmt, ...) \
     do { strcpy(errcode, (code)); snprintf(errbuf, errsz, fmt, ##__VA_ARGS__); } while (0)
@@ -3722,6 +3722,14 @@ typedef struct {
     RtEp8tBuf c_gate;
     RtEp8tBuf c_up;
     RtEp8tBuf c_act;
+    /* Selective MoE comm-checkpoint (cache_bwd == 2): saves post-All-to-All recv/ret + routing. */
+    bool has_comm_cache;
+    RtEp8tBuf c_recv;
+    RtEp8tBuf c_ret;
+    RtEp8tBuf c_probs;
+    RtEp8tBuf c_ids;
+    RtEp8tBuf c_wts;
+    RtEp8tBuf c_perm;
 } RtEp8tPlan;
 
 typedef struct {
@@ -3799,13 +3807,63 @@ static void rt_ep8t_drain_a2a_events(RtState *st) {
     g_ep8t.ev_count = 0;
 }
 
+static void rt_ep8t_free_plan_comm_cache(RtState *st, RtEp8tPlan *pl) {
+    if (!pl) return;
+    rt_ep8t_buf_free(st, &pl->c_recv);
+    rt_ep8t_buf_free(st, &pl->c_ret);
+    rt_ep8t_buf_free(st, &pl->c_probs);
+    rt_ep8t_buf_free(st, &pl->c_ids);
+    rt_ep8t_buf_free(st, &pl->c_wts);
+    rt_ep8t_buf_free(st, &pl->c_perm);
+    pl->has_comm_cache = false;
+}
+
 static void rt_ep8t_free_plan_cache(RtState *st, RtEp8tPlan *pl) {
     if (!pl) return;
     rt_ep8t_buf_free(st, &pl->c_local_x);
     rt_ep8t_buf_free(st, &pl->c_gate);
     rt_ep8t_buf_free(st, &pl->c_up);
     rt_ep8t_buf_free(st, &pl->c_act);
+    rt_ep8t_free_plan_comm_cache(st, pl);
     pl->has_cache = false;
+    pl->valid = false;
+}
+
+static void rt_ep8t_release_all_caches(RtState *st) {
+    bool any = false;
+    for (int i = 0; i < RT_EP8T_MAX_PLANS; ++i) {
+        RtEp8tPlan *pl = &g_ep8t.plans[i];
+        if (pl->valid || pl->has_cache || pl->has_comm_cache ||
+            pl->c_local_x.ptr || pl->c_gate.ptr || pl->c_up.ptr || pl->c_act.ptr ||
+            pl->c_recv.ptr || pl->c_ret.ptr || pl->c_probs.ptr ||
+            pl->c_ids.ptr || pl->c_wts.ptr || pl->c_perm.ptr) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return;
+    if (st && st->is_cuda && st->cu.loaded && !st->poisoned) (void)rt_cuda_sync(st);
+    for (int i = 0; i < RT_EP8T_MAX_PLANS; ++i) {
+        rt_ep8t_free_plan_cache(st, &g_ep8t.plans[i]);
+    }
+}
+
+static void rt_ep8t_release_idle_comm_caches(RtState *st) {
+    bool any = false;
+    for (int i = 0; i < RT_EP8T_MAX_PLANS; ++i) {
+        RtEp8tPlan *pl = &g_ep8t.plans[i];
+        if (!pl->has_comm_cache && (pl->c_recv.ptr || pl->c_ret.ptr || pl->c_probs.ptr ||
+                                    pl->c_ids.ptr || pl->c_wts.ptr || pl->c_perm.ptr)) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return;
+    if (st && st->is_cuda && st->cu.loaded && !st->poisoned) (void)rt_cuda_sync(st);
+    for (int i = 0; i < RT_EP8T_MAX_PLANS; ++i) {
+        RtEp8tPlan *pl = &g_ep8t.plans[i];
+        if (!pl->has_comm_cache) rt_ep8t_free_plan_comm_cache(st, pl);
+    }
 }
 
 static void rt_ep8t_shutdown(RtState *st) {
@@ -4282,10 +4340,124 @@ static bool rt_ep8t_check_dims(int W, int T, int D, int I, int E, int K, int R,
     return true;
 }
 
+/* Shared local expert forward: copy_spans(d_recv -> d_lx) + Gate + Up + SwiGLU -> d_act. */
+static bool rt_ep8t_local_gate_up_swiglu(RtState *st, const RtEp8tPlan *pl,
+                                         CUdeviceptr d_recv_in, CUdeviceptr d_spans,
+                                         const RtSlot *gc, const RtSlot *gs,
+                                         const RtSlot *uc, const RtSlot *us,
+                                         const RtSlot *ga16, const RtSlot *gb16,
+                                         const RtSlot *ua16, const RtSlot *ub16,
+                                         CUdeviceptr d_lx, CUdeviceptr d_gate,
+                                         CUdeviceptr d_up, CUdeviceptr d_act,
+                                         CUdeviceptr d_wtmp, CUdeviceptr d_htmp,
+                                         int R, float lalpha,
+                                         char *errcode, char *errbuf, size_t errsz) {
+    int E_local = pl->E_local, D = pl->D, I = pl->I, nr_tot = pl->total_recv;
+    bool use_batched = pl->batched;
+    int c_max = pl->c_max;
+    int local_rows = use_batched ? (E_local * c_max) : nr_tot;
+    size_t local_d_bytes = local_rows > 0 ? (size_t)local_rows * (size_t)D * sizeof(uint16_t) : 16u;
+    uint32_t ns = pl->n_spans;
+    uint64_t g_cw = (uint64_t)(uint32_t)I * (uint64_t)(uint32_t)(D >> 3);
+    uint64_t g_sc = (uint64_t)(uint32_t)I * (uint64_t)(uint32_t)(D >> 7);
+    bool use_lora = (R > 0 && lalpha != 0.0f);
+
+    if (use_batched && local_rows > 0) {
+        if (st->cu.cuMemsetD32Async(d_lx, 0u, local_d_bytes / 4u, st->cu.stream) != CUDA_SUCCESS) {
+            RT_EP8T_ERR("ERR_CUDA", "EP8T: zero padded local_x failed");
+            return false;
+        }
+    }
+    if (ns > 0) {
+        uint32_t uD = (uint32_t)D, rev0 = 0u;
+        void *cp[] = {&d_recv_in, &d_lx, &d_spans, &ns, &uD, &rev0};
+        if (!rt_ep8t_launch(st, g_ep8t.fn_copy_spans, ns, 1u, 256u, cp, errcode, errbuf, errsz)) return false;
+    }
+    if (use_batched) {
+        long long s_x = (long long)c_max * (long long)D;
+        long long s_g = (long long)c_max * (long long)I;
+        long long s_h = (long long)c_max * (long long)R;
+        long long s_w = (long long)I * (long long)D;
+        long long s_rd = (long long)R * (long long)D;
+        long long s_ri = (long long)R * (long long)I;
+        if (!rt_ep8t_dequant_expert(st, gc->dev_ptr, gs->dev_ptr, d_wtmp, E_local * I, D, errcode, errbuf, errsz) ||
+            !rt_ep8t_gemm_batched(st, d_lx, CUDA_R_16BF, s_x, d_wtmp, CUDA_R_16BF, s_w,
+                                  d_gate, CUDA_R_16BF, s_g, c_max, I, D, E_local, false, true,
+                                  1.0f, 0.0f, errcode, errbuf, errsz)) return false;
+        if (use_lora) {
+            if (!rt_ep8t_gemm_batched(st, d_lx, CUDA_R_16BF, s_x, ga16->dev_ptr, CUDA_R_16BF, s_rd,
+                                      d_htmp, CUDA_R_16BF, s_h, c_max, R, D, E_local, false, true,
+                                      1.0f, 0.0f, errcode, errbuf, errsz) ||
+                !rt_ep8t_gemm_batched(st, d_htmp, CUDA_R_16BF, s_h, gb16->dev_ptr, CUDA_R_16BF, s_ri,
+                                      d_gate, CUDA_R_16BF, s_g, c_max, I, R, E_local, false, true,
+                                      lalpha, 1.0f, errcode, errbuf, errsz)) return false;
+        }
+        if (!rt_ep8t_dequant_expert(st, uc->dev_ptr, us->dev_ptr, d_wtmp, E_local * I, D, errcode, errbuf, errsz) ||
+            !rt_ep8t_gemm_batched(st, d_lx, CUDA_R_16BF, s_x, d_wtmp, CUDA_R_16BF, s_w,
+                                  d_up, CUDA_R_16BF, s_g, c_max, I, D, E_local, false, true,
+                                  1.0f, 0.0f, errcode, errbuf, errsz)) return false;
+        if (use_lora) {
+            if (!rt_ep8t_gemm_batched(st, d_lx, CUDA_R_16BF, s_x, ua16->dev_ptr, CUDA_R_16BF, s_rd,
+                                      d_htmp, CUDA_R_16BF, s_h, c_max, R, D, E_local, false, true,
+                                      1.0f, 0.0f, errcode, errbuf, errsz) ||
+                !rt_ep8t_gemm_batched(st, d_htmp, CUDA_R_16BF, s_h, ub16->dev_ptr, CUDA_R_16BF, s_ri,
+                                      d_up, CUDA_R_16BF, s_g, c_max, I, R, E_local, false, true,
+                                      lalpha, 1.0f, errcode, errbuf, errsz)) return false;
+        }
+        uint64_t n_act = (uint64_t)(uint32_t)local_rows * (uint64_t)(uint32_t)I;
+        unsigned gx = (unsigned)((n_act + 255u) / 256u);
+        if (gx > 65535u) gx = 65535u;
+        void *sp[] = {&d_gate, &d_up, &d_act, &n_act};
+        if (!rt_ep8t_launch(st, g_ep8t.fn_swiglu_fwd, gx, 1u, 256u, sp, errcode, errbuf, errsz)) return false;
+    } else {
+        for (int le = 0; le < E_local; ++le) {
+            int r0 = pl->exp_offs[le];
+            int me = pl->exp_offs[le + 1] - r0;
+            if (me <= 0) continue;
+            CUdeviceptr xe = d_lx + (size_t)r0 * (size_t)D * 2u;
+            CUdeviceptr ge = d_gate + (size_t)r0 * (size_t)I * 2u;
+            CUdeviceptr ue = d_up + (size_t)r0 * (size_t)I * 2u;
+            if (!rt_ep8t_dequant_expert(st, gc->dev_ptr + (uint64_t)(uint32_t)le * g_cw * 4u,
+                                        gs->dev_ptr + (uint64_t)(uint32_t)le * g_sc * 4u, d_wtmp, I, D, errcode, errbuf, errsz) ||
+                !rt_ep8t_gemm(st, xe, CUDA_R_16BF, d_wtmp, CUDA_R_16BF, ge, CUDA_R_16BF,
+                              me, I, D, false, true, 1.0f, 0.0f, errcode, errbuf, errsz)) return false;
+            if (use_lora) {
+                CUdeviceptr a_e = ga16->dev_ptr + (size_t)le * (size_t)R * (size_t)D * 2u;
+                CUdeviceptr b_e = gb16->dev_ptr + (size_t)le * (size_t)I * (size_t)R * 2u;
+                if (!rt_ep8t_gemm(st, xe, CUDA_R_16BF, a_e, CUDA_R_16BF, d_htmp, CUDA_R_16BF,
+                                  me, R, D, false, true, 1.0f, 0.0f, errcode, errbuf, errsz) ||
+                    !rt_ep8t_gemm(st, d_htmp, CUDA_R_16BF, b_e, CUDA_R_16BF, ge, CUDA_R_16BF,
+                                  me, I, R, false, true, lalpha, 1.0f, errcode, errbuf, errsz)) return false;
+            }
+            if (!rt_ep8t_dequant_expert(st, uc->dev_ptr + (uint64_t)(uint32_t)le * g_cw * 4u,
+                                        us->dev_ptr + (uint64_t)(uint32_t)le * g_sc * 4u, d_wtmp, I, D, errcode, errbuf, errsz) ||
+                !rt_ep8t_gemm(st, xe, CUDA_R_16BF, d_wtmp, CUDA_R_16BF, ue, CUDA_R_16BF,
+                              me, I, D, false, true, 1.0f, 0.0f, errcode, errbuf, errsz)) return false;
+            if (use_lora) {
+                CUdeviceptr a_e = ua16->dev_ptr + (size_t)le * (size_t)R * (size_t)D * 2u;
+                CUdeviceptr b_e = ub16->dev_ptr + (size_t)le * (size_t)I * (size_t)R * 2u;
+                if (!rt_ep8t_gemm(st, xe, CUDA_R_16BF, a_e, CUDA_R_16BF, d_htmp, CUDA_R_16BF,
+                                  me, R, D, false, true, 1.0f, 0.0f, errcode, errbuf, errsz) ||
+                    !rt_ep8t_gemm(st, d_htmp, CUDA_R_16BF, b_e, CUDA_R_16BF, ue, CUDA_R_16BF,
+                                  me, I, R, false, true, lalpha, 1.0f, errcode, errbuf, errsz)) return false;
+            }
+        }
+        if (nr_tot > 0) {
+            uint64_t n_act = (uint64_t)(uint32_t)nr_tot * (uint64_t)(uint32_t)I;
+            unsigned gx = (unsigned)((n_act + 255u) / 256u);
+            if (gx > 65535u) gx = 65535u;
+            void *sp[] = {&d_gate, &d_up, &d_act, &n_act};
+            if (!rt_ep8t_launch(st, g_ep8t.fn_swiglu_fwd, gx, 1u, 256u, sp, errcode, errbuf, errsz)) return false;
+        }
+    }
+    return true;
+}
+
 /* -------------------------------------------------------------------------
  * RPC 4: EP8T_MOE_EP_FWD (37 args)
  * ------------------------------------------------------------------------- */
-static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
+static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *payload, size_t psz,
+                              char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_capturing) {
         RT_EP8T_ERR("ERR_INVALID_ARG", "EP8T_MOE_EP_FWD is not allowed during CUDA Graph capture");
         return -1;
@@ -4296,7 +4468,7 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf
     double lora_alpha_d = 0.0, aux_alpha_d = 0.0;
     if (!rt_parse_int(a[0], &pg_id) || !rt_parse_i64(a[1], &seq) ||
         !rt_parse_int(a[2], &plan_slot) || !rt_parse_int(a[3], &cache_bwd) ||
-        plan_slot < 0 || plan_slot >= RT_EP8T_MAX_PLANS || (cache_bwd != 0 && cache_bwd != 1) ||
+        plan_slot < 0 || plan_slot >= RT_EP8T_MAX_PLANS || (cache_bwd < 0 || cache_bwd > 2) ||
         !rt_parse_int(a[28], &T) || !rt_parse_int(a[29], &D) || !rt_parse_int(a[30], &I) ||
         !rt_parse_int(a[31], &E) || !rt_parse_int(a[32], &K) || !rt_parse_int(a[33], &R) ||
         !rt_ep8t_parse_f64(a[34], &lora_alpha_d) || !rt_parse_int(a[35], &norm_topk) ||
@@ -4375,6 +4547,7 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf
 
     RtEp8tPlan *pl = &g_ep8t.plans[plan_slot];
     pl->has_cache = false;
+    pl->has_comm_cache = false;
     pl->valid = false;
     pl->batched = false;
     pl->c_max = 0;
@@ -4571,10 +4744,10 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf
     size_t local_d_bytes = local_rows > 0 ? (size_t)local_rows * (size_t)D * sizeof(uint16_t) : 16u;
     size_t inter_bytes = local_rows > 0 ? (size_t)local_rows * (size_t)I * sizeof(uint16_t) : 16u;
     size_t wtmp_bytes = (use_batched ? (size_t)E_local : 1u) * (size_t)I * (size_t)D * sizeof(uint16_t);
-    RtEp8tBuf *b_lx = cache_bwd ? &pl->c_local_x : &g_ep8t.scr[RT_EP8T_SCR_LX];
-    RtEp8tBuf *b_gate = cache_bwd ? &pl->c_gate : &g_ep8t.scr[RT_EP8T_SCR_GATE];
-    RtEp8tBuf *b_up = cache_bwd ? &pl->c_up : &g_ep8t.scr[RT_EP8T_SCR_UP];
-    RtEp8tBuf *b_act = cache_bwd ? &pl->c_act : &g_ep8t.scr[RT_EP8T_SCR_ACT];
+    RtEp8tBuf *b_lx = (cache_bwd == 1) ? &pl->c_local_x : &g_ep8t.scr[RT_EP8T_SCR_LX];
+    RtEp8tBuf *b_gate = (cache_bwd == 1) ? &pl->c_gate : &g_ep8t.scr[RT_EP8T_SCR_GATE];
+    RtEp8tBuf *b_up = (cache_bwd == 1) ? &pl->c_up : &g_ep8t.scr[RT_EP8T_SCR_UP];
+    RtEp8tBuf *b_act = (cache_bwd == 1) ? &pl->c_act : &g_ep8t.scr[RT_EP8T_SCR_ACT];
     if (!rt_ep8t_buf_ensure(st, &g_ep8t.scr[RT_EP8T_SCR_RECV], recv_bytes, &d_recv) ||
         !rt_ep8t_buf_ensure(st, b_lx, local_d_bytes, &d_lx) ||
         !rt_ep8t_buf_ensure(st, &g_ep8t.scr[RT_EP8T_SCR_LY], local_d_bytes, &d_ly) ||
@@ -4603,22 +4776,25 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf
     if (!rt_ep8t_alltoallv(st, pg, d_send, pl->send_cnt, pl->send_off,
                            d_recv, pl->recv_cnt, pl->recv_off, D, errcode, errbuf, errsz)) goto cleanup;
 
-    /* 6. Reorder recv_buf -> local_x grouped contiguously by local expert */
-    if (use_batched && local_rows > 0) {
-        if (st->cu.cuMemsetD32Async(d_lx, 0u, local_d_bytes / 4u, st->cu.stream) != CUDA_SUCCESS) {
-            RT_EP8T_ERR("ERR_CUDA", "EP8T_MOE_EP_FWD: zero padded local_x failed");
-            goto cleanup;
+    /* Selective MoE comm-checkpoint (cache_bwd == 2): save post-dispatch d_recv with graceful OOM fallback. */
+    const char *fr_env = getenv("ALIEN_ML_EP8_FORCE_REMAT");
+    bool cc_ok = (cache_bwd == 2 && !(fr_env && fr_env[0] == '1' && fr_env[1] == '\0'));
+    if (cc_ok && nr_tot > 0) {
+        CUdeviceptr d_crecv = 0;
+        if (!rt_ep8t_buf_ensure(st, &pl->c_recv, recv_bytes, &d_crecv) ||
+            st->cu.cuMemcpyDtoDAsync_v2(d_crecv, d_recv, recv_bytes, st->cu.stream) != CUDA_SUCCESS) {
+            if (!st->poisoned) (void)rt_cuda_sync(st);
+            rt_ep8t_free_plan_comm_cache(st, pl);
+            cc_ok = false;
         }
     }
-    if (ns > 0) {
-        uint32_t uD = (uint32_t)D, rev0 = 0u;
-        void *cp[] = {&d_recv, &d_lx, &d_spans, &ns, &uD, &rev0};
-        if (!rt_ep8t_launch(st, g_ep8t.fn_copy_spans, ns, 1u, 256u, cp, errcode, errbuf, errsz)) goto cleanup;
-    }
 
-    /* 7. Local Experts W4A16 Base + BF16 LoRA Forward */
+    /* 6-7. Reorder recv_buf -> local_x + Gate + Up + SwiGLU + Down */
     float lalpha = (float)lora_alpha_d;
     bool use_lora = (R > 0 && lalpha != 0.0f);
+    if (!rt_ep8t_local_gate_up_swiglu(st, pl, d_recv, d_spans, gc, gs, uc, us, ga16, gb16, ua16, ub16,
+                                      d_lx, d_gate, d_up, d_act, d_wtmp, d_htmp, R, lalpha,
+                                      errcode, errbuf, errsz)) goto cleanup;
     if (use_batched) {
         long long s_x = (long long)c_max * (long long)D;
         long long s_g = (long long)c_max * (long long)I;
@@ -4626,41 +4802,6 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf
         long long s_w = (long long)I * (long long)D;
         long long s_rd = (long long)R * (long long)D;
         long long s_ri = (long long)R * (long long)I;
-        /* Gate: bulk W4 dequant all E_local experts + 1 batched base GEMM + 2 batched LoRA GEMMs */
-        if (!rt_ep8t_dequant_expert(st, gc->dev_ptr, gs->dev_ptr, d_wtmp, E_local * I, D, errcode, errbuf, errsz) ||
-            !rt_ep8t_gemm_batched(st, d_lx, CUDA_R_16BF, s_x, d_wtmp, CUDA_R_16BF, s_w,
-                                  d_gate, CUDA_R_16BF, s_g, c_max, I, D, E_local, false, true,
-                                  1.0f, 0.0f, errcode, errbuf, errsz)) goto cleanup;
-        if (use_lora) {
-            if (!rt_ep8t_gemm_batched(st, d_lx, CUDA_R_16BF, s_x, ga16->dev_ptr, CUDA_R_16BF, s_rd,
-                                      d_htmp, CUDA_R_16BF, s_h, c_max, R, D, E_local, false, true,
-                                      1.0f, 0.0f, errcode, errbuf, errsz) ||
-                !rt_ep8t_gemm_batched(st, d_htmp, CUDA_R_16BF, s_h, gb16->dev_ptr, CUDA_R_16BF, s_ri,
-                                      d_gate, CUDA_R_16BF, s_g, c_max, I, R, E_local, false, true,
-                                      lalpha, 1.0f, errcode, errbuf, errsz)) goto cleanup;
-        }
-        /* Up: bulk W4 dequant + batched GEMMs */
-        if (!rt_ep8t_dequant_expert(st, uc->dev_ptr, us->dev_ptr, d_wtmp, E_local * I, D, errcode, errbuf, errsz) ||
-            !rt_ep8t_gemm_batched(st, d_lx, CUDA_R_16BF, s_x, d_wtmp, CUDA_R_16BF, s_w,
-                                  d_up, CUDA_R_16BF, s_g, c_max, I, D, E_local, false, true,
-                                  1.0f, 0.0f, errcode, errbuf, errsz)) goto cleanup;
-        if (use_lora) {
-            if (!rt_ep8t_gemm_batched(st, d_lx, CUDA_R_16BF, s_x, ua16->dev_ptr, CUDA_R_16BF, s_rd,
-                                      d_htmp, CUDA_R_16BF, s_h, c_max, R, D, E_local, false, true,
-                                      1.0f, 0.0f, errcode, errbuf, errsz) ||
-                !rt_ep8t_gemm_batched(st, d_htmp, CUDA_R_16BF, s_h, ub16->dev_ptr, CUDA_R_16BF, s_ri,
-                                      d_up, CUDA_R_16BF, s_g, c_max, I, R, E_local, false, true,
-                                      lalpha, 1.0f, errcode, errbuf, errsz)) goto cleanup;
-        }
-        /* SwiGLU */
-        {
-            uint64_t n_act = (uint64_t)(uint32_t)local_rows * (uint64_t)(uint32_t)I;
-            unsigned gx = (unsigned)((n_act + 255u) / 256u);
-            if (gx > 65535u) gx = 65535u;
-            void *sp[] = {&d_gate, &d_up, &d_act, &n_act};
-            if (!rt_ep8t_launch(st, g_ep8t.fn_swiglu_fwd, gx, 1u, 256u, sp, errcode, errbuf, errsz)) goto cleanup;
-        }
-        /* Down: bulk W4 dequant + batched GEMMs */
         if (!rt_ep8t_dequant_expert(st, dc->dev_ptr, ds->dev_ptr, d_wtmp, E_local * D, I, errcode, errbuf, errsz) ||
             !rt_ep8t_gemm_batched(st, d_act, CUDA_R_16BF, s_g, d_wtmp, CUDA_R_16BF, s_w,
                                   d_ly, CUDA_R_16BF, s_x, c_max, D, I, E_local, false, true,
@@ -4674,45 +4815,6 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf
                                       lalpha, 1.0f, errcode, errbuf, errsz)) goto cleanup;
         }
     } else {
-        for (int le = 0; le < E_local; ++le) {
-            int r0 = pl->exp_offs[le];
-            int me = pl->exp_offs[le + 1] - r0;
-            if (me <= 0) continue;
-            CUdeviceptr xe = d_lx + (size_t)r0 * (size_t)D * 2u;
-            CUdeviceptr ge = d_gate + (size_t)r0 * (size_t)I * 2u;
-            CUdeviceptr ue = d_up + (size_t)r0 * (size_t)I * 2u;
-            if (!rt_ep8t_dequant_expert(st, gc->dev_ptr + (uint64_t)(uint32_t)le * g_cw * 4u,
-                                        gs->dev_ptr + (uint64_t)(uint32_t)le * g_sc * 4u, d_wtmp, I, D, errcode, errbuf, errsz) ||
-                !rt_ep8t_gemm(st, xe, CUDA_R_16BF, d_wtmp, CUDA_R_16BF, ge, CUDA_R_16BF,
-                              me, I, D, false, true, 1.0f, 0.0f, errcode, errbuf, errsz)) goto cleanup;
-            if (use_lora) {
-                CUdeviceptr a_e = ga16->dev_ptr + (size_t)le * (size_t)R * (size_t)D * 2u;
-                CUdeviceptr b_e = gb16->dev_ptr + (size_t)le * (size_t)I * (size_t)R * 2u;
-                if (!rt_ep8t_gemm(st, xe, CUDA_R_16BF, a_e, CUDA_R_16BF, d_htmp, CUDA_R_16BF,
-                                  me, R, D, false, true, 1.0f, 0.0f, errcode, errbuf, errsz) ||
-                    !rt_ep8t_gemm(st, d_htmp, CUDA_R_16BF, b_e, CUDA_R_16BF, ge, CUDA_R_16BF,
-                                  me, I, R, false, true, lalpha, 1.0f, errcode, errbuf, errsz)) goto cleanup;
-            }
-            if (!rt_ep8t_dequant_expert(st, uc->dev_ptr + (uint64_t)(uint32_t)le * g_cw * 4u,
-                                        us->dev_ptr + (uint64_t)(uint32_t)le * g_sc * 4u, d_wtmp, I, D, errcode, errbuf, errsz) ||
-                !rt_ep8t_gemm(st, xe, CUDA_R_16BF, d_wtmp, CUDA_R_16BF, ue, CUDA_R_16BF,
-                              me, I, D, false, true, 1.0f, 0.0f, errcode, errbuf, errsz)) goto cleanup;
-            if (use_lora) {
-                CUdeviceptr a_e = ua16->dev_ptr + (size_t)le * (size_t)R * (size_t)D * 2u;
-                CUdeviceptr b_e = ub16->dev_ptr + (size_t)le * (size_t)I * (size_t)R * 2u;
-                if (!rt_ep8t_gemm(st, xe, CUDA_R_16BF, a_e, CUDA_R_16BF, d_htmp, CUDA_R_16BF,
-                                  me, R, D, false, true, 1.0f, 0.0f, errcode, errbuf, errsz) ||
-                    !rt_ep8t_gemm(st, d_htmp, CUDA_R_16BF, b_e, CUDA_R_16BF, ue, CUDA_R_16BF,
-                                  me, I, R, false, true, lalpha, 1.0f, errcode, errbuf, errsz)) goto cleanup;
-            }
-        }
-        if (nr_tot > 0) {
-            uint64_t n_act = (uint64_t)(uint32_t)nr_tot * (uint64_t)(uint32_t)I;
-            unsigned gx = (unsigned)((n_act + 255u) / 256u);
-            if (gx > 65535u) gx = 65535u;
-            void *sp[] = {&d_gate, &d_up, &d_act, &n_act};
-            if (!rt_ep8t_launch(st, g_ep8t.fn_swiglu_fwd, gx, 1u, 256u, sp, errcode, errbuf, errsz)) goto cleanup;
-        }
         for (int le = 0; le < E_local; ++le) {
             int r0 = pl->exp_offs[le];
             int me = pl->exp_offs[le + 1] - r0;
@@ -4743,6 +4845,28 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf
     if (!rt_ep8t_alltoallv(st, pg, d_recv, pl->recv_cnt, pl->recv_off,
                            ws_ret->dev_ptr, pl->send_cnt, pl->send_off, D, errcode, errbuf, errsz)) goto cleanup;
 
+    /* Selective MoE comm-checkpoint (cache_bwd == 2): save post-combine ws_ret + routing with graceful OOM fallback. */
+    if (cc_ok) {
+        size_t tk_d_b = (size_t)tk * (size_t)D * sizeof(uint16_t);
+        size_t probs_b = (size_t)T * (size_t)E * sizeof(float);
+        size_t tk_b = (size_t)tk * sizeof(uint32_t);
+        CUdeviceptr p_ret = 0, p_pr = 0, p_id = 0, p_wt = 0, p_pm = 0;
+        if (!rt_ep8t_buf_ensure(st, &pl->c_ret, tk_d_b, &p_ret) ||
+            !rt_ep8t_buf_ensure(st, &pl->c_probs, probs_b, &p_pr) ||
+            !rt_ep8t_buf_ensure(st, &pl->c_ids, tk_b, &p_id) ||
+            !rt_ep8t_buf_ensure(st, &pl->c_wts, tk_b, &p_wt) ||
+            !rt_ep8t_buf_ensure(st, &pl->c_perm, tk_b, &p_pm) ||
+            st->cu.cuMemcpyDtoDAsync_v2(p_ret, ws_ret->dev_ptr, tk_d_b, st->cu.stream) != CUDA_SUCCESS ||
+            st->cu.cuMemcpyDtoDAsync_v2(p_pr, ws_probs->dev_ptr, probs_b, st->cu.stream) != CUDA_SUCCESS ||
+            st->cu.cuMemcpyDtoDAsync_v2(p_id, ws_ids->dev_ptr, tk_b, st->cu.stream) != CUDA_SUCCESS ||
+            st->cu.cuMemcpyDtoDAsync_v2(p_wt, ws_wts->dev_ptr, tk_b, st->cu.stream) != CUDA_SUCCESS ||
+            st->cu.cuMemcpyDtoDAsync_v2(p_pm, ws_perm->dev_ptr, tk_b, st->cu.stream) != CUDA_SUCCESS) {
+            if (!st->poisoned) (void)rt_cuda_sync(st);
+            rt_ep8t_free_plan_comm_cache(st, pl);
+            cc_ok = false;
+        }
+    }
+
     /* 9. Weighted scatter-add combine -> out_y */
     {
         CUdeviceptr pr = ws_ret->dev_ptr, pp = ws_perm->dev_ptr, pw = ws_wts->dev_ptr, py = out_y->dev_ptr;
@@ -4752,7 +4876,9 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *errcode, char *errbuf
     }
 
     pl->valid = true;
-    pl->has_cache = (cache_bwd != 0);
+    pl->has_cache = (cache_bwd == 1);
+    pl->has_comm_cache = cc_ok;
+    if (cache_bwd == 2 && payload && psz > 0) snprintf(payload, psz, "%d", cc_ok ? 1 : 0);
     ok = true;
 
 cleanup:
@@ -4795,7 +4921,8 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
     if (!rt_ep8t_check_dims(W, T, D, I, E, K, R, lora_alpha_d, norm_topk, aux_alpha_d, errcode, errbuf, errsz))
         return -1;
     RtEp8tPlan *pl = &g_ep8t.plans[plan_slot];
-    if (!pl->valid || !pl->has_cache || pl->W != W || pl->T != T || pl->D != D || pl->I != I || pl->E != E || pl->K != K) {
+    if (!pl->valid || (!pl->has_cache && !pl->has_comm_cache) ||
+        pl->W != W || pl->T != T || pl->D != D || pl->I != I || pl->E != E || pl->K != K) {
         RT_EP8T_ERR("ERR_INVALID_ARG", "EP8T_MOE_EP_BWD: missing or mismatched cached forward plan");
         return -1;
     }
@@ -4914,9 +5041,33 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
         }
     }
 
+    /* Resolve cached routing/combine buffers (from selective comm-checkpoint or workspace). */
+    bool from_comm = (pl->has_comm_cache && !pl->has_cache);
+    CUdeviceptr p_ret = from_comm ? pl->c_ret.ptr : ws_ret->dev_ptr;
+    CUdeviceptr p_probs = from_comm ? pl->c_probs.ptr : ws_probs->dev_ptr;
+    CUdeviceptr p_ids = from_comm ? pl->c_ids.ptr : ws_ids->dev_ptr;
+    CUdeviceptr p_wts = from_comm ? pl->c_wts.ptr : ws_wts->dev_ptr;
+    CUdeviceptr p_perm = from_comm ? pl->c_perm.ptr : ws_perm->dev_ptr;
+
+    CUdeviceptr c_lx = pl->c_local_x.ptr, c_gt = pl->c_gate.ptr, c_up = pl->c_up.ptr, c_ac = pl->c_act.ptr;
+    if (from_comm) {
+        if (!rt_ep8t_buf_ensure(st, &g_ep8t.scr[RT_EP8T_SCR_LX], local_d_bytes, &c_lx) ||
+            !rt_ep8t_buf_ensure(st, &g_ep8t.scr[RT_EP8T_SCR_GATE], inter_bytes, &c_gt) ||
+            !rt_ep8t_buf_ensure(st, &g_ep8t.scr[RT_EP8T_SCR_UP], inter_bytes, &c_up) ||
+            !rt_ep8t_buf_ensure(st, &g_ep8t.scr[RT_EP8T_SCR_ACT], inter_bytes, &c_ac)) {
+            RT_EP8T_ERR("ERR_OOM", "EP8T_MOE_EP_BWD: comm-checkpoint local remat scratch OOM");
+            goto cleanup;
+        }
+        /* Recompute ONLY local Gate + Up + SwiGLU from saved post-dispatch c_recv (0 All-to-Alls!). */
+        if (!rt_ep8t_local_gate_up_swiglu(st, pl, pl->c_recv.ptr, d_spans, gc, gs, uc, us,
+                                          ga16, gb16, ua16, ub16, c_lx, c_gt, c_up, c_ac,
+                                          d_wtmp, d_htmp, R, (float)lora_alpha_d, errcode, errbuf, errsz))
+            goto cleanup;
+    }
+
     /* 1. Combine backward -> d_ret [T*K, D] & d_wts [T, K] */
     {
-        CUdeviceptr pdy = dy_in->dev_ptr, pret = ws_ret->dev_ptr, pp = ws_perm->dev_ptr, pw = ws_wts->dev_ptr;
+        CUdeviceptr pdy = dy_in->dev_ptr, pret = p_ret, pp = p_perm, pw = p_wts;
         uint32_t uT = (uint32_t)T, uD = (uint32_t)D, uK = (uint32_t)K;
         void *cb[] = {&pdy, &pret, &pp, &pw, &d_dret, &d_dwts, &uT, &uD, &uK};
         if (!rt_ep8t_launch(st, g_ep8t.fn_combine_bwd, uT, uK, 256u, cb, errcode, errbuf, errsz)) goto cleanup;
@@ -4930,7 +5081,7 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
         }
     }
     {
-        CUdeviceptr pp = ws_probs->dev_ptr, pi = ws_ids->dev_ptr, pw = ws_wts->dev_ptr;
+        CUdeviceptr pp = p_probs, pi = p_ids, pw = p_wts;
         CUdeviceptr pgc = (aux_alpha_d > 0.0) ? d_gcnt : 0;
         uint32_t uT = (uint32_t)T, uE = (uint32_t)E, uK = (uint32_t)K, un = (uint32_t)norm_topk;
         double tg = (double)T * (double)W;
@@ -4984,7 +5135,6 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
         long long s_w = (long long)I * (long long)D;
         long long s_rd = (long long)R * (long long)D;
         long long s_ri = (long long)R * (long long)I;
-        CUdeviceptr c_lx = pl->c_local_x.ptr, c_gt = pl->c_gate.ptr, c_up = pl->c_up.ptr, c_ac = pl->c_act.ptr;
         /* Down backward: bulk W4 dequant + batched GEMMs */
         if (!rt_ep8t_dequant_expert(st, dc->dev_ptr, ds->dev_ptr, d_wtmp, E_local * D, I, errcode, errbuf, errsz) ||
             !rt_ep8t_gemm_batched(st, d_ldy, CUDA_R_16BF, s_x, d_wtmp, CUDA_R_16BF, s_w,
@@ -5065,7 +5215,7 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
             int me = pl->exp_offs[le + 1] - r0;
             if (me <= 0) continue;
             CUdeviceptr dye = d_ldy + (size_t)r0 * (size_t)D * 2u;
-            CUdeviceptr ae = pl->c_act.ptr + (size_t)r0 * (size_t)I * 2u;
+            CUdeviceptr ae = c_ac + (size_t)r0 * (size_t)I * 2u;
             CUdeviceptr dacte = d_dact + (size_t)r0 * (size_t)I * 2u;
             if (!rt_ep8t_dequant_expert(st, dc->dev_ptr + (uint64_t)(uint32_t)le * d_cw * 4u,
                                         ds->dev_ptr + (uint64_t)(uint32_t)le * d_sc * 4u, d_wtmp, D, I, errcode, errbuf, errsz) ||
@@ -5092,7 +5242,7 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
             uint64_t n_act = (uint64_t)(uint32_t)nr_tot * (uint64_t)(uint32_t)I;
             unsigned gx = (unsigned)((n_act + 255u) / 256u);
             if (gx > 65535u) gx = 65535u;
-            CUdeviceptr cg = pl->c_gate.ptr, cu = pl->c_up.ptr;
+            CUdeviceptr cg = c_gt, cu = c_up;
             void *sb[] = {&cg, &cu, &d_dact, &d_dgate, &d_dup, &n_act};
             if (!rt_ep8t_launch(st, g_ep8t.fn_swiglu_bwd, gx, 1u, 256u, sb, errcode, errbuf, errsz)) goto cleanup;
         }
@@ -5100,7 +5250,7 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
             int r0 = pl->exp_offs[le];
             int me = pl->exp_offs[le + 1] - r0;
             if (me <= 0) continue;
-            CUdeviceptr xe = pl->c_local_x.ptr + (size_t)r0 * (size_t)D * 2u;
+            CUdeviceptr xe = c_lx + (size_t)r0 * (size_t)D * 2u;
             CUdeviceptr dge = d_dgate + (size_t)r0 * (size_t)I * 2u;
             CUdeviceptr due = d_dup + (size_t)r0 * (size_t)I * 2u;
             CUdeviceptr dxe = d_ldx + (size_t)r0 * (size_t)D * 2u;
@@ -5158,7 +5308,7 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
 
     /* 7. Scatter-add expert dx -> dx_out, then accumulate router dx_router (beta=1.0)! */
     {
-        CUdeviceptr pp = ws_perm->dev_ptr, pdx = dx_out->dev_ptr;
+        CUdeviceptr pp = p_perm, pdx = dx_out->dev_ptr;
         uint32_t uT = (uint32_t)T, uD = (uint32_t)D, uK = (uint32_t)K;
         void *sp[] = {&d_dsend, &pp, &pdx, &uT, &uD, &uK};
         if (!rt_ep8t_launch(st, g_ep8t.fn_scatter_dx, uT, 1u, 256u, sp, errcode, errbuf, errsz)) goto cleanup;
@@ -5172,6 +5322,7 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
 cleanup:
     if (!ok && !st->poisoned) (void)rt_cuda_sync(st);
     pl->has_cache = false;
+    pl->has_comm_cache = false;
     pl->valid = false;
     return ok ? 1 : -1;
 }
@@ -5189,6 +5340,7 @@ static int rt_cuda_ep8t_try_dispatch(RtState *st, const char *verb, char **toks,
         {"EP8T_AUXFREE_BIAS_UPD", 5},
         {"EP8T_MOE_EP_FWD", 37},
         {"EP8T_MOE_EP_BWD", 40},
+        {"EP8T_RELEASE_CACHES", 0},
     };
     int vi = -1;
     for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i) {
@@ -5219,12 +5371,16 @@ static int rt_cuda_ep8t_try_dispatch(RtState *st, const char *verb, char **toks,
     }
     char **a = toks + 3;
     switch (vi) {
-        case 0: return rt_ep8t_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+        case 0:
+            rt_ep8t_release_idle_comm_caches(st);
+            return rt_ep8t_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
         case 2: return rt_ep8t_load_moe_shard_w4(st, a, errcode, errbuf, errsz);
         case 3: return rt_ep8t_w4_quant_synth(st, a, errcode, errbuf, errsz);
         case 4: return rt_ep8t_auxfree_bias_upd(st, a, errcode, errbuf, errsz);
-        case 5: return rt_ep8t_moe_ep_fwd(st, a, errcode, errbuf, errsz);
-        default: return rt_ep8t_moe_ep_bwd(st, a, errcode, errbuf, errsz);
+        case 5: return rt_ep8t_moe_ep_fwd(st, a, payload, psz, errcode, errbuf, errsz);
+        case 6: return rt_ep8t_moe_ep_bwd(st, a, errcode, errbuf, errsz);
+        case 7: rt_ep8t_release_all_caches(st); return 1;
+        default: return -1;
     }
 }
 
