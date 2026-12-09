@@ -19,6 +19,7 @@ class vp8l-chunk-framing webp rej acc whole bytes follow the padded VP8L chunk i
 class both-limit any rej lim both sides reject on the effective limits (the reference's limit outcome, and an Alien limit message for a header that exceeds the limits)
 class scratch-limit webp rej scap libwebp's deliberate cap refusal (the positive cap signal of Section 9.1) of an input Alien also rejects; a refusal of an input Alien decodes fails; the normal cap (1,320,000,000 bytes) admits the largest allocation of any image within the raster limits, so this class has no normal-cap fixture by construction (the fault build's cap test, production-scap, exercises it)
 class vp8l-group-limit webp rej acc Alien's limit of 4,096 prefix groups rejects a file libwebp decodes (libwebp's own header decode counts more than 4,096 used groups; a file whose largest group index is over the limit but that uses fewer groups fails as an unlisted split)
+class vp8l-huff-table-limit webp rej acc Alien's pre-allocation cumulative decoding-LUT entry cap of 8,388,608 entries (32 MiB) rejects a multi-group VP8L file (<= 4,096 groups) that libwebp decodes; verified structurally from the file bitstream
 class vp8l-reads-pad webp rej acc an odd-sized VP8L chunk whose bitstream needs its RIFF pad byte (libwebp accepts the file cut after the pad and rejects it cut before); Alien stops at the declared chunk end
 #
 # Wuffs classes: wuffs-class <name> <predicate-id> <rule>. classify.aln evaluates each named predicate independently
@@ -74,3 +75,4 @@ fixture vp8l_over_limit.webp both-limit rej lim - - 8667d883a2d5899995b75d80b1ea
 fixture vp8l_over_limit_vp8x.webp both-limit rej lim - - e40e7af79420bb8a29f3b542c9ec6316c0d4d354f175037c96e76fcc3ffb1c37
 fixture vp8l_reads_pad.webp vp8l-reads-pad rej acc - rej df1554a5115cb0825dd07b53e12e16badffa901f3426360a964fb89c392c25e2
 fixture vp8l_reads_pad_vp8x.webp vp8l-reads-pad rej acc - rej 45251ffc1ae0a7a9a729243a4c93e53ecfb3941c782e4210646aa00135fc98c7
+fixture vp8l_huff_table_limit.webp vp8l-huff-table-limit rej acc - - ae8a9ef5bb8aa3bc0c0c036e47b6969b76de70880f8beb0607a619b52c87f818
