@@ -1085,10 +1085,14 @@
              (rtl-aln (cat dir "/w13b_rtl.aln"))
              (vs-aln (cat dir "/w13b_vstack.aln"))
              (bad-aln (cat dir "/w13b_bad.aln"))
+             (dyn-ok-aln (cat dir "/w13b_dyn_ok.aln"))
+             (dyn-bad-aln (cat dir "/w13b_dyn_bad.aln"))
              (wrap-bc (cat dir "/w13b_wrap.ambc"))
              (rtl-bc (cat dir "/w13b_rtl.ambc"))
              (vs-bc (cat dir "/w13b_vstack.ambc"))
              (bad-bc (cat dir "/w13b_bad.ambc"))
+             (dyn-ok-bc (cat dir "/w13b_dyn_ok.ambc"))
+             (dyn-bad-bc (cat dir "/w13b_dyn_bad.ambc"))
              (bin (cat dir "/test-layout-v2-e2e"))
              (wrap-src
                (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
@@ -1120,24 +1124,43 @@
                     "(def view ((s State))\n"
                     "  (let ((pst (make-style 100 100 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 67)))\n"
                     "    (v-hstack 1 pst nil)))\n"))
-             (_ (sh/write-atomic wrap-aln wrap-src 420))
-             (_ (sh/write-atomic rtl-aln rtl-src 420))
-             (_ (sh/write-atomic vs-aln vs-src 420))
-             (_ (sh/write-atomic bad-aln bad-src 420))
+             (dyn-ok-src
+               (cat "(struct State (w i64) (ac i64) (r i64))\n(def init () -> State (make-State 0 0 1))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let* ((f (pack-layout-flags (State-w s) (State-ac s) (State-r s)))\n"
+                    "         (pst (make-style 100 100 0 536870911 0 536870911 0 20 0 10 5 0 1 -1 0 0 255 f))\n"
+                    "         (c0 (make-style 30 20 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))\n"
+                    "    (v-hstack 1 pst (vec (v-box 2 c0 nil)))))\n"))
+             (dyn-bad-src
+               (cat "(struct State (w i64))\n(def init () -> State (make-State 32))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let* ((f (pack-layout-flags (State-w s) 0 0))\n"
+                    "         (pst (make-style 100 100 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 f)))\n"
+                    "    (v-hstack 1 pst nil)))\n"))
+             (_ (write-file wrap-aln wrap-src))
+             (_ (write-file rtl-aln rtl-src))
+             (_ (write-file vs-aln vs-src))
+             (_ (write-file bad-aln bad-src))
+             (_ (write-file dyn-ok-aln dyn-ok-src))
+             (_ (write-file dyn-bad-aln dyn-bad-src))
              (e1 (run "Emit w13b wrap fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" wrap-aln wrap-bc)))
              (e2 (run "Emit w13b rtl fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" rtl-aln rtl-bc)))
              (e3 (run "Emit w13b vstack fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" vs-aln vs-bc)))
              (e4 (run "Emit w13b bad-flags fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" bad-aln bad-bc)))
+             (e5 (run "Emit w13b dyn-ok fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-ok-aln dyn-ok-bc)))
+             (e6 (run "Emit w13b dyn-bad fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-bad-aln dyn-bad-bc)))
              (srcs (append (core-srcs)
                            (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
                                  "tests/touch/test_layout_v2_e2e.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
              (cmp (run "Compile Wave 13B Layout v2 E2E + AMBS gate"
                        (append cpp (append srcs (list "-lpthread" "-o" bin)))))
-             (r (if (= (+ e1 (+ e2 (+ e3 (+ e4 cmp)))) 0)
-                  (run "Wave 13B Layout v2 E2E + AMBS host gate" (list bin wrap-bc rtl-bc vs-bc bad-bc))
+             (r (if (= (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 cmp)))))) 0)
+                  (run "Wave 13B Layout v2 E2E + AMBS host gate" (list bin wrap-bc rtl-bc vs-bc bad-bc dyn-ok-bc dyn-bad-bc))
                   1)))
-        (+ e1 (+ e2 (+ e3 (+ e4 (+ cmp r)))))))))
+        (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ cmp r)))))))))))
 
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((ampk (cat dir "/studio_tagger.ampk"))

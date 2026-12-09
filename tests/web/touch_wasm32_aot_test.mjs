@@ -296,6 +296,19 @@ const ADVERSARIAL = [
              (str-cat "r=" (int->str (eq-loop b x y 0))))` },
   { name: "eq_work_str_eq", ...eqWorkStr("str-eq") },
   { name: "eq_work_equal_str", ...eqWorkStr("=") },
+  // Wave 18A: immediate-let propagation, shadowing, progn dead-imm drop, and let->case cascade.
+  { name: "w18a_let_prop", a: 5, b: 2, text: "r=55",
+    expr: `(let* ((w 1) (ac 3) (rtl 1) (fl (pack-layout-flags w ac rtl))
+                  (cl (mob-clamp (+ fl 10) 0 50)) (k (if (and t (> cl 10)) (+ cl a) 0)))
+             (str-cat "r=" (int->str k)))` },
+  { name: "w18a_let_shadow", a: 11, b: 3, text: "r=14",
+    expr: `(let* ((x 100) (y (+ x 1)) (x (+ a b)) (z (+ x (- y 101))))
+             (str-cat "r=" (int->str z)))` },
+  { name: "w18a_progn_drop", a: 9, b: 4, text: "r=13",
+    expr: `(let ((r (progn 1 t nil (+ a b)))) (str-cat "r=" (int->str r)))` },
+  { name: "w18a_case_let", a: 7, b: 0, text: "r=70",
+    expr: `(let* ((sel 2) (m (case sel ((1) 5) ((2 3) 10) (else 1))))
+             (str-cat "r=" (int->str (* a m))))` },
 ];
 
 function adversarialSrc(c) {
