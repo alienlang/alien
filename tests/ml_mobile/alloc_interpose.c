@@ -1,6 +1,7 @@
 /* Link-time allocation/mapping/thread-creation interposer for Sections 7.4 (open-time exact owned
  * bound) and 7.5 (zero-allocation hot interval) via --wrap=malloc,calloc,realloc,free,
  * posix_memalign,mmap,munmap,mprotect,pthread_create. Atomic counters, zero heap use. */
+#define _DARWIN_C_SOURCE 1
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
@@ -16,8 +17,10 @@ static _Atomic uint64_t g_map_events = 0u;
 static _Atomic uint64_t g_thread_events = 0u;
 
 static _Atomic int g_open_track = 0;
+static _Atomic uint64_t g_open_anon_peak = 0u;
 static _Atomic uint64_t g_open_anon_net = 0u;
 static _Atomic uint64_t g_open_file_map = 0u;
+static _Atomic int g_open_file_prot = 0;
 static _Atomic uint64_t g_open_threads = 0u;
 static _Atomic uint64_t g_open_stack_sum = 0u;
 
@@ -42,17 +45,22 @@ uint64_t ampk_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *
 
 void ampk_interpose_open_track(int on) {
     if (on) {
+        atomic_store_explicit(&g_open_anon_peak, 0u, memory_order_release);
         atomic_store_explicit(&g_open_anon_net, 0u, memory_order_release);
         atomic_store_explicit(&g_open_file_map, 0u, memory_order_release);
+        atomic_store_explicit(&g_open_file_prot, 0, memory_order_release);
         atomic_store_explicit(&g_open_threads, 0u, memory_order_release);
         atomic_store_explicit(&g_open_stack_sum, 0u, memory_order_release);
     }
     atomic_store_explicit(&g_open_track, on ? 1 : 0, memory_order_seq_cst);
 }
 
-void ampk_interpose_open_stats(uint64_t *anon_net, uint64_t *file_map, uint64_t *threads, uint64_t *stack_sum) {
+void ampk_interpose_open_stats(uint64_t *anon_peak, uint64_t *anon_net, uint64_t *file_map,
+                               int *file_prot, uint64_t *threads, uint64_t *stack_sum) {
+    if (anon_peak) *anon_peak = atomic_load_explicit(&g_open_anon_peak, memory_order_acquire);
     if (anon_net) *anon_net = atomic_load_explicit(&g_open_anon_net, memory_order_acquire);
     if (file_map) *file_map = atomic_load_explicit(&g_open_file_map, memory_order_acquire);
+    if (file_prot) *file_prot = atomic_load_explicit(&g_open_file_prot, memory_order_acquire);
     if (threads) *threads = atomic_load_explicit(&g_open_threads, memory_order_acquire);
     if (stack_sum) *stack_sum = atomic_load_explicit(&g_open_stack_sum, memory_order_acquire);
 }
@@ -96,8 +104,14 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
     if (atomic_load_explicit(&g_armed, memory_order_relaxed)) atomic_fetch_add(&g_map_events, 1u);
     void *res = __real_mmap(addr, len, prot, flags, fd, off);
     if (res != MAP_FAILED && atomic_load_explicit(&g_open_track, memory_order_relaxed)) {
-        if ((flags & MAP_ANONYMOUS) != 0) atomic_fetch_add(&g_open_anon_net, (uint64_t)len);
-        else atomic_fetch_add(&g_open_file_map, (uint64_t)len);
+        if ((flags & MAP_ANONYMOUS) != 0) {
+            uint64_t cur = atomic_fetch_add(&g_open_anon_net, (uint64_t)len) + (uint64_t)len;
+            uint64_t pk = atomic_load_explicit(&g_open_anon_peak, memory_order_relaxed);
+            while (cur > pk && !atomic_compare_exchange_weak(&g_open_anon_peak, &pk, cur)) {}
+        } else {
+            atomic_fetch_add(&g_open_file_map, (uint64_t)len);
+            atomic_store_explicit(&g_open_file_prot, prot, memory_order_release);
+        }
     }
     return res;
 }
