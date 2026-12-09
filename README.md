@@ -847,7 +847,7 @@ ORDER BY region ASC;
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **528 KiB** (**212 KiB** gz) zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
   - **2,026 public (2,208 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
-  - **215/389** Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **178** extracted S1/SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
+  - **215 public / 389 total** Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **178** extracted S1/SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
   - **1,633** decision-kernel proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,589** negative MIR exploit tests (`1,054` x86-64 + `535` AArch64)
