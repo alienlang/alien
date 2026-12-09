@@ -26,7 +26,7 @@
          (args (sh/exec-cmd (list cli "build" app "--target" "ambc" "--target" "aot-c11" "--out" out) ""))
          (expected (cat out "/reference.ambc")))
     (if (not (= (at b 0) 0)) (result "build ambc" b nil)
-      (let* ((r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "examples/touch/emit_bytecode.aln" app expected) ""))
+      (let* ((r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" app expected) ""))
              (f1 (check (and (= (at r 0) 0) (equal (read-file path) (read-file expected))) "AMBC byte-for-byte parity with standalone emitter"))
              (_ (write-file bad "(def invalid ()"))
              (bad-build (build cli bad "ambc" out nil)))
@@ -510,6 +510,31 @@
                      (and (not (= (at r2 0) 0)) (not (sh/file-p (cat bad-out "/app.aot.wasm")))))))
     (+ f1 f2)))
 
+;; Wave 17C: Verify doctor, multi-backend bench, and deterministic gesture replay (+ fail-closed digest mismatch).
+(def- doctor-bench-replay-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((r-doc (sh/exec-cmd (list cli "doctor") ""))
+         (f1 (result "CLI doctor" r-doc
+                     (and (= (at r-doc 0) 0) (s/contains (at r-doc 1) "[PASS] doctor"))))
+         (r-bn (sh/exec-cmd (list cli "bench" app) ""))
+         (f2 (result "CLI bench 4/4 backends" r-bn
+                     (and (= (at r-bn 0) 0) (s/contains (at r-bn 1) "4/4 backends compiled"))))
+         (tape (cat out "/counter.tape.tsv"))
+         (_ (write-file tape "# deterministic counter tap tape\nTAP 1 1 0 0 0\nTAP 1 1 0 0 0\n"))
+         (r-rp1 (sh/exec-cmd (list cli "replay" app tape) ""))
+         (out1 (at r-rp1 1))
+         (f3 (result "CLI replay gesture tape" r-rp1
+                     (and (= (at r-rp1 0) 0) (s/contains out1 "[PASS] replay 2 turn(s)")
+                          (s/contains out1 "sig="))))
+         (sig-pos (s/index-of out1 "sig="))
+         (sig-hex (if (>= sig-pos 0) (sub out1 (+ sig-pos 4) (+ sig-pos 20)) ""))
+         (r-rp2 (sh/exec-cmd (list cli "replay" app tape "--expect-sig" sig-hex) ""))
+         (f4 (result "CLI replay --expect-sig exact match" r-rp2
+                     (and (= (at r-rp2 0) 0) (= (len sig-hex) 16))))
+         (r-rp3 (sh/exec-cmd (list cli "replay" app tape "--expect-sig" "0000000000000000") ""))
+         (f5 (result "CLI replay --expect-sig fail-closed mismatch" r-rp3
+                     (not (= (at r-rp3 0) 0)))))
+    (+ f1 f2 f3 f4 f5)))
+
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
@@ -519,7 +544,8 @@
                                   "examples/touch/touch_cli.aln" "--bin" cli) "")))
     (if (not (= (at built 0) 0)) (result "script compilation" built nil)
       (let* ((b (bytecode cli app product)) (c (native-builds cli app product))
-             (wa (release-wasm-a11y-check cli app product)) (k (apk cli app product))
+             (wa (release-wasm-a11y-check cli app product))
+             (dbr (doctor-bench-replay-check cli app product)) (k (apk cli app product))
              (j (if (null cc) (android-push-client-check out nil timeout) 0))
              (w (web-diag-hud-check))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
@@ -527,7 +553,7 @@
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa k j w d) 0) 0 1)))))
+        (if (= (+ b c wa dbr k j w d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
