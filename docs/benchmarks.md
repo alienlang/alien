@@ -732,15 +732,17 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - Selective dirty-page warm reset: **203.5 us** to banner, **221.2 us** to `ps`, **78.3 us** restore-only.
     - Full warm reset: **761.5 us**; cold KVM boot: **1.67 ms**.
   - **SMP + `virtio-net`:** **7/7** direct-call leaves beat GCC `-O3` (`0.933x` 31-round geomean; [SMP + Net guide](ALIEN-OS-SMP-NET.md), [`smp_net_results.json`](../bench/alien_os/smp_net_results.json), [`bench-os-smp-net.svg`](assets/bench-os-smp-net.svg)).
-  - **AlienNet (`-O2` native scalar roots, codec & T0/T1 footprint):**
-    - `os-net-zone-v4`: **8.12 ns** p50 (`13.94 ns` p99, target `< 10 ns`).
-    - `os-net-zone-v6`: **8.05 ns** p50 (`14.57 ns` p99, target `< 20 ns`).
-    - `os-net-tx-chunk-ok`: **20.10 ns** p50 (`28.70 ns` p99, target `< 30 ns`).
-    - `os-net-dial-allowed-core`: **40.94 ns** p50 (`66.60 ns` p99, target `< 60 ns` / `< 150 ns`).
-    - `os-net-url-parse`: **547.83 ns** p50 (`617.71 ns` p99).
-    - `os-net-policy-validate` (`aosn1_demo_t2h`): **2.46 us** p50 (`2.66 us` p99).
-    - `l2l3-eth-build-unpadded` + zero-padding (50 B to 60 B): **47.85 ns** p50 (`63.50 ns` p99).
-    - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `3,030.4 KiB` `.text` / `525.0 KiB` `.data+.bss` (including Alien runtime, broker, FS store, and demo).
+  - **AlienNet (`-O2` native scalar roots, codec, HTTP/1.1, broker & T0/T1 footprint):**
+    - `os-net-zone-v4`: **5.11 ns** p50 (`10.54 ns` p99, target `< 10 ns`).
+    - `os-net-zone-v6`: **7.19 ns** p50 (`12.19 ns` p99, target `< 20 ns`).
+    - `os-net-tx-chunk-ok`: **20.33 ns** p50 (`35.44 ns` p99, target `< 30 ns`).
+    - `os-net-dial-allowed-core`: **42.08 ns** p50 (`56.70 ns` p99, target `< 60 ns` / `< 150 ns`).
+    - `l2l3-eth-build-padded` (50 B to 60 B): **24.24 ns** p50 (`36.15 ns` p99).
+    - `os-net-url-parse`: **81.46 ns** p50 (`133.60 ns` p99).
+    - `os-net-policy-validate` (`aosn1_demo_t2h`): **529.72 ns** p50 (`581.70 ns` p99).
+    - `os-net-http1-resp-feed` (200 OK head + body): **893.27 ns** p50 (`950.36 ns` p99).
+    - `net-broker-admit` (`S0..S1` request and name-gate admission): **1.66 us** p50 (`1.88 us` p99).
+    - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `3,051.5 KiB` `.text` / `527.2 KiB` `.data+.bss` (including Alien runtime, broker, FS store, and demo).
     - Reproduce: `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`.
     - Source & runner: [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln), [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json).
   - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)).

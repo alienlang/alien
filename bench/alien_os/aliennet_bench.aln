@@ -11,10 +11,15 @@
 (import str :as s)
 (import sh :as sh)
 (import bench :as b)
+(import os_net_abi :as abi)
 (import os_net_access :as acc)
 (import os_net_url :as url)
 (import os_net_profiles :as prof)
 (import os_net_l2l3 :as l2)
+(import os_net_http1 :as h1)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_pipe :as pipe)
 
 ;; Output JSON path relative to repository root.
 (def- JSON-PATH () -> str "bench/alien_os/aliennet_results.json")
@@ -280,19 +285,16 @@
     (make-bench-entry "os_net_policy_validate" "os-net-policy-validate (t2h)" "codec"
                       101 500 (car res) 0.0 0.0 (cdr res))))
 
-;; Run n iterations of l2l3-eth-build-unpadded + l2l3-eth-pad-frame on the A.3.3 50->60 B frame.
+;; Run n iterations of l2l3-eth-build-padded on the A.3.3 50->60 B frame.
 (def- loop-l2l3-a33 ((i i64) (dst str) (src str) (et i64) (payload str) (acc i64)) -> i64
   (if (fx<= i 0)
     acc
-    (let ((n (match (l2/l2l3-eth-build-unpadded dst src et payload)
+    (let ((n (match (l2/l2l3-eth-build-padded dst src et payload)
                ((res/Err _) 0)
-               ((res/Ok f)
-                (match (l2/l2l3-eth-pad-frame f)
-                  ((res/Err _) 0)
-                  ((res/Ok padded) (len padded)))))))
+               ((res/Ok padded) (len padded)))))
       (loop-l2l3-a33 (fx- i 1) dst src et payload (fx+ acc n)))))
 
-;; Collect batch timings for A.3.3 Ethernet II build (50 B) + zero-pad (60 B).
+;; Collect batch timings for A.3.3 Ethernet II build + zero-pad (50->60 B).
 (def- collect-l2l3-a33 ((rem i64) (iters i64) (dst str) (src str) (et i64) (payload str)
                         (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
   (if (fx<= rem 0)
@@ -303,7 +305,7 @@
            (ns-op (f64/ (f64 dt) (f64 iters))))
       (collect-l2l3-a33 (fx- rem 1) iters dst src et payload (cons ns-op samples) (fx+ chk c)))))
 
-;; Benchmark l2l3-eth-build-unpadded + l2l3-eth-pad-frame on A.3.3 50->60 B frame (50,500 iters).
+;; Benchmark l2l3-eth-build-padded on A.3.3 50->60 B frame (50,500 iters).
 (def- bench-l2l3-a33 () -> map !io
   (let* ((dst (l2/l2l3-mac-bytes 82 84 0 18 52 86))
          (src (l2/l2l3-mac-bytes 82 84 0 101 67 33))
@@ -320,6 +322,96 @@
       (error "unexpected A.3.3 frame length or checksum"))
     (make-bench-entry "l2l3_eth_build_pad_a33" "l2l3-eth-build+pad (50->60 B)" "codec"
                       101 500 (car res) 0.0 0.0 (cdr res))))
+
+;; Run n iterations of os-net-http1-resp-feed on a 200 OK response head + body.
+(def- loop-http1-resp ((i i64) (raw str) (rctx h1/Http1RedirectCtx) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((p0 (h1/os-net-http1-resp-new nil nil t 65536 rctx))
+           (n (match (h1/os-net-http1-resp-feed p0 raw)
+                ((h1/Http1Complete _hd body _rxf _cand _dr _tr) (len body))
+                ((h1/Http1NeedMore _) 0)
+                ((h1/Http1HeadOnlyRedirect _ _ _) 0)
+                ((h1/Http1Error _ _) 0))))
+      (loop-http1-resp (fx- i 1) raw rctx (fx+ acc n)))))
+
+;; Collect batch timings for os-net-http1-resp-feed.
+(def- collect-http1-resp ((rem i64) (iters i64) (raw str) (rctx h1/Http1RedirectCtx)
+                          (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-http1-resp iters raw rctx 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-http1-resp (fx- rem 1) iters raw rctx (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark os-net-http1-resp-feed on 200 OK head + body framing (101 x 500 = 50,500 iters).
+(def- bench-http1-resp-feed () -> map !io
+  (let* ((raw (cat "HTTP/1.1 200 OK\r\n"
+                   "Content-Type: application/json\r\n"
+                   "Content-Length: 27\r\n"
+                   "Connection: close\r\n\r\n"
+                   "{\"status\":\"ok\",\"items\":42}\n"))
+         (rctx (h1/os-net-http1-redirect-ctx-none))
+         (warm (loop-http1-resp 2000 raw rctx 0))
+         (res (collect-http1-resp 101 500 raw rctx nil 0)))
+    (if (not (fx= warm 54000))
+      (error "unexpected checksum in http1-resp-feed warmup"))
+    (make-bench-entry "os_net_http1_resp_feed" "os-net-http1-resp-feed (200 OK)" "codec"
+                      101 500 (car res) 0.0 0.0 (cdr res))))
+
+;; Find first slot ID owned by dom with cap-kind in broker state.
+(def- find-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom) (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-slot-loop (cdr ks) slots dom kind)))))
+
+;; Run n iterations of NetBroker S0..S1 request admission (core/net-request + pipe/net-s1-name-gate).
+(def- loop-broker-admit ((i i64) (p0 pipe/NetPipeState) (caller cs/NetCaller) (sid i64)
+                         (req-url str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((cr (core/net-request (pipe/netpipestate-broker p0) caller sid req-url "GET" nil "" 0))
+           (h (abi/netoutcome-handle (cs/netcallresult-outcome cr)))
+           (st1 (cs/netcallresult-state cr))
+           (op (if (fx> h 0) (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h)) 0))
+           (p1 (pipe/net-pipe-with-broker p0 st1))
+           (s1 (if (fx> op 0) (pipe/net-s1-name-gate p1 op req-url) nil))
+           (ok (if (and (not (null s1)) (pipe/piperesult-ok s1)) 1 0)))
+      (loop-broker-admit (fx- i 1) p0 caller sid req-url (fx+ acc ok)))))
+
+;; Collect batch timings for NetBroker S0..S1 request and name-gate admission.
+(def- collect-broker-admit ((rem i64) (iters i64) (p0 pipe/NetPipeState) (caller cs/NetCaller)
+                            (sid i64) (req-url str) (samples (list f64)) (chk i64))
+  -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-broker-admit iters p0 caller sid req-url 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-broker-admit (fx- rem 1) iters p0 caller sid req-url (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark NetBroker + NetPipe S0..S1 request and name-gate admission (101 x 100 = 10,100 iters).
+(def- bench-broker-admit () -> map !io
+  (let* ((st (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil (cs/net-boot-prereqs-ok))
+               ((res/Ok s) s)
+               ((res/Err e) (error (cat "broker boot failed: " e)))))
+         (p0 (pipe/net-pipe-new st nil))
+         (caller (cs/make-netcaller 1 (prof/DOM-ALIEN-BROWSER) 1))
+         (sid (find-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st)
+                              (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (req-url "https://api.alienos.example/v1/status")
+         (warm (loop-broker-admit 500 p0 caller sid req-url 0))
+         (res (collect-broker-admit 101 100 p0 caller sid req-url nil 0)))
+    (if (not (fx= warm 500))
+      (error "unexpected checksum in broker-admit warmup"))
+    (make-bench-entry "net_broker_admit_s0_s1" "net-broker-admit (S0..S1)" "broker"
+                      101 100 (car res) 0.0 0.0 (cdr res))))
 
 ;; Split a string on ASCII spaces/tabs, dropping empty tokens.
 (def- split-ws-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
@@ -485,6 +577,9 @@
   (fx+ (fx+ (if (get z4 "meets_target") 1 0) (if (get z6 "meets_target") 1 0))
        (fx+ (if (get tx "meets_target") 1 0) (if (get dl "meets_target") 1 0))))
 
+;; Return the larger of two f64 values.
+(def- max-f64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
 ;; Render the complete responsive Light or Dark SVG chart from decoded benchmark JSON.
 (def- render-svg ((data map) (dark bool)) -> str
   (let* ((pal (theme-palette dark))
@@ -497,24 +592,26 @@
          (up (find-bench bs "os_net_url_parse" 0))
          (pv (find-bench bs "os_net_policy_validate" 0))
          (l2b (find-bench bs "l2l3_eth_build_pad_a33" 0))
-         (cmax1 (as-f64 (get up "p50_ns")))
-         (cmax2 (let ((v (as-f64 (get pv "p50_ns")))) (if (f64> v cmax1) v cmax1)))
-         (cmax (let ((v (as-f64 (get l2b "p50_ns")))) (if (f64> v cmax2) v cmax2)))
+         (h1b (find-bench bs "os_net_http1_resp_feed" 0))
+         (brk (find-bench bs "net_broker_admit_s0_s1" 0))
+         (cmax (max-f64 (max-f64 (as-f64 (get up "p50_ns")) (as-f64 (get pv "p50_ns")))
+                        (max-f64 (as-f64 (get l2b "p50_ns"))
+                                 (max-f64 (as-f64 (get h1b "p50_ns")) (as-f64 (get brk "p50_ns"))))))
          (passed (count-scalar-pass z4 z6 tx dl))
          (t1-ok (get fp "t1_size_tool_available"))
          (t1-txt (if t1-ok (fmt-kib (get fp "t1_demo_obj_text_bytes")) "n/a"))
          (t1-rw (if t1-ok (fmt-kib (fx+ (get fp "t1_demo_obj_data_bytes")
                                         (get fp "t1_demo_obj_bss_bytes"))) "n/a"))
-         (h 662))
+         (h 742))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h)
          "\" width=\"390\" height=\"" (str h)
          "\" role=\"img\" aria-label=\"AlienNet Native -O2 Benchmarks\">\n"
          "  <title>AlienNet Native -O2 Benchmarks</title>\n"
-         "  <desc>Measured native -O2 p50 and p99 latency for AlienNet scalar roots, URL parser, policy validator, L2/L3 A.3.3 Ethernet codec, and T0/T1 footprint.</desc>\n"
+         "  <desc>Measured native -O2 p50 and p99 latency for AlienNet scalar roots, URL parser, policy validator, L2/L3 A.3.3 Ethernet codec, HTTP/1.1 framing, NetBroker S0..S1 request and name-gate admission, and T0/T1 footprint.</desc>\n"
          "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
          (svg-rect 2 2 382 (fx- h 4) 10 (get pal "card") (get pal "border"))
          (svg-text 16 30 "18.0" "700" (get pal "ink") "" "AlienNet Native -O2 Benchmarks")
-         (svg-text 16 50 "13.5" "" (get pal "muted") "" "x86-64 p50 / p99 ns | >= 50k iters/root")
+         (svg-text 16 50 "13.5" "" (get pal "muted") "" "x86-64 p50 / p99 | >= 10k-400k iters")
          ;; Section 1: Scalar roots
          (svg-text 16 80 "16.5" "700" (get pal "ink") "" "Scalar Roots (Sec. 12 Targets)")
          (svg-text 16 99 "13.5" "" (get pal "muted") "" "Bars show p50 vs target | lower is better")
@@ -522,28 +619,30 @@
          (draw-scalar-row 164 "zone-v6 (<20 ns)" z6 pal)
          (draw-scalar-row 204 "tx-chunk-ok (<30 ns)" tx pal)
          (draw-scalar-row 244 "dial-allowed (<60 ns)" dl pal)
-         ;; Section 2: Parser, policy & L2/L3 codec
-         (svg-text 16 292 "16.5" "700" (get pal "ink") "" "Parser, Policy & L2/L3 Codec")
+         ;; Section 2: Parser, policy, HTTP/1.1, L2/L3 & NetBroker
+         (svg-text 16 292 "16.5" "700" (get pal "ink") "" "Parser, Codec, HTTP/1.1 & Broker")
          (svg-text 16 311 "13.5" "" (get pal "muted") "" "p50 / p99 latency | sqrt-scaled bars")
-         (draw-codec-row 336 "url-parse" up cmax pal)
-         (draw-codec-row 376 "policy-validate (t2h)" pv cmax pal)
-         (draw-codec-row 416 "l2l3-eth-build+pad" l2b cmax pal)
+         (draw-codec-row 336 "l2l3-eth-build+pad" l2b cmax pal)
+         (draw-codec-row 376 "url-parse" up cmax pal)
+         (draw-codec-row 416 "policy-validate (t2h)" pv cmax pal)
+         (draw-codec-row 456 "http1-resp-feed (200)" h1b cmax pal)
+         (draw-codec-row 496 "broker-admit (S0..S1)" brk cmax pal)
          ;; Section 3: T0 & T1 static footprint
-         (svg-text 16 464 "16.5" "700" (get pal "ink") "" "Static Footprint (T0 & T1)")
-         (svg-text 16 483 "13.5" "" (get pal "muted") "" "16 KiB A.6 static data design budget vs .o")
-         (svg-text 16 508 "14.5" "600" (get pal "muted") "" "T0 net code / data")
-         (svg-text 370 508 "14.5" "700" (get pal "pass") "end" "0 B / 0 B")
-         (svg-text 16 532 "14.5" "600" (get pal "muted") "" "T1 A.6 design budget")
-         (svg-text 370 532 "14.5" "700" (get pal "ink") "end" "16,384 B | 0 B crypto")
-         (svg-text 16 556 "14.5" "600" (get pal "muted") "" "T1 demo .o (.text)")
-         (svg-text 370 556 "14.5" "700" (get pal "ink") "end" t1-txt)
-         (svg-text 16 580 "14.5" "600" (get pal "muted") "" "T1 demo .o (.data+.bss)")
-         (svg-text 370 580 "14.5" "700" (get pal "ink") "end" t1-rw)
+         (svg-text 16 544 "16.5" "700" (get pal "ink") "" "Static Footprint (T0 & T1)")
+         (svg-text 16 563 "13.5" "" (get pal "muted") "" "16 KiB A.6 static data design budget vs .o")
+         (svg-text 16 588 "14.5" "600" (get pal "muted") "" "T0 net code / data")
+         (svg-text 370 588 "14.5" "700" (get pal "pass") "end" "0 B / 0 B")
+         (svg-text 16 612 "14.5" "600" (get pal "muted") "" "T1 A.6 design budget")
+         (svg-text 370 612 "14.5" "700" (get pal "ink") "end" "16,384 B | 0 B crypto")
+         (svg-text 16 636 "14.5" "600" (get pal "muted") "" "T1 demo .o (.text)")
+         (svg-text 370 636 "14.5" "700" (get pal "ink") "end" t1-txt)
+         (svg-text 16 660 "14.5" "600" (get pal "muted") "" "T1 demo .o (.data+.bss)")
+         (svg-text 370 660 "14.5" "700" (get pal "ink") "end" t1-rw)
          ;; Footer summary badge
-         (svg-rect 16 598 354 48 6 (get pal "badge_bg") (get pal "badge_border"))
-         (svg-text 193 618 "13.5" "700" (get pal "pass") "middle"
+         (svg-rect 16 678 354 48 6 (get pal "badge_bg") (get pal "badge_border"))
+         (svg-text 193 698 "13.5" "700" (get pal "pass") "middle"
                    (cat "Sec. 12 scalar roots: " (str passed) "/4 under target"))
-         (svg-text 193 636 "13.5" "700" (get pal "pass") "middle"
+         (svg-text 193 716 "13.5" "700" (get pal "pass") "middle"
                    "Data: bench/alien_os/aliennet_results.json")
          "</svg>\n")))
 
@@ -564,7 +663,7 @@
 (def- ascii-only-p ((s str)) -> bool
   (ascii-only-loop s 0 (len s)))
 
-;; Run all 7 microbenchmarks + T1 footprint and write JSON and Light/Dark SVGs.
+;; Run all 9 microbenchmarks + T1 footprint and write JSON and Light/Dark SVGs.
 (def- run-write () -> i64 (!fs-ro !fs !exec !io)
   (let* ((b-z4 (bench-zone-v4))
          (b-z6 (bench-zone-v6))
@@ -573,13 +672,15 @@
          (b-up (bench-url-parse))
          (b-pv (bench-policy-validate))
          (b-l2 (bench-l2l3-a33))
+         (b-h1 (bench-http1-resp-feed))
+         (b-br (bench-broker-admit))
          (fp (measure-t1-footprint))
          (report (map "schema" "aliennet_bench_v1"
                       "spec" "docs/ALIEN-OS-NETWORKING-DESIGN.md#12"
                       "optimization" "-O2"
                       "command" (REPRO-CMD)
                       "arch" "x86-64"
-                      "benchmarks" (vec b-z4 b-z6 b-tx b-dl b-up b-pv b-l2)
+                      "benchmarks" (vec b-z4 b-z6 b-tx b-dl b-up b-pv b-l2 b-h1 b-br)
                       "footprint" fp))
          (json-out (cat (json/encode-pretty report) "\n"))
          (svg-light (render-svg report nil))
@@ -594,13 +695,34 @@
     (print (cat "[WRITE] " (SVG-DARK-PATH)))
     0))
 
-;; Verify a benchmark entry has positive p50/p99 and >= 50,000 total iterations.
+;; Return the exact expected deterministic checksum for each of the 9 benchmark roots (0 if unknown).
+(def- expected-checksum ((id str)) -> i64
+  (cond
+    ((equal id "os_net_zone_v4") 603000)
+    ((equal id "os_net_zone_v6") 301500)
+    ((equal id "os_net_tx_chunk_ok") 201000)
+    ((equal id "os_net_dial_allowed_core") 201000)
+    ((equal id "os_net_url_parse") 50500)
+    ((equal id "os_net_policy_validate") 50500)
+    ((equal id "l2l3_eth_build_pad_a33") 3030000)
+    ((equal id "os_net_http1_resp_feed") 1363500)
+    ((equal id "net_broker_admit_s0_s1") 10100)
+    (t 0)))
+
+;; Verify a benchmark entry has positive p50/p99, exact non-zero checksum, and sufficient total
+;; iterations (>= 10,000 for broker group, >= 50,000 for scalar/codec groups).
 (def- check-entry ((e map)) -> nil
-  (let ((id (get e "id"))
-        (tot (get e "total_iters"))
-        (p50 (as-f64 (get e "p50_ns")))
-        (p99 (as-f64 (get e "p99_ns"))))
-    (if (fx< tot 50000) (error (cat "insufficient iterations for " id)))
+  (let* ((id (get e "id"))
+         (grp (get e "group"))
+         (min-it (if (equal grp "broker") 10000 50000))
+         (tot (get e "total_iters"))
+         (chk (get e "checksum"))
+         (want-chk (expected-checksum id))
+         (p50 (as-f64 (get e "p50_ns")))
+         (p99 (as-f64 (get e "p99_ns"))))
+    (if (fx< tot min-it) (error (cat "insufficient iterations for " id)))
+    (if (not (and (fx> want-chk 0) (fx= chk want-chk)))
+      (error (cat "unexpected checksum for " id)))
     (if (not (and (f64> p50 0.0) (f64> p99 0.0)))
       (error (cat "non-positive latency for " id)))
     nil))
@@ -623,8 +745,8 @@
          (want-dark (render-svg data t)))
     (if (not (equal (get data "schema") "aliennet_bench_v1"))
       (error "unexpected schema in aliennet_results.json"))
-    (if (not (fx= (len bs) 7))
-      (error "expected 7 benchmark entries in aliennet_results.json"))
+    (if (not (fx= (len bs) 9))
+      (error "expected 9 benchmark entries in aliennet_results.json"))
     (check-entries-loop bs 0)
     (if (not (and (ascii-only-p raw-json) (ascii-only-p raw-light) (ascii-only-p raw-dark)))
       (error "non-ASCII bytes found in AlienNet benchmark artifacts"))
@@ -632,7 +754,7 @@
       (error "docs/assets/bench-aliennet-light.svg is stale vs aliennet_results.json"))
     (if (not (equal raw-dark want-dark))
       (error "docs/assets/bench-aliennet-dark.svg is stale vs aliennet_results.json"))
-    (print "[PASS] aliennet_bench --check: JSON valid (7 roots, >= 50k iters), Light & Dark SVGs fresh and ASCII-clean")
+    (print "[PASS] aliennet_bench --check: JSON valid (9 roots, >= 10k-400k iters), Light & Dark SVGs fresh and ASCII-clean")
     0))
 
 ;; CLI entrypoint supporting --write and --check.
