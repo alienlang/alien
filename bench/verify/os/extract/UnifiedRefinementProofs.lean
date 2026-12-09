@@ -1160,15 +1160,15 @@ theorem upt_lookup_rejects_write_on_ro (pt : Slice) (va need_w e : W)
     · have hnb : (need_w != (0 : W)) = true := bne_iff_ne.mpr hneed
       simp only [hnb, hro, beq_self_eq_true, Bool.and_true, ↓reduceIte]
 
-/-- `cap_grant` fails closed on short capability tables (`caps.len < 8192`) or out-of-range route fields. -/
+/-- `cap_grant` fails closed on short capability tables (`caps.len < 16384`) or out-of-range route fields. -/
 theorem cap_grant_short_or_bad_route_fails (caps objs : Slice) (route mask : W)
-    (hbad : BitVec.slt caps.len (8192 : W) = true ∨
-            BitVec.ult (15 : W) (route &&& (255 : W)) = true ∨
+    (hbad : BitVec.slt caps.len (16384 : W) = true ∨
+            BitVec.ult (31 : W) (route &&& (255 : W)) = true ∨
             BitVec.ult (15 : W) ((route >>> 8) &&& (255 : W)) = true ∨
             BitVec.ult (15 : W) ((route >>> 16) &&& (255 : W)) = true) :
     cap_grant caps objs route mask = some ((-1 : W), caps) := by
   unfold cap_grant; dsimp only
-  by_cases hlen : BitVec.slt caps.len (8192 : W) = true
+  by_cases hlen : BitVec.slt caps.len (16384 : W) = true
   · simp only [hlen, ↓reduceIte]
   · rcases hbad with h1 | h2 | h3 | h4
     · exact absurd h1 hlen
@@ -1195,6 +1195,7 @@ theorem cap_grant_attenuates_and_strips_grant (caps objs caps' : Slice) (route m
         rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨cep, _, hgrant⟩
         rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨cur, _, hgrant⟩
         rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨sr, _, hgrant⟩
+        rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨prev, _, hgrant⟩
         split at hgrant
         · cases hgrant; exact absurd rfl hok
         · rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨c1, _, hgrant⟩
@@ -1213,6 +1214,100 @@ theorem cap_grant_attenuates_and_strips_grant (caps objs caps' : Slice) (route m
             have h33 : ∀ k : Fin 64, ((-33 : W).getLsbD k.val && (32 : W).getLsbD k.val) = false := by decide
             have hk := h33 ⟨i, hi⟩
             cases h1 : ((-33 : W).getLsbD i) <;> cases h2 : ((32 : W).getLsbD i) <;> simp_all
+
+/-- Monotonic destination `slot-epoch` (zero ABA reset): whenever `cap_grant` succeeds (`r ≠ -1`),
+the destination slot's prior epoch `prev` satisfies `0 ≤ prev < 2147483646`, and the resulting table
+`caps'` stores `prev + 1` at the destination `slot-epoch` field (offset 20, width 4). -/
+theorem cap_grant_slot_epoch_monotonic (caps objs caps' : Slice) (route mask r : W)
+    (hgrant : cap_grant caps objs route mask = some (r, caps'))
+    (hok : r ≠ (-1 : W)) :
+    let doff := ((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5))
+    ∃ prev : W,
+      caps.load doff 20 4 = some prev ∧
+      (0 : Int) ≤ prev.toInt ∧ prev.toInt < 2147483646 ∧
+      caps'.load doff 20 4 = some (prev + (1 : W)) := by
+  unfold cap_grant at hgrant; dsimp only at hgrant
+  split at hgrant
+  · cases hgrant; exact absurd rfl hok
+  · split at hgrant
+    · cases hgrant; exact absurd rfl hok
+    · rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨fl, _, hgrant⟩
+      split at hgrant
+      · cases hgrant; exact absurd rfl hok
+      · rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨oid, _, hgrant⟩
+        rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨cep, _, hgrant⟩
+        rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨cur, _, hgrant⟩
+        rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨sr, _, hgrant⟩
+        rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨prev, hprev, hgrant⟩
+        split at hgrant
+        · cases hgrant; exact absurd rfl hok
+        · rename_i hcond
+          rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨c1, _, hgrant⟩
+          rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨c2, _, hgrant⟩
+          rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨c3, _, hgrant⟩
+          rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨c4, hc4, hgrant⟩
+          rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨c5, hc5, hgrant⟩
+          rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨c6, hc6, hgrant⟩
+          cases hgrant
+          have hnot_neg : BitVec.slt prev (0 : W) = false := by
+            cases h : BitVec.slt prev (0 : W)
+            · rfl
+            · exact absurd (by simp only [h, Bool.true_or, Bool.or_true]) hcond
+          have hnot_sat : BitVec.sle (2147483646 : W) prev = false := by
+            cases h : BitVec.sle (2147483646 : W) prev
+            · rfl
+            · exact absurd (by simp only [h, Bool.or_true]) hcond
+          have hge0 : (0 : Int) ≤ prev.toInt := by
+            have := (slt_eq_false_iff prev (0 : W)).mp hnot_neg; simpa using this
+          have hltmax : prev.toInt < 2147483646 := by
+            have := (sle_eq_false_iff (2147483646 : W) prev).mp hnot_sat; simpa using this
+          refine ⟨prev, hprev, hge0, hltmax, ?_⟩
+          rcases store_eq_some.mp hc4 with ⟨⟨hir4, hfit4⟩, rfl⟩
+          rcases store_eq_some.mp hc5 with ⟨_, rfl⟩
+          rcases store_eq_some.mp hc6 with ⟨_, rfl⟩
+          unfold Slice.load
+          have hir6 : inRange (Slice.mk c3.len (wrLE (wrLE (wrLE c3.mem (((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5)).toNat + 20) (prev + (1 : W)).toNat 4) (((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5)).toNat + 24) (1 : W).toNat 2) (((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5)).toNat + 26) (1 : W).toNat 2)) ((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5)) (20 + 4) = true := by
+            exact hir4
+          simp only [hir6, ↓reduceIte, Option.some.injEq]
+          rw [rdLE_wrLE_disj _ _ _ _ _ _ (by omega),
+              rdLE_wrLE_disj _ _ _ _ _ _ (by omega),
+              rdLE_wrLE_self]
+          have hlt32 : (prev + (1 : W)).toNat < 2 ^ (8 * 4) := by
+            rcases hfit4 with h8 | hlt
+            · omega
+            · exact hlt
+          rw [Nat.mod_eq_of_lt hlt32, BitVec.ofNat_toNat]
+          rfl
+
+/-- Saturated or negative destination `slot-epoch` fails closed: when `prev < 0` or `prev ≥ 2147483646`,
+`cap_grant` cannot succeed and always returns `(-1, caps)` without mutating `caps`. -/
+theorem cap_grant_saturated_slot_epoch_fails_closed (caps objs caps' : Slice) (route mask r : W)
+    (prev : W)
+    (hprev : caps.load ((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5)) 20 4 = some prev)
+    (hbad : prev.toInt < 0 ∨ 2147483646 ≤ prev.toInt)
+    (hgrant : cap_grant caps objs route mask = some (r, caps')) :
+    r = (-1 : W) ∧ caps' = caps := by
+  unfold cap_grant at hgrant; dsimp only at hgrant
+  split at hgrant
+  · cases hgrant; exact ⟨rfl, rfl⟩
+  · split at hgrant
+    · cases hgrant; exact ⟨rfl, rfl⟩
+    · rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨fl, _, hgrant⟩
+      split at hgrant
+      · cases hgrant; exact ⟨rfl, rfl⟩
+      · rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨oid, _, hgrant⟩
+        rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨cep, _, hgrant⟩
+        rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨cur, _, hgrant⟩
+        rw [option_bind_eq_some] at hgrant; rcases hgrant with ⟨sr, _, hgrant⟩
+        rw [hprev] at hgrant; dsimp only [Option.bind] at hgrant
+        have hflag : (BitVec.slt prev (0 : W) || BitVec.sle (2147483646 : W) prev) = true := by
+          rcases hbad with hlt | hge
+          · have h1 : BitVec.slt prev (0 : W) = true := (slt_eq_true_iff prev (0 : W)).mpr (by simpa using hlt)
+            exact Bool.or_eq_true_iff.mpr (Or.inl h1)
+          · have h2 : BitVec.sle (2147483646 : W) prev = true := (sle_eq_true_iff (2147483646 : W) prev).mpr (by simpa using hge)
+            exact Bool.or_eq_true_iff.mpr (Or.inr h2)
+        simp only [hflag, Bool.or_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hgrant
+        exact ⟨hgrant.1.symm, hgrant.2.symm⟩
 
 /-- `ipc_take` fails closed without mutating `ring` or `out` when `ring.len < 16` or `out.len < 24`. -/
 theorem ipc_take_short_bufs_fail_closed (ring out : Slice)

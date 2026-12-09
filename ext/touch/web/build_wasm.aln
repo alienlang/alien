@@ -425,7 +425,7 @@
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "39d3d0bf62d8a4786307bf5d2d5e8ad5693c3deb3503d099af2d8fd2796a1499")
         (tuple "am_reconcile.c" "4eea2976c64a275083e8e956783d49ff932a63f4fc39ea7fd70f76b3330e7f78")
-        (tuple "am_vm.c" "21e8dec0f1e83a8d6310af753e10ea13e92ff326bba15f45c18f419933817cf7")
+        (tuple "am_vm.c" "634662cf30c778f8d79cb3c5685b2f3c52d7b62d6f6c905df18e17d830860486")
         (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")
         (tuple "am_reload.c" "7f74d80a9f5780dc540a1dbe0df7cbfab105c5668c509bb3e316074d6ef5e629")))
 
