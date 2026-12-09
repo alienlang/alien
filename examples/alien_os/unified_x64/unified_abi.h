@@ -29,7 +29,14 @@
 #define SYS_IRQ_WAIT 17        /* (irq_cap) block until an interrupt is pending -> pending count consumed */
 #define SYS_DOMAIN_SPAWN_ELF 18 /* (spawn_cap, sector, byte_len, cap_mask) load an ELF64 from VirtIO-Blk -> dom */
 #define SYS_BLK_IO 19          /* (dev_cap, op, arg, va) VirtIO block or net I/O on a pinned DMA page */
-#define SYS_COUNT 20
+#define SYS_CAP32_OP 20        /* Capstone Cap32 / consent-ticket / SpaceEpoch control */
+#define SYS_GPU_COMMIT 21      /* (gpu_cap, band, rect_xy, rect_wh, buf_va) -> i64 */
+#define SYS_INP_RECV 22        /* (inp_cap, out_va, flags) -> i64 */
+#define SYS_DOM_IDENT 23       /* (out_va) -> i64 */
+#define SYS_FLOOR_OP 24        /* (floor_cap, op) -> (RAX: i64, RDX: OutcomeCode) */
+#define SYS_DOMAIN_SPAWN_CERT 25 /* (spawn_cap, dom_id) -> (slot_idx << 52) | dom_gen */
+#define SYS_SVC_READY 26       /* (dep_obs_va, store_gen) -> ready_ver */
+#define SYS_COUNT 27
 
 /* ---- SYS_BLK_IO operations (the capability's object selects the block or net device) ---- */
 #define BLK_OP_READ 0     /* arg = sector: read 4 KiB into the pinned page at va (asynchronous) */
@@ -38,6 +45,10 @@
 #define NET_OP_RX_POST 3  /* arg = buffer bytes (1526..4096): post the pinned page as the receive buffer */
 #define NET_OP_TX 4       /* arg = bytes (26..1526: 12-byte virtio_net_hdr + frame): transmit the pinned page */
 #define NET_OP_RX_POLL 5  /* -> received bytes (header + frame) or AOS_EAGAIN */
+#define BLK_OP_FLUSH 6    /* VirtIO-Blk flush (fdatasync) */
+#define NET_OP_TX_IDX 7   /* Capstone kernel-pool NIC TX slot submission */
+#define NET_OP_RX_IDX 8   /* Capstone kernel-pool NIC RX slot submission */
+#define BLK_OP_INIT 9     /* Capstone post-reset VirtIO-Blk bring-up + VIRTIO_BLK_F_FLUSH */
 
 /* ---- Errors ---- */
 #define AOS_EPERM -1
@@ -50,6 +61,8 @@
 #define AOS_ENOEXEC -8
 #define AOS_EIO -5
 #define AOS_ERR_MOVED -116 /* linear page already moved away (tombstone) */
+#define AOS_ESTALE -117    /* dead/respawned dom_gen, stale ticket, or epoch drift */
+#define AOS_EREVOKED -118  /* burned/revoked Cap32 or expired/cancelled ticket */
 
 /* ---- Capability rights (CapSlot.rights) ---- */
 #define AOS_R_USE 1
@@ -71,7 +84,10 @@
 #define CAP_SELF 8   /* own endpoint: RECV */
 #define CAP_PARENT 9 /* parent (or shell-chosen peer) endpoint: SEND */
 #define CAP_CHILD 10 /* last spawned child: SEND | KILL */
-#define CAP_SLOTS 16
+#define CAP_GPU 11   /* VirtIO-GPU 2D capability (display TCB) */
+#define CAP_INP 12   /* VirtIO-Input capability (display TCB) */
+#define CAP_FLOOR 13 /* FloorPort anti-rollback capability (init) */
+#define CAP_SLOTS 32
 
 /* ---- Feature bits passed in R9 at entry ---- */
 #define AOS_HW_AVX 1
