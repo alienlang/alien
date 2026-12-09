@@ -81,7 +81,10 @@
                         (log-sc (fx* (fx/ (fx+ (ad/meta32 p 44) 31) 32) 36)))
                    (max2 n0 (max2 attn log-sc)))
                  n0))
-           (n2 (if (fx= kind 2) (max2 n1 (fx* 4 (max2 (ad/meta32 p 152) 400))) n1))
+           (n2 (if (fx= kind 2)
+                 (let ((fft (max2 (ad/meta32 p 152) 400)) (cch (max2 (ad/meta32 p 44) (ad/meta32 p 148))))
+                   (max2 n1 (max2 (fx* 4 fft) (fx* 12 cch))))
+                 n1))
            (n3 (if (fx= kind 3) (vad-conv-scratch p 0 (max2 n2 (fx* 4 (max2 (ad/meta32 p 104) 256)))) n2)))
       (ad/align-up n3 64)))
 
@@ -242,8 +245,9 @@
            (if (or (not (fx= (fxand fl -5) 0)) (not (fx= n (if bias 4 3))) (not (ints-zero-from pl o 0))
                    (not (fx= f0 0)) (not (fx= f1 0)) (not (view-tensor-p pl (voff v0 (op-v pl o 0)))))
              nil
-             (let* ((ti (tensor-view-info pl (voff v0 (op-v pl o 0)) ts)) (dt (at ti 0)) (k (at ti 2)) (nr (at ti 3)))
+             (let* ((ti (tensor-view-info pl (voff v0 (op-v pl o 0)) ts)) (dt (at ti 0)) (lay (at ti 1)) (k (at ti 2)) (nr (at ti 3)) (whole (fx= (at ti 4) 1)))
                (if (or (fx< k 1) (fx> k (meta-max-k p)) (fx< nr 1) (fx> nr (meta-max-n p))
+                       (and (not whole) (not (and (fx= lay 0) (or (fx= dt 0) (fx= dt 1)))))
                        (and bias (not (f32-vec-ten-p pl v0 (op-v pl o 3) ts nr))))
                  nil
                  (let* ((irep (cond ((or (fx= dt 0) (fx= dt 1)) 1) ((or (fx= dt 2) (fx= dt 8)) 5) (t 6)))
@@ -526,10 +530,34 @@
         (t (let ((e (fx+ off sp)))
              (if (or (fx>= e (ad/value-limit)) (fx> rb (fx- (fx- (ad/value-limit) 1) e))) -1 (fx+ e rb)))))))
 
-  ;; Whether two buffer views share any byte at (rows-a, rows-b).
+  ;; Split an equal-stride view into 1 or 2 (list rlo rhi clo chi) rectangles on the stride grid.
+  (def- split-view-rects ((off i64) (st i64) (rb i64) (rows i64)) -> (list (list i64))
+    (let ((r0 (fx/ off st)) (c0 (fxmod off st)))
+      (if (fx<= (fx+ c0 rb) st)
+        (list (list r0 (fx+ r0 rows) c0 (fx+ c0 rb)))
+        (list (list r0 (fx+ r0 rows) c0 st)
+              (list (fx+ r0 1) (fx+ (fx+ r0 1) rows) 0 (fx- (fx+ c0 rb) st))))))
+
+  ;; Whether any rectangle in ra overlaps any rectangle in rb.
+  (def- rects-overlap-p ((ra (list (list i64))) (rb (list (list i64)))) -> bool
+    (cond
+      ((null ra) nil)
+      ((rect-overlaps-any (car ra) rb) t)
+      (t (rects-overlap-p (cdr ra) rb))))
+
+  ;; Whether one rectangle (r0 r1 c0 c1) overlaps any rectangle in bs.
+  (def- rect-overlaps-any ((a (list i64)) (bs (list (list i64)))) -> bool
+    (if (null bs)
+      nil
+      (let ((b (car bs)))
+        (if (and (fx< (at a 0) (at b 1)) (fx< (at b 0) (at a 1)) (fx< (at a 2) (at b 3)) (fx< (at b 2) (at a 3)))
+          t
+          (rect-overlaps-any a (cdr bs))))))
+
+  ;; Whether two buffer views share any byte at (rows-a, rows-b) (exact 2D stride grid when strides match).
   (def- view-overlap-p ((oa i64) (sa i64) (rba i64) (ra i64) (ob i64) (sb i64) (rbb i64) (rb-rows i64)) -> bool
-    (if (and (fx= sa sb) (not (fx= sa 0)) (fx<= (fx+ oa rba) sa) (fx<= (fx+ ob rbb) sb))
-      (and (fx< oa (fx+ ob rbb)) (fx< ob (fx+ oa rba)))
+    (if (and (fx= sa sb) (not (fx= sa 0)))
+      (rects-overlap-p (split-view-rects oa sa rba ra) (split-view-rects ob sb rbb rb-rows))
       (let ((ea (view-end-at oa sa rba ra)) (eb (view-end-at ob sb rbb rb-rows)))
         (and (fx< oa eb) (fx< ob ea)))))
 
@@ -830,26 +858,73 @@
   (def- find-role-buf ((bufs (pvec BufSt)) (b i64) (nb i64) (role i64)) -> i64
     (cond ((fx>= b nb) -1) ((fx= (bufst-role (pvec-ref bufs b)) role) b) (t (find-role-buf bufs (fx+ b 1) nb role))))
 
-  ;; Collect written spans on target-buf from vused bit 2; returns (ok . spans), ok=nil if any strided multi-row write has holes.
-  (def- role-view-spans ((vid i64) (nv i64) (tbuf i64) (pl str) (v0 i64) (pm i64) (vused (map i64 i64)) (acc (list Span))) -> (pair bool (list Span))
+  ;; Collect all (list r0 r1 c0 c1) rectangles of views targeting buffer b matching mask-bit in vused.
+  (def- collect-buf-rects ((vid i64) (nv i64) (b i64) (st i64) (mask-bit i64) (pl str) (v0 i64) (pm i64)
+                           (vused (map i64 i64)) (acc (list (list i64)))) -> (list (list i64))
     (cond
-      ((fx>= vid nv) (cons t acc))
+      ((fx>= vid nv) acc)
+      ((fx= (fxand (get-or vused vid 0) mask-bit) 0) (collect-buf-rects (fx+ vid 1) nv b st mask-bit pl v0 pm vused acc))
+      (t (let ((v (voff v0 vid)))
+           (if (or (view-tensor-p pl v) (not (fx= (ad/u32 pl v) b)))
+             (collect-buf-rects (fx+ vid 1) nv b st mask-bit pl v0 pm vused acc)
+             (let ((off (ad/u64-at pl (fx+ v 8))) (rb (ad/u32 pl (fx+ v 20))) (rr (view-rows pl v pm)))
+               (collect-buf-rects (fx+ vid 1) nv b st mask-bit pl v0 pm vused
+                                  (append (split-view-rects off st rb (cdr rr)) acc))))))))
+
+  ;; Step one sweep band at cur-row over rects: returns (next-row . active-col-spans).
+  (def- sweep-band ((rs (list (list i64))) (cur i64) (next i64) (cols (list Span))) -> (pair i64 (list Span))
+    (if (null rs)
+      (cons next cols)
+      (let* ((r (car rs)) (r0 (at r 0)) (r1 (at r 1))
+             (n1 (if (and (fx> r0 cur) (fx< r0 next)) r0 next))
+             (active (and (fx<= r0 cur) (fx> r1 cur)))
+             (n2 (if (and active (fx< r1 n1)) r1 n1))
+             (c1 (if active (cons (make-span (at r 2) (at r 3) 0) cols) cols)))
+        (sweep-band (cdr rs) cur n2 c1))))
+
+  ;; Sweep row bands from cur-row to end-row checking column coverage on each band.
+  (def- sweep-rows ((rs (list (list i64))) (cur i64) (full-rows i64) (end-row i64) (st i64) (tail i64)) -> bool
+    (if (fx>= cur end-row)
+      t
+      (let* ((lim (if (fx< cur full-rows) full-rows end-row))
+             (band (sweep-band rs cur lim nil))
+             (need (if (fx< cur full-rows) st tail)))
+        (if (spans-cover-p (cdr band) need)
+          (sweep-rows rs (car band) full-rows end-row st tail)
+          nil))))
+
+  ;; Exact 2D sweep-line coverage of [0, target-end) by equal-stride views of buffer b matching mask-bit.
+  (def- check-strided-cover ((b i64) (st i64) (target-end i64) (mask-bit i64) (nv i64) (pl str) (v0 i64) (pm i64)
+                             (vused (map i64 i64))) -> bool
+    (cond
+      ((fx= target-end 0) t)
+      ((fx= st 0) nil)
+      (t (let* ((full-rows (fx/ target-end st)) (tail (fxmod target-end st))
+                (end-row (fx+ full-rows (if (fx> tail 0) 1 0)))
+                (rs (collect-buf-rects 0 nv b st mask-bit pl v0 pm vused nil)))
+           (sweep-rows rs 0 full-rows end-row st tail)))))
+
+  ;; Collect flat written spans on target-buf from vused bit 2 (when target-buf has no subrow strided writes).
+  (def- role-view-spans ((vid i64) (nv i64) (tbuf i64) (pl str) (v0 i64) (pm i64) (vused (map i64 i64)) (acc (list Span))) -> (list Span)
+    (cond
+      ((fx>= vid nv) acc)
       ((fx= (fxand (get-or vused vid 0) 2) 0) (role-view-spans (fx+ vid 1) nv tbuf pl v0 pm vused acc))
       (t (let ((v (voff v0 vid)))
            (if (or (view-tensor-p pl v) (not (fx= (ad/u32 pl v) tbuf)))
              (role-view-spans (fx+ vid 1) nv tbuf pl v0 pm vused acc)
              (let ((off (ad/u64-at pl (fx+ v 8))) (st (ad/u32 pl (fx+ v 16))) (rb (ad/u32 pl (fx+ v 20))) (rr (view-rows pl v pm)))
-               (if (and (fx> (cdr rr) 1) (fx< rb st))
-                 (cons nil nil)
-                 (role-view-spans (fx+ vid 1) nv tbuf pl v0 pm vused (cons (make-span off (view-end-at off st rb (cdr rr)) 0) acc)))))))))
+               (role-view-spans (fx+ vid 1) nv tbuf pl v0 pm vused
+                                (cons (make-span off (view-end-at off st rb (cdr rr)) 0) acc))))))))
 
-  ;; Check complete write of a view-written output role in one program (rejecting strided holes).
+  ;; Check complete write of a view-written output role in one program (exact 2D coverage for strided writes).
   (def- check-role-written ((role i64) (nv i64) (pl str) (v0 i64) (mp str) (pm i64) (st ProgSt) (nb i64)) -> bool
     (let ((tb (find-role-buf (progst-bufs st) 0 nb role)))
       (if (fx< tb 0)
         nil
-        (let ((r (role-view-spans 0 nv tb pl v0 pm (progst-vused st) nil)))
-          (and (car r) (spans-cover-p (cdr r) (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 tb) 16)))))))))
+        (let ((bsize (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 tb) 16)))) (bs (pvec-ref (progst-bufs st) tb)))
+          (if (bufst-subrow bs)
+            (check-strided-cover tb (bufst-stride bs) bsize 2 nv pl v0 pm (progst-vused st))
+            (spans-cover-p (role-view-spans 0 nv tb pl v0 pm (progst-vused st) nil) bsize))))))
 
   ;; Predicate 4: pairwise non-overlap of buffers whose live intervals intersect in this program.
   (def- check-live-overlap ((a i64) (nb i64) (first i64) (last i64) (mp str) (bufs (pvec BufSt))) -> ac/Verdict
@@ -907,31 +982,22 @@
           (ac/v-bad 132 b)
           (check-buf-strides (fx+ b 1) nb bufs)))))
 
-  ;; Single O(nv) pass collecting canonical spans (tag = buf id) for all used non-persistent buffer views.
-  (def- collect-canon-spans ((vid i64) (nv i64) (prog i64) (pl str) (v0 i64) (pm i64) (st ProgSt) (acc (list Span)))
-    -> (pair ac/Verdict (list Span))
+  ;; Single O(nv) pass collecting canonical spans (tag = buf id) for non-subrow used non-persistent buffer views.
+  (def- collect-canon-spans ((vid i64) (nv i64) (prog i64) (pl str) (v0 i64) (pm i64) (st ProgSt) (acc (list Span))) -> (list Span)
     (cond
-      ((fx>= vid nv) (cons (ac/v-ok) acc))
+      ((fx>= vid nv) acc)
       ((fx= (fxand (get-or (progst-vused st) vid 0) 1) 0)
        (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st acc))
       (t (let ((v (voff v0 vid)))
            (if (view-tensor-p pl v)
              (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st acc)
              (let* ((b (ad/u32 pl v)) (bs (pvec-ref (progst-bufs st) b)))
-               (if (or (not (fx= (bufst-role bs) 0)) (fx< (bufst-first-op bs) 0) (fx= (bufst-stride bs) 0) (fx= (bufst-prog-end bs) 0))
+               (if (or (not (fx= (bufst-role bs) 0)) (fx< (bufst-first-op bs) 0) (fx= (bufst-stride bs) 0)
+                       (fx= (bufst-prog-end bs) 0) (bufst-subrow bs))
                  (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st acc)
                  (let ((off (ad/u64-at pl (fx+ v 8))) (st0 (ad/u32 pl (fx+ v 16))) (rb (ad/u32 pl (fx+ v 20))) (rr (view-rows pl v pm)))
-                   (cond
-                     ((fx= prog 1)
-                      (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st (cons (make-span off (fx+ off rb) b) acc)))
-                     ((not (bufst-subrow bs))
-                      (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st (cons (make-span off (view-end-at off st0 rb (cdr rr)) b) acc)))
-                     ((not (fx= (fxmod (bufst-prog-end bs) st0) 0)) (cons (ac/v-bad 132 b) acc))
-                     (t (let ((need-rows (fx/ (bufst-prog-end bs) st0)))
-                          (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st
-                                               (if (and (fx< off st0) (fx= (cdr rr) need-rows))
-                                                 (cons (make-span off (fx+ off rb) b) acc)
-                                                 acc)))))))))))))
+                   (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st
+                                        (cons (make-span off (if (fx= prog 1) (fx+ off rb) (view-end-at off st0 rb (cdr rr))) b) acc))))))))))
 
   ;; Drop spans with tag < b.
   (def- drop-below-tag ((xs (list Span)) (b i64)) -> (list Span)
@@ -944,27 +1010,38 @@
       ((fx> (span-lo (car xs)) reach) (cons nil xs))
       (t (check-tag-cover (cdr xs) b (max2 reach (span-hi (car xs))) target))))
 
-  ;; Walk buffers b .. nb - 1 against tag-sorted canonical spans in one pass.
+  ;; Walk non-subrow buffers b .. nb - 1 against tag-sorted canonical spans in one pass.
   (def- verify-canon-bufs ((b i64) (nb i64) (prog i64) (bufs (pvec BufSt)) (xs (list Span))) -> ac/Verdict
     (if (fx>= b nb)
       (ac/v-ok)
       (let ((bs (pvec-ref bufs b)))
-        (if (or (not (fx= (bufst-role bs) 0)) (fx< (bufst-first-op bs) 0) (fx= (bufst-stride bs) 0) (fx= (bufst-prog-end bs) 0))
+        (if (or (not (fx= (bufst-role bs) 0)) (fx< (bufst-first-op bs) 0) (fx= (bufst-stride bs) 0)
+                (fx= (bufst-prog-end bs) 0) (bufst-subrow bs))
           (verify-canon-bufs (fx+ b 1) nb prog bufs xs)
           (let* ((xs1 (drop-below-tag xs b))
-                 (target (if (or (fx= prog 1) (bufst-subrow bs)) (bufst-stride bs) (bufst-prog-end bs)))
+                 (target (if (fx= prog 1) (bufst-stride bs) (bufst-prog-end bs)))
                  (r (check-tag-cover xs1 b 0 target)))
             (if (car r) (verify-canon-bufs (fx+ b 1) nb prog bufs (cdr r)) (ac/v-bad 132 b)))))))
+
+  ;; Check exact 2D sweep-line coverage for non-STEP buffers with sub-row strided views.
+  (def- verify-subrow-bufs ((b i64) (nb i64) (nv i64) (pl str) (v0 i64) (pm i64) (st ProgSt)) -> ac/Verdict
+    (if (fx>= b nb)
+      (ac/v-ok)
+      (let ((bs (pvec-ref (progst-bufs st) b)))
+        (if (and (fx= (bufst-role bs) 0) (fx>= (bufst-first-op bs) 0) (bufst-subrow bs))
+          (if (check-strided-cover b (bufst-stride bs) (bufst-prog-end bs) 1 nv pl v0 pm (progst-vused st))
+            (verify-subrow-bufs (fx+ b 1) nb nv pl v0 pm st)
+            (ac/v-bad 132 b))
+          (verify-subrow-bufs (fx+ b 1) nb nv pl v0 pm st)))))
 
   ;; One-pass O(nv log nv) canonical-views check for all non-persistent buffers in current program.
   (def- check-canonical-prog ((nb i64) (nv i64) (prog i64) (pl str) (v0 i64) (pm i64) (st ProgSt)) -> ac/Verdict
     (let ((sv (check-buf-strides 0 nb (progst-bufs st))))
       (if (not (ac/v-ok-p sv))
         sv
-        (let ((cr (collect-canon-spans 0 nv prog pl v0 pm st nil)))
-          (if (not (ac/v-ok-p (car cr)))
-            (car cr)
-            (verify-canon-bufs 0 nb prog (progst-bufs st) (sort-spans-tag (cdr cr))))))))
+        (let* ((spans (sort-spans-tag (collect-canon-spans 0 nv prog pl v0 pm st nil)))
+               (v1 (verify-canon-bufs 0 nb prog (progst-bufs st) spans)))
+          (if (ac/v-ok-p v1) (verify-subrow-bufs 0 nb nv pl v0 pm st) v1)))))
 
   ;; Reset per-program fields of every buffer entry, keeping global_max_end, used_ever and role.
   (def- reset-prog-bufs ((b i64) (nb i64) (bufs (pvec BufSt))) -> (pvec BufSt)
