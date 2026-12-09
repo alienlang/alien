@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 144 fns, 0 structs | 8 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -11,6 +11,7 @@ def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -1092,6 +1093,25 @@ def xa_air_m4b_data_bclos(refs, tbl, acc):
 def xa_air_m4b_data_z(lbl, n, acc):
     return xa_asm(acc, label(lbl), zero_bytes(n))
 
+# True when the kept runtime routine set `rt-names` retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+def xa_air_m4b_rt_shani_needed_p(rt_names):
+    return (
+        al_bool((not (xa_sb_has_p("rt_w1d_sha256_block", rt_names) is None))) or
+        (
+            al_bool((not (xa_sb_has_p("rt_w1d_sha_update", rt_names) is None))) or
+            (
+                al_bool((not (xa_sb_has_p("rt_sha256_raw", rt_names) is None))) or
+                (
+                    al_bool((not (xa_sb_has_p("rt_hmac_sha256_raw", rt_names) is None))) or
+                    (
+                        al_bool((not (xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names) is None))) or
+                        al_bool((not (xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names) is None)))
+                    )
+                )
+            )
+        )
+    )
+
 # Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 def xa_air_m4b_rt_data_scalars(acc):
     __th_1 = acc
@@ -1261,7 +1281,7 @@ def xa_air_m4b_rt_jsym_ents(syms, idx, acc):
 # AIR x86-64 JIT) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 def xa_air_m4b_rt_symtab_onto(jit_syms, acc):
     if (jit_syms is None):
-        return xa_asm(acc, label("rt_jit_symtab"), quad_data(0), quad_data(0))
+        return xa_asm(acc, align8(), label("rt_jit_symtab"), quad_data(0), quad_data(0))
     else:
         acc1 = xa_asm(acc, label("rt_js_arch"), ascii("__xa_arch_x64_air"), zero_bytes(1), align8())
         __th_1 = acc1
@@ -1285,6 +1305,106 @@ def xa_air_m4b_collect_data_lbls(xs, tbl):
             return xa_air_m4b_collect_data_lbls(tail(xs), xa_lbl_put(nth(1, f), True, tbl))
         else:
             return xa_air_m4b_collect_data_lbls(tail(xs), tbl)
+
+# Collect target label names from a packed chunk's deferred relocation list `rels` into map `m`.
+# local
+def xa_air_m4b_collect_rels_lbls(rels, m):
+    if (rels is None):
+        return m
+    else:
+        lbl = head(tail(head(rels)))
+        return xa_air_m4b_collect_rels_lbls(tail(rels), (xa_sb_put(lbl, True, m) if stringp(lbl) else m))
+
+# Collect all label names referenced by streaming x86-64 code accumulator `codeacc` into map `m`.
+def xa_air_m4b_collect_codeacc_lbls(codeacc, m):
+    if (codeacc is None):
+        return m
+    else:
+        el = head(codeacc)
+        if pairp(el):
+            lbl = head(el)
+            return xa_air_m4b_collect_codeacc_lbls(tail(codeacc), (xa_sb_put(lbl, True, m) if stringp(lbl) else m))
+        elif vecp(el):
+            return xa_air_m4b_collect_codeacc_lbls(tail(codeacc), xa_air_m4b_collect_rels_lbls(al_at(el, 2), m))
+        else:
+            return xa_air_m4b_collect_codeacc_lbls(tail(codeacc), m)
+
+# Collect all label names referenced by user data quad-label entries in `udata` into map `m`.
+def xa_air_m4b_collect_udata_lbls(udata, m):
+    if (udata is None):
+        return m
+    else:
+        it = head(udata)
+        if (pairp(it) and
+            (al_equal(head(it), 47) or al_equal(head(it), "quad-label")) and
+            stringp(nth(1, it))):
+            return xa_air_m4b_collect_udata_lbls(tail(udata), xa_sb_put(nth(1, it), True, m))
+        else:
+            return xa_air_m4b_collect_udata_lbls(tail(udata), m)
+
+# True when runtime `.data` label `nm` must be retained for `live-lbls` (referenced, zero-file-byte BSS buffer,
+# `rt_clo_*`, or `rt_jit_symtab`).
+# local
+def xa_air_m4b_rt_data_keep_lbl_p(nm, live_lbls):
+    return al_or(
+        xa_sb_has_p(nm, live_lbls),
+        lambda: al_or(
+            xa_rt_bss_buffer_p(nm),
+            lambda: (
+                al_equal(nm, "rt_jit_symtab") or
+                (al_bool((al_len(nm) >= 7)) and al_equal(al_sub(nm, 0, 7), "rt_clo_"))
+            )
+        )
+    )
+
+# Merge an incoming alignment directive `it` onto `pend-align`, keeping the stricter alignment (`51` > `50`).
+# local
+def xa_air_m4b_merge_align(pend_align, it):
+    if ((not (pend_align is None)) and al_equal(head(pend_align), 51)):
+        return pend_align
+    else:
+        return it
+
+# Shake canonical M4b runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+# the GC root range (`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size` anchor block
+# (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+# local
+def xa_air_m4b_shake_rt_data_loop(xs, live_lbls, pin, keep, pend_align, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        it = head(xs)
+        op = (head(it) if pairp(it) else None)
+        if (al_equal(op, 50) or al_equal(op, 51)):
+            if (not (pin is None)):
+                return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, pin, keep, None, cons(it, acc))
+            else:
+                return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, keep, xa_air_m4b_merge_align(pend_align, it), acc)
+        elif al_equal(op, 0):
+            nm = nth(1, it)
+            acc_a = (acc if (pend_align is None) else cons(pend_align, acc))
+            if al_eq(pin, sym("roots")):
+                if al_equal(nm, "rt_static_roots_end"):
+                    return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, cons(it, acc_a))
+                else:
+                    return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), True, None, cons(it, acc_a))
+            elif al_eq(pin, sym("semi")):
+                if al_equal(nm, "rt_peer_lock"):
+                    return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, True, None, cons(it, acc_a))
+                else:
+                    return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), True, None, cons(it, acc_a))
+            elif al_equal(nm, "rt_static_roots_start"):
+                return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), True, None, cons(it, acc_a))
+            elif al_equal(nm, "rt_cli_argc"):
+                return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), True, None, cons(it, acc_a))
+            elif al_truthy(xa_air_m4b_rt_data_keep_lbl_p(nm, live_lbls)):
+                return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, True, None, cons(it, acc_a))
+            else:
+                return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, acc)
+        elif al_truthy(keep):
+            return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, pin, True, pend_align, cons(it, acc))
+        else:
+            return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, pin, None, pend_align, acc)
 
 # Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
@@ -1338,6 +1458,7 @@ def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
         align8(),
         label("m4b_shani_shuf"),
         xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]),
+        align8(),
         label("m4b_shani_k32"),
         xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()),
         align8()
@@ -1347,6 +1468,15 @@ def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
     __th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), __th_3)
     __th_5 = xa_air_m4b_rt_symtab_onto(jit_syms, __th_4)
     return reverse(__th_5)
+
+# Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+# hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+def xa_air_m4b_rt_data_shaken(bclo_refs, jit_syms, live_lbls):
+    base = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms)
+    if ((not (jit_syms is None)) or (live_lbls is None)):
+        return base
+    else:
+        return xa_air_m4b_shake_rt_data_loop(base, live_lbls, None, None, None, None)
 
 # Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 # handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries
@@ -2058,11 +2188,22 @@ def xa_m4b_build_rt_air_v1(ctx):
         xa_cat3(xa_m4b_fmt_items(items, edges_m, None), ")\n", "")
     )
 
+# Add zero-byte label aliases `(orig -> alt-va)` to `tbl` for any compact alternative kept in place of `orig`.
+def xa_m4b_apply_zero_stub_lbls(alts, tbl):
+    if (alts is None):
+        return tbl
+    else:
+        edge = head(alts)
+        orig = head(edge)
+        alt = tail(edge)
+        va = (None if numberp(xa_lbl_get_val(orig, tbl)) else xa_lbl_get_val(alt, tbl))
+        return xa_m4b_apply_zero_stub_lbls(tail(alts), (xa_lbl_put(orig, va, tbl) if numberp(va) else tbl))
+
 # Populate label table `tbl` from a list of `(name va)` pairs, rejecting duplicate names.
 # local
 def xa_m4b_lbl_pairs_to_tbl(ps, tbl):
     if (ps is None):
-        return tbl
+        return xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), tbl)
     else:
         p = head(ps)
         nm = nth(0, p)
@@ -2089,12 +2230,26 @@ def xa_m4b_user_ir_safe_p(insts):
             else:
                 return xa_m4b_user_ir_safe_p(tail(insts))
 
-# Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
-# rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ...)`.
+# Merge local/re-encoded label entries from `src` over `dst` without mutating `dst`.
 # local
-def xa_m4b_reencode_user_loop(ufns, vbase, tbl, acc):
+def xa_m4b_merge_tbl_loop(ks, src, dst):
+    if (ks is None):
+        return dst
+    else:
+        k = head(ks)
+        return xa_m4b_merge_tbl_loop(tail(ks), src, xa_lbl_put(k, src.get(k), dst))
+
+# Merge all label bindings in `src` onto `dst`.
+# local
+def xa_m4b_merge_tbl(src, dst):
+    return xa_m4b_merge_tbl_loop(map_keys(src), src, dst)
+
+# Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
+# rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ... . ref-m)`.
+# local
+def xa_m4b_reencode_user_loop(ufns, vbase, tbl, ref_m, acc):
     if (ufns is None):
-        return reverse(acc)
+        return cons(reverse(acc), ref_m)
     else:
         u = head(ufns)
         flbl = nth(0, u)
@@ -2106,13 +2261,14 @@ def xa_m4b_reencode_user_loop(ufns, vbase, tbl, acc):
             raise RuntimeError(("forbidden raw-byte/align op in USER-MIR: " + flbl))
         else:
             pos0 = al_wrap((st - vbase))
-            st1 = xa_stream_add_fn_ir(insts, vbase, [pos0, tbl, None])
+            st1 = xa_stream_add_fn_ir(insts, vbase, [pos0, {}, None])
             end_off = nth(0, st1)
-            tbl1 = nth(1, st1)
+            tbl1 = xa_m4b_merge_tbl(nth(1, st1), tbl)
+            ref_m1 = xa_air_m4b_collect_codeacc_lbls(nth(2, st1), ref_m)
             chunks = xa_stream_resolve_loop(nth(2, st1), tbl1, None)
             bs = xa_chunks_to_bytes(chunks)
             sh = xa_m4b_sha256_hex(bs)
-            return xa_m4b_reencode_user_loop(tail(ufns), vbase, tbl, cons([flbl, st, al_wrap((end_off - pos0)), sh], acc))
+            return xa_m4b_reencode_user_loop(tail(ufns), vbase, tbl, ref_m1, cons([flbl, st, al_wrap((end_off - pos0)), sh], acc))
 
 # Collect generator event label names (`$ID:STR` -> `xstr_ID`, `'ID:F64` -> `xq_ID`, `&ID:PFX` -> `PFX<id>`) into `ev`.
 # local
@@ -2146,12 +2302,12 @@ def xa_m4b_tmpl_scan_defs(lut, s, i, end, dict_2, st, ltbl):
         off = xa_air_m4b_tmpl_num(s, al_wrap((i + 3)), j)
         return xa_m4b_tmpl_scan_defs(lut, s, al_wrap((j + 1)), end, dict_2, st, map_put(ltbl, lbl, al_wrap((st + off))))
 
-# Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`
-# and recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels.
+# Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`,
+# recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels, and collecting global label refs.
 # local
-def xa_m4b_tmpl_reenc_code(lut, s, i, end, sub, st, pos, ltbl, ev, tbl, acc, opens):
+def xa_m4b_tmpl_reenc_code(lut, s, i, end, sub, st, pos, ltbl, ev, tbl, ref_m, acc, opens):
     if (i >= end):
-        return [pos, acc, opens]
+        return [pos, acc, opens, ref_m]
     else:
         j = xa_air_m4b_tmpl_tok_end(s, i, end)
         c = al_at(s, i)
@@ -2164,28 +2320,28 @@ def xa_m4b_tmpl_reenc_code(lut, s, i, end, sub, st, pos, ltbl, ev, tbl, acc, ope
                 lva = ltbl.get(lbl)
                 if numberp(lva):
                     rel = al_wrap((lva - al_wrap((st + next))))
-                    return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, cons((288230376151711744 | (rel & 4294967295)), acc), opens)
+                    return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, ref_m, cons((288230376151711744 | (rel & 4294967295)), acc), opens)
                 elif (not (lbl in ev)):
                     gva = xa_lbl_get_val(lbl, tbl)
                     if (not numberp(gva)):
                         raise RuntimeError(("unknown label in rt template re-encode: " + lbl))
                     else:
                         rel = al_wrap((gva - al_wrap((st + next))))
-                        return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, cons((288230376151711744 | (rel & 4294967295)), acc), opens)
+                        return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, xa_sb_put(lbl, True, ref_m), cons((288230376151711744 | (rel & 4294967295)), acc), opens)
                 else:
-                    return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, cons(288230376151711744, acc), cons(pos, opens))
+                    return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, next, ltbl, ev, tbl, ref_m, cons(288230376151711744, acc), cons(pos, opens))
         elif al_num_eq(c, 35):
             if (not al_num_eq(al_wrap((j - i)), 3)):
                 return xa_air_m4b_tmpl_corrupt()
             else:
                 piece = al_at(al_at(sub, 2), xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 1))))
-                return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, al_wrap((pos + head(piece))), ltbl, ev, tbl, xa_rev_prepend(tail(piece), acc), opens)
+                return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, al_wrap((pos + head(piece))), ltbl, ev, tbl, ref_m, xa_rev_prepend(tail(piece), acc), opens)
         else:
-            return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, al_wrap((pos + xa_air_m4b_tmpl_run_len(i, j))), ltbl, ev, tbl, xa_air_m4b_tmpl_run(lut, s, i, j, acc), opens)
+            return xa_m4b_tmpl_reenc_code(lut, s, al_wrap((j + 1)), end, sub, st, al_wrap((pos + xa_air_m4b_tmpl_run_len(i, j))), ltbl, ev, tbl, ref_m, xa_air_m4b_tmpl_run(lut, s, i, j, acc), opens)
 
-# Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `(nm len sha256 open-offs)`.
+# Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `((nm len sha256 open-offs) . ref-m)`.
 # local
-def xa_m4b_reencode_rt_one(index, o2_p, nm, st, tbl):
+def xa_m4b_reencode_rt_one(index, o2_p, nm, st, tbl, ref_m):
     o1 = xa_sb_get_val(nm, al_at(index, 3))
     o2 = (xa_sb_get_val(nm, al_at(index, 5)) if al_truthy(o2_p) else None)
     start = (o1 if (o2 is None) else o2)
@@ -2204,18 +2360,19 @@ def xa_m4b_reencode_rt_one(index, o2_p, nm, st, tbl):
         i3 = xa_m4b_tmpl_skip_kind(s, head(evr), end, 37)
         dfr = xa_m4b_tmpl_scan_defs(lut, s, i3, end, dict_2, st, {})
         i5 = xa_m4b_tmpl_skip_kind(s, head(dfr), end, 46)
-        cr = xa_m4b_tmpl_reenc_code(lut, s, i5, end, sub, st, 0, tail(dfr), tail(evr), tbl, None, None)
+        cr = xa_m4b_tmpl_reenc_code(lut, s, i5, end, sub, st, 0, tail(dfr), tail(evr), tbl, ref_m, None, None)
         bs = xa_chunks_to_bytes(reverse(nth(1, cr)))
-        return [nm, nth(0, cr), xa_m4b_sha256_hex(bs), reverse(nth(2, cr))]
+        return cons([nm, nth(0, cr), xa_m4b_sha256_hex(bs), reverse(nth(2, cr))], nth(3, cr))
 
-# Re-encode every `rt` item `(nm st)` from the trusted template shards.
+# Re-encode every `rt` item `(nm st)` from the trusted template shards, returning `(entries . ref-m)`.
 # local
-def xa_m4b_reencode_rt_loop(rt_items, index, o2_p, tbl, acc):
+def xa_m4b_reencode_rt_loop(rt_items, index, o2_p, tbl, ref_m, acc):
     if (rt_items is None):
-        return reverse(acc)
+        return cons(reverse(acc), ref_m)
     else:
         it = head(rt_items)
-        return xa_m4b_reencode_rt_loop(tail(rt_items), index, o2_p, tbl, cons(xa_m4b_reencode_rt_one(index, o2_p, nth(0, it), nth(1, it), tbl), acc))
+        pr = xa_m4b_reencode_rt_one(index, o2_p, nth(0, it), nth(1, it), tbl, ref_m)
+        return xa_m4b_reencode_rt_loop(tail(rt_items), index, o2_p, tbl, tail(pr), cons(head(pr), acc))
 
 # Build kept runtime routine name set map from `rt-items` (`((nm st) ...)`).
 # local
@@ -2243,22 +2400,23 @@ def xa_m4b_collect_stub_vas(ir, tbl1, seen, acc):
             return xa_m4b_collect_stub_vas(tail(ir), tbl1, seen, acc)
 
 # Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
-# and resolve against `tbl`, returning `(tramp-len tramp-sha256 stub-vas)`.
+# and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 # local
-def xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase):
+def xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase, ref_m):
     rt_kept = xa_m4b_rt_kept_map(rt_items, {})
     tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p)
     stub_ir = xa_air_m4b_nonjit_stubs_ir(rt_kept)
     code0 = xa_elf_code_off()
-    sst0 = [code0, tbl, None]
+    sst0 = [code0, {}, None]
     sst1a = xa_stream_add_ir(tramp_ir, vbase, sst0)
     sst1 = (sst1a if (stub_ir is None) else xa_stream_add_ir(stub_ir, vbase, sst1a))
-    tbl1 = nth(1, sst1)
+    tbl1 = xa_m4b_merge_tbl(nth(1, sst1), tbl)
+    ref_m1 = xa_air_m4b_collect_codeacc_lbls(nth(2, sst1), ref_m)
     chunks = xa_stream_resolve_loop(nth(2, sst1), tbl1, None)
     bs = xa_chunks_to_bytes(chunks)
     s0 = xa_m4b_collect_stub_vas(tramp_ir, tbl1, {}, None)
     s1 = xa_m4b_collect_stub_vas(stub_ir, tbl1, {}, None)
-    return [al_wrap((nth(0, sst1) - code0)), xa_m4b_sha256_hex(bs), xa_append_fast(s0, s1)]
+    return cons([al_wrap((nth(0, sst1) - code0)), xa_m4b_sha256_hex(bs), xa_append_fast(s0, s1)], ref_m1)
 
 # Convert `(lbl . off)` pairs from `xa-rt-bss-split` into `(lbl off)` lists for S-expression serialization.
 # local
@@ -2314,9 +2472,9 @@ def xa_m4b_ufn_has_p(ufns, flbl):
         return xa_m4b_ufn_has_p(tail(ufns), flbl)
 
 # Regenerate `xa_init_program` bytes from validated `init-args` using the trusted init generator and resolve against `tbl`.
-# Returns `(init-va init-len init-sha256)`.
+# Returns `((init-va init-len init-sha256) . ref-m)`.
 # local
-def xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase):
+def xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase, ref_m):
     if (not (pairp(init_args) and al_num_eq(xa_list_len(init_args), 7))):
         raise RuntimeError("malformed init-args for xa_init_program regeneration")
     else:
@@ -2373,11 +2531,13 @@ def xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase):
                 None
             )
             pos0 = al_wrap((init_va - vbase))
-            res = xa_air_m4b_compile_init_program(cmod_init, top_fn, [pos0, tbl, None])
+            res = xa_air_m4b_compile_init_program(cmod_init, top_fn, [pos0, {}, None])
             sst1 = tail(res)
-            chunks = xa_stream_resolve_loop(nth(2, sst1), nth(1, sst1), None)
+            tbl1 = xa_m4b_merge_tbl(nth(1, sst1), tbl)
+            ref_m1 = xa_air_m4b_collect_codeacc_lbls(nth(2, sst1), ref_m)
+            chunks = xa_stream_resolve_loop(nth(2, sst1), tbl1, None)
             bs = xa_chunks_to_bytes(chunks)
-            return [init_va, al_wrap((nth(0, sst1) - pos0)), xa_m4b_sha256_hex(bs)]
+            return cons([init_va, al_wrap((nth(0, sst1) - pos0)), xa_m4b_sha256_hex(bs)], ref_m1)
 
 # Trusted verifier grounding entrypoint: independently rebuilds runtime `data-objs`, file-backed runtime data bytes,
 # relocated BSS, trampoline/stub prefix, `xa_init_program`, template-backed `rt` items, roots/fpre, and user `MACH-INSTS`.
@@ -2393,24 +2553,29 @@ def xa_m4b_verify_grounding(req):
     init_args = nth(8, req)
     o2_p = nth(0, opts)
     cli_main_p = nth(1, opts)
-    rtdata = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms)
+    core_roots = xa_air_rt_shake_core_roots()
+    err_roots = xa_air_m4b_tmpl_err_roots(core_roots, None)
+    fpre_names = map_keys(xa_be_x64_fpx_user_table())
+    tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, {})
+    stub_pr = xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase, {})
+    stub_pin = head(stub_pr)
+    index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts())
+    rt_pr = xa_m4b_reencode_rt_loop(rt_items, index, o2_p, tbl, tail(stub_pr), None)
+    rt_reenc = head(rt_pr)
+    u_pr = xa_m4b_reencode_user_loop(ufns, vbase, tbl, tail(rt_pr), None)
+    reenc = head(u_pr)
+    init_pr = xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase, tail(u_pr))
+    init_pin = head(init_pr)
+    live_lbls = tail(init_pr)
+    rtdata = xa_air_m4b_rt_data_shaken(bclo_refs, jit_syms, live_lbls)
     rt_split = xa_rt_bss_split(rtdata, 0, 49)
     prd = xa_pass1_data(head(rt_split), 0, datavaddr, {})
     rtdsz = head(tail(prd))
     rt_fb_objs = reverse(xa_m4b_data_objs_walk(head(prd), 0, datavaddr, None, 0, None))
     rt_bss_size = head(tail(rt_split))
     rt_bss_lbls = xa_m4b_bss_pairs_to_lists(tail(tail(rt_split)), None)
-    core_roots = xa_air_rt_shake_core_roots()
-    err_roots = xa_air_m4b_tmpl_err_roots(core_roots, None)
-    fpre_names = map_keys(xa_be_x64_fpx_user_table())
-    tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, {})
     rt_fb_bytes = xa_chunks_to_bytes(reverse(xa_pass2_raw_loop(head(rt_split), 0, datavaddr, tbl, None)))
     rt_fb_sha = xa_m4b_sha256_hex(rt_fb_bytes)
-    stub_pin = xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase)
-    index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts())
-    rt_reenc = xa_m4b_reencode_rt_loop(rt_items, index, o2_p, tbl, None)
-    reenc = xa_m4b_reencode_user_loop(ufns, vbase, tbl, None)
-    init_pin = xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase)
     return [
         rt_fb_objs,
         rtdsz,
