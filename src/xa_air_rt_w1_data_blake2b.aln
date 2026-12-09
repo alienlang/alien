@@ -131,7 +131,8 @@
       (store i64 p 96 0) (store i64 p 104 0) (store i64 p 112 0) (store i64 p 120 0))
 
     ;; Hash untagged string objects (od=data, ok=key, os=salt, op=personal) into oo (pre-allocated output string).
-    ;; Wipes the 192-byte scratch buffer holding h and the padded block via rt_w1d_aead_zero_buf before returning.
+    ;; Wipes the 192-byte scratch buffer holding h and the padded block via rt_w1d_aead_zero_buf and runs one
+    ;; public zero-input compression to overwrite every compressor spill slot and register before final state wipe.
     (routine "rt_w1d_blake2b_raw" ((od i64) (ok i64) (os i64) (op i64) (oo i64)) -> ()
       (attrs noguard)
       (let* ((dlen i64 (load i64 (i64->ptr od) 8))
@@ -198,7 +199,9 @@
                   (if (> rem 0) (memcpy blk (i64->ptr (+ dp pos)) rem))
                   (call-void "rt_w1d_blake2b_compress" st (ptr->i64 blk) t0 t1 -1))))))
         (memcpy (i64->ptr (+ oo 16)) st olen)
-        (call-void "rt_w1d_aead_zero_buf" scr 192)))
+        (call-void "rt_w1d_aead_zero_buf" scr 192)
+        (call-void "rt_w1d_blake2b_compress" st (ptr->i64 blk) 0 0 0)
+        (call-void "rt_w1d_aead_zero_buf" st 64)))
 
     ;; `bytes-blake2b-param(data, out-len, key, salt, personal) -> str(out-len)`: RFC 7693 BLAKE2b.
     (routine "rt_b_bytes_blake2b_param" ((data val) (olen_v val) (key val) (salt val) (pers val)) -> (val)
