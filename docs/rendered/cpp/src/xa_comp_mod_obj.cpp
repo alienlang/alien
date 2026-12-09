@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 142 fns, 0 structs | 14 effectful]
+// [Alien pure view (cpp) | 145 fns, 0 structs | 16 effectful]
 
 #include <any>
 #include <cstddef>
@@ -475,11 +475,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_obj_init_rt_roots(auto cmod);
 [[nodiscard]] AlVal xa_obj_x64_compile_fns_td_ir(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto ra_tgt, auto td, auto check_p, auto acc);
 [[nodiscard]] AlVal xa_obj_a64_compile_fns_nhr(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto ra_tgt, auto nhr, auto check_p, auto acc);
+[[nodiscard]] AlVal xa_obj_prep_lmod_fpc(auto forms, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto allow_stash, auto fp_contract);
 [[nodiscard]] AlVal xa_obj_wasm_no_simd_p(auto td);
 [[nodiscard]] AlVal xa_obj_no_loop_vec_mod(auto hmod);
 [[nodiscard]] AlVal xa_obj_no_loop_vec_fns(auto fns, auto acc);
 [[nodiscard]] AlVal xa_compile_air_obj_opts_stash(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash);
 [[nodiscard]] AlVal xa_compile_air_obj_opts_ir(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash, auto check_p);
+[[nodiscard]] AlVal xa_compile_air_obj_opts_ir_fpc(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash, auto check_p, auto fp_contract);
 [[nodiscard]] AlVal xa_obj_cli_after_dd(auto av);
 [[nodiscard]] AlVal xa_obj_cli_wasm_opt(auto a, auto rest, auto opts);
 [[nodiscard]] AlVal xa_mpm_put_syms(auto syms, auto acc);
@@ -2248,8 +2250,28 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // effects: (!io !try !jit)
 [[nodiscard]] AlVal xa_obj_prep_lmod(auto forms, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto allow_stash) {
+  return xa_obj_prep_lmod_fpc(
+    forms,
+    td,
+    lib_p,
+    pfx,
+    minos,
+    sdk,
+    caps_str,
+    shk,
+    o2,
+    contracts,
+    tc_mode,
+    allow_stash,
+    nullptr
+  );
+}
+
+/// `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
+// effects: (!io !try !jit)
+[[nodiscard]] AlVal xa_obj_prep_lmod_fpc(auto forms, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto allow_stash, auto fp_contract) {
   const auto mt_opts = xa_mt_opts_mk_cli(td, true, lib_p, pfx, minos, sdk, xa_be_a64_cli_lse_p());
-  const auto cmod0 = xa_xao_cmod_fp_contract(
+  const auto cmod0 = xa_xao_cmod_fp_contract_mode(
     xa_air_prep_cmod_mt_stash(
       forms,
       caps_str,
@@ -2259,7 +2281,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       tc_mode,
       mt_opts,
       allow_stash
-    )
+    ),
+    fp_contract
   );
   const auto ffi = xa_cmod_ffi(cmod0);
   const auto exts = al_if(al_is_pair(ffi), [&]() { return al_head(ffi); }, [&]() { return nullptr; });
@@ -2438,6 +2461,31 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// Materialize and verify user AIR before dispatching to the checked native object backend.
 // effects: (!io !fs !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj_opts_ir(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash, auto check_p) {
+  return xa_compile_air_obj_opts_ir_fpc(
+    forms,
+    tgt_desc,
+    out_obj_path,
+    lib_p,
+    lib_pfx,
+    hdr_path,
+    modmap_path,
+    minos,
+    sdk,
+    caps_str,
+    shk,
+    o2,
+    contracts,
+    tc_mode,
+    nursery_bytes,
+    allow_stash,
+    check_p,
+    nullptr
+  );
+}
+
+/// `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
+// effects: (!io !fs !try !jit)
+[[nodiscard]] AlVal xa_compile_air_obj_opts_ir_fpc(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash, auto check_p, auto fp_contract) {
   const auto td = al_if(al_is_str(tgt_desc), [&]() { return xa_tgt_lookup(tgt_desc); }, [&]() { return tgt_desc; });
   [[maybe_unused]] const auto _tchk = [&]() -> AlVal {
     if (al_is_null(td)) {
@@ -2470,7 +2518,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return true;
     }
   }();
-  const auto prep = xa_obj_prep_lmod(
+  const auto prep = xa_obj_prep_lmod_fpc(
     forms,
     td,
     lib_p,
@@ -2482,7 +2530,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     o2,
     contracts,
     tc_mode,
-    allow_stash
+    allow_stash,
+    fp_contract
   );
   const auto ffi = al_if(al_truthy(has_hdr), [&]() { return al_cons(al_nth(int64_t{5}, prep), al_nth(int64_t{6}, prep)); }, [&]() { return nullptr; });
   [[maybe_unused]] const auto _verify = al_if(al_truthy(check_p), [&]() { return xa_air_m4b_verify_user(al_nth(int64_t{1}, prep)); }, [&]() { return true; });
@@ -2607,71 +2656,77 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Parse --call xa-compile-air-obj-cli -- ... argv into an options map.
+/// Parse --call xa-compile-air-obj-cli -- ... argv into an options map (accepts nil opts as an empty map).
 [[nodiscard]] AlVal xa_obj_cli_parse(auto av, auto opts) {
+  const auto opts_2 = al_if(al_is_null(opts), [&]() { return AlMap{}; }, [&]() { return opts; });
   if (al_is_null(av)) {
-    return opts;
+    return opts_2;
   } else {
     const auto a = al_head(av);
     const auto rest = al_tail(av);
     if (al_equal(a, "--target")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "target", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "target", al_head(rest)));
     } else if (al_equal(a, "--out-obj")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "out-obj", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "out-obj", al_head(rest)));
     } else if (al_equal(a, "--gc-size")) {
       if (al_is_null(rest)) {
         throw std::runtime_error(al_str("xa-compile-air-obj-cli: missing --gc-size value"));
       } else {
-        return xa_obj_cli_parse(al_tail(rest), al_put(opts, "gc-size", al_head(rest)));
+        return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "gc-size", al_head(rest)));
       }
     } else if (al_equal(a, "--lib")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "lib", true));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "lib", true));
     } else if (al_equal(a, "--lib-prefix")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "lib-prefix", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "lib-prefix", al_head(rest)));
     } else if (al_equal(a, "--emit-header")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "emit-header", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "emit-header", al_head(rest)));
     } else if (al_equal(a, "--emit-modulemap")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "emit-modulemap", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "emit-modulemap", al_head(rest)));
     } else if (al_equal(a, "--minos")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "minos", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "minos", al_head(rest)));
     } else if (al_equal(a, "--sdk-version")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "sdk-version", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "sdk-version", al_head(rest)));
     } else if (al_equal(a, "-O1")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "o2", nullptr));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "o2", nullptr));
     } else if (al_equal(a, "-O2")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "o2", true));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "o2", true));
     } else if (al_equal(a, "--caps")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "caps", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "caps", al_head(rest)));
     } else if (al_equal(a, "--no-typecheck")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "tc", true));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "tc", true));
     } else if (al_equal(a, "--strict-types")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "tc", al_sym("strict")));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "tc", al_sym("strict")));
     } else if (al_equal(a, "--strict-c-abi")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "strict-c-abi", true));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "strict-c-abi", true));
     } else if (al_equal(a, "--shake")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "shake", true));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "shake", true));
     } else if (al_equal(a, "--no-shake")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "shake", nullptr));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "shake", nullptr));
     } else if (al_equal(a, "--check-contracts")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "contracts", true));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "contracts", true));
     } else if (al_equal(a, "--verify-ir")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "verify-ir", true));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "verify-ir", true));
     } else if (al_equal(a, "--fp-contract=fast") || al_equal(a, "--fp-contract=off")) {
-      return xa_obj_cli_parse(rest, opts);
+      return xa_obj_cli_parse(rest, al_put(opts_2, "fp-contract", al_sub(a, int64_t{14}, al_len(a))));
     } else if (al_equal(a, "--eval-host")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "eval-host", true));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "eval-host", true));
     } else if (al_equal(a, "--a64-lse") || al_equal(a, "--no-a64-lse")) {
-      return xa_obj_cli_parse(rest, al_put(opts, "a64-lse", al_equal(a, "--a64-lse")));
+      return xa_obj_cli_parse(rest, al_put(opts_2, "a64-lse", al_equal(a, "--a64-lse")));
     } else if (al_equal(a, "--file")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "file", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "file", al_head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {
-      return xa_obj_cli_parse(al_tail(rest), al_put(opts, "manifest", al_head(rest)));
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "manifest", al_head(rest)));
     } else if ((al_len(a) > int64_t{7}) && al_equal(al_sub(a, int64_t{0}, int64_t{7}), "--wasm-")) {
-      return xa_obj_cli_wasm_opt(a, rest, opts);
+      return xa_obj_cli_wasm_opt(a, rest, opts_2);
     } else {
-      return xa_dwarf_obj_cli_opt(a, rest, opts);
+      return xa_dwarf_obj_cli_opt(a, rest, opts_2);
     }
   }
+}
+
+/// Return the value of option `k` parsed by `xa-obj-cli-parse` over argv list `av`.
+[[nodiscard]] AlVal xa_obj_cli_parse_get(auto av, auto k) {
+  return al_get(xa_obj_cli_parse(av, nullptr), k);
 }
 
 /// Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
@@ -2870,7 +2925,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     }
   }();
   const auto nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td);
-  (void)(xa_compile_air_obj_opts_ir(
+  (void)(xa_compile_air_obj_opts_ir_fpc(
     xa_obj_read_forms_loop(paths, nullptr),
     td,
     out_obj,
@@ -2887,7 +2942,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     tc_mode,
     nursery_bytes,
     al_get(opts, "eval-host"),
-    al_get(opts, "verify-ir")
+    al_get(opts, "verify-ir"),
+    al_get(opts, "fp-contract")
   ));
   return xa_dwarf_obj_cli_post(opts, out_obj);
 }

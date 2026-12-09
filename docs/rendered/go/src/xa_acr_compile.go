@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 59 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 60 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3440,12 +3440,18 @@ func xaAcrX64ShaniTrampIr(t2 any, rtMod any, optFns any, userLfuncs any) any {
 // xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 // !caps: (!jit !io !try)
 func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any) any {
+	return xaAcrCompileX64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, nil)
+}
+
+// `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// !caps: (!jit !io !try)
+func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any, fpContract any) any {
 	td0 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
 	_tchk := func() any { if (td0 == nil) { return func() any { panic(alCat("acr-compile-x64-obj: unknown target: ", alStr(td))) }() }; return true }()
 	td1 := xaAcrLibTd(td0, libP)
 	_achk := func() any { if (alTruthy(xaTgtX64P(td1)) && alTruthy(xaTgtAndroidP(td1))) { return true }; return func() any { panic(alCat("acr-compile-x64-obj: not an x86-64 Android target: ", alStr(td))) }() }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
-	s1 := xaAirM4bStage1UserMtOpts(
+	s1 := xaAirM4bStage1UserMtFpc(
 		forms,
 		"all",
 		true,
@@ -3453,6 +3459,7 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 		o2P,
 		xaMtOptsMkCli(td1, true, libP, pfx, nil, nil, nil),
 		preemptP,
+		fpContract,
 	)
 	topFn := nth(0, s1)
 	fnLblMap0 := nth(1, s1)
@@ -3649,9 +3656,20 @@ func xaAcrCompileX64ObjCli() any {
 	_chk1 := func() any { if (stringp(outObj) && (alLen(outObj) > 0)) { return true }; return func() any { panic("xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>") }() }()
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-x64-obj-cli: missing --file <path.aln>") }() }()
 	forms := xaObjReadFormsLoop([]any{filePath}, nil)
-	__th_1 := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), xaTgtLookup(tgt))
-	__th_2 := xaAcrCompileX64ObjTd(forms, tgt, o2, true, libP, libPfx, __th_1)
-	return xaAcrObjWriteOutputs(opts, outObj, __th_2)
+	return xaAcrObjWriteOutputs(
+		opts,
+		outObj,
+		xaAcrCompileX64ObjTdFpc(
+			forms,
+			tgt,
+			o2,
+			true,
+			libP,
+			libPfx,
+			xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), xaTgtLookup(tgt)),
+			alGet(opts, "fp-contract"),
+		),
+	)
 }
 
 // Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.

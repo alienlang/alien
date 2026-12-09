@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 252 fns, 0 structs | 48 effectful]
+// [Alien pure view (go) | 253 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -974,6 +974,17 @@ func xalCompilerBuildMode(tcMode string, verifyIr bool, fpc string) string {
 		return alCat(m, "+fp-contract=fast")
 	} else {
 		return m
+	}
+}
+
+// Append `+a64-lse` or `+no-a64-lse` onto a compiler build mode when an AArch64 LSE override is active.
+func xalCompilerBuildModeLse(mode string, lse string) string {
+	if alEqual(lse, "on") {
+		return alCat(mode, "+a64-lse")
+	} else if alEqual(lse, "off") {
+		return alCat(mode, "+no-a64-lse")
+	} else {
+		return mode
 	}
 }
 

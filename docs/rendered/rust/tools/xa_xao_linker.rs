@@ -16,7 +16,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Return the single-line CLI usage string for alien-link.
 pub fn xal_usage_line() -> String {
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help"
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -79,15 +79,20 @@ pub fn xa_cli_main() -> i64 {
             let workers = al_at(opts, 4);
             let bss_sz = al_at(opts, 5);
             let as_json = al_at(opts, 6);
+            let a64_lse = al_vec_get_or(opts, 14, "");
             let mode = xal_compiler_build_mode_ex(
                 al_at(opts, 9),
                 al_at(opts, 10),
                 al_vec_get_or(opts, 11, ""),
                 al_vec_get_or(opts, 12, None),
-                al_vec_get_or(opts, 13, "")
+                al_vec_get_or(opts, 13, ""),
+                a64_lse
             );
             let target = al_at(opts, 8);
-            if ((man == "") || (out_elf == "") || (comp == "")) {
+            if ((!(a64_lse == "")) && (!(target == "aarch64-linux"))) {
+                print(concat("ERROR: ", (if (a64_lse == "off") { "--no-a64-lse" } else { "--a64-lse" }), " is only supported on --target aarch64-linux"));
+                1
+            } else if ((man == "") || (out_elf == "") || (comp == "")) {
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
                 1
             } else {

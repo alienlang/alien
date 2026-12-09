@@ -223,7 +223,9 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             let r6 = xac_push_opt_flag(r5, "-O2", opts.get("o2"));
                             let r7 = (if al_truthy(&(opts.get("acr-coop"))) { cons("--acr-coop", r6) } else { (if al_truthy(&(opts.get("acr"))) { cons("--acr", r6) } else { r6 }) });
                             let fpc = opts.get("fp-contract");
-                            let cmd = reverse((if fpc.is_none() { r7 } else { cons(concat("--fp-contract=", fpc), r7) }));
+                            let r8 = (if fpc.is_none() { r7 } else { cons(concat("--fp-contract=", fpc), r7) });
+                            let lse_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
+                            let cmd = reverse((if lse_f.is_none() { r8 } else { cons(lse_f, r8) }));
                             let ex = sys_exec(cmd, "");
                             let rc = nth(0, ex);
                             let out = nth(1, ex);
@@ -1261,7 +1263,9 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r2s = xac_push_opt_flag(r2c, "--strict-c-abi", opts.get("strict-c-abi"));
     let lse_f = (if al_truthy(&(xac_any_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
     let r2d = (if (!lse_f.is_none()) { cons(lse_f, r2s) } else { r2s });
-    let r3 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r2d);
+    let fpc = opts.get("fp-contract");
+    let r2e = (if fpc.is_none() { r2d } else { cons(concat("--fp-contract=", fpc), r2d) });
+    let r3 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r2e);
     let r4 = xac_push_opt_kv(r3, "--file", opts.get("file"));
     reverse(r4)
 }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 252 fns, 0 structs | 48 effectful]
+# [Alien pure view (python) | 253 fns, 0 structs | 48 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -703,6 +703,15 @@ def xal_compiler_build_mode(tc_mode: str, verify_ir: bool, fpc: str) -> str:
         return (m + "+fp-contract=fast")
     else:
         return m
+
+# Append `+a64-lse` or `+no-a64-lse` onto a compiler build mode when an AArch64 LSE override is active.
+def xal_compiler_build_mode_lse(mode: str, lse: str) -> str:
+    if al_equal(lse, "on"):
+        return (mode + "+a64-lse")
+    elif al_equal(lse, "off"):
+        return (mode + "+no-a64-lse")
+    else:
+        return mode
 
 # Detect the verification suffix in an internally constructed compiler build mode.
 def xal_verify_ir_mode_p(mode: str) -> bool:

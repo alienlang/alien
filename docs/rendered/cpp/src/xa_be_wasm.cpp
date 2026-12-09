@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 267 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 263 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3720,7 +3720,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         ),
         nullptr
       ),
-      al_list("rt_wasm_host_return", nullptr, nullptr, nullptr, nullptr)
+      al_list("rt_wasm_host_return", nullptr, nullptr, nullptr, nullptr),
+      al_list("rt_wasm_sync_memlim", nullptr, nullptr, nullptr, nullptr)
     )
   );
 }
@@ -4145,6 +4146,26 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "rt_wasm_reset_state"(al_list(al_list(int64_t{127}), xa_be_wasm_reset_state_body(mc))),
     "rt_wasm_restore_state"(al_list(nullptr, xa_be_wasm_restore_state_body(mc))),
     "rt_wasm_host_return"(al_list(al_list(int64_t{127}), xa_be_wasm_host_return_body(mc))),
+    "rt_wasm_sync_memlim"(al_list(
+      al_list(int64_t{126}),
+      xa_be_wasm_asm(
+        nullptr,
+        msize(),
+        op(int64_t{173}),
+        i64(int64_t{16}),
+        op(int64_t{134}),
+        i64(int64_t{4096}),
+        op(int64_t{125}),
+        ltee(int64_t{0}),
+        gget(xa_be_wasm_g_memlim()),
+        op(int64_t{82}),
+        if_(int64_t{64}),
+        lget(int64_t{0}),
+        gset(xa_be_wasm_g_memlim()),
+        xa_be_wasm_sync_lims(al_list(int64_t{1}, int64_t{2}, int64_t{4}, int64_t{8}, int64_t{16})),
+        end()
+      )
+    )),
     else_(xa_be_wasm_compact_stub_body(nm, mc))
   );
 }
@@ -4603,6 +4624,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_wasm_host_return_body(auto mc) {
   return xa_be_wasm_asm(
     nullptr,
+    call_fn("rt_wasm_sync_memlim", mc),
     xa_be_wasm_restore_imp_rec(mc),
     lget(int64_t{0}),
     mem(int64_t{41}, int64_t{3}, int64_t{40}),
@@ -5595,11 +5617,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
-/// rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
+/// Enter wasm from the host: refresh the linear-memory bounds-check globals after any host memory.grow(); when the
+/// in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
+/// shadow stack, arenas and FFI buffers first; then mark wasm code as running.
 [[nodiscard]] AlVal xa_be_wasm_enter(auto mc, auto acc) {
   return xa_be_wasm_asm(
     acc,
+    call_fn("rt_wasm_sync_memlim", mc),
     gget(xa_be_wasm_g_act()),
     if_(int64_t{64}),
     call_fn("rt_wasm_reset_state", mc),
@@ -6534,37 +6558,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
-/// resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
-[[nodiscard]] AlVal xa_be_wasm_finish_funcs(auto recs, auto amap, auto mc, auto acc, auto names) {
-  if (al_is_null(recs)) {
-    return al_list(al_reverse(acc), mc, al_reverse(names));
-  } else {
-    const auto r = al_head(recs);
-    const auto tr = xa_be_wasm_type_idx(al_nth(int64_t{1}, r), al_nth(int64_t{2}, r), mc);
-    const auto pp = xa_obj_wasm_pp_body(
-      xa_be_wasm_resolve_body(al_nth(int64_t{4}, r), amap, nullptr),
-      xa_obj_wasm_len(al_nth(int64_t{1}, r)),
-      al_nth(int64_t{3}, r),
-      al_nth(int64_t{2}, r),
-      xa_be_wasm_fidx("rt_wasm_oob_trap", mc)
-    );
-    return xa_be_wasm_finish_funcs(
-      al_tail(recs),
-      amap,
-      al_tail(tr),
-      al_cons(al_list(
-        al_head(tr),
-        al_nth(int64_t{2}, pp),
-        al_nth(int64_t{0}, pp),
-        al_nth(int64_t{1}, pp),
-        al_nth(int64_t{3}, pp)
-      ), acc),
-      al_cons(al_nth(int64_t{0}, r), names)
-    );
-  }
-}
-
 /// Build an inverse map `new-idx -> debug-name` for all surviving functions in `remap`.
 [[nodiscard]] AlVal xa_be_wasm_name_by_new(auto names, auto i, auto remap, auto m) {
   if (al_is_null(names)) {
@@ -6765,31 +6758,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Collect every data label named by `(a64 lbl _)` / `(a32 lbl _)` placeholders in reversed body `rev`.
-[[nodiscard]] AlVal xa_be_wasm_collect_body_refs(auto rev, auto m) {
-  if (al_is_null(rev)) {
-    return m;
-  } else {
-    const auto x = al_head(rev);
-    return xa_be_wasm_collect_body_refs(
-      al_tail(rev),
-      al_if((al_is_pair(x) && (al_eq(al_head(x), al_sym("a64")) || al_eq(al_head(x), al_sym("a32")))), [&]() { return al_put(m, al_nth(int64_t{1}, x), true); }, [&]() { return m; })
-    );
-  }
-}
-
-/// Collect all data labels referenced across compiled records `(name pv rv locals body-rev)`.
-[[nodiscard]] AlVal xa_be_wasm_collect_recs_refs(auto recs, auto m) {
-  if (al_is_null(recs)) {
-    return m;
-  } else {
-    return xa_be_wasm_collect_recs_refs(
-      al_tail(recs),
-      xa_be_wasm_collect_body_refs(al_nth(int64_t{4}, al_head(recs)), m)
-    );
-  }
-}
-
 /// Filter function names to those whose static closure or export-name label is referenced in `ref-lbls`.
 [[nodiscard]] AlVal xa_be_wasm_used_fnclos(auto names, auto mod, auto ref_lbls, auto acc) {
   if (al_is_null(names)) {
@@ -6944,34 +6912,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Assemble and lay out static linear-memory data (runtime + fixpoint-filtered user + own data), returning
-/// `(list segs amap ffi-base ffi-limit mmap-base mc4)`.
-[[nodiscard]] AlVal xa_be_wasm_layout_data(auto pre_recs, auto bclo_refs, auto mc3) {
-  const auto rtdata = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs));
-  const auto owndata = xa_be_wasm_own_data();
-  const auto ref_lbls = xa_be_wasm_collect_data_refs(
-    owndata,
-    xa_be_wasm_collect_data_refs(rtdata, xa_be_wasm_collect_recs_refs(pre_recs, AlMap{}))
-  );
-  const auto udata = xa_be_wasm_user_data_for(al_get(mc3, "cmod"), ref_lbls);
-  const auto data_all = xa_append_fast(rtdata, xa_append_fast(udata, owndata));
-  const auto base = xa_be_wasm_data_base(mc3);
-  const auto p1 = xa_be_wasm_data_pass1(data_all, base, AlMap{});
-  const auto ffi_base = xa_be_wasm_align(al_head(p1), int64_t{65536});
-  const auto ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3));
-  const auto mmap_base = ffi_limit;
-  const auto amap = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_tail(p1);
-    [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(mc3), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, _x_th_3);
-    return xa_be_wasm_mput("rt_wasm_ffi_limit", ffi_limit, _x_th_4);
-  }();
-  const auto p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, nullptr);
-  const auto segs = xa_be_wasm_segments(al_reverse(al_head(p2)), base);
-  return al_list(segs, amap, ffi_base, ffi_limit, mmap_base, al_tail(p2));
-}
-
 /// Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 [[nodiscard]] AlVal xa_be_wasm_compile_mod(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes) {
   const auto ffi_priv_p = al_and(
@@ -7001,8 +6941,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       "rt_intern_buf",
       "rt_cstr_to_num",
       "rt_b_cons",
-      "rt_b_vec",
       "rt_b_map_from_pairs",
+      "rt_b_vec",
       "rt_err_arity_clo",
       "rt_err_notfn",
       "rt_err_not_vec",
@@ -7021,19 +6961,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       "rt_gc_run",
       "rt_w1s_io_err",
       "rt_w1s_chk_cap",
-      "rt_u64_to_val",
-      "rt_ffi_i64_to_val",
-      "rt_ffi_u64_to_val",
-      "rt_ffi_val_to_i64",
-      "rt_ffi_val_to_u64",
-      "rt_ffi_val_to_i32",
-      "rt_ffi_val_to_u32",
-      "rt_ffi_box_f64",
-      "rt_ffi_val_to_f64",
-      "rt_ffi_val_to_f32",
-      "rt_ffi_val_to_bool",
-      "rt_ffi_bool_to_val",
-      "rt_ffi_cstr_to_val"
+      "rt_u64_to_val"
     )
   );
   const auto rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td, lmod, extra_roots, nullptr);
@@ -7170,16 +7098,29 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       )
     )
   );
-  const auto dl = xa_be_wasm_layout_data(pre_recs, bclo_refs1, mc3);
+  const auto gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), nullptr);
+  const auto exports0 = al_cons(al_list("memory", int64_t{2}, int64_t{0}), xa_be_wasm_exports_for(gen_names, al_fx_add(gen_base, int64_t{2}), nullptr));
+  const auto exp_fidxs = xa_be_wasm_export_fidxs(exports0, nullptr);
+  const auto dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, exp_fidxs, bclo_refs1, mc3);
   const auto segs = al_nth(int64_t{0}, dl);
   const auto amap = al_nth(int64_t{1}, dl);
   const auto ffi_base = al_nth(int64_t{2}, dl);
   const auto ffi_limit = al_nth(int64_t{3}, dl);
   const auto mmap_base = al_nth(int64_t{4}, dl);
   const auto mc4 = al_nth(int64_t{5}, dl);
+  const auto live_seen = al_nth(int64_t{6}, dl);
   const auto thunks = xa_be_wasm_thunk_recs(al_get(mc4, "thunk-ord"), mc4, nullptr);
   const auto all_recs = xa_append_fast(pre_recs, thunks);
-  const auto fin = xa_be_wasm_finish_funcs(all_recs, amap, mc4, nullptr, nullptr);
+  const auto fin = xa_be_wasm_finish_funcs_live(
+    all_recs,
+    nimp,
+    thunk_base,
+    live_seen,
+    amap,
+    mc4,
+    nullptr,
+    nullptr
+  );
   const auto mc5 = al_nth(int64_t{1}, fin);
   const auto imp_r = xa_be_wasm_import_types(imports, mc5, nullptr);
   const auto mc6 = al_tail(imp_r);
@@ -7189,14 +7130,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto max_pages = al_nth(int64_t{1}, mplan);
   const auto imp_mem = al_nth(int64_t{2}, mplan);
   const auto nthunk = al_get(mc6, "nthunk");
-  const auto gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), nullptr);
-  const auto exports0 = al_cons(al_list("memory", int64_t{2}, int64_t{0}), xa_be_wasm_exports_for(gen_names, al_fx_add(gen_base, int64_t{2}), nullptr));
   const auto tslots = xa_be_wasm_iota_from(thunk_base, nthunk, nullptr);
-  const auto shk = xa_obj_wasm_pp_shake(
-    al_nth(int64_t{0}, fin),
-    nimp,
-    xa_append_fast(tslots, xa_be_wasm_export_fidxs(exports0, nullptr))
-  );
+  const auto shk = xa_obj_wasm_pp_shake(al_nth(int64_t{0}, fin), nimp, xa_append_fast(tslots, exp_fidxs));
   const auto remap = al_tail(shk);
   const auto exports = xa_be_wasm_remap_exports(exports0, remap, nullptr);
   const auto types = xa_obj_wasm_pp_types(al_reverse(al_get(mc6, "typelist")), al_head(imp_r), al_head(shk));
