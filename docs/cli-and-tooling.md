@@ -134,6 +134,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-os-unified`:**
   - Runs [`tests/run_os_unified_test.aln`](../tests/run_os_unified_test.aln): builds the AlienOS unified SMP and Ring-3 x86-64 kernel ([`examples/alien_os/unified_x64/build_unified.aln`](../examples/alien_os/unified_x64/build_unified.aln)) and enforces the `alien-ir-verify` MIR gate (`60/60` unprivileged x86-64/AArch64 `--strict-unpriv`, `6/6` x86-64 D4a dual gate, tamper/fake-verifier cases).
   - Checks pre-KVM ELF64/CLI/regular-file/`EXIT_NO_KVM` guards and runs live `/dev/kvm` checks (AC/DF/UMIP, `--nosmap`/`--noumip`, watchdog, preemption, TLB shootdown, XSAVE FPU isolation, VirtIO-Blk/Net/GPU/Input, Cap32, moved-page IPC, and 12 rogue fault modes).
+- **`make test-os-capstone`:**
+  - Runs [`tests/run_os_capstone_test.aln`](../tests/run_os_capstone_test.aln) `--require-kvm`: verifies the AlienOS Capstone certified-boot, `FloorPort`, two-cut quiescence reaper, `IpcDesc32` / `ReplyTicket`, and AlienFS-on-VirtIO-Blk stack.
+  - Runs offline peer policy + `SIG-HYBRID-1` packer self-tests, the `43/43` x86-64/AArch64 `--strict-unpriv` MIR + differential leaf gate, live 4-vCPU `/dev/kvm` verified boot + persistence + cold-reboot controls, `NEG-1` / `NEG-2` / `NEG-3` / `NEG-7D` / `NEG-8` adversarial tests, and strict VMM CLI checks.
 - **`make verify-interlock`:** Runs [`tests/run_interlock_verify_test.aln`](../tests/run_interlock_verify_test.aln) `--require-lean`: kernel-checks the Init-only hardware sensor-interlock FSM proofs in [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean) (**8 public / 12 total** theorems, `#print axioms` audited), compiled-vs-Lean 288-entry transition-table parity, and a one-byte tamper gate (also run by `make verify`).
 - **`make verify-os-ui`:**
   - Runs [`tests/run_os_ui_access_test.aln`](../tests/run_os_ui_access_test.aln) `--require-lean`: evaluates 34 Appendix D witnesses, boundary/fuzz/swap mutations of the 18 desktop roots in [`lib/os_ui_access.aln`](../lib/os_ui_access.aln), `AOSD1` and Appendix B.2 vectors of [`lib/os_ui_profiles.aln`](../lib/os_ui_profiles.aln), `AlienOsDesktopCert.lean` freshness ([`lib/os_ui_cert.aln`](../lib/os_ui_cert.aln)), and `AOSP1`/SHA-256 pins.
@@ -1040,6 +1043,9 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Parallelism & Tier Knobs:** none
 - **`make test-os-unified`:**
   - **Runner / Behavior:** `tests/run_os_unified_test.aln` (AlienOS unified SMP and Ring-3 x86-64 kernel: D4a MIR gate, pre-KVM ELF64/CLI/file guards, and live `/dev/kvm` runs; pass `--require-kvm` when invoked directly)
+  - **Parallelism & Tier Knobs:** none
+- **`make test-os-capstone`:**
+  - **Runner / Behavior:** `tests/run_os_capstone_test.aln --require-kvm` (AlienOS Capstone certified boot, `FloorPort`, two-cut quiescence reaper, `IpcDesc32` / `ReplyTicket`, AlienFS-on-VirtIO-Blk persistence, and `NEG-1`/`NEG-2`/`NEG-3`/`NEG-7D`/`NEG-8` live 4-vCPU `/dev/kvm` suite)
   - **Parallelism & Tier Knobs:** none
 - **`make test-sanitizers`:**
   - **Runner / Behavior:** `tests/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c`, AlienTouch C11 core and the `ext/ml_mobile/` units)

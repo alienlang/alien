@@ -51,49 +51,92 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
         if (ph < 0) return 5;
     }
 
-    /* 3. Advance FloorPort once critical services (blk_drv + files) transition g_health_state -> HEALTH_LIVE. */
+    /* 3. Advance FloorPort once critical services (blk_drv + files) transition g_health_state -> HEALTH_LIVE.
+     * On cold reboot (aosu1_svn == cur_floor), confirm ADVANCE returns (AOS_EPERM, OUTCOME_CLEAN_NONE) with zero overshoot. */
     u64 outcome = 0;
-    i64 fl = AOS_EPERM;
-    t0 = (u64)sys0(SYS_CLOCK_NS);
-    while ((u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
-        fl = cap_sys_floor(CAP_FLOOR, FLOOR_OP_ADVANCE, &outcome);
-        if (fl >= 0 && outcome == OUTCOME_COMMITTED) break;
-        (void)sys0(SYS_YIELD);
+    i64 cur_fl = cap_sys_floor(CAP_FLOOR, FLOOR_OP_READ, &outcome);
+    if (cur_fl < 0 || outcome != OUTCOME_CLEAN_NONE) return 6;
+    i64 fl = cur_fl;
+    int is_reboot = ((u64)cur_fl == aosu1_svn);
+    if (!is_reboot) {
+        fl = AOS_EPERM;
+        t0 = (u64)sys0(SYS_CLOCK_NS);
+        while ((u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
+            fl = cap_sys_floor(CAP_FLOOR, FLOOR_OP_ADVANCE, &outcome);
+            if (fl >= 0 && outcome == OUTCOME_COMMITTED) break;
+            (void)sys0(SYS_YIELD);
+        }
+        if (fl < 0 || outcome != OUTCOME_COMMITTED) return 6;
+    } else {
+        /* Cold reboot: wait for files to finish mounting Region 3 + SYS_SVC_READY via SYS_DOM_IDENT,
+         * then verify ADVANCE returns (AOS_EPERM, OUTCOME_CLEAN_NONE) and floor stays aosu1_svn. */
+        struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
+        t0 = (u64)sys0(SYS_CLOCK_NS);
+        while ((u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
+            if (sys1(SYS_DOM_IDENT, U_HEAP) == 0 && id->dep_count >= 1 && id->deps[0].dep_ready_ver > 0) break;
+            (void)sys0(SYS_YIELD);
+        }
+        if (id->dep_count < 1 || id->deps[0].dep_ready_ver == 0) return 17;
+        i64 adv = cap_sys_floor(CAP_FLOOR, FLOOR_OP_ADVANCE, &outcome);
+        if (adv != AOS_EPERM || outcome != OUTCOME_CLEAN_NONE) return 15;
+        fl = cap_sys_floor(CAP_FLOOR, FLOOR_OP_READ, &outcome);
+        if (fl != (i64)aosu1_svn || outcome != OUTCOME_CLEAN_NONE) return 16;
     }
-    if (fl < 0 || outcome != OUTCOME_COMMITTED) return 6;
 
-    /* 4. Create "boot.log" in Space 3 (alienpic_logs) via OP_FS_CREATE. */
+    /* 4. Check Space 3 "boot.log": create on fresh boot, read back directly on cold reboot. */
     u64 req_va = U_HEAP + 4096ull;
-    if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 7;
-    u8 *pl = (u8 *)(uintptr_t)(req_va + 72);
     static const char path_s[] = "boot.log";
     static const char data_s[] = "capstone-w1-boot-ok\n";
-    u_p64(pl, 0, 3ull); /* space_id = 3 */
-    u_p32(pl, 8, 1u);   /* conf_cls = 1 */
-    u_p32(pl, 12, 31u); /* allowed_sinks = 31 */
-    u_p16(pl, 16, 8u);  /* path_len */
-    u_p16(pl, 18, 20u); /* data_len */
-    u_memcpy(pl + 20, path_s, 8);
-    u_memcpy(pl + 28, data_s, 20);
     u64 rep_va = 0, rdx = 0, rtok = 0;
-    i64 rep = fs_rpc(req_va, OP_FS_CREATE, 48u, 101ull, &rep_va, &rdx, &rtok);
-    if (rep < 0 || ((rep >> 16) & 0xffffu) != 0 || !rep_va) return 8;
-    u64 created_oid = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 0);
-    (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+    u64 created_oid = 0, stat_sz = 0;
 
-    /* 5. Verify OP_FS_STAT on Space 3 "boot.log". */
-    if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 9;
-    pl = (u8 *)(uintptr_t)(req_va + 72);
+    if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 7;
+    u8 *pl = (u8 *)(uintptr_t)(req_va + 72);
     u_p64(pl, 0, 3ull);
     u_p16(pl, 8, 8u);
     u_p16(pl, 10, 0u);
     u_memcpy(pl + 12, path_s, 8);
-    rep = fs_rpc(req_va, OP_FS_STAT, 20u, 102ull, &rep_va, &rdx, &rtok);
-    if (rep < 0 || ((rep >> 16) & 0xffffu) != 0 || !rep_va) return 10;
-    u64 stat_oid = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 0);
-    u64 stat_sz = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 8);
-    (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
-    if (stat_oid != created_oid || stat_sz != 20ull) return 11;
+    i64 rep = fs_rpc(req_va, OP_FS_STAT, 20u, 100ull, &rep_va, &rdx, &rtok);
+    if (rep < 0 || !rep_va) return 7;
+    u32 stat_err = (u32)((rep >> 16) & 0xffffu);
+    if (stat_err == 0) {
+        created_oid = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 0);
+        stat_sz = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 8);
+        (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+        if (stat_sz != 20ull) return 11;
+    } else if (stat_err == CAP_ERR_ENOENT) {
+        (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+        if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 7;
+        pl = (u8 *)(uintptr_t)(req_va + 72);
+        u_p64(pl, 0, 3ull); /* space_id = 3 */
+        u_p32(pl, 8, 1u);   /* conf_cls = 1 */
+        u_p32(pl, 12, 31u); /* allowed_sinks = 31 */
+        u_p16(pl, 16, 8u);  /* path_len */
+        u_p16(pl, 18, 20u); /* data_len */
+        u_memcpy(pl + 20, path_s, 8);
+        u_memcpy(pl + 28, data_s, 20);
+        rep = fs_rpc(req_va, OP_FS_CREATE, 48u, 101ull, &rep_va, &rdx, &rtok);
+        if (rep < 0 || ((rep >> 16) & 0xffffu) != 0 || !rep_va) return 8;
+        created_oid = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 0);
+        (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+
+        /* 5. Verify OP_FS_STAT on newly created Space 3 "boot.log". */
+        if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 9;
+        pl = (u8 *)(uintptr_t)(req_va + 72);
+        u_p64(pl, 0, 3ull);
+        u_p16(pl, 8, 8u);
+        u_p16(pl, 10, 0u);
+        u_memcpy(pl + 12, path_s, 8);
+        rep = fs_rpc(req_va, OP_FS_STAT, 20u, 102ull, &rep_va, &rdx, &rtok);
+        if (rep < 0 || ((rep >> 16) & 0xffffu) != 0 || !rep_va) return 10;
+        u64 stat_oid = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 0);
+        stat_sz = u_g64((const u8 *)(uintptr_t)(rep_va + 72), 8);
+        (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+        if (stat_oid != created_oid || stat_sz != 20ull) return 11;
+    } else {
+        (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+        return 8;
+    }
 
     /* 6. Verify OP_FS_READ on Space 3 "boot.log". */
     if (sys2(SYS_MEM_ALLOC_PAGES, req_va, 1) != 1) return 12;
@@ -109,12 +152,18 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
     (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
     if (!data_ok) return 14;
 
+    if (multi_caller) {
+        u64 tw = (u64)sys0(SYS_CLOCK_NS);
+        while ((u64)sys0(SYS_CLOCK_NS) - tw < 50000000ull) (void)sys0(SYS_YIELD);
+    }
+
     struct line ln = {.n = 0};
     l_str(&ln, "CAPSTONE_W1_OK");
     l_kv(&ln, "floor", fl);
     l_kv(&ln, "space3_objs", 1);
     l_kv(&ln, "oid", (i64)created_oid);
     l_kv(&ln, "bytes", (i64)stat_sz);
+    l_kv(&ln, "reboot", is_reboot);
     l_end(&ln);
     return 0;
 }
