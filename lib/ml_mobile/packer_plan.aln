@@ -351,15 +351,7 @@
       ((bytes-lt-p (cdr (car xs)) (cdr (cadr xs))) (specials-strict-p (cdr xs)))
       (t nil)))
 
-  ;; Mark byte `b` in 4-word 256-bit mask `(w0 w1 w2 w3)`.
-  (def- mark-byte ((mask (list i64)) (b i64)) -> (list i64)
-    (let ((q (fxshr b 6)) (bit (fxshl 1 (fxand b 63))))
-      (list (if (fx= q 0) (fxor (car mask) bit) (car mask))
-            (if (fx= q 1) (fxor (cadr mask) bit) (cadr mask))
-            (if (fx= q 2) (fxor (car (cdr (cdr mask))) bit) (car (cdr (cdr mask))))
-            (if (fx= q 3) (fxor (car (cdr (cdr (cdr mask)))) bit) (car (cdr (cdr (cdr mask))))))))
-
-  ;; Note: Alien i64 is 61-bit signed fixnum! Use 8 chunks of 32 bits (`b >> 5` in 0..7, `1 << (b & 31)`) so bits never overflow!
+  ;; Note: Alien i64 is 61-bit signed fixnum! Use 8 chunks of 32 bits (`b >> 5` in 0..7, `1 << (b & 31)`) so bits never overflow.
   (def- mark-byte-32 ((m (list i64)) (b i64)) -> (list i64)
     (mark-b32-loop m 0 (fxshr b 5) (fxshl 1 (fxand b 31))))
 
@@ -431,11 +423,27 @@
   (def- enc-sp-idx ((xs (list (pair i64 str))) (acc (list str))) -> str
     (if (null xs) (bytes-concat (reverse acc)) (enc-sp-idx (cdr xs) (cons (ad/le32 (car (car xs))) acc))))
 
-  ;; Build META tail with optional EOS (key 3) and BOS (key 4) token IDs (validates < vocab).
-  (def- build-meta-tail ((kvs (list gs/GgufKv)) (vocab i64)) -> str
+  ;; Collect Llama 3 end-of-sequence token IDs from KV + special stop tokens (`<|end_of_text|>`, `<|eot_id|>`, `<|eom_id|>`).
+  (def- collect-eos-ids ((toks (list str)) (id i64) (acc (list i64))) -> (list i64)
+    (if (null toks)
+      (reverse acc)
+      (let ((s (car toks)))
+        (if (and (or (equal s "<|end_of_text|>") (equal s "<|eot_id|>") (equal s "<|eom_id|>"))
+                 (not (ad/member-p id acc)))
+          (collect-eos-ids (cdr toks) (fx+ id 1) (cons id acc))
+          (collect-eos-ids (cdr toks) (fx+ id 1) acc)))))
+
+  ;; Encode list of u32 token IDs.
+  (def- enc-u32-list ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (enc-u32-list (cdr xs) (cons (ad/le32 (car xs)) acc))))
+
+  ;; Build META tail with optional EOS array (key 3) and BOS (key 4) token IDs (all validated < vocab).
+  (def- build-meta-tail ((kvs (list gs/GgufKv)) (toks (list str)) (vocab i64)) -> str
     (let* ((eos (gs/gguf-kv-int kvs "tokenizer.ggml.eos_token_id"))
            (bos (gs/gguf-kv-int kvs "tokenizer.ggml.bos_token_id"))
-           (e1 (if (and (not (null eos)) (fx>= eos 0) (fx< eos vocab)) (list (cons 3 (ad/le32 eos))) nil))
+           (seed-eos (if (and (not (null eos)) (fx>= eos 0) (fx< eos vocab)) (list eos) nil))
+           (all-eos (collect-eos-ids toks 0 seed-eos))
+           (e1 (if (not (null all-eos)) (list (cons 3 (enc-u32-list all-eos nil))) nil))
            (es (if (and (not (null bos)) (fx>= bos 0) (fx< bos vocab)) (append e1 (list (cons 4 (ad/le32 bos)))) e1)))
       (if (null es) "" (enc-meta-tail es (fx+ 4 (fx* 12 (len es))) nil nil))))
 
@@ -659,10 +667,73 @@
           (cat "K-quant tensor requires inner dim multiple of 256: " (fetchtask-name t0))
           (check-kquant-dims (cdr ts) emb qdim ffn)))))
 
-  ;; Build per-layer buffer views, buffer sizes, and ops with genuine cross-phase & cross-layer slab reuse!
+  ;; Check EVERY tensor in the GGUF directory has a supported dtype (Section 9.1), even extra tensors.
+  (def- check-all-gguf-dtypes ((ts (list gs/GgufTensor))) -> (? str)
+    (if (null ts)
+      nil
+      (let ((t0 (car ts)))
+        (if (gs/gguf-supported-dtype-p (gs/gguftensor-dtype t0))
+          (check-all-gguf-dtypes (cdr ts))
+          (cat "unsupported GGUF tensor type "
+               (cat (gs/gguf-dtype-name (gs/gguftensor-dtype t0))
+                    (cat " on tensor '" (cat (gs/gguftensor-name t0) "'"))))))))
+
+  ;; True when any layer in `[l .. end-1]` needs a quantized attention-output activation buffer (`ro != 0`).
+  (def- group-needs-oa-p ((all-ts (list FetchTask)) (tbase i64) (l i64) (end i64)) -> bool
+    (cond
+      ((fx>= l end) nil)
+      ((not (fx= (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (fx+ (fx+ tbase (fx* l 8)) 4)))) 0)) t)
+      (t (group-needs-oa-p all-ts tbase (fx+ l 1) end))))
+
+  ;; Update pure `(map i64 i64)` with `max(existing, val)`.
+  (def- map-put-max ((m (map i64 i64)) (k i64) (v i64)) -> (map i64 i64)
+    (let ((old (get m k)))
+      (if (or (null old) (fx> v old)) (put m k v) m)))
+
+  ;; Build pure `(map i64 i64)` mapping view id -> target buffer id (non-tensor views only).
+  (def- index-view-bufs ((vs (list af/AmpkView)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null vs)
+      m
+      (let ((tgt (af/ampkview-target (car vs))))
+        (index-view-bufs (cdr vs) (fx+ i 1) (if (fx< tgt 2147483648) (put m i tgt) m)))))
+
+  ;; Single-pass O(nops) live-interval derivation across all ops; returns `(lo-map . hi-map)`.
+  (def- derive-all-intervals ((ops (list af/AmpkOp)) (vmap (map i64 i64)) (idx i64)
+                              (lom (map i64 i64)) (him (map i64 i64)))
+    -> (pair (map i64 i64) (map i64 i64))
+    (if (null ops)
+      (cons lom him)
+      (let ((p (record-op-vids (af/ampkop-views (car ops)) vmap idx lom him)))
+        (derive-all-intervals (cdr ops) vmap (fx+ idx 1) (car p) (cdr p)))))
+
+  ;; Record op index `idx` on every buffer referenced by `vids`.
+  (def- record-op-vids ((vids (list i64)) (vmap (map i64 i64)) (idx i64)
+                        (lom (map i64 i64)) (him (map i64 i64)))
+    -> (pair (map i64 i64) (map i64 i64))
+    (if (null vids)
+      (cons lom him)
+      (let ((bid (get vmap (car vids))))
+        (if (null bid)
+          (record-op-vids (cdr vids) vmap idx lom him)
+          (let* ((lo2 (if (null (get lom bid)) (put lom bid idx) lom))
+                 (hi2 (put him bid idx)))
+            (record-op-vids (cdr vids) vmap idx lo2 hi2))))))
+
+  ;; Build dense BufReq list for buffer IDs `b .. nb-1` from `sz-map`, `lo-map`, `hi-map`.
+  (def- make-derived-reqs ((b i64) (nb i64) (p-cap i64) (szm (map i64 i64))
+                           (lom (map i64 i64)) (him (map i64 i64)) (acc (list BufReq))) -> (list BufReq)
+    (if (fx>= b nb)
+      (reverse acc)
+      (let* ((rb0 (get szm b)) (rb (if (null rb0) 64 rb0))
+             (lo0 (get lom b)) (lo (if (null lo0) 0 lo0))
+             (hi0 (get him b)) (hi (if (null hi0) 0 hi0))
+             (sz (ad/align-up (fx* p-cap rb) 64)))
+        (make-derived-reqs (fx+ b 1) nb p-cap szm lom him (cons (make-bufreq b nil sz 6 lo hi) acc)))))
+
+  ;; Build per-layer buffer views, buffer sizes, and ops with genuine cross-phase & cross-layer slab reuse.
   ;; Residual `x` rotates every 32 layers (`x_grp = l / 32`) so op refs/buffer stay <= 130 (< 256 cap).
-  ;; Each layer (when nl <= 104, else grouped every 16 layers) gets distinct transient buffer IDs for
-  ;; attention (q, k, v, att_a, tmp_a) and FFN (gu, sw, tmp_f) so greedy planner reuses slab across phases & layers!
+  ;; Each layer (when nl <= 96, else grouped every 16 layers with per-layer views and group max sizes)
+  ;; omits `voa` whenever `attn_output.weight` is F32/F16 so zero unreferenced buffers are emitted.
   (def- build-llama-plan ((all-ts (list FetchTask)) (nl i64) (emb i64) (ffn i64) (heads i64) (kvh i64)
                           (hd i64) (vocab i64) (tmax i64) (p-cap i64) (eps-bits i64) (tied-out bool))
     -> (pair bool (pair str (pair (list af/AmpkView) (pair (list af/AmpkOp) (pair i64 (list af/AmpkBuffer))))))
@@ -672,25 +743,20 @@
            (out-tid (if tied-out 0 4))
            (x-groups (fx+ (fx/ (fx- nl 1) 32) 1))
            (grp-stride (if (fx<= nl 96) 1 16))
-           (n-tgrps (fx+ (fx/ (fx- nl 1) grp-stride) 1))
-           ;; Buffer IDs:
-           ;;   0..4: persistent roles (TOKENS_IN, LOGITS_OUT, TOKEN_HISTORY, SAMPLER_SCRATCH, TOKENIZER_SCRATCH)
-           ;;   5 .. 5+x-groups-1: residual x buffers (rotated every 32 layers)
-           ;;   base-t = 5 + x-groups; per transient group g (10 buffers: xa_att, q, k, v, att_a, tmp_a, xa_ffn, gu, sw, tmp_f)
-           ;; Note: for mixed Q/K/V dtypes inside a layer we reject if Q/K/V disagree on activation rep (F32/A8_32/A8_256)
-           ;; or handle cleanly: check uniform rep per QKV group!
            (base-t (fx+ 5 x-groups))
+           (first-lay-vid (fx+ (fx+ bv0 1) x-groups))
            (sc-bits (f64-to-f32-rne-bits (mp/rsqrt (f64 hd))))
            (qdim (fx* heads hd)) (kvdim (fx* kvh hd))
-           (st (emit-all-layers all-ts first-lay-tid 0 nl grp-stride base-t bv0 emb ffn heads kvh hd
-                                qdim kvdim eps-bits sc-bits nil nil nil)))
+           (st (emit-all-layers all-ts first-lay-tid 0 nl grp-stride base-t base-t first-lay-vid
+                                bv0 emb ffn heads kvh hd qdim kvdim eps-bits sc-bits nil nil (map))))
       (if (not (car st))
         (cons nil (cons (car (cdr st)) (cons nil (cons nil (cons 0 nil)))))
-        (let* ((bvs-tok (list (af/make-ampkview 0 1 0 4 4 0)))
+        (let* ((nbufs (car (cdr (cdr st))))
+               (lay-bvs (car (cdr (cdr (cdr st)))))
+               (lay-ops (car (cdr (cdr (cdr (cdr st))))))
+               (szm (cdr (cdr (cdr (cdr (cdr st))))))
+               (bvs-tok (list (af/make-ampkview 0 1 0 4 4 0)))
                (bvs-x (make-x-views 0 x-groups (fx* 4 emb) nil))
-               (lay-bvs (car (cdr (cdr st))))
-               (lay-ops (car (cdr (cdr (cdr st)))))
-               (lay-szs (cdr (cdr (cdr (cdr st)))))
                (views (append tv (append bvs-tok (append bvs-x lay-bvs))))
                (v-tok bv0) (v-x0 (fx+ bv0 1)) (v-xlast (fx+ bv0 x-groups))
                (op-emb (af/make-ampkop 1 0 (list 0 v-tok v-x0) nil 0 0))
@@ -698,19 +764,25 @@
                              (af/make-ampkop 21 0 (list v-xlast out-tid) nil 0 0)))
                (ops (append (cons op-emb lay-ops) op-end))
                (nops (len ops))
+               (vmap (index-view-bufs views 0 (map)))
+               (ivs (derive-all-intervals ops vmap 0 (map) (map)))
                (samp-sz (fx+ (fx* 12 vocab) (fx/ (fx+ vocab 7) 8)))
                (role-reqs (list (make-bufreq 0 t (fx* 4 p-cap) 6 0 nops)
                                 (make-bufreq 1 t (fx* 4 vocab) 6 0 nops)
                                 (make-bufreq 2 t (fx* 4 tmax) 6 0 nops)
                                 (make-bufreq 3 t samp-sz 6 0 nops)
                                 (make-bufreq 4 t 1572864 6 0 nops)))
-               (x-reqs (make-x-reqs 0 x-groups (ad/align-up (fx* p-cap (fx* 4 emb)) 64) ops views nil))
-               (t-reqs (make-trans-reqs lay-szs p-cap ops views nil))
-               (pr (plan-static-buffers (append role-reqs (append x-reqs t-reqs))))
+               (szm-x (fill-x-szs 0 x-groups (fx* 4 emb) szm))
+               (nonp-reqs (make-derived-reqs 5 nbufs p-cap szm-x (car ivs) (cdr ivs) nil))
+               (pr (plan-static-buffers (append role-reqs nonp-reqs)))
                (pp (cdr (cdr pr))))
           (if (or (not (car pr)) (null pp))
             (cons nil (cons (car (cdr pr)) (cons nil (cons nil (cons 0 nil)))))
             (cons t (cons "" (cons views (cons ops (cons (placedplan-region pp) (placedplan-buffers pp)))))))))))
+
+  ;; Populate residual x buffer row-bytes into `szm`.
+  (def- fill-x-szs ((i i64) (n i64) (rb i64) (szm (map i64 i64))) -> (map i64 i64)
+    (if (fx>= i n) szm (fill-x-szs (fx+ i 1) n rb (put szm (fx+ 5 i) rb))))
 
   ;; Build views for residual x buffers `5 .. 5+x-groups-1`.
   (def- make-x-views ((i i64) (n i64) (rb i64) (acc (list af/AmpkView))) -> (list af/AmpkView)
@@ -718,30 +790,16 @@
       (reverse acc)
       (make-x-views (fx+ i 1) n rb (cons (af/make-ampkview (fx+ 5 i) 1 0 rb rb 0) acc))))
 
-  ;; Build derived-interval BufReqs for residual x buffers `5 .. 5+x-groups-1`.
-  (def- make-x-reqs ((i i64) (n i64) (sz i64) (ops (list af/AmpkOp)) (views (list af/AmpkView)) (acc (list BufReq)))
-    -> (list BufReq)
-    (if (fx>= i n)
-      (reverse acc)
-      (make-x-reqs (fx+ i 1) n sz ops views (cons (mk-derived-req (fx+ 5 i) sz ops views) acc))))
-
-  ;; Build derived-interval BufReqs from `(buf-id . row-bytes)` transient list.
-  (def- make-trans-reqs ((szs (list (pair i64 i64))) (p-cap i64) (ops (list af/AmpkOp)) (views (list af/AmpkView))
-                         (acc (list BufReq))) -> (list BufReq)
-    (if (null szs)
-      (reverse acc)
-      (let* ((p (car szs)) (sz (ad/align-up (fx* p-cap (cdr p)) 64)))
-        (make-trans-reqs (cdr szs) p-cap ops views (cons (mk-derived-req (car p) sz ops views) acc)))))
-
-  ;; Emit views, ops, and `(bid . row-bytes)` specs for all layers `l .. nl-1`.
-  ;; Returns (ok . (err . (bvs . (ops . szs)))).
-  (def- emit-all-layers ((all-ts (list FetchTask)) (tbase i64) (l i64) (nl i64) (gstride i64) (base-t i64)
+  ;; Emit per-layer views, ops, and dense buffer max-row-byte map for layers `l .. nl-1`.
+  ;; Returns (ok . (err . (nbufs . (bvs . (ops . szm))))).
+  (def- emit-all-layers ((all-ts (list FetchTask)) (tbase i64) (l i64) (nl i64) (gstride i64)
+                         (grp-bid i64) (next-bid i64) (next-vid i64)
                          (bv0 i64) (emb i64) (ffn i64) (heads i64) (kvh i64) (hd i64) (qdim i64) (kvdim i64)
                          (eps-bits i64) (sc-bits i64)
-                         (bv-acc (list af/AmpkView)) (op-acc (list af/AmpkOp)) (sz-acc (list (pair i64 i64))))
-    -> (pair bool (pair str (pair (list af/AmpkView) (pair (list af/AmpkOp) (list (pair i64 i64))))))
+                         (bv-acc (list af/AmpkView)) (op-acc (list af/AmpkOp)) (szm (map i64 i64)))
+    -> (pair bool (pair str (pair i64 (pair (list af/AmpkView) (pair (list af/AmpkOp) (map i64 i64))))))
     (if (fx>= l nl)
-      (cons t (cons "" (cons (reverse bv-acc) (cons (reverse op-acc) (reverse sz-acc)))))
+      (cons t (cons "" (cons next-bid (cons (reverse bv-acc) (cons (reverse op-acc) szm)))))
       (let* ((t0 (fx+ tbase (fx* l 8)))
              (rq (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (fx+ t0 1)))))
              (rk (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (fx+ t0 2)))))
@@ -751,40 +809,43 @@
              (rdn (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (fx+ t0 7))))))
         (if (or (not (fx= rq rk)) (not (fx= rq rv)))
           (cons nil (cons (cat "mixed activation representations across Q/K/V in layer " (str l))
-                          (cons nil (cons nil nil))))
+                          (cons 0 (cons nil (cons nil szm)))))
           (let* ((xg (fx/ l 32))
                  (xg-next (if (and (fx< (fx+ l 1) nl) (fx= (fxmod (fx+ l 1) 32) 0)) (fx+ xg 1) xg))
                  (vx (fx+ (fx+ bv0 1) xg)) (vx-out (fx+ (fx+ bv0 1) xg-next))
-                 (x-groups (fx+ (fx/ (fx- nl 1) 32) 1))
-                 (g (fx/ l gstride))
                  (new-grp (fx= (fxmod l gstride) 0))
-                 (bid0 (fx+ base-t (fx* g 10)))
-                 (vid0 (fx+ (fx+ (fx+ bv0 1) x-groups) (fx* g 10)))
+                 (g-end (let ((ge (fx+ l gstride))) (if (fx> ge nl) nl ge)))
+                 (g-oa (if new-grp (group-needs-oa-p all-ts tbase l g-end) (not (fx= ro 0))))
+                 (b0 (if new-grp next-bid grp-bid))
+                 (nbid2 (if new-grp (fx+ b0 (if g-oa 10 9)) next-bid))
+                 ;; Dense buffer IDs in this group:
+                 ;;   +0: xa_att, +1: q, +2: k, +3: v, +4: tmp_a, +5: xa_ffn, +6: gu, +7: sw, +8: tmp_f, [+9: oa iff g-oa]
                  (rb-qkv (act-row-bytes emb rq)) (rb-q (fx* 4 qdim)) (rb-kv (fx* 4 kvdim))
                  (rb-oa (act-row-bytes qdim ro)) (rb-emb (fx* 4 emb))
                  (rb-fna (act-row-bytes emb rgu)) (rb-gu (fx* 8 ffn)) (rb-sw (act-row-bytes ffn rdn))
-                 (nbvs (if new-grp
-                         (list (af/make-ampkview bid0 1 0 rb-qkv rb-qkv 0)
-                               (af/make-ampkview (fx+ bid0 1) 1 0 rb-q rb-q 0)
-                               (af/make-ampkview (fx+ bid0 2) 1 0 rb-kv rb-kv 0)
-                               (af/make-ampkview (fx+ bid0 3) 1 0 rb-kv rb-kv 0)
-                               (af/make-ampkview (fx+ bid0 4) 1 0 rb-oa rb-oa 0)
-                               (af/make-ampkview (fx+ bid0 5) 1 0 rb-emb rb-emb 0)
-                               (af/make-ampkview (fx+ bid0 6) 1 0 rb-fna rb-fna 0)
-                               (af/make-ampkview (fx+ bid0 7) 1 0 rb-gu rb-gu 0)
-                               (af/make-ampkview (fx+ bid0 8) 1 0 rb-sw rb-sw 0)
-                               (af/make-ampkview (fx+ bid0 9) 1 0 rb-emb rb-emb 0))
-                         nil))
-                 (nszs (if new-grp
-                         (list (cons bid0 rb-qkv) (cons (fx+ bid0 1) rb-q) (cons (fx+ bid0 2) rb-kv)
-                               (cons (fx+ bid0 3) rb-kv) (cons (fx+ bid0 4) rb-oa) (cons (fx+ bid0 5) rb-emb)
-                               (cons (fx+ bid0 6) rb-fna) (cons (fx+ bid0 7) rb-gu) (cons (fx+ bid0 8) rb-sw)
-                               (cons (fx+ bid0 9) rb-emb))
-                         nil))
-                 (vxa vid0) (vq (fx+ vid0 1)) (vk (fx+ vid0 2)) (vv (fx+ vid0 3))
-                 (voa (fx+ vid0 4)) (vta (fx+ vid0 5)) (vxf (fx+ vid0 6)) (vgu (fx+ vid0 7))
-                 (vsw (fx+ vid0 8)) (vtf (fx+ vid0 9))
-                 (o-ops (if (fx= ro 0)
+                 (sz1 (map-put-max (map-put-max (map-put-max (map-put-max szm b0 rb-qkv) (fx+ b0 1) rb-q)
+                                                (fx+ b0 2) rb-kv) (fx+ b0 3) rb-kv))
+                 (sz2 (map-put-max (map-put-max (map-put-max (map-put-max (map-put-max sz1 (fx+ b0 4) rb-emb)
+                                                                          (fx+ b0 5) rb-fna)
+                                                             (fx+ b0 6) rb-gu)
+                                                (fx+ b0 7) rb-sw) (fx+ b0 8) rb-emb))
+                 (sz3 (if (not (fx= ro 0)) (map-put-max sz2 (fx+ b0 9) rb-oa) sz2))
+                 (need-oa (not (fx= ro 0)))
+                 (base-bvs (list (af/make-ampkview b0 1 0 rb-qkv rb-qkv 0)
+                                 (af/make-ampkview (fx+ b0 1) 1 0 rb-q rb-q 0)
+                                 (af/make-ampkview (fx+ b0 2) 1 0 rb-kv rb-kv 0)
+                                 (af/make-ampkview (fx+ b0 3) 1 0 rb-kv rb-kv 0)
+                                 (af/make-ampkview (fx+ b0 4) 1 0 rb-emb rb-emb 0)
+                                 (af/make-ampkview (fx+ b0 5) 1 0 rb-fna rb-fna 0)
+                                 (af/make-ampkview (fx+ b0 6) 1 0 rb-gu rb-gu 0)
+                                 (af/make-ampkview (fx+ b0 7) 1 0 rb-sw rb-sw 0)
+                                 (af/make-ampkview (fx+ b0 8) 1 0 rb-emb rb-emb 0)))
+                 (nbvs (if need-oa (append base-bvs (list (af/make-ampkview (fx+ b0 9) 1 0 rb-oa rb-oa 0))) base-bvs))
+                 (vxa next-vid) (vq (fx+ next-vid 1)) (vk (fx+ next-vid 2)) (vv (fx+ next-vid 3))
+                 (vta (fx+ next-vid 4)) (vxf (fx+ next-vid 5)) (vgu (fx+ next-vid 6))
+                 (vsw (fx+ next-vid 7)) (vtf (fx+ next-vid 8)) (voa (fx+ next-vid 9))
+                 (nvid2 (fx+ next-vid (if need-oa 10 9)))
+                 (o-ops (if (not need-oa)
                           (list (af/make-ampkop 6 0 (list (fx+ t0 4) vq vta) nil 0 0))
                           (list (af/make-ampkop 5 ro (list vq voa) (list qdim) 0 0)
                                 (af/make-ampkop 6 0 (list (fx+ t0 4) voa vta) nil 0 0))))
@@ -802,9 +863,9 @@
                                               (af/make-ampkop 10 rdn (list vgu vsw) (list ffn) 0 0)
                                               (af/make-ampkop 6 0 (list (fx+ t0 7) vsw vtf) nil 0 0)
                                               (af/make-ampkop 7 0 (list vx vtf vx-out) (list emb) 0 0))))))
-            (emit-all-layers all-ts tbase (fx+ l 1) nl gstride base-t bv0 emb ffn heads kvh hd
-                             qdim kvdim eps-bits sc-bits
-                             (rev-push-views nbvs bv-acc) (rev-push-ops l-ops op-acc) (rev-push-szs nszs sz-acc)))))))
+            (emit-all-layers all-ts tbase (fx+ l 1) nl gstride b0 nbid2 nvid2
+                             bv0 emb ffn heads kvh hd qdim kvdim eps-bits sc-bits
+                             (rev-push-views nbvs bv-acc) (rev-push-ops l-ops op-acc) sz3))))))
 
   ;; Push AmpkView list onto accumulator.
   (def- rev-push-views ((xs (list af/AmpkView)) (acc (list af/AmpkView))) -> (list af/AmpkView)
@@ -814,37 +875,6 @@
   (def- rev-push-ops ((xs (list af/AmpkOp)) (acc (list af/AmpkOp))) -> (list af/AmpkOp)
     (if (null xs) acc (rev-push-ops (cdr xs) (cons (car xs) acc))))
 
-  ;; Push (bid . row-bytes) list onto accumulator.
-  (def- rev-push-szs ((xs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null xs) acc (rev-push-szs (cdr xs) (cons (car xs) acc))))
-
-  ;; Derive exact `[first-op, last-op]` interval for buffer `bid` by scanning `ops` and `views`.
-  (def- derive-one-interval ((bid i64) (ops (list af/AmpkOp)) (views (list af/AmpkView))
-                             (op-idx i64) (lo i64) (hi i64)) -> (pair i64 i64)
-    (if (null ops)
-      (cons (if (fx< lo 0) 0 lo) (if (fx< hi 0) 0 hi))
-      (let ((used (op-uses-buf-p (af/ampkop-views (car ops)) views bid)))
-        (derive-one-interval bid (cdr ops) views (fx+ op-idx 1)
-                             (if (and used (fx< lo 0)) op-idx lo)
-                             (if used op-idx hi)))))
-
-  ;; True when any view id in `vids` references non-tensor buffer `bid`.
-  (def- op-uses-buf-p ((vids (list i64)) (views (list af/AmpkView)) (bid i64)) -> bool
-    (cond
-      ((null vids) nil)
-      ((let ((tgt (af/ampkview-target (nth-view views (car vids)))))
-         (and (fx< tgt 2147483648) (fx= tgt bid))) t)
-      (t (op-uses-buf-p (cdr vids) views bid))))
-
-  ;; Index into AmpkView list.
-  (def- nth-view ((vs (list af/AmpkView)) (i i64)) -> af/AmpkView
-    (if (fx<= i 0) (car vs) (nth-view (cdr vs) (fx- i 1))))
-
-  ;; Build non-persistent BufReq with exact derived live interval from `ops` and `views`.
-  (def- mk-derived-req ((bid i64) (sz i64) (ops (list af/AmpkOp)) (views (list af/AmpkView))) -> BufReq
-    (let ((iv (derive-one-interval bid ops views 0 -1 -1)))
-      (make-bufreq bid nil sz 6 (car iv) (cdr iv))))
-
   ;; Stage 1 (Header-only): validate ALL Llama metadata, tensor inventory, shapes, dtypes, spans,
   ;; tokenizer, PLAN, MEMPLAN, and META before fetching a single weight byte!
   ;; `t-max-cap`: if > 0, caps context length `T_max = min(context_length, t-max-cap)` (e.g. 4096).
@@ -852,6 +882,7 @@
                          (max-threads i64) (t-max-cap i64)) -> (pair bool (pair str (? LlamaJob)))
     (let* ((kvs (gs/ggufheader-kvs hdr))
            (ts (gs/ggufheader-tensors hdr))
+           (dt-all-err (check-all-gguf-dtypes ts))
            (arch-kv (gs/gguf-find-kv kvs "general.architecture"))
            (arch (if (and (not (null arch-kv)) (fx= (gs/ggufkv-vtype arch-kv) 8)) (gs/ggufkv-sval arch-kv) ""))
            (nl (gs/gguf-kv-int kvs "llama.block_count"))
@@ -866,6 +897,8 @@
            (rb-opt (gs/gguf-kv-f32-bits kvs "llama.rope.freq_base"))
            (emb-gt (gs/gguf-find-tensor ts "token_embd.weight")))
       (cond
+        ((not (null dt-all-err))
+         (cons nil (cons dt-all-err nil)))
         ((not (equal arch "llama"))
          (cons nil (cons "GGUF general.architecture must be 'llama'" nil)))
         ((or (null nl) (null emb) (null ffn) (null heads) (null emb-gt))
@@ -977,7 +1010,7 @@
                    (plan-sec (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
                    (mp-sec (af/memplan-section reg-sz bufs roles))
                    (ten-sec (encode-tensors-from-tasks all-ts spans))
-                   (tail (build-meta-tail kvs vocab))
+                   (tail (build-meta-tail kvs tok-list vocab))
                    (meta (af/meta-section
                            (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
                                  (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))

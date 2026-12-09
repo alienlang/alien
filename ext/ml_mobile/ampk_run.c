@@ -352,9 +352,16 @@ int ampk_init_roles(ampk_model *m, ampk_err *e) {
 
 typedef struct {
     ampk_model *m;
-    const int32_t *tokens;
+    ampk_tok_iter_fn iter;
+    const void *iter_ctx;
     uint32_t n;
 } prefill_fenv_ctx;
+
+static int array_tok_iter(const void *ctx, uint32_t idx, int32_t *out) {
+    const int32_t *tokens = (const int32_t *)ctx;
+    *out = tokens[idx];
+    return 1;
+}
 
 static int prefill_fenv_body(void *p) {
     prefill_fenv_ctx *c = (prefill_fenv_ctx *)p;
@@ -368,7 +375,8 @@ static int prefill_fenv_body(void *p) {
         uint32_t chunk = (c->n - done > p_cap) ? p_cap : (c->n - done);
         int is_last = (done + chunk == c->n);
         for (uint32_t i = 0; i < chunk; i++) {
-            int32_t t = c->tokens[done + i];
+            int32_t t = 0;
+            if (!c->iter(c->iter_ctx, done + i, &t)) return AMPK_ERR_ARG;
             tok_in[i] = t;
             hist[cur_pos + i] = t;
         }
@@ -388,20 +396,21 @@ static int check_text_model(const ampk_model *m, ampk_err *e) {
     return AMPK_OK;
 }
 
-int ampk_prefill(ampk_model *m, const int32_t *tokens, int32_t n, ampk_err *e) {
+int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e) {
     int rc = check_text_model(m, e);
     if (rc != AMPK_OK) return rc;
-    if (m->state == AMPK_STATE_POISONED || !tokens || n <= 0 || (uint32_t)n > m->eff_ctx - m->committed_pos) {
+    if (m->state == AMPK_STATE_POISONED || !iter || n <= 0 || (uint32_t)n > m->eff_ctx - m->committed_pos) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid prefill state or token count");
     }
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
-    for (int32_t i = 0; i < n; i++) {
-        if (tokens[i] < 0 || (uint32_t)tokens[i] >= vocab) {
+    for (uint32_t i = 0; i < (uint32_t)n; i++) {
+        int32_t t = 0;
+        if (!iter(ctx, i, &t) || t < 0 || (uint32_t)t >= vocab) {
             return ampk_set_err(e, AMPK_ERR_ARG, "token id out of vocab range");
         }
     }
-    prefill_fenv_ctx ctx = {m, tokens, (uint32_t)n};
-    rc = ampk_fenv_call(prefill_fenv_body, &ctx);
+    prefill_fenv_ctx pctx = {m, iter, ctx, (uint32_t)n};
+    rc = ampk_fenv_call(prefill_fenv_body, &pctx);
     if (rc != AMPK_OK) {
         m->state = AMPK_STATE_POISONED;
         return ampk_set_err(e, rc, "STEP execution failed");
@@ -409,6 +418,11 @@ int ampk_prefill(ampk_model *m, const int32_t *tokens, int32_t n, ampk_err *e) {
     m->committed_pos += (uint32_t)n;
     m->state = AMPK_STATE_READY;
     return AMPK_OK;
+}
+
+int ampk_prefill(ampk_model *m, const int32_t *tokens, int32_t n, ampk_err *e) {
+    if (!tokens) return ampk_set_err(e, AMPK_ERR_ARG, "invalid prefill state or token count");
+    return ampk_prefill_iter(m, n, array_tok_iter, tokens, e);
 }
 
 int ampk_append(ampk_model *m, int32_t token, ampk_err *e) {
