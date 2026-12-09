@@ -1,13 +1,20 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Wave 14B Opt-in AlienPic Studio v2
-;;; Companion Mobile Pillar Showcase:
+;;; examples/alienpic/studio/studio_bridges.aln -- Wave 15C Opt-in AlienPic Studio v3
+;;; All 4 Companion Mobile Pillars Wired Live End-to-End (0 B Core Bloat):
 ;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
-;;;   2. Packs & validates a real vision AMPK v1 container (PLAN + MEMPLAN + Q8_0 weights)
-;;;      using unmodified lib/ml_mobile/ampk_format.aln & lib/ml_mobile/ampk_plan_check.aln,
-;;;      optionally emitting it via --emit-ampk OUT.ampk for studio_ml_host.c C11 validation.
-;;;   3. Persists Studio AI classification tags through unmodified lib/db_mobile/log.aln (ADML v1)
-;;;      and verifies torn-tail crash recovery & fail-closed corruption rejection.
+;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a real vision AMPK v1 container
+;;;                   (PLAN + MEMPLAN + Q8_0 weights) via unmodified lib/ml_mobile/ampk_format.aln
+;;;                   & ampk_plan_check.aln (--emit-ampk OUT.ampk).
+;;;   3. db_mobile    (touch.bridge.db.v1): verifies ADML v1 WAL torn-tail crash recovery &
+;;;                   tamper rejection via lib/db_mobile/log.aln + edition metadata & crash-safe
+;;;                   open verification via lib/db_mobile/store.aln (ADMK/ADMT + SimFs).
+;;;   4. audio_rt     (touch.bridge.audio.v1): builds & emits a real checked freestanding C11
+;;;                   48 kHz stereo shutter-chime DSP kernel via unmodified lib/audio_rt/gain_kernel.aln
+;;;                   & emit_c11.aln (--emit-audio-c OUT.c).
+;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photo_0.jpg via
+;;;                   pure-Alien lib/jpeg.aln, resizes to 64x64 RGBA via lib/image.aln, and verifies
+;;;                   pixel-exact lossless WebP round-trip via lib/webp_lossless.aln.
 ;;;
-;;; Strictly opt-in: ext/touch/core & lib/touch carry 0 bytes of ml_mobile or db_mobile code.
+;;; Strictly opt-in: ext/touch/core & lib/touch carry 0 bytes of companion pillar code.
 
 (import result :as res)
 (import sh :as sh)
@@ -15,6 +22,13 @@
 (import ml_mobile.ampk_format :as af)
 (import ml_mobile.ampk_plan_check :as pc)
 (import db_mobile.log :as adml)
+(import db_mobile.segment :as dbsg)
+(import db_mobile.store :as dbs)
+(import audio_rt.gain_kernel :as agk)
+(import audio_rt.emit_c11 :as ac11)
+(import jpeg :as jpeg)
+(import image :as img)
+(import webp_lossless :as webp)
 
 (def- need ((ok bool) (msg str)) -> i64 !io
   (if ok
@@ -39,7 +53,7 @@
     ((br/BridgeErr code msg)
      (need nil (cat label " unexpected err " (str code) ": " msg)))))
 
-;; Build a real vision (kind=4, IMAGE_ENCODE) AMPK v1 package with Q8_0 classifier weights.
+;; Pillar 1 (ml_mobile): real vision (kind=4, IMAGE_ENCODE) AMPK v1 package with Q8_0 weights.
 (def- build-studio-ampk () -> str !io
   (let* ((base-fields (list (cons 0 4) (cons 4 7) (cons 16 2) (cons 20 2) (cons 24 1) (cons 28 1)
                             (cons 32 1) (cons 172 4) (cons 36 2) (cons 44 64) (cons 48 128) (cons 52 2)
@@ -59,14 +73,14 @@
          (meta (af/meta-section base-fields region ""))
          (w-sz (af/tensor-sizes (af/dt-q8-0) 0 (list 64 6)))
          (w-tensor (af/make-ampktensor (af/dt-q8-0) 0 (list 64 6) 0 (af/zeros (car w-sz)) (af/zeros (cdr w-sz))))
-         (spec (af/make-ampkspec "alienpic studio v2" meta (list w-tensor) plan memplan "" nil))
+         (spec (af/make-ampkspec "alienpic studio v3" meta (list w-tensor) plan memplan "" nil))
          (packed (af/pack-ampk spec)))
     (need (car packed) (cat "pack-ampk refused vision package: " (cdr packed)))
     (print (cat "[OK] studio ml_mobile AMPK v1 vision PLAN+MEMPLAN packed: " (str (len (cdr packed))) " B"))
     (cdr packed)))
 
-;; Verify Studio AI-tag persistence & torn-tail crash recovery through real lib/db_mobile/log.aln (ADML v1).
-(def- verify-studio-adml () -> i64 !io
+;; Pillar 2 (db_mobile): ADML v1 WAL torn-tail crash recovery + db_mobile.store ADMK/SimFs edition verify.
+(def- verify-studio-db-mobile () -> i64 !io
   (let* ((salt "STUDIO01")
          (r-hdr (adml/adml-header-encode 1 salt 1)))
     (match r-hdr
@@ -80,7 +94,6 @@
             ((res/Ok f2)
              (let* ((wal-clean (cat hdr f1 f2))
                     (wal-torn (cat wal-clean "TORN_FRAME_BYTES")))
-               ;; 1. Torn-tail crash recovery recovers both committed AI-tag frames and trims tail.
                (match (adml/adml-scan wal-torn 1 salt 1 0 0 -1 nil 64)
                  ((res/Err le) (need nil (cat "adml torn recovery failed: " (adml/log-err-msg le))))
                  ((res/Ok sc)
@@ -92,28 +105,113 @@
                           "frame 1 payload exact")
                     (need (equal (adml/adml-frame-payload wal-torn (car (cdr frs))) "tag:photo_0:Europa:q8=7.84")
                           "frame 2 payload exact")
-                    ;; 2. Bitflip inside required frame 1 MUST fail closed with LogCorrupt!
                     (let* ((corrupt (cat (sub wal-clean 0 40) "X" (sub wal-clean 41 (len wal-clean))))
                            (rc-bad (adml/adml-scan corrupt 1 salt 1 0 2 -1 nil 64)))
                       (need (res/err-p rc-bad) "corrupted required ADML frame must fail closed")
-                      (print (cat "[OK] studio db_mobile ADML v1 WAL: 2 AI-tag commits ("
-                                  (str (len wal-clean)) " B), torn-tail recovery & tamper rejection PASS"))
-                      0)))))))))))))
+                      ;; Also verify db_mobile.segment (ADMS/ADMN) + db_mobile.store (ADMK + SimFs reboot open)!
+                      (let* ((ed "0123456789abcdef")
+                             (nm "alienpic_studio")
+                             (fp (af/zeros 32))
+                             (crec (dbs/make-creationrec 1 2 4194304 ed nm))
+                             (gen-b
+                               (match (dbsg/adms-encode (dbsg/make-segheader (dbsg/SEG-KIND-GENESIS) fp 1 0 0 0 0 0) "")
+                                 ((res/Ok b) b)
+                                 ((res/Err _) "")))
+                             (s0-b
+                               (let* ((gs (list (dbsg/make-segentry (dbsg/SEG-KIND-GENESIS) "genesis.adms" (len gen-b) 1 0 0 0)))
+                                      (ls (list (dbsg/make-logentry 1 "log-1.adml" salt 1 0)))
+                                      (mf (dbsg/make-manifest 1 1 2 4194304 fp 1 0 0 1 nil gs ls)))
+                                 (match (dbsg/admn-encode mf) ((res/Ok b) b) ((res/Err _) "")))))
+                        (need (and (> (len gen-b) 0) (> (len s0-b) 0)) "adms genesis + admn manifest encoded")
+                        (match (dbs/admk-encode crec)
+                          ((res/Err se) (need nil (cat "admk encode: " (dbs/store-err-msg se))))
+                          ((res/Ok raw-admk)
+                           (match (dbs/admk-decode raw-admk ed nm)
+                             ((res/Err se) (need nil (cat "admk decode: " (dbs/store-err-msg se))))
+                             ((res/Ok dec)
+                              (need (fx= (dbs/creationrec-heap-budget dec) 4194304) "admk heap budget exact")
+                              (let ((fs0 (dbs/sim-fs-new 2 2 nil t "boot-studio-1")))
+                                (match (dbs/sim-create-edition fs0 nm ed 1 2 4194304 gen-b wal-clean s0-b)
+                                  ((res/Err p) (need nil (cat "sim-create-edition: " (dbs/store-err-msg (cdr p)))))
+                                  ((res/Ok fs1)
+                                   (let ((fs2 (dbs/sim-reboot fs1 t "boot-studio-2")))
+                                     (match (dbs/sim-open-name fs2 nm nil t)
+                                       ((res/Err p) (need nil (cat "sim-open-name: " (dbs/store-err-msg (cdr p)))))
+                                       ((res/Ok ores)
+                                        (need (equal (dbs/simopenres-ed-id ores) ed) "reopened exact edition")
+                                        (need (dbs/simopenres-writable ores) "reopened edition writable")
+                                        (print (cat "[OK] studio db_mobile ADML v1 WAL ("
+                                                    (str (len wal-clean))
+                                                    " B) + ADMS/ADMN/ADMK SimFs reboot recovery PASS"))
+                                        0))))))))))))))))))))))))
+
+;; Pillar 3 (audio_rt): compile checked 48 kHz stereo shutter-chime DSP kernel to freestanding C11.
+(def- build-studio-audio-c11 () -> str !io
+  (let ((prog (agk/gain-mix-program "adsp_studio_shutter" nil)))
+    (match (ac11/emit-c11 prog)
+      ((res/Err e) (need nil (cat "audio_rt.emit-c11 failed: " e)) "")
+      ((res/Ok src)
+       (need (> (len src) 1024) "emitted audio_rt C11 source non-empty")
+       (print (cat "[OK] studio audio_rt freestanding C11 shutter DSP kernel emitted: "
+                   (str (len src)) " B"))
+       src))))
+
+;; Pillar 4 (mobile_media): pure-Alien JPEG decode -> 64x64 RGBA thumbnail -> lossless WebP round-trip.
+(def- verify-studio-mobile-media ((photo-path str)) -> i64 (!io !fs-ro)
+  (let ((jpg-bytes (read-file photo-path)))
+    (match (jpeg/jpeg-decode jpg-bytes)
+      ((res/Err e) (need nil (cat "jpeg-decode failed: " e)))
+      ((res/Ok jdec)
+       (let ((im (jpeg/jpegdecoded-image jdec)))
+         (need (and (> (img/image-width im) 64) (> (img/image-height im) 64))
+               "decoded AlienPic JPEG has >64x64 dimensions")
+         (match (img/image-resize-area im 64 64)
+           ((res/Err e) (need nil (cat "image-resize-area failed: " e)))
+           ((res/Ok thumb)
+            (match (img/image-to-rgba thumb)
+              ((res/Err e) (need nil (cat "image-to-rgba failed: " e)))
+              ((res/Ok rgba)
+               (match (webp/webp-lossless-encode rgba)
+                 ((res/Err e) (need nil (cat "webp-lossless-encode failed: " e)))
+                 ((res/Ok wb)
+                  (match (webp/webp-lossless-decode wb)
+                    ((res/Err e) (need nil (cat "webp-lossless-decode failed: " e)))
+                    ((res/Ok back)
+                     (need (img/image-equal? rgba back) "WebP lossless thumbnail round-trip pixel-exact")
+                     (print (cat "[OK] studio mobile_media pure-Alien JPEG ("
+                                 (str (img/image-width im)) "x" (str (img/image-height im))
+                                 ") -> 64x64 RGBA -> lossless WebP (" (str (len wb)) " B) pixel-exact PASS"))
+                     0)))))))))))))
+
+(def- parse-opt ((args (list str)) (flag str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) "")
+    ((equal (car args) flag) (car (cdr args)))
+    (t (parse-opt (cdr args) flag))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let* ((args (cdr (sys-argv)))
+         (ampk-out (parse-opt args "--emit-ampk"))
+         (audio-out (parse-opt args "--emit-audio-c"))
+         (photo-arg (parse-opt args "--photo"))
+         (photo-path (if (equal photo-arg "") "examples/alienpic/assets/photo_0.jpg" photo-arg))
          (ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
-         (aud-res (br/bridge-audio-spec (br/make-audiobridgecfg "shutter_fx" 48000 128)))
+         (aud-res (br/bridge-audio-spec (br/make-audiobridgecfg "adsp_studio_shutter" 48000 128)))
          (med-res (br/bridge-media-spec (br/make-mediabridgecfg "studio_preview" "webp" "bloom_hdr")))
          (db-res (br/bridge-db-spec (br/make-dbbridgecfg "alienpic_local" "hnsw" "favorites_v1"))))
     (check-bridge "ml_mobile" ml-res (br/BRIDGE-KIND-ML))
     (check-bridge "audio_dsp" aud-res (br/BRIDGE-KIND-AUDIO))
     (check-bridge "mobile_media" med-res (br/BRIDGE-KIND-MEDIA))
     (check-bridge "db_mobile" db-res (br/BRIDGE-KIND-DB))
-    (let ((ampk-bytes (build-studio-ampk)))
-      (if (and (= (len args) 2) (equal (car args) "--emit-ampk"))
-        (need (sh/write-atomic (nth 1 args) ampk-bytes 420) "write studio_tagger.ampk")
+    (let ((ampk-bytes (build-studio-ampk))
+          (audio-c11 (build-studio-audio-c11)))
+      (if (not (equal ampk-out ""))
+        (need (sh/write-atomic ampk-out ampk-bytes 420) "write studio_tagger.ampk")
         0)
-      (verify-studio-adml)
-      (print "[PASS] AlienPic Studio v2: 4 bridges + AMPK v1 PLAN/MEMPLAN + ADML v1 WAL verified")
+      (if (not (equal audio-out ""))
+        (need (sh/write-atomic audio-out audio-c11 420) "write studio_shutter_dsp.c")
+        0)
+      (verify-studio-db-mobile)
+      (verify-studio-mobile-media photo-path)
+      (print "[PASS] AlienPic Studio v3: all 4 companion pillars (ml_mobile + db_mobile + audio_rt + mobile_media) verified")
       0)))
