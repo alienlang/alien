@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 275 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 276 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2685,14 +2685,22 @@ def xa_air_ra_xc_mark(blocks, i, n, mk, acc):
             acc
         ))
 
-# `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-# `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+# True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+# descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+def xa_air_ra_tgt_cold_calls_p(target):
+    nm = xa_air_ra_tgt_name(target)
+    return al_or(
+        (xa_air_ra_tgt_is_pinned_p(target, "r12") if al_equal(nm, "x86-64") else None),
+        lambda: al_equal(nm, "aarch64")
+    )
+
+# `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+# (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+# handler, catch or arena region.
 def xa_air_ra_xc_mark_exit_calls(air_fn, target):
     blocks = xa_air_fn_blocks(air_fn)
     n = (al_len(blocks) if vecp(blocks) else 0)
-    if ((n < 2) or
-        (not al_equal(xa_air_ra_tgt_name(target), "x86-64")) or
-        (not al_truthy(xa_air_ra_tgt_is_pinned_p(target, "r12")))):
+    if ((n < 2) or (not al_truthy(xa_air_ra_tgt_cold_calls_p(target)))):
         return air_fn
     else:
         bi = xa_air_ra_xc_blocks(blocks, 0, n, xa_air_ra_bridge_blk_map_loop(blocks, 0, n, {}), None, None, None)

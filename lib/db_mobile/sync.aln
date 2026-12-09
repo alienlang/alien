@@ -155,7 +155,7 @@
       acc
       (let* ((cr (get cols (car cids)))
              (vb (match (rg/cellreg-val cr) ((rg/CellValErased) 1) ((rg/CellValVal v) (dbval-est-bytes v)))))
-        (cell-cols-est-bytes (cdr cids) cols (fx+ acc (fx+ 20 vb))))))
+        (cell-cols-est-bytes (cdr cids) cols (fx+ acc (fx+ 21 vb))))))
 
   ;; Sum encoded bytes across a RowGranRow value tuple (100% tail-recursive).
   (def- vec-vals-est-bytes ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64

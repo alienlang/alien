@@ -99,7 +99,8 @@ fn xav_a64_tc_plain_load_p(ins: Vec<Val>, toff: i64) -> bool {
 /// `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
 /// or 0 otherwise.
 pub fn xav_t2_fn_in_bytes(fent: Val, lmod: Val) -> i64 {
-    if (lmod.is_none() || (!(pairp(fent) && (xav_list_len(fent) == 7)))) {
+    let raw_lmod = xav_a64_csp_raw_lmod(lmod);
+    if (raw_lmod.is_none() || (!(pairp(fent) && (xav_list_len(fent) == 7)))) {
         0
     } else {
         let t2 = xav_t2_find_section(nth(6, fent));
