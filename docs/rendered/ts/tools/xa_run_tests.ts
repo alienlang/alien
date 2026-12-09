@@ -2811,7 +2811,9 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("wasm32-serial-par-r6", "", xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null), env, wd, 180n),
     xrtCmdJob("r2-r3-crc32-adler32", "", xrtAlnScript(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", null), env, wd, 180n),
     xrtCmdJob("w13a-csp-targets", "", xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", null), env, wd, 300n),
-    xrtCmdJob("r1-u8-vec-word-copy-fill", "", xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null), env, wd, 180n)
+    xrtCmdJob("a64-neon-autovec", "", xrtAlnScript(repo, "tests/multi_target/a64_neon_autovec_test.aln", null), env, wd, 300n),
+    xrtCmdJob("r1-u8-vec-word-copy-fill", "", xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null), env, wd, 180n),
+    xrtCmdJob("gc-los-nonmoving", "", xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", null), env, wd, 180n)
   ];
 }
 
