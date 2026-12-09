@@ -21,6 +21,7 @@
 (import result :as res)
 (import touch.aot_arm64 :as aa)
 (import touch.aot_arm64_emit :as em)
+(import touch.aot_arm64_mir :as mir)
 (import touch.fe :as fe)
 (import touch.proto_ids :as p)
 (import str :as s)
@@ -381,6 +382,61 @@
                           (str (len (aa/aot-arm64-ok-bytes a1))) "B, 0 external struct_pred relocs"))
               0))))))))
 
+;; True iff 4-byte-aligned instruction word `want` appears inside `.text` byte stream `txt`.
+(def- text-has-aligned-word? ((txt str) (i i64) (want i64)) -> bool
+  (if (> (+ i 4) (len txt)) nil
+    (let ((w (+ (byte txt i)
+                (+ (fxshl (byte txt (+ i 1)) 8)
+                   (+ (fxshl (byte txt (+ i 2)) 16)
+                      (fxshl (byte txt (+ i 3)) 24))))))
+      (if (= w want) t (text-has-aligned-word? txt (+ i 4) want)))))
+
+;; Wave 21E regression: verifies that shared compiled .text contains independent aligned A64 opcode words
+;; for STUB-MK-VEC1 (0xA900016D = STP x13,x0,[x11,#0]) and STUB-MK-VEC2 (0xA9008161 = STP x1,x0,[x11,#8])
+;; while omitting generic STUB-MK-VEC (0xF13FFC5F = CMP x2,#4095), and separately verifies deterministic
+;; object emission for both iOS Mach-O and Android ELF64.
+(def- check-w21e-vec-reg-stubs () -> i64 (!io)
+  (let* ((src (cat "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event))\n"
+                   "  (let ((v1 (vec (State-n s)))\n"
+                   "        (v2 (vec (State-n s) (+ (State-n s) 1))))\n"
+                   "    (cons (make-State (+ (vec-get v1 0) (+ (vec-get v2 0) (vec-get v2 1)))) nil)))\n"
+                   "(def view ((s State)) (v-node 0 1 nil nil nil nil nil))\n"))
+         ;; Independent ARM64 Architecture Reference Manual instruction encodings (not derived via enc/):
+         (op-stp-vec1 2835349869)  ; 0xA900016D: STP x13, x0, [x11, #0]
+         (op-stp-vec2 2835382625)  ; 0xA9008161: STP x1,  x0, [x11, #8]
+         (op-cmp-gen  4047502431)  ; 0xF13FFC5F: SUBS xzr, x2, #4095 (CMP x2, #4095)
+         (fr (fe/fe-compile src)))
+    (match fr
+      ((fe/FeErr _ m) (progn (print (cat "[FAIL] w21e vec1/vec2 fe-compile: " m)) 1))
+      ((fe/FeOk m)
+       (match (mir/compile-mir-to-arm64 m)
+         ((res/Err _) (progn (print "[FAIL] w21e compile-mir-to-arm64 failed") 1))
+         ((res/Ok cm)
+          (let* ((txt (em/compiledmodule-text cm))
+                 (i1 (aa/aot-arm64-emit-obj m "w21e" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (i2 (aa/aot-arm64-emit-obj m "w21e" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (a1 (aa/aot-arm64-emit-obj m "w21e" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (a2 (aa/aot-arm64-emit-obj m "w21e" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (ib (aa/aot-arm64-ok-bytes i1))
+                 (ab (aa/aot-arm64-ok-bytes a1)))
+            (cond
+              ((or (aa/aot-arm64-err? i1) (aa/aot-arm64-err? a1)
+                   (not (equal ib (aa/aot-arm64-ok-bytes i2)))
+                   (not (equal ab (aa/aot-arm64-ok-bytes a2))))
+               (progn (print "[FAIL] w21e vec1/vec2 ARM64 emit/determinism failed") 1))
+              ((or (not (text-has-aligned-word? txt 0 op-stp-vec1))
+                   (not (text-has-aligned-word? txt 0 op-stp-vec2)))
+               (progn (print "[FAIL] w21e specialized STUB-MK-VEC1/VEC2 aligned opcodes missing in .text") 1))
+              ((text-has-aligned-word? txt 0 op-cmp-gen)
+               (progn (print "[FAIL] w21e unexpectedly emitted generic STUB-MK-VEC in .text") 1))
+              (t
+               (progn
+                 (print (cat "[PASS] w21e ARM64 STUB-MK-VEC1/VEC2 aligned .text opcodes & deterministic: ios="
+                             (str (len ib)) "B, android=" (str (len ab)) "B (0 generic STUB-MK-VEC)"))
+                 0))))))))))
+
 ;; Wave 20C regressions: direct-MIR entry arity enforcement and checked signed branch displacements.
 (def- check-w20c-arm64-guards () -> i64 (!io)
   (let* ((p0 (fe/make-mirparam "a" (fe/MTNil)))
@@ -444,8 +500,9 @@
                 (aa/TgtAndroidArm64) 1 128))
          (f12 (check-mirmod-metadata))
          (f13 (check-w19a-stubs))
-         (f14 (check-w20c-arm64-guards)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 f14)))))))))))))))
+         (f14 (check-w20c-arm64-guards))
+         (f15 (check-w21e-vec-reg-stubs)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
