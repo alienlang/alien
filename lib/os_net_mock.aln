@@ -63,6 +63,7 @@
     os-net-mock-boot os-net-mock-with-now os-net-mock-sync-fs-prov
     os-net-mock-add-vhost os-net-mock-add-dns os-net-mock-add-fs-obj
     os-net-mock-mint-picker os-net-mock-erase-fs-obj os-net-mock-revoke-picker
+    os-net-mock-apply-k13-drain-verdict
     os-net-mock-exec-fs-cmd
     ;; Request (S0..S9 + K13), V2 additive requests, Flow-Export (F0..F6), handle ops & demo seeder
     os-net-mock-request os-net-mock-request-v2 os-net-mock-slot-info
@@ -741,6 +742,20 @@
   (def- mock-outcome-ok-p ((out abi/NetOutcome)) -> bool
     (match (abi/netoutcome-res out) ((abi/NetOk) t) (_ nil)))
 
+  ;; Charge RX framing and apply broker K13 drain verdict on mock drain-redirect-head-only = t paths;
+  ;; when framing charge fails, retires conn and publishes ERR_NET_PROTO with nil head.
+  (def os-net-mock-apply-k13-drain-verdict ((ms MockNetState) (dom-id i64) (op-id i64)
+                                            (hid i64) (hgen i64) (cid i64)
+                                            (hd abi/NetResponseHead) (rxf i64)
+                                            (drain-bytes i64)) -> MockStepResult
+    (let* ((p0 (mocknetstate-pipe ms))
+           (fc (pipe/net-s9-rx-framing-charge p0 cid rxf))
+           (fc-ok (pipe/piperesult-ok fc))
+           (vd (pipe/net-k13-drain-verdict (pipe/piperesult-pipe fc) op-id hid hgen
+                                           cid hd drain-bytes fc-ok))
+           (ms2 (os-net-mock-sync-fs-prov (with-pipe ms (pipe/piperesult-pipe vd)) dom-id)))
+      (make-mockstepresult ms2 (pipe/piperesult-outcome vd) (if fc-ok hd nil) "" nil)))
+
   ;; Pump as many <= 64 KiB chunks from rbody[off..tot) into core as current buffer credit allows.
   ;; Stops cleanly at ERR_LIMIT (backpressure) returning (Ok (cons st next-off)); fails closed on
   ;; any other publish error (e.g. ERR_QUOTA, ERR_REVOKED).
@@ -873,25 +888,20 @@
                                    dom-id hid hgen (abi/NetErrIndeterminate) code))
                     ((h1/Http1HeadOnlyRedirect hd rxf _code)
                      (if drain-only
-                       (let* ((fc (pipe/net-s9-rx-framing-charge p0 cid rxf))
-                              (vd (pipe/net-k13-drain-verdict (pipe/piperesult-pipe fc) op-id hid hgen
-                                                              cid hd (fx+ (pipe/REDIR-MAX-DRAIN-BYTES) 1) t))
-                              (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 (pipe/piperesult-pipe vd)) dom-id)))
-                         (make-mockstepresult ms2 (pipe/piperesult-outcome vd) hd "" nil))
+                       (os-net-mock-apply-k13-drain-verdict ms1 dom-id op-id hid hgen cid hd rxf
+                                                            (fx+ (pipe/REDIR-MAX-DRAIN-BYTES) 1))
                        (let* ((p1 (pipe/piperesult-pipe (pipe/net-s9-rx-framing-charge p0 cid rxf)))
                               (m3 (pipe/net-s9-complete-m3 p1 hid hgen cid hd))
                               (p-ret (pipe/net-pipe-retire-conn (pipe/piperesult-pipe m3) cid))
                               (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p-ret) dom-id)))
                          (make-mockstepresult ms2 (pipe/piperesult-outcome m3) hd "" nil))))
                     ((h1/Http1Complete hd rbody rxf is-cand dr-bytes _tr)
-                     (let* ((fc (pipe/net-s9-rx-framing-charge p0 cid rxf))
-                            (p1 (pipe/piperesult-pipe fc)))
-                       (cond
-                         ((and drain-only is-cand)
-                          (let* ((vd (pipe/net-k13-drain-verdict p1 op-id hid hgen cid hd dr-bytes t))
-                                 (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 (pipe/piperesult-pipe vd)) dom-id)))
-                            (make-mockstepresult ms2 (pipe/piperesult-outcome vd) hd "" nil)))
-                         ((and is-cand (fx> hops-left 0))
+                     (if (and drain-only is-cand)
+                       (os-net-mock-apply-k13-drain-verdict ms1 dom-id op-id hid hgen cid hd rxf dr-bytes)
+                       (let* ((fc (pipe/net-s9-rx-framing-charge p0 cid rxf))
+                              (p1 (pipe/piperesult-pipe fc)))
+                         (cond
+                           ((and is-cand (fx> hops-left 0))
                           (let* ((rd (h1/os-net-http1-drive-redirect p1 op-id hid hgen cid hd dr-bytes))
                                  (p2 (pipe/piperesult-pipe rd))
                                  (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p2) dom-id)))
@@ -943,7 +953,7 @@
                                           (ms2 (with-rx-pending (with-pipe ms1 p-h)
                                                                 (put (mocknetstate-rx-pending ms1) hid pend)))
                                           (ms3 (os-net-mock-sync-fs-prov ms2 dom-id)))
-                                     (make-mockstepresult ms3 (cs/netcallresult-outcome pub-h) hd "" nil)))))))))))
+                                     (make-mockstepresult ms3 (cs/netcallresult-outcome pub-h) hd "" nil))))))))))))
                     (_
                      (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn p0 cid))
                                    dom-id hid hgen (abi/NetErrIndeterminate) "ERR_NET_PROTO"))))))))))))
