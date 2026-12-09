@@ -23,6 +23,7 @@
     dw-http-server-start dw-http-client-call)
 
   (import result :as res)
+  (import ct :as ct)
   (import acr_net :as net)
   (import dw.schema :as s)
   (import dw.column :as c)
@@ -68,16 +69,10 @@
          (res/Err (s/DwErrInvalidArg "server requires explicit auth-token of length 16..256 bytes")))
         (t (res/Ok t)))))
 
-  ;; Constant-time equality check for bearer auth tokens (prevents timing side channels).
-  (def- ct-str-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
-    (if (fx>= i n)
-      (fx= diff 0)
-      (ct-str-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
-
-  ;; Verify client auth token in constant time (ALWAYS rejects if server token < 16 bytes!).
+  ;; Verify client auth token in constant time via shared ct/ct-eq (ALWAYS rejects if server token < 16 bytes!).
   (def- check-auth-ok ((cfg DwServerCfg) (got str)) -> bool
     (let ((want (dwservercfg-auth-token cfg)))
-      (and (fx>= (len want) 16) (fx= (len got) (len want)) (ct-str-eq-loop want got 0 (len want) 0))))
+      (and (fx>= (len want) 16) (ct/ct-eq want got))))
 
   ;; Immutable catalog snapshot served by wire handlers.
   (struct DwWireCatalog
@@ -489,14 +484,14 @@
                       ((res/Ok rest) (res/Ok (cons (cat buf rest) t))))))))))))))
 
   ;; Handle one ALNR TCP client with 2s pre-auth deadline & 10s post-auth deadline.
-  ;; Returns `(pair new-catalog (pair valid-auth-req? stop?))`.
-  (def- handle-alnr-conn ((cfd i64) (wcat DwWireCatalog)) -> (pair DwWireCatalog (pair bool bool)) !io
+  ;; Returns `(pair new-catalog valid-auth-req?)`.
+  (def- handle-alnr-conn ((cfd i64) (wcat DwWireCatalog)) -> (pair DwWireCatalog bool) !io
     (let* ((now (sys-time-ns))
            (pre-dl (fx+ now 2000000000))
            (cfg (dwwirecatalog-cfg wcat))
            (mfb (dwservercfg-max-frame-bytes cfg)))
       (match (tcp-read-exact cfd 16 0 pre-dl nil)
-        ((res/Err _) (cons wcat (cons nil nil)))
+        ((res/Err _) (cons wcat nil))
         ((res/Ok h16)
           ;; Outer 4B frame len + "ALNR"(4) + op(4) + alen(4) = 16 bytes!
           (let* ((flen (bytes-u32-at h16 0))
@@ -505,10 +500,10 @@
             (if (or (fx< flen 16) (fx> flen mfb) (not (string-eq-at h16 4 "ALNR"))
                     (fx< alen 0) (fx> alen 256) (fx> alen (fx- flen 16)))
               (let ((_w (tcp-write-all cfd (encode-alnr-reply 1 "invalid ALNR header") 0 27 pre-dl)))
-                (cons wcat (cons nil nil)))
+                (cons wcat nil))
               ;; Read ONLY auth + 4B payload_len FIRST and authenticate BEFORE allocating/reading payload!
               (match (tcp-read-exact cfd (fx+ alen 4) 0 pre-dl nil)
-                ((res/Err _) (cons wcat (cons nil nil)))
+                ((res/Err _) (cons wcat nil))
                 ((res/Ok ap)
                   (let* ((auth (sub ap 0 alen))
                          (plen (bytes-u32-at ap alen)))
@@ -516,22 +511,23 @@
                       ((not (check-auth-ok cfg auth))
                        (let* ((rb (encode-alnr-reply 1 "unauthorized: invalid auth token"))
                               (_w (tcp-write-all cfd rb 0 (len rb) pre-dl)))
-                         (cons wcat (cons nil nil))))
+                         (cons wcat nil)))
                       ((or (fx< plen 0) (not (fx= (fx+ 16 (fx+ alen plen)) flen)))
                        (let* ((rb (encode-alnr-reply 1 "invalid ALNR payload length"))
                               (_w (tcp-write-all cfd rb 0 (len rb) pre-dl)))
-                         (cons wcat (cons nil nil))))
+                         (cons wcat nil)))
                       (t
                        (let ((dl (fx+ (sys-time-ns) 10000000000)))
                          (match (if (fx= plen 0) (res/Ok "") (tcp-read-exact cfd plen 0 dl nil))
-                           ((res/Err _) (cons wcat (cons nil nil)))
+                           ((res/Err _) (cons wcat nil))
                            ((res/Ok payload)
                             (let* ((pr (dispatch-alnr-op wcat op payload))
                                    (rb (cdr pr))
                                    (_w (tcp-write-all cfd rb 0 (len rb) dl)))
-                              (cons (car pr) (cons t nil)))))))))))))))))
+                              (cons (car pr) t))))))))))))))))
 
-  ;; Accept and serve `rem` authenticated ALNR requests with rolling bad-connection rate limiting.
+  ;; Accept and serve `rem` authenticated ALNR requests with rolling bad-connection rate limiting
+  ;; (bad/unauthenticated connections throttle only and NEVER decrement `idle-left` or `rem`).
   (def- alnr-accept-loop ((lfd i64) (wcat DwWireCatalog) (rem i64) (idle-left i64)
                           (win-start i64) (win-bad i64)) -> i64 (!io !actors)
     (if (or (fx<= rem 0) (fx<= idle-left 0))
@@ -541,20 +537,15 @@
           (alnr-accept-loop lfd wcat rem (fx- idle-left 1) win-start win-bad)
           (let* ((hr (handle-alnr-conn cfd wcat))
                  (cat2 (car hr))
-                 (sig (cdr hr))
                  (_cc (net/acr-tcp-close cfd)))
-            (cond
-              ((cdr sig) (let ((_c (net/acr-tcp-close lfd))) 0))
-              ((car sig) (alnr-accept-loop lfd cat2 (fx- rem 1) idle-left win-start win-bad))
-              (t
-               (let* ((now (sys-time-ns))
-                      (reset (fx>= (fx- now win-start) 1000000000))
-                      (nws (if reset now win-start))
-                      (nwb (if reset 1 (fx+ win-bad 1)))
-                      (ni (if (fx>= nwb 32)
-                            (let ((_t (recv-timeout 25))) (fx- idle-left 1))
-                            idle-left)))
-                 (alnr-accept-loop lfd cat2 rem ni nws nwb)))))))))
+            (if (cdr hr)
+              (alnr-accept-loop lfd cat2 (fx- rem 1) idle-left win-start win-bad)
+              (let* ((now (sys-time-ns))
+                     (reset (fx>= (fx- now win-start) 1000000000))
+                     (nws (if reset now win-start))
+                     (nwb (if reset 1 (fx+ win-bad 1)))
+                     (_th (if (fx>= nwb 32) (recv-timeout 25) nil)))
+                (alnr-accept-loop lfd cat2 rem idle-left nws nwb))))))))
 
   ;; Start a validated ALNR binary TCP server actor serving `max-reqs` authenticated connections; returns bound port!
   (def dw-alnr-server-start ((wcat DwWireCatalog) (max-reqs i64)) -> (res/Result i64 s/DwErr) (!io !actors)
@@ -599,22 +590,23 @@
           r))))
 
   ;; Handle one HTTP/1.1 TCP client with 2s pre-auth deadline & 10s post-auth deadline.
-  ;; Returns `(pair new-catalog (pair valid-auth-req? stop?))`.
-  (def- handle-http-conn ((cfd i64) (wcat DwWireCatalog)) -> (pair DwWireCatalog (pair bool bool)) !io
+  ;; Returns `(pair new-catalog valid-auth-req?)`.
+  (def- handle-http-conn ((cfd i64) (wcat DwWireCatalog)) -> (pair DwWireCatalog bool) !io
     (let* ((now (sys-time-ns))
            (pre-dl (fx+ now 2000000000))
            (full-dl (fx+ now 10000000000)))
       (match (tcp-read-http cfd (dwwirecatalog-cfg wcat) pre-dl full-dl)
-        ((res/Err _) (cons wcat (cons nil nil)))
+        ((res/Err _) (cons wcat nil))
         ((res/Ok rp)
          (let* ((req (car rp))
                 (auth-ok (cdr rp))
                 (pr (dw-http-handle-request wcat req))
                 (rb (cdr pr))
                 (_w (tcp-write-all cfd rb 0 (len rb) (if auth-ok full-dl pre-dl))))
-           (cons (car pr) (cons auth-ok nil)))))))
+           (cons (car pr) auth-ok))))))
 
-  ;; Accept and serve `rem` authenticated HTTP/1.1 requests with rolling bad-connection rate limiting.
+  ;; Accept and serve `rem` authenticated HTTP/1.1 requests with rolling bad-connection rate limiting
+  ;; (bad/unauthenticated connections throttle only and NEVER decrement `idle-left` or `rem`).
   (def- http-accept-loop ((lfd i64) (wcat DwWireCatalog) (rem i64) (idle-left i64)
                           (win-start i64) (win-bad i64)) -> i64 (!io !actors)
     (if (or (fx<= rem 0) (fx<= idle-left 0))
@@ -624,20 +616,15 @@
           (http-accept-loop lfd wcat rem (fx- idle-left 1) win-start win-bad)
           (let* ((hr (handle-http-conn cfd wcat))
                  (cat2 (car hr))
-                 (sig (cdr hr))
                  (_cc (net/acr-tcp-close cfd)))
-            (cond
-              ((cdr sig) (let ((_c (net/acr-tcp-close lfd))) 0))
-              ((car sig) (http-accept-loop lfd cat2 (fx- rem 1) idle-left win-start win-bad))
-              (t
-               (let* ((now (sys-time-ns))
-                      (reset (fx>= (fx- now win-start) 1000000000))
-                      (nws (if reset now win-start))
-                      (nwb (if reset 1 (fx+ win-bad 1)))
-                      (ni (if (fx>= nwb 32)
-                            (let ((_t (recv-timeout 25))) (fx- idle-left 1))
-                            idle-left)))
-                 (http-accept-loop lfd cat2 rem ni nws nwb)))))))))
+            (if (cdr hr)
+              (http-accept-loop lfd cat2 (fx- rem 1) idle-left win-start win-bad)
+              (let* ((now (sys-time-ns))
+                     (reset (fx>= (fx- now win-start) 1000000000))
+                     (nws (if reset now win-start))
+                     (nwb (if reset 1 (fx+ win-bad 1)))
+                     (_th (if (fx>= nwb 32) (recv-timeout 25) nil)))
+                (http-accept-loop lfd cat2 rem idle-left nws nwb))))))))
 
   ;; Start a validated HTTP/1.1 + Arrow-stream server actor; returns bound port!
   (def dw-http-server-start ((wcat DwWireCatalog) (max-reqs i64)) -> (res/Result i64 s/DwErr) (!io !actors)
