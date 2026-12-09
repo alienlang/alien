@@ -1230,7 +1230,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
         True,
         True,
         o2_p,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, True, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p()),
+        xa_mt_opts_mk_cli(td1, True, lib_p1, pfx, None, None, xa_be_a64_cli_lse_p()),
         preempt_p
     )
     top_fn = nth(0, s1)

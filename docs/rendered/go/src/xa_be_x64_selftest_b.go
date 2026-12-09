@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 81 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -426,12 +426,13 @@ func xaBeX64TrampUnmarshalRet(retTy any, outerOff any, cSym any, acc any) any {
 
 // Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 func xaBeX64EmitExportCTrampLblOpts(exportDecl any, libPfx any, alienFnLbl any) any {
-	return xaBeX64EmitExportCTrampSysvV2(
+	return xaBeX64EmitExportCTrampSysvV2Err(
 		xaFfiExpCSym(exportDecl),
 		func() any { if stringp(alienFnLbl) { return alienFnLbl }; return alStr(xaFfiExpAlienFn(exportDecl)) }(),
 		xaFfiExpParams(exportDecl),
 		alStr(xaFfiExpRet(exportDecl)),
 		nil,
+		xaFfiExpOnError(exportDecl),
 	)
 }
 
@@ -1331,15 +1332,26 @@ func xaBeX64Win64RestoreXmms(k any, acc any) any {
 	}
 }
 
-// Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
-func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) any {
+// Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
+func xaBeX64TrampErrRetOnto(retTy any, onErr any, acc any) any {
+	fpRetP := (alEqual(retTy, "f64") || alEqual(retTy, "f32"))
+	r0 := func() any { if ((onErr == nil) || alEqual(onErr, 0)) { return alCons([]any{163, 0, 0}, acc) }; return alCons([]any{4, 0, onErr}, acc) }()
+	if alTruthy(fpRetP) {
+		return alCons([]any{168, 0, 0}, r0)
+	} else {
+		return r0
+	}
+}
+
+// Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+// preserves LastError, pins r15=tc).
+func xaBeX64EmitExportCTrampWin64Err(cSym any, alienFn any, params any, retTy any, onErr any) any {
 	nparams := xaListLen(params)
 	mSlots := func() any { if (nparams > 0) { return nparams }; return 1 }()
 	baseOff := alWrap((-16 - alWrap((mSlots * 8))))
 	outerOff := alWrap((baseOff - 120))
 	rawFrame := alWrap((alWrap((mSlots * 8)) + 128))
 	frameSz := func() any { if ((rawFrame & 15) == 0) { return rawFrame }; return alWrap((rawFrame + 8)) }()
-	fpRetP := (alEqual(retTy, "f64") || alEqual(retTy, "f32"))
 	tcOffs := []any{208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064}
 	lFail := alCat(".Ltramp_fail_", cSym)
 	lCatch := alCat(".Ltramp_catch_", cSym)
@@ -1489,14 +1501,7 @@ func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) 
 		__th_7 := alCons([]any{71, 70040, 11}, __th_6)
 		return alCons([]any{2, 10, 5, outerOff}, __th_7)
 	}()
-	a18 := func() any {
-		z1 := alCons([]any{163, 0, 0}, a17)
-		if alTruthy(fpRetP) {
-			return alCons([]any{168, 0, 0}, z1)
-		} else {
-			return z1
-		}
-	}()
+	a18 := xaBeX64TrampErrRetOnto(retTy, onErr, a17)
 	a19 := xaBeX64Win64RestoreXmms(6, alCons([]any{1, 4, 10}, a18))
 	a20 := func() any {
 		__th_1 := a19
@@ -1511,12 +1516,7 @@ func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) 
 		__th_10 := alCons([]any{19, 3}, __th_9)
 		return alCons([]any{21}, __th_10)
 	}()
-	a21 := func() any {
-		__th_1 := a20
-		__th_2 := alCons([]any{0, lFail}, __th_1)
-		return alCons([]any{163, 0, 0}, __th_2)
-	}()
-	a22 := func() any { if alTruthy(fpRetP) { return alCons([]any{168, 0, 0}, a21) }; return a21 }()
+	a22 := xaBeX64TrampErrRetOnto(retTy, onErr, alCons([]any{0, lFail}, a20))
 	a23 := xaBeX64Win64RestoreXmms(6, a22)
 	a24 := func() any {
 		__th_1 := a23
@@ -1532,6 +1532,11 @@ func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) 
 		return alCons([]any{21}, __th_10)
 	}()
 	return reverse(a24)
+}
+
+// Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel.
+func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) any {
+	return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, 0)
 }
 
 // Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
@@ -1766,9 +1771,10 @@ func xaBeX64TrampSysvCatchOnto(cSym any, tcOffs any, baseOff any, outerOff any, 
 	return alCons([]any{0, lEpiEr}, __th_9)
 }
 
-// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-// saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
-func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any, tcR15P any) any {
+// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+// and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+// non-reentrant fast path on gs:.
+func xaBeX64EmitExportCTrampSysvV2Err(cSym any, alienFn any, params any, retTy any, tcR15P any, onErr any) any {
 	nparams := xaListLen(params)
 	argCnts := xaBeX64CountParamTys(params, 0, 0)
 	ngpr := alHead(argCnts)
@@ -1778,7 +1784,6 @@ func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any,
 	outerOff := alWrap((baseOff - 120))
 	rawFrame := alWrap((alWrap((mSlots * 8)) + 128))
 	frameSz := func() any { if ((rawFrame & 15) == 0) { return rawFrame }; return alWrap((rawFrame + 8)) }()
-	fpRetP := (alEqual(retTy, "f64") || alEqual(retTy, "f32"))
 	tcOffs := []any{208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064}
 	lFail := alCat(".Ltramp_fail_", cSym)
 	lPrOk := alCat(".Ltramp_prok_", cSym)
@@ -1875,14 +1880,7 @@ func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any,
 	}()
 	a17 := xaBeX64TrampSysvCatchOnto(cSym, tcOffs, baseOff, outerOff, tcR15P, a14)
 	a18 := func() any { if alTruthy(tcR15P) { return a17 }; return xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17) }()
-	a19 := func() any {
-		z1 := alCons([]any{163, 0, 0}, a18)
-		if alTruthy(fpRetP) {
-			return alCons([]any{168, 0, 0}, z1)
-		} else {
-			return z1
-		}
-	}()
+	a19 := xaBeX64TrampErrRetOnto(retTy, onErr, a18)
 	a20 := func() any {
 		__th_1 := a19
 		__th_2 := alCons([]any{1, 4, 10}, __th_1)
@@ -1895,12 +1893,7 @@ func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any,
 		__th_9 := alCons([]any{19, 3}, __th_8)
 		return alCons([]any{21}, __th_9)
 	}()
-	a21 := func() any {
-		__th_1 := a20
-		__th_2 := alCons([]any{0, lFail}, __th_1)
-		return alCons([]any{163, 0, 0}, __th_2)
-	}()
-	a22 := func() any { if alTruthy(fpRetP) { return alCons([]any{168, 0, 0}, a21) }; return a21 }()
+	a22 := xaBeX64TrampErrRetOnto(retTy, onErr, alCons([]any{0, lFail}, a20))
 	a23 := func() any {
 		__th_1 := a22
 		__th_2 := alCons([]any{11, 4, 152}, __th_1)
@@ -1913,6 +1906,11 @@ func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any,
 		return alCons([]any{21}, __th_8)
 	}()
 	return reverse(a23)
+}
+
+// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
+func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any, tcR15P any) any {
+	return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, tcR15P, 0)
 }
 
 // Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
@@ -1935,14 +1933,15 @@ func xaBeX64EmitExportCTrampLblTd(exportDecl any, libPfx any, flbl any, td any) 
 	alienFn := func() any { if stringp(flbl) { return flbl }; return alStr(xaFfiExpAlienFn(exportDecl)) }()
 	params := xaFfiExpParams(exportDecl)
 	retTy := alStr(xaFfiExpRet(exportDecl))
+	onErr := xaFfiExpOnError(exportDecl)
 	win64P := alAnd((!(td == nil)), func() any { return xaTgtWin64AbiP(td) })
 	tcR15P := alAnd((!(td == nil)), func() any { return xaTgtTcR15P(td) })
 	if alTruthy(win64P) {
-		return xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy)
+		return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, onErr)
 	} else if alTruthy(tcR15P) {
-		return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, true)
+		return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, true, onErr)
 	} else {
-		return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, nil)
+		return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, nil, onErr)
 	}
 }
 

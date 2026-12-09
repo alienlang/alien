@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 172 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1782,12 +1782,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Emit a SysV x86-64 --lib export-c trampoline that tries the leaf path first: guard the library state, range check
-/// and tag the C scalars in place, then fall into the verified clone, which returns straight to the C caller. A guard
-/// miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym> with every C argument register intact.
-[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramp_leaf(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto clone) {
+/// Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first:
+/// guard the library state, range check and tag the C scalars in place, then fall into the verified clone, which
+/// returns straight to the C caller. A guard miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym>
+/// with every C argument register intact.
+[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramp_leaf_err(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto on_err, auto clone) {
   const auto l_slow = al_cat(".Ltramp_slow_", c_sym);
-  const auto slow = xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, nullptr);
+  const auto slow = xa_be_x64_emit_export_c_tramp_sysv_v2_err(
+    c_sym,
+    alien_fn,
+    params,
+    ret_ty,
+    nullptr,
+    on_err
+  );
   const auto g0 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = al_list(al_list(int64_t{0}, c_sym));
     [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{16}, int64_t{11}, "rt_lib_init_state"), _x_th_1);
@@ -1808,6 +1816,18 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else {
     throw std::runtime_error(al_str(al_cat("xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: ", c_sym)));
   }
+}
+
+/// Emit a SysV x86-64 --lib export-c leaf-entry trampoline with default zero error sentinel.
+[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramp_leaf(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto clone) {
+  return xa_be_x64_emit_export_c_tramp_leaf_err(
+    c_sym,
+    alien_fn,
+    params,
+    ret_ty,
+    int64_t{0},
+    clone
+  );
 }
 
 /// Report whether target descriptor td takes the leaf entry: x86-64 Linux with the gs:-based TC (nil is the default
@@ -1882,7 +1902,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   if (al_is_null(clone)) {
     return nullptr;
   } else {
-    return xa_be_x64_emit_export_c_tramp_leaf(c_sym, flbl, params, ret_ty, clone);
+    return xa_be_x64_emit_export_c_tramp_leaf_err(
+      c_sym,
+      flbl,
+      params,
+      ret_ty,
+      xa_ffi_exp_on_error(d),
+      clone
+    );
   }
 }
 

@@ -2392,7 +2392,7 @@ function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
     true,
     true,
     o2P,
-    xaMtOptsMk(td1, true, libP, pfx, null, null),
+    xaMtOptsMkCli(td1, true, libP, pfx, null, null, null),
     preemptP
   );
   const topFn = nth(0n, s1);

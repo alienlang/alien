@@ -2392,7 +2392,7 @@ export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
     true,
     true,
     o2P,
-    xaMtOptsMk(td1, true, libP, pfx, null, null),
+    xaMtOptsMkCli(td1, true, libP, pfx, null, null, null),
     preemptP
   );
   const topFn = nth(0n, s1);

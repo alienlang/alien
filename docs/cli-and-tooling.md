@@ -361,6 +361,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--out-obj <path>`:** Emit a relocatable object (`ELF64` `.o` on Linux/Android, `Mach-O` `.o` on Apple, `COFF` `.obj` on Windows) or a final `.wasm` module (`wasm32`); zero external tools.
 - **`--lib`:** Library mode (valid with `--out-obj`/`--link-*`; implied and required on `aarch64-apple-ios*`). Exports `(export-c ...)` symbols plus the 5 lifecycle exports.
 - **`--lib-prefix <ident>`:** ASCII C identifier prefix for the 5 library lifecycle exports (`<pfx>alien_*`).
+- **`--strict-c-abi`:** Reject narrow 61-bit `i64`/`fixnum` Alien target parameters for C `i64` (`int64_t`) `export-c` and `ffi-callback` entries (requires `--out-obj` or `--link-*`; still allows `i64`/`fixnum` returns and C `i32`/`u32` parameters).
 - **`--wasm-no-eh`:** `wasm32`: emit no exception handling (no tag section, `try`, or `throw`; Alien errors trap with `unreachable` while keeping `alien_last_error`; a host exception thrown out of an `extern-c` import requires `alien_wasm_reset()` from top level before reuse).
 - **`--wasm-no-simd`:** `wasm32`: emit no `v128` types or `0xFD` SIMD opcodes (runtime copies scalarized to `i64` pairs; loops stay scalar; explicit vector ops fail closed).
 - **`--wasm-no-tail-call`:** `wasm32`: emit `call` + `return` instead of `return_call` / `return_call_indirect` (self tail loops keep constant stack; other tail-call chains use the host stack).

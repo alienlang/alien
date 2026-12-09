@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 160 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -320,6 +320,13 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
+  else if constexpr (requires { x.is_f64(); }) return x.is_f64();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -428,6 +435,7 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+[[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -442,6 +450,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto pos = s.find(pat, static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
+template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
+inline std::vector<std::string> al_sys_argv() { return {}; }
 
 [[nodiscard]] AlVal xa_ffi_parse_params_loop_opts(auto ps, auto seen, auto acc, auto ctx, auto allow_cfn, auto in_cfn);
 [[nodiscard]] AlVal xa_ffi_sigs_equal_p(auto p1, auto r1, auto p2, auto r2);
@@ -467,9 +477,18 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   return al_list(al_sym("extern-c"), alien_name, c_sym, params_typed, ret_type);
 }
 
-/// Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type).
+/// Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type [on-error]).
 [[nodiscard]] AlVal xa_ffi_mk_export(auto c_sym, auto alien_fn, auto params_typed, auto ret_type) {
   return al_list(al_sym("export-c"), c_sym, alien_fn, params_typed, ret_type);
+}
+
+/// Construct a normalized export-c declaration record with an optional non-zero integer error sentinel at slot 5.
+[[nodiscard]] AlVal xa_ffi_mk_export_err(auto c_sym, auto alien_fn, auto params_typed, auto ret_type, auto on_error) {
+  if (al_is_null(on_error) || al_equal(on_error, int64_t{0})) {
+    return al_list(al_sym("export-c"), c_sym, alien_fn, params_typed, ret_type);
+  } else {
+    return al_list(al_sym("export-c"), c_sym, alien_fn, params_typed, ret_type, on_error);
+  }
 }
 
 /// Return the Alien-side binding name of an extern-c declaration.
@@ -510,6 +529,16 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Return the FFI return type string of an export-c declaration.
 [[nodiscard]] AlVal xa_ffi_exp_ret(auto d) {
   return al_nth(int64_t{4}, d);
+}
+
+/// Return the compile-time integer error sentinel of an export-c declaration (default 0).
+[[nodiscard]] AlVal xa_ffi_exp_on_error(auto d) {
+  const auto t5 = al_tail(al_tail(al_tail(al_tail(al_tail(d)))));
+  if (al_is_pair(t5)) {
+    return al_head(t5);
+  } else {
+    return int64_t{0};
+  }
 }
 
 /// Check whether an ASCII byte code is a valid C identifier leading character (`A-Z`, `a-z`, `_`).
@@ -965,10 +994,53 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty)` form.
+/// Return true when FFI return type `rty` supports a custom integer/pointer `:on-error` sentinel.
+[[nodiscard]] AlVal xa_ffi_on_error_ret_valid_p(auto rty) {
+  return (al_is_str(rty) &&
+    (al_equal(rty, "i64") ||
+      al_equal(rty, "u64") ||
+      al_equal(rty, "i32") ||
+      al_equal(rty, "u32") ||
+      al_equal(rty, "c-ptr")));
+}
+
+/// Return true when integer `v` fits in the exact signed or unsigned range of FFI return type `rty`.
+[[nodiscard]] AlVal xa_ffi_on_error_in_range_p(auto rty, auto v) {
+  if (al_equal(rty, "i32")) {
+    return ((v >= int64_t{-2147483648}) && (v <= int64_t{2147483647}));
+  } else if (al_equal(rty, "u32")) {
+    return ((v >= int64_t{0}) && (v <= int64_t{4294967295LL}));
+  } else if (al_equal(rty, "i64")) {
+    return ((v >= int64_t{-9223372036854775807LL-1}) && (v <= int64_t{9223372036854775807LL}));
+  } else if (al_equal(rty, "u64") || al_equal(rty, "c-ptr")) {
+    return ((v >= int64_t{0}) && (v <= al_big_int("18446744073709551615")));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
+[[nodiscard]] AlVal xa_ffi_parse_export_on_error(auto form, auto ctx, auto rty) {
+  const auto kw = al_nth(int64_t{6}, form);
+  const auto val = al_nth(int64_t{7}, form);
+  if (al_is_null(al_is_sym(kw)) || (!(al_equal(al_string_downcase(al_str(kw)), ":on-error")))) {
+    throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": unknown export-c option ", al_cat(al_str(kw), " (expected :on-error <const-int>)"))))));
+  } else if (al_is_null(xa_ffi_on_error_ret_valid_p(rty))) {
+    throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": :on-error is only allowed on integer/pointer return types (i64, int, u64, i32, u32, c-ptr), not ", rty)))));
+  } else if (al_is_null(al_is_int(val)) || al_is_f64(val)) {
+    throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": :on-error value must be a compile-time integer literal, got ", al_str(val))))));
+  } else if (al_is_null(xa_ffi_on_error_in_range_p(rty, val))) {
+    throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": :on-error value ", al_cat(al_str(val), al_cat(" is out of range for return type ", rty)))))));
+  } else {
+    return val;
+  }
+}
+
+/// Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
 [[nodiscard]] AlVal xa_ffi_parse_export(auto form) {
-  if (al_is_null(al_is_pair(form)) || (!(xa_ffi_list_len(form) == int64_t{6}))) {
-    throw std::runtime_error(al_str("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty)"));
+  const auto flen = al_if(al_is_pair(form), [&]() { return xa_ffi_list_len(form); }, [&]() { return int64_t{-1}; });
+  if (!((flen == int64_t{6}) || (flen == int64_t{8}))) {
+    throw std::runtime_error(al_str("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])"));
   } else {
     const auto c_sym = al_nth(int64_t{1}, form);
     const auto afn_sym = al_nth(int64_t{2}, form);
@@ -997,7 +1069,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI return type ", al_str(raw_ret))))));
       } else {
-        return xa_ffi_mk_export(c_sym, al_str(afn_sym), params, rty);
+        const auto on_err = al_if((flen == int64_t{8}), [&]() { return xa_ffi_parse_export_on_error(form, ctx, rty); }, [&]() { return int64_t{0}; });
+        return xa_ffi_mk_export_err(c_sym, al_str(afn_sym), params, rty, on_err);
       }
     }
   }
@@ -1343,27 +1416,123 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
-[[nodiscard]] AlVal xa_ffi_check_exp_params_loop(auto ffi_ps, auto norm_ps, auto raw_ps, auto idx, auto csym, auto afn) {
+/// Return true when object-CLI flag `a` consumes a following value argument after `--`.
+[[nodiscard]] AlVal xa_ffi_cli_obj_val_flag_p(auto a) {
+  return xa_ffi_str_in_p(
+    a,
+    al_list(
+      "--target",
+      "--out-obj",
+      "--gc-size",
+      "--lib-prefix",
+      "--emit-header",
+      "--emit-modulemap",
+      "--minos",
+      "--sdk-version",
+      "--caps",
+      "--file",
+      "--aln-manifest",
+      "--wasm-min-pages",
+      "--wasm-max-pages",
+      "--debug-comp-dir",
+      "--debug-src",
+      "--debug-rt",
+      "--debug-rt-root"
+    )
+  );
+}
+
+/// Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
+[[nodiscard]] AlVal xa_ffi_cli_strict_c_abi_after_dd_p(auto argv, auto seen_dd) {
+  if (!al_is_pair(argv)) {
+    return nullptr;
+  } else {
+    const auto a = al_head(argv);
+    const auto rest = al_tail(argv);
+    if (!al_truthy(seen_dd)) {
+      return xa_ffi_cli_strict_c_abi_after_dd_p(rest, al_equal(a, "--"));
+    } else if (al_equal(a, "--strict-c-abi")) {
+      return true;
+    } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
+      if (al_is_pair(rest)) {
+        return xa_ffi_cli_strict_c_abi_after_dd_p(al_tail(rest), true);
+      } else {
+        return nullptr;
+      }
+    } else {
+      return xa_ffi_cli_strict_c_abi_after_dd_p(rest, true);
+    }
+  }
+}
+
+/// Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
+// effects: (!io !try)
+[[nodiscard]] AlVal xa_ffi_cli_strict_c_abi_p() {
+  const auto r = al_try([=]() -> AlVal {
+    return al_sys_argv();
+  });
+  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
+    return xa_ffi_cli_strict_c_abi_after_dd_p(al_tail(al_at_c<1>(r)), nullptr);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
+[[nodiscard]] AlVal xa_ffi_strict_i64_narrow_p(auto fty, auto nty, auto raw_ty) {
+  return al_and(
+    al_equal(fty, "i64"),
+    [&]() -> AlVal {
+      return al_or(
+        al_equal(nty, int64_t{1}),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto ratom = xa_ffi_raw_type_atom(raw_ty);
+            return (al_equal(ratom, "i64") || al_equal(ratom, "fixnum"));
+          }();
+        }
+      );
+    }
+  );
+}
+
+/// Raise an actionable `--strict-c-abi` diagnostic for a narrow 61-bit Alien parameter paired with C `i64`.
+[[nodiscard]] AlVal xa_ffi_strict_i64_err(auto ctx, auto idx, auto afn, auto raw_ty) {
+  const auto ratom = xa_ffi_raw_type_atom(raw_ty);
+  const auto disp = al_if((al_equal(ratom, "i64") || al_equal(ratom, "fixnum")), [&]() { return ratom; }, [&]() { return "i64"; });
+  throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": --strict-c-abi rejects narrow 61-bit Alien parameter ", al_cat(al_str(idx), al_cat(" (", al_cat(disp, al_cat(") of ", al_cat(afn, " for C i64 (int64_t); declare the Alien parameter as full 64-bit int (or narrow the C ABI type to i32/u32)"))))))))));
+}
+
+/// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types, enforcing
+/// `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+[[nodiscard]] AlVal xa_ffi_check_exp_params_loop_opts(auto ffi_ps, auto norm_ps, auto raw_ps, auto idx, auto csym, auto afn, auto strict_p) {
   if (al_is_null(ffi_ps)) {
     return true;
   } else {
     const auto fty = al_tail(al_head(ffi_ps));
     const auto nty = al_if(al_is_pair(norm_ps), [&]() { return al_head(norm_ps); }, [&]() { return int64_t{0}; });
     const auto rty = al_if(al_is_pair(raw_ps), [&]() { return al_head(raw_ps); }, [&]() { return nullptr; });
-    if (al_truthy(xa_ffi_alien_type_compat_p(fty, nty, rty, nullptr))) {
-      return xa_ffi_check_exp_params_loop(
+    if (al_truthy(strict_p) && al_truthy(xa_ffi_strict_i64_narrow_p(fty, nty, rty))) {
+      return xa_ffi_strict_i64_err(al_cat("export-c ", csym), idx, afn, rty);
+    } else if (al_truthy(xa_ffi_alien_type_compat_p(fty, nty, rty, nullptr))) {
+      return xa_ffi_check_exp_params_loop_opts(
         al_tail(ffi_ps),
         al_if(al_is_pair(norm_ps), [&]() { return al_tail(norm_ps); }, [&]() { return nullptr; }),
         al_if(al_is_pair(raw_ps), [&]() { return al_tail(raw_ps); }, [&]() { return nullptr; }),
         al_fx_add(idx, int64_t{1}),
         csym,
-        afn
+        afn,
+        strict_p
       );
     } else {
       throw std::runtime_error(al_str(al_cat("FFI error in export-c ", al_cat(csym, al_cat(": parameter ", al_cat(al_str(idx), al_cat(" of ", al_cat(afn, al_cat(" is incompatible with FFI type ", fty)))))))));
     }
   }
+}
+
+/// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
+[[nodiscard]] AlVal xa_ffi_check_exp_params_loop(auto ffi_ps, auto norm_ps, auto raw_ps, auto idx, auto csym, auto afn) {
+  return xa_ffi_check_exp_params_loop_opts(ffi_ps, norm_ps, raw_ps, idx, csym, afn, nullptr);
 }
 
 /// Detect optional-arity markers even when parsed as ordinary parameter names.
@@ -1398,6 +1567,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto afn = xa_ffi_exp_alien_fn(d);
     const auto ps = xa_ffi_exp_params(d);
     const auto rty = xa_ffi_exp_ret(d);
+    const auto on_err = xa_ffi_exp_on_error(d);
+    const auto strict_p = xa_cmod_strict_c_abi_p(mod);
     const auto nsym = xa_ffi_norm_sym(sym_pfx, csym);
     [[maybe_unused]] const auto _ns = al_if(al_is_null(xa_ffi_internal_prefix(csym)), [&]() { return xa_ffi_check_c_symbol_namespace(nsym); }, [&]() { return true; });
     const auto why = xa_ffi_export_reserved_why(csym, pal_imports);
@@ -1409,6 +1580,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       }
     }();
     [[maybe_unused]] const auto _rok = xa_ffi_check_abi_regs(ps, isa, al_cat("export-c ", csym));
+    [[maybe_unused]] const auto _werr = [&]() -> AlVal {
+      if (al_equal(isa, "wasm32") && al_equal(rty, "c-ptr") && (on_err > int64_t{4294967295LL})) {
+        throw std::runtime_error(al_str(al_cat("FFI error in export-c ", al_cat(csym, ": :on-error value for wasm32 c-ptr must fit in u32 [0, 4294967295]"))));
+      } else {
+        return true;
+      }
+    }();
     const auto hit = xa_sb_get_val(nsym, tbl);
     if (!al_is_null(hit)) {
       throw std::runtime_error(al_str(al_cat("FFI error: export-c symbol collides with ", al_cat(al_str(al_head(hit)), al_cat(" symbol ", nsym)))));
@@ -1437,7 +1615,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         const auto raw_rec = al_if(al_is_null(stypes), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(al_cat(" ?ffi_raw:", afn), stypes); });
         const auto raw_ps = al_if(al_is_pair(raw_rec), [&]() { return al_head(raw_rec); }, [&]() { return nullptr; });
         const auto raw_ret = al_if(al_is_pair(raw_rec), [&]() { return al_tail(raw_rec); }, [&]() { return nullptr; });
-        [[maybe_unused]] const auto _pok = xa_ffi_check_exp_params_loop(ps, norm_ps, raw_ps, int64_t{0}, csym, afn);
+        [[maybe_unused]] const auto _pok = xa_ffi_check_exp_params_loop_opts(ps, norm_ps, raw_ps, int64_t{0}, csym, afn, strict_p);
         if (al_is_null(xa_ffi_alien_type_compat_p(rty, norm_ret, raw_ret, true))) {
           throw std::runtime_error(al_str(al_cat("FFI error in export-c ", al_cat(csym, al_cat(": return type of ", al_cat(afn, al_cat(" is incompatible with FFI type ", rty)))))));
         } else {
@@ -1905,26 +2083,35 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Check every callback parameter type against the target Alien function's normalized and raw parameter types.
-[[nodiscard]] AlVal xa_ffi_check_cb_params_loop(auto ffi_ps, auto norm_ps, auto raw_ps, auto idx, auto afn) {
+/// Check every callback parameter type against the target Alien function's normalized and raw parameter types,
+/// enforcing `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+[[nodiscard]] AlVal xa_ffi_check_cb_params_loop_opts(auto ffi_ps, auto norm_ps, auto raw_ps, auto idx, auto afn, auto strict_p) {
   if (al_is_null(ffi_ps)) {
     return true;
   } else {
     const auto fty = al_tail(al_head(ffi_ps));
     const auto nty = al_if(al_is_pair(norm_ps), [&]() { return al_head(norm_ps); }, [&]() { return int64_t{0}; });
     const auto rty = al_if(al_is_pair(raw_ps), [&]() { return al_head(raw_ps); }, [&]() { return nullptr; });
-    if (al_truthy(xa_ffi_alien_type_compat_p(fty, nty, rty, nullptr))) {
-      return xa_ffi_check_cb_params_loop(
+    if (al_truthy(strict_p) && al_truthy(xa_ffi_strict_i64_narrow_p(fty, nty, rty))) {
+      return xa_ffi_strict_i64_err(al_cat("ffi-callback ", afn), idx, afn, rty);
+    } else if (al_truthy(xa_ffi_alien_type_compat_p(fty, nty, rty, nullptr))) {
+      return xa_ffi_check_cb_params_loop_opts(
         al_tail(ffi_ps),
         al_if(al_is_pair(norm_ps), [&]() { return al_tail(norm_ps); }, [&]() { return nullptr; }),
         al_if(al_is_pair(raw_ps), [&]() { return al_tail(raw_ps); }, [&]() { return nullptr; }),
         al_fx_add(idx, int64_t{1}),
-        afn
+        afn,
+        strict_p
       );
     } else {
       throw std::runtime_error(al_str(al_cat("FFI error in ffi-callback ", al_cat(afn, al_cat(": parameter ", al_cat(al_str(idx), al_cat(" of ", al_cat(afn, al_cat(" is incompatible with FFI type ", fty)))))))));
     }
   }
+}
+
+/// Check every callback parameter type against the target Alien function's normalized and raw parameter types.
+[[nodiscard]] AlVal xa_ffi_check_cb_params_loop(auto ffi_ps, auto norm_ps, auto raw_ps, auto idx, auto afn) {
+  return xa_ffi_check_cb_params_loop_opts(ffi_ps, norm_ps, raw_ps, idx, afn, nullptr);
 }
 
 /// Validate all collected callback descriptors against their target top-level Alien `def` functions.
@@ -1961,7 +2148,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       const auto raw_rec = al_if(al_is_null(stypes), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(al_cat(" ?ffi_raw:", afn), stypes); });
       const auto raw_ps = al_if(al_is_pair(raw_rec), [&]() { return al_head(raw_rec); }, [&]() { return nullptr; });
       const auto raw_ret = al_if(al_is_pair(raw_rec), [&]() { return al_tail(raw_rec); }, [&]() { return nullptr; });
-      [[maybe_unused]] const auto _pok = xa_ffi_check_cb_params_loop(ps, norm_ps, raw_ps, int64_t{0}, afn);
+      [[maybe_unused]] const auto _pok = xa_ffi_check_cb_params_loop_opts(
+        ps,
+        norm_ps,
+        raw_ps,
+        int64_t{0},
+        afn,
+        xa_cmod_strict_c_abi_p(mod)
+      );
       if (al_is_null(xa_ffi_alien_type_compat_p(rty, norm_ret, raw_ret, true))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ffi-callback ", al_cat(afn, al_cat(": return type of ", al_cat(afn, al_cat(" is incompatible with FFI type ", rty)))))));
       } else {
@@ -2872,8 +3066,9 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
-[[nodiscard]] AlVal xa_ffi_emit_exports_loop_cb(auto exps, auto cb_map, auto acc) {
+/// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for callback typedefs and
+/// annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()`.
+[[nodiscard]] AlVal xa_ffi_emit_exports_loop_cb_pfx(auto exps, auto cb_map, auto pfx, auto acc) {
   if (al_is_null(exps)) {
     return acc;
   } else {
@@ -2881,11 +3076,18 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto csym = xa_ffi_exp_c_sym(d);
     const auto ps = xa_ffi_exp_params(d);
     const auto rty = xa_ffi_exp_ret(d);
+    const auto on_err = xa_ffi_exp_on_error(d);
     const auto ret_c = xa_ffi_type_to_c99(rty);
     const auto ps_c = xa_ffi_c99_params_loop_cb(ps, int64_t{0}, AlMap{}, cb_map, "");
-    const auto line = al_cat(xa_ffi_c99_decl(ret_c, csym), al_cat("(", al_cat(ps_c, ");\n")));
-    return xa_ffi_emit_exports_loop_cb(al_tail(exps), cb_map, al_cat(acc, line));
+    const auto note = al_if(al_equal(on_err, int64_t{0}), [&]() { return ""; }, [&]() { return al_cat(" /* returns ", al_cat(al_str(on_err), al_cat(" on runtime/lifecycle error; inspect ", al_cat(pfx, "alien_last_error() */")))); });
+    const auto line = al_cat(xa_ffi_c99_decl(ret_c, csym), al_cat("(", al_cat(ps_c, al_cat(");", al_cat(note, "\n")))));
+    return xa_ffi_emit_exports_loop_cb_pfx(al_tail(exps), cb_map, pfx, al_cat(acc, line));
   }
+}
+
+/// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
+[[nodiscard]] AlVal xa_ffi_emit_exports_loop_cb(auto exps, auto cb_map, auto acc) {
+  return xa_ffi_emit_exports_loop_cb_pfx(exps, cb_map, "", acc);
 }
 
 /// Format all `(export-c ...)` entries into C99 function prototype lines.
@@ -2991,7 +3193,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       ),
       ""
     );
-    const auto body = al_if(al_is_null(exports), [&]() { return ""; }, [&]() { return al_cat("/* User-exported Alien functions (export-c) */\n", al_cat(xa_ffi_emit_exports_loop_cb(exports, cb_map, ""), "\n")); });
+    const auto body = al_if(al_is_null(exports), [&]() { return ""; }, [&]() { return al_cat("/* User-exported Alien functions (export-c) */\n", al_cat(xa_ffi_emit_exports_loop_cb_pfx(exports, cb_map, pfx, ""), "\n")); });
     const auto ftr = al_cat("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ", al_cat(guard, " */\n"));
     return xa_ffi_join_strs(al_list(hdr, incs, cb_sec, life, body, ftr), "");
   }

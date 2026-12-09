@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 81 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -332,7 +332,7 @@ export function xaBeX64TrampUnmarshalRet(retTy: unknown, outerOff: unknown, cSym
 
 /** Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline. */
 export function xaBeX64EmitExportCTrampLblOpts(exportDecl: unknown, libPfx: unknown, alienFnLbl: unknown): unknown {
-  return xaBeX64EmitExportCTrampSysvV2(xaFfiExpCSym(exportDecl), (stringp(alienFnLbl) ? alienFnLbl : al_str(xaFfiExpAlienFn(exportDecl))), xaFfiExpParams(exportDecl), al_str(xaFfiExpRet(exportDecl)), null);
+  return xaBeX64EmitExportCTrampSysvV2Err(xaFfiExpCSym(exportDecl), (stringp(alienFnLbl) ? alienFnLbl : al_str(xaFfiExpAlienFn(exportDecl))), xaFfiExpParams(exportDecl), al_str(xaFfiExpRet(exportDecl)), null, xaFfiExpOnError(exportDecl));
 }
 
 /** Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl. */
@@ -1148,15 +1148,32 @@ export function xaBeX64Win64RestoreXmms(k: unknown, acc: unknown): unknown {
   }
 }
 
-/** Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc). */
-export function xaBeX64EmitExportCTrampWin64(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown): unknown {
+/** Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical. */
+export function xaBeX64TrampErrRetOnto(retTy: unknown, onErr: unknown, acc: unknown): unknown {
+  const fpRetP = (al_equal(retTy, "f64") || al_equal(retTy, "f32"));
+  const r0 = (
+    ((onErr === null) || al_equal(onErr, 0n))
+      ? cons([163n, 0n, 0n], acc)
+      : cons([4n, 0n, onErr], acc)
+  );
+  if (al_truthy(fpRetP)) {
+    return cons([168n, 0n, 0n], r0);
+  } else {
+    return r0;
+  }
+}
+
+/**
+ * Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+ * preserves LastError, pins r15=tc).
+ */
+export function xaBeX64EmitExportCTrampWin64Err(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, onErr: unknown): unknown {
   const nparams = xaListLen(params);
   const mSlots = ((nparams > 0n) ? nparams : 1n);
   const baseOff = al_wrap((-16n - al_wrap((mSlots * 8n))));
   const outerOff = al_wrap((baseOff - 120n));
   const rawFrame = al_wrap((al_wrap((mSlots * 8n)) + 128n));
   const frameSz = (((rawFrame & 15n) === 0n) ? rawFrame : al_wrap((rawFrame + 8n)));
-  const fpRetP = (al_equal(retTy, "f64") || al_equal(retTy, "f32"));
   const tcOffs = [208n, 63392n, 320n, 504n, 344n, 352n, 360n, 376n, 384n, 392n, 65496n, 200n, 216n, 224n, 70064n];
   const lFail = (".Ltramp_fail_" + cSym);
   const lCatch = (".Ltramp_catch_" + cSym);
@@ -1293,14 +1310,7 @@ export function xaBeX64EmitExportCTrampWin64(cSym: unknown, alienFn: unknown, pa
     const __th_7 = cons([71n, 70040n, 11n], __th_6);
     return cons([2n, 10n, 5n, outerOff], __th_7);
   })();
-  const a18 = (() => {
-    const z1 = cons([163n, 0n, 0n], a17);
-    if (al_truthy(fpRetP)) {
-      return cons([168n, 0n, 0n], z1);
-    } else {
-      return z1;
-    }
-  })();
+  const a18 = xaBeX64TrampErrRetOnto(retTy, onErr, a17);
   const a19 = xaBeX64Win64RestoreXmms(6n, cons([1n, 4n, 10n], a18));
   const a20 = (() => {
     const __th_1 = a19;
@@ -1315,12 +1325,7 @@ export function xaBeX64EmitExportCTrampWin64(cSym: unknown, alienFn: unknown, pa
     const __th_10 = cons([19n, 3n], __th_9);
     return cons([21n], __th_10);
   })();
-  const a21 = (() => {
-    const __th_1 = a20;
-    const __th_2 = cons([0n, lFail], __th_1);
-    return cons([163n, 0n, 0n], __th_2);
-  })();
-  const a22 = (al_truthy(fpRetP) ? cons([168n, 0n, 0n], a21) : a21);
+  const a22 = xaBeX64TrampErrRetOnto(retTy, onErr, cons([0n, lFail], a20));
   const a23 = xaBeX64Win64RestoreXmms(6n, a22);
   const a24 = (() => {
     const __th_1 = a23;
@@ -1336,6 +1341,11 @@ export function xaBeX64EmitExportCTrampWin64(cSym: unknown, alienFn: unknown, pa
     return cons([21n], __th_10);
   })();
   return reverse(a24);
+}
+
+/** Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel. */
+export function xaBeX64EmitExportCTrampWin64(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown): unknown {
+  return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, 0n);
 }
 
 /**
@@ -1577,10 +1587,11 @@ export function xaBeX64TrampSysvCatchOnto(cSym: unknown, tcOffs: unknown, baseOf
 }
 
 /**
- * Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
- * saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
+ * Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+ * and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+ * non-reentrant fast path on gs:.
  */
-export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, tcR15P: unknown): unknown {
+export function xaBeX64EmitExportCTrampSysvV2Err(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, tcR15P: unknown, onErr: unknown): unknown {
   const nparams = xaListLen(params);
   const argCnts = xaBeX64CountParamTys(params, 0n, 0n);
   const ngpr = head(argCnts);
@@ -1590,7 +1601,6 @@ export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, p
   const outerOff = al_wrap((baseOff - 120n));
   const rawFrame = al_wrap((al_wrap((mSlots * 8n)) + 128n));
   const frameSz = (((rawFrame & 15n) === 0n) ? rawFrame : al_wrap((rawFrame + 8n)));
-  const fpRetP = (al_equal(retTy, "f64") || al_equal(retTy, "f32"));
   const tcOffs = [208n, 63392n, 320n, 504n, 344n, 352n, 360n, 376n, 384n, 392n, 65496n, 200n, 216n, 224n, 70064n];
   const lFail = (".Ltramp_fail_" + cSym);
   const lPrOk = (".Ltramp_prok_" + cSym);
@@ -1679,14 +1689,7 @@ export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, p
   })();
   const a17 = xaBeX64TrampSysvCatchOnto(cSym, tcOffs, baseOff, outerOff, tcR15P, a14);
   const a18 = (al_truthy(tcR15P) ? a17 : xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17));
-  const a19 = (() => {
-    const z1 = cons([163n, 0n, 0n], a18);
-    if (al_truthy(fpRetP)) {
-      return cons([168n, 0n, 0n], z1);
-    } else {
-      return z1;
-    }
-  })();
+  const a19 = xaBeX64TrampErrRetOnto(retTy, onErr, a18);
   const a20 = (() => {
     const __th_1 = a19;
     const __th_2 = cons([1n, 4n, 10n], __th_1);
@@ -1699,12 +1702,7 @@ export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, p
     const __th_9 = cons([19n, 3n], __th_8);
     return cons([21n], __th_9);
   })();
-  const a21 = (() => {
-    const __th_1 = a20;
-    const __th_2 = cons([0n, lFail], __th_1);
-    return cons([163n, 0n, 0n], __th_2);
-  })();
-  const a22 = (al_truthy(fpRetP) ? cons([168n, 0n, 0n], a21) : a21);
+  const a22 = xaBeX64TrampErrRetOnto(retTy, onErr, cons([0n, lFail], a20));
   const a23 = (() => {
     const __th_1 = a22;
     const __th_2 = cons([11n, 4n, 152n], __th_1);
@@ -1717,6 +1715,11 @@ export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, p
     return cons([21n], __th_8);
   })();
   return reverse(a23);
+}
+
+/** Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel. */
+export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, tcR15P: unknown): unknown {
+  return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, tcR15P, 0n);
 }
 
 /** Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf). */
@@ -1739,14 +1742,15 @@ export function xaBeX64EmitExportCTrampLblTd(exportDecl: unknown, libPfx: unknow
   const alienFn = (stringp(flbl) ? flbl : al_str(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
   const retTy = al_str(xaFfiExpRet(exportDecl));
+  const onErr = xaFfiExpOnError(exportDecl);
   const win64P = ((!(td === null)) ? xaTgtWin64AbiP(td) : null);
   const tcR15P = ((!(td === null)) ? xaTgtTcR15P(td) : null);
   if (al_truthy(win64P)) {
-    return xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy);
+    return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, onErr);
   } else if (al_truthy(tcR15P)) {
-    return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, true);
+    return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, true, onErr);
   } else {
-    return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, null);
+    return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, null, onErr);
   }
 }
 

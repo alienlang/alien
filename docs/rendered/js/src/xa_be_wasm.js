@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 266 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 267 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3186,21 +3186,27 @@ function xaBeWasmFfiOut(ty, mc, acc) {
   return xaBeWasmStrCase(s, "i64"("int")(xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_i64", mc), acc)), "u64"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_u64", mc), acc)), "i32"(cons(167n, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_i32", mc), acc))), "u32"("c-ptr")(cons(167n, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_u32", mc), acc))), "bool"(cons(167n, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_bool", mc), acc))), "f64"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_f64", mc), acc)), "f32"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_f32", mc), acc)), "void"(xaObjWasmDrop(acc)), "c-str"((() => { throw new Error("unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)"); })()), else_((() => { throw new Error(("unsupported on wasm32: export-c result type " + s)); })()));
 }
 
-/** Zero/sentinel value of an FFI result valtype for error returns. */
-function xaBeWasmFfiZero(ty, acc) {
+/** Error sentinel value of an FFI result valtype for export-c error returns. */
+function xaBeWasmFfiErrVal(ty, onErr, acc) {
   const vt = xaBeWasmFfiVt(ty);
   const s = al_str(ty);
+  const v = ((onErr === null) ? 0n : onErr);
   if (al_equal(s, "void")) {
     return acc;
   } else if ((vt === 126n)) {
-    return xaObjWasmI64Const(0n, acc);
+    return xaObjWasmI64Const(v, acc);
   } else if ((vt === 124n)) {
     return xaObjWasmF64ConstBits(0n, acc);
   } else if ((vt === 125n)) {
     return xaObjWasmF32ConstBits(0n, acc);
   } else {
-    return xaObjWasmI32Const(0n, acc);
+    return xaObjWasmI32Const(v, acc);
   }
+}
+
+/** Zero/sentinel value of an FFI result valtype for error returns. */
+function xaBeWasmFfiZero(ty, acc) {
+  return xaBeWasmFfiErrVal(ty, 0n, acc);
 }
 
 /** Convert each export parameter into a val stored in frame slot i. */
@@ -3252,7 +3258,7 @@ function xaBeWasmGenExport(d, mc) {
     }
   })();
   const body = xaBeWasmAsm(null, callFn("__wasm_rt_init", mc), i32((xaBeWasmScratch(mc) + 24n)), i32(0n), mem(54n, 2n, 0n), i32(xaBeWasmLasterr(mc)), i32(0n), mem(58n, 0n, 0n), xaBeWasmPro(fx_2, mc), xaBeWasmExpParams(ps, 0n, fx_2, mc), xaBeWasmAccAppend(call), xaBeWasmFfiOut(ret, mc));
-  const a0 = xaBeWasmHelperGuard(sv, bt, body, xaBeWasmFfiZero(ret, null), mc);
+  const a0 = xaBeWasmHelperGuard(sv, bt, body, xaBeWasmFfiErrVal(ret, xaFfiExpOnError(d), null), mc);
   return [
     csym,
     pvts,

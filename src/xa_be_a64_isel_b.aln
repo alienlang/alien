@@ -513,13 +513,15 @@
 (def xa-be-a64-mt-opts-with-lse (mo lse-mode)
   (if (null lse-mode)
     mo
-    (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
-          (if (pairp mo) (xa-nth-safe 1 mo) nil)
-          (if (pairp mo) (xa-nth-safe 2 mo) nil)
-          (if (pairp mo) (xa-nth-safe 3 mo) "")
-          (if (pairp mo) (xa-nth-safe 4 mo) 0)
-          (if (pairp mo) (xa-nth-safe 5 mo) 0)
-          (if (eq lse-mode 'off) 'off 'on))))
+    (let ((strict-c (if (pairp mo) (xa-nth-safe 7 mo) nil))
+          (base (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
+                      (if (pairp mo) (xa-nth-safe 1 mo) nil)
+                      (if (pairp mo) (xa-nth-safe 2 mo) nil)
+                      (if (pairp mo) (xa-nth-safe 3 mo) "")
+                      (if (pairp mo) (xa-nth-safe 4 mo) 0)
+                      (if (pairp mo) (xa-nth-safe 5 mo) 0)
+                      (if (eq lse-mode 'off) 'off 'on))))
+      (if (null strict-c) base (xa-append-fast base (list strict-c))))))
 
 ;; Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
 (def xa-be-a64-cmod-with-lse (cmod lse-mode)
