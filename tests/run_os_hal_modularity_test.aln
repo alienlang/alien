@@ -683,7 +683,7 @@
                                             (s/contains out "symbol rules: 4 violations: 0")))
           (ck "build_hal bridge artifact" (or (s/contains out "[SKIP] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs pending")
                                              (s/contains out "[ARTIFACT] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs present")))
-          (ck "build_hal pending skips" (s/contains out "[SKIP] BOOT-STAGE1"))
+          (ck "build_hal BOOT-STAGE1 complete & T3-HW pending" (and (s/contains out "PROFILE BOOT-STAGE1") (s/contains out "on-disk=4 pending=0") (s/contains out "[SKIP] T3-HW")))
           (ck "build_hal no violation" (not (s/contains out "[FAIL]"))))))
 
 ;; Write file path with text, creating its directory.
