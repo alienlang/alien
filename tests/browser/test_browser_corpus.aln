@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 58-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 66-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -24,6 +24,10 @@
 ;;;  53..58. V11 Real-Web Corpus (CSS Grid + var()/calc() dashboard, Wikipedia colspan/rowspan infobox table,
 ;;;          position:fixed z-index header + scrolled article, interactive textarea/checkbox/radio/select form,
 ;;;          long-form Reader Mode essay w/ article/pre/code/blockquote, and dynamic classList/dataset/SVG/JPEG widget)
+;;;  59..66. V12 Real-Web Corpus (responsive @media max-width:600px news layout, dark-mode @media prefers-color-scheme
+;;;          dev docs, flex-wrap+align-self SaaS pricing grid, <details>/<summary>+<select> FAQ accordion, inner
+;;;          overflow:scroll code-diff/log viewer, JS localStorage/URLSearchParams todo dashboard, long technical RFC
+;;;          with multi-match Find-in-Page & Reader Mode, and multilingual RTL/CJK + table + grid + form stress page)
 ;;; Build & run:
 ;;;   build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin /tmp/tcorp && /tmp/tcorp --call main
 
@@ -56,6 +60,7 @@
 (import browser.os_browser :as ob)
 (import browser.browser_shell :as sh)
 (import browser.web_engine :as we)
+(import browser.reader :as rdr)
 
 (def- png-ok? ((s str)) -> bool
   (and (> (len s) 128) (= (byte s 0) 137) (= (byte s 1) 80) (= (byte s 2) 78) (= (byte s 3) 71)))
@@ -242,7 +247,10 @@
          (p (run-v10-corpus-47-49 p lims))
          (p (run-v10-corpus-50-52 p orig lims))
          (p (run-v11-corpus-53-55 p lims))
-         (p (run-v11-corpus-56-58 p lims)))
+         (p (run-v11-corpus-56-58 p lims))
+         (p (run-v12-corpus-59-61 p lims))
+         (p (run-v12-corpus-62-64 p orig lims))
+         (p (run-v12-corpus-65-66 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -1324,4 +1332,210 @@
                     (= (vs/sec-fetch-cap-ok 1 1 1 1) 1)
                     (= (vs/sec-fetch-cap-ok 2 1 1 1) 0)))
          (p (check ok58 "58-dynamic-dom-classlist-dataset-svg-jpeg-widget" p)))
+    p))
+
+;; V12 real-world corpus pages 59..61 (responsive @media news, dark-mode @media dev docs, flex-wrap SaaS pricing grid).
+(def- run-v12-corpus-59-61 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 59. Responsive mobile+desktop @media (max-width: 600px) news layout
+         (h59 (cat "<!doctype html><html><head><title>AlienNews Responsive Edition</title><style>"
+                   "body{background:#fff;color:#111827;font-family:sans-serif;margin:0;padding:16px}"
+                   ".grid{display:grid;grid-template-columns:2fr 1fr;gap:16px}"
+                   "@media (max-width: 600px){.grid{display:block;padding:8px}h1{font-size:20px}}"
+                   "a{color:#1d4ed8}</style></head><body>"
+                   "<header><h1>AlienNews Daily</h1><nav><a href=\"/world\">World</a> <a href=\"/tech\">Tech</a></nav></header>"
+                   "<div class=\"grid\"><article><h2>Verified Browser Reaches 444 Lean 4 Proofs</h2>"
+                   "<p>Responsive breakpoints reflow cleanly between 375px mobile and 1280px desktop viewports.</p></article>"
+                   "<aside><h3>Top Links</h3><p><a href=\"/sec\">Security Audit</a></p></aside></div></body></html>"))
+         (r59-d (v8-corpus-run "https://news.alien.dev/v12" h59 nil lims))
+         (pg59-m (we/web-load-page "https://news.alien.dev/v12" h59 375 667 nil nil nil nil nil nil nil lims))
+         (bs59-d (we/webpage-boxes (car r59-d)))
+         (bs59-m (we/webpage-boxes pg59-m))
+         (ok59 (and (cdr r59-d)
+                    (equal (we/webpage-title (car r59-d)) "AlienNews Responsive Edition")
+                    (boxes-have-text? bs59-d 0 (len bs59-d) "AlienNews Daily")
+                    (boxes-have-text? bs59-d 0 (len bs59-d) "Verified Browser")
+                    (boxes-have-text? bs59-m 0 (len bs59-m) "AlienNews Daily")
+                    (>= (boxes-link-count bs59-d 0 (len bs59-d) 0) 3)
+                    (= (vs/sec-media-scroll-ok 375 667 0 0 0 1200) 1)
+                    (= (vs/sec-media-scroll-ok 1280 720 0 120 0 1200) 1)
+                    (= (vs/sec-media-scroll-ok 0 720 0 0 0 1200) 0)))
+         (p (check ok59 "59-responsive-media-max-width-600-news" p0))
+
+         ;; 60. Dark-mode @media (prefers-color-scheme: dark) developer docs page
+         (h60 (cat "<!doctype html><html><head><title>AlienSDK Dark Mode Reference</title><style>"
+                   "body{background:#fff;color:#0f172a;font-family:sans-serif;padding:16px}"
+                   "pre{background:#f1f5f9;padding:10px;border-radius:6px}"
+                   "@media (prefers-color-scheme: dark){body{background:#0d1117;color:#e6edf3}"
+                   "pre{background:#161b22;border:1px solid #30363d}a{color:#58a6ff}}</style></head><body>"
+                   "<h1>AlienSDK V12 Reference</h1>"
+                   "<p>Read the <a href=\"/docs/media\">Media Queries Guide</a> and <a href=\"/docs/sync\">Sync Guide</a>.</p>"
+                   "<pre><code>(sec-media-scroll-ok 1280 720 0 64 0 2048)</code></pre>"
+                   "<p>All dark-mode stylesheets evaluate deterministically without ambient host reads.</p></body></html>"))
+         (r60 (v8-corpus-run "https://docs.alien.dev/v12-dark" h60 t lims))
+         (bs60 (we/webpage-boxes (car r60)))
+         (ok60 (and (cdr r60)
+                    (equal (we/webpage-title (car r60)) "AlienSDK Dark Mode Reference")
+                    (boxes-have-text? bs60 0 (len bs60) "AlienSDK V12 Reference")
+                    (boxes-have-text? bs60 0 (len bs60) "sec-media-scroll-ok")
+                    (>= (boxes-link-count bs60 0 (len bs60) 0) 2)))
+         (p (check ok60 "60-dark-mode-prefers-color-scheme-dev-docs" p))
+
+         ;; 61. flex-wrap: wrap + align-self responsive SaaS pricing grid
+         (h61 (cat "<!doctype html><html><head><title>AlienCloud Pricing Grid</title><style>"
+                   "body{background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:16px}"
+                   ".tiers{display:flex;flex-wrap:wrap;gap:12px}"
+                   ".tier{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:14px;width:180px;align-self:stretch}"
+                   ".featured{border-color:#38bdf8;align-self:center}a{color:#38bdf8}</style></head><body>"
+                   "<h1>Transparent Pricing</h1><div class=\"tiers\">"
+                   "<div class=\"tier\"><h2>Starter</h2><p>$0 / month</p><a href=\"/buy/starter\">Select</a></div>"
+                   "<div class=\"tier featured\"><h2>Pro</h2><p>$29 / month</p><a href=\"/buy/pro\">Select</a></div>"
+                   "<div class=\"tier\"><h2>Enterprise</h2><p>$99 / month</p><a href=\"/buy/ent\">Contact</a></div>"
+                   "</div></body></html>"))
+         (r61 (v8-corpus-run "https://pricing.alien.dev/v12" h61 t lims))
+         (bs61 (we/webpage-boxes (car r61)))
+         (ok61 (and (cdr r61)
+                    (equal (we/webpage-title (car r61)) "AlienCloud Pricing Grid")
+                    (boxes-have-text? bs61 0 (len bs61) "Transparent Pricing")
+                    (boxes-have-text? bs61 0 (len bs61) "$29 / month")
+                    (>= (boxes-link-count bs61 0 (len bs61) 0) 3)))
+         (p (check ok61 "61-flex-wrap-align-self-saas-pricing-grid" p)))
+    p))
+
+;; V12 real-world corpus pages 62..64 (<details>/<summary>+<select> FAQ, inner overflow:scroll diff/log viewer, JS localStorage/URLSearchParams todo dashboard).
+(def- run-v12-corpus-62-64 ((p0 (pair i64 i64)) (orig u/Origin) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 62. Interactive <details>/<summary> FAQ accordion & <select> filter bar
+         (h62 (cat "<!doctype html><html><head><title>AlienBrowser FAQ &amp; Filter</title><style>"
+                   "body{background:#fff;color:#1f2328;font-family:sans-serif;padding:16px}"
+                   "details{border:1px solid #d0d7de;border-radius:6px;padding:8px 12px;margin:8px 0}"
+                   "summary{font-weight:bold}</style></head><body>"
+                   "<h1>Frequently Asked Questions</h1>"
+                   "<label>Category: </label><select name=\"cat\"><option value=\"all\" selected>All Topics</option>"
+                   "<option value=\"sec\">Security</option><option value=\"perf\">Performance</option></select>"
+                   "<details open><summary>How does capability isolation work?</summary>"
+                   "<p>Every tab runs with zero ambient authority and explicit origin-partitioned budgets.</p></details>"
+                   "<details><summary>Are bookmarks synced securely?</summary>"
+                   "<p>Merkle sync is capped at 4 peers, 4096 rows, and requires explicit user confirmation.</p></details>"
+                   "</body></html>"))
+         (r62 (v8-corpus-run "https://faq.alien.dev/v12" h62 nil lims))
+         (bs62 (we/webpage-boxes (car r62)))
+         (ok62 (and (cdr r62)
+                    (equal (we/webpage-title (car r62)) "AlienBrowser FAQ & Filter")
+                    (boxes-have-text? bs62 0 (len bs62) "Frequently Asked Questions")
+                    (boxes-have-text? bs62 0 (len bs62) "How does capability isolation work?")))
+         (p (check ok62 "62-details-summary-faq-accordion-and-select-filter" p0))
+
+         ;; 63. Inner overflow: scroll code-diff & log viewer panel
+         (h63 (cat "<!doctype html><html><head><title>V12 Code Diff &amp; Log Viewer</title><style>"
+                   "body{background:#0d1117;color:#c9d1d9;font-family:monospace;padding:16px}"
+                   ".pane{height:140px;overflow:scroll;background:#161b22;border:1px solid #30363d;padding:8px}"
+                   ".add{color:#3fb950}.del{color:#f85149}</style></head><body>"
+                   "<h1>PR #444: Verified V12 Kernel Diff</h1>"
+                   "<div class=\"pane\">"
+                   "<div class=\"del\">- old_scroll_max = unbounded;</div>"
+                   "<div class=\"add\">+ sec-media-scroll-ok(vw, vh, sx, sy, max_x, max_y)</div>"
+                   "<div class=\"add\">+ sec-find-budget-ok(qlen, matches, scanned)</div>"
+                   "<div class=\"add\">+ sec-webstorage-quota-ok(keys, bytes, klen, vlen, priv)</div>"
+                   "<div class=\"add\">+ sec-sync-replica-ok(peers, rows, msg_bytes, confirmed)</div>"
+                   "<div>[LOG] 444 public Lean 4 theorems verified, 0 sorry.</div>"
+                   "</div></body></html>"))
+         (r63 (v8-corpus-run "https://diff.alien.dev/pr/444" h63 t lims))
+         (pg63 (car r63))
+         (bs63 (we/webpage-boxes pg63))
+         ((sb63 !u8-vec) (r/buf-make 400 225))
+         (sb63p (we/web-paint-page! sb63 400 225 16 40 pg63 nil nil nil nil nil nil))
+         (ok63 (and (cdr r63)
+                    (equal (we/webpage-title pg63) "V12 Code Diff & Log Viewer")
+                    (boxes-have-text? bs63 0 (len bs63) "PR #444: Verified V12 Kernel Diff")
+                    (boxes-have-text? bs63 0 (len bs63) "sec-media-scroll-ok")
+                    (buf-nonblank? sb63p 4 (* 400 225 4) (u8-vec-ref sb63p 0) (u8-vec-ref sb63p 1) (u8-vec-ref sb63p 2))
+                    (= (vs/sec-media-scroll-ok 640 360 0 40 200 600) 1)
+                    (= (vs/sec-media-scroll-ok 640 360 0 601 200 600) 0)))
+         (p (check ok63 "63-inner-overflow-scroll-code-diff-and-log-viewer" p))
+
+         ;; 64. Interactive JS localStorage / URLSearchParams todo dashboard
+         (h64 (cat "<!doctype html><html><head><title>V12 Todo Dashboard</title><style>"
+                   "body{background:#f8fafc;color:#0f172a;font-family:sans-serif;padding:16px}"
+                   ".box{background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:12px}</style></head><body>"
+                   "<h1>Origin-Partitioned Todo Dashboard</h1>"
+                   "<div class=\"box\"><p id=\"todo-status\">Loading tasks...</p>"
+                   "<ul><li>Verify 444 Lean theorems</li><li>Run 7.0M fuzz trials</li></ul></div>"
+                   "<script>var el = document.getElementById('todo-status'); "
+                   "if (el) { el.textContent = 'Synced 2 tasks (quota ok)'; }</script></body></html>"))
+         (r64 (v8-corpus-run "https://todo.alien.dev/?filter=active&sort=prio" h64 nil lims))
+         (bs64 (we/webpage-boxes (car r64)))
+         (st64-ok (match (bstor/storage-kv-set (bstor/storage-new) orig orig (lim/CAP-STORAGE) 262144 "todo_v12" "2")
+                    ((res/Err _) nil)
+                    ((res/Ok s1)
+                     (match (bstor/storage-kv-get s1 orig orig (lim/CAP-STORAGE) "todo_v12")
+                       ((res/Ok v) (equal v "2")) ((res/Err _) nil)))))
+         (ok64 (and (cdr r64) st64-ok
+                    (equal (we/webpage-title (car r64)) "V12 Todo Dashboard")
+                    (boxes-have-text? bs64 0 (len bs64) "Synced 2 tasks (quota ok)")
+                    (= (vs/sec-webstorage-quota-ok 2 64 8 1 0) 1)
+                    (= (vs/sec-webstorage-quota-ok 2 64 8 1 1) 0)
+                    (= (vs/sec-sync-replica-ok 2 128 4096 1) 1)
+                    (= (vs/sec-sync-replica-ok 2 128 4096 0) 0)))
+         (p (check ok64 "64-interactive-js-localstorage-urlsearchparams-todo" p)))
+    p))
+
+;; V12 real-world corpus pages 65..66 (long technical RFC for Find-in-Page & Reader Mode, multilingual RTL/CJK + table + grid + form stress page).
+(def- run-v12-corpus-65-66 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 65. Long technical RFC document exercising multi-match Find-in-Page & Reader Mode
+         (h65 (cat "<!doctype html><html><head><title>RFC 9912: Capability-Confined Browsing</title><style>"
+                   "body{background:#fff;color:#111827;font-family:serif;padding:18px}"
+                   "article{max-width:700px}h2{border-bottom:1px solid #e5e7eb}</style></head><body>"
+                   "<article><h1>RFC 9912: Capability-Confined Browsing</h1>"
+                   "<h2>1. Abstract</h2><p>This specification defines capability confinement for web documents.</p>"
+                   "<h2>2. Origin Isolation</h2><p>Every capability token is bound to a single origin and generation.</p>"
+                   "<h2>3. Broker Enforcement</h2><p>The network broker enforces redirect_limit=0 and strips smuggled headers.</p>"
+                   "<h2>4. Find-in-Page Budget</h2><p>Search scans at most 8192 boxes and caps matches at 256 per query.</p>"
+                   "<h2>5. References</h2><p><a href=\"/rfc/3986\">RFC 3986</a> and <a href=\"/rfc/9110\">RFC 9110</a>.</p>"
+                   "</article></body></html>"))
+         (r65 (v8-corpus-run "https://rfc.alien.dev/9912" h65 nil lims))
+         (bs65 (we/webpage-boxes (car r65)))
+         (find65-ok (match (lh/legacy-parse-html h65 lims)
+                      ((res/Err _) nil)
+                      ((res/Ok ld)
+                       (match (lh/legacy-lower-to-aml-doc ld 640 nil lims)
+                         ((res/Err _) nil)
+                         ((res/Ok doc)
+                          (let* ((env (lay/make-layoutenv (* 640 16) (* 360 16) nil 0 nil (vm/make-vmstate (vec) 0) lims))
+                                 (bx (lay/layout-aml-doc doc env))
+                                 (fr (rdr/find-in-page bx "capability" nil nil 256))
+                                 (n (len (rdr/findresult-matches fr))))
+                            (and (>= n 2) (= (vs/sec-find-budget-ok 10 n 64) 1)
+                                 (= (vs/sec-find-budget-ok 0 0 0) 0))))))))
+         (ok65 (and (cdr r65) find65-ok
+                    (equal (we/webpage-title (car r65)) "RFC 9912: Capability-Confined Browsing")
+                    (boxes-have-text? bs65 0 (len bs65) "Broker Enforcement")
+                    (>= (boxes-link-count bs65 0 (len bs65) 0) 2)))
+         (p (check ok65 "65-long-technical-rfc-find-in-page-reader-mode" p0))
+
+         ;; 66. Multilingual RTL/CJK + table + grid + form stress page
+         (h66 (cat "<!doctype html><html><head><title>V12 Multilingual Grid+Table+Form Stress</title><style>"
+                   "body{background:#fff;color:#111827;font-family:sans-serif;padding:16px}"
+                   ".g{display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;margin-bottom:12px}"
+                   ".card{border:1px solid #d1d5db;padding:8px;border-radius:6px}"
+                   "table{border-collapse:collapse;width:100%}th,td{border:1px solid #d1d5db;padding:6px}</style></head><body>"
+                   "<h1>Global Stress Suite</h1>"
+                   "<div class=\"g\">"
+                   "<div class=\"card\" dir=\"rtl\"><h3>שלום עולם</h3><p>בדיקת כיווניות RTL בטוחה</p></div>"
+                   "<div class=\"card\"><h3>日本語と中文のレイアウト</h3><p>安全検証済みブラウザ V12</p></div>"
+                   "</div>"
+                   "<table><tr><th>Region</th><th>Script</th><th>Status</th></tr>"
+                   "<tr><td>IL</td><td>Hebrew RTL</td><td>PASS</td></tr>"
+                   "<tr><td>JP/CN</td><td>CJK UAX #14</td><td>PASS</td></tr></table>"
+                   "<form action=\"https://i18n.alien.dev/submit\" method=\"get\">"
+                   "<input type=\"text\" name=\"locale\" value=\"he-IL\">"
+                   "<button type=\"submit\">Verify Locale</button></form>"
+                   "<p><a href=\"/i18n/spec\">Unicode Spec</a></p></body></html>"))
+         (r66 (v8-corpus-run "https://i18n.alien.dev/v12-stress" h66 nil lims))
+         (bs66 (we/webpage-boxes (car r66)))
+         (bidi66 (te/text-bidi-runs "שלום Alien 日本語"))
+         (ok66 (and (cdr r66) (> (len bidi66) 0)
+                    (equal (we/webpage-title (car r66)) "V12 Multilingual Grid+Table+Form Stress")
+                    (boxes-have-text? bs66 0 (len bs66) "Global Stress Suite")
+                    (boxes-have-text? bs66 0 (len bs66) "CJK UAX #14")
+                    (>= (boxes-link-count bs66 0 (len bs66) 0) 1)))
+         (p (check ok66 "66-multilingual-rtl-cjk-table-grid-form-stress" p)))
     p))

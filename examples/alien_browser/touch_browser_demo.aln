@@ -1,12 +1,15 @@
-;;; examples/alien_browser/touch_browser_demo.aln -- End-to-End AML <-> AlienTouch (touch.ui) Bridge Demo
-;;; Build & run: build/alien --lib-dir lib -O2 --file examples/alien_browser/touch_browser_demo.aln --bin /tmp/ab_touch && /tmp/ab_touch --call main
+;;; examples/alien_browser/touch_browser_demo.aln -- End-to-End AML <-> AlienTouch (touch.ui) V12 Bridge Demo
+;;; Run directly: ./build/alien-run --lib-dir lib examples/alien_browser/touch_browser_demo.aln
+;;; Build binary: build/alien --lib-dir lib -O2 --file examples/alien_browser/touch_browser_demo.aln --bin /tmp/ab_touch && /tmp/ab_touch --call main
 ;;; Exercises live:
 ;;;   1. Parses & security-audits a reactive Tier-1 `.aml` document with CSS Grid + zero ambient authority.
 ;;;   2. Compiles the verified AmlDoc into a native AlienTouch `touch.ui/VNode` tree via `touch_bridge`,
 ;;;      verifying 2-column `NK-GRID` lowers into a `v-vstack` of 2 `v-hstack` rows (2 cells each).
-;;;   3. Runs the bidirectional `TouchBridgeSession` event loop (`TouchTap` -> AMLV1 state `0 -> 1 -> 2` ->
-;;;      re-lowered `VNode` reflects `"Taps: 1"` and `"Taps: 2"`, plus `TouchScroll`), and verifies
-;;;      keyboard A11y Tab+Enter focus activation!
+;;;   3. Runs the bidirectional `TouchBridgeSession` event loop (`TouchTap` 0->1->2, `TouchScroll`) and
+;;;      verifies keyboard A11y Tab+Enter focus activation.
+;;;   4. Exercises V12 Wave 17E `browser-shell-to-touch-vnode-v12`: Find-in-Page bar (counter + Next/Close),
+;;;      Omnibox instant bookmark prefix filter, prefers-color-scheme Dark/Light toggle, LTR/RTL,
+;;;      ADML v1 WAL bookmarks (`browser.storage_wal`), and `touch-browser-a11y-audit` (lint-a11y = 0).
 
 (import result :as res)
 (import touch.proto_ids :as pid)
@@ -22,6 +25,7 @@
 (import browser.a11y :as a11y)
 (import browser.layout :as lay)
 
+;; Sample reactive Tier-1 AML document with a 2x2 CSS Grid and zero ambient capabilities.
 (def- sample-touch-aml () -> str
   "(aml 1
      (head
@@ -46,6 +50,7 @@
            (p \"Cell 3\")
            (p \"Cell 4\")))))")
 
+;; Report one failed assertion and return 1, or return 0 on pass.
 (def- check ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print (cat "[FAIL] touch_browser_demo: " msg "\n")) 1)))
 
@@ -61,6 +66,7 @@
   (or (props-has-text? (tui/vnode-props-str vn) needle)
       (vnodes-has-text? (tui/vnode-children vn) needle)))
 
+;; Recursively search sibling VNodes for text equal to `needle`.
 (def- vnodes-has-text? ((vs (list tui/VNode)) (needle str)) -> bool
   (cond
     ((null vs) nil)
@@ -84,12 +90,60 @@
              (all-hstack-rows? ks cols))
         (any-grid-vstack? ks nrows cols))))
 
+;; Recursively search sibling VNodes for a lowered grid VSTACK.
 (def- any-grid-vstack? ((vs (list tui/VNode)) (nrows i64) (cols i64)) -> bool
   (cond
     ((null vs) nil)
     ((has-grid-vstack? (car vs) nrows cols) t)
     (t (any-grid-vstack? (cdr vs) nrows cols))))
 
+;; Verify V12 Wave 17E bridge projection: Find-in-Page bar (counter + Next/Close), Omnibox instant
+;; prefix filter, prefers-color-scheme Dark/Light toggle, LTR/RTL, ADML v1 WAL, and lint-a11y=0.
+(def- verify-v12-wave17e () -> i64 !io
+  (let ((sh0 (sh/shell-new 390 844 t (sv/audit-default-policy)))
+        (art "(aml 1 (head (title \"V12 Reader\") (caps none)) (view (page (h1 \"V12 Article\") (p \"Offline V12 reader article.\"))))"))
+    (match (sh/shell-step sh0 (sh/EvNavigateAml "https://touch.alien.dev/v12" art "" 1000))
+      ((res/Err e) (check nil (cat "EvNavigateAml failed: " e)))
+      ((res/Ok sh-nav)
+       (match (sh/shell-step sh-nav (sh/EvToggleReader))
+         ((res/Err e) (check nil (cat "EvToggleReader failed: " e)))
+         ((res/Ok sh1)
+          (match (tb/touch-wal-bookmarks-encode (list "https://alienbrowser.dev/v12" "https://example.com"))
+            ((res/Err e) (check nil (cat "ADML v1 WAL encode failed: " e)))
+            ((res/Ok wal)
+             (let* ((omni-hits (tb/touch-wal-bookmarks-filter wal "https://ex"))
+                    (vn-dark (tb/browser-shell-to-touch-vnode-v12 sh1 t t nil t "V12" 0 "https://ex" "PDF+WAV" wal))
+                    (vn-light (tb/browser-shell-to-touch-vnode-v12 sh1 nil t t t "V12" 1 "" "PDF+WAV" wal))
+                    (aud-dark (tb/touch-browser-a11y-audit vn-dark))
+                    (aud-light (tb/touch-browser-a11y-audit vn-light))
+                    (c0 (check (and (tb/toucha11yaudit-ok aud-dark)
+                                    (null (tb/toucha11yaudit-issues aud-dark))
+                                    (>= (len (tb/toucha11yaudit-focus-order aud-dark)) 5))
+                          "Wave 17E lint-a11y=0 and focus-order>=5 on Dark/LTR V12 chrome"))
+                    (c1 (+ c0 (check (and (tb/toucha11yaudit-ok aud-light)
+                                          (null (tb/toucha11yaudit-issues aud-light))
+                                          (>= (len (tb/toucha11yaudit-focus-order aud-light)) 5))
+                                "Wave 17E lint-a11y=0 and focus-order>=5 on Light/RTL V12 chrome")))
+                    (c2 (+ c1 (check (and (= (len omni-hits) 1)
+                                          (equal (car omni-hits) "https://example.com")
+                                          (vnode-has-text? vn-dark "Omnibox: 1 match(es) -> https://example.com")
+                                          (vnode-has-text? vn-light "Omnibox: ready (Search bookmarks/history)"))
+                                "Omnibox instant prefix filter over ADML v1 WAL bookmarks")))
+                    (c3 (+ c2 (check (and (vnode-has-text? vn-dark "Find: V12 (1/2)")
+                                          (vnode-has-text? vn-light "Find: V12 (2/2)")
+                                          (vnode-has-text? vn-dark "Next")
+                                          (vnode-has-text? vn-dark "Close"))
+                                "Find-in-Page bar counter (1/2 -> 2/2) + Next/Close buttons")))
+                    (c4 (+ c3 (check (and (vnode-has-text? vn-dark "Theme: Dark (prefers-color-scheme)")
+                                          (vnode-has-text? vn-light "Theme: Light (prefers-color-scheme)")
+                                          (vnode-has-text? vn-dark "Dir: LTR")
+                                          (vnode-has-text? vn-light "Dir: RTL")
+                                          (vnode-has-text? vn-dark "Reader Mode: Active")
+                                          (vnode-has-text? vn-dark "Bookmarks: 2 (ADML v1 WAL LSN 2)"))
+                                "Dark/Light prefers-color-scheme, LTR/RTL, Reader Mode, and ADML v1 WAL"))))
+               c4)))))))))
+
+;; Run full AML <-> AlienTouch V12 bridge verification suite, returning 0 on pass.
 (def main () -> i64 !io
   (let* ((lims (lim/browser-default-limits))
          (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "touch.alien.dev" 443 nil)))
@@ -104,7 +158,6 @@
                                     (>= (tb/touchbridgesummary-vnodes sum) 10)
                                     (= (tb/touchbridgesummary-buttons sum) 1))
                           "TouchBridgeSummary counts & zero-ambient-authority")))
-              ;; Bidirectional TouchBridgeSession + CSS Grid lowering + TouchTap round-trip
               (f2 (+ f1 (match (tb/touch-bridge-new doc lims)
                           ((res/Err e) (progn (print (cat "[FAIL] touch-bridge-new: " e "\n")) 1))
                           ((res/Ok ts0)
@@ -133,7 +186,6 @@
                                                             (= (tb/touchbridgesession-scroll-y-q4
                                                                  (tb/touchdispatchresult-session r3)) 160))
                                                   "TouchScroll updates scroll-y-q4 -> 160")))))))))))))))
-              ;; Verify keyboard A11y focus reaches the Increment button cleanly!
               (lb (lay/layout-aml-doc doc (lay/make-layoutenv (* 390 16) (* 844 16) t 0 nil nil lims)))
               (atree (a11y/a11y-build-tree doc lb lims))
               (fs0 (a11y/a11y-focus-init atree))
@@ -144,44 +196,14 @@
                               (check (= role (a11y/ROLE-BUTTON)) "Tab+Enter activates button"))
                              (_ (check nil "Enter did not activate focused button"))))
                           (_ (check nil "Tab did not move focus")))))
-              ;; Verify Wave 14C/14D browser-shell-to-touch-vnode-v11, lint-a11y (0 issues),
-              ;; focus-order, LTR/RTL toggle, Reader Mode badge, and ADML v1 WAL bookmarks!
-              (f4 (+ f3 (verify-v11-wave14d))))
+              (f4 (+ f3 (verify-v12-wave17e))))
          (if (= f4 0)
-           (progn (print (cat "[PASS] touch_browser_demo: AML -> AlienTouch V11 Wave 14C/14D ("
+           (progn (print (cat "[PASS] touch_browser_demo: AML -> AlienTouch V12 Wave 17E ("
                               (str (tb/touchbridgesummary-vnodes sum))
-                              " VNodes, 2x2 Grid, TouchTap 0->1->2, lint-a11y=0, focus-order, LTR/RTL, ADML v1 WAL verified)!\n"))
+                              " VNodes, 2x2 Grid, TouchTap 0->1->2, Find 1/2->2/2, Omnibox filter, Dark/Light, lint-a11y=0, ADML v1 WAL verified)!\n"))
                   0)
            f4))))))
 
-;; Verify Wave 14C/14D V11 bridge projection, touch.primitives lint-a11y + focus-order, LTR/RTL, and ADML v1 WAL.
-(def- verify-v11-wave14d () -> i64 !io
-  (let ((sh0 (sh/shell-new 390 844 t (sv/audit-default-policy)))
-        (art "(aml 1 (head (title \"V11 Reader\") (caps none)) (view (page (h1 \"V11 Article\") (p \"Offline reader article.\"))))"))
-    (match (sh/shell-step sh0 (sh/EvNavigateAml "https://touch.alien.dev/article" art "" 1000))
-      ((res/Err e) (check nil (cat "EvNavigateAml failed: " e)))
-      ((res/Ok sh-nav)
-       (match (sh/shell-step sh-nav (sh/EvToggleReader))
-         ((res/Err e) (check nil (cat "EvToggleReader failed: " e)))
-         ((res/Ok sh1)
-          (match (tb/touch-wal-bookmarks-encode (list "https://alienbrowser.dev/v11/article" "https://example.com"))
-            ((res/Err e) (check nil (cat "ADML v1 WAL encode failed: " e)))
-            ((res/Ok wal)
-             (let* ((vn-ltr (tb/browser-shell-to-touch-vnode-v11 sh1 t t nil "" "PDF+WAV" wal))
-                    (vn-rtl (tb/browser-shell-to-touch-vnode-v11 sh1 nil t t "" "PDF+WAV" wal))
-                    (aud-ltr (tb/touch-browser-a11y-audit vn-ltr))
-                    (aud-rtl (tb/touch-browser-a11y-audit vn-rtl))
-                    (c0 (check (and (tb/toucha11yaudit-ok aud-ltr)
-                                    (null (tb/toucha11yaudit-issues aud-ltr))
-                                    (>= (len (tb/toucha11yaudit-focus-order aud-ltr)) 2))
-                          "Wave 14C/14D lint-a11y=0 and focus-order>=2 on LTR V11 chrome"))
-                    (c1 (+ c0 (check (and (tb/toucha11yaudit-ok aud-rtl)
-                                          (null (tb/toucha11yaudit-issues aud-rtl))
-                                          (>= (len (tb/toucha11yaudit-focus-order aud-rtl)) 2))
-                                "Wave 14C/14D lint-a11y=0 and focus-order>=2 on RTL V11 chrome")))
-                    (c2 (+ c1 (check (and (vnode-has-text? vn-ltr "Dir: LTR")
-                                          (vnode-has-text? vn-rtl "Dir: RTL")
-                                          (vnode-has-text? vn-ltr "Reader Mode: Active")
-                                          (vnode-has-text? vn-ltr "Bookmarks: 2 (ADML v1 WAL LSN 2)"))
-                                "LTR/RTL toggle, Reader Mode badge, and ADML v1 WAL bookmark summary"))))
-               c2)))))))))
+;; Entrypoint for `alien-run` script execution.
+(def xa-cli-main () -> i64 !io
+  (main))
