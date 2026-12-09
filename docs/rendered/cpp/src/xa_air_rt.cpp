@@ -1104,6 +1104,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 [[nodiscard]] AlVal xa_air_rt_nogc_ext_p(auto fnm) {
   return (al_equal(fnm, "rt_sha256_blocks_shani") ||
+    al_equal(fnm, "rt_sha1_blocks_shani") ||
     al_equal(fnm, "rt_crc32c_hw") ||
     al_equal(fnm, "rt_aead_hw_probe") ||
     al_equal(fnm, "rt_aead_aes128_ecb_hw") ||
@@ -1126,6 +1127,11 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(fnm, "rt_fe25519_sub_hw") ||
     al_equal(fnm, "rt_p256_add_hw") ||
     al_equal(fnm, "rt_p256_sub_hw") ||
+    al_equal(fnm, "rt_p256_dbl_hw") ||
+    al_equal(fnm, "rt_p256_madd_hw") ||
+    al_equal(fnm, "rt_fe25519_ed_dbl_hw") ||
+    al_equal(fnm, "rt_fe25519_ed_add_hw") ||
+    al_equal(fnm, "rt_ecc_lookup_hw") ||
     al_equal(fnm, "rt_ffi_bmi2_probe") ||
     al_equal(fnm, "rt_ffi_leb128_dec_bmi2") ||
     al_equal(fnm, "rt_ffi_leb128_enc_bmi2"));
@@ -1143,37 +1149,43 @@ inline std::string al_string_downcase(std::string s) {
   const auto m_8 = xa_sb_put("rt_jit_invoke_tramp", al_list("val"), m_7);
   const auto m_9 = xa_sb_put("rt_sb_longjmp", nullptr, m_8);
   const auto m_10 = xa_sb_put("rt_sha256_blocks_shani", nullptr, m_9);
-  const auto m_11 = xa_sb_put("rt_crc32c_hw", al_list("i64"), m_10);
-  const auto m_12 = xa_sb_put("rt_aead_hw_probe", al_list("i64"), m_11);
-  const auto m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", al_list("i64"), m_12);
-  const auto m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", al_list("i64"), m_13);
-  const auto m_15 = xa_sb_put("rt_aead_aes256_gcm_hw", al_list("i64"), m_14);
-  const auto m_16 = xa_sb_put("rt_aead_chacha20_avx2", al_list("i64"), m_15);
-  const auto m_17 = xa_sb_put("rt_sha512_hw_probe", al_list("i64"), m_16);
-  const auto m_18 = xa_sb_put("rt_sha512_blocks_hw", al_list("i64"), m_17);
-  const auto m_19 = xa_sb_put("rt_pqc_hw_probe", al_list("i64"), m_18);
-  const auto m_20 = xa_sb_put("rt_keccak4x_hw", al_list("i64"), m_19);
-  const auto m_21 = xa_sb_put("rt_keccak1x_hw", al_list("i64"), m_20);
-  const auto m_22 = xa_sb_put("rt_pqmul_avx2", al_list("i64"), m_21);
-  const auto m_23 = xa_sb_put("rt_ntt_avx2", al_list("i64"), m_22);
-  const auto m_24 = xa_sb_put("rt_ecc_hw_probe", al_list("i64"), m_23);
-  const auto m_25 = xa_sb_put("rt_fe25519_mul_hw", al_list("i64"), m_24);
-  const auto m_26 = xa_sb_put("rt_fe25519_sq_hw", al_list("i64"), m_25);
-  const auto m_27 = xa_sb_put("rt_p256_mont_mul_hw", al_list("i64"), m_26);
-  const auto m_28 = xa_sb_put("rt_p256_mont_sq_hw", al_list("i64"), m_27);
-  const auto m_29 = xa_sb_put("rt_fe25519_add_hw", al_list("i64"), m_28);
-  const auto m_30 = xa_sb_put("rt_fe25519_sub_hw", al_list("i64"), m_29);
-  const auto m_31 = xa_sb_put("rt_p256_add_hw", al_list("i64"), m_30);
-  const auto m_32 = xa_sb_put("rt_p256_sub_hw", al_list("i64"), m_31);
-  const auto m_33 = xa_sb_put("rt_ffi_bmi2_probe", al_list("i64"), m_32);
-  const auto m_34 = xa_sb_put("rt_ffi_leb128_dec_bmi2", al_list("val"), m_33);
-  const auto m_35 = xa_sb_put("rt_ffi_leb128_enc_bmi2", al_list("val"), m_34);
-  const auto m_36 = xa_sb_put("rt_b_xa_try", al_list("val"), m_35);
-  const auto m_37 = xa_sb_put("rt_unwind_return", nullptr, m_36);
-  const auto m_38 = xa_sb_put("rt_lib_run_init_on_tc", al_list("i64"), m_37);
-  const auto m_39 = xa_sb_put("rt_restore_heap_regs", nullptr, m_38);
-  const auto m_40 = xa_sb_put("xa_init_program", nullptr, m_39);
-  return m_40;
+  const auto m_11 = xa_sb_put("rt_sha1_blocks_shani", nullptr, m_10);
+  const auto m_12 = xa_sb_put("rt_crc32c_hw", al_list("i64"), m_11);
+  const auto m_13 = xa_sb_put("rt_aead_hw_probe", al_list("i64"), m_12);
+  const auto m_14 = xa_sb_put("rt_aead_aes128_ecb_hw", al_list("i64"), m_13);
+  const auto m_15 = xa_sb_put("rt_aead_aes128_gcm_hw", al_list("i64"), m_14);
+  const auto m_16 = xa_sb_put("rt_aead_aes256_gcm_hw", al_list("i64"), m_15);
+  const auto m_17 = xa_sb_put("rt_aead_chacha20_avx2", al_list("i64"), m_16);
+  const auto m_18 = xa_sb_put("rt_sha512_hw_probe", al_list("i64"), m_17);
+  const auto m_19 = xa_sb_put("rt_sha512_blocks_hw", al_list("i64"), m_18);
+  const auto m_20 = xa_sb_put("rt_pqc_hw_probe", al_list("i64"), m_19);
+  const auto m_21 = xa_sb_put("rt_keccak4x_hw", al_list("i64"), m_20);
+  const auto m_22 = xa_sb_put("rt_keccak1x_hw", al_list("i64"), m_21);
+  const auto m_23 = xa_sb_put("rt_pqmul_avx2", al_list("i64"), m_22);
+  const auto m_24 = xa_sb_put("rt_ntt_avx2", al_list("i64"), m_23);
+  const auto m_25 = xa_sb_put("rt_ecc_hw_probe", al_list("i64"), m_24);
+  const auto m_26 = xa_sb_put("rt_fe25519_mul_hw", al_list("i64"), m_25);
+  const auto m_27 = xa_sb_put("rt_fe25519_sq_hw", al_list("i64"), m_26);
+  const auto m_28 = xa_sb_put("rt_p256_mont_mul_hw", al_list("i64"), m_27);
+  const auto m_29 = xa_sb_put("rt_p256_mont_sq_hw", al_list("i64"), m_28);
+  const auto m_30 = xa_sb_put("rt_fe25519_add_hw", al_list("i64"), m_29);
+  const auto m_31 = xa_sb_put("rt_fe25519_sub_hw", al_list("i64"), m_30);
+  const auto m_32 = xa_sb_put("rt_p256_add_hw", al_list("i64"), m_31);
+  const auto m_33 = xa_sb_put("rt_p256_sub_hw", al_list("i64"), m_32);
+  const auto m_34 = xa_sb_put("rt_p256_dbl_hw", al_list("i64"), m_33);
+  const auto m_35 = xa_sb_put("rt_p256_madd_hw", al_list("i64"), m_34);
+  const auto m_36 = xa_sb_put("rt_fe25519_ed_dbl_hw", al_list("i64"), m_35);
+  const auto m_37 = xa_sb_put("rt_fe25519_ed_add_hw", al_list("i64"), m_36);
+  const auto m_38 = xa_sb_put("rt_ecc_lookup_hw", al_list("i64"), m_37);
+  const auto m_39 = xa_sb_put("rt_ffi_bmi2_probe", al_list("i64"), m_38);
+  const auto m_40 = xa_sb_put("rt_ffi_leb128_dec_bmi2", al_list("val"), m_39);
+  const auto m_41 = xa_sb_put("rt_ffi_leb128_enc_bmi2", al_list("val"), m_40);
+  const auto m_42 = xa_sb_put("rt_b_xa_try", al_list("val"), m_41);
+  const auto m_43 = xa_sb_put("rt_unwind_return", nullptr, m_42);
+  const auto m_44 = xa_sb_put("rt_lib_run_init_on_tc", al_list("i64"), m_43);
+  const auto m_45 = xa_sb_put("rt_restore_heap_regs", nullptr, m_44);
+  const auto m_46 = xa_sb_put("xa_init_program", nullptr, m_45);
+  return m_46;
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

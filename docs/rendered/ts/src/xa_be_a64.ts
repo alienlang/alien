@@ -2315,6 +2315,30 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     {
       return xaBeA64Dproc2Word(1847592960n, a1, a2, 0n);
     }
+    case sym("v-sha1c"):
+    {
+      return xaBeA64Dproc2Word(1577058304n, a1, a2, a3);
+    }
+    case sym("v-sha1p"):
+    {
+      return xaBeA64Dproc2Word(1577062400n, a1, a2, a3);
+    }
+    case sym("v-sha1m"):
+    {
+      return xaBeA64Dproc2Word(1577066496n, a1, a2, a3);
+    }
+    case sym("v-sha1su0"):
+    {
+      return xaBeA64Dproc2Word(1577070592n, a1, a2, a3);
+    }
+    case sym("v-sha1h"):
+    {
+      return xaBeA64Dproc2Word(1579681792n, a1, a2, 0n);
+    }
+    case sym("v-sha1su1"):
+    {
+      return xaBeA64Dproc2Word(1579685888n, a1, a2, 0n);
+    }
     case sym("v-sha256h"):
     {
       return xaBeA64Dproc2Word(1577074688n, a1, a2, a3);

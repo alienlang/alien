@@ -2863,6 +2863,8 @@
     (list 'cbnz 9 ".La_cpu_sha_off")
     (list 'cbz 6 ".La_cpu_sha_st")
     (list 'tbz 8 6 ".La_cpu_sha_off")
+    (list 'movz 6 2 0)
+    (list 'tbz 8 5 ".La_cpu_sha_st")
     (list 'movz 6 1 0)
     (list 'b ".La_cpu_sha_st")
     (list 'lbl ".La_cpu_sha_off")

@@ -4097,11 +4097,31 @@ func xaBeA64RematSelftest() any {
 
 // `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 func xaBeA64CompileFnWithTgtSvNhrIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nhr any, ipra any) any {
-	if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw")) {
+	fattrs := xaAirFnAttrs(airLFn0)
+	if alTruthy(xaAirVHasAttrP(fattrs, "a64-aead-hw")) {
 		fname := xaAirFnName(airLFn0)
 		return xaAirOk(
 			[]any{
 				xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)),
+				cmod,
+				[]any{0, 0, 0, alSym("fast")},
+			},
+		)
+	} else if alTruthy(xaAirVHasAttrP(fattrs, "a64-media-hw")) {
+		fname := xaAirFnName(airLFn0)
+		return xaAirOk(
+			[]any{
+				xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)),
+				cmod,
+				[]any{0, 0, 0, alSym("fast")},
+			},
+		)
+	} else if (alTruthy(xaAirVHasAttrP(fattrs, "hw-sha1")) &&
+		alTruthy(xaAirVHasAttrP(fattrs, "noguard")) &&
+		alEqual(xaAirFnName(airLFn0), "rt_sha1_blocks_shani")) {
+		return xaAirOk(
+			[]any{
+				xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap)),
 				cmod,
 				[]any{0, 0, 0, alSym("fast")},
 			},

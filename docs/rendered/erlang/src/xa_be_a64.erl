@@ -1155,6 +1155,12 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         crc32cw -> xa_be_a64_dproc2_word(448813056, A1, A2, A3);
         crc32cx -> xa_be_a64_dproc2_word(2596297728, A1, A2, A3);
         'v-rev32' -> xa_be_a64_dproc2_word(1847592960, A1, A2, 0);
+        'v-sha1c' -> xa_be_a64_dproc2_word(1577058304, A1, A2, A3);
+        'v-sha1p' -> xa_be_a64_dproc2_word(1577062400, A1, A2, A3);
+        'v-sha1m' -> xa_be_a64_dproc2_word(1577066496, A1, A2, A3);
+        'v-sha1su0' -> xa_be_a64_dproc2_word(1577070592, A1, A2, A3);
+        'v-sha1h' -> xa_be_a64_dproc2_word(1579681792, A1, A2, 0);
+        'v-sha1su1' -> xa_be_a64_dproc2_word(1579685888, A1, A2, 0);
         'v-sha256h' -> xa_be_a64_dproc2_word(1577074688, A1, A2, A3);
         'v-sha256h2' -> xa_be_a64_dproc2_word(1577078784, A1, A2, A3);
         'v-sha256su0' -> xa_be_a64_dproc2_word(1579689984, A1, A2, 0);

@@ -264,8 +264,13 @@ def xcl_a64_dpr2(w: int, rd: int, rn: int, rm: int):
                 4,
                 ("udiv (variable-latency divide)" if al_num_eq(o, 2) else "sdiv (variable-latency divide)")
             )
-        elif (((o >= 8) and (o <= 11)) or ((o >= 16) and (o <= 23))):
-            return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "shiftv/crc32")
+        elif ((o >= 8) and (o <= 11)):
+            if al_num_eq(rm, 31):
+                return xcl_a4(xcl_az(rd), xcl_az(rn), "shiftv")
+            else:
+                return vec_set(xcl_ins(4, 17, xcl_az(rd), xav_append_fast(xcl_az(rn), [rm]), None, -1, "shiftv"), 9, rm)
+        elif ((o >= 16) and (o <= 23)):
+            return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "crc32")
         else:
             return xcl_bad(4, "unmodeled 2-source")
     elif al_num_eq((w & 1608515584), 1522532352):
@@ -407,10 +412,12 @@ def xcl_a64_simd(w: int):
         (xcl_ab(w, 12, 5) >= 4) and
         (xcl_ab(w, 12, 5) <= 7)):
         return xcl_a4([rd], ([rd, rn] if (xcl_ab(w, 12, 5) < 6) else [rn]), "aes")
-    elif al_num_eq((w & 4280323072), 1577058304):
-        return xcl_a4([rd], [rd, rn, rm], "sha256 3-reg")
-    elif al_num_eq((w & 4294839296), 1579681792):
-        return xcl_a4([rd], [rd, rn], "sha256su0")
+    elif (al_num_eq((w & 4292905984), 1577058304) and (xcl_ab(w, 12, 3) <= 6)):
+        return xcl_a4([rd], [rd, rn, rm], "sha 3-reg")
+    elif al_num_eq((w & 4294966272), 1579681792):
+        return xcl_a4([rd], [rn], "sha1h")
+    elif (al_num_eq((w & 4294966272), 1579685888) or al_num_eq((w & 4294966272), 1579689984)):
+        return xcl_a4([rd], [rd, rn], "sha1su1/sha256su0")
     elif al_num_eq((w & 4292934656), 3462433792):
         return xcl_a4([rd], [rn, rm], "rax1")
     elif (al_num_eq((w & 4292931584), 3462430720) and (xcl_ab(w, 10, 2) <= 2)):
@@ -839,7 +846,11 @@ def xcl_unit_cases():
         ["x86-64", "66eb00 c3", None, "operand-size prefixed"],
         ["x86-64", "66c3", None, "operand-size prefixed"],
         ["x86-64", "f3c3", True, ""],
-        ["x86-64", "31c9 480f8500000000 c3", True, ""]
+        ["x86-64", "31c9 480f8500000000 c3", True, ""],
+        ["x86-64", "488b0f 48d3e0 c3", None, "secret variable shift count"],
+        ["x86-64", "b903000000 488b07 48d3e0 c3", True, ""],
+        ["aarch64", "020040f9 2020c29a c0035fd6", None, "secret variable shift count"],
+        ["aarch64", "010040f9 620080d2 2020c29a c0035fd6", True, ""]
     ]
 
 # True when some message of errs contains needle.

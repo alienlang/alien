@@ -1221,7 +1221,7 @@
                   (append (list alien opt "--strict-types" "--lib-dir" "lib" "--file" file "--bin" bin) target)
                   nil nil tally))
          (cmd (if (null qemu) (list bin) (list qemu "-cpu" "max" bin)))
-         (sha (cond ((or (equal suite "sha256_hw_parity_test") (equal suite "hmac_sha256_keyed_test")) "sha256")
+         (sha (cond ((or (equal suite "sha256_hw_parity_test") (equal suite "hmac_sha256_keyed_test") (equal suite "sha1_test")) "sha256")
                     ((equal suite "sha512_hw_parity_test") "sha512")
                     ((equal suite "pqc_simd_parity_test") "pqc") (t ""))))
     (if (fx> (car built) (car tally))
