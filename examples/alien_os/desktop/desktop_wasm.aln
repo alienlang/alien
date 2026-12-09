@@ -145,7 +145,7 @@
 (def- compose-viewport ((kst svc/UiKernelState) (w i64) (h i64) (sub-id i64) (auth-gen i64)
                        (title str) (body str) (framed-ro bool) (locked bool) (cam-ind bool) (mic-ind bool))
     -> (map str any)
-  (let* ((cw (cond ((fx< w 320) 320) ((fx> w 1920) 1920) (t w)))
+  (let* ((cw (cond ((fx< w 512) 512) ((fx> w 1920) 1920) (t w)))
          (ch (cond ((fx< h 200) 200) ((fx> h 1200) 1200) (t h)))
          (p0 (prof/os-ui-prof-demo-params))
          (pm (prof/make-uiprofparams cw ch (prof/uiprofparams-strip-h p0) (prof/uiprofparams-enable-delay-ms p0)
@@ -224,7 +224,7 @@
             (raw-man (if (fx= man-len 0) "{}" (ffi-read-str man-ptr man-len)))
             (pr (if (json-depth-ok-p raw-man 0 (len raw-man) 0 nil 16) (json/parse raw-man) (cons nil nil)))
             (mm (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))
-            (w (jm-i64 mm "w" 390)) (h (jm-i64 mm "h" 300))
+            (w (jm-i64 mm "w" 512)) (h (jm-i64 mm "h" 300))
             (host-nonce (jm-str mm "host_nonce" ""))
             (now-ms (let ((t0 (jm-i64 mm "now_ms" 1000))) (if (safe-id-p t0 0) t0 1000)))
             ;; Section 10.1 item 4: framed_ro is sticky across reboots of the instance!
