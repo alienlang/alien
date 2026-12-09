@@ -70,7 +70,21 @@
        "(str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 48771068))))))) "
        "(cat r3 \"|\" r12))"))
 
-;; Promoted codec probes (8 probes: png_geom, png_unfilter, png_zlib, png_filter, png, webp_lossless, webp_w7_parity, webp_w7_soak).
+;; Hex of a 446-byte raw DEFLATE dynamic block containing 15-bit secondary literals and a 43-bit primary-len +
+;; secondary-distance match (decodes to 33,034 bytes) for cross-target Wasm32 W4-D parity.
+(def- w4-sec43-hex () -> str
+  (cat "edfd0190244992244902b1a87924f4ec01000000000000000000000000000000000000000000000000c03f0000000000"
+       "d23f36b61e55301a5f5a40cfc28b3f79331b680b337c36a8280c1ca7218c2d0b00000000000000000000000000000000"
+       "d23f36b61e55301a5f5a40cfc28b3f79331b680b337c36a8280c1ca7218c2d0b00000000000000000020000000000000"
+       "000000000000001420b1a87964f5ec01000000000000fcfffffefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+       "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+       "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+       "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+       "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+       "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefffffdffffffffff"
+       "ffffffffffffffffffffffffff07"))
+
+;; Promoted codec probes (9 probes: png_geom, png_unfilter, png_zlib, png_filter, png, webp_lossless, webp_w7_parity, webp_w7_soak, deflate_w4_parity).
 (def- promoted-codec-probes () -> (list (list str)) !fs-ro
   (let ((hx-c11 (read-hex-fixture "tests/data/media/vp8l_cache11_len15.webp"))
         (hx-p6 (read-hex-fixture "tests/data/media/vp8l_photo_m6.webp"))
@@ -132,7 +146,21 @@
     (list "webp_w7_soak"
           "(import result :as res)\n(import image :as img)\n(import webp_lossless :as m)\n"
           (webp-w7-soak-expr)
-          "0503b91683e4641a7f7de5277d52a11aafc68d77d9420bbe8c59ca572498f22c"))))
+          "0503b91683e4641a7f7de5277d52a11aafc68d77d9420bbe8c59ca572498f22c")
+    (list "deflate_w4_parity"
+          (cat "(import result :as res)\n(import deflate :as z)\n" (probe-hex-dec-fn))
+          (cat "(let* ((c0 (z/crc32 \"123456789\")) (c1 (z/crc32-update -1 \"\")) (c2 (z/crc32-update 4294967297 \"\")) "
+               "(cs (z/crc32-update (z/crc32-update 0 \"12345\") \"6789\")) "
+               "(a0 (z/adler32 \"Wikipedia\")) (a1 (z/adler32-update -1 \"\")) (a2 (z/adler32-update -1 \"Wikipedia\")) "
+               "(as (z/adler32-update (z/adler32-update 1 \"Wiki\") \"pedia\")) "
+               "(g0 (match (z/gzip-compress-opts \"hello\" 6 (z/make-gzipopts \"a\" \"c\" \"x\" 7 t)) ((res/Ok s) s) ((res/Err _) \"\"))) "
+               "(g1 (match (z/gzip-compress-opts \"world\" 6 (z/make-gzipopts \"b\" \"\" \"\" 9 t)) ((res/Ok s) s) ((res/Err _) \"\"))) "
+               "(gdec (match (z/gzip-decompress-limit (cat g0 g1) 1024) ((res/Ok s) s) ((res/Err e) e))) "
+               "(zdec (match (z/zlib-decompress-limit (z/zlib-compress \"alien-deflate-w4-parity-check-0123456789\") 1024) ((res/Ok s) s) ((res/Err e) e))) "
+               "(s43 (phex-dec \"" (w4-sec43-hex) "\")) "
+               "(zsec (match (z/deflate-decompress-limit s43 65536) ((res/Ok o) (cat (str (len o)) \":\" (psha o))) ((res/Err e) e)))) "
+               "(cat (str c0) \":\" (str c1) \":\" (str c2) \":\" (str cs) \"|\" (str a0) \":\" (str a1) \":\" (str a2) \":\" (str as) \"|\" gdec \"|\" zdec \"|\" zsec))")
+          "fcaadc1b722262287ef2d4e55a3e2c6182bbde98c0af42be6b35062d4ac93b33"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
@@ -539,6 +567,64 @@
            (progn (print "[PASS] wasm32 512-page (32 MiB) deferred-alloc check: late oversubscribed 4032x3024 returned typed Err") 0)
            tot))))))
 
+;; Runs Wave 4A Wasm32 memory-bound checks under strict page caps:
+;; (1) 10,000 leading empty gzip members + nonempty tail under 16 MiB cap & --wasm-max-pages 512 (32 MiB ceiling);
+;; (2) 6 MiB invalid BTYPE == 3 zlib under max-out = 64 MiB and --wasm-max-pages 1024 (64 MiB ceiling);
+;; (3) 5 MiB compressed -> 16 MiB valid growth-boundary stream under max-out = 64 MiB and --wasm-max-pages 2048 (128 MiB).
+(def- run-w4-mem-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !exec)
+  (let* ((imps1 (cat "(import result :as res)\n(import deflate :as z)\n"
+                     "(def- w4-rep ((s str) (k i64) (sb !strbuf)) -> str\n"
+                     "  (if (fx<= k 0) (strbuf-to-str sb) (w4-rep s (fx- k 1) (strbuf-push-str! sb s))))\n"))
+         (imps2 "(import result :as res)\n(import deflate :as z)\n")
+         (imps3 (cat "(import result :as res)\n(import deflate :as z)\n"
+                     "(def- w4-noise ((seed i64) (i i64) (n i64) (v !u8-vec)) -> !u8-vec\n"
+                     "  (if (fx>= i n) v\n"
+                     "    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))\n"
+                     "           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))\n"
+                     "           (w (fxor (fxshr s1 7) (fxshl (fxand (fxshr s2 15) 65535) 16))))\n"
+                     "      (w4-noise s2 (fx+ i 4) n (u8-vec-set-u32 v i (fxand w 4294967295))))))\n"))
+         (e1 (cat "(let* ((ge (z/gzip-compress \"\")) "
+                  "(inp (cat (w4-rep ge 10000 (strbuf-new 200100)) (z/gzip-compress \"tail-ok\")))) "
+                  "(match (z/gzip-decompress-limit inp 16777216) ((res/Ok o) o) ((res/Err e) (cat \"err:\" e))))"))
+         (w1 (cat "MEDIA_WASM_PARITY deflate_w4_empty10k " (bytes-to-hex-go (sha256 "tail-ok") 0 32 (strbuf-new 64))))
+         (e2 (cat "(let* (((v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 6291456 0) 0 120) 1 156) 2 7)) "
+                  "(inp (bytes-from-tvec v 0 6291456))) "
+                  "(match (z/zlib-decompress-limit inp 67108864) ((res/Ok _) \"FAIL\") ((res/Err e) (cat \"err:\" e))))"))
+         (w2 (cat "MEDIA_WASM_PARITY deflate_w4_btype3 " (bytes-to-hex-go (sha256 "err:deflate: invalid block type") 0 32 (strbuf-new 64))))
+         (e3 (cat "(let* (((v !u8-vec) (w4-noise 20261209 0 5242880 (u8-vec-make 16777216 0))) "
+                  "(comp (z/zlib-compress-level (bytes-from-tvec v 0 16777216) 1))) "
+                  "(match (z/zlib-decompress-limit comp 67108864) ((res/Ok o) (str (len o))) ((res/Err e) (cat \"err:\" e))))"))
+         (w3 (cat "MEDIA_WASM_PARITY deflate_w4_grow5to16 " (bytes-to-hex-go (sha256 "16777216") 0 32 (strbuf-new 64))))
+         (s1 (sh/path-join tmp "w4_e10k_web.aln")) (o1 (sh/path-join tmp "w4_e10k_web.wasm"))
+         (s2 (sh/path-join tmp "w4_bt3_web.aln"))  (o2 (sh/path-join tmp "w4_bt3_web.wasm"))
+         (s3 (sh/path-join tmp "w4_g516_web.aln")) (o3 (sh/path-join tmp "w4_g516_web.wasm"))
+         (_ (write-file s1 (web-probe-src "deflate_w4_empty10k" imps1 e1)))
+         (_ (write-file s2 (web-probe-src "deflate_w4_btype3" imps2 e2)))
+         (_ (write-file s3 (web-probe-src "deflate_w4_grow5to16" imps3 e3)))
+         (b1 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-max-pages" "512"
+                                "--strict-types" "--caps" "ffi" "--lib-dir" "lib" "--file" s1 "--out-obj" o1) ""))
+         (b2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-max-pages" "1024"
+                                "--strict-types" "--caps" "ffi" "--lib-dir" "lib" "--file" s2 "--out-obj" o2) ""))
+         (b3 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-max-pages" "2048"
+                                "--strict-types" "--caps" "ffi" "--lib-dir" "lib" "--file" s3 "--out-obj" o3) "")))
+    (cond
+      ((or (not (= (at b1 0) 0)) (not (= (at b2 0) 0)) (not (= (at b3 0) 0)))
+       (progn (print (cat "[FAIL] wasm32 w4 mem checks build failed: " (at b1 2) (at b2 2) (at b3 2))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print "[SKIP] wasm32 w4 mem checks: no node/bun runtime found") 0))
+      (t
+       (let* ((run1 (lambda ((eng (pair str str)) (nm str) (wasm str) (want str) (pg str))
+                      (if (not (equal (car eng) "ok"))
+                        0
+                        (let ((r (sh/exec-cmd (list (cdr eng) js "wasm32-web" wasm want pg) "")))
+                          (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] " nm " w4 mem " pg "p: " (at r 2))) 1))))))
+              (tot (+ (+ (+ (run1 node-st "node" o1 w1 "512") (run1 bun-st "bun" o1 w1 "512"))
+                         (+ (run1 node-st "node" o2 w2 "1024") (run1 bun-st "bun" o2 w2 "1024")))
+                      (+ (run1 node-st "node" o3 w3 "2048") (run1 bun-st "bun" o3 w3 "2048")))))
+         (if (= tot 0)
+           (progn (print "[PASS] wasm32 w4 mem checks: 10k empty gzip@16MiB (<=32 MiB), 6 MiB BTYPE==3 (<=64 MiB), 5->16 MiB grow (<=128 MiB)") 0)
+           tot))))))
+
 ;; Strips --require-wasm-rt flag from positional args.
 (def- pos-args ((args (list str)) (acc (list str))) -> (list str)
   (cond
@@ -566,8 +652,9 @@
                          (run-all-probes alien tmp js node-st bun-st (promoted-probes))
                          0))
              (f-512 (if (= eng-fail 0) (run-deferred-512-check alien tmp js node-st bun-st) 0))
+             (f-w4m (if (= eng-fail 0) (run-w4-mem-checks alien tmp js node-st bun-st) 0))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (+ f-512 (nth 0 f-neg-l))))))
+             (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (nth 0 f-neg-l)))))))
         (if (= tot 0)
-          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=19 cells=4 neg=4") 0)
+          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=20 cells=4 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))

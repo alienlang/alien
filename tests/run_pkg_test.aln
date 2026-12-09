@@ -1046,6 +1046,13 @@
       nil nil)
     (run-modes repo-dir alien "deflate --strict-types --caps none" "tests/deflate_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "deflate build production-extracted rev15/hint checker"
+      (list alien "-O2" "--lib-dir" "lib" "--file" "bench/media/w4_deflate_bench.aln"
+            "--bin" (sh/path-join tmp-dir "w4_prod_drv"))
+      nil nil)
+    (run-marker-check repo-dir "deflate production-extracted rev15 (65,535 pairs) & builder-request hints"
+      (list (sh/path-join tmp-dir "w4_prod_drv") "--check-prod" (sh/path-join tmp-dir "w4_prod") alien)
+      nil "W4_DEFLATE_PROD_OK rev15=65535 hints=7")
     (run-deflate-ratio repo-dir alien "ratio >= 3x (Alien source)" "ratio-file" "lib/deflate.aln")
     (run-deflate-ratio repo-dir alien "ratio >= 3x (JSON)" "ratio-file" "bench/ml/results.json")
     (run-deflate-ratio repo-dir alien "ratio >= 2.5x (English prose)" "ratio-prose" "docs/language-guide.md")
