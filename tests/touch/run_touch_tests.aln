@@ -1221,8 +1221,12 @@
              (a11y (run "Wave 14C touch_cli a11y-lint on counter.aln"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
-                           "examples/touch/counter.aln"))))
-        (+ cmp (+ r a11y))))))
+                           "examples/touch/counter.aln")))
+             (a11y-ap (run "Wave 15B touch_cli a11y-lint --strict on AlienPic 2.1"
+                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                              "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
+                              "examples/alienpic/alienpic.aln"))))
+        (+ cmp (+ r (+ a11y a11y-ap)))))))
 
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave1 (cat root "/wave1"))
