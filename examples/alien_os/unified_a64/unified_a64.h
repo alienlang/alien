@@ -197,6 +197,7 @@ void a64_virtio_reset_and_quarantine(uint32_t slot_idx);
 int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint64_t op, uint64_t a1, uint64_t a2);
 
 /* Kernel syscall & exception dispatch (kernel_a64.c) */
+void a64_ttbr0_activate(uint64_t pt_pa, uint16_t asid);
 void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr);
 void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr);
 void a64_handle_irq(a64_trap_frame_t *tf);
