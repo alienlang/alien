@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -36,6 +37,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Emit prologue, entry parameter setup, and lowered hot+cold blocks into one AArch64 IR list.
@@ -2421,4 +2423,1066 @@ def xa_be_a64_sw_retarget_br(br_ins, new_lbl):
         return [head(br_ins), nth(1, br_ins), nth(2, br_ins), new_lbl]
     else:
         return br_ins
+
+# Return the 128-bit half vector type for a 32-byte vector type `(vec E 2*N)`, or nil for any other type.
+# local
+def xa_be_a64_w256_half_ty(ty):
+    if (pairp(ty) and al_eq(head(ty), sym("vec"))):
+        vi = xa_be_a64_vec_info(ty)
+        n = nth(1, vi)
+        if (al_num_eq(nth(3, vi), 32) and (n >= 2) and al_num_eq((n & 1), 0)):
+            return [sym("vec"), nth(0, vi), (n >> 1)]
+        else:
+            return None
+    else:
+        return None
+
+# True when `op` is a binary vector opcode legalized lane-wise by splitting into two 128-bit NEON ops.
+# local
+def xa_be_a64_w256_bin_p(op):
+    return (
+        al_equal(op, "v.add") or
+        (
+            al_equal(op, "v.sub") or
+            (
+                al_equal(op, "v.mul") or
+                (
+                    al_equal(op, "v.div") or
+                    (
+                        al_equal(op, "v.xor") or
+                        (
+                            al_equal(op, "v.or") or
+                            (al_equal(op, "v.and") or (al_equal(op, "v.min") or al_equal(op, "v.max")))
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when no block parameter in `ps` carries a vector type wider than 16 bytes.
+# local
+def xa_be_a64_w256_params_ok_p(ps):
+    if (ps is None):
+        return True
+    elif al_truthy(xa_be_a64_v_wide_ty_p(nth(1, head(ps)))):
+        return None
+    else:
+        return xa_be_a64_w256_params_ok_p(tail(ps))
+
+# True when all operands `ops` (flattened through `blk-ref` and `sw-arm`) are non-wide (`<= 16B` type).
+# local
+def xa_be_a64_w256_ops_narrow_p(ops, valtbl):
+    if (not pairp(ops)):
+        return True
+    else:
+        op = head(ops)
+        tag = (xa_air_v_op_tag(op) if pairp(op) else None)
+        if (al_eq(tag, sym("imm-type")) and al_truthy(xa_be_a64_v_wide_ty_p(xa_air_v_op_arg1(op)))):
+            return None
+        elif (al_eq(tag, sym("var")) and al_truthy(xa_be_a64_v_wide_ty_p(xa_air_v_op_type(op, valtbl)))):
+            return None
+        elif al_eq(tag, sym("blk-ref")):
+            return xa_be_a64_w256_ops_narrow_p(append(nth(2, op), tail(ops)), valtbl)
+        elif al_eq(tag, sym("sw-arm")):
+            return xa_be_a64_w256_ops_narrow_p(cons(nth(2, op), tail(ops)), valtbl)
+        else:
+            return xa_be_a64_w256_ops_narrow_p(tail(ops), valtbl)
+
+# True when operand `op` is a variable whose declared type in `valtbl` equals `ty`.
+# local
+def xa_be_a64_w256_var_ty_p(op, ty, valtbl):
+    return (
+        (
+            xa_air_type_eq_p(xa_air_v_op_type(op, valtbl), ty)
+            if al_eq(xa_air_v_op_tag(op), sym("var"))
+            else None
+        )
+        if pairp(op)
+        else None
+    )
+
+# True when instruction `ins` either uses no wide vector or is a legalizable 32-byte vector instruction.
+# local
+def xa_be_a64_w256_inst_ok_p(ins, valtbl):
+    op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+    ds = xa_air_inst_dsts(ins)
+    args = xa_air_inst_args(ins)
+    d0 = (head(ds) if (pairp(ds) and (tail(ds) is None)) else None)
+    dty = (None if (d0 is None) else xa_air_v_dst_type(d0))
+    has_w = al_or(xa_be_a64_v_wide_ty_p(dty), lambda: xa_be_a64_v_wide_ops_p(args, valtbl))
+    if al_equal(op, "v.zeroupper"):
+        return (al_bool((ds is None)) and al_bool((args is None)))
+    elif (not al_truthy(has_w)):
+        return True
+    elif al_equal(op, "v.broadcast"):
+        hty = xa_be_a64_w256_half_ty(dty)
+        has_t = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        rem = (tail(args) if al_truthy(has_t) else args)
+        return (
+            al_bool((not (hty is None))) and
+            (
+                al_bool(al_num_eq(xa_list_len(rem), 1)) and
+                al_bool((not al_truthy(xa_be_a64_v_wide_ops_p(rem, valtbl))))
+            )
+        )
+    elif al_equal(op, "v.load"):
+        hty = xa_be_a64_w256_half_ty(dty)
+        has_t = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        rem = (tail(args) if al_truthy(has_t) else args)
+        return (
+            al_bool((not (hty is None))) and
+            (
+                al_bool(al_num_eq(xa_list_len(rem), 2)) and
+                al_bool((not al_truthy(xa_be_a64_v_wide_ops_p(rem, valtbl))))
+            )
+        )
+    elif al_equal(op, "v.store"):
+        has_t = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        rem = (tail(args) if al_truthy(has_t) else args)
+        vty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_t) else (xa_air_v_op_type(nth(2, rem), valtbl) if (xa_list_len(rem) >= 3) else None))
+        return (
+            (
+                (
+                    (
+                        al_bool((not al_truthy(xa_be_a64_v_wide_ops_p([nth(0, rem), nth(1, rem)], valtbl))))
+                        if al_truthy(xa_be_a64_w256_var_ty_p(nth(2, rem), vty, valtbl))
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(rem), 3)
+                    else None
+                )
+                if (not (xa_be_a64_w256_half_ty(vty) is None))
+                else None
+            )
+            if (ds is None)
+            else None
+        )
+    elif al_equal(op, "v.sqrt"):
+        return (
+            (
+                xa_be_a64_w256_var_ty_p(nth(0, args), dty, valtbl)
+                if al_num_eq(xa_list_len(args), 1)
+                else None
+            )
+            if (not (xa_be_a64_w256_half_ty(dty) is None))
+            else None
+        )
+    elif al_truthy(xa_be_a64_w256_bin_p(op)):
+        return (
+            (
+                (
+                    xa_be_a64_w256_var_ty_p(nth(1, args), dty, valtbl)
+                    if al_truthy(xa_be_a64_w256_var_ty_p(nth(0, args), dty, valtbl))
+                    else None
+                )
+                if al_num_eq(xa_list_len(args), 2)
+                else None
+            )
+            if (not (xa_be_a64_w256_half_ty(dty) is None))
+            else None
+        )
+    elif al_equal(op, "v.fma"):
+        return (
+            (
+                (
+                    (
+                        xa_be_a64_w256_var_ty_p(nth(2, args), dty, valtbl)
+                        if al_truthy(xa_be_a64_w256_var_ty_p(nth(1, args), dty, valtbl))
+                        else None
+                    )
+                    if al_truthy(xa_be_a64_w256_var_ty_p(nth(0, args), dty, valtbl))
+                    else None
+                )
+                if al_num_eq(xa_list_len(args), 3)
+                else None
+            )
+            if (not (xa_be_a64_w256_half_ty(dty) is None))
+            else None
+        )
+    else:
+        return None
+
+# Validate instructions `insts[i..n)` of one block for 256->2x128 legalization.
+# local
+def xa_be_a64_w256_insts_ok_p(insts, i: int, n: int, valtbl):
+    if (i >= n):
+        return True
+    elif al_truthy(xa_be_a64_w256_inst_ok_p(al_vec_ref(insts, i), valtbl)):
+        return xa_be_a64_w256_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl)
+    else:
+        return None
+
+# Validate all blocks `blocks[b..nb)` have narrow params/terminators and only legalizable 32-byte vector ops.
+# local
+def xa_be_a64_w256_blks_ok_p(blocks, b: int, nb: int, valtbl):
+    if (b >= nb):
+        return True
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
+        if (al_truthy(xa_be_a64_w256_params_ok_p(xa_air_blk_params(blk))) and
+            al_truthy(xa_be_a64_w256_insts_ok_p(insts, 0, al_len(insts), valtbl)) and
+            ((term is None) or al_truthy(xa_be_a64_w256_ops_narrow_p(xa_air_term_args(term), valtbl)))):
+            return xa_be_a64_w256_blks_ok_p(blocks, al_wrap((b + 1)), nb, valtbl)
+        else:
+            return None
+
+# Return the upper-bound operand `lim` of the last `l.le` comparison in vector header `blk`, or nil.
+# local
+def xa_be_a64_w256_hdr_lim(insts, i: int, n: int, found):
+    if (i >= n):
+        return found
+    else:
+        ins = al_vec_ref(insts, i)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        return xa_be_a64_w256_hdr_lim(insts, al_wrap((i + 1)), n, (nth(1, args) if (al_equal(op, "l.le") and al_num_eq(xa_list_len(args), 2)) else found))
+
+# True when two parameter lists have the exact same length and element-wise types.
+# local
+def xa_be_a64_w256_ptys_eq_p(p1, p2):
+    if ((p1 is None) and (p2 is None)):
+        return True
+    elif ((p1 is None) or (p2 is None)):
+        return None
+    elif al_truthy(xa_air_type_eq_p(nth(1, head(p1)), nth(1, head(p2)))):
+        return xa_be_a64_w256_ptys_eq_p(tail(p1), tail(p2))
+    else:
+        return None
+
+# True when `vz` holds at most one `v.zeroupper` instruction and no other instruction.
+# local
+def xa_be_a64_w256_vz_insts_p(insts):
+    n = al_len(insts)
+    return (
+        al_bool(al_num_eq(n, 0)) or
+        (
+            al_bool(al_num_eq(n, 1)) and
+            al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(insts[0])), "v.zeroupper")
+        )
+    )
+
+# Extract the single target `(name . args)` of a `jump` terminator, or nil.
+# local
+def xa_be_a64_w256_jmp_ref(blk):
+    term = xa_air_blk_term(blk)
+    args = (None if (term is None) else xa_air_term_args(term))
+    if ((not (term is None)) and
+        al_equal(xa_air_opt_licm_opstr(xa_air_term_op(term)), "jump") and
+        al_num_eq(xa_list_len(args), 1) and
+        al_truthy(xa_air_opt_loop_ref_p(head(args)))):
+        return cons(nth(1, head(args)), nth(2, head(args)))
+    else:
+        return None
+
+# True when `h2i`'s predecessors in `preds-m` are strictly `b` and at most `h2`'s single loop body `b2i`.
+# local
+def xa_be_a64_w256_h2_preds_ok_p(h2i: int, b: int, blocks, blkidx, preds_m):
+    h2 = al_vec_ref(blocks, h2i)
+    t2 = xa_air_blk_term(h2)
+    a2 = (None if (t2 is None) else xa_air_term_args(t2))
+    b2i = (
+        blkidx.get(nth(1, nth(1, a2)))
+        if ((not (t2 is None)) and
+            al_equal(xa_air_opt_licm_opstr(xa_air_term_op(t2)), "br") and
+            al_num_eq(xa_list_len(a2), 3) and
+            al_truthy(xa_air_opt_loop_ref_p(nth(1, a2))))
+        else None
+    )
+    ps = preds_m.get(h2i)
+    return (al_equal(ps, [b]) or (numberp(b2i) and (al_equal(ps, [b, b2i]) or al_equal(ps, [b2i, b]))))
+
+# Position index of operand `op` in header-parameter variable list `vars`, or -1 when absent.
+# local
+def xa_be_a64_w256_var_idx(op, vars, k: int):
+    if (vars is None):
+        return -1
+    elif al_equal(op, head(vars)):
+        return k
+    else:
+        return xa_be_a64_w256_var_idx(op, tail(vars), al_wrap((k + 1)))
+
+# True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
+# or the same outside invariant operands to their shared remainder block.
+# local
+def xa_be_a64_w256_exits_match_p(as4, as2, h4vs, h2vs):
+    if ((as4 is None) and (as2 is None)):
+        return True
+    elif ((as4 is None) or (as2 is None)):
+        return None
+    else:
+        p4 = xa_be_a64_w256_var_idx(head(as4), h4vs, 0)
+        p2 = xa_be_a64_w256_var_idx(head(as2), h2vs, 0)
+        if al_truthy((al_bool(al_num_eq(p4, p2)) if ((p4 >= 0) or (p2 >= 0)) else al_equal(head(as4), head(as2)))):
+            return xa_be_a64_w256_exits_match_p(tail(as4), tail(as2), h4vs, h2vs)
+        else:
+            return None
+
+# Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
+# returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
+# local
+def xa_be_a64_w256_one_sel(b: int, blocks, blkidx, preds_m):
+    blk = al_vec_ref(blocks, b)
+    term = xa_air_blk_term(blk)
+    targs = (None if (term is None) else xa_air_term_args(term))
+    ok0 = (
+        (
+            (
+                (
+                    xa_air_opt_loop_ref_p(nth(2, targs))
+                    if al_truthy(xa_air_opt_loop_ref_p(nth(1, targs)))
+                    else None
+                )
+                if al_num_eq(xa_list_len(targs), 3)
+                else None
+            )
+            if al_equal(xa_air_opt_licm_opstr(xa_air_term_op(term)), "br")
+            else None
+        )
+        if (not (term is None))
+        else None
+    )
+    t1i = (blkidx.get(nth(1, nth(1, targs))) if al_truthy(ok0) else None)
+    t2i = (blkidx.get(nth(1, nth(2, targs))) if al_truthy(ok0) else None)
+    if (not (numberp(t1i) and numberp(t2i) and (not al_num_eq(t1i, t2i)))):
+        return None
+    else:
+        a1 = nth(2, nth(1, targs))
+        a2 = nth(2, nth(2, targs))
+        b1 = al_vec_ref(blocks, t1i)
+        b2 = al_vec_ref(blocks, t2i)
+        pre_p = (
+            al_bool((a1 is None)) and
+            (
+                al_bool((a2 is None)) and
+                (
+                    al_bool((xa_air_blk_params(b1) is None)) and
+                    (al_bool((xa_air_blk_params(b2) is None)) and al_equal(preds_m.get(t2i), [b]))
+                )
+            )
+        )
+        j4 = (xa_be_a64_w256_jmp_ref(b1) if al_truthy(pre_p) else None)
+        j2 = (xa_be_a64_w256_jmp_ref(b2) if al_truthy(pre_p) else None)
+        thr_p = (
+            (
+                (
+                    xa_be_a64_w256_h2_preds_ok_p(t2i, b, blocks, blkidx, preds_m)
+                    if al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(b2), "loop-header"))
+                    else None
+                )
+                if al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(b1), "loop-header"))
+                else None
+            )
+            if (not al_truthy(pre_p))
+            else None
+        )
+        h4i = (blkidx.get(head(j4)) if (not (j4 is None)) else (t1i if al_truthy(thr_p) else None))
+        h2i = (blkidx.get(head(j2)) if (not (j2 is None)) else (t2i if al_truthy(thr_p) else None))
+        e4 = (tail(j4) if (not (j4 is None)) else (a1 if al_truthy(thr_p) else None))
+        e2 = (tail(j2) if (not (j2 is None)) else (a2 if al_truthy(thr_p) else None))
+        h4 = (
+            al_vec_ref(blocks, h4i)
+            if (numberp(h4i) and numberp(h2i) and (not al_num_eq(h4i, h2i)))
+            else None
+        )
+        h2 = (None if (h4 is None) else al_vec_ref(blocks, h2i))
+        ht = (None if (h4 is None) else xa_air_blk_term(h4))
+        ha = (None if (ht is None) else xa_air_term_args(ht))
+        ht2 = (None if (h2 is None) else xa_air_blk_term(h2))
+        ha2 = (None if (ht2 is None) else xa_air_term_args(ht2))
+        ex2 = (
+            nth(2, ha2)
+            if ((not (ht2 is None)) and
+                al_equal(xa_air_opt_licm_opstr(xa_air_term_op(ht2)), "br") and
+                al_num_eq(xa_list_len(ha2), 3) and
+                al_truthy(xa_air_opt_loop_ref_p(nth(2, ha2))))
+            else None
+        )
+        vzi = (
+            blkidx.get(nth(1, nth(2, ha)))
+            if ((not (ht is None)) and
+                al_equal(xa_air_opt_licm_opstr(xa_air_term_op(ht)), "br") and
+                al_num_eq(xa_list_len(ha), 3) and
+                al_truthy(xa_air_opt_loop_ref_p(nth(2, ha))) and
+                (nth(2, nth(2, ha)) is None))
+            else None
+        )
+        vz = (al_vec_ref(blocks, vzi) if (numberp(vzi) and al_equal(preds_m.get(vzi), [h4i])) else None)
+        jvz = (
+            xa_be_a64_w256_jmp_ref(vz)
+            if ((not (vz is None)) and
+                (xa_air_blk_params(vz) is None) and
+                al_truthy(xa_be_a64_w256_vz_insts_p(xa_air_blk_insts(vz))))
+            else None
+        )
+        if ((h2 is None) or (jvz is None)):
+            return None
+        else:
+            lim4 = xa_be_a64_w256_hdr_lim(xa_air_blk_insts(h4), 0, al_len(xa_air_blk_insts(h4)), None)
+            lim2 = xa_be_a64_w256_hdr_lim(xa_air_blk_insts(h2), 0, al_len(xa_air_blk_insts(h2)), None)
+            same_lim = (al_bool((not (lim4 is None))) and al_equal(lim4, lim2))
+            h4vs = xa_air_opt_loop_param_vars(xa_air_blk_params(h4), None)
+            h2vs = xa_air_opt_loop_param_vars(xa_air_blk_params(h2), None)
+            ex_ok = (
+                (
+                    xa_be_a64_w256_exits_match_p(tail(jvz), nth(2, ex2), h4vs, h2vs)
+                    if al_equal(head(jvz), nth(1, ex2))
+                    else None
+                )
+                if (not (ex2 is None))
+                else None
+            )
+            chain_ok = (
+                (
+                    xa_be_a64_w256_ptys_eq_p(xa_air_blk_params(h4), xa_air_blk_params(h2))
+                    if al_equal(e4, e2)
+                    else None
+                )
+                if al_truthy(ex_ok)
+                else None
+            )
+            ent4 = nth(1, targs)
+            if al_truthy(same_lim):
+                return [b, ent4, (t2i if al_truthy(pre_p) else -1), h2i, vzi, head(jvz), tail(jvz), h4vs, sym("direct")]
+            elif al_truthy(chain_ok):
+                return [
+                    b,
+                    ent4,
+                    (t2i if al_truthy(pre_p) else -1),
+                    h2i,
+                    vzi,
+                    head(jvz),
+                    tail(jvz),
+                    h4vs,
+                    (sym("pre2") if al_truthy(pre_p) else sym("hdr2"))
+                ]
+            else:
+                return None
+
+# Collect validated `lv-avx2` select plans across `blocks[b..nb)`, returning `'bad` on any malformed select.
+# local
+def xa_be_a64_w256_sels(blocks, blkidx, preds_m, b: int, nb: int, acc):
+    if (b >= nb):
+        return reverse(acc)
+    elif al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "lv-avx2")):
+        s = xa_be_a64_w256_one_sel(b, blocks, blkidx, preds_m)
+        if (s is None):
+            return sym("bad")
+        else:
+            return xa_be_a64_w256_sels(blocks, blkidx, preds_m, al_wrap((b + 1)), nb, cons(s, acc))
+    else:
+        return xa_be_a64_w256_sels(blocks, blkidx, preds_m, al_wrap((b + 1)), nb, acc)
+
+# Apply the CFG updates for each validated select plan into `bmap` (id -> blk), returning `(bmap . taken)`.
+# local
+def xa_be_a64_w256_apply_cfg(sels, blocks, valtbl, bmap, taken):
+    if (sels is None):
+        return cons(bmap, taken)
+    else:
+        s = head(sels)
+        b = nth(0, s)
+        ent4 = nth(1, s)
+        p2i = nth(2, s)
+        h2i = nth(3, s)
+        vzi = nth(4, s)
+        h0nm = nth(5, s)
+        hv = nth(6, s)
+        h4vs = nth(7, s)
+        mode = nth(8, s)
+        sblk = al_vec_ref(blocks, b)
+        h2blk = al_vec_ref(blocks, h2i)
+        h2nm = xa_air_blk_name(h2blk)
+        vzblk = al_vec_ref(blocks, vzi)
+        nsblk = xa_air_mk_blk(
+            xa_air_blk_id(sblk),
+            xa_air_blk_name(sblk),
+            xa_air_blk_params(sblk),
+            xa_air_blk_insts(sblk),
+            xa_air_opt_loop_jump(ent4),
+            None
+        )
+        vref = ([sym("blk-ref"), xa_air_blk_name(al_vec_ref(blocks, p2i)), h4vs] if al_eq(mode, sym("pre2")) else ([sym("blk-ref"), h2nm, h4vs] if al_eq(mode, sym("hdr2")) else [sym("blk-ref"), h0nm, hv]))
+        nvz = xa_air_mk_blk(
+            xa_air_blk_id(vzblk),
+            xa_air_blk_name(vzblk),
+            None,
+            [],
+            xa_air_opt_loop_jump(vref),
+            xa_air_blk_attrs(vzblk)
+        )
+        bm1 = map_put(map_put(bmap, b, nsblk), vzi, nvz)
+        if (not al_eq(mode, sym("pre2"))):
+            return xa_be_a64_w256_apply_cfg(tail(sels), blocks, valtbl, bm1, taken)
+        else:
+            p2blk = al_vec_ref(blocks, p2i)
+            h2ps = xa_air_blk_params(h2blk)
+            rn = xa_be_a64_w256_fresh_params(h2ps, valtbl, taken, None)
+            p2ps = head(rn)
+            p2vs = xa_air_opt_loop_param_vars(p2ps, None)
+            np2 = xa_air_mk_blk(
+                xa_air_blk_id(p2blk),
+                xa_air_blk_name(p2blk),
+                p2ps,
+                xa_air_blk_insts(p2blk),
+                xa_air_opt_loop_jump([sym("blk-ref"), h2nm, p2vs]),
+                xa_air_blk_attrs(p2blk)
+            )
+            return xa_be_a64_w256_apply_cfg(tail(sels), blocks, valtbl, map_put(bm1, p2i, np2), tail(rn))
+
+# Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`.
+# local
+def xa_be_a64_w256_fresh_params(ps, valtbl, taken, acc):
+    if (ps is None):
+        return cons(reverse(acc), taken)
+    else:
+        p = head(ps)
+        nm = xa_air_opt_licm_fresh("a64w_p", "_", 0, valtbl, taken)
+        np = ([nm, nth(1, p), nth(2, p)] if pairp(tail(tail(p))) else [nm, nth(1, p)])
+        return xa_be_a64_w256_fresh_params(tail(ps), valtbl, map_put(taken, nm, True), cons(np, acc))
+
+# Emit or reuse `off + 16` for a paired 128-bit load/store: returns `(list off2 insts-rev offm taken)`.
+# local
+def xa_be_a64_w256_off16(off, valtbl, insts_rev, offm, taken):
+    if (pairp(off) and al_eq(xa_air_v_op_tag(off), sym("imm-i"))):
+        return [[sym("imm-i"), al_wrap((xa_air_v_op_arg1(off) + 16))], insts_rev, offm, taken]
+    elif (str(off) in offm):
+        return [offm.get(str(off)), insts_rev, offm, taken]
+    else:
+        nm = xa_air_opt_licm_fresh("a64w_o", "_", 0, valtbl, taken)
+        op = [sym("var"), nm]
+        ins = xa_air_mk_inst([[nm, "i64"]], "l.add", [off, [sym("imm-i"), 16]], None, None, None)
+        return [op, cons(ins, insts_rev), map_put(offm, str(off), op), map_put(taken, nm, True)]
+
+# Lookup wide variable pair `(lo . hi)` in `wmap` for operand `op`, or nil if missing.
+# local
+def xa_be_a64_w256_get(op, wmap):
+    if (pairp(op) and al_eq(xa_air_v_op_tag(op), sym("var")) and (xa_air_v_op_arg1(op) in wmap)):
+        return wmap.get(xa_air_v_op_arg1(op))
+    else:
+        return None
+
+# Split one instruction `ins` into 128-bit NEON equivalents: returns `(list insts-rev wmap offm taken)` or nil.
+# local
+def xa_be_a64_w256_split_one(ins, valtbl, insts_rev, wmap, offm, taken):
+    op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+    ds = xa_air_inst_dsts(ins)
+    args = xa_air_inst_args(ins)
+    d0 = (head(ds) if pairp(ds) else None)
+    dnm = ("" if (d0 is None) else xa_air_v_dst_name(d0))
+    dty = (None if (d0 is None) else xa_air_v_dst_type(d0))
+    has_w = al_or(xa_be_a64_v_wide_ty_p(dty), lambda: xa_be_a64_v_wide_ops_p(args, valtbl))
+    if al_equal(op, "v.zeroupper"):
+        return [insts_rev, wmap, offm, taken]
+    elif (not al_truthy(has_w)):
+        return [cons(ins, insts_rev), wmap, offm, taken]
+    elif al_equal(op, "v.broadcast"):
+        hty = xa_be_a64_w256_half_ty(dty)
+        has_t = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        src = (nth(1, args) if al_truthy(has_t) else head(args))
+        n0 = xa_air_opt_licm_fresh("a64w_b", "_", 0, valtbl, taken)
+        i0 = xa_air_mk_inst([[n0, hty]], "v.broadcast", [[sym("imm-type"), hty], src], None, None, None)
+        v0 = [sym("var"), n0]
+        return [cons(i0, insts_rev), map_put(wmap, dnm, cons(v0, v0)), offm, map_put(taken, n0, True)]
+    elif al_equal(op, "v.load"):
+        hty = xa_be_a64_w256_half_ty(dty)
+        has_t = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        rem = (tail(args) if al_truthy(has_t) else args)
+        base = nth(0, rem)
+        off = nth(1, rem)
+        o16 = xa_be_a64_w256_off16(off, valtbl, insts_rev, offm, taken)
+        n0 = xa_air_opt_licm_fresh("a64w_l", "_", 0, valtbl, nth(3, o16))
+        t1 = map_put(nth(3, o16), n0, True)
+        n1 = xa_air_opt_licm_fresh("a64w_h", "_", 0, valtbl, t1)
+        i0 = xa_air_mk_inst([[n0, hty]], "v.load", [[sym("imm-type"), hty], base, off], None, None, None)
+        i1 = xa_air_mk_inst([[n1, hty]], "v.load", [[sym("imm-type"), hty], base, nth(0, o16)], None, None, None)
+        return [
+            cons(i1, cons(i0, nth(1, o16))),
+            map_put(wmap, dnm, cons([sym("var"), n0], [sym("var"), n1])),
+            nth(2, o16),
+            map_put(t1, n1, True)
+        ]
+    elif al_equal(op, "v.store"):
+        has_t = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        rem = (tail(args) if al_truthy(has_t) else args)
+        vty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_t) else xa_air_v_op_type(nth(2, rem), valtbl))
+        hty = xa_be_a64_w256_half_ty(vty)
+        vh = xa_be_a64_w256_get(nth(2, rem), wmap)
+        if (vh is None):
+            return None
+        else:
+            base = nth(0, rem)
+            off = nth(1, rem)
+            o16 = xa_be_a64_w256_off16(off, valtbl, insts_rev, offm, taken)
+            i0 = xa_air_mk_inst(None, "v.store", [[sym("imm-type"), hty], base, off, head(vh)], None, None, None)
+            i1 = xa_air_mk_inst(
+                None,
+                "v.store",
+                [[sym("imm-type"), hty], base, nth(0, o16), tail(vh)],
+                None,
+                None,
+                None
+            )
+            return [cons(i1, cons(i0, nth(1, o16))), wmap, nth(2, o16), nth(3, o16)]
+    else:
+        return xa_be_a64_w256_split_alu(op, dnm, dty, args, valtbl, insts_rev, wmap, offm, taken)
+
+# Split a wide unary (`v.sqrt`), binary (`v.add`..`v.max`), or ternary (`v.fma`) op into two 128-bit NEON ops.
+# local
+def xa_be_a64_w256_split_alu(op, dnm, dty, args, valtbl, insts_rev, wmap, offm, taken):
+    hty = xa_be_a64_w256_half_ty(dty)
+    a = xa_be_a64_w256_get(nth(0, args), wmap)
+    b = (xa_be_a64_w256_get(nth(1, args), wmap) if (xa_list_len(args) >= 2) else None)
+    c = (xa_be_a64_w256_get(nth(2, args), wmap) if (xa_list_len(args) >= 3) else None)
+    ok = (al_bool((not (a is None))) if al_equal(op, "v.sqrt") else ((al_bool((not (a is None))) and (al_bool((not (b is None))) and al_bool((not (c is None))))) if al_equal(op, "v.fma") else (al_bool((not (a is None))) and al_bool((not (b is None))))))
+    if ((hty is None) or (not al_truthy(ok))):
+        return None
+    else:
+        n0 = xa_air_opt_licm_fresh("a64w_l", "_", 0, valtbl, taken)
+        t1 = map_put(taken, n0, True)
+        n1 = xa_air_opt_licm_fresh("a64w_h", "_", 0, valtbl, t1)
+        a0 = ([head(a)] if al_equal(op, "v.sqrt") else ([head(a), head(b), head(c)] if al_equal(op, "v.fma") else [head(a), head(b)]))
+        a1 = ([tail(a)] if al_equal(op, "v.sqrt") else ([tail(a), tail(b), tail(c)] if al_equal(op, "v.fma") else [tail(a), tail(b)]))
+        i0 = xa_air_mk_inst([[n0, hty]], op, a0, None, None, None)
+        i1 = xa_air_mk_inst([[n1, hty]], op, a1, None, None, None)
+        return [
+            cons(i1, cons(i0, insts_rev)),
+            map_put(wmap, dnm, cons([sym("var"), n0], [sym("var"), n1])),
+            offm,
+            map_put(t1, n1, True)
+        ]
+
+# Split instructions `insts[i..n)` of one block: returns `(list new-insts-vec wmap taken)` or nil.
+# local
+def xa_be_a64_w256_split_insts(insts, i: int, n: int, valtbl, acc, wmap, offm, taken):
+    if (i >= n):
+        return [xa_air_list_to_vec(reverse(acc)), wmap, taken]
+    else:
+        r = xa_be_a64_w256_split_one(al_vec_ref(insts, i), valtbl, acc, wmap, offm, taken)
+        if (r is None):
+            return None
+        else:
+            return xa_be_a64_w256_split_insts(insts, al_wrap((i + 1)), n, valtbl, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+
+# Walk RPO block ids `rpo`, splitting all 256-bit instructions in each block into `bmap`: returns `bmap` or nil.
+# local
+def xa_be_a64_w256_walk_rpo(rpo, blocks, valtbl, bmap, wmap, taken):
+    if (rpo is None):
+        return bmap
+    else:
+        bid = head(rpo)
+        blk = (bmap.get(bid) if (bid in bmap) else al_vec_ref(blocks, bid))
+        insts = xa_air_blk_insts(blk)
+        sr = xa_be_a64_w256_split_insts(insts, 0, al_len(insts), valtbl, None, wmap, {}, taken)
+        if (sr is None):
+            return None
+        else:
+            nb = xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, sr),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            )
+            return xa_be_a64_w256_walk_rpo(tail(rpo), blocks, valtbl, map_put(bmap, bid, nb), nth(1, sr), nth(2, sr))
+
+# Materialize updated blocks `0..nb-1` from `bmap` (falling back to original `blocks`) as a list.
+# local
+def xa_be_a64_w256_out_blks(blocks, bmap, b: int, nb: int, acc):
+    if (b >= nb):
+        return reverse(acc)
+    else:
+        return xa_be_a64_w256_out_blks(blocks, bmap, al_wrap((b + 1)), nb, cons((bmap.get(b) if (b in bmap) else al_vec_ref(blocks, b)), acc))
+
+# True when any block in `blocks[b..nb)` still defines or uses a vector type wider than 16 bytes.
+# local
+def xa_be_a64_w256_any_wide_p(blocks, b: int, nb: int, valtbl):
+    if (b >= nb):
+        return None
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        if ((not al_truthy(xa_be_a64_w256_params_ok_p(xa_air_blk_params(blk)))) or
+            al_truthy(xa_be_a64_w256_insts_any_wide_p(insts, 0, al_len(insts), valtbl))):
+            return True
+        else:
+            return xa_be_a64_w256_any_wide_p(blocks, al_wrap((b + 1)), nb, valtbl)
+
+# True when any instruction in `insts[i..n)` still defines or uses a vector type wider than 16 bytes.
+# local
+def xa_be_a64_w256_insts_any_wide_p(insts, i: int, n: int, valtbl):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        dty = (xa_air_v_dst_type(head(ds)) if pairp(ds) else None)
+        if (al_truthy(xa_be_a64_v_wide_ty_p(dty)) or
+            al_truthy(xa_be_a64_v_wide_ops_p(xa_air_inst_args(ins), valtbl))):
+            return True
+        else:
+            return xa_be_a64_w256_insts_any_wide_p(insts, al_wrap((i + 1)), n, valtbl)
+
+# Legalize dual-width `lv-avx2` 256-bit vector arms in `fn` into unconditional 2x128-bit NEON loops (chaining to the
+# 128-bit tail arm when `lim4 < lim2`), or fall back to `xa-air-opt-lv-avx2-strip-fn` on any unsupported shape.
+def xa_be_a64_neon_w256_fn(fn):
+    if (not al_truthy(xa_air_opt_lv_avx2_p(fn))):
+        return fn
+    else:
+        blocks = xa_air_fn_blocks(fn)
+        nb = al_len(blocks)
+        blkidx = xa_air_fn_blkidx(fn)
+        valtbl = xa_air_fn_valtbl(fn)
+        pri = (None if (blkidx is None) else xa_air_opt_blks_pri(blocks, blkidx))
+        sels = (
+            xa_be_a64_w256_sels(blocks, blkidx, nth(0, pri), 0, nb, None)
+            if ((not (pri is None)) and al_truthy(xa_be_a64_w256_blks_ok_p(blocks, 0, nb, valtbl)))
+            else sym("bad")
+        )
+        if (al_eq(sels, sym("bad")) or (sels is None)):
+            return xa_air_opt_lv_avx2_strip_fn(fn)
+        else:
+            rw = xa_air_opt_lv_avx2_names(blocks, 0, nb, {})
+            cfg = xa_be_a64_w256_apply_cfg(sels, blocks, valtbl, {}, {})
+            bm2 = xa_be_a64_w256_walk_rpo(nth(1, pri), blocks, valtbl, head(cfg), {}, tail(cfg))
+            if (bm2 is None):
+                return xa_air_opt_lv_avx2_strip_fn(fn)
+            else:
+                f1 = xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(xa_be_a64_w256_out_blks(blocks, bm2, 0, nb, None))))
+                b1 = xa_air_fn_blocks(f1)
+                n1 = al_len(b1)
+                f2 = xa_air_opt_rebuild_fn(
+                    f1,
+                    xa_air_list_to_vec(xa_air_opt_loop_dce_blks(b1, 0, n1, rw, xa_air_pwf_uses(b1, 0, n1, {}), None))
+                )
+                b2 = xa_air_fn_blocks(f2)
+                if (al_truthy(xa_air_opt_loop_attr_any_p(b2, 0, al_len(b2), "lv-avx2")) or
+                    al_truthy(xa_be_a64_w256_any_wide_p(b2, 0, al_len(b2), xa_air_fn_valtbl(f2)))):
+                    return xa_air_opt_lv_avx2_strip_fn(fn)
+                else:
+                    return f2
+
+# True when `ty` is `(vec f32 4)`.
+# local
+def xa_be_a64_fq_vf32_p(ty):
+    return (
+        pairp(ty) and
+        (al_eq(head(ty), sym("vec")) and (al_equal(str(nth(1, ty)), "f32") and al_equal(nth(2, ty), 4)))
+    )
+
+# True when `op` is a scalar `f32` producer whose result cannot be an unquieted sNaN.
+# local
+def xa_be_a64_fq_sf32_quiet_p(op):
+    return (
+        al_equal(op, "l.cvt.f32.f64") or
+        (
+            al_equal(op, "l.fadd") or
+            (
+                al_equal(op, "l.fsub") or
+                (
+                    al_equal(op, "l.fmul") or
+                    (al_equal(op, "l.fdiv") or (al_equal(op, "l.fsqrt") or al_equal(op, "l.fma")))
+                )
+            )
+        )
+    )
+
+# True when `op` is a `(vec f32 4)` op whose result cannot hold an unquieted sNaN.
+# local
+def xa_be_a64_fq_vf32_quiet_p(op):
+    return (
+        al_equal(op, "v.add") or
+        (
+            al_equal(op, "v.sub") or
+            (
+                al_equal(op, "v.mul") or
+                (al_equal(op, "v.div") or (al_equal(op, "v.sqrt") or al_equal(op, "v.fma")))
+            )
+        )
+    )
+
+# True when `op` is a `(vec f32 4)` binary op whose 2nd operand must be quieted for ARMv8 sNaN-priority parity.
+# local
+def xa_be_a64_fq_bin_p(op):
+    return (
+        al_equal(op, "v.add") or
+        (
+            al_equal(op, "v.sub") or
+            (al_equal(op, "v.mul") or (al_equal(op, "v.min") or al_equal(op, "v.max")))
+        )
+    )
+
+# Scan `insts[i..n)` collecting quiet scalar `f32` names in `sqm` and quiet `(vec f32 4)` names in `vqm`.
+# local
+def xa_be_a64_fq_scan_insts(insts, i: int, n: int, sqm, vqm):
+    if (i >= n):
+        return cons(sqm, vqm)
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        d0 = (head(ds) if (pairp(ds) and (tail(ds) is None)) else None)
+        op = ("" if (d0 is None) else xa_air_opt_licm_opstr(xa_air_inst_op(ins)))
+        dnm = ("" if (d0 is None) else nth(0, d0))
+        dty = (None if (d0 is None) else xa_air_v_dst_type(d0))
+        args = xa_air_inst_args(ins)
+        s1 = (
+            map_put(sqm, dnm, True)
+            if (al_equal(dty, "f32") and al_truthy(xa_be_a64_fq_sf32_quiet_p(op)))
+            else sqm
+        )
+        v1 = (vqm if (not al_truthy(xa_be_a64_fq_vf32_p(dty))) else (map_put(vqm, dnm, True) if al_truthy(xa_be_a64_fq_vf32_quiet_p(op)) else ((
+            lambda src:
+                (
+                    map_put(vqm, dnm, True)
+                    if (pairp(src) and
+                        (al_eq(xa_air_v_op_tag(src), sym("imm-f")) or
+                            (al_eq(xa_air_v_op_tag(src), sym("var")) and (nth(1, src) in s1))))
+                    else vqm
+                )
+        )((nth(1, args) if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) else head(args))) if (al_equal(op, "v.broadcast") and pairp(args)) else vqm)))
+        return xa_be_a64_fq_scan_insts(insts, al_wrap((i + 1)), n, s1, v1)
+
+# Scan all blocks `blocks[b..nb)` in order to build `(sqm . vqm)` of guaranteed-quiet `f32`/`(vec f32 4)` defs.
+# local
+def xa_be_a64_fq_scan_blks(blocks, b: int, nb: int, sqm, vqm):
+    if (b >= nb):
+        return vqm
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        r = xa_be_a64_fq_scan_insts(insts, 0, al_len(insts), sqm, vqm)
+        return xa_be_a64_fq_scan_blks(blocks, al_wrap((b + 1)), nb, head(r), tail(r))
+
+# True when operand `a` is already guaranteed quiet in `vqm`.
+# local
+def xa_be_a64_fq_op_quiet_p(a, vqm):
+    return (pairp(a) and (al_eq(xa_air_v_op_tag(a), sym("var")) and al_bool((nth(1, a) in vqm))))
+
+# True when any instruction in `insts[i..n)` needs an `f32` operand quieted under `vqm`.
+# local
+def xa_be_a64_fq_need_insts_p(insts, i: int, n: int, vqm):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        dty = (xa_air_v_dst_type(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+        op = (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) if al_truthy(xa_be_a64_fq_vf32_p(dty)) else "")
+        args = xa_air_inst_args(ins)
+        hit = al_or(
+            (
+                (
+                    al_bool(al_num_eq(xa_list_len(args), 2)) and
+                    al_bool((not al_truthy(xa_be_a64_fq_op_quiet_p(nth(1, args), vqm))))
+                )
+                if al_truthy(xa_be_a64_fq_bin_p(op))
+                else None
+            ),
+            lambda: (
+                al_equal(op, "v.fma") and
+                (
+                    al_bool(al_num_eq(xa_list_len(args), 3)) and
+                    (
+                        al_bool((not al_truthy(xa_be_a64_fq_op_quiet_p(nth(1, args), vqm)))) or
+                        al_bool((not al_truthy(xa_be_a64_fq_op_quiet_p(nth(2, args), vqm))))
+                    )
+                )
+            )
+        )
+        if al_truthy(hit):
+            return True
+        else:
+            return xa_be_a64_fq_need_insts_p(insts, al_wrap((i + 1)), n, vqm)
+
+# Collect block ids in `blocks[b..nb)` that need `f32` operand quieting under `vqm`.
+# local
+def xa_be_a64_fq_need_blks(blocks, b: int, nb: int, vqm, acc):
+    if (b >= nb):
+        return reverse(acc)
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_be_a64_fq_need_blks(blocks, al_wrap((b + 1)), nb, vqm, (cons(b, acc) if al_truthy(xa_be_a64_fq_need_insts_p(insts, 0, al_len(insts), vqm)) else acc))
+
+# Filter predecessor id `drop` out of predecessor list `ps`.
+# local
+def xa_be_a64_fq_drop_pred(ps, drop: int, acc):
+    if (ps is None):
+        return reverse(acc)
+    elif al_num_eq(head(ps), drop):
+        return xa_be_a64_fq_drop_pred(tail(ps), drop, acc)
+    else:
+        return xa_be_a64_fq_drop_pred(tail(ps), drop, cons(head(ps), acc))
+
+# Dominating call-free preheader id for loop body `b`, or `b` itself when `b` has no unique outside preheader.
+# local
+def xa_be_a64_fq_pre_id(b: int, preds_m):
+    ps = preds_m.get(b)
+    if (pairp(ps) and
+        (tail(ps) is None) and
+        (not al_num_eq(head(ps), b)) and
+        (not al_num_eq(head(ps), 0))):
+        out = xa_be_a64_fq_drop_pred(preds_m.get(head(ps)), b, None)
+        if (pairp(out) and
+            (tail(out) is None) and
+            (not al_num_eq(head(out), b)) and
+            (not al_num_eq(head(out), head(ps)))):
+            return head(out)
+        else:
+            return b
+    else:
+        return b
+
+# Build the 3 instructions materializing `(vec f32 4)` `-0.0f` broadcast: returns `(list var-op insts-list taken)`.
+# local
+def xa_be_a64_fq_mk_nz(valtbl, taken):
+    n0 = xa_air_opt_licm_fresh("fq_nz", "_", 0, valtbl, taken)
+    t0 = map_put(taken, n0, True)
+    n1 = xa_air_opt_licm_fresh("fq_nf", "_", 0, valtbl, t0)
+    t1 = map_put(t0, n1, True)
+    n2 = xa_air_opt_licm_fresh("fq_vnz", "_", 0, valtbl, t1)
+    t2 = map_put(t1, n2, True)
+    vty = [sym("vec"), "f32", 4]
+    i0 = xa_air_mk_inst(
+        [[n0, "f64"]],
+        "l.bitcast",
+        [[sym("imm-type"), "f64"], [sym("imm-i"), -9223372036854775808]],
+        None,
+        None,
+        None
+    )
+    i1 = xa_air_mk_inst([[n1, "f32"]], "l.cvt.f32.f64", [[sym("var"), n0]], None, None, None)
+    i2 = xa_air_mk_inst(
+        [[n2, vty]],
+        "v.broadcast",
+        [[sym("imm-type"), vty], [sym("var"), n1]],
+        None,
+        None,
+        None
+    )
+    return [[sym("var"), n2], [i0, i1, i2], t2]
+
+# Quiet one `(vec f32 4)` operand `a` via `(v.add a vnz)` memoized in `bqm`: returns `(list opnd insts-rev bqm taken)`.
+# local
+def xa_be_a64_fq_quiet_one(a, vnz, vqm, valtbl, acc, bqm, taken):
+    if al_truthy(xa_be_a64_fq_op_quiet_p(a, vqm)):
+        return [a, acc, bqm, taken]
+    elif (pairp(a) and al_eq(xa_air_v_op_tag(a), sym("var")) and (nth(1, a) in bqm)):
+        return [bqm.get(nth(1, a)), acc, bqm, taken]
+    else:
+        nm = xa_air_opt_licm_fresh("fq_v", "_", 0, valtbl, taken)
+        vo = [sym("var"), nm]
+        ins = xa_air_mk_inst([[nm, [sym("vec"), "f32", 4]]], "v.add", [a, vnz], None, None, None)
+        bqm1 = (map_put(bqm, nth(1, a), vo) if (pairp(a) and al_eq(xa_air_v_op_tag(a), sym("var"))) else bqm)
+        return [vo, cons(ins, acc), bqm1, map_put(taken, nm, True)]
+
+# Rewrite instructions `insts[i..n)` of one block using `-0.0f` vector `vnz`: returns `(list new-insts-list taken)`.
+# local
+def xa_be_a64_fq_rw_insts(insts, i: int, n: int, vnz, vqm, valtbl, acc, bqm, taken):
+    if (i >= n):
+        return [reverse(acc), taken]
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        dty = (xa_air_v_dst_type(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+        op = (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) if al_truthy(xa_be_a64_fq_vf32_p(dty)) else "")
+        args = xa_air_inst_args(ins)
+        if (al_truthy(xa_be_a64_fq_bin_p(op)) and
+            al_num_eq(xa_list_len(args), 2) and
+            (not al_truthy(xa_be_a64_fq_op_quiet_p(nth(1, args), vqm)))):
+            q1 = xa_be_a64_fq_quiet_one(nth(1, args), vnz, vqm, valtbl, acc, bqm, taken)
+            ni = xa_air_mk_inst(
+                ds,
+                op,
+                [nth(0, args), nth(0, q1)],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+            return xa_be_a64_fq_rw_insts(insts, al_wrap((i + 1)), n, vnz, vqm, valtbl, cons(ni, nth(1, q1)), nth(2, q1), nth(3, q1))
+        elif (al_equal(op, "v.fma") and
+            al_num_eq(xa_list_len(args), 3) and
+            ((not al_truthy(xa_be_a64_fq_op_quiet_p(nth(1, args), vqm))) or
+                (not al_truthy(xa_be_a64_fq_op_quiet_p(nth(2, args), vqm))))):
+            q1 = xa_be_a64_fq_quiet_one(nth(1, args), vnz, vqm, valtbl, acc, bqm, taken)
+            q2 = xa_be_a64_fq_quiet_one(nth(2, args), vnz, vqm, valtbl, nth(1, q1), nth(2, q1), nth(3, q1))
+            ni = xa_air_mk_inst(
+                ds,
+                op,
+                [nth(0, args), nth(0, q1), nth(0, q2)],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+            return xa_be_a64_fq_rw_insts(insts, al_wrap((i + 1)), n, vnz, vqm, valtbl, cons(ni, nth(1, q2)), nth(2, q2), nth(3, q2))
+        else:
+            return xa_be_a64_fq_rw_insts(insts, al_wrap((i + 1)), n, vnz, vqm, valtbl, cons(ins, acc), bqm, taken)
+
+# Apply `f32` operand quieting across all needed block ids `bids`, hoisting `-0.0f` into preheaders when possible.
+# local
+def xa_be_a64_fq_apply(bids, blocks, preds_m, vqm, valtbl, bmap, pnz, taken):
+    if (bids is None):
+        return bmap
+    else:
+        bid = head(bids)
+        pid = xa_be_a64_fq_pre_id(bid, preds_m)
+        have = al_bool((pid in pnz))
+        mk = (None if al_truthy(have) else xa_be_a64_fq_mk_nz(valtbl, taken))
+        vnz = (pnz.get(pid) if al_truthy(have) else nth(0, mk))
+        t1 = (taken if al_truthy(have) else nth(2, mk))
+        pnz1 = (pnz if al_truthy(have) else map_put(pnz, pid, vnz))
+        bm1 = (
+            bmap
+            if (al_truthy(have) or al_num_eq(pid, bid))
+            else (
+                lambda pb:
+                    (
+                        lambda pis:
+                            (
+                                lambda npi:
+                                    map_put(bmap, pid, xa_air_mk_blk(
+                                        xa_air_blk_id(pb),
+                                        xa_air_blk_name(pb),
+                                        xa_air_blk_params(pb),
+                                        npi,
+                                        xa_air_blk_term(pb),
+                                        xa_air_blk_attrs(pb)
+                                    ))
+                            )(xa_air_list_to_vec(append(reverse(pis), nth(1, mk))))
+                    )(xa_air_opt_vec_to_rev_list(xa_air_blk_insts(pb), 0, al_len(xa_air_blk_insts(pb)), None))
+            )((bmap.get(pid) if (pid in bmap) else al_vec_ref(blocks, pid)))
+        )
+        blk = (bm1.get(bid) if (bid in bm1) else al_vec_ref(blocks, bid))
+        insts = xa_air_blk_insts(blk)
+        rw = xa_be_a64_fq_rw_insts(insts, 0, al_len(insts), vnz, vqm, valtbl, None, {}, t1)
+        out_l = (
+            append(nth(1, mk), nth(0, rw))
+            if ((not al_truthy(have)) and al_num_eq(pid, bid))
+            else nth(0, rw)
+        )
+        nb = xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            xa_air_list_to_vec(out_l),
+            xa_air_blk_term(blk),
+            xa_air_blk_attrs(blk)
+        )
+        return xa_be_a64_fq_apply(tail(bids), blocks, preds_m, vqm, valtbl, map_put(bm1, bid, nb), pnz1, nth(1, rw))
+
+# AArch64-only pre-RA pass quieting non-quiet `(vec f32 4)` second/third operands (`v.add`/`v.sub`/`v.mul`/`v.min`/
+# `v.max`/`v.fma`) so `(qNaN, sNaN)` matches scalar widened `fcvt d, s` NaN priority bit-for-bit.
+def xa_be_a64_neon_f32_quiet_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    vqm = xa_be_a64_fq_scan_blks(blocks, 0, nb, {}, {})
+    bids = xa_be_a64_fq_need_blks(blocks, 0, nb, vqm, None)
+    if (bids is None):
+        return fn
+    else:
+        blkidx = xa_air_fn_blkidx(fn)
+        pri = (None if (blkidx is None) else xa_air_opt_blks_pri(blocks, blkidx))
+        preds_m = ({} if (pri is None) else nth(0, pri))
+        bmap = xa_be_a64_fq_apply(bids, blocks, preds_m, vqm, xa_air_fn_valtbl(fn), {}, {}, {})
+        return xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(xa_be_a64_w256_out_blks(blocks, bmap, 0, nb, None)))
 
