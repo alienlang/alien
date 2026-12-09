@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1941,12 +1941,13 @@ def xa_be_x64_lv_emit_blks(blks, i, nb, lbl_to_bid, live_in_m, call_arity_m, ret
 
 # Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
 # stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
+# seeding `mv-ret-p` so `raw-mv` and multi-return `no-tc` functions keep `rdx`/`rcx`/`r8` live at `ret`,
 # and using pre-summarized O(1) block fixpoint sweeps for multi-block functions.
-def xa_be_x64_liveness_opt_r2(ir_list, ref_m, cold_first, call_arity_m, safe_slot_min):
+def xa_be_x64_liveness_opt_r3(ir_list, ref_m, cold_first, call_arity_m, safe_slot_min, mv_ret_p):
     if (ir_list is None):
         return ir_list
     else:
-        sp = xa_be_x64_lv_split(ir_list, ref_m, cold_first, 0, None, None, None, None, None, {})
+        sp = xa_be_x64_lv_split(ir_list, ref_m, cold_first, 0, None, None, None, mv_ret_p, None, {})
         blks_raw = nth(0, sp)
         lbl_to_bid = nth(1, sp)
         ret_mask = (61759 if al_truthy(nth(2, sp)) else 61497)
@@ -1979,6 +1980,10 @@ def xa_be_x64_liveness_opt_r2(ir_list, ref_m, cold_first, call_arity_m, safe_slo
             else:
                 nz_m = (xa_be_x64_lv_nz_lbls(blks, 0, nb, {}) if (nb > 1) else None)
                 return xa_be_x64_lv_emit_blks(blks, al_wrap((nb - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_m, None)
+
+# Backwards-compatible 5-argument liveness pass entry point (`mv-ret-p` inferred from TC ops only).
+def xa_be_x64_liveness_opt_r2(ir_list, ref_m, cold_first, call_arity_m, safe_slot_min):
+    return xa_be_x64_liveness_opt_r3(ir_list, ref_m, cold_first, call_arity_m, safe_slot_min, None)
 
 # Backwards-compatible 4-argument liveness pass entry point (spill-cache promotion disabled).
 def xa_be_x64_liveness_opt_ex(ir_list, ref_m, cold_first, call_arity_m):
