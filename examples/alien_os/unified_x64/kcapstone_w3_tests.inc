@@ -395,7 +395,7 @@ static _Noreturn void w3_test_neg6_cls2(void) {
     if ((fl & 3u) != 3u || (u64)se != h_gen || !g_consent_bind[h_slot].active)
         test_fail("neg6c_burned", (i64)fl);
 
-    /* Also verify REAL SPACE_MUT_BEGIN(2)/END(2) advancing SpaceEpoch[2] denies CAP_ERR_STALE without burning handle. */
+    /* Also verify REAL SPACE_MUT_BEGIN(2)/END(2) advancing SpaceEpoch[2] denies CAP_ERR_STALE (stage=epoch) without burning handle. */
     doms[ap_s].dom_hwm = 0;
     doms[ap_s].dom_sinks_ceil = 63u;
     u64 h_ep = w3_mint_consent_for_obj(disp_s, ap_s, 0, 0, 0);
@@ -404,8 +404,23 @@ static _Noreturn void w3_test_neg6_cls2(void) {
     if (sys_cap32_op((unsigned)files_s, CAP32_OP_SPACE_MUT_END, 2ull, 0) < 0) test_fail("neg6c_mut_end", -1);
     if (w3_send_0301(ap_s, h_ep, 0x0a2a0001u, 4242u, 9202ull, &err, &outc, &stg, 0) < 0)
         test_fail("neg6c_ep_rpc", -1);
-    if (err != CAP_ERR_STALE || outc != OUTCOME_CLEAN_NONE) test_fail("neg6c_ep_err", (i64)err);
+    if (err != CAP_ERR_STALE || stg != W3_NB_STAGE_EPOCH || outc != OUTCOME_CLEAN_NONE)
+        test_fail("neg6c_ep_err", (i64)((err << 16) | stg));
     if ((rd_u16(g_cap32_tbl, ep_slot * 32ull + 26ull) & 3u) != 3u) test_fail("neg6c_ep_burned", 1);
+
+    /* Also verify explicit obj_meta_epoch mismatch against files' returned obj_meta_epoch -> CAP_ERR_STALE + W3_NB_STAGE_EPOCH! */
+    u64 h_me = w3_mint_consent_for_obj(disp_s, ap_s, 0, 0, 0);
+    u64 me_slot = h_me & 0xffffffffull;
+    {
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        g_consent_bind[me_slot].obj_meta_epoch += 1u;
+        spin_unlock_irqrestore(&permit_lock, prf);
+    }
+    if (w3_send_0301(ap_s, h_me, 0x0a2a0001u, 4242u, 9203ull, &err, &outc, &stg, 0) < 0)
+        test_fail("neg6c_me_rpc", -1);
+    if (err != CAP_ERR_STALE || stg != W3_NB_STAGE_EPOCH || outc != OUTCOME_CLEAN_NONE)
+        test_fail("neg6c_me_err", (i64)((err << 16) | stg));
+    if ((rd_u16(g_cap32_tbl, me_slot * 32ull + 26ull) & 3u) != 3u) test_fail("neg6c_me_burned", 1);
 
     test_stop_smp_timer();
     print("CAPSTONE_NEG6_CLS2_OK cls2_denied=1 dom_hwm=2 h_live=1 meta_epoch_stale=1\n");
@@ -777,7 +792,8 @@ static _Noreturn void w3_test_neg8_nic(void) {
     unsigned ai_s = w1_spawn_parked(DOM_ALIEN_AI, (int)init_s);
 
     /* 0. Forged 0x0403 OP_NIC_TX_RX_CTRL sent to nic_drv from non-kernel domains (alien-pic & alien-ai) ->
-     *    nic_drv MUST ignore them with ZERO SYS_BLK_IO / UDP traffic! */
+     *    nic_drv MUST ignore them with ZERO SYS_BLK_IO (NET_OP_TX_IDX/RX_IDX) calls! */
+    u64 net_io_before = nb_test_net_idx_calls();
     for (unsigned fi = 0; fi < 2; ++fi) {
         u32 fake_src = (fi == 0) ? DOM_ALIEN_PIC : DOM_ALIEN_AI;
         u64 fake_msg = (u64)OP_NIC_TX_RX_CTRL | ((u64)IPC_FLAG_ONEWAY << 16) | (0ull << 32) | (0ull << 38) |
@@ -796,12 +812,13 @@ static _Noreturn void w3_test_neg8_nic(void) {
         u64 tw = rdtsc();
         while (rdtsc() - tw < 30ull * tsc_khz) __asm__ volatile("sti; pause; cli" ::: "memory");
     }
-    if (nb_test_free_pool_slots() != G_DMA_NET_POOL_FRAMES || nb_test_in_flight() != 0)
-        test_fail("neg8_forged_0403", -1);
+    if (nb_test_net_idx_calls() != net_io_before || nb_test_free_pool_slots() != G_DMA_NET_POOL_FRAMES ||
+        nb_test_in_flight() != 0)
+        test_fail("neg8_forged_0403", (i64)(nb_test_net_idx_calls() - net_io_before));
 
-    /* 1. wave3_net_pool_contention_test: 8 GENUINELY CONCURRENT 0x0300 requests overlapping in flight across
-     *    2 requesters (4 from alien-pic + 4 from alien-ai on 4 vCPUs) -> zero dropped RX completions and exact
-     *    64-slot G_DMA_NET_POOL conservation! */
+    /* 1. wave3_net_pool_contention_test: 8 genuinely concurrent overlapping 0x0300 requests across 2 requesters
+     *    (4 from alien-pic + 4 from alien-ai, all 8 in flight simultaneously via NetBroker) -> zero dropped RX
+     *    completions and exact 64-slot G_DMA_NET_POOL conservation! */
     doms[ai_s].untrusted = 0;
     nb_test_set_grant_concurrency(8u, DOM_ALIEN_AI);
     u64 c_toks[8];
