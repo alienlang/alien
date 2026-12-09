@@ -1699,6 +1699,33 @@
                    ((res/Err _e) nil)))
          "r3: interrupt-map cached-row truncation and non-controller/GICv2/GPIO parents rejected")))
 
+;; Verify FDT_NOP followed by properties with len >= 16 (byte 7 >= 0x10) and len = 0xFFFFFFFF
+;; never triggers BigInt fixnum errors in skip-nops.
+(def- test-fdt-nop-prop-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (p16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (p32 (strbuf-to-str (pzeros (strbuf-new 32) 32)))
+         (strs (cat (cstr "p00") (cstr "p01")))
+         (ok-dtb (build-dtb z16
+                   (strbuf-to-str (pu32be (pu32be
+                     (pfdt-prop (pfdt-prop (pu32be (pfdt-name (pu32be (strbuf-new 128) 1) "") 4)
+                       0 p16) 4 p32) 2) 9)) strs))
+         (bad-dtb (build-dtb z16
+                    (strbuf-to-str (pu32be (pu32be (pu32be (pu32be (pu32be (pu32be
+                      (pu32be (pfdt-name (pu32be (strbuf-new 128) 1) "") 4)
+                      3) 4294967295) 0) 0) 2) 9)) strs))
+         (s1 (chk st (match (fdt/fdt-parse ok-dtb)
+                       ((res/Ok tr)
+                        (let ((r (at (fdt/fdttree-nodes tr) 0)))
+                          (and (fx= (len (fdt/fdtnode-props r)) 2)
+                               (fx= (len (fdt/fdtprop-val (at (fdt/fdtnode-props r) 0))) 16)
+                               (fx= (len (fdt/fdtprop-val (at (fdt/fdtnode-props r) 1))) 32))))
+                       ((res/Err _e) nil))
+                  "nop-prop: FDT_NOP before len>=16 properties parses cleanly"))
+         (s2 (chk s1 (err-with-token-p (fdt/fdt-parse bad-dtb))
+                  "nop-prop: FDT_NOP before len=0xFFFFFFFF returns res/Err cleanly")))
+    s2))
+
 ;; Build a minimal 80-byte MADT GICC (type 11) entry with given phys and gicr bases.
 (def- mk-r3-gicc ((phys i64) (gicr i64)) -> str
   (strbuf-to-str (pzeros (pu64le (pu64le (pu32le (pu64le (pu64le (pu64le (pu64le (pu32le (pu32le (pu32le
@@ -4748,7 +4775,8 @@
          (s7 (test-fdt-r3-regressions s6))
          (s7b (test-fdt-r3-extra s7))
          (s7c (test-fdt-imap-cache s7b))
-         (s8 (test-acpi-c4 s7c))
+         (s7d (test-fdt-nop-prop-regressions s7c))
+         (s8 (test-acpi-c4 s7d))
          (s9 (test-acpi-tables s8))
          (s10 (test-acpi-adversarial s9))
          (s11 (test-acpi-regressions s10))
