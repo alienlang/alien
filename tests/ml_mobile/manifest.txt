@@ -2,10 +2,10 @@
 # tools/scripts/check-test-hygiene.aln. The suites: line lists the runner's suite ids. Every other line
 # maps one file under tests/ml_mobile/ or lib/ml_mobile/ to the comma-separated suites that exercise it,
 # and every such file appears exactly once.
-suites: manifest pure fmt size kernels builds format plan runtime packer tokenizer
+suites: manifest pure fmt size kernels builds format plan runtime packer tokenizer mobile
 tests/ml_mobile/manifest.txt manifest
 tests/ml_mobile/run_ml_mobile_tests.aln manifest,fmt,size
-tests/ml_mobile/mlm_test_common.aln kernels,builds,format,plan,runtime,packer,tokenizer,fmt,size
+tests/ml_mobile/mlm_test_common.aln kernels,builds,format,plan,runtime,packer,tokenizer,mobile,fmt,size
 tests/ml_mobile/mlm_fixture_lib.aln format,plan,fmt,size
 tests/ml_mobile/mlm_plan_cases.aln plan,fmt,size
 tests/ml_mobile/test_kernels_bitexact.aln kernels,fmt,size
@@ -24,6 +24,9 @@ tests/ml_mobile/test_runtime.aln runtime,fmt,size
 tests/ml_mobile/test_packer_rt.aln packer,fmt,size
 tests/ml_mobile/test_tokenizer.aln tokenizer,fmt,size
 tests/ml_mobile/tok_harness.c tokenizer,size
+tests/ml_mobile/test_mobile.aln mobile,fmt,size
+tests/ml_mobile/ampk_jni_test.c mobile,size
+tests/ml_mobile/mock_jni/jni.h mobile,size
 tests/ml_mobile/rt_ffi_e2e.aln packer,fmt,size
 tests/ml_mobile/runtime_harness.c runtime,packer,size
 tests/ml_mobile/alloc_interpose.c runtime,tokenizer,size
@@ -31,19 +34,19 @@ tests/ml_mobile/runtime_a64_test.c runtime,size
 tests/ml_mobile/format_harness.c format,plan,size
 tests/ml_mobile/harness_wasm.c kernels,format,plan,tokenizer,size
 tests/ml_mobile/wasm_harness.js kernels,format,plan,tokenizer
-lib/ml_mobile/ref_numerics.aln pure,kernels,runtime,packer,fmt
-lib/ml_mobile/ref_layout.aln pure,kernels,runtime,packer,fmt
+lib/ml_mobile/ref_numerics.aln pure,kernels,runtime,packer,mobile,fmt
+lib/ml_mobile/ref_layout.aln pure,kernels,runtime,packer,mobile,fmt
 lib/ml_mobile/ref_sample.aln pure,runtime,fmt
 lib/ml_mobile/ref_tok.aln pure,tokenizer,fmt
-lib/ml_mobile/tok_unicode.aln pure,runtime,packer,tokenizer,fmt
-lib/ml_mobile/ampk_defs.aln pure,format,plan,runtime,packer,tokenizer,fmt
-lib/ml_mobile/ampk_format.aln pure,format,plan,runtime,packer,fmt
-lib/ml_mobile/ampk_check.aln pure,format,plan,runtime,packer,fmt
-lib/ml_mobile/ampk_plan_check.aln pure,format,plan,runtime,packer,fmt
-lib/ml_mobile/ampk_plan_ops_check.aln pure,format,plan,runtime,packer,fmt
-lib/ml_mobile/gguf_stream.aln pure,packer,fmt
-lib/ml_mobile/gguf_pack_io.aln pure,packer,fmt
-lib/ml_mobile/packer_plan.aln pure,packer,fmt
+lib/ml_mobile/tok_unicode.aln pure,runtime,packer,tokenizer,mobile,fmt
+lib/ml_mobile/ampk_defs.aln pure,format,plan,runtime,packer,tokenizer,mobile,fmt
+lib/ml_mobile/ampk_format.aln pure,format,plan,runtime,packer,mobile,fmt
+lib/ml_mobile/ampk_check.aln pure,format,plan,runtime,packer,mobile,fmt
+lib/ml_mobile/ampk_plan_check.aln pure,format,plan,runtime,packer,mobile,fmt
+lib/ml_mobile/ampk_plan_ops_check.aln pure,format,plan,runtime,packer,mobile,fmt
+lib/ml_mobile/gguf_stream.aln pure,packer,mobile,fmt
+lib/ml_mobile/gguf_pack_io.aln pure,packer,mobile,fmt
+lib/ml_mobile/packer_plan.aln pure,packer,mobile,fmt
 lib/ml_mobile/rt.aln pure,packer,fmt
 lib/ml_mobile/verify_quant.aln pure,fmt
 lib/ml_mobile/verify_layout.aln pure,fmt

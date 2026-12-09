@@ -1271,10 +1271,23 @@ static bool rt_lora_tc_linear(const RtLoraTc *tc, uint32_t m, uint32_t n, uint32
     if (!rt_lora_gemm(tc, m, dy ? k : n, dy ? n : k, (dy ? dy : x)->dev_ptr, false,
                        scratch, !dy, y->dev_ptr, tc->cublas_dtype, 1.0f, 0.0f)) return false;
 
+    /* Fast path when alpha == 0 (e.g. reference policy / frozen projections):
+     * base GEMM already wrote y (or dx); da and db are mathematically zero. */
+    if (alpha == 0.0f) {
+        if (!dy) return true;
+        if (st->cu.cuMemsetD32Async(db->dev_ptr, 0, (size_t)db->numel, st->cu.stream) != CUDA_SUCCESS ||
+            st->cu.cuMemsetD32Async(da->dev_ptr, 0, (size_t)da->numel, st->cu.stream) != CUDA_SUCCESS) {
+            strcpy(tc->code, "ERR_CUDA");
+            snprintf(tc->error, tc->size, "LoRA zero-alpha grad memset failed");
+            return false;
+        }
+        return true;
+    }
+
     /* The stream is done reading dequantized W when these rank GEMMs reuse it. */
     if (!rt_lora_rank_gemm(tc, m, r, k, x, false, a, true, h->dev_ptr, 1.0f)) return false;
     if (dy && !rt_lora_rank_gemm(tc, m, r, n, dy, false, b, false, g->dev_ptr, 1.0f)) return false;
-    if (alpha != 0.0f) {
+    {
         RtSlot *low = dy ? g : h, *adapter = dy ? a : b;
         CUdeviceptr adapter_ptr = adapter->dev_ptr;
         if (!rt_lora_split(tc, low, scratch, false, 0)) return false;

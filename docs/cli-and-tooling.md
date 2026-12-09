@@ -318,7 +318,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 
 - **`--file <path>`:** Input `.aln` source file to compile, execute, verify, render, format, or extract.
 - **`--aln-manifest <path>`:** Manifest file listing `.aln` sources to compile, instead of `--file`.
-- **`--assemble [dir]`:** Writes all compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root.
+- **`--assemble [dir]`:** Writes all compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root. Standalone `--assemble` (without `--file` or `--aln-manifest`) rejects compile-only multi-target flags (such as `--out-obj`, `--lib`, `--wasm-*`, `--a64-lse`/`--no-a64-lse`, `--minos`, `--sdk-version`, `--android-api`, and `--link-*`).
 - **`--jit-aln <path>`:** Run in-process W^X JIT directly via the native compiler (no temp ELF). Cannot be combined with `--file` or `--aln-manifest`. The compiler binary must carry the JIT capability ELF `PT_NOTE`; with `--target aarch64-linux`, pass an AArch64 compiler binary (`--compiler`), run natively or via `qemu-aarch64` (`--safe-jit` on AArch64 requires a native AArch64 host).
 - **`--sandbox`:** Run `--jit-aln` in the Tier 1 hardened in-process sandbox.
 - **`--safe-jit`:** Run `--jit-aln` in the Tier 2 OS-isolated `seccomp-bpf` sandbox (`--caps none`).
@@ -403,7 +403,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--no-typecheck`:** Skip offline static type checking and type-inference rounds for fast scripting/JIT iteration (see [`--no-typecheck` Reference](#--no-typecheck-reference--compatibility)).
 - **`--check-only`:**
   - Run all compile checks on `--file` / `--aln-manifest` (reader, macros, name/arity, static types, `--strict-types`, `!T`, `--caps`, codegen) into a temp directory and discard the artifact without running it.
-  - Prints `Checked <file> (no errors, no artifact) in <ms> ms` (or JSON `stage: "check"`); rejected with `--bin`/`--out-elf`, `--out-obj`, `--link-*`, `--run`, `--acr`, `--lib`, `--assemble`, and non-compile modes.
+  - Prints `Checked <file> (no errors, no artifact) in <ms> ms` (or JSON `stage: "check"`); rejected with `--bin`/`--out-elf`, `--out-obj`, `--link-*`, `--run`, `--acr`, `--lib`, `--strict-c-abi`, `--a64-lse`/`--no-a64-lse`, `--assemble`, and non-compile modes.
 - **`--strict-types`:** Require explicit type annotations on all top-level user defs and forbid implicit/explicit `any`, bare containers/generics, and unconstrained untyped lambdas (see [`--strict-types` Reference](#--strict-types-reference--compatibility)).
 - **`--opt`:** Run proof-carrying E-Graph AST optimizer (`alien-opt`) before compile or verify.
 - **`--opt-laws <path>`:** Custom agent rewrite laws file for `--opt` (disallowed with `--verify` / `--verify-native`).

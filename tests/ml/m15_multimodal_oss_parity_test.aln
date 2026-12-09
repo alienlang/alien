@@ -3,15 +3,20 @@
 ;;;
 ;;; Verifies multimodal model engines on CUDA GPUs:
 ;;;   1. Clean [SKIP] exit 0 on CPU-only CI hosts (no CUDA GPU).
-;;;   2. VLM_FLASH_FWD_D80 non-constant output verification.
-;;;   3. Hostile C1/C2 safety tests (invalid args return ERR cleanly).
-;;;   4. Strict active_handles == 0 after every phase.
-;;;   5. JSON consistency: validates script_sha256, active_handles.
+;;;   2. Real FP64 download-and-compare parity for VLM_FLASH_FWD_D80 across
+;;;      tok72 BM64 (Sq=37), tok72 BM128 (Sq=1031, B=2), BHSD BM128 (Sk < Sq),
+;;;      and BSHD BM64 (Sq=37), checking output cosine, max abs error, and LSE.
+;;;   3. Real FP64 download-and-compare parity for FX_ATTN_TOK (H=2, S=65, ldo=264)
+;;;      with sentinel-filled tail columns [128*H, ldo) verified untouched, plus
+;;;      hostile scale <= 0 (0.0 and -0.0884) rejection.
+;;;   4. Hostile C1/C2 safety tests (invalid args return ERR cleanly).
+;;;   5. Strict active_handles == 0 after every phase and JSON consistency checks.
 
 (import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.llama3_serve :as l3)
+(import ml.math_pure :as mp)
 
 ;; Unwraps (ok . v) or raises with diagnostic context.
 (def- must ((ctx str) (r (pair sym any))) -> any !io
@@ -32,11 +37,9 @@
     (if (null v) -1 v)))
 
 ;; Asserts zero leaked handles after a test phase.
-(def- assert-zero! ((sess rt/RtSession) (phase str)) -> bool
-  (!io !net !try)
+(def- assert-zero! ((sess rt/RtSession) (phase str)) -> bool (!io !net !try)
   (let ((ah (info-int! sess "active_handles")))
-    (check (cat phase ": active_handles == 0 (got " (str ah) ")")
-           (fx= ah 0))))
+    (check (cat phase ": active_handles == 0 (got " (str ah) ")") (fx= ah 0))))
 
 ;; Resolves daemon binary from env or build dir.
 (def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
@@ -52,17 +55,12 @@
     (eq (at r 0) 'ok)))
 
 ;; Sends a raw RPC expecting ERR, returns true if the response starts with ERR.
-(def- expect-err! ((sess rt/RtSession) (label str)
-                   (cmd str)) -> bool (!io !net !try)
+(def- expect-err! ((sess rt/RtSession) (label str) (cmd str)) -> bool (!io !net !try)
   (let* ((r (rt/rt-raw-rpc sess (cat "V1 1 " cmd)))
          (resp (if (eq (car r) 'ok) (cdr r) (str (cdr r))))
          (is-err (or (eq (car r) 'err)
-                     (and (fx>= (len resp) 3)
-                          (equal (sub resp 0 3) "ERR")))))
-    (check (cat label " -> ERR (got: "
-                (sub resp 0 (if (fx< (len resp) 60) (len resp) 60))
-                ")")
-           is-err)))
+                     (and (fx>= (len resp) 3) (equal (sub resp 0 3) "ERR")))))
+    (check (cat label " -> ERR (got: " (sub resp 0 (if (fx< (len resp) 60) (len resp) 60)) ")") is-err)))
 
 ;; Returns the flag value following key in args, or fallback.
 (def- flag-val ((args (list str)) (key str) (fb str)) -> str
@@ -70,56 +68,232 @@
         ((equal (car args) key) (car (cdr args)))
         (t (flag-val (cdr args) key fb))))
 
-;; ---- Phase 1: VLM_FLASH_FWD_D80 numerical check ----
+;; ---- Pure-host FP64 attention reference helpers ----
 
-;; Tests VLM_FLASH_FWD_D80 produces non-constant output via download.
-(def- test-flash-d80! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
-  (let* ((B 1) (Hq 4) (Hkv 4) (Sq 16) (Sk 16) (D 80)
-         (qn (fx* B (fx* Hq (fx* Sq D))))
-         (kn (fx* B (fx* Hkv (fx* Sk D))))
-         (ln (fx* B (fx* Hq Sq)))
-         (nn (fx* 2 (fx* B (fx* Hq Sq))))
-         ;; Allocate bf16 and f32 buffers.
-         (q (l3/l3-alloc! sess "bf16" qn))
-         (k (l3/l3-alloc! sess "bf16" kn))
-         (v (l3/l3-alloc! sess "bf16" kn))
-         (o (l3/l3-alloc! sess "bf16" qn))
-         (lse (l3/l3-alloc! sess "f32" ln))
-         (norm (l3/l3-alloc! sess "f32" nn))
-         ;; Fill with random data via L3_RANDN.
-         (_rq (l3/l3-call! sess
-                (cat "L3_RANDN " (str q) " 42 0 0.0 0.1")))
-         (_rk (l3/l3-call! sess
-                (cat "L3_RANDN " (str k) " 43 0 0.0 0.1")))
-         (_rv (l3/l3-call! sess
-                (cat "L3_RANDN " (str v) " 44 0 0.0 0.1")))
-         ;; Zero output.
-         (_oz (l3/l3-call! sess
-                (cat "XFORM_ZERO " (str o) " " (str qn))))
-         ;; Prepare VLM flash module.
-         (_p (must "vlm-prepare"
-               (rt/rt-raw-rpc sess "V1 1 VLM_PREPARE")))
-         ;; Run D80 flash forward.
-         (cmd (cat "V1 1 VLM_FLASH_FWD_D80 "
-                   (str q) " " (str k) " " (str v) " "
-                   (str o) " " (str lse) " " (str norm) " "
-                   (str B) " " (str Hq) " " (str Hkv) " "
-                   (str Sq) " " (str Sk) " 0.1118 0"))
-         (resp (must "d80-fwd" (rt/rt-raw-rpc sess cmd)))
+;; Deterministic non-constant pattern in [-0.5, 0.5) for parity testing.
+(def- gen-pat-loop ((v !f32-vec) (i i64) (n i64) (st i64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((s2 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (val (f64/ (f64 (fx- (fxand (fxshr s2 8) 1023) 512)) 1024.0)))
+      (gen-pat-loop (put v i val) (fx+ i 1) n s2))))
+
+;; Uploads a deterministic non-constant BF16 tensor and returns (handle . exact-bf16-f32vec).
+(def- upload-pat-bf16! ((sess rt/RtSession) (n i64) (seed i64)) -> (pair i64 f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((v (gen-pat-loop (f32-vec-make n 0.0) 0 n seed))
+         (h (must "up-bf16" (rt/rt-upload-bf16 sess v)))
+         (exact (must "dl-bf16-in" (rt/rt-download-bf16 sess h))))
+    (cons h exact)))
+
+;; Computes f64 dot product of q[qo..qo+d) and k[ko..ko+d).
+(def- ref-dot ((q f32-vec) (qo i64) (k f32-vec) (ko i64) (d i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j d)
+    acc
+    (ref-dot q qo k ko d (fx+ j 1) (f64+ acc (f64* (f32-vec-ref q (fx+ qo j)) (f32-vec-ref k (fx+ ko j)))))))
+
+;; Fills scaled attention logits scores[j] = sc * dot(q_i, k_j) for j in [0, sk).
+(def- fill-scores ((q f32-vec) (qo i64) (k f32-vec) (kb i64) (ks i64) (d i64)
+                   (sc f64) (sk i64) (j i64) (buf !f64-vec)) -> !f64-vec
+  (if (fx>= j sk)
+    buf
+    (let ((s (f64* sc (ref-dot q qo k (fx+ kb (fx* j ks)) d 0 0.0))))
+      (fill-scores q qo k kb ks d sc sk (fx+ j 1) (put buf j s)))))
+
+;; Returns the maximum element of an f64-vec.
+(def- vec-max-f64 ((v f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let ((x (f64-vec-ref v i)))
+      (vec-max-f64 v (fx+ i 1) n (if (f64> x mx) x mx)))))
+
+;; Computes exp(src[i] - mx) into dst.
+(def- fill-exp ((src f64-vec) (mx f64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (fill-exp src mx (fx+ i 1) n (put dst i (mp/exp (f64- (f64-vec-ref src i) mx))))))
+
+;; Returns the sum of an f64-vec.
+(def- vec-sum-f64 ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (vec-sum-f64 v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+;; Scales src[i] by inv into dst.
+(def- fill-scale ((src f64-vec) (inv f64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (fill-scale src inv (fx+ i 1) n (put dst i (f64* (f64-vec-ref src i) inv)))))
+
+;; Computes sum_j p[j] * v[vb + j * vs + col] in f64.
+(def- ref-vcol ((p f64-vec) (v f32-vec) (vb i64) (vs i64) (sk i64) (col i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j sk)
+    acc
+    (ref-vcol p v vb vs sk col (fx+ j 1)
+              (f64+ acc (f64* (f64-vec-ref p j) (f32-vec-ref v (fx+ vb (fx+ (fx* j vs) col))))))))
+
+;; Absolute value of an f64 scalar.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Compares one query row [0, od) against pure-host FP64 attention and updates (dot na nb max-err).
+(def- cmp-row-cols ((p f64-vec) (v f32-vec) (vb i64) (vs i64) (sk i64)
+                    (got f32-vec) (go i64) (od i64) (c i64)
+                    (dot f64) (na f64) (nb f64) (me f64)) -> (list f64)
+  (if (fx>= c od)
+    (list dot na nb me)
+    (let* ((rv (ref-vcol p v vb vs sk c 0 0.0))
+           (gv (f32-vec-ref got (fx+ go c)))
+           (err (absf (f64- gv rv))))
+      (cmp-row-cols p v vb vs sk got go od (fx+ c 1)
+                    (f64+ dot (f64* gv rv))
+                    (f64+ na (f64* gv gv))
+                    (f64+ nb (f64* rv rv))
+                    (if (f64> err me) err me)))))
+
+;; Evaluates one query row in FP64 and merges output + optional LSE error into (dot na nb me lse-me).
+(def- cmp-one-row ((q f32-vec) (qo i64) (k f32-vec) (v f32-vec) (kb i64) (ks i64)
+                   (d i64) (sk i64) (sc f64) (got f32-vec) (go i64) (od i64)
+                   (has-lse bool) (lse f32-vec) (lo i64) (acc (list f64))) -> (list f64)
+  (let* ((scores (fill-scores q qo k kb ks d sc sk 0 (f64-vec-make sk 0.0)))
+         (mx (vec-max-f64 scores 0 sk -1.0e300))
+         (ex (fill-exp scores mx 0 sk (f64-vec-make sk 0.0)))
+         (sm (vec-sum-f64 ex 0 sk 0.0))
+         (probs (fill-scale ex (f64/ 1.0 sm) 0 sk (f64-vec-make sk 0.0)))
+         (ref-lse (f64+ mx (mp/log sm)))
+         (lse-e (if has-lse (absf (f64- (f32-vec-ref lse lo) ref-lse)) 0.0))
+         (old-le (nth 4 acc))
+         (new-le (if (f64> lse-e old-le) lse-e old-le))
+         (res (cmp-row-cols probs v kb ks sk got go od 0
+                            (nth 0 acc) (nth 1 acc) (nth 2 acc) (nth 3 acc))))
+    (list (nth 0 res) (nth 1 res) (nth 2 res) (nth 3 res) new-le)))
+
+;; Loops over all (b, h, qi) rows for VLM_FLASH_FWD_D80 (mode: 0=BHSD, 1=BSHD, 2=tok72).
+(def- cmp-d80-loop ((q f32-vec) (k f32-vec) (v f32-vec) (got f32-vec) (lse f32-vec)
+                    (b i64) (hq i64) (sq i64) (sk i64) (sc f64) (mode i64)
+                    (idx i64) (tot i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx tot)
+    acc
+    (let* ((bh (fx/ idx sq))
+           (qi (fxmod idx sq))
+           (bi (fx/ bh hq))
+           (hi (fxmod bh hq))
+           (qo (if (fx= mode 1) (fx* (fx+ (fx* (fx+ (fx* bi sq) qi) hq) hi) 80) (fx* idx 80)))
+           (kb (if (fx= mode 1) (fx* (fx+ (fx* (fx* bi sk) hq) hi) 80) (fx* (fx* bh sk) 80)))
+           (ks (if (fx= mode 1) (fx* hq 80) 80))
+           (go (cond ((fx= mode 2) (fx* (fx+ (fx* (fx+ (fx* bi sq) qi) hq) hi) 72))
+                     ((fx= mode 1) qo)
+                     (t (fx* idx 80))))
+           (od (if (fx= mode 2) 72 80))
+           (acc2 (cmp-one-row q qo k v kb ks 80 sk sc got go od t lse idx acc)))
+      (cmp-d80-loop q k v got lse b hq sq sk sc mode (fx+ idx 1) tot acc2))))
+
+;; Runs one VLM_FLASH_FWD_D80 case and verifies downloaded output + LSE against host FP64.
+(def- run-d80-case! ((sess rt/RtSession) (label str) (b i64) (hq i64) (sq i64) (sk i64)
+                     (sc f64) (mode i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qn (fx* b (fx* hq (fx* sq 80))))
+         (kn (fx* b (fx* hq (fx* sk 80))))
+         (on (if (fx= mode 2) (fx* b (fx* hq (fx* sq 72))) qn))
+         (ln (fx* b (fx* hq sq)))
+         (qp (upload-pat-bf16! sess qn seed))
+         (kp (upload-pat-bf16! sess kn (fx+ seed 17)))
+         (vp (upload-pat-bf16! sess kn (fx+ seed 31)))
+         (qh (car qp)) (kh (car kp)) (vh (car vp))
+         (oh (l3/l3-alloc! sess "bf16" on))
+         (lh (l3/l3-alloc! sess "f32" ln))
+         (sfx (cond ((fx= mode 2) " tok72") ((fx= mode 1) " bshd") (t "")))
+         (cmd (cat "V1 1 VLM_FLASH_FWD_D80 " (str qh) " " (str kh) " " (str vh) " "
+                   (str oh) " " (str lh) " 0 " (str b) " " (str hq) " " (str hq) " "
+                   (str sq) " " (str sk) " " (str sc) " 0" sfx))
+         (_r (must label (rt/rt-raw-rpc sess cmd)))
          (_s (l3/l3-call! sess "SYNC"))
-         ;; Verify the kernel launched successfully (response is OK).
-         (_c1 (check "d80 forward OK"
-                     (and (stringp resp)
-                          (fx>= (len resp) 2)))))
-    ;; Free all test handles.
-    (l3/l3-call! sess (cat "FREE " (str q)))
-    (l3/l3-call! sess (cat "FREE " (str k)))
-    (l3/l3-call! sess (cat "FREE " (str v)))
-    (l3/l3-call! sess (cat "FREE " (str o)))
-    (l3/l3-call! sess (cat "FREE " (str lse)))
-    (l3/l3-call! sess (cat "FREE " (str norm)))
+         (got-o (must "dl-d80-o" (rt/rt-download-bf16 sess oh)))
+         (got-l (must "dl-d80-lse" (rt/rt-download-f32 sess lh)))
+         (st (cmp-d80-loop (cdr qp) (cdr kp) (cdr vp) got-o got-l b hq sq sk sc mode
+                           0 ln (list 0.0 0.0 0.0 0.0 0.0)))
+         (cos (f64/ (nth 0 st) (f64* (f64sqrt (nth 1 st)) (f64sqrt (nth 2 st)))))
+         (me (nth 3 st))
+         (le (nth 4 st)))
+    (l3/l3-call! sess (cat "FREE " (str qh)))
+    (l3/l3-call! sess (cat "FREE " (str kh)))
+    (l3/l3-call! sess (cat "FREE " (str vh)))
+    (l3/l3-call! sess (cat "FREE " (str oh)))
+    (l3/l3-call! sess (cat "FREE " (str lh)))
     (l3/l3-call! sess "L3_TRIM_POOL")
+    (check (cat label " cos=" (str cos) " max_err=" (str me) " lse_err=" (str le))
+           (and (f64> cos 0.9999) (f64< me 0.01) (f64< le 1.0e-4)))))
+
+;; ---- Phase 1: VLM_FLASH_FWD_D80 FP64 parity ----
+
+;; Verifies VLM_FLASH_FWD_D80 across tok72 BM64/BM128, BHSD BM128 (Sk < Sq), and BSHD BM64.
+(def- test-flash-d80! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_p (must "vlm-prepare" (rt/rt-raw-rpc sess "V1 1 VLM_PREPARE")))
+         (_c1 (run-d80-case! sess "d80 tok72 bm64 (Sq=37,B=2)" 2 2 37 41 0.11785 2 101))
+         (_c2 (run-d80-case! sess "d80 tok72 bm128 (Sq=1031,B=2)" 2 1 1031 67 0.11785 2 203))
+         (_c3 (run-d80-case! sess "d80 bhsd bm128 (Sq=1030,Sk=63)" 1 2 1030 63 0.1118 0 307))
+         (_c4 (run-d80-case! sess "d80 bshd bm64 (Sq=37,B=2)" 2 2 37 41 0.1118 1 409)))
     (assert-zero! sess "flash-d80")))
+
+;; ---- Phase 1b: FX_ATTN_TOK FP64 parity + sentinel + hostile checks ----
+
+;; Loops over all (h, qi) rows for FX_ATTN_TOK (BHSD [H,S,128] -> token-major [S, ldo]).
+(def- cmp-fx-loop ((q f32-vec) (k f32-vec) (v f32-vec) (got f32-vec)
+                   (h i64) (sq i64) (ldo i64) (sc f64)
+                   (idx i64) (tot i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx tot)
+    acc
+    (let* ((hi (fx/ idx sq))
+           (qi (fxmod idx sq))
+           (qo (fx* idx 128))
+           (kb (fx* (fx* hi sq) 128))
+           (go (fx+ (fx* qi ldo) (fx* hi 128)))
+           (acc2 (cmp-one-row q qo k v kb 128 128 sq sc got go 128 nil got 0 acc)))
+      (cmp-fx-loop q k v got h sq ldo sc (fx+ idx 1) tot acc2))))
+
+;; Counts elements in sentinel columns [col0, ldo) across rows [0, sq) that differ from sent.
+(def- count-sentinel-bad ((got f32-vec) (sq i64) (ldo i64) (col0 i64) (sent f64)
+                          (r i64) (c i64) (bad i64)) -> i64
+  (cond ((fx>= r sq) bad)
+        ((fx>= c ldo) (count-sentinel-bad got sq ldo col0 sent (fx+ r 1) col0 bad))
+        (t (let ((ok (f64= (f32-vec-ref got (fx+ (fx* r ldo) c)) sent)))
+             (count-sentinel-bad got sq ldo col0 sent r (fx+ c 1) (if ok bad (fx+ bad 1)))))))
+
+;; Tests FX_ATTN_TOK FP64 parity, untouched sentinel tail columns, and hostile arg rejection.
+(def- test-fx-attn-tok! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((H 2) (S 65) (LDO 264) (sc 0.08838834764831845) (sent 3.25)
+         (qkv-n (fx* H (fx* S 128)))
+         (out-n (fx* S LDO))
+         (_p (must "fx-prepare" (rt/rt-raw-rpc sess "V1 1 FX_PREPARE")))
+         (qp (upload-pat-bf16! sess qkv-n 503))
+         (kp (upload-pat-bf16! sess qkv-n 521))
+         (vp (upload-pat-bf16! sess qkv-n 541))
+         (qh (car qp)) (kh (car kp)) (vh (car vp))
+         (oh (must "up-fx-sent" (rt/rt-upload-bf16 sess (f32-vec-make out-n sent))))
+         (_r (must "fx-attn-tok"
+               (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " "
+                      (str oh) " " (str LDO) " " (str H) " " (str S) " " (str sc)))))
+         (_s (l3/l3-call! sess "SYNC"))
+         (got-o (must "dl-fx-o" (rt/rt-download-bf16 sess oh)))
+         (st (cmp-fx-loop (cdr qp) (cdr kp) (cdr vp) got-o H S LDO sc
+                          0 (fx* H S) (list 0.0 0.0 0.0 0.0 0.0)))
+         (cos (f64/ (nth 0 st) (f64* (f64sqrt (nth 1 st)) (f64sqrt (nth 2 st)))))
+         (me (nth 3 st))
+         (bad-sent (count-sentinel-bad got-o S LDO (fx* 128 H) sent 0 (fx* 128 H) 0))
+         (_c1 (check (cat "fx_attn_tok (H=2,S=65,ldo=264) cos=" (str cos) " max_err=" (str me))
+                     (and (f64> cos 0.9999) (f64< me 0.01))))
+         (_c2 (check (cat "fx_attn_tok sentinel cols [256,264) untouched (bad=" (str bad-sent) ")")
+                     (fx= bad-sent 0)))
+         (_h1 (expect-err! sess "hostile: fx_attn_tok ldo < 128*H"
+                (cat "FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " " (str oh) " 128 2 65 0.088388")))
+         (_h2 (expect-err! sess "hostile: fx_attn_tok o==q alias"
+                (cat "FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " " (str qh) " 264 2 65 0.088388")))
+         (_h3 (expect-err! sess "hostile: fx_attn_tok scale == 0.0"
+                (cat "FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " " (str oh) " 264 2 65 0.0")))
+         (_h4 (expect-err! sess "hostile: fx_attn_tok scale < 0"
+                (cat "FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " " (str oh) " 264 2 65 -0.0884"))))
+    (l3/l3-call! sess (cat "FREE " (str qh)))
+    (l3/l3-call! sess (cat "FREE " (str kh)))
+    (l3/l3-call! sess (cat "FREE " (str vh)))
+    (l3/l3-call! sess (cat "FREE " (str oh)))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (assert-zero! sess "fx-attn-tok")))
 
 ;; ---- Phase 2: Hostile C1/C2 safety tests ----
 
@@ -136,49 +310,36 @@
          (o (l3/l3-alloc! sess "bf16" qn))
          (lse (l3/l3-alloc! sess "f32" ln))
          (norm (l3/l3-alloc! sess "f32" nn))
-         ;; Prepare VLM flash module.
-         (_p (must "vlm-prepare"
-               (rt/rt-raw-rpc sess "V1 1 VLM_PREPARE")))
-         ;; C1: invalid norm handle (999999).
+         (_p (must "vlm-prepare" (rt/rt-raw-rpc sess "V1 1 VLM_PREPARE")))
          (_h1 (expect-err! sess "hostile: bad norm handle"
-                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k)
-                     " " (str v) " " (str o) " " (str lse)
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
                      " 999999 1 4 4 16 16 0.1118 0")))
-         ;; C2: wrong dtype (f32 for q).
          (qf32 (l3/l3-alloc! sess "f32" qn))
          (_h2 (expect-err! sess "hostile: f32 dtype"
-                (cat "VLM_FLASH_FWD_D80 " (str qf32) " " (str k)
-                     " " (str v) " " (str o) " " (str lse)
+                (cat "VLM_FLASH_FWD_D80 " (str qf32) " " (str k) " " (str v) " " (str o) " " (str lse)
                      " " (str norm) " 1 4 4 16 16 0.1118 0")))
-         ;; C3: undersized 16-element buffer for output.
          (tiny (l3/l3-alloc! sess "bf16" 16))
          (_h3 (expect-err! sess "hostile: undersized buffer"
-                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k)
-                     " " (str v) " " (str tiny) " " (str lse)
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str tiny) " " (str lse)
                      " " (str norm) " 1 4 4 16 16 0.1118 0")))
-         ;; C4: o==q overlap.
          (_h4 (expect-err! sess "hostile: o==q overlap"
-                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k)
-                     " " (str v) " " (str q) " " (str lse)
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str q) " " (str lse)
                      " " (str norm) " 1 4 4 16 16 0.1118 0")))
-         ;; C5: trailing garbage in scale.
          (_h5 (expect-err! sess "hostile: scale garbage"
-                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k)
-                     " " (str v) " " (str o) " " (str lse)
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
                      " " (str norm) " 1 4 4 16 16 0.1garbage 0")))
-         ;; C6: Hq=1 Hkv=2 (Hq < Hkv).
          (_h6 (expect-err! sess "hostile: Hq < Hkv"
-                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k)
-                     " " (str v) " " (str o) " " (str lse)
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
                      " " (str norm) " 1 1 2 16 16 0.1118 0")))
-         ;; C7: huge B*Hq overflow.
          (_h7 (expect-err! sess "hostile: overflow B*Hq"
-                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k)
-                     " " (str v) " " (str o) " " (str lse)
-                     " " (str norm)
-                     " 1000000 1000000 1000000 1000000 1000000"
-                     " 0.1118 0"))))
-    ;; Free handles.
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                     " " (str norm) " 1000000 1000000 1000000 1000000 1000000 0.1118 0")))
+         (_h8 (expect-err! sess "hostile: bad layout arg"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                     " 0 1 4 4 16 16 0.1118 0 badlayout")))
+         (_h9 (expect-err! sess "hostile: undersized tok72"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str tiny) " " (str lse)
+                     " 0 1 4 4 16 16 0.1118 0 tok72"))))
     (l3/l3-call! sess (cat "FREE " (str q)))
     (l3/l3-call! sess (cat "FREE " (str k)))
     (l3/l3-call! sess (cat "FREE " (str v)))
@@ -197,36 +358,23 @@
   (if (not (file-exists path))
     (progn (print (cat "  [SKIP] JSON: " path " not found")) t)
     (let* ((raw (read-file path))
-           (_c1 (check "json has suite"
-                       (fx> (string-find raw "\"suite\"" 0) -1)))
-           (_c2 (check "json has scorecard"
-                       (fx> (string-find raw "\"scorecard\"" 0) -1)))
-           (_c3 (check "json has cells"
-                       (fx> (string-find raw "\"cells\"" 0) -1)))
-           (_c4 (check "json has script_sha256"
-                       (fx> (string-find raw "\"script_sha256\"" 0) -1)))
+           (_c1 (check "json has suite" (fx> (string-find raw "\"suite\"" 0) -1)))
+           (_c2 (check "json has scorecard" (fx> (string-find raw "\"scorecard\"" 0) -1)))
+           (_c3 (check "json has cells" (fx> (string-find raw "\"cells\"" 0) -1)))
+           (_c4 (check "json has script_sha256" (fx> (string-find raw "\"script_sha256\"" 0) -1)))
            (_c5 (check "json has active_handles_per_alien_run"
-                       (fx> (string-find raw
-                              "\"active_handles_per_alien_run\"" 0) -1)))
-           ;; Verify active_handles_per_alien_run present and contains a 0.
-           ;; Pretty-printed JSON has the array across multiple lines.
-           ;; Just verify the key exists and the value section has "0".
-           (ah-pos (string-find raw
-                     "\"active_handles_per_alien_run\"" 0))
+                       (fx> (string-find raw "\"active_handles_per_alien_run\"" 0) -1)))
+           (ah-pos (string-find raw "\"active_handles_per_alien_run\"" 0))
            (_c6 (check "json active_handles present with zeros"
-                       (and (fx> ah-pos -1)
-                            (fx> (string-find raw "0" (fx+ ah-pos 30))
-                                 -1)))))
-      (check "json has winner field"
-             (fx> (string-find raw "\"winner\"" 0) -1)))))
+                       (and (fx> ah-pos -1) (fx> (string-find raw "0" (fx+ ah-pos 30)) -1)))))
+      (check "json has winner field" (fx> (string-find raw "\"winner\"" 0) -1)))))
 
 ;; ---- Main ----
 
 ;; Entry point: runs all phases or prints [SKIP] on CPU-only hosts.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (json-path (flag-val args "--results-json"
-                     "bench/ml/results_a100_multimodal_oss.json"))
+         (json-path (flag-val args "--results-json" "bench/ml/results_a100_multimodal_oss.json"))
          (rt-bin-r (xa-try (lambda () (resolve-rt)))))
     (if (eq (at rt-bin-r 0) 'err)
       (progn (print "[SKIP] m15: no CUDA build") 0)
@@ -236,16 +384,14 @@
           (progn (print "[SKIP] m15: CUDA not available") 0)
           (let* ((sess (cdr sess-r))
                  (_fi (rt/rt-enable-fast-ipc! sess))
-                 (gpu (map-get-or (must "info" (rt/rt-info sess))
-                       "device_name" "unknown"))
-                 (_g (print (cat "M15 Multimodal OSS Parity | GPU: "
-                                gpu)))
+                 (gpu (map-get-or (must "info" (rt/rt-info sess)) "device_name" "unknown"))
+                 (_g (print (cat "M15 Multimodal OSS Parity | GPU: " gpu)))
                  (_d (test-flash-d80! sess))
+                 (_fx (test-fx-attn-tok! sess))
                  (_h (test-hostile! sess))
                  (_j (test-json! json-path))
                  (ah (info-int! sess "active_handles"))
-                 (_f (check "final active_handles == 0"
-                            (fx= ah 0))))
+                 (_f (check "final active_handles == 0" (fx= ah 0))))
             (rt/rt-stop sess)
             (print "M15_MULTIMODAL_OSS_PARITY_ALL_PASSED")
             0))))))
