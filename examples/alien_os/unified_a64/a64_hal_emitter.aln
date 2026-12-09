@@ -1,6 +1,6 @@
 ;;; examples/alien_os/unified_a64/a64_hal_emitter.aln -- Stage-0 emitter for CAPSTONE-A64-V1
-;;; HW-HAL Typed Alien-S leaves: compiles 8 --strict-unpriv leaves on AArch64 + x86-64, 4 privileged
-;;; D4a GICv3 leaves + combined 12-leaf Tier-2 EM_AARCH64 object (a64_hal_leaves.S), dumps MIR for
+;;; HW-HAL Typed Alien-S leaves: compiles 8 --strict-unpriv leaves on AArch64 + x86-64, 5 privileged
+;;; D4a GICv3 leaves + combined 13-leaf Tier-2 EM_AARCH64 object (a64_hal_leaves.S), dumps MIR for
 ;;; alien-ir-verify, and verifies per-symbol byte-for-byte SHA-256 provenance.
 ;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln, and a64_hal_leaves.aln.
 
@@ -74,13 +74,22 @@
 ;; Dispatch arms for op_id 1..8 (the 8 --strict-unpriv HW-HAL AArch64 leaves).
 (def xa-hal-dispatch-arms ()
   (append
-    ;; op 1: hal_a64_gic_redist_wake(buf, l0) -> stores post-wake waker u32 at out[16] if l0 >= 24
+    ;; op 1: hal_a64_gic_redist_wake(buf, l0, i0=aff32) -> snapshots frame i1's WAKER/IGROUPR0/
+    ;; IGRPMODR0/IPRIORITYR0/ISENABLER0 at out[16..35] when (i1+1)*131072 <= l0.
     (xa-hal-arm 1
       (append '((mov-rr 0 22) (mov-rr 1 27) (mov-rr 2 25))
               (xa-hal-memcpy-forms "1")
-              '((mov-rr 0 22) (mov-rr 1 25) (bl "hal_a64_gic_redist_wake")
-                (cmp-i 25 24) (bcond 11 "op1_nosnap")
-                (ldr-w 9 22 20) (str-w 9 21 16)
+              '((mov-rr 0 22) (mov-rr 1 25) (ldr-x 2 19 16) (bl "hal_a64_gic_redist_wake")
+                (ldr-x 11 19 24) (cmp-i 11 0) (bcond 11 "op1_nosnap")
+                (add-i 12 11 1) (movz 13 17 0) (lslv 12 12 13)
+                (cmp-r 25 12) (bcond 3 "op1_nosnap")
+                (lslv 10 11 13) (add-r 10 22 10)
+                (ldr-w 9 10 20) (str-w 9 21 16)
+                (movz 12 1 1) (add-r 10 10 12)
+                (ldr-w 9 10 128) (str-w 9 21 20)
+                (ldr-w 9 10 3328) (str-w 9 21 24)
+                (ldr-w 9 10 1024) (str-w 9 21 28)
+                (ldr-w 9 10 256) (str-w 9 21 32)
                 (lbl "op1_nosnap"))))
     ;; op 2: hal_a64_gic_dist_enable(buf, l0) -> stores post-enable CTLR u32 at out[16] if l0 >= 4
     (xa-hal-arm 2
@@ -121,22 +130,23 @@
                 (cmp-i 25 116) (bcond 11 "op7_nosnap")
                 (ldr-w 9 22 112) (str-w 9 21 16)
                 (lbl "op7_nosnap"))))
-    ;; op 8: hal_a64_virtio_io_admit(i0, i1, i2, i3, i4)
+    ;; op 8: hal_a64_virtio_io_admit(i0, i1, i2, i3, i4 signed)
     (xa-hal-arm 8
       '((ldr-x 0 19 16) (ldr-x 1 19 24) (ldr-x 2 19 32) (ldr-x 3 19 40)
-        (ldr-w 4 19 12) (bl "hal_a64_virtio_io_admit")))))
+        (ldrsw-x 4 19 12) (bl "hal_a64_virtio_io_admit")))))
 
-;; Minimal static Linux AArch64 _start: reads stdin vector stream into 0x500000, runs ops, writes stdout.
+;; Minimal static Linux AArch64 _start: reads stdin vector stream into 0x500000 (2 MiB max),
+;; copies payloads to 0x700000, runs ops, and writes stdout records from 0x800000.
 (def xa-hal-runner-start-forms ()
   (append
     '((lbl "_start")
-      (movz 19 80 1) (movz 20 0 0) (movz 21 8 1)
+      (movz 19 80 1) (movz 20 0 0) (movz 21 32 1)
       (lbl "read_loop")
       (movz 0 0 0) (add-r 1 19 20) (sub-r 2 21 20) (cbz 2 "read_done")
       (movz 8 63 0) (svc 0) (cmp-i 0 0) (bcond 13 "read_done")
       (add-r 20 20 0) (b "read_loop")
       (lbl "read_done")
-      (ldr-w 20 19 4) (add-i 19 19 8) (movz 21 96 1) (movz 22 88 1)
+      (ldr-w 20 19 4) (add-i 19 19 8) (movz 21 128 1) (movz 22 112 1)
       (lbl "vec_loop")
       (cbz 20 "vec_done")
       (str-x 31 21 16) (str-x 31 21 24) (str-x 31 21 32) (str-x 31 21 40)
@@ -148,7 +158,7 @@
       (str-w 23 21 0) (str-w 24 21 4) (str-x 0 21 8)
       (add-r 19 27 25) (add-i 21 21 48) (sub-i 20 20 1) (b "vec_loop")
       (lbl "vec_done")
-      (movz 24 96 1) (sub-r 22 21 24) (movz 23 0 0)
+      (movz 24 128 1) (sub-r 22 21 24) (movz 23 0 0)
       (lbl "write_loop")
       (cmp-r 23 22) (bcond 10 "write_done")
       (movz 0 1 0) (add-r 1 24 23) (sub-r 2 22 23)
@@ -157,14 +167,23 @@
       (lbl "write_done")
       (movz 0 0 0) (movz 8 94 0) (svc 0) (ret))))
 
-;; Placed immediately before leaf IRs so OOB traps resolve identically across standalone, runner, and Tier-2.
-(def xa-hal-oob-stub-forms ()
+;; Linux user-mode OOB trap stub (12 bytes): exits with status 99 via exit_group(99).
+(def xa-hal-oob-runner-forms ()
   '((lbl "rt_prim_oob")
     (movz 0 99 0)
     (movz 8 94 0)
     (svc 0)))
 
-;; Emits a 2-segment (RX code at 0x400000 + 2 MiB RW BSS at 0x500000) static Linux AArch64 ELF64 binary.
+;; Freestanding EL1 OOB trap stub (12 bytes): raises BRK #1 and halts in WFI loop (zero SVC).
+;; Identical 12-byte size preserves exact PC-relative BL offsets across runner and Tier-2 ELFs.
+(def xa-hal-oob-freestanding-forms ()
+  '((lbl "rt_prim_oob")
+    (brk 1)
+    (lbl "rt_oob_halt")
+    (wfi)
+    (b "rt_oob_halt")))
+
+;; Emits a 2-segment (RX code at 0x400000 + 4 MiB RW BSS at 0x500000) static Linux AArch64 ELF64 binary.
 (def xa-hal-emit-2seg-elf (nfs)
   (let* ((vbase 4194304)
          (code-off 176)
@@ -176,7 +195,7 @@
          (bytes (->> nil
                   (xa-be-a64-push-ehdr entry 2)
                   (xa-be-a64-push-phdr 5 0 vbase sz sz 65536)
-                  (xa-be-a64-push-phdr 6 0 5242880 0 2097152 65536)
+                  (xa-be-a64-push-phdr 6 0 5242880 0 4194304 65536)
                   (xa-be-a64-encode-loop wforms code-off vbase lbls)
                   reverse)))
     (list bytes lbls sz)))
@@ -233,7 +252,7 @@
         (xa-hal-prov-loop (cdr names) end-lbl tgt-b tgt-lbls ref-b ref-lbls mir-str vbase pfx
           (cat acc pfx name " " mir-hex " " ref-hex " " tgt-hex " BYTE_EQ=" eq-flag "\n"))))))
 
-;; Writes `<sym> <file_off> <byte_len>` lines for all 12 symbols in a64_hal_leaves.elf.
+;; Writes `<sym> <file_off> <byte_len>` lines for all 13 symbols in a64_hal_leaves.elf.
 (def xa-hal-sym-offs-loop (names lbls total-sz vbase acc)
   (if (null names) acc
     (let* ((name (car names))
@@ -265,7 +284,7 @@
              ".incbin \"x64_hal_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))))
 
-;; Compiles all 12 HW-HAL AArch64 leaves (8 unpriv + 4 priv), dumps MIRs, builds a64_hal_runner,
+;; Compiles all 13 HW-HAL AArch64 leaves (8 unpriv + 5 priv), dumps MIRs, builds a64_hal_runner,
 ;; x64_hal_leaves.S, and Tier-2 a64_hal_leaves.S, and verifies per-symbol byte-for-byte provenance.
 (def xa-a64-hal-emit-all (work) !fs-rw
   (let* ((unpriv-src (xa-a64-hal-unpriv-src))
@@ -285,11 +304,12 @@
          (a-m (if (xa-air-err-p a-opt) (error (cdr a-opt)) (cdr a-opt)))
          (a-res (xa-be-a64-compile-mod-opts a-m (xa-os-s-build-labels all-rt (map)) (xa-cmod-new) nil t))
          (a-irs (if (xa-air-err-p a-res) (error (cdr a-res)) (xa-be-a64-neon-cat-irs (nth 0 (cdr a-res)) nil)))
-         (oob-nfs (xa-hal-oob-stub-forms))
+         (oob-run (xa-hal-oob-runner-forms))
+         (oob-el1 (xa-hal-oob-freestanding-forms))
          (ref-stub '((lbl "_start") (ret) (ret) (ret) (ret)))
-         (runner-elf (xa-hal-emit-2seg-elf (xa-append-fast (xa-hal-runner-start-forms) (xa-append-fast oob-nfs u-irs))))
-         (t2-elf (xa-hal-emit-2seg-elf (xa-append-fast ref-stub (xa-append-fast oob-nfs a-irs))))
-         (ref-elf (xa-hal-emit-2seg-elf (xa-append-fast '((lbl "_start") (nop) (ret)) (xa-append-fast oob-nfs a-irs))))
+         (runner-elf (xa-hal-emit-2seg-elf (xa-append-fast (xa-hal-runner-start-forms) (xa-append-fast oob-run u-irs))))
+         (t2-elf (xa-hal-emit-2seg-elf (xa-append-fast ref-stub (xa-append-fast oob-el1 a-irs))))
+         (ref-elf (xa-hal-emit-2seg-elf (xa-append-fast '((lbl "_start") (nop) (ret)) (xa-append-fast oob-el1 a-irs))))
          (oob-va (xa-be-a64-lookup-lbl "rt_prim_oob" (nth 1 t2-elf) t))
          (oob-off (- oob-va 4194304))
          (t2-sz (nth 2 t2-elf)))
