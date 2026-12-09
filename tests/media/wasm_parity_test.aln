@@ -178,14 +178,16 @@
     (list "media_wasm_soak"
           "(import result :as res)\n(import media_frame :as mf)\n(import media_yuv :as my)\n(import media_lut :as ml)\n(import media_resize :as mr)\n(import media_pipeline :as mp)\n"
           (cat "(let* ((fl (mf/frame-limits 4096 4096 8388608 33554432)) (pl (mf/pipeline-limits 67108864 4294967296)) "
-               "(by (u8-vec-make 1048576 160)) (bvu (u8-vec-make 524288 140)) "
-               "(f0 (mf/frame-make 1024 1024 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 1024 1 1024 1024 1) (mf/plane-make 1 0 1024 2 512 512 2)) fl)) "
+               "(by (u8-vec-make 2097152 160)) (bvu (u8-vec-make 1048576 140)) "
+               "(f0 (mf/frame-make 2048 1024 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 2048 1 2048 1024 1) (mf/plane-make 1 0 2048 2 1024 512 2)) fl)) "
                "(st (match (mp/preset-stages \"warm-film\" 7) ((res/Ok s) s) ((res/Err _) nil))) "
-               "(sp (mp/pipe-spec (mp/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (mp/DoResize 640 480 (mr/ResizeArea))))) "
-               "(match f0 ((res/Err e) e) "
-               "((res/Ok f) (let* ((step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) e) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
-               "(step (step (step (step \"soak1m\"))))))))")
-          "8cc8134514f552f18f03b65f97ae23a559c8ad8212685046d8263301336a4df2")))
+               "(sp (mp/pipe-spec (mp/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (mp/DoResize 1280 720 (mr/ResizeArea))))) "
+               "(match f0 ((res/Err e) (error e)) "
+               "((res/Ok f) (let* ((wb (match (mp/pipeline-admit f sp 1 nil fl pl) ((res/Ok p) (mp/pipeplan-working-bytes p)) ((res/Err e) (error e)))) "
+               "(_ (if (fx< wb 30000000) (error \"soak-too-small\") 0)) "
+               "(step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) (error e)) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
+               "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
+          "dde9162a25fcf9f9c4888f4aa2c4d12db30ff925354df3db829963c57e46455b")))
 
 ;; All 17 promoted Wasm32 parity probes.
 (def- promoted-probes () -> (list (list str))

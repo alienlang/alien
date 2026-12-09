@@ -253,14 +253,12 @@
             ((fx> wk (mf/pipelinelimits-max-work plim))
              (res/Err "media: pipeline work exceeds limit"))
             (t
-             (match (mfilt/filter-build-plan (pipespec-stages spec))
-               ((res/Err e) (res/Err e))
-               ((res/Ok fp)
-                (let ((rp (match rmode-opt
-                            ((res/None) (res/None))
-                            ((res/Some rmode)
-                             (res/Some (mres/resize-build-plan src-w src-h dst-w dst-h pipe-ch rmode))))))
-                  (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp)))))))))))
+             (let ((fp (mfilt/filter-plan-from-preflight fpf))
+                   (rp (match rmode-opt
+                         ((res/None) (res/None))
+                         ((res/Some rmode)
+                          (res/Some (mres/resize-build-plan src-w src-h dst-w dst-h pipe-ch rmode))))))
+               (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp)))))))))
 
   ;; Applies optional LUT and filter stages in place over rows [gy0, gy0 + rows).
   (def- grade-buf! ((lut-opt (res/Option mlut/Lut3D)) (fplan mfilt/FilterPlan)

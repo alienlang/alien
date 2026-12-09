@@ -8,7 +8,7 @@
           filterpreflight-n-stages filterpreflight-n-vig filterpreflight-w-px
           filterpreflight-b-vig-tabs filterpreflight-rem-work
           FilterPlan filterplan-p
-          mul32 filter-preflight filter-build-plan filter-apply-band! filter-frame)
+          mul32 filter-preflight filter-build-plan filter-plan-from-preflight filter-apply-band! filter-frame)
 
   (import result :as res)
   (import media_geom :as mg)
@@ -42,8 +42,9 @@
            (v11 (i64-vec-set v10 11 b2)))
       (FilterColorMatrix v11)))
 
-  ;; Preflight summary for a validated stage list.
+  ;; Preflight summary for a validated stage list (carries validated stages to avoid re-validation).
   (struct FilterPreflight
+    (stages (list FilterStage))
     (n-stages i64)
     (n-vig i64)
     (w-px i64)
@@ -80,10 +81,10 @@
           (valid-matrix? m (fx+ i 1))))))
 
   ;; Preflight walk over FilterStage list debiting 16 work units per stage from rem-work.
-  (def- preflight-go ((xs (list FilterStage)) (ns i64) (nv i64) (wpx i64) (rem i64)) -> (res/Result FilterPreflight str)
+  (def- preflight-go ((all (list FilterStage)) (xs (list FilterStage)) (ns i64) (nv i64) (wpx i64) (rem i64)) -> (res/Result FilterPreflight str)
     (cond
       ((null xs)
-       (res/Ok (make-FilterPreflight ns nv wpx (mf/sat-bytes-mul nv (mf/cap-align 1028)) rem)))
+       (res/Ok (make-FilterPreflight all ns nv wpx (mf/sat-bytes-mul nv (mf/cap-align 1028)) rem)))
       ((fx< rem 16) (res/Err "media: work limit exceeded during admission"))
       (t
        (let ((st (car xs))
@@ -92,33 +93,33 @@
            ((FilterBrightness d)
             (if (or (fx< d -255) (fx> d 255))
               (res/Err "media: brightness delta out of [-255, 255]")
-              (preflight-go (cdr xs) (fx+ ns 1) nv (fx+ wpx 3) rem1)))
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 3) rem1)))
            ((FilterContrast g)
             (if (or (fx< g 0) (fx> g 1024))
               (res/Err "media: contrast gain_q8 out of [0, 1024]")
-              (preflight-go (cdr xs) (fx+ ns 1) nv (fx+ wpx 6) rem1)))
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 6) rem1)))
            ((FilterSaturation s)
             (if (or (fx< s 0) (fx> s 1024))
               (res/Err "media: saturation sat_q8 out of [0, 1024]")
-              (preflight-go (cdr xs) (fx+ ns 1) nv (fx+ wpx 10) rem1)))
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 10) rem1)))
            ((FilterColorMatrix m)
             (if (or (not (fx= (i64-vec-len m) 12)) (not (valid-matrix? m 0)))
               (res/Err "media: invalid 3x4 color matrix parameter")
-              (preflight-go (cdr xs) (fx+ ns 1) nv (fx+ wpx 18) rem1)))
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 18) rem1)))
            ((FilterVignette str-q8 inn out)
             (if (or (fx< str-q8 0) (fx> str-q8 256)
                     (fx< inn 0) (fx> inn 255)
                     (fx<= out inn) (fx> out 256))
               (res/Err "media: invalid vignette parameter range")
-              (preflight-go (cdr xs) (fx+ ns 1) (fx+ nv 1) (fx+ wpx 8) rem1)))
+              (preflight-go all (cdr xs) (fx+ ns 1) (fx+ nv 1) (fx+ wpx 8) rem1)))
            ((FilterGrain amt seed)
             (if (or (fx< amt 0) (fx> amt 64) (fx< seed 0) (fx> seed 2147483647))
               (res/Err "media: invalid film grain parameter range")
-              (preflight-go (cdr xs) (fx+ ns 1) nv (fx+ wpx 12) rem1))))))))
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 12) rem1))))))))
 
   ;; Validates stage parameters while debiting 16 work units per stage from rem-work.
   (def filter-preflight ((stages (list FilterStage)) (rem-work i64)) -> (res/Result FilterPreflight str)
-    (preflight-go stages 0 0 0 rem-work))
+    (preflight-go stages stages 0 0 0 rem-work))
 
   ;; Builds one 257-entry vignette gain table G[0..256] (entries in 0..256).
   (def- build-vig-tab-go ((str-q8 i64) (inn i64) (out i64) (r2 i64) (tab !i32-vec)) -> i32-vec
@@ -143,11 +144,16 @@
          (collect-vig-tabs (cdr xs) (cons (build-vig-tab-go str-q8 inn out 0 (i32-vec-make 257 0)) acc)))
         (_ (collect-vig-tabs (cdr xs) acc)))))
 
+  ;; Builds a FilterPlan directly from an already-validated FilterPreflight (zero second validation pass).
+  (def filter-plan-from-preflight ((pf FilterPreflight)) -> FilterPlan
+    (let ((stages (filterpreflight-stages pf)))
+      (make-FilterPlan stages (collect-vig-tabs stages nil))))
+
   ;; Validates stages and builds a FilterPlan with precomputed read-only vignette gain tables (never traps on bad params).
   (def filter-build-plan ((stages (list FilterStage))) -> (res/Result FilterPlan str)
-    (match (filter-preflight stages 1099511627776)
+    (match (filter-preflight stages (fx- (mf/media-work-sentinel) 1))
       ((res/Err e) (res/Err e))
-      ((res/Ok _) (res/Ok (make-FilterPlan stages (collect-vig-tabs stages nil))))))
+      ((res/Ok pf) (res/Ok (filter-plan-from-preflight pf)))))
 
   ;; ---------------------------------------------------------------------------
   ;; In-place stage kernels over packed rgb8 (ch=3) or straight rgba8 (ch=4)
@@ -301,11 +307,12 @@
              ((d1 !u8-vec) (bright-src-row! src sr dst dr delta 0 w ch)))
         (bright-src-rows! src soff sstride d1 rb delta (fx+ r 1) w h ch))))
 
-  ;; Applies all stages in plan in place across rows [y0, y0 + rows) of an rgb8 or rgba8 buffer (totality-guarded).
+  ;; Applies all stages in plan in place across rows [y0, y0 + rows) of an rgb8 or rgba8 buffer (totality-guarded, wrap-safe).
   (def filter-apply-band! ((plan FilterPlan) (buf !u8-vec) (off i64) (stride i64)
                            (w i64) (full-h i64) (y0 i64) (rows i64) (ch i64)) -> !u8-vec
     (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
-            (fx< w 1) (fx< rows 1) (fx< y0 0) (fx> (fx+ y0 rows) full-h)
+            (fx< w 1) (fx> w 1048576) (fx< full-h 1) (fx> full-h 1048576)
+            (fx< y0 0) (fx> y0 full-h) (fx< rows 1) (fx> rows (fx- full-h y0))
             (not (mg/plane-in-bounds? (u8-vec-len buf) off rows stride (fx* w ch) 8589934592)))
       buf
       (apply-stages-go! (filterplan-stages plan) (filterplan-vig-tabs plan)

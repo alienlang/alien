@@ -459,10 +459,10 @@
              ((b1 !u8-vec) (lut-row! entries n s-g s-b buf roff 0 w ch)))
         (lut-rows! entries n s-g s-b b1 off stride (fx+ y 1) h w ch))))
 
-  ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through lut (totality-guarded).
+  ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through lut (totality-guarded, wrap-safe).
   (def lut-apply-buf! ((lut Lut3D) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
     (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
-            (fx< w 1) (fx< h 1)
+            (fx< w 1) (fx> w 1048576) (fx< h 1) (fx> h 1048576)
             (not (mg/plane-in-bounds? (u8-vec-len buf) off h stride (fx* w ch) 8589934592)))
       buf
       (let* ((n (lut3d-size lut))
