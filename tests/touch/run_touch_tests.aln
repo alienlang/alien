@@ -1252,7 +1252,7 @@
                             "-c" "examples/alienpic/studio/studio_a64_dsp_oracle.c" "-o" or-o)))
                 (l1 (if (= c1 0)
                       (run "Link Direct AArch64 NEON Studio DSP oracle"
-                        (list lld "-static" "-e" "_start" or-o dfb-a64 "-o" or-bin))
+                        (list lld "-static" "--gc-sections" "-e" "_start" or-o dfb-a64 "-o" or-bin))
                       1))
                 (q1 (if (= (+ c1 l1) 0)
                       (let ((qr (sh/exec-cmd (list qemu or-bin) "")))
@@ -1411,6 +1411,88 @@
                               "examples/alienpic/alienpic.aln"))))
         (+ cmp (+ r (+ a11y a11y-ap)))))))
 
+;; Wave 22E live behavioral parity gate for Direct ARM64 STUB-MK-STRUCT1..3 & STUB-MK-VEC1..3 under qemu-aarch64.
+(def- arm64-struct-vec-qemu-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((clang (find-clang))
+         (qemu (or (sh/sys-which "qemu-aarch64")
+                   (let ((hq (cat (sh/getenv-or "HOME" "") "/bin/qemu-aarch64")))
+                     (if (sh/file-p hq) hq nil)))))
+    (cond
+      ((null clang)
+       (progn (print "[SKIP] test_arm64_struct_vec_parity (qemu-aarch64): clang not found") 0))
+      ((null qemu)
+       (progn (print "[SKIP] test_arm64_struct_vec_parity (qemu-aarch64): qemu-aarch64 not found") 0))
+      (t
+       (let ((lld (find-clang-tool clang "ld.lld")))
+         (if (null lld)
+           (progn (print "[SKIP] test_arm64_struct_vec_parity (qemu-aarch64): ld.lld not found") 0)
+           (let* ((_ (sh/mkdir-p dir))
+                  (src (cat dir "/adv_struct_vec.aln"))
+                  (a64-o (cat dir "/adv_a64.o"))
+                  (c11-c (cat dir "/adv_c11.c"))
+                  (drv-o (cat dir "/drv.o"))
+                  (c11-o (cat dir "/adv_c11.o"))
+                  (vm-o (cat dir "/am_vm.o"))
+                  (cd-o (cat dir "/am_codec.o"))
+                  (bin (cat dir "/test_arm64_struct_vec_parity"))
+                  (prog (cat "(struct S1 (a i64))\n"
+                             "(struct S2 (a i64) (b i64))\n"
+                             "(struct S3 (a i64) (b i64) (c i64))\n"
+                             "(struct State (n i64) (acc i64))\n"
+                             "(def init () -> State (make-State 1 0))\n"
+                             "(def update ((s State) (ev Event))\n"
+                             "  (let* ((k (State-n s))\n"
+                             "         (x1 (make-S1 (+ k 1)))\n"
+                             "         (x2 (make-S2 (+ k 2) (+ k 3)))\n"
+                             "         (x3 (make-S3 (+ k 4) (+ k 5) (+ k 6)))\n"
+                             "         (v1 (vec (S1-a x1)))\n"
+                             "         (v2 (vec (S2-a x2) (S2-b x2)))\n"
+                             "         (v3 (vec (S3-a x3) (S3-b x3) (S3-c x3)))\n"
+                             "         (w (+ (vec-get v1 0)\n"
+                             "               (+ (* 10 (vec-get v2 0))\n"
+                             "                  (+ (* 100 (vec-get v2 1))\n"
+                             "                     (+ (* 1000 (vec-get v3 0))\n"
+                             "                        (+ (* 10000 (vec-get v3 1))\n"
+                             "                           (* 100000 (vec-get v3 2)))))))))\n"
+                             "    (cons (make-State (+ k 1) w) nil)))\n"
+                             "(def view ((s State)) (v-text 1 (default-style) (int->str (State-acc s))))\n"))
+                  (_ (sh/write-atomic src prog 420))
+                  (e1 (run "Emit ARM64 ELF64 adv_struct_vec.o"
+                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                              "examples/touch/emit_arm64.aln" src a64-o "adv_a64" "android" "legacy")))
+                  (e2 (run "Emit C11 AOT adv_c11.c"
+                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                              "examples/touch/emit_aot.aln" src c11-c "adv_c11")))
+                  (cflags (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                                "-fno-builtin" "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC"
+                                "-DALIEN_TOUCH_AOT_ONLY" "-Iext/touch/core"))
+                  (c1 (if (= (+ e1 e2) 0)
+                        (run "Compile test_arm64_struct_vec_parity.c (AArch64)"
+                          (append cflags (list "-c" "tests/touch/test_arm64_struct_vec_parity.c" "-o" drv-o)))
+                        1))
+                  (c2 (if (= c1 0)
+                        (run "Compile adv_c11.c (AArch64)"
+                          (append cflags (list "-c" c11-c "-o" c11-o)))
+                        1))
+                  (c3 (if (= c2 0)
+                        (run "Compile am_vm.c AOT helpers (AArch64)"
+                          (append cflags (list "-c" "ext/touch/core/am_vm.c" "-o" vm-o)))
+                        1))
+                  (c4 (if (= c3 0)
+                        (run "Compile am_codec.c (AArch64)"
+                          (append cflags (list "-c" "ext/touch/core/am_codec.c" "-o" cd-o)))
+                        1))
+                  (lk (if (= c4 0)
+                        (run "Link test_arm64_struct_vec_parity (AArch64 static)"
+                          (list lld "-static" "--gc-sections" "-e" "_start" drv-o a64-o c11-o vm-o cd-o "-o" bin))
+                        1))
+                  (qr (if (= lk 0)
+                        (run "Run test_arm64_struct_vec_parity under qemu-aarch64"
+                          (list qemu bin))
+                        1)))
+             (+ e1 (+ e2 (+ c1 (+ c2 (+ c3 (+ c4 (+ lk qr))))))))))))))
+
+
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave1 (cat root "/wave1"))
          (phase0-dir (cat root "/phase0"))
@@ -1479,10 +1561,11 @@
          ;; Wave 3 direct ARM64 AOT (lib/touch/aot_arm64.aln) milestone 1:
          ;; byte-exact Mach-O + ELF64 relocatable object writers, structural §B.5
          ;; assertions, metadata validation, and double-write determinism.
-         (f24 (run "Wave 3 direct ARM64 AOT minimal emitter"
-                (list "build/alien-run" "--no-cache"
-                      "tests/touch/test_aot_arm64_minimal.aln"
-                      (cat root "/aot_arm64"))))
+         (f24 (+ (run "Wave 3 direct ARM64 AOT minimal emitter"
+                   (list "build/alien-run" "--no-cache"
+                         "tests/touch/test_aot_arm64_minimal.aln"
+                         (cat root "/aot_arm64")))
+                 (arm64-struct-vec-qemu-suite (cat root "/aot_arm64_qemu"))))
          ;; AlienMVC for Mobile pure core, offline-sync & chart renderer verification.
          (f25 (+ (alien-regress r48 "AlienMVC for Mobile seams (touch.mvc)" "test_touch_mvc")
                  (mvc-sync-and-charts-suite r48)))
